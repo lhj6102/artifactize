@@ -259,17 +259,22 @@ fn picker_models(data: &[u8]) -> Result<Vec<super::models::ListedModel>, String>
 pub(super) async fn models(
     base: &reqwest::Url,
     location: Result<&crate::auth::Location, &str>,
-    mut managed: crate::secret::Inventory,
+    current: impl Fn() -> crate::secret::Inventory,
 ) -> Result<Vec<super::models::ListedModel>, String> {
     let token = auth::access_token(location)
         .await
-        .map_err(|error| error.message)?;
-    managed.include(token.access_token.clone());
-    if let Some(refresh) = token.refresh_token {
-        managed.include(refresh);
-    }
+        .map_err(|error| current().scrub(&error.message))?;
+    let inventory = || {
+        let mut managed = current();
+        managed.include(token.access_token.clone());
+        if let Some(refresh) = &token.refresh_token {
+            managed.include(refresh.clone());
+        }
+        managed
+    };
     let base = base.as_str().trim_end_matches('/');
-    let response = super::http_client()?
+    let response = super::http_client()
+        .map_err(|error| inventory().scrub(&error))?
         .get(format!("{base}/models?client_version={CLIENT_VERSION}"))
         .bearer_auth(&token.access_token)
         .header("ChatGPT-Account-Id", token.account_id.as_str())
@@ -278,9 +283,10 @@ pub(super) async fn models(
         .timeout(super::models::LIST_TIMEOUT)
         .send()
         .await
-        .map_err(|_| "Codex model listing failed; check your connection.".to_owned())?;
+        .map_err(|_| inventory().scrub("Codex model listing failed; check your connection."))?;
     let status = response.status();
     let data = response.bytes().await.unwrap_or_default();
+    let managed = inventory();
     if !status.is_success() {
         // Provider error payloads vary by endpoint; the success catalog has a known shape.
         let body = Body::parse(&data);
@@ -298,15 +304,17 @@ pub(super) async fn models(
             super::MAX_DIAGNOSTIC_CHARS,
         );
         return Err(if text == crate::secret::WITHHELD {
-            format!(
+            managed.scrub(&format!(
                 "Codex model listing failed (HTTP {}): {text}",
                 status.as_u16()
-            )
+            ))
         } else {
             text
         });
     }
-    picker_models(&data).map(|models| super::models::scrub_models(models, &managed))
+    picker_models(&data)
+        .map(|models| super::models::scrub_models(models, &managed))
+        .map_err(|error| managed.scrub(&error))
 }
 
 /// A Codex provider error as text, cleaned for a terminal but not clipped: callers decide

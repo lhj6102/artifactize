@@ -75,21 +75,17 @@ struct Credentials {
 }
 
 impl Credentials {
-    fn record(&self, storage: &Storage) {
-        crate::secret::history::record(
-            crate::secret::history::Source::Codex,
-            &storage.directory,
-            [self.access_token.as_str(), self.refresh_token.as_str()].into_iter(),
-        );
+    fn values(&self) -> [&str; 2] {
+        [&self.access_token, &self.refresh_token]
+    }
+
+    fn publish(&self, storage: &Storage) -> Result<(), String> {
+        crate::secret::history::publish(storage, self.values())
     }
 }
 
 fn read_stored(storage: &Storage) -> Result<Option<Credentials>, String> {
-    let stored = storage.read::<Credentials>(CREDENTIALS)?;
-    if let Some(credentials) = &stored {
-        credentials.record(storage);
-    }
-    Ok(stored)
+    storage.read(CREDENTIALS)
 }
 
 /// Why no token is available. A transient failure (the token endpoint unreachable or
@@ -281,15 +277,60 @@ fn terminal(code: &str) -> bool {
     )
 }
 
-/// POST a form to the token endpoint. Error bodies are never echoed: they may carry
-/// codes or tokens. A terminal refresh error removes the stored tokens.
+enum Exchange {
+    Authorization,
+    Refresh,
+}
+
+enum ExchangeError {
+    TerminalRefresh,
+    Unavailable(TokenError),
+}
+
+impl From<TokenError> for ExchangeError {
+    fn from(error: TokenError) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl ExchangeError {
+    fn diagnostic(self) -> TokenError {
+        match self {
+            Self::TerminalRefresh => {
+                "The Codex refresh token is no longer valid; run `artifactize login codex`.".into()
+            }
+            Self::Unavailable(error) => error,
+        }
+    }
+}
+
+fn rejected(exchange: Exchange, status: reqwest::StatusCode, code: Option<&str>) -> ExchangeError {
+    let number = status.as_u16();
+    let message = match exchange {
+        Exchange::Refresh if code.is_some_and(terminal) => return ExchangeError::TerminalRefresh,
+        Exchange::Refresh => {
+            format!("Codex token refresh failed (HTTP {number}); the stored sign-in was kept.")
+        }
+        Exchange::Authorization if code == Some("invalid_grant") => {
+            "The Codex authorization code was rejected; run `artifactize login codex` again.".into()
+        }
+        Exchange::Authorization => format!("Codex sign-in failed (HTTP {number})."),
+    };
+    ExchangeError::Unavailable(TokenError {
+        transient: status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
+        message,
+    })
+}
+
+/// POST a form to the token endpoint. Neither error body nor error code is diagnostic text.
 async fn token_request(
     root: &Url,
     form: &[(&str, &str)],
-    refreshing: Option<&Storage>,
-) -> Result<TokenResponse, TokenError> {
-    let response = client()?
-        .post(endpoint(root, "token")?)
+    exchange: Exchange,
+) -> Result<TokenResponse, ExchangeError> {
+    let response = client()
+        .map_err(TokenError::from)?
+        .post(endpoint(root, "token").map_err(TokenError::from)?)
         .form(form)
         .send()
         .await
@@ -302,33 +343,12 @@ async fn token_request(
     let status = response.status();
     if !status.is_success() {
         let body: OAuthError = response.json().await.unwrap_or_default();
-        let code = body.code().unwrap_or_default();
-        // Rate limiting and server failures pass; a client error does not.
-        let transient = !(refreshing.is_some() && terminal(code))
-            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
-        let status = status.as_u16();
-        let message = match refreshing {
-            Some(storage) if terminal(code) => {
-                storage.remove(CREDENTIALS)?;
-                format!(
-                    "The Codex refresh token is no longer valid ({code}); run `artifactize login codex`."
-                )
-            }
-            Some(_) => {
-                format!("Codex token refresh failed (HTTP {status}); the stored sign-in was kept.")
-            }
-            None if code == "invalid_grant" => {
-                "The Codex authorization code was rejected (invalid_grant); run `artifactize login codex` again."
-                    .into()
-            }
-            None => format!("Codex sign-in failed (HTTP {status})."),
-        };
-        return Err(TokenError { transient, message });
+        return Err(rejected(exchange, status, body.code()));
     }
     response
         .json()
         .await
-        .map_err(|_| "Invalid Codex token response; nothing was saved.".into())
+        .map_err(|_| TokenError::from("Invalid Codex token response; nothing was saved.").into())
 }
 
 /// A usable token: from the read-only auth file when one is set, else artifactize's own,
@@ -358,6 +378,7 @@ async fn stored_token_at(
             account_id: stored.account_id,
         });
     }
+    stored.publish(storage)?;
     let tokens = token_request(
         root,
         &[
@@ -365,9 +386,21 @@ async fn stored_token_at(
             ("refresh_token", &stored.refresh_token),
             ("client_id", CLIENT_ID),
         ],
-        Some(storage),
+        Exchange::Refresh,
     )
-    .await?;
+    .await;
+    let tokens = match tokens {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            if matches!(error, ExchangeError::TerminalRefresh) {
+                storage.remove(CREDENTIALS)?;
+            }
+            let mut failure = error.diagnostic();
+            failure.message = crate::secret::Inventory::new(stored.values().map(str::to_owned))
+                .scrub(&failure.message);
+            return Err(failure);
+        }
+    };
     let refreshed = credentials(tokens, clock()?)?;
     if refreshed.account_id != stored.account_id {
         return Err(
@@ -375,7 +408,7 @@ async fn stored_token_at(
                 .into(),
         );
     }
-    refreshed.record(storage);
+    refreshed.publish(storage)?;
     storage.save(CREDENTIALS, &refreshed)?;
     Ok(Token {
         access_token: refreshed.access_token,
@@ -403,12 +436,32 @@ pub enum StoredExpiry {
 
 /// Offline sign-in states: only file states have a path, only stored states have
 /// a mandatory expiry, and a storage refusal can only accompany an absent sign-in.
-#[derive(Debug)]
 pub enum Status {
     Absent,
     Refused { reason: String },
     File { path: PathBuf, expiry: FileExpiry },
     Stored { expiry: StoredExpiry },
+}
+
+impl std::fmt::Debug for Status {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => formatter.write_str("Absent"),
+            Self::Refused { reason } => formatter
+                .debug_struct("Refused")
+                .field("reason", reason)
+                .finish(),
+            Self::File { path, expiry } => formatter
+                .debug_struct("File")
+                .field("path", &crate::platform::path_text(path))
+                .field("expiry", expiry)
+                .finish(),
+            Self::Stored { expiry } => formatter
+                .debug_struct("Stored")
+                .field("expiry", expiry)
+                .finish(),
+        }
+    }
 }
 
 impl Serialize for Status {
@@ -498,6 +551,7 @@ async fn sign_out(storage: &Storage, root: &Url) -> Result<bool, String> {
     let Some(stored) = read_stored(storage)? else {
         return Ok(true);
     };
+    stored.publish(storage)?;
     let revoked = revoke(root, &stored.refresh_token).await;
     storage.remove(CREDENTIALS)?;
     Ok(revoked)

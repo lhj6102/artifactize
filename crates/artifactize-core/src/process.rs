@@ -5,6 +5,9 @@ use std::{
     time::Duration,
 };
 
+use artifactize_foundation::platform::process::{
+    ResolvedCommand as NativeCommand, resolved_command,
+};
 use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
@@ -448,7 +451,7 @@ where
     Ok(child)
 }
 
-fn child_command(command: &Command) -> Result<tokio::process::Command, Error> {
+fn child_command(command: &Command) -> Result<NativeCommand, Error> {
     let environment = platform::environment::for_child(&command.env);
     let program = platform::program::resolve_with(
         std::path::Path::new(&command.program),
@@ -456,9 +459,8 @@ fn child_command(command: &Command) -> Result<tokio::process::Command, Error> {
         |name| platform::environment::lookup(&environment, name).map(ToOwned::to_owned),
     )
     .map_err(Error::Spawn)?;
-    let mut child = tokio::process::Command::new(program);
+    let mut child = resolved_command(&program, &command.args).map_err(Error::Spawn)?;
     child
-        .args(&command.args)
         .current_dir(&command.cwd)
         .env_clear()
         .envs(environment.iter());
@@ -474,9 +476,8 @@ fn launch_detached(
 ) -> Result<(), Error> {
     let program =
         platform::program::resolve(std::path::Path::new(program), cwd).map_err(Error::Spawn)?;
-    let mut command = tokio::process::Command::new(program);
+    let mut command = resolved_command(&program, args).map_err(Error::Spawn)?;
     command
-        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(platform::environment::snapshot())
@@ -513,9 +514,11 @@ pub(crate) fn launch_watched(
         Ok(program) => program,
         Err(error) => return Err((Error::Spawn(error), run)),
     };
-    let mut command = tokio::process::Command::new(program);
+    let mut command = match resolved_command(&program, args) {
+        Ok(command) => command,
+        Err(error) => return Err((Error::Spawn(error), run)),
+    };
     command
-        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(platform::environment::snapshot())
@@ -579,17 +582,19 @@ pub(crate) fn spawn_run(
         .open(directory.join("worker.stderr"))
         .map_err(Error::Spawn)?;
     let program = platform::program::resolve(program, repo).map_err(Error::Spawn)?;
-    let mut command = tokio::process::Command::new(program);
-    command
-        .arg("--repo")
-        .arg(repo)
-        .arg("--state-dir")
-        .arg(state)
-        .arg(match entry {
+    let args = [
+        std::ffi::OsStr::new("--repo"),
+        repo.as_os_str(),
+        std::ffi::OsStr::new("--state-dir"),
+        state.as_os_str(),
+        std::ffi::OsStr::new(match entry {
             RunEntry::Supervisor => "__verify",
             RunEntry::Executor => "__execute",
-        })
-        .arg(id.as_str())
+        }),
+        std::ffi::OsStr::new(id.as_str()),
+    ];
+    let mut command = resolved_command(&program, args).map_err(Error::Spawn)?;
+    command
         // Internal workers must not pin the repository after publishing a terminal Run.
         // Authored commands still use their declared repository cwd in `spawn_owned`.
         .current_dir(directory)

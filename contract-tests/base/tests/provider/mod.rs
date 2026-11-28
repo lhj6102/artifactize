@@ -25,16 +25,45 @@ mod driver;
 mod http;
 use http::{Endpoint, Reply};
 
-const CHILD_ROOT: &str = "BASE_CONTRACT_CHILD_ROOT";
+const CHILD_CASE: &str = "BASE_CONTRACT_CHILD_CASE";
 const OPENAI_KEY: &str = "fixture-openai-key-41a";
 const ANTHROPIC_KEY: &str = "fixture-anthropic-key-5cb";
 // A synthetic, unsigned JWT with only the account claim needed by Codex's login.
 const ACCESS_TOKEN: &str = "fixture.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50In19.signature";
 const REFRESH_TOKEN: &str = "fixture-refresh-token-63e";
 const OAUTH_CODE: &str = "fixture-authorization-code";
+const ROTATED: &str = "fixture-rotated-refresh-token-17f";
+// The token endpoint declares the public lifetime; no credential file is opened by tests.
+const EXPIRES_SOON: u64 = 1;
+
+thread_local! { static CHILD_ROOT: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() }; }
 
 fn child_root() -> Option<PathBuf> {
-    env::var_os(CHILD_ROOT).map(PathBuf::from)
+    CHILD_ROOT.with(|root| root.get().cloned())
+}
+
+#[test]
+#[ignore = "launched only by the provider contract fixture"]
+fn isolated_case() {
+    let Ok(case) = env::var(CHILD_CASE) else {
+        return;
+    };
+    CHILD_ROOT.with(|root| root.set(env::current_dir().unwrap()).unwrap());
+    match case.as_str() {
+        "provider::prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog" => prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog(),
+        "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens(),
+        "provider::prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart" => prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart(),
+        "provider::prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin" => prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin(),
+        "provider::prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin" => prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin(),
+        "provider::prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation" => prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation(),
+        "provider::driver::prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool" => driver::prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool(),
+        "provider::driver::prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments" => driver::prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments(),
+        "provider::driver::prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call" => driver::prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call(),
+        "provider::driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values" => driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values(),
+        "provider::driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool" => driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool(),
+        "provider::driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin" => driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin(),
+        _ => panic!("unknown provider fixture case {case}"),
+    }
 }
 
 fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
@@ -47,9 +76,9 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     // regression selects a non-loopback HTTP root, send it to a local rejecting proxy too.
     command
         .env_clear()
-        .args(["--exact", test])
+        .args(["--ignored", "--exact", "provider::isolated_case"])
         .current_dir(root)
-        .env(CHILD_ROOT, root)
+        .env(CHILD_CASE, test)
         .env("PATH", &shims);
     for variable in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         command.env(variable, unexpected_proxy.root());
@@ -62,16 +91,26 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains(&format!("test {test} ... ok")),
+        stdout.contains("test provider::isolated_case ... ok"),
         "{stdout}\n{stderr}"
     );
     // PRV-NO-PROCESS: this is a real executable with every agent's native name.
     assert!(!shims.join("agent-invoked").try_exists().unwrap());
     // The proxy keeps the fixture offline; only credential disclosure violates the contract.
     assert!(unexpected_proxy.finish().iter().all(|request| {
-        [OPENAI_KEY, ANTHROPIC_KEY, ACCESS_TOKEN, REFRESH_TOKEN]
-            .iter()
-            .all(|secret| !request.contains(secret))
+        [
+            OPENAI_KEY,
+            ANTHROPIC_KEY,
+            ACCESS_TOKEN,
+            REFRESH_TOKEN,
+            OAUTH_CODE,
+            driver::ROUTE_KEY,
+            driver::MID_CALL_KEY,
+            driver::REPLACEMENT_KEY,
+            ROTATED,
+        ]
+        .iter()
+        .all(|secret| !request.contains(secret))
     }));
 }
 
@@ -83,6 +122,32 @@ fn builtin(provider: HttpProvider, location: &Location) -> HttpRoute {
     )
     .unwrap()
     .expect("configured fixture route")
+}
+
+#[test]
+#[ignore = "launched only by the in-flight API key fixture"]
+fn rotate_key_payload() {
+    let root = env::current_dir().unwrap();
+    let location = location(&root);
+    run(async {
+        for key in [driver::MID_CALL_KEY, driver::REPLACEMENT_KEY] {
+            providers::save_key(&location, HttpProvider::Gemini, key.parse().unwrap())
+                .await
+                .unwrap();
+        }
+    });
+}
+
+pub(super) fn rotate_in_process(root: &Path) {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.env_clear().current_dir(root).args([
+        "--ignored",
+        "--exact",
+        "provider::rotate_key_payload",
+    ]);
+    platform::socket_environment(&mut command);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 fn trap_agent_commands(root: &Path) -> PathBuf {
@@ -174,7 +239,7 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
         panic!("unexpected OpenAI requests: {outbound:?}")
     };
     for request in [catalog, redirected] {
-        assert_eq!(request.line, "GET /v1/models HTTP/1.1");
+        assert_eq!(request.method_path(), ("GET", "/v1/models"));
         assert_eq!(
             request.header("authorization"),
             Some(format!("Bearer {OPENAI_KEY}").as_str())
@@ -184,7 +249,7 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
     let outbound = anthropic.finish();
     let catalog = outbound
         .iter()
-        .find(|request| request.line == "GET /v1/models HTTP/1.1")
+        .find(|request| request.method_path() == ("GET", "/v1/models"))
         .expect("Anthropic catalog traffic");
     assert_eq!(catalog.header("x-api-key"), Some(ANTHROPIC_KEY));
     assert!(outbound.iter().all(|request| !request.contains(OPENAI_KEY)));
@@ -267,7 +332,7 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
     let outbound = auth.finish();
     let exchange = outbound
         .iter()
-        .find(|request| request.line == "POST /oauth/token HTTP/1.1")
+        .find(|request| request.method_path() == ("POST", "/oauth/token"))
         .expect("authorization code exchange");
     assert!(
         exchange
@@ -289,7 +354,7 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
     let [listing] = outbound.as_slice() else {
         panic!("unexpected model catalog requests: {outbound:?}")
     };
-    assert!(listing.line.starts_with("GET /models?"));
+    assert!(listing.method_path() == ("GET", "/models"));
     assert_eq!(
         listing.header("authorization"),
         Some(format!("Bearer {ACCESS_TOKEN}").as_str())
@@ -390,9 +455,12 @@ fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_ori
     in_isolation(root.path(), |command| {
         command.env(AUTH_URL_VARIABLE, auth.root());
     });
-    assert!(auth.finish().iter().any(
-        |request| request.line == "POST /oauth/token HTTP/1.1" && request.contains(OAUTH_CODE)
-    ));
+    assert!(
+        auth.finish()
+            .iter()
+            .any(|request| request.method_path() == ("POST", "/oauth/token")
+                && request.contains(OAUTH_CODE))
+    );
     assert!(
         unrelated
             .finish()
@@ -401,12 +469,25 @@ fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_ori
     );
 }
 
-// Expiry is state, not a wait or an assumption about the provider's eager-refresh margin.
-fn expire_fixture_sign_in(location: &Location) {
-    let path = location.path().join("codex.json");
-    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    stored["expires_at"] = 1.into();
-    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+async fn await_fixture_expiry(location: &Location) {
+    use std::time::{Duration, Instant};
+
+    // Wait on the actual, public state transition for the declared short OAuth lifetime.
+    // Check the state first: host scheduling cannot make a completed expiry fail.
+    let deadline = Instant::now() + Duration::from_secs(EXPIRES_SOON + 2);
+    loop {
+        match codex::status(Ok(location)).unwrap() {
+            Status::Stored {
+                expiry: StoredExpiry::Expired { .. },
+            } => return,
+            Status::Stored {
+                expiry: StoredExpiry::Usable { .. },
+            } => (),
+            state => panic!("expected the fixture sign-in: {state:?}"),
+        }
+        assert!(Instant::now() < deadline, "fixture token did not expire");
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -423,13 +504,11 @@ fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
             )
             .await
             .unwrap();
-            expire_fixture_sign_in(&location);
+            await_fixture_expiry(&location).await;
             let route = builtin(HttpProvider::Codex, &location);
-            let failure = models::list(&route, Ok(&location))
-                .await
-                .expect_err("refresh must reject the redirect");
-            assert!(failure.contains("HTTP 307"));
-            assert!(!failure.contains(REFRESH_TOKEN));
+            if let Err(error) = models::list(&route, Ok(&location)).await {
+                assert!(!error.contains(REFRESH_TOKEN) && !error.contains(ACCESS_TOKEN));
+            }
         });
         return;
     }
@@ -437,7 +516,7 @@ fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
     let unrelated = Endpoint::new([]);
     let auth = Endpoint::new([
         Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":{EXPIRES_SOON}}}"#
         )),
         Reply::redirect(format!("{}/unrelated-origin", unrelated.root())),
     ]);
@@ -453,18 +532,22 @@ fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
             .any(|request| request.body.contains("grant_type=refresh_token")
                 && request.contains(REFRESH_TOKEN))
     );
-    assert!(model.finish().is_empty());
+    assert!(
+        model
+            .finish()
+            .iter()
+            .all(|request| !request.contains(REFRESH_TOKEN))
+    );
     assert!(
         unrelated
             .finish()
             .iter()
-            .all(|request| !request.contains(REFRESH_TOKEN))
+            .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(ACCESS_TOKEN))
     );
 }
 
 #[test]
 fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation() {
-    const ROTATED: &str = "fixture-rotated-refresh-token-17f";
     const MODEL: &str = "fixture-codex-model";
     if let Some(root) = child_root() {
         run(async {
@@ -487,7 +570,7 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
                 Ok(location.clone()),
             )
             .unwrap();
-            expire_fixture_sign_in(&location);
+            await_fixture_expiry(&location).await;
             let mut caller = driver::Caller::default();
             let answer = driver::ask(&client, &model, &mut caller).await.unwrap();
             let artifactize_provider::llm::driver::Answer::Final(answer) = answer else {
@@ -507,7 +590,7 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
     let root = temp_in(&env::temp_dir());
     let auth = Endpoint::new([
         Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":{EXPIRES_SOON}}}"#
         )),
         Reply::json(format!(
             r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#

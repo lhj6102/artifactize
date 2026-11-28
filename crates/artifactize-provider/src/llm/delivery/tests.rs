@@ -129,15 +129,17 @@ fn summary_deltas_and_completed_items_cannot_reassemble_a_credential() {
         .collect();
     assert_eq!(streamed, "before ");
 
-    let reasoning = Reasoning {
-        id: Some("reasoning".into()),
-        content: vec![
-            ReasoningContent::Summary(before),
-            ReasoningContent::Summary(after),
-        ],
+    let reasoning = |id: &str, text: String| {
+        AssistantContent::Reasoning(
+            Reasoning {
+                id: Some(id.into()),
+                content: vec![ReasoningContent::Summary(text)],
+            }
+            .sealed("fixture"),
+        )
     };
     sink.final_response(
-        &[AssistantContent::Reasoning(reasoning.sealed("fixture"))],
+        &[reasoning("reasoning", before), reasoning("second", after)],
         &inventory,
     );
     let completed: String = sink

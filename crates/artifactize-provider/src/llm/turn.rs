@@ -75,7 +75,7 @@ impl Client {
                             item = stream.next() => match item {
                                 Some(Ok(item)) => {
                                     emitted = true;
-                                    sink.normalized(&item, || self.inventory());
+                                    sink.normalized(&item);
                                     if let Item::Event(StreamEvent::Text { text, .. }) = &item
                                         && let Err(failure) = tail.push(text)
                                     {
@@ -291,6 +291,22 @@ fn protect_response(
             })
             .collect::<Vec<_>>(),
     );
+    // Reasoning seals must not be edited for replay, but separate reasoning items
+    // can spell one credential. Withhold those items together when any do.
+    let summaries: String = response
+        .choice
+        .iter()
+        .filter_map(|item| match item {
+            AssistantContent::Reasoning(sealed) => sealed.open(sealed.issuer()),
+            _ => None,
+        })
+        .flat_map(|reasoning| reasoning.content.iter())
+        .filter_map(|part| match part {
+            rig_core::message::ReasoningContent::Summary(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let protected_reasoning = inventory.contains(&summaries);
     for item in &mut response.choice {
         match item {
             AssistantContent::ToolCall(call) => {
@@ -310,23 +326,8 @@ fn protect_response(
                 }
             }
             other => {
-                let split_summary = if let AssistantContent::Reasoning(sealed) = &*other {
-                    sealed.open(sealed.issuer()).is_some_and(|reasoning| {
-                        let joined: String = reasoning
-                            .content
-                            .iter()
-                            .filter_map(|part| match part {
-                                rig_core::message::ReasoningContent::Summary(text) => {
-                                    Some(text.as_str())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        inventory.contains(&joined)
-                    })
-                } else {
-                    false
-                };
+                let split_summary =
+                    protected_reasoning && matches!(other, AssistantContent::Reasoning(_));
                 // Altering opaque replay/signature data would make the replay invalid.
                 let mut wire = serde_json::to_value(&*other).map_err(|_| invalid())?;
                 if split_summary || inventory.scrub_json(&mut wire) {

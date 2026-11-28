@@ -7,10 +7,7 @@ use std::{
     process::Stdio,
     sync::Arc,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod path_serde;
 pub mod terminal;
@@ -281,10 +278,9 @@ pub fn daemon_executable() -> Result<PathBuf, String> {
 }
 
 pub fn launch_daemon(executable: &Path, state: &Path) -> io::Result<()> {
-    let mut command = Command::new(executable);
+    let args = [std::ffi::OsStr::new("__serve"), state.as_os_str()];
+    let mut command = process::resolved_command(executable, args)?;
     command
-        .arg("__serve")
-        .arg(state)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -315,7 +311,7 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
         std::env::vars_os().filter(|(_, value)| !inventory.contains(&value.to_string_lossy())),
     );
     process::hide_console_window(&mut daemon);
-    let mut child = Command::from(daemon)
+    let mut child = tokio::process::Command::from(daemon)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

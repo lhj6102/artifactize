@@ -27,9 +27,9 @@ pub fn launch(args: &[OsString]) -> Result<(), String> {
     let app = installed()
         .filter(|path| path.is_file())
         .ok_or("Artifactize Desktop is not available. Install it from https://artifactize.dev/.")?;
-    let mut command = tokio::process::Command::new(&app);
+    let mut command = artifactize_foundation::platform::process::resolved_command(&app, args)
+        .map_err(|error| format!("Cannot launch {}: {error}", super::path_text(&app)))?;
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

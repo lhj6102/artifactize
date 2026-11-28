@@ -17,7 +17,7 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
     }
     // Match TempDir's absolute paths so a later working-directory change cannot redirect
     // cleanup to a different relative parent.
-    let parent = std::path::absolute(parent)?;
+    let parent = super::super::paths::canonical_target(parent)?;
     for _ in 0..CREATE_ATTEMPTS {
         let mut random = [0_u8; RANDOM_BYTES];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
@@ -43,7 +43,7 @@ pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir
     if !super::is_basename(name) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let path = std::path::absolute(parent)?.join(name);
+    let path = super::super::paths::canonical_target(parent)?.join(name);
     create_private_dir(&path)?;
     Ok(PrivateTempDir(Some(path)))
 }

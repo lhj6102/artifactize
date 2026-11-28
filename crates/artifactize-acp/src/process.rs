@@ -28,17 +28,16 @@ pub(crate) struct Output {
 
 const PROBE_OUTPUT_BYTES: u64 = 128 * 1024;
 
-fn piped(command: &Command) -> io::Result<tokio::process::Command> {
+fn piped(command: &Command) -> io::Result<process::ResolvedCommand> {
     let env = platform::environment::for_child(&command.env);
     let program = platform::program::resolve_with(command.program.as_ref(), &command.cwd, |key| {
         platform::environment::lookup(&env, key).map(ToOwned::to_owned)
     })?;
-    let mut child = tokio::process::Command::new(program);
+    let mut child = process::resolved_command(&program, &command.args)?;
     child
         .env_clear()
         .envs(env.iter())
         .current_dir(&command.cwd)
-        .args(&command.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

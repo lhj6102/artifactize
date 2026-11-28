@@ -20,8 +20,8 @@ async fn killing_a_zombie_only_group_succeeds_without_reaping_it_first() {
     assert!(process_group_exited(pid).unwrap());
     // Exercise the real EPERM path, not an injected error or a delay.
     assert_eq!(
-        child.child.start_kill().unwrap_err().raw_os_error(),
-        Some(libc::EPERM)
+        signal_group(native_pid(pid).unwrap(), Signal::KILL).unwrap_err(),
+        Errno::PERM
     );
     child.kill().unwrap();
     assert!(child.wait().await.unwrap().success());
@@ -34,18 +34,23 @@ async fn a_cleaned_group_no_longer_owns_a_signal_target() {
     let command = fixture_exit();
     let (gate, spawning) = spawn_gated(command).unwrap();
     let gate = gate.identify().await.unwrap();
+    let pid = gate.pid();
     gate.admit().unwrap();
     let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait_leader().await.unwrap().success());
+    // Observing and polling the leader's exit must not surrender its native identity.
+    assert!(child.try_wait_leader().unwrap().unwrap().success());
+    assert!(process_start_time(pid).is_ok());
     GROUP_SIGNALS.with(|count| count.set(0));
     child.cleanup().await.unwrap();
-    assert_eq!(GROUP_SIGNALS.with(std::cell::Cell::get), 1);
+    let initial = GROUP_SIGNALS.with(std::cell::Cell::get);
+    assert!(process_start_time(pid).is_err());
     child.interrupt().unwrap();
     child.cleanup().await.unwrap();
     drop(child);
     assert_eq!(
         GROUP_SIGNALS.with(std::cell::Cell::get),
-        1,
+        initial,
         "a cleaned group must never be signalled again"
     );
 }

@@ -9,7 +9,7 @@ use super::storage::{Location, Storage};
 use crate::{
     llm::EndpointApi,
     names::{CustomBackendName, HttpProvider},
-    secret::history::{self, Source},
+    secret::history,
 };
 
 pub(super) const FILE: &str = "providers.json";
@@ -18,7 +18,7 @@ const LOCK: &str = "providers";
 /// Bound a pasted key: provider keys are a few hundred bytes at most.
 const MAX_KEY_BYTES: usize = 4096;
 
-/// An API key; never printed, logged or returned to a caller outside this crate.
+/// An API key. Debug always hides its value; serialization is for explicit credential use.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ApiKey(String);
@@ -239,11 +239,30 @@ pub struct Providers {
     pub refused: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum KeyProvider {
+    Openai,
+    Anthropic,
+    Gemini,
+}
+
+impl KeyProvider {
+    fn of(provider: HttpProvider) -> Option<Self> {
+        match provider {
+            HttpProvider::Openai => Some(Self::Openai),
+            HttpProvider::Anthropic => Some(Self::Anthropic),
+            HttpProvider::Gemini => Some(Self::Gemini),
+            HttpProvider::Codex => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    keys: BTreeMap<HttpProvider, ApiKey>,
+    keys: BTreeMap<KeyProvider, ApiKey>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     custom: BTreeMap<CustomBackendName, Custom>,
 }
@@ -284,39 +303,62 @@ fn environment_key(provider: HttpProvider) -> Option<Result<ApiKey, String>> {
     )
 }
 
-/// The saved keys and custom providers, and why none can be saved here. Environment keys
-/// work in any state, so refused storage is an error only once it holds something.
-fn read(location: &Location) -> Result<(Saved, Option<String>), String> {
-    if let Some(refusal) = location.refusal(FILE)? {
-        return Ok((Saved::default(), Some(refusal)));
+enum Configuration {
+    Saved(Saved),
+    Refused(String),
+}
+
+impl Configuration {
+    fn available(self) -> Saved {
+        match self {
+            Self::Saved(saved) => saved,
+            Self::Refused(_) => Saved::default(),
+        }
     }
-    let saved: Saved = Storage::inspect(location)?.read(FILE)?.unwrap_or_default();
-    history::record(Source::Providers, location.path(), saved.secrets());
-    Ok((saved, None))
+}
+
+/// Environment keys work in a refused state, but saved credentials do not.
+fn read(location: &Location) -> Result<Configuration, String> {
+    if let Some(refusal) = location.refusal(FILE)? {
+        return Ok(Configuration::Refused(refusal));
+    }
+    let saved = Storage::inspect(location)?.read(FILE)?.unwrap_or_default();
+    Ok(Configuration::Saved(saved))
 }
 
 /// What this profile has set up, without any key.
 pub fn list(location: &Location) -> Result<Providers, String> {
-    let (saved, refused) = read(location)?;
+    let configured = read(location)?;
+    let (saved, refused) = match configured {
+        Configuration::Saved(saved) => (saved, None),
+        Configuration::Refused(refusal) => (Saved::default(), Some(refusal)),
+    };
+    let available = HttpProvider::ALL
+        .into_iter()
+        .filter_map(|provider| {
+            let variable = key_variable(provider)?;
+            let key = KeyProvider::of(provider)?;
+            Some((provider, variable, key, environment_key(provider).is_some()))
+        })
+        .collect::<Vec<_>>();
     Ok(Providers {
         alias_targets: HttpProvider::ALL.to_vec(),
-        keys: HttpProvider::ALL
+        keys: available
             .into_iter()
-            .filter_map(|provider| {
-                let variable = key_variable(provider)?;
-                let stored = saved.keys.contains_key(&provider);
-                let availability = if environment_key(provider).is_some() {
+            .map(|(provider, variable, key, in_environment)| {
+                let stored = saved.keys.contains_key(&key);
+                let availability = if in_environment {
                     KeyAvailability::Environment { saved: stored }
                 } else if stored {
                     KeyAvailability::Saved
                 } else {
                     KeyAvailability::Absent
                 };
-                Some(KeyStatus {
+                KeyStatus {
                     provider,
                     variable,
                     availability,
-                })
+                }
             })
             .collect(),
         custom: saved
@@ -328,15 +370,19 @@ pub fn list(location: &Location) -> Result<Providers, String> {
     })
 }
 
-/// A built-in provider's key: its environment variable first, then the saved key.
-pub(crate) fn key(
+/// Explicitly request one built-in provider's API key by name. A sign-in provider has
+/// no key here; this never exports sign-in tokens, another provider's key or an inventory.
+pub fn key(
     provider: HttpProvider,
     location: Result<&Location, &str>,
 ) -> Result<Option<ApiKey>, String> {
+    let Some(key_provider) = KeyProvider::of(provider) else {
+        return Ok(None);
+    };
     if let Some(key) = environment_key(provider) {
         return key.map(Some);
     }
-    Ok(read(location?)?.0.keys.remove(&provider))
+    Ok(read(location?)?.available().keys.remove(&key_provider))
 }
 
 /// The custom provider `name`, if this machine has one.
@@ -344,7 +390,7 @@ pub(crate) fn custom(
     name: &CustomBackendName,
     location: &Location,
 ) -> Result<Option<Custom>, String> {
-    Ok(read(location)?.0.custom.remove(name))
+    Ok(read(location)?.available().custom.remove(name))
 }
 
 async fn update(
@@ -354,9 +400,12 @@ async fn update(
     let storage = Storage::new(location)?;
     let _lock = storage.lock(LOCK).await?;
     let mut saved: Saved = storage.read(FILE)?.unwrap_or_default();
-    history::record(Source::Providers, location.path(), saved.secrets());
+    let previous = saved.secrets().map(str::to_owned).collect::<Vec<_>>();
     change(&mut saved)?;
-    history::record(Source::Providers, location.path(), saved.secrets());
+    history::publish(
+        &storage,
+        previous.iter().map(String::as_str).chain(saved.secrets()),
+    )?;
     storage.save(FILE, &saved)
 }
 
@@ -366,13 +415,13 @@ pub async fn save_key(
     provider: HttpProvider,
     key: ApiKey,
 ) -> Result<(), String> {
-    if key_variable(provider).is_none() {
+    let Some(key_provider) = KeyProvider::of(provider) else {
         return Err(format!(
             "{provider} signs in instead of using a key: artifactize login {provider}."
         ));
-    }
+    };
     update(location, |saved| {
-        saved.keys.insert(provider, key);
+        saved.keys.insert(key_provider, key);
         Ok(())
     })
     .await
@@ -380,6 +429,9 @@ pub async fn save_key(
 
 /// Forget the saved key of `provider`; its environment variable is untouched.
 pub async fn remove_key(location: &Location, provider: HttpProvider) -> Result<(), String> {
+    let Some(provider) = KeyProvider::of(provider) else {
+        return Ok(());
+    };
     update(location, |saved| {
         saved.keys.remove(&provider);
         Ok(())
@@ -438,31 +490,43 @@ mod tests;
 pub(crate) fn secret_values(location: Option<&Location>) -> impl Iterator<Item = String> {
     // Inventory is deliberately more tolerant than configuration loading: a malformed
     // provider entry or unknown field must not make intact secret fields unsafe to scrub.
+    use crate::json::{Object, Optional};
+
+    #[derive(Deserialize)]
+    struct CredentialFields {
+        #[serde(default)]
+        keys: Optional<Object<BTreeMap<String, Optional<String>>>>,
+        #[serde(default)]
+        custom: Optional<Object<BTreeMap<String, Optional<Object<CustomField>>>>>,
+    }
+    #[derive(Deserialize)]
+    struct CustomField {
+        #[serde(default)]
+        key: Optional<String>,
+    }
     let stored = location
         .and_then(|location| Storage::inspect(location).ok())
-        .and_then(|storage| storage.read::<serde_json::Value>(FILE).ok().flatten())
-        .map(|document| {
-            let fields = |name| {
-                document
-                    .get(name)
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flat_map(|map| map.values())
-            };
-            fields("keys")
-                .chain(fields("custom").filter_map(|entry| entry.get("key")))
-                .filter_map(serde_json::Value::as_str)
-                .flat_map(|value| [value.trim().to_owned(), value.to_owned()])
-                .collect::<Vec<_>>()
+        .and_then(|storage| {
+            storage
+                .read::<Object<CredentialFields>>(FILE)
+                .ok()
+                .flatten()
         })
-        .unwrap_or_default();
-    if let Some(location) = location {
-        history::record(
-            Source::Providers,
-            location.path(),
-            stored.iter().map(String::as_str),
-        );
-    }
+        .into_iter()
+        .flat_map(|Object(fields)| {
+            let keys = fields
+                .keys
+                .0
+                .into_iter()
+                .flat_map(|Object(keys)| keys.into_values().filter_map(|value| value.0));
+            let custom = fields.custom.0.into_iter().flat_map(|Object(custom)| {
+                custom
+                    .into_values()
+                    .filter_map(|value| value.0.and_then(|Object(custom)| custom.key.0))
+            });
+            keys.chain(custom)
+                .flat_map(|value| [value.trim().to_owned(), value])
+        });
     let environment = HttpProvider::ALL
         .into_iter()
         .filter_map(key_variable)

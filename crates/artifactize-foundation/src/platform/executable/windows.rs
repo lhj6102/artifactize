@@ -1,5 +1,5 @@
 use super::super::private::{create_private_file, file_identity, private_tempdir_in};
-use super::{Launch, Lease, Prepared};
+use super::{DigestBytes, Launch, Lease, Prepared, file_digest};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom},
@@ -62,18 +62,50 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
 
 mod batch;
 
-/// A native `.exe` is already an exact absolute application name. The Rust Windows
-/// launcher otherwise tries an appended `.exe` first, even for paths with an extension.
-/// Invoke batch files explicitly; give other native images a pinned `.exe` staging name.
-pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
+pub(in crate::platform) fn extension_is(path: &Path, suffix: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+}
+
+fn is_batch(path: &Path) -> bool {
+    extension_is(path, "cmd") || extension_is(path, "bat")
+}
+
+/// A native `.exe` is already exact. For other names, don't let Rust's appended `.exe`
+/// search select a neighbor: explicitly dispatch a batch file, or give an opened native
+/// image a private, pinned `.exe` name.
+pub(in crate::platform) fn resolved_command(
+    path: &Path,
+    args: &[std::ffi::OsString],
+) -> io::Result<(Command, Lease)> {
+    if extension_is(path, "exe") {
+        let mut command = Command::new(path);
+        command.args(args);
+        return Ok((command, Lease::default()));
+    }
+    let path = std::fs::canonicalize(path)?;
+    let mut guards = pin_ancestors(&path)?;
+    let file = open_verified_executable(&path)?;
+    if is_batch(&path) {
+        guards.push(file);
+        let (command, interpreter_guards) = batch::command(&path, args)?;
+        guards.extend(interpreter_guards);
+        return Ok((command, Lease::pinned(guards)));
+    }
+    let (command, stage, staged_guards) = stage_native(file, args, None)?;
+    // The private stage, not the original name, is used after preparation.
+    Ok((command, Lease::staged(stage, staged_guards)))
+}
+
+pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Prepared> {
     let Launch {
         path,
-        mut file,
-        sha256,
+        file,
         cwd,
         directory,
         args,
         environment,
+        ..
     } = launch;
     let path = std::fs::canonicalize(path)?;
     let cwd = super::super::files::canonicalize(cwd)?;
@@ -83,57 +115,29 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     let pinned_cwd = open_verified_directory(&cwd)?;
     if file_identity(&pinned_file)? != file_identity(&file)?
         || file_identity(&pinned_cwd)? != file_identity(&directory)?
-        || super::hash(&mut pinned_file)? != sha256
+        || file_digest(&mut pinned_file)? != digest
     {
         return Err(changed());
     }
-    executable_guards.push(pinned_file);
     until_spawn.push(pinned_cwd);
 
-    let has_extension = |suffix| {
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
-    };
-    let (mut command, lease) = if has_extension("exe") {
+    let (mut command, lease) = if extension_is(&path, "exe") {
+        executable_guards.push(pinned_file);
         until_spawn.extend(executable_guards);
         let mut command = Command::new(&path);
         command.args(args);
         (command, Lease::default())
-    } else if has_extension("cmd") || has_extension("bat") {
+    } else if is_batch(&path) {
         // The interpreter opens the pinned script after process creation, potentially more
         // than once. Retain its file and ancestor handles through the child lifetime.
-        let command = batch::command(&path, args)?;
-        (
-            command,
-            Lease {
-                _files: executable_guards,
-                ..Lease::default()
-            },
-        )
+        executable_guards.push(pinned_file);
+        let (command, mut interpreter_guards) = batch::command(&path, args)?;
+        until_spawn.append(&mut interpreter_guards);
+        (command, Lease::pinned(executable_guards))
     } else {
-        let stage = private_tempdir_in("artifactize-verified-", &std::env::temp_dir())?;
-        let target = std::fs::canonicalize(stage.path())?.join("exec.exe");
-        let mut guards = pin_ancestors(&target)?;
-        let mut staged = create_private_file(&target)?;
-        file.seek(SeekFrom::Start(0))?;
-        io::copy(&mut file, &mut staged)?;
-        let identity = file_identity(&staged)?;
-        drop(staged);
-        let mut pinned = open_verified_executable(&target)?;
-        if file_identity(&pinned)? != identity || super::hash(&mut pinned)? != sha256 {
-            return Err(changed());
-        }
-        guards.push(pinned);
+        let (command, stage, guards) = stage_native(pinned_file, args, Some(digest))?;
         until_spawn.extend(guards);
-        let mut command = Command::new(&target);
-        command.args(args);
-        (
-            command,
-            Lease {
-                _staged: Some(stage),
-                ..Lease::default()
-            },
-        )
+        (command, Lease::staged(stage, Vec::new()))
     };
     command
         .current_dir(cwd)
@@ -148,6 +152,32 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         lease,
         until_spawn,
     })
+}
+
+fn stage_native(
+    mut source: File,
+    args: &[std::ffi::OsString],
+    digest: Option<DigestBytes>,
+) -> io::Result<(Command, super::PrivateTempDir, Vec<File>)> {
+    let stage = private_tempdir_in("artifactize-image-", &std::env::temp_dir())?;
+    let target = std::fs::canonicalize(stage.path())?.join("exec.exe");
+    let mut guards = pin_ancestors(&target)?;
+    let mut staged = create_private_file(&target)?;
+    source.seek(SeekFrom::Start(0))?;
+    io::copy(&mut source, &mut staged)?;
+    let identity = file_identity(&staged)?;
+    drop(staged);
+    let mut pinned = open_verified_executable(&target)?;
+    if file_identity(&pinned)? != identity {
+        return Err(changed());
+    }
+    if let Some(digest) = digest {
+        super::verify_image(&mut pinned, digest)?;
+    }
+    guards.push(pinned);
+    let mut command = Command::new(&target);
+    command.args(args);
+    Ok((command, stage, guards))
 }
 
 fn changed() -> io::Error {

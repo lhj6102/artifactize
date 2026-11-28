@@ -1,10 +1,10 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
 use super::super::private::{create_private_file, private_tempdir_in};
-use super::{Launch, Lease, Prepared};
+use super::{Launch, Prepared};
 use std::{
     fs::File,
-    io::{self, Seek, SeekFrom},
+    io,
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::Stdio,
@@ -50,141 +50,95 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
     Ok(file_identity(dir)? == file_identity(&current)?)
 }
 
-/// Spawn a previously hashed executable directly without re-resolving `PATH` or `cwd` and
-/// without pathname-replacement or in-place-modification TOCTOU.
-///
-/// The child's working directory is bound directly to the already-verified directory descriptor
-/// `verified_cwd` via POSIX async-signal-safe `fchdir` in `pre_exec` (never re-resolving the
-/// working directory pathname).
-/// Linux executes an immutable memfd through its descriptor. Other Unix hosts execute a
-/// private staged image under the user's protected home directory.
-pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
+mod image;
+mod interpreter;
+
+/// Bind the working directory by descriptor and every image in the interpreter chain
+/// to bytes protected from replacement. The kernel never opens the source script or
+/// its shebang pathname in the fork-to-exec interval.
+pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Result<Prepared> {
     let Launch {
         path,
-        file: mut verified_file,
-        sha256: expected_sha256,
+        mut file,
         cwd,
-        directory: verified_cwd,
+        directory,
         args,
         environment,
+        ..
     } = launch;
-    let _ = cwd;
-
-    let cwd_fd = verified_cwd.as_raw_fd();
-
+    let cwd_fd = directory.as_raw_fd();
     #[cfg(target_os = "linux")]
-    let (mut std_cmd, _held_fd, staged_dir): (
-        std::process::Command,
-        Option<File>,
-        Option<super::PrivateTempDir>,
-    ) = {
-        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-
-        let mut memfd = File::from(memfd_create(
-            c"artifactize-verified",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )?);
-        verified_file.seek(SeekFrom::Start(0))?;
-        io::copy(&mut verified_file, &mut memfd)?;
-
-        // Permanently seal the memfd against writes, resizing and further seal changes.
-        fcntl_add_seals(
-            &memfd,
-            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
-        )?;
-
-        // Verify the actual image after sealing, including anything written to the memfd
-        // by another process that had access to it before the seals took effect.
-        verify_image(&mut memfd, expected_sha256)?;
-        use std::os::unix::fs::FileExt;
-        let mut magic = [0; 2];
-        let is_script = memfd.read_at(&mut magic, 0)? == magic.len() && magic == *b"#!";
-        let raw_fd = memfd.as_raw_fd();
-        let mut cmd = std::process::Command::new(format!("/proc/self/fd/{raw_fd}"));
-        cmd.arg0(path);
-        // SAFETY: `fchdir` and `fcntl` are POSIX async-signal-safe; `verified_cwd` and `memfd`
-        // remain open in the parent until the process is spawned.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fchdir(cwd_fd) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                if is_script && libc::fcntl(raw_fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        (cmd, Some(memfd), None)
-    };
+    let mut images = image::Images::new();
     #[cfg(not(target_os = "linux"))]
-    let (mut std_cmd, _held_fd, staged_dir): (
-        std::process::Command,
-        Option<File>,
-        Option<super::PrivateTempDir>,
-    ) = {
-        use std::os::unix::fs::PermissionsExt;
+    let mut images = image::Images::new()?;
+    let mut staged = images.stage(&mut file)?;
+    super::verify_image(&mut staged.file, digest)?;
+    let mut original = path.to_owned();
+    let mut args = args.to_vec();
 
-        // Other OS users cannot replace the stage: its ancestors are protected, and the
-        // fresh stage and image are owner-only. Hash the copy so a changed source cannot run.
-        // A process running as this same user is not a separate trust boundary.
-        let staged_dir = private_tempdir_in("artifactize-verified-", &staging_parent()?)?;
-        let staged_path = staged_dir.path().join("exec");
-        let mut staged = create_private_file(&staged_path)?;
-        verified_file.seek(SeekFrom::Start(0))?;
-        io::copy(&mut verified_file, &mut staged)?;
-        const OWNER_READ_EXECUTE: u32 = 0o500;
-        staged.set_permissions(std::fs::Permissions::from_mode(OWNER_READ_EXECUTE))?;
-        drop(staged);
-        verify_image(
-            &mut open_verified_executable(&staged_path)?,
-            expected_sha256,
-        )?;
-        let mut cmd = std::process::Command::new(&staged_path);
-        cmd.arg0(path);
-        // SAFETY: `fchdir` is POSIX async-signal-safe; `verified_cwd` stays open in the parent
-        // until the process is spawned.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fchdir(cwd_fd) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    // Bound recursive script interpretation just as the kernel does.
+    const MAX_SCRIPT_DEPTH: usize = 4;
+    for depth in 0..=MAX_SCRIPT_DEPTH {
+        let Some(script) = image::shebang(&staged.file)? else {
+            break;
+        };
+        if depth == MAX_SCRIPT_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many script interpreters",
+            ));
         }
-        (cmd, None, Some(staged_dir))
-    };
+        let (interpreter, mut interpreter_file, option) = script.resolve(cwd, environment)?;
+        // Prepend the same arguments the kernel would inject for this interpreter.
+        args.splice(
+            ..0,
+            option
+                .into_iter()
+                .chain([staged.path.clone().into_os_string()]),
+        );
+        images.retain_script(staged.file);
+        staged = images.stage(&mut interpreter_file)?;
+        original = interpreter;
+    }
 
-    std_cmd
+    interpreter::validate_native(&staged.file)?;
+
+    let mut command = std::process::Command::new(&staged.path);
+    command.arg0(original);
+    command
         .args(args)
         .env_clear()
         .envs(environment.iter())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut command = Command::from(std_cmd);
+    let script_fds = images.script_fds();
+    // SAFETY: fchdir and fcntl are async-signal-safe. Prepared owns the descriptors
+    // until exec succeeds, including the cwd and all path-addressed script copies.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(cwd_fd) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            for &fd in &script_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut command = Command::from(command);
     command.kill_on_drop(true);
+    let (lease, scripts) = images.finish();
     Ok(Prepared {
         command,
-        lease: Lease {
-            _staged: staged_dir,
-            ..Lease::default()
-        },
-        until_spawn: vec![verified_file, verified_cwd]
+        lease,
+        until_spawn: vec![directory, staged.file]
             .into_iter()
-            .chain(_held_fd)
+            .chain(scripts)
             .collect(),
     })
-}
-
-fn verify_image(image: &mut File, expected: &str) -> io::Result<()> {
-    if super::hash(image)? != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "verified executable changed before exec",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

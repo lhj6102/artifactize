@@ -2,19 +2,19 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
     io,
     path::Path,
     sync::OnceLock,
 };
 
+pub(crate) mod credential_files;
 pub(crate) mod net;
 pub(crate) use artifactize_foundation::platform::{
     files::{open_no_follow, open_regular, path_from_text, path_text},
-    paths::canonical_target,
+    paths::{canonical_target, is_within, paths_equal},
     private::{
-        PRIVATE_DIRECTORY, PRIVATE_FILE, create_private_dir_all, is_private_dir, is_private_file,
-        private_options, restrict_file, sync_dir,
+        PRIVATE_DIRECTORY, PRIVATE_FILE, create_private_dir_all, create_private_file,
+        is_private_dir, is_private_file, private_options, remove_tree, sync_dir,
     },
 };
 
@@ -49,27 +49,6 @@ pub(crate) fn entry_missing(path: &Path) -> bool {
 pub(crate) fn label() -> &'static str {
     static LABEL: OnceLock<String> = OnceLock::new();
     LABEL.get_or_init(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH))
-}
-
-pub(crate) fn replace_open_file(
-    file: tempfile::NamedTempFile,
-    destination: &Path,
-) -> io::Result<()> {
-    let temporary = file.into_temp_path().keep().map_err(|error| error.error)?;
-    if let Err(error) = std::fs::rename(&temporary, destination) {
-        let _ = std::fs::remove_file(temporary);
-        return Err(error);
-    }
-    Ok(())
-}
-
-pub(crate) fn remove_regular(path: &Path) -> io::Result<()> {
-    let file: File = open_regular(path)?;
-    if !is_private_file(&file)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    drop(file);
-    std::fs::remove_file(path)
 }
 
 /// ECMA-48 control sequence bytes: after `ESC [`, parameter bytes, then intermediate bytes,

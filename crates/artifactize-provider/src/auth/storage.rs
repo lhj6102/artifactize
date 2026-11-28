@@ -1,6 +1,6 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
-    io::{Read, Write},
+    fs::{File, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -10,10 +10,7 @@ use crate::platform;
 
 /// Allow complete token envelopes while bounding memory for malformed credential
 /// files, consistently for application-owned storage and read-only Codex imports.
-pub(super) const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
-
-/// Short wait when another process is writing credentials under its file lock.
-const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+pub(crate) const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
 
 /// Where a profile keeps its provider credentials, separate from any caller's data store.
 #[derive(Clone)]
@@ -32,6 +29,7 @@ struct Snapshot {
 impl Location {
     /// A private provider directory beside a caller's profile namespace, never within it.
     pub fn beside(namespace: &Path) -> Result<Self, String> {
+        let namespace = platform::canonical_target(namespace).map_err(|error| error.to_string())?;
         let name = namespace
             .file_name()
             .ok_or("Provider storage requires a named directory.")?;
@@ -39,8 +37,7 @@ impl Location {
         name.push(".provider");
         let path = namespace.with_file_name(name);
         let path = platform::canonical_target(&path).map_err(|error| error.to_string())?;
-        let namespace = platform::canonical_target(namespace).map_err(|error| error.to_string())?;
-        if artifactize_foundation::platform::paths::is_within(&path, &namespace) {
+        if platform::is_within(&path, &namespace) {
             return Err("Provider storage cannot resolve into its profile namespace.".into());
         }
         Ok(Self {
@@ -88,8 +85,8 @@ impl Location {
 }
 
 /// This crate's directory of private, single-link files, replaced atomically.
-pub(super) struct Storage {
-    pub(super) directory: PathBuf,
+pub(crate) struct Storage {
+    pub(crate) directory: PathBuf,
     previous: Option<Snapshot>,
 }
 
@@ -131,23 +128,9 @@ impl Storage {
     /// Hold `<name>.lock` until the returned file drops, serializing credential
     /// refreshes across processes.
     pub async fn lock(&self, name: &str) -> Result<File, String> {
-        let file = platform::open_no_follow(
-            platform::private_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false),
-            &self.directory.join(format!("{name}.lock")),
-        )
-        .map_err(|e| e.to_string())?;
-        check_private_file(&file)?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY_INTERVAL).await,
-                Err(TryLockError::Error(error)) => return Err(error.to_string()),
-            }
-        }
+        platform::credential_files::lock(&self.directory.join(format!("{name}.lock")))
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
@@ -179,20 +162,14 @@ impl Storage {
     }
 
     pub fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(&self.directory).map_err(|e| e.to_string())?;
-        platform::restrict_file(file.as_file()).map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut file, value)
-            .map_err(|_| "Cannot encode credentials.".to_owned())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        platform::replace_open_file(file, &self.directory.join(name))
-            .map_err(|error| error.to_string())?;
+        platform::credential_files::replace(&self.directory, &self.directory.join(name), |file| {
+            serde_json::to_writer(file, value).map_err(|_| "Cannot encode credentials.".to_owned())
+        })?;
         self.sync()
     }
 
     pub fn remove(&self, name: &str) -> Result<(), String> {
-        match platform::remove_regular(&self.directory.join(name)) {
+        match platform::credential_files::remove(&self.directory.join(name)) {
             Ok(()) => self.sync(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.to_string()),

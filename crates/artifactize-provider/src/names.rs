@@ -84,7 +84,8 @@ impl std::str::FromStr for CustomBackendName {
                 "{name} is a built-in provider name and cannot be used as a custom HTTP backend."
             ));
         }
-        // Keep machine-local names portable and independent of display or path syntax.
+        // These are provider identifiers, not filesystem basenames. Keep their existing
+        // spelling independent of display and path syntax.
         const MAX_NAME_BYTES: usize = 64;
         if name.is_empty()
             || name.len() > MAX_NAME_BYTES
@@ -237,6 +238,7 @@ macro_rules! identity {
 }
 identity!(ModelId, |value: &str| !value.trim().is_empty());
 
+// Bound routing and delivery bookkeeping for an opaque provider-generated identifier.
 pub(crate) const ITEM_ID_BYTES: usize = 1024;
 const OAUTH_STATE_HEX_BYTES: usize = 32;
 // The Codex OAuth sign-in's CSRF `state` correlation value (`auth::codex`): generated as

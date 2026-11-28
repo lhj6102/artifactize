@@ -39,9 +39,7 @@ fn unpaired_windows_units_round_trip() {
 #[test]
 fn verbatim_spelling_reopens_the_exact_entry() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(fixture.path()).unwrap();
-    std::fs::write(root.join("literal."), b"verbatim").unwrap();
-    std::fs::write(root.join("literal"), b"ordinary").unwrap();
+    let root = crate::platform::tests::verbatim_entries(fixture.path());
     let verbatim = root.join("literal.");
     let rendered = native_path_text(&verbatim);
     assert!(rendered.starts_with(VERBATIM));

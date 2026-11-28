@@ -14,9 +14,24 @@ fn native_directory_iteration_continues_after_a_full_record_page() {
     }
     let handle = open_directory(directory.path()).unwrap();
     let mut entries = read_dir(&handle).unwrap();
-    let observed: Vec<_> = entries
-        .by_ref()
+    let first = entries
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let parallel: std::collections::BTreeSet<_> = read_dir(&handle)
+        .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(parallel, expected);
+    let observed: Vec<_> = std::iter::once(first)
+        .chain(
+            entries
+                .by_ref()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap()),
+        )
         .collect();
     assert_eq!(observed.len(), ENTRIES);
     assert_eq!(
@@ -37,7 +52,7 @@ fn trailing_directory_syntax_does_not_follow_the_final_link() {
     let real = root.path().join("real");
     let link = root.path().join("link");
     std::fs::create_dir(&real).unwrap();
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    crate::platform::tests::directory_link(&real, &link);
     for suffix in ["link", "link/", "link/./"] {
         let path = root.path().join(suffix);
         assert!(open_no_follow(std::fs::OpenOptions::new().read(true), &path).is_err());

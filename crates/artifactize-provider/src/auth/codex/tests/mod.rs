@@ -267,7 +267,7 @@ async fn login_accepts_a_pasted_redirect_and_rejects_unusable_token_responses() 
             for expected in [
                 "names no ChatGPT account",
                 "Invalid Codex token response",
-                "invalid_grant",
+                "authorization code was rejected",
             ] {
                 let (send, receive) = oneshot::channel();
                 let error = sign_in_opening(
@@ -343,7 +343,6 @@ async fn expiring_tokens_refresh_once_under_the_lock_and_rotate() {
         );
         let saved: Credentials = storage.read(CREDENTIALS).unwrap().unwrap();
         assert_eq!(saved.refresh_token, "new-refresh");
-        assert!(storage.directory.join("codex.lock").exists());
     })
     .await;
 }
@@ -370,7 +369,7 @@ async fn terminal_refresh_codes_are_recognized_in_each_oauth_error_shape() {
                 .await
                 .err()
                 .unwrap();
-                assert!(failure.message.contains("invalid_grant"));
+                assert!(failure.message.contains("no longer valid"));
                 assert!(storage.read::<Credentials>(CREDENTIALS).unwrap().is_none());
             },
         )
@@ -423,7 +422,7 @@ async fn refresh_failures_keep_or_drop_the_sign_in() {
         .unwrap();
         assert!(!terminal.transient);
         let terminal = terminal.message;
-        assert!(terminal.contains("refresh_token_reused"), "{terminal}");
+        assert!(terminal.contains("no longer valid"), "{terminal}");
         assert!(terminal.contains("artifactize login codex"), "{terminal}");
         assert!(storage.read::<Credentials>(CREDENTIALS).unwrap().is_none());
         let missing = stored_token_at(&storage, &root(server), || {

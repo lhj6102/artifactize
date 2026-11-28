@@ -197,7 +197,7 @@ pub async fn start(
 
 impl Running {
     async fn spawn(
-        command: tokio::process::Command,
+        command: platform::Command,
     ) -> io::Result<(
         tokio::process::ChildStdout,
         tokio::process::ChildStdin,

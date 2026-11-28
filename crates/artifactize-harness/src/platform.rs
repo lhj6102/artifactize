@@ -9,10 +9,10 @@ use std::{
     process::Stdio,
 };
 
+pub use artifactize_foundation::platform::process::ResolvedCommand as Command;
 pub(crate) use artifactize_foundation::platform::process::{
     Child, ProcessOutcome, spawn_now, spawn_windowless, terminate,
 };
-use tokio::process::Command;
 
 pub type Environment = BTreeMap<OsString, OsString>;
 
@@ -77,9 +77,8 @@ pub fn command(
                 .rev()
                 .find_map(|(key, value)| same_name(key, OsStr::new(name)).then(|| value.clone()))
         })?;
-    let mut child = Command::new(path);
+    let mut child = artifactize_foundation::platform::process::resolved_command(&path, args)?;
     child
-        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(environment)

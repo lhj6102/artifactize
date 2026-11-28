@@ -83,12 +83,16 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Whether only the current user can use a directory; see `is_owner_only`.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
-    let directory = super::super::files::open_no_follow(
+    let directory = match super::super::files::open_no_follow(
         OpenOptions::new()
             .access_mode(READ_CONTROL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
         path,
-    )?;
+    ) {
+        Ok(file) => file,
+        Err(error) if super::super::files::is_link_refusal(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     Ok(directory.metadata()?.is_dir() && owner_only_handle(directory.as_raw_handle())?)
 }
 

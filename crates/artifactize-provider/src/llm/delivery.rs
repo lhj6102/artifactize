@@ -15,7 +15,7 @@ use rig_core::{
 };
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -100,7 +100,6 @@ struct Buffer {
     scrubbers: BTreeMap<(DeliveryKind, Block), StreamRedactor>,
     pending: BTreeMap<(DeliveryKind, Block), Pending>,
     summaries: BTreeMap<Block, Summary>,
-    ended_summaries: BTreeSet<usize>,
     live_text: Option<Block>,
     live_summary: Option<Block>,
     dropped: bool,
@@ -327,67 +326,60 @@ impl Sink {
         }
         self.push(DeliveryKind::Summary, block, &text);
     }
-    fn final_summary(&self, part: usize, content: &AssistantContent, inventory: &Inventory) {
-        let AssistantContent::Reasoning(sealed) = content else {
-            return;
-        };
-        let Some(reasoning) = sealed.open(sealed.issuer()) else {
-            return;
-        };
-        let mut summaries = reasoning
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ReasoningContent::Summary(text) => Some(text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        inventory.scrub_joined(&mut summaries.iter_mut().collect::<Vec<_>>());
-        for (index, text) in summaries.into_iter().enumerate() {
-            // Prefer recorded item identity+summary index. Equality is a safe fallback for
-            // providers omitting item identity; never join a summary to "the latest" block.
-            let block = {
-                let buffer = self.0.lock().unwrap();
-                buffer
+    fn final_summaries(&self, choice: &[AssistantContent], inventory: &Inventory) {
+        let mut entries = Vec::new();
+        for (part, content) in choice.iter().enumerate() {
+            let AssistantContent::Reasoning(sealed) = content else {
+                continue;
+            };
+            let Some(reasoning) = sealed.open(sealed.issuer()) else {
+                continue;
+            };
+            for (index, text) in reasoning
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ReasoningContent::Summary(text) => Some(text),
+                    _ => None,
+                })
+                .enumerate()
+            {
+                // Match the recorded item identity or the exact original text, before scrubbing.
+                let block = self
+                    .0
+                    .lock()
+                    .unwrap()
                     .summaries
                     .iter()
                     .find(|(_, entry)| {
                         entry.index == index
                             && (reasoning.id.as_ref().is_some_and(|id| {
                                 entry.item.as_ref().is_some_and(|item| item == id)
-                            }) || entry.text == text)
+                            }) || entry.text == *text)
                     })
                     .map(|(block, _)| block.clone())
-            };
-            self.complete(
-                DeliveryKind::Summary,
-                block.unwrap_or_else(|| Block::summary(&format!("final-{part}"), index)),
-                text,
-            );
+                    .unwrap_or_else(|| Block::summary(&format!("final-{part}"), index));
+                entries.push((block, text.clone()));
+            }
+        }
+        // A model can spread a credential across reasoning items as well as their parts.
+        // Complete the logical summary stream only after all items are available together.
+        inventory.scrub_joined(&mut entries.iter_mut().map(|(_, text)| text).collect::<Vec<_>>());
+        for (block, text) in entries {
+            self.complete(DeliveryKind::Summary, block, text);
         }
     }
-    pub(super) fn normalized(
-        &self,
-        item: &Item<StreamEvent>,
-        inventory: impl FnOnce() -> Inventory,
-    ) {
-        match item {
-            Item::Event(StreamEvent::Text { part, text }) => {
-                self.push(DeliveryKind::Text, Block::text(part.index()), text);
-                #[cfg(test)]
-                super::tests::delivery::text_buffered(text);
-            }
-            Item::Event(StreamEvent::End { part, content })
-                if matches!(content, AssistantContent::Reasoning(_)) =>
-            {
-                self.final_summary(part.index(), content, &inventory());
-                self.0.lock().unwrap().ended_summaries.insert(part.index());
-            }
-            // Reasoning deltas conflate raw thought and public summaries in rig 0.43.
-            // Only the wire allowlist and typed Summary finalization are displayable.
-            _ => {}
+
+    pub(super) fn normalized(&self, item: &Item<StreamEvent>) {
+        // Reasoning deltas conflate raw thought and public summaries in rig 0.43.
+        // Only the wire allowlist and joined typed Summary finalization are displayable.
+        if let Item::Event(StreamEvent::Text { part, text }) = item {
+            self.push(DeliveryKind::Text, Block::text(part.index()), text);
+            #[cfg(test)]
+            super::tests::delivery::text_buffered(text);
         }
     }
+
     pub(super) fn final_response(&self, choice: &[AssistantContent], inventory: &Inventory) {
         let mut text = choice
             .iter()
@@ -402,20 +394,12 @@ impl Sink {
                 .filter_map(Option::as_mut)
                 .collect::<Vec<_>>(),
         );
-        for (index, (content, text)) in choice.iter().zip(text).enumerate() {
-            match (content, text) {
-                (AssistantContent::Text(_), Some(text)) => {
-                    self.complete(DeliveryKind::Text, Block::text(index), text);
-                }
-                (AssistantContent::Reasoning(_), _) => {
-                    let ended = self.0.lock().unwrap().ended_summaries.contains(&index);
-                    if !ended {
-                        self.final_summary(index, content, inventory);
-                    }
-                }
-                _ => {}
+        for (index, text) in text.into_iter().enumerate() {
+            if let Some(text) = text {
+                self.complete(DeliveryKind::Text, Block::text(index), text);
             }
         }
+        self.final_summaries(choice, inventory);
     }
 }
 

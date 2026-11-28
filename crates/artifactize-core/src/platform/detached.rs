@@ -2,7 +2,8 @@
 
 use std::io;
 
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use artifactize_foundation::platform::process::ResolvedCommand as Command;
+use tokio::process::{Child, ChildStderr, ChildStdout};
 
 use super::{ProcessOutcome, os};
 

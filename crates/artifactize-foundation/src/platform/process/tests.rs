@@ -3,11 +3,11 @@ use std::{io, process::Stdio};
 use super::*;
 
 #[test]
+#[ignore = "launched only by the admission fixture"]
 fn write_marker() {
-    let Some(path) = std::env::var_os("FOUNDATION_GATE_TEST_MARKER") else {
-        return;
-    };
-    std::fs::write(path, "executed").unwrap();
+    let marker = std::fs::File::create_new("marker").unwrap();
+    use std::io::Write;
+    writeln!(&marker, "executed").unwrap();
 }
 
 #[tokio::test]
@@ -15,18 +15,25 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("marker");
     let command = || {
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let mut command = resolved_command(
+            &std::env::current_exe().unwrap(),
+            [
+                "--ignored",
+                "--exact",
+                "platform::process::tests::write_marker",
+            ],
+        )
+        .unwrap();
         command
             .env_clear()
-            .env("FOUNDATION_GATE_TEST_MARKER", &marker)
-            .args(["--exact", "platform::process::tests::write_marker"])
+            .current_dir(root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         command
     };
 
-    let (gate, spawning) = spawn_gated(command()).unwrap();
+    let (gate, spawning) = spawn_resolved_gated(command()).unwrap();
     let gate = gate.identify().await.unwrap();
     let pid = gate.pid();
     assert!(process_start_time(pid).is_ok());
@@ -39,7 +46,7 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
     );
     assert!(!marker.exists());
 
-    let (gate, spawning) = spawn_gated(command()).unwrap();
+    let (gate, spawning) = spawn_resolved_gated(command()).unwrap();
     gate.identify().await.unwrap().admit().unwrap();
     assert!(
         spawning
@@ -51,5 +58,5 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
             .unwrap()
             .success()
     );
-    assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed\n");
 }
