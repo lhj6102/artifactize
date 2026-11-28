@@ -11,7 +11,7 @@ use artifactize_core::{
     runtime::Verdict,
     types::{RequestStatus, RunId, RunStatus},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{fs, time::Duration};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -300,20 +300,29 @@ async fn verify_admits_the_same_selection_from_cli_mcp_and_library() {
     )
     .await
     .unwrap();
-    let submitted = |surface, reply: &Value| -> RunId {
-        assert!(
-            matches!(reply["state"].as_str(), Some("preparing" | "running")),
-            "LIB-ONE-RESULT: {surface} returns a live Run before the eval can finish: {reply}"
-        );
-        reply["run"].as_str().unwrap().parse().unwrap()
-    };
-    let direct_reply = serde_json::to_value(direct).unwrap();
+    // The ordinary MCP submission returns only a reference. Compare the Run each
+    // reference names while the selected eval is held, rather than timing-sensitive states
+    // captured during the three submissions.
     let admissions = [
-        ("CLI", context_for(&project.state), &cli),
-        ("MCP", context_for(&mcp_state), &mcp),
-        ("library", direct_context, &direct_reply),
-    ]
-    .map(|(surface, context, reply)| (surface, context, submitted(surface, reply)));
+        (
+            "CLI",
+            context_for(&project.state),
+            cli["run"].as_str().unwrap().parse().unwrap(),
+        ),
+        (
+            "MCP",
+            context_for(&mcp_state),
+            mcp["run"].as_str().unwrap().parse().unwrap(),
+        ),
+        ("library", direct_context, direct.run),
+    ];
+    for (surface, context, id) in &admissions {
+        let admitted = runs::status(context, id).await.unwrap();
+        assert!(
+            !admitted.state.is_terminal(),
+            "LIB-ONE-RESULT: {surface} returns a reference to a live Run before its eval can finish"
+        );
+    }
 
     project.release();
     for (surface, context, id) in admissions {
