@@ -1,4 +1,4 @@
-//! Verify's backend selection and compatibility records; HTTP transport lives in provider.
+//! Adapt Verify credential locations and session records to the harness and HTTP transport.
 
 pub mod claude_agent;
 pub(crate) mod delivery;
@@ -56,7 +56,7 @@ pub(crate) fn validate_eval_backend(
     backend: &Backend,
     state: Option<&Path>,
     repo: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     backend.admit(|name| {
         let listed = crate::auth::providers::list(state, repo)?;
         Ok(listed.custom.contains_key(name.as_str()))

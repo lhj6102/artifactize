@@ -364,6 +364,7 @@ fn an_alias_reaches_its_provider_and_an_unknown_name_is_an_authentication_error(
     let mut command = project.command(&["verify", "--wait", "--all"]);
     with_openai(&mut command);
     let unknown = project.verify(&mut command, 2);
+    assert_eq!(unknown["executionsStarted"], 0, "{unknown}");
     assert_eq!(
         unknown["requests"][0]["errorCode"], "AUTHENTICATION",
         "{unknown}"
@@ -379,7 +380,7 @@ fn an_alias_reaches_its_provider_and_an_unknown_name_is_an_authentication_error(
         support::os::run(&mut project.command(&["provider", "add", "work", "--alias", "openai"])),
         0,
     );
-    let mut command = project.command(&["verify", "--wait", "--all", "--force"]);
+    let mut command = project.command(&["verify", "--wait", "--all"]);
     with_openai(&mut command);
     let run = project.verify(&mut command, 0);
     assert_eq!(run["requests"][0]["status"], "GREEN", "{run}");
@@ -400,4 +401,10 @@ fn an_alias_reaches_its_provider_and_an_unknown_name_is_an_authentication_error(
         0,
     );
     assert_eq!(list["custom"], json!({}));
+
+    // Unregistering a provider blocks new executions, not reuse of an accepted review.
+    let reused = project.verify(&mut project.command(&["verify", "--wait", "--all"]), 0);
+    assert_eq!(reused["summary"]["reused"]["agent"], 1, "{reused}");
+    assert_eq!(reused["executionsStarted"], 0, "{reused}");
+    assert_eq!(provider.requests().len(), 1);
 }

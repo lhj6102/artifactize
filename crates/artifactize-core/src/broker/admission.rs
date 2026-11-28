@@ -227,7 +227,15 @@ impl<'a> Scheduler<'a, '_> {
                 }
                 _ => None,
             };
-            if let Some(error) = eval_backend_err
+            // An unregistered HTTP name used to fail at client setup. Preserve its public
+            // authentication error and permit reuse, but never claim a new execution for it.
+            let (unregistered, invalid_backend) = match eval_backend_err {
+                Some(error) if error.code == crate::agent::error::Code::Authentication => {
+                    (Some(error.message), None)
+                }
+                error => (None, error.map(|error| error.message)),
+            };
+            if let Some(error) = invalid_backend
                 .or_else(|| cache::validate_file_inputs(&self.config, declared).err())
             {
                 admissions[index] = Admission::Idle;
@@ -291,6 +299,8 @@ impl<'a> Scheduler<'a, '_> {
                         .run
                         .max_executions
                         .is_none_or(|limit| self.run.executions_started < limit));
+            let unregistered = unregistered.filter(|_| allow_start);
+            let allow_start = allow_start && unregistered.is_none();
             // An Agent review of a backend with a machine-wide limit (limits.json) also
             // needs one of its slots. The claim is probed first, so a request that would
             // reuse or join takes no slot; one that would start waits for a slot without
@@ -436,18 +446,27 @@ impl<'a> Scheduler<'a, '_> {
                     }
                     continue;
                 }
-                Claim::BudgetExhausted if let Some(cause) = backend_stopped => {
+                Claim::BudgetExhausted if backend_stopped.is_some() || unregistered.is_some() => {
+                    use crate::types::FailureCode;
                     admissions[index] = Admission::Idle;
                     // A request waiting for a slot stops waiting.
                     request.blocked_reason = None;
-                    request.state = crate::store::RequestState::failed(
-                        format!(
-                            "Not started: this Run stopped admitting {} reviews after {} in {}: {}",
-                            cause.backend, cause.error_code, cause.eval_id, cause.error
-                        ),
-                        Some(crate::types::FailureCode::BackendStopped),
-                        now(),
-                    );
+                    let (error, code) = if let Some(cause) = backend_stopped {
+                        (
+                            format!(
+                                "Not started: this Run stopped admitting {} reviews after {} in {}: {}",
+                                cause.backend, cause.error_code, cause.eval_id, cause.error
+                            ),
+                            FailureCode::BackendStopped,
+                        )
+                    } else {
+                        (
+                            unregistered.expect("an unregistered backend could not start"),
+                            FailureCode::Authentication,
+                        )
+                    };
+                    request.state = crate::store::RequestState::failed(error, Some(code), now());
+                    stops.record(request);
                     self.receipts.save_request(request).await?;
                     evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
                     evaluation =

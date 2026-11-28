@@ -25,6 +25,7 @@ fn portable_custom_names_require_an_http_registration_when_admitted() {
     assert!(
         name.admit(|_| Ok(false))
             .unwrap_err()
+            .message
             .contains("No provider named my-endpoint")
     );
 }

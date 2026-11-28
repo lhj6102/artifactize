@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Code, Failure};
+
 impl From<HttpProvider> for Provider {
     fn from(provider: HttpProvider) -> Self {
         match provider {
@@ -146,10 +148,10 @@ impl Backend {
     pub fn admit(
         &self,
         registered: impl FnOnce(&CustomBackendName) -> Result<bool, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         match self.selection()? {
             Selection::Http(DirectBackend::Custom { name }) if !registered(&name)? => {
-                Err(self.not_registered())
+                Err(Failure::new(Code::Authentication, self.not_registered()))
             }
             _ => Ok(()),
         }
