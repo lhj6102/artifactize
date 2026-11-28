@@ -193,8 +193,29 @@ pub fn verified_path(_file: &File, root: &Path, names: &[&OsStr]) -> io::Result<
     Ok(path)
 }
 
-/// Other callers use this volume hint only where the host exposes a case-policy query.
-#[cfg(not(target_os = "macos"))]
+/// Test per-directory case folding on Linux's native filesystems and stay conservative on
+/// mounts whose policy is not known (e.g. a network or userspace filesystem).
+#[cfg(target_os = "linux")]
+pub fn case_sensitive(directory: &File) -> io::Result<bool> {
+    let volume = rustix::fs::fstatfs(directory)?;
+    Ok(match volume.f_type as u64 {
+        kind if kind == libc::EXT4_SUPER_MAGIC as u64 || kind == libc::F2FS_SUPER_MAGIC as u64 => {
+            // Linux FS_CASEFOLD_FL. Old filesystems sharing ext4's magic may not report flags.
+            const CASEFOLD: u32 = 0x4000_0000;
+            rustix::fs::ioctl_getflags(directory).is_ok_and(|flags| flags.bits() & CASEFOLD == 0)
+        }
+        kind => [
+            libc::TMPFS_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+        ]
+        .iter()
+        .any(|magic| kind == *magic as u64),
+    })
+}
+
+/// No portable Unix API can prove that a mount doesn't alias case variants.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn case_sensitive(_directory: &File) -> io::Result<bool> {
-    Ok(true)
+    Ok(false)
 }

@@ -52,3 +52,16 @@ fn verbatim_spelling_reopens_the_exact_entry() {
     );
     assert_eq!(std::fs::read(root.join("literal")).unwrap(), b"ordinary");
 }
+
+// Only a Windows verbatim path can carry native extended path syntax.
+#[cfg(windows)]
+#[test]
+fn verbatim_trailing_separator_survives_path_text() {
+    let path = Path::new(r"\\?\C:\fixture\file.txt\");
+    let rendered = native_path_text(path);
+    assert!(!rendered.contains('\\'));
+    assert_eq!(
+        path_from_text(&rendered).unwrap().as_os_str(),
+        path.as_os_str()
+    );
+}

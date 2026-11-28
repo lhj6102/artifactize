@@ -46,10 +46,6 @@ pub fn link_target(path: &std::path::Path) -> std::io::Result<std::path::PathBuf
     std::fs::read_link(path)
 }
 
-/// Whether a name can reach an entry spelled differently, as case-insensitive Windows and
-/// macOS volumes allow; path-returning interfaces then also check the exact spelling.
-pub const ALIASED_NAMES: bool = cfg!(any(windows, target_os = "macos"));
-
 /// The type of a directory entry, read without following it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {

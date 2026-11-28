@@ -12,8 +12,8 @@ const SEARCH_PATH: &str = "PATH";
 /// The Windows variable listing the extensions an extensionless name is tried with.
 const EXTENSIONS: &str = "PATHEXT";
 
-/// Resolve using the environment that the child will receive, not the caller's PATH:
-/// `variable` reads one variable of that environment.
+/// Resolve using the environment that the child will receive, not the caller's PATH.
+/// `variable` may be a case-sensitive lookup into a stored environment snapshot.
 pub fn resolve_with(
     program: &Path,
     cwd: &Path,
@@ -22,9 +22,38 @@ pub fn resolve_with(
     resolve_from(
         program,
         cwd,
-        variable(SEARCH_PATH).as_deref(),
-        variable(EXTENSIONS).as_deref(),
+        lookup_variable(&variable, SEARCH_PATH).as_deref(),
+        extensions(&variable).as_deref(),
     )
+}
+
+#[cfg(unix)]
+fn lookup_variable(variable: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
+    variable(name)
+}
+
+#[cfg(windows)]
+fn lookup_variable(variable: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
+    // Our only lookup keys are the short, ASCII-alphabetic PATH and PATHEXT. Try their
+    // spellings in reverse map order, so the last entry wins just as in Command::envs.
+    // A native environment lookup succeeds on the first spelling whenever set.
+    let mut spelling = name.as_bytes().to_owned();
+    (0..(1 << name.len())).rev().find_map(|variant| {
+        for (bit, byte) in spelling.iter_mut().rev().enumerate() {
+            *byte = if variant & (1 << bit) == 0 {
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            };
+        }
+        variable(std::str::from_utf8(&spelling).expect("ASCII environment key"))
+    })
+}
+
+fn extensions(variable: &impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    USES_PATHEXT
+        .then(|| lookup_variable(variable, EXTENSIONS))
+        .flatten()
 }
 
 fn resolve_from(
@@ -54,15 +83,22 @@ fn lookup_paths(
     pathext: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let candidates = candidates_from(program, pathext);
-    if program.is_absolute() || program.components().count() > 1 {
+    if program.has_root()
+        || program.components().count() > 1
+        || matches!(
+            program.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
         return candidates
             .into_iter()
-            .map(|candidate| cwd.join(candidate))
+            .filter_map(|candidate| anchor(cwd, &candidate))
             .collect();
     }
-    env::split_paths(path.unwrap_or_default())
+    path.into_iter()
+        .flat_map(env::split_paths)
+        .filter_map(|directory| anchor(cwd, &directory))
         .flat_map(|directory| {
-            let directory = cwd.join(directory);
             candidates
                 .iter()
                 .map(move |candidate| directory.join(candidate))
@@ -70,11 +106,40 @@ fn lookup_paths(
         .collect()
 }
 
-/// Candidate paths in lookup order, for the environment `variable` reads. Scoped callers
-/// validate each candidate inside their own access boundary before allowing it to reach a
-/// process launcher.
+#[cfg(unix)]
+fn anchor(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    Some(cwd.join(path))
+}
+
+#[cfg(windows)]
+fn anchor(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next()
+        && !path.is_absolute()
+    {
+        // Resolve C:tool against the *child's* directory on C:, never the parent's
+        // implicit per-drive working directory. No base was given for other drives.
+        let drive = |prefix| match prefix {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
+            _ => None,
+        };
+        let Some(Component::Prefix(base)) = cwd.components().next() else {
+            return None;
+        };
+        return (cwd.is_absolute()
+            && drive(prefix.kind()).is_some()
+            && drive(prefix.kind()) == drive(base.kind()))
+        .then(|| cwd.join(components.as_path()));
+    }
+    Some(cwd.join(path))
+}
+
+/// Candidate paths in lookup order. A scoped caller validates candidates inside its own
+/// access boundary before allowing them to reach a process launcher.
 pub fn candidates(program: &Path, variable: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-    candidates_from(program, variable(EXTENSIONS).as_deref())
+    candidates_from(program, extensions(&variable).as_deref())
 }
 
 fn candidates_from(program: &Path, pathext: Option<&OsStr>) -> Vec<PathBuf> {

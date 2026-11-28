@@ -80,6 +80,15 @@ pub fn private_options() -> OpenOptions {
     options
 }
 
+/// Create a new owner-only read/write file, including in a shared directory.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    private_options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 /// Make an open file 0600.
 pub fn restrict_file(file: &File) -> io::Result<()> {
     file.set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))

@@ -91,9 +91,9 @@ impl Launch<'_> {
             lease,
             until_spawn,
         } = os::prepare(self)?;
-        let child = spawn(command).await?;
+        let child = spawn(command).await;
         drop(until_spawn);
-        Ok((child, lease))
+        Ok((child?, lease))
     }
 }
 
