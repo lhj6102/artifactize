@@ -143,24 +143,6 @@ pub fn duration(elapsed: time::Duration) -> String {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn typed_durations_keep_the_display_units_and_clamp_clock_skew() {
-    for (elapsed, expected) in [
-        (time::Duration::seconds(-1), "0s"),
-        (time::Duration::ZERO, "0s"),
-        (time::Duration::milliseconds(59_999), "59s"),
-        (time::Duration::minutes(1), "1m 00s"),
-        (time::Duration::seconds(125), "2m 05s"),
-        (time::Duration::hours(1), "1h 00m"),
-        (time::Duration::minutes(61), "1h 01m"),
-        (time::Duration::days(1), "1d 0h"),
-        (time::Duration::hours(25), "1d 1h"),
-    ] {
-        assert_eq!(duration(elapsed), expected);
-    }
-}
-
 /// The tokens a Request's saved attempts spent, `None` for none. The counts are
 /// read from the state, so a sum past `u64::MAX` saturates instead of panicking.
 pub(crate) fn attempt_tokens(attempts: &[crate::llm::Attempt]) -> Option<u64> {
@@ -169,21 +151,6 @@ pub(crate) fn attempt_tokens(attempts: &[crate::llm::Attempt]) -> Option<u64> {
         .filter_map(|attempt| attempt.usage.get("totalTokens"))
         .fold(0u64, |total, tokens| total.saturating_add(*tokens));
     (tokens > 0).then_some(tokens)
-}
-
-#[test]
-fn attempt_tokens_saturate_on_saved_counts() {
-    let attempt = |tokens: u64| -> crate::llm::Attempt {
-        serde_json::from_value(serde_json::json!({ "usage": { "totalTokens": tokens } }))
-            .expect("a saved attempt")
-    };
-    assert_eq!(attempt_tokens(&[]), None);
-    assert_eq!(attempt_tokens(&[attempt(0)]), None);
-    assert_eq!(attempt_tokens(&[attempt(14), attempt(8)]), Some(22));
-    assert_eq!(
-        attempt_tokens(&[attempt(u64::MAX), attempt(1)]),
-        Some(u64::MAX)
-    );
 }
 
 /// Saved RFC 3339 times; an open end is measured to `now`.
@@ -657,8 +624,7 @@ fn counter_pairs(counters: &std::collections::BTreeMap<String, u64>) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn derivation_count(run: &RunView, requests: &[RequestView]) -> usize {
-    states::States::new(&Saved { run, requests })
-        .derivations
-        .get()
-}
+#[path = "model/tests/support.rs"]
+mod support;
+#[cfg(any(test, feature = "test-support"))]
+pub use support::derivation_count;

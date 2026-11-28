@@ -307,76 +307,22 @@ pub(crate) fn serialize_paths<S: serde::Serializer>(
 }
 
 #[cfg(test)]
+#[path = "platform/tests/process.rs"]
 mod process_tests;
 #[cfg(test)]
 pub(crate) use process_tests::pipe_grace_armed;
 
 #[cfg(test)]
-mod program_tests {
-    #[test]
-    fn a_declared_program_is_written_with_forward_slashes() {
-        assert_eq!(super::program_text("pnpm"), "pnpm");
-        assert_eq!(super::program_text("tools/run.sh"), "tools/run.sh");
-        // Windows interprets backslashes as separators; Unix permits them in filenames.
-        #[cfg(windows)]
-        assert_eq!(super::program_text(r"tools\run.cmd"), "tools/run.cmd");
-    }
-}
+#[path = "platform/tests/program.rs"]
+mod program_tests;
 
 #[cfg(test)]
-mod private_directory_tests {
-    use super::*;
-
-    #[test]
-    fn kept_temporary_directory_transfers_cleanup_responsibility() {
-        let parent = crate::test_os::tempdir();
-        let directory = private_tempdir_in("kept-", parent.path()).unwrap();
-        let path = directory.keep();
-        assert!(path.is_dir());
-        assert!(is_private_dir(&path).unwrap());
-        remove_tree(&path).unwrap();
-        assert!(!path.exists());
-    }
-}
+#[path = "platform/tests/private_directory.rs"]
+mod private_directory_tests;
 
 #[cfg(test)]
-mod state_directory_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn state_home_precedence_and_empty_values() {
-        let artifactize = PathBuf::from("custom/state");
-        let state = PathBuf::from("state");
-        let home = PathBuf::from("reviewer");
-        assert_eq!(
-            resolve_state_directory(
-                Some(artifactize.clone()),
-                Some(state.clone()),
-                Some(home.clone())
-            ),
-            Some(artifactize)
-        );
-        assert_eq!(
-            resolve_state_directory(None, Some(state.clone()), Some(home.clone())),
-            Some(state.join("artifactize"))
-        );
-        assert_eq!(
-            resolve_state_directory(None, None, Some(home.clone())),
-            Some(home.join(".local/state/artifactize"))
-        );
-        let empty = Some(PathBuf::new());
-        assert_eq!(
-            resolve_state_directory(empty.clone(), empty.clone(), Some(home.clone())),
-            Some(home.join(".local/state/artifactize"))
-        );
-        assert_eq!(
-            resolve_state_directory(empty.clone(), empty.clone(), empty),
-            None
-        );
-        assert_eq!(resolve_state_directory(None, None, None), None);
-    }
-}
+#[path = "platform/tests/state_directory.rs"]
+mod state_directory_tests;
 
 mod console;
 pub use console::pause_after_help;
@@ -414,35 +360,5 @@ pub(crate) fn marker_metadata(path: &std::path::Path) -> std::io::Result<std::fs
 }
 
 #[cfg(test)]
-mod stop_tests {
-    use super::*;
-    use std::{path::PathBuf, time::Duration};
-
-    const READY: &str = "ARTIFACTIZE_TEST_STOP_PROBE_READY";
-    const WATCHDOG: Duration = Duration::from_secs(15);
-
-    #[tokio::test]
-    async fn a_terminal_interrupt_completes_stop_requested() {
-        let root = crate::test_os::tempdir();
-        let ready = root.path().join("ready");
-        let mut child = crate::test_os::test_command(
-            "platform::stop_tests::terminal_interrupt_probe",
-            &[(READY, ready.clone().into_os_string())],
-        );
-        crate::test_os::new_group(&mut child);
-        let mut child = crate::test_os::spawn_test(&mut tokio::process::Command::from(child));
-        crate::test_os::wait_until(WATCHDOG, || ready.is_file());
-        crate::test_os::interrupt(child.id());
-        assert!(child.wait().await.success());
-    }
-
-    #[tokio::test]
-    async fn terminal_interrupt_probe() {
-        let Some(ready) = crate::test_os::environment_variable(READY) else {
-            return;
-        };
-        let stop = stop_requested().unwrap();
-        std::fs::write(PathBuf::from(ready), "subscribed").unwrap();
-        stop.await;
-    }
-}
+#[path = "platform/tests/stop.rs"]
+mod stop_tests;

@@ -58,7 +58,7 @@ pub async fn save_custom(
 ) -> Result<(), String> {
     let name: CustomBackendName = name.as_str().parse().map_err(|error| {
         if name.is_reserved_custom() {
-            format!("{name} is a built-in provider; give the custom provider another name.")
+            format!("{name} is reserved; give the custom provider another name.")
         } else {
             error
         }

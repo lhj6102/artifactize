@@ -5,7 +5,7 @@ use rig_core::{
     providers::{anthropic::AnthropicConfig, openai::OpenAIConfig},
     test_utils::{MockHttpResponse, SequencedHttpClient},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
@@ -18,6 +18,27 @@ use rig_core::message::AssistantContent;
 
 mod follow_up;
 mod tool_sessions;
+
+async fn review(
+    client: &Client,
+    config: &RepoConfig,
+    eval: &Eval,
+    output: &Path,
+    recorder: &mut Recorder,
+    cancellation: CancellationToken,
+    tools: &crate::tools::sessions::Sessions,
+) -> Review {
+    run_review(
+        ReviewBackend::Http(client),
+        config,
+        eval,
+        output,
+        recorder,
+        cancellation,
+        tools,
+    )
+    .await
+}
 
 const SESSION: &str = "0f4c2a9e-review-session";
 

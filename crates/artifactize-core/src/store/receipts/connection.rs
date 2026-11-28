@@ -79,117 +79,15 @@ pub struct Receipts {
     pub(in crate::store) connection: NotifyingConnection,
 }
 
-/// A test writer closes its SQLite worker before the caller's temporary state is removed.
 #[cfg(any(test, feature = "test-support"))]
-pub struct OwnedReceipts(Receipts);
-
+#[path = "connection/tests/owned.rs"]
+mod owned;
 #[cfg(any(test, feature = "test-support"))]
-impl OwnedReceipts {
-    pub async fn open(state: &Path, repo: &Path) -> Result<Self, String> {
-        Receipts::open(state, repo).await.map(Self)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl std::ops::Deref for OwnedReceipts {
-    type Target = Receipts;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for OwnedReceipts {
-    fn drop(&mut self) {
-        let connection = self.0.connection.inner.clone();
-        // Drop can run on a current-thread Tokio test runtime, including during unwinding.
-        // A separate joined thread avoids nesting runtimes or detaching SQLite teardown.
-        let closed = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("create the test writer's teardown runtime")
-                .block_on(connection.close())
-        })
-        .join();
-        if !std::thread::panicking() {
-            closed
-                .expect("join the test writer's teardown")
-                .expect("close the test writer's SQLite connection");
-        }
-    }
-}
+pub use owned::OwnedReceipts;
 
 #[cfg(test)]
-mod ownership_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn failed_writer_initialization_releases_sqlite_before_returning_the_schema_error() {
-        let root = crate::test_os::tempdir();
-        let state = root.path().join("state");
-        let repo = root.path().join("repo");
-        std::fs::create_dir(&state).unwrap();
-        std::fs::create_dir(&repo).unwrap();
-        let database = state.join(DATABASE);
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        connection
-            .execute_batch("CREATE TABLE unrelated(value TEXT)")
-            .unwrap();
-        drop(connection);
-        let error = match OwnedReceipts::open(&state, &repo).await {
-            Ok(_) => panic!("an unversioned nonempty database is not our schema"),
-            Err(error) => error,
-        };
-        assert!(
-            error.contains("Unsupported state schema version: 0."),
-            "{error}"
-        );
-        assert!(crate::test_os::database_released(&database).unwrap());
-        root.close().unwrap();
-    }
-
-    #[tokio::test]
-    async fn explicit_writer_close_releases_sqlite_before_return_and_closes_clones() {
-        let root = crate::test_os::tempdir();
-        let state = root.path().join("state");
-        let repo = root.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let writer = OwnedReceipts::open(&state, &repo).await.unwrap();
-        let retained = Receipts::clone(&writer);
-        let database = state.join(DATABASE);
-        assert!(!crate::test_os::database_released(&database).unwrap());
-        Receipts::clone(&writer).close().await.unwrap();
-        assert!(crate::test_os::database_released(&database).unwrap());
-        assert_eq!(retained.state_id().await.unwrap_err(), "ConnectionClosed");
-        root.close().unwrap();
-    }
-
-    #[tokio::test]
-    async fn owned_writer_closes_before_temp_state_removal_on_success_and_unwind() {
-        for unwind in [false, true] {
-            let root = crate::test_os::tempdir();
-            let state = root.path().join("state");
-            let repo = root.path().join("repo");
-            std::fs::create_dir(&repo).unwrap();
-            let writer = OwnedReceipts::open(&state, &repo).await.unwrap();
-            assert!(writer.state_id().await.is_ok());
-            // Even another writer handle cannot retain the worker after fixture teardown.
-            let retained = Receipts::clone(&writer);
-            if unwind {
-                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _writer = writer;
-                    panic!("fixture assertion failure");
-                }));
-                assert!(failed.is_err());
-            } else {
-                drop(writer);
-            }
-            let error = retained.state_id().await.unwrap_err();
-            assert_eq!(error, "ConnectionClosed");
-            root.close().unwrap();
-        }
-    }
-}
+#[path = "connection/tests/ownership.rs"]
+mod ownership_tests;
 
 /// Notify at the DB-worker completion boundary, even if the awaiting caller was cancelled.
 /// total_changes is conservative (rolled-back changes can invalidate harmlessly). Only a

@@ -159,34 +159,8 @@ pub(crate) fn retry_transient_access<T>(
 }
 
 #[cfg(test)]
-mod retry_tests {
-    use std::{cell::Cell, io};
-
-    #[test]
-    fn file_probe_returns_success_and_permanent_errors_without_backoff() {
-        let calls = Cell::new(0);
-        let result = super::retry_transient_access(
-            || {
-                calls.set(calls.get() + 1);
-                Ok(7)
-            },
-            || panic!("successful probes need no backoff"),
-        );
-        assert_eq!(result.unwrap(), 7);
-        assert_eq!(calls.get(), 1);
-
-        let calls = Cell::new(0);
-        let result = super::retry_transient_access(
-            || {
-                calls.set(calls.get() + 1);
-                Err::<(), _>(io::Error::other("permanent probe failure"))
-            },
-            || panic!("permanent errors cannot be retried"),
-        );
-        assert_eq!(result.unwrap_err().to_string(), "permanent probe failure");
-        assert_eq!(calls.get(), 1);
-    }
-}
+#[path = "store/tests/retry.rs"]
+mod retry_tests;
 
 /// Resolve the single state directory without creating it.
 pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -222,5 +196,5 @@ pub fn state_home() -> Result<PathBuf, StateHomeError> {
 }
 
 #[cfg(test)]
-#[path = "store/file_tests.rs"]
+#[path = "store/tests/file.rs"]
 mod file_tests;
