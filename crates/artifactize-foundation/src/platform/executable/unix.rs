@@ -1,7 +1,7 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
 use super::super::private::private_tempdir_in;
-use super::{Launch, Prepared};
+use super::{Launch, Lease, Prepared};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -229,8 +229,11 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     command.kill_on_drop(true);
     Ok(Prepared {
         command,
-        staged: staged_dir,
-        _guards: vec![verified_file, verified_cwd]
+        lease: Lease {
+            _staged: staged_dir,
+            ..Lease::default()
+        },
+        until_spawn: vec![verified_file, verified_cwd]
             .into_iter()
             .chain(_held_fd)
             .collect(),

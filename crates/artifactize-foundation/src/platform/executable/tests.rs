@@ -70,3 +70,33 @@ async fn mismatched_digest_never_reaches_spawn() {
     .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
+
+// Only Windows opens a batch script inside a separate command interpreter after spawning.
+#[cfg(windows)]
+#[tokio::test]
+async fn verified_batch_path_is_pinned_for_the_launch_lease() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = canonicalize(work.path()).unwrap();
+    let path = cwd.join("verified.cmd");
+    std::fs::write(&path, "@echo verified script\r\n").unwrap();
+    let mut file = open_verified_executable(&path).unwrap();
+    let digest = hash(&mut file).unwrap();
+    let (child, lease) = Launch {
+        path: &path,
+        file,
+        sha256: &digest,
+        cwd: &cwd,
+        directory: open_verified_directory(&cwd).unwrap(),
+        args: &[],
+        environment: &BTreeMap::new(),
+    }
+    .spawn_with(async |mut command| command.spawn())
+    .await
+    .unwrap();
+    assert!(std::fs::remove_file(&path).is_err());
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("verified script"));
+    drop(lease);
+    std::fs::remove_file(&path).unwrap();
+}

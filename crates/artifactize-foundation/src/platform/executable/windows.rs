@@ -1,5 +1,5 @@
 use super::super::private::file_identity;
-use super::{Launch, Prepared};
+use super::{Launch, Lease, Prepared};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -78,10 +78,8 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     } = launch;
     // Keep each ancestor (and the supplied file and cwd) open without delete sharing.
     // Pinning only a leaf would leave its name reachable through a replaceable parent.
-    let mut guards = Vec::new();
-    for ancestor in path.ancestors().skip(1).chain(cwd.ancestors().skip(1)) {
-        guards.push(open_verified_directory(ancestor)?);
-    }
+    let mut executable_guards = pin_ancestors(path)?;
+    let mut until_spawn = pin_ancestors(cwd)?;
     let pinned_file = open_verified_executable(path)?;
     let pinned_cwd = open_verified_directory(cwd)?;
     if file_identity(&pinned_file)? != file_identity(&verified_file)?
@@ -93,7 +91,22 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
             "verified executable or working directory changed before spawn",
         ));
     }
-    guards.extend([pinned_file, pinned_cwd, verified_file, verified_cwd]);
+    executable_guards.extend([pinned_file, verified_file]);
+    until_spawn.extend([pinned_cwd, verified_cwd]);
+    // A batch file is opened by the shell after process creation. Keep its path pinned until
+    // the shell exits. A native executable image is already mapped by CreateProcess.
+    let script = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    let lease = if script {
+        Lease {
+            _files: executable_guards,
+            ..Lease::default()
+        }
+    } else {
+        until_spawn.extend(executable_guards);
+        Lease::default()
+    };
     let mut command = Command::new(path);
     command
         .args(args)
@@ -106,7 +119,14 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         .kill_on_drop(true);
     Ok(Prepared {
         command,
-        staged: None,
-        _guards: guards,
+        lease,
+        until_spawn,
     })
+}
+
+fn pin_ancestors(path: &Path) -> io::Result<Vec<File>> {
+    path.ancestors()
+        .skip(1)
+        .map(open_verified_directory)
+        .collect()
 }

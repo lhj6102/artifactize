@@ -9,6 +9,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use artifactize_foundation::platform::executable::{Launch, Lease};
 use tokio::{
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
     sync::oneshot,
@@ -53,6 +54,7 @@ pub(crate) struct Child {
     child: tokio::process::Child,
     job: Job,
     released: bool,
+    _verified: Option<Lease>,
 }
 
 use crate::platform::ProcessOutcome;
@@ -304,17 +306,16 @@ fn spawn_gated_with(
             child,
             job,
             released: false,
+            _verified: None,
         })
     });
     Ok((gate, spawning))
 }
 
 /// Spawn the verified file with the stack's process-group/admission lifecycle.
-pub(crate) async fn spawn_verified(
-    launch: artifactize_foundation::platform::executable::Launch<'_>,
-) -> io::Result<Child> {
-    let (spawned, staged) = launch.spawn_with(spawn_now).await?;
-    debug_assert!(staged.is_none());
+pub(crate) async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
+    let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
+    spawned._verified = Some(lease);
     Ok(spawned)
 }
 

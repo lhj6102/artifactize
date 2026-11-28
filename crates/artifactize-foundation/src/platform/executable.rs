@@ -59,20 +59,24 @@ pub struct Launch<'a> {
     pub environment: &'a BTreeMap<OsString, OsString>,
 }
 
+/// Owns the staged image or pinned script paths until the child exits.
+#[derive(Default)]
+pub struct Lease {
+    _staged: Option<PrivateTempDir>,
+    _files: Vec<File>,
+}
+
 struct Prepared {
     command: Command,
-    staged: Option<PrivateTempDir>,
-    _guards: Vec<File>,
+    lease: Lease,
+    until_spawn: Vec<File>,
 }
 
 impl Launch<'_> {
     /// Spawn the verified image through the caller's native process supervisor. The supervisor
     /// must spawn the supplied command (not resolve a new one) before returning. Keep the
-    /// returned staging lease until the child exits, including when it is a script.
-    pub async fn spawn_with<C, F>(
-        self,
-        spawn: impl FnOnce(Command) -> F,
-    ) -> io::Result<(C, Option<PrivateTempDir>)>
+    /// returned lease until the child exits, including when it is a script.
+    pub async fn spawn_with<C, F>(self, spawn: impl FnOnce(Command) -> F) -> io::Result<(C, Lease)>
     where
         F: Future<Output = io::Result<C>>,
     {
@@ -84,12 +88,12 @@ impl Launch<'_> {
         }
         let Prepared {
             command,
-            staged,
-            _guards,
+            lease,
+            until_spawn,
         } = os::prepare(self)?;
         let child = spawn(command).await?;
-        drop(_guards);
-        Ok((child, staged))
+        drop(until_spawn);
+        Ok((child, lease))
     }
 }
 

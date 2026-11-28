@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, OnceLock, mpsc},
 };
 
+use artifactize_foundation::platform::executable::{Launch, Lease};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
 use tokio::{
     io::unix::AsyncFd,
@@ -18,7 +19,7 @@ use tokio::{
 pub(crate) struct Child {
     child: Box<dyn ChildWrapper>,
     group: Option<crate::process::ChildIdentity>,
-    _staged_dir: Option<crate::platform::PrivateTempDir>,
+    _verified: Option<Lease>,
 }
 
 use crate::platform::ProcessOutcome;
@@ -161,11 +162,9 @@ pub(crate) fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::
 }
 
 /// Spawn the verified file with the stack's process-group/admission lifecycle.
-pub(crate) async fn spawn_verified(
-    launch: artifactize_foundation::platform::executable::Launch<'_>,
-) -> io::Result<Child> {
-    let (mut spawned, staged) = launch.spawn_with(spawn_now).await?;
-    spawned._staged_dir = staged;
+pub(crate) async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
+    let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
+    spawned._verified = Some(lease);
     Ok(spawned)
 }
 
@@ -183,7 +182,7 @@ pub(crate) async fn spawn_now(command: Command) -> io::Result<Child> {
     Ok(Child {
         group: Some(crate::process::child_identity(pid)?),
         child,
-        _staged_dir: None,
+        _verified: None,
     })
 }
 
@@ -469,7 +468,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
             Ok(group) => Ok(Child {
                 child,
                 group: Some(group),
-                _staged_dir: None,
+                _verified: None,
             }),
             Err(_) => {
                 // With no admission byte, a successful native spawn means the
