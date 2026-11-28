@@ -31,5 +31,5 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 ## Review invariants
 
 - **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
-- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file's content can put a different file in its place. A process of the same user that replaces the path is outside this guarantee.
+- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file's content can put a different file in its place. A process of the same user that replaces the path is outside this guarantee. So is a descriptor another user opened for writing while the file was still writable to them.
 - **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.
