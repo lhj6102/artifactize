@@ -64,9 +64,7 @@ impl Server {
         let tasks_supported = transport
             .client_capabilities()
             .is_some_and(|caps| caps.supports_tasks());
-        let result = call
-            .execute(&context, transport.ct, |_| std::future::ready(Ok(())))
-            .await;
+        let result = call.execute(&context, transport.ct).await;
         match result {
             Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
                 self.tasks.create(context, observation.run).await,

@@ -15,13 +15,11 @@ pub enum LoginTarget {
     Openai,
     Anthropic,
     Gemini,
-    Antigravity,
 }
 
 pub(super) async fn login(context: Context, target: LoginTarget) -> Result<u8, String> {
     let (state, repo) = (context.state_dir.as_deref(), context.repo.as_deref());
     let provider = match target {
-        LoginTarget::Antigravity => return antigravity_login(&context).await,
         LoginTarget::ClaudeAgent => return claude_agent_login(&context).await,
         LoginTarget::Codex => Provider::Codex,
         LoginTarget::Openai => Provider::Openai,
@@ -75,50 +73,13 @@ async fn claude_agent_login(context: &Context) -> Result<u8, String> {
     Ok(0)
 }
 
-async fn antigravity_login(context: &Context) -> Result<u8, String> {
-    use artifactize_core::auth::antigravity;
-    let (cancellation, listener) = cancellation_listener()?;
-    let (paste, pasted) = tokio::sync::oneshot::channel();
-    let signed_in = tokio::select! {
-        signed_in = antigravity::login_with(pasted, |prompt| {
-            let _ = writeln!(io::stderr().lock(), "Open this Google sign-in URL and paste the code from Antigravity:\n{}", prompt.url);
-            // The prompt is known before we read; a blocked terminal read never delays exit.
-            let _ = std::thread::Builder::new().name("antigravity-login-input".into()).spawn(move || {
-                if let Ok(code) = super::secret::read("Antigravity sign-in code") {
-                    let _ = paste.send(code);
-                }
-            });
-        }) => signed_in,
-        () = cancellation.cancelled() => Err("Antigravity sign-in was cancelled.".into()),
-    };
-    listener.abort();
-    signed_in?;
-    if context.json {
-        print_json(&json!({ "provider": "antigravity", "signed_in": true }))?;
-    } else {
-        writeln!(io::stdout().lock(), "Signed in with Antigravity.").map_err(|e| e.to_string())?;
-    }
-    Ok(0)
-}
-
 pub(super) async fn logout(context: Context, target: LoginTarget) -> Result<u8, String> {
-    if target == LoginTarget::Antigravity {
-        artifactize_core::auth::antigravity::logout().await?;
-        if context.json {
-            print_json(&json!({ "provider": "antigravity", "signed_in": false }))?;
-        } else {
-            writeln!(io::stdout().lock(), "Signed out of Antigravity.")
-                .map_err(|e| e.to_string())?;
-        }
-        return Ok(0);
-    }
     let provider = match target {
         LoginTarget::Codex => Provider::Codex,
         LoginTarget::ClaudeAgent => Provider::ClaudeAgent,
         LoginTarget::Openai => Provider::Openai,
         LoginTarget::Anthropic => Provider::Anthropic,
         LoginTarget::Gemini => Provider::Gemini,
-        LoginTarget::Antigravity => unreachable!(),
     };
     if provider == Provider::ClaudeAgent {
         artifactize_core::auth::claude_agent::logout().await?;

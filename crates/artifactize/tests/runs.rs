@@ -118,40 +118,18 @@ impl Fixture {
 const DETACHED_SUBMITTER: &str = "ARTIFACTIZE_TEST_DETACHED_SUBMITTER";
 
 #[tokio::test]
-async fn run_show_reports_cli_and_explicit_chat_origins() {
+async fn run_show_reports_cli_origin() {
     let fixture = Fixture::new();
     fs::write(fixture.repo.join("release"), "released").unwrap();
     let cli = fixture.submit(None);
-    let session_id: artifactize_core::types::SessionId = "chat-fixture".parse().unwrap();
-    let chat = runs::start(
-        &fixture.context().with_origin(runs::Origin::Chat {
-            session_id,
-            title: "Fixture".into(),
-            send: None,
-        }),
-        &artifactize_core::project::selection::Selection::All,
-        &Default::default(),
-        None,
-    )
-    .await
-    .unwrap()
-    .run;
-    for (run, origin) in [
-        (cli, json!({"kind":"cli"})),
-        (
-            chat,
-            json!({"kind":"chat","sessionId":"chat-fixture","title":"Fixture"}),
-        ),
-    ] {
-        let output = support::os::run(fixture.command().args(["run", "show", run.as_str()]));
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["origin"], origin);
-    }
+    let output = support::os::run(fixture.command().args(["run", "show", cli.as_str()]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["origin"], json!({"kind":"cli"}));
 }
 
 #[tokio::test]

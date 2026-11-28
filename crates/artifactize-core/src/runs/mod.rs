@@ -11,7 +11,6 @@ use crate::{
     store::{self, Receipts},
     types::{FailureCode, RequestKey, RunId},
 };
-pub(crate) use observe::saved_state;
 pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
     wait_observing,
@@ -145,12 +144,8 @@ impl Control {
 pub enum Origin {
     Cli,
     Mcp,
-    Chat {
-        session_id: crate::types::SessionId,
-        title: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        send: Option<usize>,
-    },
+    #[serde(other)]
+    Unknown,
 }
 
 /// Bound repository/state and trusted executable, resolved once by the interface at startup.
@@ -165,10 +160,6 @@ impl Context {
     /// The canonical repository this endpoint serves.
     pub fn repo(&self) -> &Path {
         &self.repo
-    }
-
-    pub(crate) fn executable(&self) -> &Path {
-        &self.executable
     }
 
     /// The canonical state directory shared by this endpoint and its Run workers.

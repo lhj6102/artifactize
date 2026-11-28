@@ -3,19 +3,13 @@
 
 pub(crate) mod ipc;
 
-use std::{
-    fs::{File, Permissions},
-    future::Future,
-    io,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-};
+use std::{future::Future, io, path::Path};
 
 use tokio::signal::unix::{SignalKind, signal};
 
 pub(crate) use artifactize_foundation::platform::process::{
     Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
-    spawn_now, spawn_run, spawn_verified, spawn_watched, spawn_windowless,
+    spawn_run, spawn_watched, spawn_windowless,
 };
 
 /// Give the heap memory freed so far back to the system. glibc keeps freed memory in its
@@ -40,16 +34,6 @@ pub(crate) const GROUP_OTHER_BITS: u32 = 0o077;
 
 /// Group and other write bits permit system aliases or IPC parents to be replaced.
 const GROUP_OTHER_WRITE_BITS: u32 = 0o022;
-
-/// Restrict an installed executable to its owner.
-pub(crate) fn restrict_executable_file(file: &File) -> io::Result<()> {
-    file.set_permissions(Permissions::from_mode(0o700))
-}
-
-/// Directory holding installed console entrypoints inside a Python virtual environment.
-pub(crate) fn venv_bin_dir(venv: &Path) -> std::path::PathBuf {
-    venv.join("bin")
-}
 
 /// The effective user, the owner that private paths must have.
 pub(crate) fn current_user() -> u32 {

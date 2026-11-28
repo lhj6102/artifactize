@@ -1,4 +1,4 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -143,29 +143,6 @@ fn credential_storage_rejects_repositories_and_symlink_escapes() {
     assert!(private_dir(&storage.directory));
     crate::test_os::share_dir(&storage.directory);
     assert!(Storage::new(Some(&state), None, Tokens::Codex).is_err());
-}
-
-#[tokio::test]
-async fn named_locks_serialize_holders_and_stay_private() {
-    let temp = crate::test_os::tempdir();
-    let storage = Arc::new(test_storage(temp.path()));
-    let first = storage.lock("codex").await.unwrap();
-    let lock = storage.directory.join("codex.lock");
-    assert!(private_file(&lock));
-    // Another name is independent of a held lock.
-    drop(storage.lock("other").await.unwrap());
-    // Poll the competing acquisition once: Pending proves it reached the held lock,
-    // rather than assuming the executor scheduled a spawned task during a sleep.
-    let second = storage.lock("codex");
-    tokio::pin!(second);
-    assert!(futures_util::poll!(&mut second).is_pending());
-    drop(first);
-    let second = second.await.unwrap();
-    drop(second);
-    crate::test_declaration::remove_file(&lock).unwrap();
-    file_link(&temp.path().join("elsewhere"), &lock);
-    assert!(storage.lock("codex").await.is_err());
-    remove_file_link(&lock);
 }
 
 #[test]

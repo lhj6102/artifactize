@@ -125,7 +125,7 @@ pub async fn launch(app: tauri::State<'_, App>) -> Result<LaunchView, Failure> {
             .latest_for_unavailable_checkout(path)
             .await
             .map_err(Failure::Read)?
-            .map(|session| crate::browse::BranchKey::new(&session.branch())),
+            .map(|session| crate::chat::branch_key(&session.branch())),
         _ => None,
     };
     Ok(LaunchView {

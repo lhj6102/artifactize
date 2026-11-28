@@ -865,9 +865,10 @@ mod tests {
         use tauri::Manager;
 
         let mock = tauri::test::mock_app();
+        let profile = tempfile::tempdir().unwrap();
         let app = App::new(crate::Launch {
             mode: crate::Mode::Monitor,
-            state: PathBuf::new(),
+            state: profile.path().join("verify"),
             repo: None,
             reviewer: "alice".parse().unwrap(),
             request: None,

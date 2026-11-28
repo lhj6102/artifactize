@@ -27,7 +27,8 @@ const boundaries = new Map([
   [daemon, ["CD-DEPENDS / CD-NO-VERIFY", [...base, acp, client]]],
   [client, ["CD-DEPENDS / CD-NO-VERIFY", base]],
   [chatCli, ["CD-DEPENDS / CD-NO-VERIFY", [...base, client]]],
-  ["artifactize-desktop", ["DS-DEPENDS", [...base, core, tools, client]]],
+  // Temporary library edge during the phase-A extraction. The desktop RPC migration removes it.
+  ["artifactize-desktop", ["DS-DEPENDS", [...base, core, tools, client, daemon]]],
 ]);
 
 const contractDomains = new Map([

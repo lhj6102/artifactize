@@ -3,9 +3,7 @@
 
 use std::{collections::HashSet, path::Path};
 
-mod chat;
 mod claude_agent;
-pub(crate) use chat::{Prompt as ChatPrompt, TURN_TIMEOUT as CHAT_TURN_TIMEOUT, turn as chat_turn};
 pub mod error;
 pub mod session;
 pub mod verdict;
@@ -216,7 +214,7 @@ async fn run_review(
                     review,
                     llm::claude_agent::host(
                         &crate::platform::temporary_directory(),
-                        Some(Toolset::Review(&registry).workspace_root()),
+                        Some(registry.root()),
                     ),
                     &mut sink,
                 )
@@ -335,54 +333,14 @@ async fn review(
     .await
 }
 
-/// The review and Chat loops execute tools through one narrow provider-independent boundary.
-enum Toolset<'a, 'r> {
-    Review(&'a Registry<'r>),
-    Chat(&'a crate::chat::tools::Tools<'r>),
-}
-
-impl Toolset<'_, '_> {
-    fn workspace_root(&self) -> &Path {
-        match self {
-            Self::Review(registry) => registry.root(),
-            Self::Chat(tools) => tools.root(),
-        }
-    }
-
-    fn durable_start(&self, name: &str) -> bool {
-        matches!(self, Self::Chat(_)) && name == "verify_start"
-    }
-
-    async fn invoke(
-        &self,
-        name: &str,
-        arguments: serde_json::Value,
-        output: &Path,
-        cancel: CancellationToken,
-    ) -> crate::chat::tools::Called {
-        match self {
-            Self::Review(registry) => registry.call(name, arguments, output, cancel).await.into(),
-            Self::Chat(tools) => tools.call(name, arguments, cancel).await,
-        }
-    }
-}
-
-fn recorded_call(recorder: &mut Recorder, called: crate::chat::tools::Called) -> ToolResult {
-    if let Some(run) = called.run {
-        recorder.event(session::Kind::RunReference { run });
-    }
-    called.result
-}
-
-/// Map the provider's observations and injected-tool calls to a caller's records and policy.
-struct TurnHandler<'a> {
-    registry: Toolset<'a, 'a>,
+struct TurnHandler<'a, 'r> {
+    registry: &'a Registry<'r>,
     output: &'a Path,
     recorder: &'a mut Recorder,
     attempts: &'a mut Vec<Attempt>,
 }
 
-impl driver::Handler for TurnHandler<'_> {
+impl driver::Handler for TurnHandler<'_, '_> {
     fn event(&mut self, event: driver::Event<'_>) {
         use driver::Event;
         match event {
@@ -402,21 +360,6 @@ impl driver::Handler for TurnHandler<'_> {
                 },
                 false,
             ),
-            Event::Tool {
-                turn,
-                result,
-                failed,
-                batch_size,
-            } if matches!(self.registry, Toolset::Chat(_)) && batch_size > 1 => {
-                self.recorder
-                    .event(session::Kind::ToolOutcome(session::MessageEvent::new(
-                        turn,
-                        Message::tool_results(vec![result.clone()]),
-                        false,
-                        vec![failed],
-                        None,
-                    )));
-            }
             Event::Tool { .. } => {}
             Event::ToolBatch {
                 turn,
@@ -426,18 +369,8 @@ impl driver::Handler for TurnHandler<'_> {
         }
     }
 
-    fn before_tool_replies(&mut self, request: &mut CompletionRequest) {
-        if matches!(self.registry, Toolset::Chat(_)) {
-            // Relocation is startup context, not an instruction to repeat on each tool reply.
-            request.chat_history[0] = Message::system(chat::SYSTEM);
-        }
-    }
-
-    fn unavailable(&self, name: &str) -> String {
-        match self.registry {
-            Toolset::Review(_) => "Unknown registered Agent tool.".into(),
-            Toolset::Chat(_) => format!("Unknown Chat tool: {name}"),
-        }
+    fn unavailable(&self, _name: &str) -> String {
+        "Unknown registered Agent tool.".into()
     }
 
     async fn invoke(
@@ -447,24 +380,18 @@ impl driver::Handler for TurnHandler<'_> {
     ) -> Result<driver::Outcome, artifactize_provider::llm::Failure> {
         use artifactize_provider::llm::Failure as TransportFailure;
         let name = call.function.name.as_str();
-        let invoke = self.registry.invoke(
+        let invoke = self.registry.call(
             name,
             call.function.arguments.clone(),
             self.output,
             context.cancellation.clone(),
         );
-        let result = if self.registry.durable_start(name) {
-            // Keep the Run reference even when Stop races an independent Verify admission.
-            invoke.await
-        } else {
-            tokio::select! {
-                biased;
-                _ = context.cancellation.cancelled() => return Err(TransportFailure::cancelled()),
-                _ = tokio::time::sleep_until(context.deadline) => return Err(TransportFailure::timeout()),
-                result = invoke => result,
-            }
+        let result = tokio::select! {
+            biased;
+            _ = context.cancellation.cancelled() => return Err(TransportFailure::cancelled()),
+            _ = tokio::time::sleep_until(context.deadline) => return Err(TransportFailure::timeout()),
+            result = invoke => result,
         };
-        let result = recorded_call(self.recorder, result);
         Ok(driver::Outcome {
             failed: result.is_error(),
             content: tool_content(result),
@@ -613,7 +540,6 @@ async fn continue_conversation(
         text: Some(message.into()),
         framing: Some(framing),
         files_changed: continuation.files_changed,
-        engine: None,
         tools: Some(
             request
                 .tools
@@ -642,7 +568,7 @@ async fn continue_conversation(
     // The send is recorded even if cancellation prevents an HTTP attempt.
     let mut attempts = Vec::new();
     let mut handler = TurnHandler {
-        registry: Toolset::Review(&registry),
+        registry: &registry,
         output: continuation.output,
         recorder,
         attempts: &mut attempts,
@@ -766,16 +692,6 @@ fn listed_artifacts<'a>(
         })
         .collect();
     format!("[{}]", records.join(",\n "))
-}
-
-fn check_deadline(cancelled: bool, deadline: Instant, now: Instant) -> Result<(), Failure> {
-    if cancelled {
-        Err(Failure::cancelled())
-    } else if now >= deadline {
-        Err(Failure::timeout())
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

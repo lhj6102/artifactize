@@ -3,7 +3,6 @@
 mod account;
 mod cache;
 use cache::CacheCommand;
-mod chat_agent;
 mod config;
 use config::ConfigCommand;
 #[cfg(test)]
@@ -129,20 +128,18 @@ fn removed_defer_human(_: &str) -> Result<Removed, String> {
 pub enum Command {
     /// Serve bounded verification and inspection tools over MCP stdio.
     Mcp,
-    #[command(name = "__chat-mcp", hide = true)]
-    ChatMcp,
     #[command(name = "__verify", hide = true)]
     VerifyWorker { run_id: RunId },
     #[command(name = "__execute", hide = true)]
     VerifyExecution { run_id: RunId },
     /// Sign in with Codex (ChatGPT) in the system browser, or save an API key read from stdin.
-    /// Claude Agent and Antigravity run their own CLI sign-in and keep their own login.
+    /// Claude Agent runs its own CLI sign-in and keeps its own login.
     Login {
         #[arg(value_enum)]
         provider: account::LoginTarget,
     },
     /// Revoke and remove artifactize's own Codex tokens, or forget a saved API key.
-    /// Claude Agent and Antigravity run their own CLI logout.
+    /// Claude Agent runs its own CLI logout.
     Logout {
         #[arg(value_enum)]
         provider: account::LoginTarget,
@@ -151,12 +148,6 @@ pub enum Command {
     Provider {
         #[command(subcommand)]
         command: provider::ProviderCommand,
-    },
-    /// Manage ACP Chat agents, official ACP Registry installs, and Workspace Trust.
-    #[command(name = "chat-agent")]
-    ChatAgent {
-        #[command(subcommand)]
-        command: chat_agent::ChatAgentCommand,
     },
     /// Add, remove, or list this project's plugins.
     Plugin {

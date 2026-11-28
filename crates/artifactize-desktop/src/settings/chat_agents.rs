@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use artifactize_core::acp::{
+use artifactize_chat::acp::{
     AgentId,
     catalog::{self, AgentAvailability, AgentTier, CustomAgent, DistributionKind, SecretEnvValue},
 };
@@ -172,7 +172,7 @@ impl From<catalog::CatalogEntry> for ChatAgentCatalogEntry {
             args: entry.args,
             env: entry.env,
             secret_env_keys: entry.secret_env_keys,
-            mcp_stdio: entry.mcp_stdio,
+            mcp_stdio: true,
             can_disable_project_config: entry.can_disable_project_config,
             native_sandbox_note: entry.native_sandbox_note,
             login_action: entry.login_action,
@@ -300,6 +300,10 @@ pub struct ChatCustomAgentInput {
     #[serde(default)]
     pub remove_secret_keys: Vec<String>,
     #[serde(default = "default_true")]
+    #[expect(
+        dead_code,
+        reason = "Older frontend clients still send this retired option"
+    )]
     pub mcp_stdio: bool,
 }
 
@@ -308,7 +312,7 @@ fn default_true() -> bool {
 }
 
 fn location(app: &App) -> (Option<&std::path::Path>, Option<&std::path::Path>) {
-    (Some(&app.launch.state), app.launch.settings_repo())
+    (Some(app.chat.state()), app.launch.settings_repo())
 }
 
 /// List all built-in ACP presets, Registry-installed, and custom ACP Chat agents.
@@ -360,7 +364,6 @@ pub async fn chat_agent_custom_save(
         args: input.args,
         env: input.env,
         secret_env_keys: Vec::new(),
-        mcp_stdio: input.mcp_stdio,
         registry: None,
         entrypoint_sha256: None,
     };

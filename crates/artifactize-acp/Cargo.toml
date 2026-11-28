@@ -1,0 +1,30 @@
+[package]
+name = "artifactize-acp"
+description = "Trusted ACP v1 agent adapter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+artifactize-foundation.workspace = true
+artifactize-provider.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3.27"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = { version = "2", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Foundation", "Win32_Storage_Packaging_Appx"] }
+
+[dev-dependencies]
+jsonschema = { version = "0.58.4", default-features = false }

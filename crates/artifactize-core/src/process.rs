@@ -404,7 +404,9 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let Some(register) = register else {
-        return platform::spawn_now(child).await.map_err(Error::Spawn);
+        return artifactize_foundation::platform::process::spawn_now(child)
+            .await
+            .map_err(Error::Spawn);
     };
     let (gate, mut spawning) = platform::spawn_gated(child).map_err(Error::Spawn)?;
     let admission = tokio::select! {
@@ -503,70 +505,6 @@ pub(crate) async fn spawn_handoff(command: &Command) -> Result<Child, Error> {
     platform::spawn_windowless(child)
         .await
         .map_err(Error::Spawn)
-}
-
-/// Spawn an owned long-lived process (such as a warm ACP agent) from already-opened,
-/// SHA-256-verified executable and directory handles without re-resolving `PATH` or `cwd`
-/// (`C-TRUST-BEFORE-WORKTREE`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Binds verified executable handle, verified worktree directory handle, and child launch parameters atomically"
-)]
-pub(crate) async fn spawn_verified_supervised(
-    path: &std::path::Path,
-    verified_file: std::fs::File,
-    expected_sha256: &str,
-    args: &[OsString],
-    cwd: &std::path::Path,
-    verified_cwd: std::fs::File,
-    env: &BTreeMap<OsString, OsString>,
-    process_cancel: &CancellationToken,
-) -> Result<Child, Error> {
-    if process_cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let environment = platform::environment::for_child(env);
-    let mut spawned =
-        platform::spawn_verified(artifactize_foundation::platform::executable::Launch {
-            path,
-            file: verified_file,
-            sha256: expected_sha256,
-            args,
-            cwd,
-            directory: verified_cwd,
-            environment: &environment,
-        })
-        .await
-        .map_err(Error::Spawn)?;
-    if process_cancel.is_cancelled() {
-        let _ = terminate(&mut spawned).await;
-        return Err(Error::Cancelled);
-    }
-    Ok(spawned)
-}
-
-/// Spawn an owned long-lived process (such as a warm ACP agent) whose supervision lifetime is
-/// decoupled from individual turn deadlines: only `process_cancel`, EOF, eviction or explicit
-/// termination ends the process tree.
-pub(crate) async fn spawn_supervised(
-    command: &Command,
-    process_cancel: &CancellationToken,
-) -> Result<Child, Error> {
-    if process_cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let mut child = child_command(command)?;
-    child
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut spawned = platform::spawn_now(child).await.map_err(Error::Spawn)?;
-    if process_cancel.is_cancelled() {
-        let _ = terminate(&mut spawned).await;
-        return Err(Error::Cancelled);
-    }
-    Ok(spawned)
 }
 
 /// A desktop handoff whose output a Tool log shows: like [`launch_detached`] it is never

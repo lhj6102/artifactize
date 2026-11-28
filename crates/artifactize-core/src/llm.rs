@@ -3,7 +3,6 @@
 pub mod claude_agent;
 pub(crate) mod delivery;
 pub mod models;
-pub(crate) mod stdio_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -45,7 +44,6 @@ pub(crate) fn codex_location(
 }
 
 /// Where a provider's requests go: its API, its root and its key.
-/// Evals never admit ACP Chat agents (`C-EVAL-ARTIFACTIZE-DRIVEN`).
 pub(crate) enum Route {
     ClaudeAgent,
     Http(HttpRoute),
@@ -132,14 +130,6 @@ impl Client {
         session: &crate::types::SessionId,
     ) -> Result<Value, String> {
         artifactize_harness::api::parameters(api, reasoning, session.as_str())
-    }
-
-    pub(crate) fn chat_parameters(
-        api: Api,
-        reasoning: Option<&str>,
-        session: &crate::types::SessionId,
-    ) -> Value {
-        artifactize_harness::api::parameters_unchecked(api, reasoning, session.as_str())
     }
 
     pub fn output_format(api: Api, parameters: &mut Value, schema: Value) {

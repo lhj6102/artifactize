@@ -31,8 +31,7 @@ pub mod transcript;
 #[cfg(test)]
 mod transcript_tests;
 pub use events::{
-    AcpPermissionEvent, AcpPlanEvent, AcpToolCallEvent, AcpToolUpdateEvent, Answer, Budgets,
-    Delivery, DeliveryKind, DeliveryState, End, Event, HandoffEvent, Header, Kind, MessageEvent,
+    Answer, Budgets, Delivery, DeliveryKind, DeliveryState, End, Event, Header, Kind, MessageEvent,
     Send,
 };
 #[cfg(test)]
@@ -247,84 +246,6 @@ impl Recorder {
             state: Recording::FollowUp { file, send },
             publisher: crate::changes::Publisher::new(state),
         })
-    }
-
-    /// A Chat uses the same event stream and append framing as a review follow-up. Its
-    /// independent directory is not eligible for review session GC.
-    pub(crate) fn chat(
-        state: &Path,
-        path: &Path,
-        id: &crate::types::SessionId,
-        send: usize,
-    ) -> Result<Self, String> {
-        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-        match platform::open_no_follow(std::fs::File::options().read(true).append(true), path) {
-            Ok(mut file) => {
-                let end = file
-                    .seek(SeekFrom::End(0))
-                    .map_err(|error| error.to_string())?;
-                if end > 0 {
-                    file.seek(SeekFrom::End(-1))
-                        .map_err(|error| error.to_string())?;
-                    let mut last = [0];
-                    file.read_exact(&mut last)
-                        .map_err(|error| error.to_string())?;
-                    if last != *b"\n" {
-                        file.seek(SeekFrom::Start(0))
-                            .map_err(|error| error.to_string())?;
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)
-                            .map_err(|error| error.to_string())?;
-                        let len = bytes
-                            .iter()
-                            .rposition(|&byte| byte == b'\n')
-                            .map_or(0, |at| at + 1);
-                        if Event::parse(&bytes[len..]).is_ok() {
-                            // Complete final JSONL event missing only its trailing newline:
-                            // preserve it cleanly rather than truncating a valid event away.
-                            file.write_all(b"\n")
-                                .and_then(|()| file.flush())
-                                .map_err(|error| error.to_string())?;
-                        } else {
-                            file.set_len(len as u64)
-                                .map_err(|error| error.to_string())?;
-                        }
-                    }
-                }
-                Ok(Self {
-                    id: id.clone(),
-                    state: Recording::FollowUp { file, send },
-                    publisher: crate::changes::Publisher::new(state),
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut file = create(path)?;
-                write_event(
-                    &mut file,
-                    None,
-                    Kind::Review(Box::new(Header {
-                        version: Some(VERSION),
-                        session_id: Some(id.clone()),
-                        ..Default::default()
-                    })),
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(Self {
-                    id: id.clone(),
-                    state: Recording::FollowUp { file, send },
-                    publisher: crate::changes::Publisher::new(state),
-                })
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    pub(crate) fn check_saved(&self) -> Result<(), String> {
-        if self.active() {
-            Ok(())
-        } else {
-            Err("Could not save the Chat transcript.".into())
-        }
     }
 
     pub fn id(&self) -> &crate::types::SessionId {
@@ -607,7 +528,7 @@ impl Conversation {
     /// Every message in order, the review's and its follow-ups', ready to send again. Tool
     /// calls anywhere in the history whose turn stopped before answering get an error result
     /// right after that assistant message, preserving any already-recorded `ToolOutcome` results
-    /// so switching from a stopped or interrupted turn to ACP and later back to Direct API never
+    /// so an interrupted follow-up never
     /// drops saved tool outcomes or sends unanswered `ToolCall`s to Anthropic/OpenAI.
     pub fn history(&self) -> Result<Vec<Message>, String> {
         enum HistoryEntry {
@@ -615,100 +536,17 @@ impl Conversation {
             ToolOutcome(Message),
         }
 
-        let mut raw = Vec::new();
-        let mut in_chat_turn = false;
-        let mut saw_assistant_text_in_turn = false;
-        let mut delivered_in_turn: std::collections::BTreeMap<
-            (usize, usize, crate::types::DeliveryBlock),
-            String,
-        > = std::collections::BTreeMap::new();
-        let flush_delivered = |raw: &mut Vec<HistoryEntry>,
-                               in_chat: bool,
-                               saw: &mut bool,
-                               delivered: &mut std::collections::BTreeMap<
-            (usize, usize, crate::types::DeliveryBlock),
-            String,
-        >| {
-            if in_chat && !*saw && !delivered.is_empty() {
-                let text = delivered
-                    .values()
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.trim().is_empty() {
-                    *saw = true;
-                    raw.push(HistoryEntry::Message(Message::assistant(text)));
-                }
-            }
-            delivered.clear();
-        };
-        for event in &self.events {
-            match &event.kind {
-                Kind::Send(_) => {
-                    flush_delivered(
-                        &mut raw,
-                        in_chat_turn,
-                        &mut saw_assistant_text_in_turn,
-                        &mut delivered_in_turn,
-                    );
-                    in_chat_turn = true;
-                    saw_assistant_text_in_turn = false;
-                }
-                Kind::Delivery(delivery)
-                    if in_chat_turn
-                        && delivery.kind == DeliveryKind::Text
-                        && !delivery.block.is_attempt() =>
-                {
-                    let slot = delivered_in_turn
-                        .entry((delivery.turn, delivery.attempt, delivery.block.clone()))
-                        .or_default();
-                    if delivery.state == DeliveryState::Delta {
-                        slot.push_str(&delivery.text);
-                    } else {
-                        slot.clone_from(&delivery.text);
-                    }
-                }
-                Kind::Message(event) => {
-                    let msg = event.message().clone();
-                    if let Message::Assistant { content, .. } = &msg
-                        && content.iter().any(|part| {
-                            matches!(part, AssistantContent::Text(text) if !text.text.trim().is_empty())
-                        })
-                    {
-                        saw_assistant_text_in_turn = true;
-                    }
-                    raw.push(HistoryEntry::Message(msg));
-                }
+        let raw: Vec<HistoryEntry> = self
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                Kind::Message(event) => Some(HistoryEntry::Message(event.message().clone())),
                 Kind::ToolOutcome(event) => {
-                    raw.push(HistoryEntry::ToolOutcome(event.message().clone()));
+                    Some(HistoryEntry::ToolOutcome(event.message().clone()))
                 }
-                Kind::Answer(Answer::Completed(text))
-                    if !saw_assistant_text_in_turn && !text.trim().is_empty() =>
-                {
-                    // Preserve a completed turn's final prose in Direct history even if earlier
-                    // assistant messages held only tool calls or ACP hit the per-turn display cap.
-                    saw_assistant_text_in_turn = true;
-                    delivered_in_turn.clear();
-                    raw.push(HistoryEntry::Message(Message::assistant(text.clone())));
-                }
-                Kind::Answer(Answer::Failed { .. } | Answer::Empty) => {
-                    flush_delivered(
-                        &mut raw,
-                        in_chat_turn,
-                        &mut saw_assistant_text_in_turn,
-                        &mut delivered_in_turn,
-                    );
-                }
-                _ => {}
-            }
-        }
-        flush_delivered(
-            &mut raw,
-            in_chat_turn,
-            &mut saw_assistant_text_in_turn,
-            &mut delivered_in_turn,
-        );
+                _ => None,
+            })
+            .collect();
         let mut normalized = Vec::with_capacity(raw.len());
         let mut index = 0;
         while index < raw.len() {

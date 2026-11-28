@@ -245,6 +245,10 @@ pub struct Attention {
 pub enum RunOrigin {
     Cli,
     Mcp,
+    #[expect(
+        dead_code,
+        reason = "The transitional frontend contract still recognizes historical origins"
+    )]
     Chat {
         session_id: crate::ids::SessionKey,
         title: String,
@@ -257,12 +261,7 @@ impl From<&artifactize_core::runs::Origin> for RunOrigin {
         match origin {
             Origin::Cli => Self::Cli,
             Origin::Mcp => Self::Mcp,
-            Origin::Chat {
-                session_id, title, ..
-            } => Self::Chat {
-                session_id: session_id.clone().into(),
-                title: title.clone(),
-            },
+            Origin::Unknown => Self::Mcp,
         }
     }
 }
