@@ -967,10 +967,8 @@ name = "contract-tests-verify"
 version = "0.0.0-dev"
 dependencies = [
  "artifactize-core",
- "artifactize-harness",
  "axum",
  "libc",
- "rig-core",
  "rmcp",
  "rusqlite",
  "serde_json",

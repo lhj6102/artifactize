@@ -325,6 +325,45 @@ async fn monitor_json_reports_the_live_catalog_and_initial_selection() {
 }
 
 #[test]
+fn review_is_a_desktop_shortcut_and_rejects_json_with_a_cli_error() {
+    let project = Project::new();
+    // If the CLI regresses and tries to launch Desktop, prefer an owned fixture.
+    platform::program_alias(
+        std::path::Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
+        &project.repo,
+        "artifactize-desktop",
+    );
+    for args in [
+        &["review", "--json"][..],
+        &[
+            "review",
+            "run-WZFIN0-2",
+            "--all",
+            "--reviewer",
+            "alice",
+            "--json",
+        ],
+    ] {
+        let output = checked_output(
+            project
+                .command_in(&project.repo, None)
+                .env("PATH", std::env::join_paths([&project.repo]).unwrap())
+                .args(args),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "CLI-RELEASED: a Desktop launch refuses --json: {args:?}: {output:?}"
+        );
+        assert_eq!(
+            json_output(&output),
+            json!({"error":"Desktop launch shortcuts do not support --json."}),
+            "CLI-JSON / CLI-RELEASED: Review reports the usage error as JSON: {args:?}"
+        );
+    }
+}
+
+#[test]
 fn cli_reports_only_its_own_stack() {
     let project = Project::new();
     project.declare(
