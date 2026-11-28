@@ -1,7 +1,8 @@
-// REVIEW_TIER tunes standard reviews; strict uses the same reviewer at every tier.
+// REVIEW_TIER tunes standard reviews; strict uses the same reviewer at every tier, so no tier
+// makes a strict review cheaper.
 // Profiles control execution, not the criteria or reuse keys.
 profile strict : agent = match REVIEW_TIER {
-  default => { backend = "codex", model = "gpt-6.2-sol", reasoning = "high" },
+  default => { backend = "codex", model = "gpt-6-luna", reasoning = "max" },
 }
 
 profile standard : agent = match REVIEW_TIER {
