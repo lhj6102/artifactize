@@ -1209,32 +1209,6 @@ async fn open_web_link<O: Future<Output = std::io::Result<()>>>(
         .map_err(|error| Failure::Action(format!("Cannot open link: {error}")))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn chat_opens_only_a_web_url_in_the_system_browser() {
-        let url = "https://example.test/path?topic=a%20b#section";
-        open_web_link(url, |target| async move {
-            assert_eq!(target.as_str(), url);
-            Ok(())
-        })
-        .await
-        .unwrap();
-        for invalid in [
-            "file:///private/report",
-            "javascript:void(0)",
-            "../relative",
-        ] {
-            assert!(matches!(
-                open_web_link(invalid, |_| async { panic!("not a web link") }).await,
-                Err(Failure::Invalid(_))
-            ));
-        }
-    }
-}
-
 fn session_id(key: SessionKey) -> SessionId {
     key.into_inner()
         .as_str()
@@ -1286,5 +1260,31 @@ pub(crate) fn branch_key(place: &Place) -> BranchKey {
         Place::Folder(path) => BranchKey::Folder {
             path: PathKey::new(path),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn chat_opens_only_a_web_url_in_the_system_browser() {
+        let url = "https://example.test/path?topic=a%20b#section";
+        open_web_link(url, |target| async move {
+            assert_eq!(target.as_str(), url);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        for invalid in [
+            "file:///private/report",
+            "javascript:void(0)",
+            "../relative",
+        ] {
+            assert!(matches!(
+                open_web_link(invalid, |_| async { panic!("not a web link") }).await,
+                Err(Failure::Invalid(_))
+            ));
+        }
     }
 }
