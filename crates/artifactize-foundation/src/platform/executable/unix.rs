@@ -3,6 +3,7 @@ use super::super::private::file_identity;
 use super::super::private::{create_private_file, private_tempdir_in};
 use super::{Launch, Prepared};
 use std::{
+    ffi::OsStr,
     fs::File,
     io,
     os::{fd::AsRawFd, unix::process::CommandExt},
@@ -76,22 +77,29 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
     let mut original = path.to_owned();
     let mut args = args.to_vec();
 
-    // Darwin forbids recursive shebang redirection; Linux permits a bounded chain.
-    #[cfg(target_os = "macos")]
-    const MAX_SCRIPT_DEPTH: usize = 1;
-    #[cfg(target_os = "linux")]
-    const MAX_SCRIPT_DEPTH: usize = 4;
-    for depth in 0..=MAX_SCRIPT_DEPTH {
-        let Some(script) = image::shebang(&staged.file)? else {
+    use interpreter::shebang;
+    for depth in 0..=shebang::MAX_DEPTH {
+        let Some(script) = shebang::read(&staged.file)? else {
             break;
         };
-        if depth == MAX_SCRIPT_DEPTH {
+        if depth == shebang::MAX_DEPTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "too many script interpreters",
             ));
         }
-        let (interpreter, mut interpreter_file, options) = script.resolve(cwd, environment)?;
+        let (canonical, interpreter_file) = interpreter::trusted(&script.path)?;
+        let (interpreter, mut interpreter_file, options) = if script.uses_env(&canonical) {
+            let search = environment
+                .get(OsStr::new("PATH"))
+                .filter(|value| std::env::split_paths(value).all(|path| path.is_absolute()))
+                .map(|value| value.as_os_str());
+            let (name, path) = script.env_target(cwd, search)?;
+            let (_, file) = interpreter::trusted(&path)?;
+            (name.into(), file, Vec::new())
+        } else {
+            (script.path, interpreter_file, script.options)
+        };
         // Prepend the same arguments the kernel would inject for this interpreter.
         args.splice(
             ..0,

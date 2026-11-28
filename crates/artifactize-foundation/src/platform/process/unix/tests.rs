@@ -252,3 +252,132 @@ fn an_executable_under_a_shared_nonsticky_directory_is_refused() {
         .expect("another user can redirect this alias");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
+
+fn script_at(path: &std::path::Path, content: &str) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fs::write(path, content).unwrap();
+    // Only the fixture owner may write or execute this script.
+    const OWNER_EXECUTABLE: u32 = 0o700;
+    fs::set_permissions(path, fs::Permissions::from_mode(OWNER_EXECUTABLE)).unwrap();
+}
+
+#[tokio::test]
+async fn native_env_script_keeps_its_path_arguments_cwd_and_environment() {
+    use crate::platform::process::resolve_with;
+    use std::{fs, path::Path};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let script = fixture.path().join("fixture script");
+    script_at(
+        &script,
+        "#!/usr/bin/env sh\nprintf '%s\\n' \"$0\" \"$1\" \"$FIXTURE_VALUE\" > receipt\n",
+    );
+    let cwd = fixture.path().join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let search = Path::new("/bin").as_os_str().to_owned();
+    let program =
+        resolve_with(&script, &cwd, |key| (key == "PATH").then(|| search.clone())).unwrap();
+    let native = fs::canonicalize(&script).unwrap();
+    let mut command = program.command(["literal argument"]).unwrap();
+    command
+        .current_dir(&cwd)
+        .env_clear()
+        .env("PATH", search)
+        .env("FIXTURE_VALUE", "literal environment");
+    let mut child = spawn_now(command).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    child.cleanup().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(cwd.join("receipt")).unwrap(),
+        format!(
+            "{}\nliteral argument\nliteral environment\n",
+            native.display()
+        )
+    );
+}
+
+#[tokio::test]
+async fn native_scripts_refuse_unprotected_interpreters_at_selection_and_after_the_gate() {
+    use crate::platform::process::resolve_with;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let parent = fixture.path().join("bin");
+    fs::create_dir(&parent).unwrap();
+    let interpreter = parent.join("fixture-sh");
+    fs::copy("/bin/sh", &interpreter).unwrap();
+    let script = fixture.path().join("script");
+    let env_alias = fixture.path().join("env");
+    std::os::unix::fs::symlink("/usr/bin/env", &env_alias).unwrap();
+    let search = parent.as_os_str().to_owned();
+    let resolve = || {
+        resolve_with(&script, fixture.path(), |key| {
+            (key == "PATH").then(|| search.clone())
+        })
+    };
+    // These modes differ only in whether another user can replace an entry.
+    const SHARED: u32 = 0o777;
+    const PRIVATE: u32 = 0o700;
+    let protect = |mode| fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+    for shebang in [
+        interpreter.display().to_string(),
+        "/usr/bin/env fixture-sh".to_owned(),
+        format!("{} fixture-sh", env_alias.display()),
+    ] {
+        script_at(&script, &format!("#!{shebang}\nexit 0\n"));
+        protect(SHARED);
+        assert_eq!(
+            resolve().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        protect(PRIVATE);
+        let mut command = resolve()
+            .unwrap()
+            .command(std::iter::empty::<&str>())
+            .unwrap();
+        command
+            .current_dir(fixture.path())
+            .env_clear()
+            .env("PATH", &search);
+        let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+        let gate = gate.identify().await.unwrap();
+        protect(SHARED);
+        gate.admit().unwrap();
+        assert_eq!(
+            spawning.await.unwrap().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+// Darwin's kernel does not allow nested shebangs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_nested_shebang_checks_the_last_interpreters_identity() {
+    use crate::platform::process::resolve_with;
+    use std::fs;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let final_shell = fixture.path().join("final-sh");
+    fs::copy("/bin/sh", &final_shell).unwrap();
+    let interpreter = fixture.path().join("interpreter");
+    script_at(
+        &interpreter,
+        &format!("#!{}\nexit 0\n", final_shell.display()),
+    );
+    let script = fixture.path().join("script");
+    script_at(&script, &format!("#!{}\n", interpreter.display()));
+    let program = resolve_with(&script, fixture.path(), |_| None).unwrap();
+    let command = program.command(std::iter::empty::<&str>()).unwrap();
+    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let gate = gate.identify().await.unwrap();
+    fs::rename(&final_shell, fixture.path().join("formerly-selected")).unwrap();
+    fs::copy("/bin/sh", &final_shell).unwrap();
+    gate.admit().unwrap();
+    assert_eq!(
+        spawning.await.unwrap().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}

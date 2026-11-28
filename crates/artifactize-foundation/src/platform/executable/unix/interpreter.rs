@@ -9,6 +9,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(in crate::platform) mod shebang;
+
 /// Matches Linux's cap for symlink resolution (and bounds a cycle on other Unix hosts).
 const MAX_LINKS: usize = 40;
 

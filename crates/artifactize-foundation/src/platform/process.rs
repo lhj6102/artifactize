@@ -16,23 +16,26 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
-/// Select and bind the executable using the child's lookup environment. A writable or
-/// replaceable first match is an error, not permission to launch another PATH entry.
+/// Select and bind the executable and any script interpreters using the child's lookup
+/// environment. A writable or replaceable first match is an error, not permission
+/// to launch another PATH entry.
 pub fn resolve_with(
     program: &Path,
     cwd: &Path,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Program> {
-    super::program::select(program, cwd, &variable, Program::open)
+    super::program::select(program, cwd, &variable, |path| {
+        Program::open(path, Some(cwd), &variable)
+    })
 }
 
-/// Bind a path supplied by the caller (for example its own installed executable). For
-/// PATH lookup use [`resolve_with`], which returns the selected image rather than a path.
+/// Bind a path supplied by the caller (for example its own installed executable).
+/// For a custom lookup environment, use [`resolve_with`].
 pub fn resolved_command(
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> io::Result<ResolvedCommand> {
-    Program::open(program)?.command(args)
+    Program::open(program, None, &|name| std::env::var_os(name))?.command(args)
 }
 
 mod outcome;

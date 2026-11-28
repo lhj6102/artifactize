@@ -1,18 +1,15 @@
-//! Staged Unix executable images and the kernel shebang boundary.
+//! Staged Unix executable images.
 use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Seek, SeekFrom},
-    os::{
-        fd::RawFd,
-        unix::{ffi::OsStrExt, fs::FileExt},
-    },
-    path::{Path, PathBuf},
+    os::fd::RawFd,
+    path::PathBuf,
 };
 
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
 use super::super::Lease;
-use crate::platform::program;
 
 pub(super) struct Image {
     pub file: File,
@@ -154,7 +151,7 @@ pub(super) struct StagedPath {
 #[cfg(target_os = "macos")]
 impl StagedPath {
     pub fn new(image: &Image) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
         Ok(Self {
             path: std::ffi::CString::new(image.path.as_os_str().as_bytes())?,
             fd: image.file.as_raw_fd(),
@@ -182,125 +179,4 @@ impl StagedPath {
         }
         Ok(())
     }
-}
-
-pub(super) struct Shebang {
-    interpreter: PathBuf,
-    options: Vec<OsString>,
-}
-
-pub(super) fn shebang(file: &File) -> io::Result<Option<Shebang>> {
-    // Linux caps the entire first line at 256 bytes. Darwin's image activator accepts
-    // longer lines; inspect up to its 512-byte header rather than reading script content.
-    #[cfg(target_os = "linux")]
-    const HEADER_LIMIT: usize = 256;
-    #[cfg(not(target_os = "linux"))]
-    const HEADER_LIMIT: usize = 512;
-    const MARKER: &[u8] = b"#!";
-    let mut header = [0_u8; HEADER_LIMIT];
-    let read = file.read_at(&mut header, 0)?;
-    let Some(body) = header[..read].strip_prefix(MARKER) else {
-        return Ok(None);
-    };
-    let (line, options) = split_shebang(body, HEADER_LIMIT - MARKER.len())?;
-    let interpreter = PathBuf::from(OsStr::from_bytes(line));
-    if !interpreter.is_absolute() {
-        return Err(invalid_shebang());
-    }
-    Ok(Some(Shebang {
-        interpreter,
-        options,
-    }))
-}
-
-fn split_shebang(body: &[u8], limit: usize) -> io::Result<(&[u8], Vec<OsString>)> {
-    let whitespace = |byte: &u8| matches!(byte, b' ' | b'\t');
-    #[cfg(target_os = "linux")]
-    let end = body.iter().position(|byte| *byte == b'\n');
-    #[cfg(target_os = "macos")]
-    let end = body.iter().position(|byte| matches!(byte, b'\n' | b'#'));
-    #[cfg(target_os = "macos")]
-    if end.is_none() {
-        return Err(invalid_shebang());
-    }
-    let line = &body[..end.unwrap_or(body.len())];
-    if line.len() == limit || line.contains(&0) {
-        return Err(invalid_shebang());
-    }
-    let first = line
-        .iter()
-        .position(|byte| !whitespace(byte))
-        .ok_or_else(invalid_shebang)?;
-    let last = line
-        .iter()
-        .rposition(|byte| !whitespace(byte))
-        .expect("nonempty line");
-    let line = &line[first..=last];
-    let end = line.iter().position(whitespace).unwrap_or(line.len());
-    #[cfg(target_os = "linux")]
-    let args = line[end..]
-        .iter()
-        .position(|byte| !whitespace(byte))
-        .map(|first| OsStr::from_bytes(&line[end + first..]).to_owned())
-        .into_iter()
-        .collect();
-    #[cfg(target_os = "macos")]
-    let args = line[end..]
-        .split(whitespace)
-        .filter(|arg| !arg.is_empty())
-        .map(|arg| OsStr::from_bytes(arg).to_owned())
-        .collect();
-    Ok((&line[..end], args))
-}
-
-impl Shebang {
-    pub fn resolve(
-        self,
-        cwd: &Path,
-        environment: &BTreeMap<OsString, OsString>,
-    ) -> io::Result<(PathBuf, File, Vec<OsString>)> {
-        let (interpreter, file) = super::interpreter::trusted(&self.interpreter)?;
-        // A bare `env program` uses the child's explicit PATH. Dynamic env
-        // syntax or directories relative to the child's cwd cannot be pinned.
-        if self.interpreter == Path::new("/usr/bin/env") || interpreter == Path::new("/usr/bin/env")
-        {
-            let [name] = self.options.as_slice() else {
-                return Err(invalid_shebang());
-            };
-            let bytes = name.as_bytes();
-            if bytes.starts_with(b"-")
-                || bytes
-                    .iter()
-                    .any(|byte| byte.is_ascii_whitespace() || *byte == b'=')
-            {
-                return Err(invalid_shebang());
-            }
-            let name = Path::new(name);
-            let path = if name.is_absolute() {
-                name.to_owned()
-            } else {
-                let search = environment
-                    .get(OsStr::new("PATH"))
-                    .ok_or_else(invalid_shebang)?;
-                if bytes.contains(&b'/')
-                    || std::env::split_paths(search).any(|path| !path.is_absolute())
-                {
-                    return Err(invalid_shebang());
-                }
-                program::resolve_with(name, cwd, |key| environment.get(OsStr::new(key)).cloned())?
-            };
-            let (_, file) = super::interpreter::trusted(&path)?;
-            return Ok((name.to_owned(), file, Vec::new()));
-        }
-        // Names such as `sh` select an interpreter mode even when the file is also
-        // installed as `bash` or a multicall executable. Keep the original argv[0].
-        Ok((self.interpreter, file, self.options))
-    }
-}
-
-fn invalid_shebang() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "unsupported verified script interpreter declaration",
-    )
 }

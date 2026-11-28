@@ -3,7 +3,7 @@ use super::super::private::{
 };
 use super::{DigestBytes, Launch, Lease, Prepared, verify_image};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom},
     os::windows::{
@@ -95,7 +95,11 @@ pub struct Program {
 }
 
 impl Program {
-    pub(in crate::platform) fn open(path: &Path) -> io::Result<Self> {
+    pub(in crate::platform) fn open(
+        path: &Path,
+        _cwd: Option<&Path>,
+        _variable: &impl Fn(&str) -> Option<OsString>,
+    ) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
