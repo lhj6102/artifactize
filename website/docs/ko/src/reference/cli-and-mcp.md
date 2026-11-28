@@ -1,5 +1,7 @@
 # CLI와 MCP 레퍼런스 {#cli-and-mcp-reference}
 
+Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-cli)을 사용하세요.
+
 대부분의 `artifactize` 하위 명령에서는 하위 명령 이름 앞이나 뒤에 `--repo PATH`, `--state-dir PATH`, `--json` 옵션을 붙일 수 있습니다.
 - `monitor`와 `review`는 데스크톱 앱 실행 단축 명령이므로 `--json`을 받지 않습니다.
 - `mcp`는 `--repo`와 `--state-dir`를 사용하며, 항상 표준 출력(`stdout`)으로 JSON-RPC 메시지를 보내고 진단 로그는 표준 오류(`stderr`)에 출력합니다.
@@ -40,22 +42,22 @@
 | `cache list` | `--history` | 각 재사용 키의 최신(또는 전체) 캐시 기록을 나열합니다. | `0` |
 | `cache show KEY` | `--history` | 64자리 16진수 `KEY`의 캐시 기록을 JSON으로 출력합니다. | `0` (`4` 기록 없음) |
 | `cache rm KEY` | — | 해당 `KEY`의 로컬 캐시 기록을 삭제합니다. | `0` |
-| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent\|antigravity` | 표준 입력으로 API 키를 저장/삭제하거나 Codex, Claude Code 또는 Antigravity에 로그인하거나 로그아웃합니다. | `0` |
-| `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | `$STATE/auth/providers.json`의 사용자 지정 Agent 프로바이더를 관리합니다. | `0` |
+| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent` | 표준 입력으로 API 키를 저장/삭제하거나 Codex 또는 Claude Code에 로그인하거나 로그아웃합니다. | `0` |
+| `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Agent eval과 Chat의 직접 연결에 쓸 사용자 지정 프로바이더를 관리합니다. | `0` |
 | `models PROVIDER` | 내장 또는 사용자 지정 프로바이더 이름 | 해당 프로바이더에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
 | `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | 팀 리뷰 저장소 연결을 설정하고 결과를 동기화합니다. `summary`는 최상위 `executionPaths`를 공유하고 `execution.provenance.repoPath` 및 `execution.provenance.executionPaths`가 포함된 전체 `execution` 객체는 제외합니다. `full`은 `execution` 객체를 포함합니다. | `0` (`status` 미로그인 시 `1`) |
 | `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | 팀 리뷰 저장소 서버를 실행하고 토큰과 기록을 관리합니다. | `0` |
-| `doctor` | `--repo PATH` | 상태 디렉터리, 스키마, 제한 설정, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱, 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
+| `doctor` | `--repo PATH` | Verify를 실행할 준비가 됐는지 확인합니다. 상태 디렉터리, 스키마, 제한 설정, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱과 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
 | `limits` | `--signoff-idle-grace SECONDS` | 같은 상태 디렉터리를 쓰는 Run에 공통으로 적용할 한도를 `$STATE/limits.json`에서 조회하거나 설정합니다. | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | 처리할 요청이 남아 있지 않은 Run(`GREEN`/`RED`/`ERROR`/`INCOMPLETE`)의 임시 출력 폴더를 삭제하고 Agent 세션을 정리합니다. `--older-than`을 생략하면 정리 대상인 Run은 완료된 시점과 관계없이 모두 정리하며, `YELLOW` 및 실행 중 Run은 건너뜁니다. | `0` |
 | `monitor [PATH \| --repo PATH \| --all]` | 시작 범위는 하나만 지정할 수 있습니다 | 데스크톱 앱의 **Verify**를 열어 전체 프로젝트 목록을 보여 주거나 `PATH`의 브랜치를 선택합니다. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | **Review**에서 대기 중인 가장 최근 Human 리뷰를 엽니다. `REQUEST_ID`를 지정하면 필터에 해당하지 않아도 그 요청을 바로 엽니다. | `0` |
 
-Run을 시작한 곳의 기록이 있으면 `run show`와 `run_show`가 `origin`을 반환합니다. 값은 `{"kind":"cli"}`, `{"kind":"mcp"}`, `{"kind":"chat","sessionId":"...","title":"..."}` 중 하나입니다. Run과 대화를 오가는 방법은 [Chat](../guides/interfaces.md#chat)을 참고하세요.
+`run show`와 `run_show`는 새 Run을 어디서 시작했는지 `origin`에 표시합니다. 값은 `{"kind":"cli"}` 또는 `{"kind":"mcp"}`입니다. Chat에서 MCP 플러그인으로 제출한 Run도 MCP에서 시작한 것으로 표시합니다.
 
 ## 상태 디렉터리, 캐시, `limits.json` {#state-cache-and-limits}
 
-Artifactize는 로컬 Run 기록, 캐시, Agent 대화, 자격 증명(`codex`, API 키, 사용자 지정 프로바이더, 팀 리뷰 저장소 토큰)을 저장소 바깥의 상태 디렉터리 한 곳에 보관합니다. Claude Code와 Antigravity의 로그인 정보는 각 CLI에서 따로 보관합니다. 경로 우선순위는 `--state-dir PATH` → `$ARTIFACTIZE_STATE_HOME` → `$XDG_STATE_HOME/artifactize` → Windows의 `%LOCALAPPDATA%\artifactize` 또는 Linux·macOS의 `~/.local/state/artifactize`입니다. Microsoft Store 패키지는 별도 상태 디렉터리를 사용합니다. 상태 디렉터리가 Git 워크트리나 Artifactize 작업 공간 안에 있으면 `$STATE/auth/` 아래의 인증 파일 사용을 거부합니다.
+Verify는 로컬 Run 기록, 캐시, Agent 리뷰 대화, 팀 리뷰 저장소 설정을 저장소 바깥의 상태 디렉터리에 보관합니다. 경로 우선순위는 `--state-dir PATH` → `$ARTIFACTIZE_STATE_HOME` → `$XDG_STATE_HOME/artifactize` → Windows의 `%LOCALAPPDATA%\artifactize` 또는 Linux·macOS의 `~/.local/state/artifactize`입니다. Microsoft Store 패키지는 별도 상태 디렉터리를 사용합니다. Chat 대화와 저장된 프로바이더 자격 증명은 Verify 상태와 별도로 보관합니다. Claude Code는 로그인 정보를 따로 보관합니다.
 
 같은 상태 디렉터리를 사용하는 모든 Run에 공통으로 적용할 한도가 필요하면 `$STATE/limits.json`에서 설정하세요.
 
@@ -117,7 +119,7 @@ codex mcp add artifactize -- artifactize mcp                                    
 | `request_show` | **`id`** | 저장된 요청의 전체 JSON을 조회합니다. |
 | `session_show` | **`reference`**, 선택적 `summary` (불리언, 기본 `false`) | 저장된 Agent 리뷰 대화(또는 요약)를 조회합니다. |
 | `tools_check` | 선택적 `eval`, 또는 `artifact`, `audience` (`"agent"\|"human"`), `tool` | 선언된 리뷰 도구를 정적으로 검증합니다. |
-| `doctor` | 없음 | 로컬 상태, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱, 최신 릴리스를 점검합니다. |
+| `doctor` | 없음 | Verify를 실행할 준비가 됐는지 확인합니다. 로컬 상태, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱과 최신 릴리스를 점검합니다. |
 | `models` | **`provider`** | 내장 또는 사용자 지정 프로바이더의 모델 ID 목록을 조회합니다. |
 | `remote_status` | 없음 | 팀 리뷰 저장소 설정과 연결 가능 여부를 확인합니다. |
 | `cache_show` | **`key`**, 선택적 `history` (불리언, 기본 `false`) | 64자리 16진수 재사용 키의 캐시 기록을 조회합니다. |
@@ -131,3 +133,31 @@ MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상
 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
 백엔드 로그인이나 로그아웃, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
+
+## Chat CLI {#chat-cli}
+
+`artifactize-chat`은 작업 공간의 대화와 ACP 에이전트를 관리합니다. 설정 방법과 예시는 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. 모든 명령에서 `--host ssh://[user@]host[:port]`로 원격 Chat에 연결할 수 있습니다. 로컬 Chat에 별도 상태 디렉터리를 지정하려면 `--state-dir PATH`를 쓰세요. `--host`와 함께 쓸 수는 없습니다. `--json`을 쓰면 결과와 실시간 이벤트가 JSON Lines로 출력됩니다.
+
+`run`과 `send`에는 `--agent AGENT`로 ACP 코딩 에이전트를, `--backend BACKEND --model MODEL [--effort EFFORT]`로 직접 연결할 모델을 지정할 수 있습니다. 대상을 지정하지 않으면 `run`은 작업 공간의 기본 대상을 사용합니다(사용 가능한 기본 대상이 있는 경우). `send`는 세션에서 이미 쓰고 있는 대상을 그대로 사용합니다.
+
+| `artifactize-chat` 명령 | 용도 |
+|---|---|
+| `ls [--worktree PATH] [--query TEXT]` | 세션 목록을 표시합니다. 작업 공간이나 검색어로 좁힐 수 있습니다. |
+| `run WORKSPACE MESSAGE [--detach]` | 세션을 만들어 첫 메시지를 보냅니다. 세션 ID를 출력하고, `--detach`가 없으면 답변을 실시간으로 보여 줍니다. |
+| `attach SESSION` | 저장된 대화를 보여 주고, 연결을 끊을 때까지 새 내용도 이어서 표시합니다. |
+| `send SESSION MESSAGE` | 메시지를 보냅니다. 응답을 실시간으로 보려면 `attach`를 사용하세요. |
+| `logs SESSION` | 저장된 대화만 읽습니다. |
+| `projects` | 찾은 프로젝트와 워크트리 목록을 표시합니다. |
+| `move SESSION WORKSPACE` | 대화는 그대로 두고 다음 작업부터 다른 작업 공간을 사용합니다. |
+| `remove SESSION` | 작업 중이 아닌 세션을 대화와 함께 삭제합니다. |
+| `stop SESSION` | 진행 중인 작업과 그 작업에서 응답을 기다리는 권한 요청을 취소합니다. |
+| `permission SESSION REQUEST OPTION` | 제시된 선택지의 ID를 넘겨 대기 중인 권한 요청에 응답합니다. |
+| `chat-agent list` / `chat-agent probe AGENT [--refresh]` | 등록된 에이전트 목록을 표시하거나 특정 에이전트의 사용 가능 여부와 설정을 확인합니다. |
+| `chat-agent add AGENT COMMAND [--name NAME] [--arg ARG]... [--env NAME=VALUE]...` / `chat-agent remove AGENT` | 사용자 지정 ACP 실행 명령을 등록하거나 제거합니다. |
+| `chat-agent registry` / `chat-agent install DESCRIPTOR` | 레지스트리 항목을 표시하거나 검토한 JSON 파일에 적힌 에이전트를 그대로 설치합니다. |
+| `chat-agent trust list` / `chat-agent trust check AGENT WORKSPACE` | Workspace Trust 기록을 표시하거나, 해당 작업 공간에서 에이전트 실행을 신뢰하도록 설정했는지 확인합니다. |
+| `chat-agent trust grant WORKSPACE REQUIREMENT` / `chat-agent trust revoke AGENT SCOPE` | 검토한 요청 JSON 파일을 넘겨 신뢰를 허용하거나, 범위를 적은 JSON 파일을 넘겨 신뢰를 취소합니다. |
+| `login antigravity` / `logout antigravity` | Chat을 실행하는 컴퓨터에서 Antigravity에 로그인하거나 로그아웃합니다. |
+| `models AGENT` | ACP 에이전트에서 제공하는 모델과 설정 옵션을 확인합니다. |
+| `doctor` | Chat 에이전트 목록과 Workspace Trust 기록을 표시합니다. 에이전트를 실행하지는 않습니다. |
+| `plugins [--configure FILE]` | Chat 플러그인 목록을 표시하거나 JSON 배열로 목록 전체를 바꿉니다. [Chat을 Verify에 연결하기](../guides/interfaces.md#connect-chat-to-verify)를 참고하세요. |

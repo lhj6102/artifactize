@@ -30,6 +30,8 @@ codex plugin add artifactize@artifactize
 
 **기타 호스트 (수동 설정)**: 표준 입출력(stdio)으로 `artifactize mcp`를 등록하고([MCP 서버 등록](../reference/cli-and-mcp.md#register-the-mcp-server)), [`hey-arti/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/hey-arti/SKILL.md)와 [`focus-then-sweep/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/focus-then-sweep/SKILL.md) 원본 파일을 대화에 첨부하세요. 플러그인을 설치한 호스트에는 MCP 서버를 따로 등록하지 마세요.
 
+Artifactize Chat에서는 [Chat용 MCP 플러그인을 설정하세요](../guides/interfaces.md#connect-chat-to-verify). 위의 Claude Code와 Codex 설치 명령은 Chat 설정을 바꾸지 않습니다.
+
 ## Hey Arti: 프로젝트 구조 설계와 점검 {#hey-arti-shape-and-audit-your-project}
 
 Claude Code에서는 `/artifactize:hey-arti`를 입력하고, Codex에서는 `$` 스킬 선택기에서 `$artifactize:hey-arti`를 고릅니다.
