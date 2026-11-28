@@ -26,5 +26,5 @@ Packages: `acp` is `artifactize-acp`.
 ## Review invariants
 
 - **ACP-TRUST-IDENTITY**: the executable the user consented to is the executable that runs, for a fresh start and for a reused process: neither another operating-system user nor a change to the consented files can put different code in its place.
-- **ACP-CONFIG-SOURCES**: every source an agent's launch configuration can come from is outside the repository.
+- **ACP-CONFIG-SOURCES**: every source the host builds an agent's launch configuration (command, arguments, environment) from is outside the repository. What the agent itself reads once it runs in the workspace is the agent's own (ACP-WORKSPACE-SPAWN).
 - **ACP-SELF-REPORT**: nothing an agent reports about itself, such as a tool call's kind or locations, decides a permission or a security check.
