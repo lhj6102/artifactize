@@ -37,3 +37,17 @@ artf spec-chat-daemon = spec!(file = "chat-daemon/daemon.md")
 artf spec-chat-client = spec!(file = "chat-daemon/client.md")
 
 artf spec-desktop-shell = spec!(file = "desktop-shell.md")
+
+// A domain with more than one consumer seam keeps its spec as a folder with one file per seam
+// (EG-SEAM-FILES); each folder is the whole of its seam files.
+artf spec-verify = {
+  path = "project-specs/verify-engine/"
+  parts = [spec-verify-engine, spec-verify-library, spec-verify-mcp, spec-verify-cli]
+  basis = true
+}
+
+artf spec-chat = {
+  path = "project-specs/chat-daemon/"
+  parts = [spec-chat-daemon, spec-chat-client]
+  basis = true
+}

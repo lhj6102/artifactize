@@ -36,7 +36,8 @@ artf workspace-boundary : files = {
     title = "Workspace dependencies obey every domain boundary"
     deps = [
       boundary-member-manifests, engine-cargo-lock, spec-foundation-provider,
-      spec-verify-engine, spec-acp-adapter, spec-chat-daemon, spec-chat-client,
+      spec-verify-engine, spec-verify-library, spec-verify-mcp, spec-verify-cli,
+      spec-acp-adapter, spec-chat-daemon, spec-chat-client,
       spec-desktop-shell,
     ]
   }

@@ -97,8 +97,8 @@ artf desktop : app = {
   eval clippy : runtime(command = "node", args = ["harness/harness.mts", "clippy"], timeout_ms = 1800000) = {
     title = "Clippy passes for every Rust target"
     deps = [
-      desktop-ui, base-foundation, base-provider, engine-harness, engine-core, engine-tools,
-      chat-client, engine-cargo-lock, engine-cargo-manifest,
+      desktop-ui, desktop-backend, base-foundation, base-provider, engine-harness, engine-core,
+      engine-tools, chat-client, engine-cargo-lock, engine-cargo-manifest,
     ]
   }
 
@@ -157,8 +157,8 @@ artf desktop : app = {
   eval tests : runtime(command = "node", args = ["harness/harness.mts", "test"], timeout_ms = 1800000) = {
     title = "The Rust crate tests pass"
     deps = [
-      desktop-ui, base-foundation, base-provider, engine-harness, engine-core, engine-tools,
-      chat-client, engine-cargo-lock, engine-cargo-manifest,
+      desktop-ui, desktop-backend, base-foundation, base-provider, engine-harness, engine-core,
+      engine-tools, chat-client, engine-cargo-lock, engine-cargo-manifest,
     ]
   }
 }
