@@ -23,23 +23,7 @@ pub(super) async fn follow(
     };
     let replay = view(saved).map_err(io::Error::other)?;
     let mut previous = state_key(&replay.session, &replay.live_config_options)?;
-    daemon
-        .write(
-            output,
-            Reply::ReplayStart {
-                session: Box::new(replay.session),
-                live_config_options: replay.live_config_options,
-                handoff_from: replay.handoff_from,
-                cursor,
-            },
-        )
-        .await?;
-    for turn in replay.turns {
-        daemon
-            .write(output, Reply::ReplayTurn(Box::new(turn)))
-            .await?;
-    }
-    daemon.write(output, Reply::ReplayEnd).await?;
+    write_pages(daemon, output, replay, cursor).await?;
     let path = crate::chat::path(daemon.chat.state(), id);
     loop {
         (&mut changed).await;
@@ -88,6 +72,31 @@ pub(super) async fn follow(
                 .await?;
         }
     }
+}
+
+pub(super) async fn write_pages(
+    daemon: &Daemon,
+    output: &mut (impl AsyncWrite + Unpin),
+    replay: client::View,
+    cursor: u64,
+) -> io::Result<()> {
+    daemon
+        .write(
+            output,
+            Reply::ReplayStart {
+                session: Box::new(replay.session),
+                live_config_options: replay.live_config_options,
+                handoff_from: replay.handoff_from,
+                cursor,
+            },
+        )
+        .await?;
+    for turn in replay.turns {
+        daemon
+            .write(output, Reply::ReplayTurn(Box::new(turn)))
+            .await?;
+    }
+    daemon.write(output, Reply::ReplayEnd).await
 }
 
 fn state_key(session: &client::Session, options: &[client::ConfigOption]) -> io::Result<Vec<u8>> {

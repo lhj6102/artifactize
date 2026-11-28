@@ -184,7 +184,12 @@ impl Client {
         }
         let mut channel = self.connect().await?;
         wire::write(&mut channel.stream, &request).await?;
-        read_reply(&mut channel).await
+        let reply = read_reply(&mut channel).await?;
+        if matches!(reply, Reply::ReplayStart { .. }) {
+            let (view, _) = read_replay(&mut channel, reply).await?;
+            return Ok(Reply::View(Box::new(view)));
+        }
+        Ok(reply)
     }
 
     pub async fn attach(&self, id: SessionId) -> Result<Attachment, Error> {
@@ -202,33 +207,45 @@ impl Attachment {
     pub async fn next(&mut self) -> Result<Follow, Error> {
         match read_reply(&mut self.channel).await? {
             Reply::Follow(follow) => Ok(*follow),
-            Reply::ReplayStart {
-                session,
-                live_config_options,
-                handoff_from,
-                cursor,
-            } => {
-                let mut turns = Vec::new();
-                loop {
-                    match read_reply(&mut self.channel).await? {
-                        Reply::ReplayTurn(turn) => turns.push(*turn),
-                        Reply::ReplayEnd => break,
-                        _ => return Err(Error::Protocol),
-                    }
-                }
+            reply @ Reply::ReplayStart { .. } => {
+                let (view, cursor) = read_replay(&mut self.channel, reply).await?;
                 Ok(Follow::Replay {
-                    view: Box::new(View {
-                        session: *session,
-                        turns,
-                        live_config_options,
-                        handoff_from,
-                    }),
+                    view: Box::new(view),
                     cursor,
                 })
             }
             _ => Err(Error::Protocol),
         }
     }
+}
+
+async fn read_replay(channel: &mut Channel, reply: Reply) -> Result<(View, u64), Error> {
+    let Reply::ReplayStart {
+        session,
+        live_config_options,
+        handoff_from,
+        cursor,
+    } = reply
+    else {
+        return Err(Error::Protocol);
+    };
+    let mut turns = Vec::new();
+    loop {
+        match read_reply(channel).await? {
+            Reply::ReplayTurn(turn) => turns.push(*turn),
+            Reply::ReplayEnd => break,
+            _ => return Err(Error::Protocol),
+        }
+    }
+    Ok((
+        View {
+            session: *session,
+            turns,
+            live_config_options,
+            handoff_from,
+        },
+        cursor,
+    ))
 }
 
 async fn read_reply(channel: &mut Channel) -> Result<Reply, Error> {

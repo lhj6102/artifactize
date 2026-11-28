@@ -146,6 +146,19 @@ impl Daemon {
                 let id = parse_id(&id).map_err(io::Error::other)?;
                 return self.follow(stream, &id).await;
             }
+            Request::Read { id } => {
+                match self
+                    .chat
+                    .open_snapshot(&parse_id(&id).map_err(io::Error::other)?)
+                    .await
+                {
+                    Ok((snapshot, cursor)) => {
+                        let replay = view(snapshot).map_err(io::Error::other)?;
+                        return conversation::write_pages(&self, &mut stream, replay, cursor).await;
+                    }
+                    Err(error) => return self.write(&mut stream, Reply::Failed(error)).await,
+                }
+            }
             Request::PluginPipe { token } => {
                 return crate::plugins::relay::serve(stream, &token).await;
             }
