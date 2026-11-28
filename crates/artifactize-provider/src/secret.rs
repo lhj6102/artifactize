@@ -44,9 +44,19 @@ pub use stream::{REDACTED, StreamRedactor};
 
 /// Managed credentials. A consumer can scrub text and payloads without exposing their values.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Inventory(Vec<String>);
+pub struct Inventory {
+    values: Vec<String>,
+    unavailable: bool,
+}
 
 impl Inventory {
+    pub(crate) fn withheld() -> Self {
+        Self {
+            unavailable: true,
+            ..Self::default()
+        }
+    }
+
     /// Read the credentials of this profile without authenticating, refreshing, or initiating HTTP.
     pub fn read(
         providers: Option<&crate::auth::Location>,
@@ -67,7 +77,7 @@ impl Inventory {
     }
 
     pub fn include(&mut self, value: String) {
-        if value.is_empty() || self.0.contains(&value) {
+        if value.is_empty() || self.values.contains(&value) {
             return;
         }
         // The same credential may reach an error via Rust Debug or a structured JSON
@@ -75,28 +85,32 @@ impl Inventory {
         let debug = format!("{value:?}");
         let json = serde_json::to_string(&value).expect("string is serializable");
         for encoded in [&debug[1..debug.len() - 1], &json[1..json.len() - 1]] {
-            if encoded != value && !self.0.iter().any(|known| known == encoded) {
-                self.0.push(encoded.to_owned());
+            if encoded != value && !self.values.iter().any(|known| known == encoded) {
+                self.values.push(encoded.to_owned());
             }
         }
-        self.0.push(value);
+        self.values.push(value);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        !self.unavailable && self.values.is_empty()
     }
 
     pub fn merge(&mut self, other: Self) {
-        for value in other.0 {
-            if !self.0.contains(&value) {
-                self.0.push(value);
+        self.unavailable |= other.unavailable;
+        for value in other.values {
+            if !self.values.contains(&value) {
+                self.values.push(value);
             }
         }
     }
 
     /// Include additional caller-owned secrets without taking ownership of their source.
     pub fn stream_with(&self, additional: impl IntoIterator<Item = String>) -> StreamRedactor {
-        StreamRedactor::new(self.0.iter().cloned().chain(additional))
+        if self.unavailable {
+            return StreamRedactor::withheld();
+        }
+        StreamRedactor::new(self.values.iter().cloned().chain(additional))
     }
 
     pub fn stream(&self) -> StreamRedactor {
@@ -104,7 +118,8 @@ impl Inventory {
     }
 
     pub fn contains(&self, text: &str) -> bool {
-        self.0.iter().any(|secret| text.contains(secret))
+        self.unavailable && !text.is_empty()
+            || self.values.iter().any(|secret| text.contains(secret))
     }
 
     pub fn scrub(&self, text: &str) -> String {
@@ -135,13 +150,17 @@ impl Inventory {
 
     pub(crate) fn contains_piece(&self, text: &str) -> bool {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        self.0.iter().any(|secret| holds_piece(&text, secret))
+        self.unavailable && !text.is_empty()
+            || self.values.iter().any(|secret| holds_piece(&text, secret))
     }
 
     pub fn diagnostic(&self, text: &str, max_chars: usize) -> String {
+        if self.unavailable {
+            return String::new();
+        }
         server_text(
             text,
-            &self.0.iter().map(String::as_str).collect::<Vec<_>>(),
+            &self.values.iter().map(String::as_str).collect::<Vec<_>>(),
             max_chars,
         )
     }

@@ -45,7 +45,7 @@ pub fn share(path: &Path) {
     } else {
         "*S-1-1-0:(M)"
     };
-    let output = Command::new("icacls.exe")
+    let output = Command::new(system_program("icacls.exe"))
         .arg(path)
         .args(["/grant", grant])
         .output()
@@ -58,8 +58,9 @@ pub fn share(path: &Path) {
 pub fn assert_owner_only(path: &Path) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    // Ignore file type and set-id bits, and require exactly rw or rwx for the owner.
-    const MODE_BITS: u32 = 0o777;
+    // Ignore execute bits on files; they do not grant read or write access.
+    const OTHER_FILE_ACCESS: u32 = 0o066;
+    const OTHER_DIRECTORY_ACCESS: u32 = 0o077;
     const OWNER_FILE: u32 = 0o600;
     const OWNER_DIR: u32 = 0o700;
     let metadata = fs::symlink_metadata(path).unwrap();
@@ -69,16 +70,14 @@ pub fn assert_owner_only(path: &Path) {
         fs::metadata(parent).unwrap().uid(),
         "{path:?}"
     );
-    let owner_mode = if metadata.is_dir() {
-        OWNER_DIR
+    let (owner_access, other_access) = if metadata.is_dir() {
+        (OWNER_DIR, OTHER_DIRECTORY_ACCESS)
     } else {
-        OWNER_FILE
+        (OWNER_FILE, OTHER_FILE_ACCESS)
     };
-    assert_eq!(
-        metadata.permissions().mode() & MODE_BITS,
-        owner_mode,
-        "{path:?}"
-    );
+    let mode = metadata.permissions().mode();
+    assert_eq!(mode & owner_access, owner_access, "{path:?}");
+    assert_eq!(mode & other_access, 0, "{path:?}");
 }
 
 // Windows permissions are access rules, not mode bits; inspect the ACL independently of Base.
@@ -86,7 +85,7 @@ pub fn assert_owner_only(path: &Path) {
 pub fn assert_owner_only(path: &Path) {
     use std::process::Command;
 
-    let output = Command::new("powershell.exe")
+    let output = Command::new(system_program("WindowsPowerShell/v1.0/powershell.exe"))
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
         .arg(
             r#"
@@ -96,7 +95,8 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $acl = Get-Acl -LiteralPath $env:BASE_CONTRACT_ACL_PATH
 # Default ownership may be administrative on an elevated token; check access grants.
 $other = $acl.GetAccessRules($true, $true, $sidType) | Where-Object {
-    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $user
+    $readWrite = [Security.AccessControl.FileSystemRights]::ReadData -bor [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData
+    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $user -and ($_.FileSystemRights -band $readWrite)
 }
 if ($other) { throw 'Non-owner allow rule on a private path' }
 "#,
@@ -122,9 +122,15 @@ pub use directory_alias as native_alias;
 // that actually enters it. Both names come from the owned test fixture.
 #[cfg(windows)]
 pub fn directory_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
-    let output = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .args([alias, path])
+    use std::os::windows::process::CommandExt;
+    // Keep paths out of shell syntax. A quoted env expansion is data even if the native
+    // temp path contains &, %, spaces, or parentheses. Windows filenames cannot contain quotes.
+    let output = std::process::Command::new(system_program("cmd.exe"))
+        .env("BASE_CONTRACT_LINK", alias)
+        .env("BASE_CONTRACT_LINK_TARGET", path)
+        .raw_arg(
+            r#"/d /v:off /s /c "mklink /j "%BASE_CONTRACT_LINK%" "%BASE_CONTRACT_LINK_TARGET%"""#,
+        )
         .output()
         .expect("create the Windows junction fixture");
     assert!(output.status.success(), "mklink: {output:?}");
@@ -140,6 +146,45 @@ pub fn native_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
     } else {
         directory_alias(path, alias)
     }
+}
+
+// Resolve declared native fixture utilities in the Windows system directory, never PATH.
+#[cfg(windows)]
+fn system_program(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system directory"))
+        .join("System32")
+        .join(name)
+}
+
+/// For fresh private creation, remove the runner's umask in a disposable Unix process.
+/// The shell is the Unix standard program and receives the test name as an argument.
+#[cfg(unix)]
+pub fn privacy_process() -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "umask 000; exec \"$@\"", "base-privacy"])
+        .arg(std::env::current_exe().unwrap());
+    command
+}
+
+// Windows has no umask; the fixture gives its parent an inheritable ACL instead.
+#[cfg(windows)]
+pub fn privacy_process() -> std::process::Command {
+    std::process::Command::new(std::env::current_exe().unwrap())
+}
+
+/// Install the actual test binary as a nonstandard native program, with a neighboring
+/// `.exe` decoy as well as a same-name decoy in the child's search environment.
+pub fn launch_program(bin: &Path, decoy: &Path) -> (String, std::path::PathBuf) {
+    let name = "contract-child.native";
+    let selected = bin.join(name);
+    fs::copy(std::env::current_exe().unwrap(), &selected).unwrap();
+    executable(&selected);
+    for path in [bin.join(format!("{name}.exe")), decoy.join(name)] {
+        fs::write(&path, b"not the resolved program").unwrap();
+        executable(&path);
+    }
+    (name.to_owned(), selected)
 }
 
 /// Install actual copies of a test-owned executable, including explicit executable names

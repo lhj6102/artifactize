@@ -58,13 +58,19 @@ pub async fn list(
     route: &HttpRoute,
     location: Result<&Location, &str>,
 ) -> Result<Vec<ListedModel>, String> {
-    let mut managed = Inventory::read(route.location.as_ref(), location.ok());
+    let history = crate::secret::history::History::watch(route.location.as_ref(), location.ok())
+        .map_err(|_| "Cannot protect credentials during model listing.".to_owned())?;
+    let key = route.key.as_ref().map_or("", |key| key.expose());
+    let managed = || {
+        let mut inventory = Inventory::read(route.location.as_ref(), location.ok());
+        inventory.include(key.to_owned());
+        history.update(inventory)
+    };
+    let _ = managed();
     if route.api == Api::Codex {
         return super::codex::models(&route.base, location, managed).await;
     }
-    let key = route.key.as_ref().map_or("", |key| key.expose());
-    managed.include(key.to_owned());
-    list_at(route.api, key, super::adapter_base(&route.base), &managed).await
+    list_at(route.api, key, super::adapter_base(&route.base), managed).await
 }
 
 pub(super) fn scrub_models(models: Vec<ListedModel>, managed: &Inventory) -> Vec<ListedModel> {
@@ -92,9 +98,11 @@ async fn list_at(
     api: Api,
     key: &str,
     base: &str,
-    managed: &Inventory,
+    current: impl Fn() -> Inventory,
 ) -> Result<Vec<ListedModel>, String> {
-    let http = rig_reqwest::ReqwestClient::from(super::http_client()?);
+    let http = rig_reqwest::ReqwestClient::from(
+        super::http_client().map_err(|error| current().scrub(&error))?,
+    );
     let request = async {
         match api {
             Api::OpenaiResponses | Api::OpenaiChat => {
@@ -123,14 +131,15 @@ async fn list_at(
             }
         }
     };
-    let models = tokio::time::timeout(LIST_TIMEOUT, request)
-        .await
-        .map_err(|_| "Model listing timed out.".to_owned())?
+    let result = tokio::time::timeout(LIST_TIMEOUT, request).await;
+    let managed = current();
+    let models = result
+        .map_err(|_| managed.scrub("Model listing timed out."))?
         .map_err(|error| {
             let text =
                 managed.diagnostic(&super::diagnostic_text(&error), super::MAX_DIAGNOSTIC_CHARS);
             if text == crate::secret::WITHHELD {
-                format!("Model listing failed: {text}")
+                managed.scrub(&format!("Model listing failed: {text}"))
             } else {
                 text
             }
@@ -150,7 +159,7 @@ async fn list_at(
                 )
             })
             .collect(),
-        managed,
+        &managed,
     ))
 }
 

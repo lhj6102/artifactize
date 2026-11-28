@@ -349,15 +349,20 @@ pub(super) async fn sign_in_opening(
             ("code_verifier", &pending.verifier),
             ("redirect_uri", redirect_uri),
         ],
-        None,
+        super::Exchange::Authorization,
     )
     .await
-    .map_err(|error| error.message)?;
+    .map_err(|error| {
+        crate::secret::Inventory::new([code.to_string(), pending.verifier.clone()])
+            .scrub(&error.diagnostic().message)
+    })?;
     let credentials = credentials(tokens, now()?)?;
     let _lock = storage.lock(LOCK).await?;
     // A fresh sign-in may replace malformed old state as well.
-    let _ = super::read_stored(storage);
-    credentials.record(storage);
+    if let Ok(Some(previous)) = super::read_stored(storage) {
+        previous.publish(storage)?;
+    }
+    credentials.publish(storage)?;
     storage.save(CREDENTIALS, &credentials)
 }
 

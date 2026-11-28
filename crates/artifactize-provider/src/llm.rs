@@ -241,7 +241,13 @@ impl Client {
             providers: location,
             codex: codex_location.as_ref().ok().cloned(),
         };
-        let managed = History::watch(sources.providers.as_ref(), sources.codex.as_ref());
+        let managed =
+            History::watch(sources.providers.as_ref(), sources.codex.as_ref()).map_err(|_| {
+                Failure::new(
+                    Code::ProviderError,
+                    "Cannot protect credentials during the provider turn.",
+                )
+            })?;
         let mut observed = sources.inventory();
         if api == Api::Codex {
             managed.update(observed);
@@ -379,17 +385,19 @@ impl Client {
 
     /// Structured output constrains the final answer only; tool calls keep their contract.
     /// Merge Anthropic's format with the reasoning effort already in output_config, and
-    /// Gemini's with the thinking level already in generationConfig.
+    /// Gemini's with the thinking level already in generationConfig. A malformed
+    /// parameters value, or a malformed configuration section, contributes no settings.
     pub fn output_format(api: Api, parameters: &mut Value, name: &str, schema: Value) {
-        fn section<'a>(parameters: &'a mut Value, name: &str) -> &'a mut Map<String, Value> {
-            parameters
-                .as_object_mut()
-                .expect("parameters object")
-                .entry(name)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .expect("parameter section object")
+        fn object(value: &mut Value) -> &mut Map<String, Value> {
+            if !value.is_object() {
+                *value = Value::Object(Map::new());
+            }
+            value.as_object_mut().expect("initialized parameter object")
         }
+        fn section<'a>(parameters: &'a mut Value, name: &str) -> &'a mut Map<String, Value> {
+            object(object(parameters).entry(name).or_insert(Value::Null))
+        }
+        let _ = object(parameters);
         match api {
             Api::OpenaiResponses | Api::Codex => {
                 parameters["text"] = json!({"format":{

@@ -30,9 +30,20 @@ impl StreamRedactor {
         }
     }
 
+    pub(crate) fn withheld() -> Self {
+        Self {
+            replacement: "".into(),
+            ..Self::new([])
+        }
+    }
+
     /// Push a chunk and emit the safe prefix whose characters can no longer begin or extend into
     /// any known secret.
     pub fn push(&mut self, chunk: &str) -> String {
+        if self.replacement.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
         if self.secrets.is_empty() {
             return chunk.to_owned();
         }
@@ -50,6 +61,10 @@ impl StreamRedactor {
     /// prose, say) may show now: everything except any tail that could still begin or extend into
     /// a known secret. That tail stays pending so the stream's next chunk completes or clears it.
     pub fn release(&mut self) -> String {
+        if self.replacement.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
         if self.secrets.is_empty() {
             return std::mem::take(&mut self.pending);
         }
@@ -63,6 +78,10 @@ impl StreamRedactor {
 
     /// Flush the trailing sliding window at turn end.
     pub fn flush(&mut self) -> String {
+        if self.replacement.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
         if self.secrets.is_empty() {
             return std::mem::take(&mut self.pending);
         }
@@ -71,6 +90,9 @@ impl StreamRedactor {
 
     /// Redact a complete string in one shot while preserving newlines.
     pub fn redact_all(&self, text: &str) -> String {
+        if self.replacement.is_empty() {
+            return String::new();
+        }
         if self.secrets.is_empty() || text.is_empty() {
             return text.to_owned();
         }
@@ -125,8 +147,11 @@ fn replacement(secrets: &[String]) -> String {
     if !contains_secret && !secrets.iter().any(|secret| secret.contains(['[', ']'])) {
         return REDACTED.to_owned();
     }
-    let separator = ('\u{e000}'..='\u{f8ff}')
-        .chain('\u{f0000}'..='\u{ffffd}')
+    // Unicode private-use blocks are valid text without assigned display meaning.
+    const BMP_PRIVATE_USE: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{f8ff}';
+    const SUPPLEMENTARY_PRIVATE_USE: std::ops::RangeInclusive<char> = '\u{f0000}'..='\u{ffffd}';
+    let separator = BMP_PRIVATE_USE
+        .chain(SUPPLEMENTARY_PRIVATE_USE)
         .find(|character| !secrets.iter().any(|secret| secret.contains(*character)));
     match (separator, contains_secret) {
         (Some(separator), false) => format!("{separator}{REDACTED}{separator}"),

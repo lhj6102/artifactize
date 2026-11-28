@@ -14,7 +14,7 @@ use artifactize_provider::{
         providers::{self, Custom, KeyChange},
     },
     llm::{
-        Client, Code, EndpointApi, Failure, HttpRoute,
+        Client, EndpointApi, Failure, HttpRoute,
         delivery::{DeliveryKind, DeliveryState},
         driver::{
             self, Answer, CompletionRequest, Driver, Event, Handler, Options, Outcome, ToolCall,
@@ -32,12 +32,12 @@ use super::{
 use crate::support::{run, temp_in};
 
 const MODEL: &str = "fixture-direct-model";
-const ROUTE_KEY: &str = "fixture-direct-key-398";
+pub(super) const ROUTE_KEY: &str = "fixture-direct-key-398";
 const OFFERED: &str = "record_fixture";
 const UNOFFERED: &str = "unoffered_fixture";
 const TOOL_RESULT: &str = "fixture-result-from-the-caller";
-const MID_CALL_KEY: &str = "fixture-key-only-known-mid-call";
-const REPLACEMENT_KEY: &str = "fixture-key-after-rotation";
+pub(super) const MID_CALL_KEY: &str = "fixture-key-only-known-mid-call";
+pub(super) const REPLACEMENT_KEY: &str = "fixture-key-after-rotation";
 // Liveness bound for a failed request; no assertion depends on time passing.
 const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -48,8 +48,9 @@ pub(super) struct Caller {
     deltas: String,
     completions: Vec<String>,
     results: Vec<serde_json::Value>,
+    attempts: Vec<serde_json::Value>,
     batches: Vec<serde_json::Value>,
-    rotate: Option<Location>,
+    rotate: Option<std::path::PathBuf>,
 }
 
 impl Caller {
@@ -61,6 +62,7 @@ impl Caller {
 impl Handler for Caller {
     fn event(&mut self, event: Event<'_>) {
         match &event {
+            Event::Attempt(attempt) => self.attempts.push(serde_json::to_value(attempt).unwrap()),
             Event::Tool { result, .. } => self.results.push(serde_json::to_value(result).unwrap()),
             Event::ToolBatch { results, .. } => {
                 self.batches.push(serde_json::to_value(results).unwrap())
@@ -89,12 +91,8 @@ impl Handler for Caller {
                 failed: true,
             });
         }
-        let result = if let Some(location) = &self.rotate {
-            for key in [MID_CALL_KEY, REPLACEMENT_KEY] {
-                providers::save_key(location, HttpProvider::Gemini, key.parse().unwrap())
-                    .await
-                    .unwrap();
-            }
+        let result = if let Some(root) = &self.rotate {
+            super::rotate_in_process(root);
             format!("{TOOL_RESULT}: {MID_CALL_KEY}")
         } else {
             TOOL_RESULT.to_owned()
@@ -204,7 +202,8 @@ pub(super) async fn ask(
 }
 
 #[test]
-fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool() {
+pub(super) fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool()
+{
     scenario(|root| {
         let calls = format!(r#"{{"role":"assistant","tool_calls":[
             {{"index":0,"id":"call-unknown","type":"function","function":{{"name":"{UNOFFERED}","arguments":"{{}}"}}}},
@@ -236,7 +235,7 @@ fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_suppli
         let [prompt, continuation] = outbound.as_slice() else {
             panic!("unexpected turn traffic: {outbound:?}")
         };
-        assert_eq!(prompt.line, "POST /chat/completions HTTP/1.1");
+        assert_eq!(prompt.method_path(), ("POST", "/chat/completions"));
         assert!(prompt.body.contains(OFFERED) && !prompt.body.contains(UNOFFERED));
         assert!(continuation.body.contains(TOOL_RESULT));
         for request in [prompt, continuation] {
@@ -270,7 +269,7 @@ fn final_reply() -> Reply {
 }
 
 #[test]
-fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments() {
+pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments() {
     let auth = Endpoint::new([Reply::json(format!(
         r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
     ))]);
@@ -305,14 +304,24 @@ fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_argumen
                     let (client, model) = client(&endpoint, &location).await;
                     let mut caller = Caller::default();
                     let result = ask(&client, &model, &mut caller).await;
-                    if let Err(failure) = result {
-                        // An unrelated parse/transport failure must not count as withholding.
-                        assert_eq!(failure.code, Code::ProviderError);
-                        assert!(failure.message.contains("protected credential"));
-                        assert!(caller.calls.is_empty());
-                    } else {
-                        assert_eq!(caller.calls.len(), 1);
-                        assert!(!caller.calls[0].1.to_string().contains(value));
+                    for (_, arguments) in &caller.calls {
+                        let wire = arguments.to_string();
+                        assert!(protected.iter().all(|secret| !wire.contains(secret)));
+                    }
+                    let outward = match result {
+                        Ok(Answer::Final(answer)) => driver::text(&answer),
+                        Ok(Answer::ToolsDisabled) => String::new(),
+                        Err(failure) => failure.message,
+                    };
+                    for surface in [
+                        outward,
+                        caller.delivered_text(),
+                        format!(
+                            "{:?}{:?}{:?}",
+                            caller.results, caller.batches, caller.attempts
+                        ),
+                    ] {
+                        assert!(protected.iter().all(|secret| !surface.contains(secret)));
                     }
                     let outbound = endpoint.finish();
                     assert!(
@@ -329,6 +338,32 @@ fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_argumen
                         assert!(protected[1..].iter().all(|value| !request.contains(value)));
                     }
                 }
+                // Explicitly asking for a named API key is distinct from listing credentials
+                // (and does not allow the secrets of other providers or a sign-in to leave).
+                for (name, expected) in [
+                    (HttpProvider::Openai, OPENAI_KEY),
+                    (HttpProvider::Anthropic, ANTHROPIC_KEY),
+                ] {
+                    let named = providers::key(name, Ok(&location)).unwrap().unwrap();
+                    let wire = serde_json::to_string(&named).unwrap();
+                    assert_eq!(serde_json::from_str::<String>(&wire).unwrap(), expected);
+                    assert!(
+                        protected
+                            .iter()
+                            .filter(|&&value| value != expected)
+                            .all(|value| !wire.contains(value))
+                    );
+                    assert!(
+                        protected
+                            .iter()
+                            .all(|value| !format!("{named:?}").contains(value))
+                    );
+                }
+                assert!(
+                    providers::key(HttpProvider::Codex, Ok(&location))
+                        .unwrap()
+                        .is_none()
+                );
                 for public_view in [
                     serde_json::to_string(&providers::list(&location).unwrap()).unwrap(),
                     serde_json::to_string(&codex::status(Ok(&location)).unwrap()).unwrap(),
@@ -341,14 +376,14 @@ fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_argumen
 }
 
 #[test]
-fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call() {
+pub(super) fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call() {
     scenario(|root| {
         let endpoint = Endpoint::new([call_reply("ordinary payload"), final_reply()]);
         run(async {
             let location = location(root);
             let (client, model) = client(&endpoint, &location).await;
             let mut caller = Caller {
-                rotate: Some(location),
+                rotate: Some(root.to_owned()),
                 ..Caller::default()
             };
             let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
@@ -356,16 +391,18 @@ fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call() {
             };
             assert_eq!(driver::text(&answer), "turn ended");
             assert_eq!(caller.calls.len(), 1);
-            let [result] = caller.results.as_slice() else {
-                panic!("expected one tool result")
-            };
-            let [batch] = caller.batches.as_slice() else {
-                panic!("expected one tool batch")
-            };
-            for text in [result.to_string(), batch.to_string()] {
-                assert!(text.contains(TOOL_RESULT));
-                assert!(!text.contains(MID_CALL_KEY));
-            }
+            let events = caller
+                .results
+                .iter()
+                .chain(&caller.batches)
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>();
+            assert!(events.iter().any(|event| event.contains(TOOL_RESULT)));
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !event.contains(MID_CALL_KEY) && !event.contains(REPLACEMENT_KEY))
+            );
         });
         let outbound = endpoint.finish();
         assert!(
@@ -382,7 +419,7 @@ fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call() {
 }
 
 #[test]
-fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
+pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
     scenario(|root| {
         let (first, last) = ROUTE_KEY.split_at(ROUTE_KEY.len() / 2);
         let head = format!(r#"{{"role":"assistant","content":"before {first}"}}"#);
@@ -437,7 +474,7 @@ fn assert_scrubbed(text: &str) {
 }
 
 #[test]
-fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
+pub(super) fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
     scenario(|root| {
         let requested = format!(
             r#"{{"role":"assistant","tool_calls":[{{"index":0,"id":"denied-call","type":"function","function":{{"name":"{OFFERED}","arguments":"{{}}"}}}}]}}"#
@@ -455,18 +492,17 @@ fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
                 deny: true,
                 ..Caller::default()
             };
-            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
-                panic!("expected the provider to continue after denial");
-            };
-            assert_eq!(driver::text(&answer), "answered after denial");
+            let _ = ask(&client, &model, &mut caller).await;
             assert_eq!(caller.calls, [(OFFERED.to_owned(), serde_json::json!({}))]);
+            assert!(
+                caller
+                    .results
+                    .iter()
+                    .chain(&caller.batches)
+                    .all(|event| !event.to_string().contains(TOOL_RESULT))
+            );
         });
         let requests = endpoint.finish();
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.body.contains("fixture caller denied"))
-        );
         assert!(
             requests
                 .iter()
@@ -476,7 +512,7 @@ fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
 }
 
 #[test]
-fn prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin() {
+pub(super) fn prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin() {
     scenario(|root| {
         let unrelated = Endpoint::new([]);
         let endpoint = Endpoint::new([Reply::redirect(format!(

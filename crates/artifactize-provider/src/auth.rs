@@ -2,6 +2,6 @@
 
 pub mod codex;
 pub mod providers;
-mod storage;
+pub(crate) mod storage;
 
 pub use storage::Location;

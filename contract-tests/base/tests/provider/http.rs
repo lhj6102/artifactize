@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -20,6 +20,13 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn method_path(&self) -> (&str, &str) {
+        let mut words = self.line.split_whitespace();
+        let method = words.next().unwrap_or_default();
+        let target = words.next().unwrap_or_default();
+        (method, target.split('?').next().unwrap_or_default())
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.first().map(String::as_str)
     }
@@ -51,22 +58,70 @@ impl Request {
                 .or_default()
                 .push(value.trim().to_owned());
         }
-        let length = headers
+        let mut body = Vec::new();
+        if headers
+            .get("transfer-encoding")
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                value
+                    .split(',')
+                    .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
+            })
+        {
+            loop {
+                let mut size = String::new();
+                reader.read_line(&mut size)?;
+                let length =
+                    usize::from_str_radix(size.trim().split(';').next().unwrap_or_default(), 16)
+                        .map_err(io::Error::other)?;
+                if length == 0 {
+                    // Trailers are part of the request and can themselves carry a credential.
+                    loop {
+                        let mut trailer = String::new();
+                        if reader.read_line(&mut trailer)? == 0 || trailer == "\r\n" {
+                            break;
+                        }
+                        let (name, value) = trailer
+                            .split_once(':')
+                            .ok_or_else(|| io::Error::other("bad HTTP trailer"))?;
+                        headers
+                            .entry(name.to_ascii_lowercase())
+                            .or_default()
+                            .push(value.trim().to_owned());
+                    }
+                    break;
+                }
+                append_body(&mut reader, &mut body, length)?;
+                let mut delimiter = [0; 2];
+                reader.read_exact(&mut delimiter)?;
+                if delimiter != *b"\r\n" {
+                    return Err(io::Error::other("bad HTTP chunk encoding"));
+                }
+            }
+        } else if let Some(value) = headers
             .get("content-length")
             .and_then(|values| values.first())
-            .map_or(Ok(0), |value| value.parse::<usize>())
-            .map_err(io::Error::other)?;
-        if length > MAX_BODY {
-            return Err(io::Error::other("oversize fixture HTTP request"));
+        {
+            let length = value.parse::<usize>().map_err(io::Error::other)?;
+            append_body(&mut reader, &mut body, length)?;
         }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body)?;
         Ok(Self {
             line: line.trim_end().into(),
             headers,
             body: String::from_utf8(body).map_err(io::Error::other)?,
         })
     }
+}
+
+fn append_body(reader: &mut impl Read, body: &mut Vec<u8>, length: usize) -> io::Result<()> {
+    let offset = body.len();
+    let total = offset
+        .checked_add(length)
+        .filter(|&size| size <= MAX_BODY)
+        .ok_or_else(|| io::Error::other("oversize fixture HTTP request"))?;
+    body.resize(total, 0);
+    reader.read_exact(&mut body[offset..])
 }
 
 pub struct Reply {
@@ -117,29 +172,43 @@ impl Reply {
     }
 }
 
-// A request sent by teardown on its own connection, behind any queued client traffic.
-const STOP_LINE: &str = "STOP /__base_contract_fixture__ HTTP/1.1";
+// Wake the nonblocking accept loop even if a teardown connection could not be made.
+const ACCEPT_INTERVAL: Duration = Duration::from_millis(5);
 
 pub struct Endpoint {
     address: SocketAddr,
     worker: Option<JoinHandle<io::Result<()>>>,
     requests: Receiver<Request>,
+    stop: Sender<()>,
 }
 
 impl Endpoint {
     pub fn new<const N: usize>(replies: [Reply; N]) -> Self {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let (record, requests) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut replies = replies.into_iter();
+            let mut stopping = false;
             loop {
-                let (stream, _) = listener.accept()?;
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if stopping {
+                            return Ok(());
+                        }
+                        stopping = !matches!(
+                            stopped.recv_timeout(ACCEPT_INTERVAL),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                stream.set_nonblocking(false)?;
                 let request = Request::read(&stream)?;
-                if request.line == STOP_LINE {
-                    return Ok(());
-                }
-                // Record before replying, and process queued connections before the stop marker.
                 record.send(request).map_err(io::Error::other)?;
                 let reply = replies.next().unwrap_or_else(|| Reply {
                     status: "400 Bad Request",
@@ -152,6 +221,7 @@ impl Endpoint {
             address,
             worker: Some(worker),
             requests,
+            stop,
         }
     }
 
@@ -166,12 +236,11 @@ impl Endpoint {
 
     fn stop(&mut self) -> io::Result<()> {
         if let Some(worker) = self.worker.take() {
-            let stop = TcpStream::connect(self.address)
-                .and_then(|mut stream| write!(stream, "{STOP_LINE}\r\n\r\n"));
+            // If the worker already failed, the join reports its original error.
+            let _ = self.stop.send(());
             worker
                 .join()
                 .map_err(|_| io::Error::other("HTTP fixture thread panicked"))??;
-            stop?;
         }
         Ok(())
     }

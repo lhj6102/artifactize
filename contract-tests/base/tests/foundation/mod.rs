@@ -5,6 +5,7 @@ use artifactize_foundation::platform::{
     paths::canonical_target,
     private::{create_private_dir, create_private_file, restrict_file},
     probe,
+    process::{resolved_command, spawn_now},
     program::resolve_with,
 };
 
@@ -14,6 +15,7 @@ const SPAWN_PAYLOAD: &str = "BASE_CONTRACT_SPAWN_PAYLOAD";
 const SPAWN_VALUE: &str = "literal value with spaces";
 
 #[test]
+#[ignore = "launched by the resolved-executable fixture"]
 fn fnd_spawn_child_payload() {
     if let Some(value) = env::var_os(SPAWN_PAYLOAD) {
         // FND-SPAWN: assertions execute in the child, not against the launch object's inputs.
@@ -25,16 +27,15 @@ fn fnd_spawn_child_payload() {
         let keys: Vec<_> = env::vars_os().map(|(key, _)| key).collect();
         assert_eq!(keys.len(), 2, "only the caller's environment: {keys:?}");
         assert_eq!(env::var_os("PATH"), Some(decoy_path()));
+        // One per process: a second execution cannot hide behind the returned child.
+        let path = Path::new("launches").join(std::process::id().to_string());
+        fs::File::create_new(path).unwrap();
         println!("verified fixture ran");
     }
 }
 
 #[test]
 fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
-    assert!(
-        env::var_os(SPAWN_PAYLOAD).is_none(),
-        "child must run only its payload"
-    );
     let root = temp_in(&env::temp_dir());
     let bin = root.path().join("selected bin");
     let decoy = root.path().join("decoy bin");
@@ -43,19 +44,14 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
         fs::create_dir(path).unwrap();
     }
     let cwd = fs::canonicalize(cwd).unwrap();
-    let program = format!("contract-child{}", env::consts::EXE_SUFFIX);
-    let selected = bin.join(&program);
-    fs::copy(env::current_exe().unwrap(), &selected).unwrap();
-    platform::executable(&selected);
-    let decoy_program = decoy.join(&program);
-    fs::write(&decoy_program, b"not the resolved program").unwrap();
-    platform::executable(&decoy_program);
+    let (program, selected) = platform::launch_program(&bin, &decoy);
     let path = resolve_with(Path::new(&program), &cwd, |key| {
         (key == "PATH").then(|| env::join_paths([&bin]).unwrap())
     })
     .unwrap();
     let path = fs::canonicalize(path).unwrap();
     assert_eq!(path, fs::canonicalize(&selected).unwrap());
+    fs::create_dir(cwd.join("launches")).unwrap();
     fs::write(cwd.join("cwd-marker"), "caller's working directory").unwrap();
     // A second lookup in the launch environment would find invalid executable bytes.
     let environment = BTreeMap::from([
@@ -72,6 +68,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
             cwd: &cwd,
             directory: open_verified_directory(&cwd).unwrap(),
             args: &[
+                "--ignored".into(),
                 "--exact".into(),
                 "foundation::fnd_spawn_child_payload".into(),
                 "--nocapture".into(),
@@ -90,6 +87,32 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
         stdout.contains("verified fixture ran"),
         "{stdout}\n{stderr}"
     );
+    let launches = || fs::read_dir(cwd.join("launches")).unwrap().count();
+    assert_eq!(launches(), 1);
+
+    // The ordinary process seam must likewise avoid the adjacent native decoy.
+    run(async {
+        let mut command = resolved_command(
+            &path,
+            [
+                "--ignored",
+                "--exact",
+                "foundation::fnd_spawn_child_payload",
+            ],
+        )
+        .unwrap();
+        command
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(&environment)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = spawn_now(command).await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+        child.cleanup().await.unwrap();
+    });
+    assert_eq!(launches(), 2);
 }
 
 fn decoy_path() -> OsString {
@@ -120,6 +143,12 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
         ))
         .is_err()
     );
+    assert!(
+        probe::directory("probe-", &enclosed, Some(&outside), |ancestor| {
+            Ok(fs::canonicalize(ancestor)? == workspace_native)
+        })
+        .is_err()
+    );
     assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
 
     let lease = probe::directory("probe-", &outside, Some(&workspace_native), |ancestor| {
@@ -141,8 +170,7 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
 
 #[test]
 fn fnd_no_domain_enclosure_policy_is_the_callers() {
-    // The public behavior is caller-defined; which stacks use a primitive (FND-ADMISSION)
-    // and the absence of unrelated APIs are structural properties, not probe observations.
+    // Enclosure comes from caller policy, not the presence of domain-specific files.
     let root = temp_in(&env::temp_dir());
     let parent = root.path().join("directory");
     fs::create_dir(&parent).unwrap();
@@ -166,7 +194,27 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
 #[test]
 fn fnd_private_files_and_directories_exclude_other_users_in_a_shared_tree() {
     let root = temp_in(&env::temp_dir());
-    let shared = root.path().join("shared");
+    let output = platform::privacy_process()
+        .current_dir(root.path())
+        .env("BASE_PRIVATE_FIXTURE", "1")
+        .args(["--ignored", "--exact", "foundation::private_files_payload"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("test foundation::private_files_payload ... ok")
+    );
+}
+
+#[test]
+#[ignore = "launched with the native permission fixture"]
+fn private_files_payload() {
+    if env::var_os("BASE_PRIVATE_FIXTURE").is_none() {
+        return;
+    }
+    let root = env::current_dir().unwrap();
+    let shared = root.join("shared");
     fs::create_dir(&shared).unwrap();
     platform::share(&shared);
 
@@ -211,6 +259,13 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     assert_eq!(
         canonical_target(&alias.join("nested").join("..").join("not created")).unwrap(),
         expected.join("not created"),
+    );
+    let separate = root.path().join("separate");
+    fs::create_dir(&separate).unwrap();
+    let link = platform::directory_alias(&nested, &separate.join("link"));
+    assert_eq!(
+        canonical_target(&link.join("..").join("leaf")).unwrap(),
+        expected.join("leaf")
     );
     assert_ne!(canonical_target(&nested).unwrap(), expected);
 }

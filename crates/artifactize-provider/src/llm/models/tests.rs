@@ -14,12 +14,9 @@ async fn api_key_models_use_provider_headers_and_follow_anthropic_pages() {
             .to_string(),
         )],
         async |openai| {
-            let models = list_at(
-                Api::OpenaiResponses,
-                "openai-key",
-                &openai.base,
-                &Inventory::new(["openai-key".into()]),
-            )
+            let models = list_at(Api::OpenaiResponses, "openai-key", &openai.base, || {
+                Inventory::new(["openai-key".into()])
+            })
             .await
             .unwrap();
             assert_eq!(
@@ -54,7 +51,7 @@ async fn api_key_models_use_provider_headers_and_follow_anthropic_pages() {
             ),
         ],
         async |anthropic| {
-            let models = list_at(Api::Anthropic, "anthropic-key", &anthropic.base, &Inventory::new(["anthropic-key".into()]))
+            let models = list_at(Api::Anthropic, "anthropic-key", &anthropic.base, || Inventory::new(["anthropic-key".into()]))
                 .await
                 .unwrap();
             assert_eq!(
@@ -85,12 +82,9 @@ async fn model_listing_errors_do_not_expose_api_keys() {
                     .to_string(),
             )],
             async |server| {
-                let error = list_at(
-                    backend,
-                    "secret-key",
-                    &server.base,
-                    &Inventory::new(["secret-key".into()]),
-                )
+                let error = list_at(backend, "secret-key", &server.base, || {
+                    Inventory::new(["secret-key".into()])
+                })
                 .await
                 .err()
                 .unwrap();
@@ -115,7 +109,7 @@ async fn model_listing_errors_do_not_expose_api_keys() {
                 Api::OpenaiResponses,
                 "secret-key-value",
                 &server.base,
-                &Inventory::new(["secret-key-value".into()]),
+                || Inventory::new(["secret-key-value".into()]),
             )
             .await
             .err()
