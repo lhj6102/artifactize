@@ -26,8 +26,8 @@ const boundaries = new Map([
   // The client crate owns the shared Chat wire types; it cannot link the daemon.
   [daemon, ["CD-DEPENDS / CD-NO-VERIFY", [...base, acp, client]]],
   [client, ["CD-DEPENDS / CD-NO-VERIFY", base]],
-  [chatCli, ["CD-DEPENDS / CD-NO-VERIFY", [...base, client]]],
-  ["artifactize-desktop", ["DS-DEPENDS", [...base, core, tools, client]]],
+  [chatCli, ["CD-DEPENDS / CD-NO-VERIFY / CC-ONE-SEAM", [...base, client]]],
+  ["artifactize-desktop", ["DS-DEPENDS / CC-ONE-SEAM", [...base, core, tools, client]]],
 ]);
 
 const contractDomains = new Map([
