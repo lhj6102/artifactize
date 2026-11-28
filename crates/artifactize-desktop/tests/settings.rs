@@ -13,7 +13,6 @@ use tauri::{
 };
 
 /// The CLI tests' fake provider and operating-system helpers.
-#[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
 
 use support::{FakeProvider, Reply, codex, openai};
@@ -177,6 +176,7 @@ fn settings_command_probe() {
         repo: Some(repo),
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         // Settings commands do not observe live hints. Keep this fixture free of an
@@ -569,6 +569,7 @@ fn claude_agent_command_probe() {
         repo: None,
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         .setup(|_| Ok(()))

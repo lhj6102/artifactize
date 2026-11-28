@@ -11,8 +11,9 @@ production frontend and desktop app (without WebDriver), then opens this worktre
 on your display with your own artifactize state and complete environment. Build output streams
 to the Tool log. Closing the app removes its private build output; it never writes `ui/dist`
 or the workspace's `target/`. The CLI, `artifactize-tools` and the Chat daemon are built beside
-the app, without registering or replacing commands in your installation. The daemon keeps
-running for your Chat state after the app closes, as an installed app's does.
+the app, without registering or replacing commands in your installation. The app gets a Chat of
+its own in the build folder (its sessions, daemon and plugin configuration), so your Chat never
+names this build; closing the app stops that daemon and removes the folder.
 
 Install the UI dependencies once from the workspace root before using the tool:
 

@@ -72,7 +72,7 @@ tool app = {
   human app = command(
       command = "node",
       args = ["harness/app.mts"],
-      description = "Build the desktop app from this tree and open its branch with your own artifactize state, removing the build output when the window closes.",
+      description = "Build the desktop app from this tree and open its branch with your own artifactize state and a Chat of its own, stopping that Chat and removing the build output when the window closes.",
       kind = "launch",
     )
   session app = session(start = command(
@@ -102,8 +102,9 @@ artf desktop : app = {
     ]
   }
 
-  // Check the formatting of the Rust files desktop owns directly: its build script and its
-  // integration tests. The backend's sources are checked by desktop-backend.
+  // Check the formatting of the Rust files desktop owns directly: its build script, its
+  // integration tests with their helpers, and the tests' Run worker. The backend's sources are
+  // checked by desktop-backend.
   eval fmt : runtime(
       command = "rustfmt",
       args = [
@@ -114,6 +115,7 @@ artf desktop : app = {
         "tests/bindings.rs",
         "tests/commands.rs",
         "tests/settings.rs",
+        "tests/support/run-worker.rs",
       ],
       timeout_ms = 60000,
     ) = {
