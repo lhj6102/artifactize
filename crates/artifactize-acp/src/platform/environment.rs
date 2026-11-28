@@ -129,39 +129,59 @@ pub fn strip_relative_path_entries(environment: &mut BTreeMap<OsString, OsString
     }
 }
 
-/// Loader and interpreter startup overrides can execute host or repository code before an
-/// entrypoint runs. Do not pass them to ACP or to package installers, even as overrides.
+/// Loader, shell, interpreter and package-manager startup override families.
+const STARTUP_OVERRIDE_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+    "PYTHON",
+    "NODE_",
+    "NPM_CONFIG_",
+    "UV_",
+    "PERL5",
+    "RUBY",
+    "BUNDLE_",
+    "LUA_",
+    "CORECLR_",
+    "COR_",
+    "COMPLUS_",
+    "DOTNET_ROOT",
+    "DOTNET_PROFILER",
+];
+
+const STARTUP_OVERRIDE_NAMES: &[&str] = &[
+    "GCONV_PATH",
+    "BASH_ENV",
+    "ENV",
+    "FPATH",
+    "ZDOTDIR",
+    "PSMODULEPATH",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS",
+    "DOTNET_ADDITIONAL_DEPS",
+    "DOTNET_SHARED_STORE",
+    "DOTNET_BUNDLE_EXTRACT_BASE_DIR",
+    "VIRTUAL_ENV",
+    "PIP_CONFIG_FILE",
+    "GEM_HOME",
+    "GEM_PATH",
+    "PERLLIB",
+];
+
+/// Drop these variables outright from both ACP and package installer environments, including
+/// explicit overrides. Each runtime interprets its own paths, lists or flags; attempting to
+/// identify paths in those strings would miss relative paths and runtime-specific syntax.
+/// Normal tool lookup and agent-specific settings still use the child environment.
 pub(crate) fn strip_startup_overrides(environment: &mut BTreeMap<OsString, OsString>) {
     environment.retain(|key, _| {
         let key = key.to_string_lossy().to_ascii_uppercase();
-        ![
-            "LD_",
-            "DYLD_",
-            "BASH_FUNC_",
-            "PYTHON",
-            "NODE_",
-            "NPM_CONFIG_",
-            "UV_",
-            "PERL5",
-            "RUBY",
-            "BUNDLE_",
-            "LUA_INIT",
-        ]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
-            && !matches!(
-                key.as_str(),
-                "BASH_ENV"
-                    | "ENV"
-                    | "ZDOTDIR"
-                    | "JAVA_TOOL_OPTIONS"
-                    | "JDK_JAVA_OPTIONS"
-                    | "_JAVA_OPTIONS"
-                    | "DOTNET_STARTUP_HOOKS"
-                    | "GCONV_PATH"
-                    | "VIRTUAL_ENV"
-                    | "PIP_CONFIG_FILE"
-            )
+        !STARTUP_OVERRIDE_NAMES.contains(&key.as_str())
+            && !STARTUP_OVERRIDE_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
     });
 }
 

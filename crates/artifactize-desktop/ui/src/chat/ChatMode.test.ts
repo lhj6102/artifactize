@@ -1061,7 +1061,7 @@ it("asks for Workspace Trust on trustRequired and retries send automatically aft
   expect(calls.filter(({ cmd }) => cmd === "chat_send")).toHaveLength(2);
 });
 
-it("renders rich ACP blocks, interactive permission cards with always-persistence disclosure, and legacy migration banner", async () => {
+it("renders rich ACP blocks, discloses persistence for any selected option, and shows the legacy migration banner", async () => {
   const { calls, state } = backend();
   state.running = true;
   state.session = {
@@ -1093,7 +1093,7 @@ it("renders rich ACP blocks, interactive permission cards with always-persistenc
           status: "pending",
           selectedOptionId: null,
           options: [
-            { optionId: "once", name: "Allow once", kind: "allow_once", persistsInAgentSettings: false },
+            { optionId: "once", name: "Allow once", kind: "allow_once", persistsInAgentSettings: true },
             { optionId: "always", name: "Always allow", kind: "allow_always", persistsInAgentSettings: true },
           ],
         },
@@ -1112,8 +1112,9 @@ it("renders rich ACP blocks, interactive permission cards with always-persistenc
   expect(log.getByText("Thought")).toBeTruthy();
   expect(log.getByText("Read failing test")).toBeTruthy();
   expect(log.getByText("Saved model fell back to default.")).toBeTruthy();
-  expect(log.getByText("May be saved in agent settings")).toBeTruthy();
-  await fireEvent.click(log.getByRole("button", { name: /Allow once/ }));
+  const once = log.getByRole("button", { name: "Allow once May be saved in agent settings" });
+  expect(log.getByRole("button", { name: "Always allow May be saved in agent settings" })).toBeTruthy();
+  await fireEvent.click(once);
   expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
     id: session.id,
     permissionId: "perm-1",

@@ -2237,8 +2237,8 @@ fn flatten_choices(raw: &[RawChoice], category: ConfigCategory, out: &mut Vec<Co
                         value: value.clone(),
                         name: name.clone(),
                         description: description.clone(),
-                        bypass_warning: category == ConfigCategory::Mode
-                            && is_bypass_mode(value, name),
+                        // ACP mode labels and IDs say nothing about approval behavior.
+                        bypass_warning: category == ConfigCategory::Mode,
                     });
                 }
             }
@@ -2246,23 +2246,6 @@ fn flatten_choices(raw: &[RawChoice], category: ConfigCategory, out: &mut Vec<Co
             RawChoice::Other(_) => {}
         }
     }
-}
-
-fn is_bypass_mode(value: &str, name: &str) -> bool {
-    let combined = format!("{value} {name}").to_ascii_lowercase();
-    [
-        "bypass",
-        "yolo",
-        "dangerously",
-        "auto_approve",
-        "auto-approve",
-        "full_auto",
-        "full-auto",
-        "dontask",
-        "don't ask",
-    ]
-    .iter()
-    .any(|marker| combined.contains(marker))
 }
 
 fn infer_category(id: &str, category: Option<&str>) -> ConfigCategory {
@@ -2354,12 +2337,11 @@ fn normalize_session(raw: RawSession) -> OpenedSession {
                 .into_iter()
                 .map(|entry| {
                     let name = entry.name.unwrap_or_else(|| entry.id.clone());
-                    let bypass_warning = is_bypass_mode(&entry.id, &name);
                     ConfigChoice {
                         value: entry.id,
                         name,
                         description: entry.description,
-                        bypass_warning,
+                        bypass_warning: true,
                     }
                 })
                 .collect(),

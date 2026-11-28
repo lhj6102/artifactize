@@ -106,7 +106,7 @@ pub struct ConfigChoice {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// True when the choice represents an agent-native auto-approval / bypass mode.
+    /// Warn that an agent-native mode may change approvals; ACP cannot attest its behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_warning: bool,
 }
@@ -186,7 +186,7 @@ pub struct PlanStep {
     pub priority: Option<String>,
 }
 
-/// Kind of permission option advertised by an ACP agent.
+/// Agent-advertised permission classification for display only, not a persistence policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionOptionKind {
@@ -194,12 +194,6 @@ pub enum PermissionOptionKind {
     AllowAlways,
     RejectOnce,
     RejectAlways,
-}
-
-impl PermissionOptionKind {
-    pub fn may_persist_in_agent_settings(self) -> bool {
-        matches!(self, Self::AllowAlways | Self::RejectAlways)
-    }
 }
 
 /// One validated option on an ACP permission card.

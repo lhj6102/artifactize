@@ -433,9 +433,13 @@ fn resolve_runtime(program: &str, cwd: &Path, env: &Environment) -> Result<PathB
     Ok(resolved)
 }
 
-/// The npm install root includes hoisted dependencies; a standalone project opts into
-/// copying local imports by declaring its package root. Do not guess from workspace files.
+/// The npm install root includes hoisted dependencies; a standalone install opts into
+/// copying local imports by declaring its package root. A repository entrypoint can be
+/// selected explicitly, but only its own bytes are staged, never its package metadata.
 fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
+    if !platform::launch_source::outside_repository(entry).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
     let ancestors = entry.ancestors().skip(1);
     if let Some(modules) = ancestors
         .clone()
@@ -445,9 +449,6 @@ fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(Some(modules.to_owned()));
     }
     for ancestor in ancestors {
-        if platform::entry_exists(&ancestor.join(".git")).map_err(|e| e.to_string())? {
-            break;
-        }
         if platform::entry_exists(&ancestor.join("package.json")).map_err(|e| e.to_string())? {
             return Ok(Some(ancestor.to_owned()));
         }
@@ -540,11 +541,11 @@ impl<'a> Snapshot<'a> {
             .map(|entry| entry.map(|entry| entry.file_name().to_owned()))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| inspect(source, error))?;
+        if names.iter().any(|name| name.eq_ignore_ascii_case(".git")) {
+            return Err("ACP launch packages must not contain repositories.".into());
+        }
         names.sort_unstable();
         for name in names {
-            if name == ".git" {
-                continue;
-            }
             self.files += 1;
             if self.files > PACKAGE_FILES {
                 return Err("ACP launch package has too many entries to pin.".into());
@@ -645,4 +646,43 @@ fn open_absolute(path: &Path) -> io::Result<File> {
             let name = EntryName::new(component).ok_or(io::ErrorKind::InvalidInput)?;
             open_entry(&dir, &name)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn node_never_selects_a_package_root_from_a_repository() {
+        let base = crate::test_os::tempdir();
+        let repo = base.path().join("checkout");
+        let package = repo.join("packages").join("agent");
+        let modules = package.join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(repo.join(".git"), "gitdir: ../linked-worktree").unwrap();
+        for manifest in [&repo, &package] {
+            fs::write(manifest.join("package.json"), "{}").unwrap();
+        }
+        for parent in [&repo, &package, &modules] {
+            let entry = parent.join("agent.mjs");
+            fs::write(&entry, "export {};").unwrap();
+            // Custom entries here may only be staged as standalone files.
+            assert_eq!(node_root(&entry).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn node_package_snapshot_refuses_an_enclosed_repository() {
+        let base = crate::test_os::tempdir();
+        let package = base.path().canonicalize().unwrap();
+        let repo = package.join("checkout");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("package.json"), "{}").unwrap();
+        let mut snapshot = Snapshot::new(None, &|_| Ok(()));
+        let error = snapshot
+            .tree(&package, &package, Path::new("package"))
+            .unwrap_err();
+        assert!(error.contains("must not contain repositories"));
+    }
 }

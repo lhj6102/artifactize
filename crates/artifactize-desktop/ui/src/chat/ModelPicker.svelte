@@ -217,6 +217,7 @@
                         <button
                           class="item choice-chip"
                           class:bypass={choice.bypassWarning}
+                          title={choice.bypassWarning ? "This agent mode may change automatic approvals" : undefined}
                           role="menuitemradio"
                           aria-checked={selected && current === choice.value}
                           disabled={c.choosing.has(session.id)}

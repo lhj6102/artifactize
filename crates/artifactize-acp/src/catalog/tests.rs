@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn agent_environment_drops_runtime_startup_overrides_even_when_explicit() {
+    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap());
+    let blocked = [
+        "BASH_ENV",
+        "ENV",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "dotnet_startup_hooks",
+        "DOTNET_ADDITIONAL_DEPS",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "RUBYOPT",
+        "PERL5OPT",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ];
+    spec.extra_env
+        .extend(blocked.map(|key| (key.into(), "./checkout/runtime-startup".into())));
+    spec.extra_env
+        .insert("FIXTURE_ENTRY".into(), "explicit-entry".into());
+    let env = spec.build_env(true);
+    for name in blocked {
+        assert!(
+            platform::environment::lookup(&env, name).is_none(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        platform::environment::lookup(&env, "FIXTURE_ENTRY"),
+        Some(std::ffi::OsStr::new("explicit-entry"))
+    );
+}
+
 #[tokio::test]
 async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shadowing() {
     let root = crate::test_os::tempdir();

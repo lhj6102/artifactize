@@ -962,25 +962,14 @@ struct PendingPermissionSlot {
     agent_option_ids: Vec<(String, String)>,
 }
 
-async fn admit_permission(
-    input: &AcpTurnInput<'_>,
-    conn: &mut super::transport::Connection,
-    req: IncomingPermission,
+fn display_permission_options(
+    reported: Vec<artifactize_acp::PermissionOption>,
     redactor: &StreamRedactor,
-    pending: &mut BTreeMap<String, PendingPermissionSlot>,
-    state: &mut TurnAccumulator,
-    recorder: &mut Recorder,
-) -> Result<(), Failure> {
-    let permission_id = agent::uuid()?;
-    let title = redactor.redact_all(&req.title);
-    let summary = redactor.redact_all(&req.summary);
-    let detail = req.detail.as_deref().map(|d| redactor.redact_all(d));
-    // What the transcript and the store keep is redacted, IDs included; an ID that redaction
-    // makes equal to an earlier one gets a unique numeric suffix so displayed IDs never collide
-    // and SQLite CAS always maps back to the exact option the user selected.
+) -> (Vec<super::PermissionOption>, Vec<(String, String)>) {
+    // The transcript and the store keep redacted IDs. If redaction makes IDs collide,
+    // disambiguate them so that the reply still sends exactly the user's chosen option.
     let mut agent_option_ids: Vec<(String, String)> = Vec::new();
-    let options: Vec<_> = req
-        .options
+    let options = reported
         .into_iter()
         .map(|option| {
             let base = redactor.redact_all(&option.option_id);
@@ -998,12 +987,29 @@ async fn admit_permission(
                 option_id: shown,
                 name: redactor.redact_all(&option.name),
                 kind: option.kind,
-                // Native agents can persist any choice. The advertised kind is a label,
-                // not proof that a choice will only affect the current operation.
+                // ACP sends only the exact option the user selects, not a persistence policy.
+                // Native agents may remember any choice regardless of its advertised kind.
                 persists_in_agent_settings: true,
             }
         })
         .collect();
+    (options, agent_option_ids)
+}
+
+async fn admit_permission(
+    input: &AcpTurnInput<'_>,
+    conn: &mut super::transport::Connection,
+    req: IncomingPermission,
+    redactor: &StreamRedactor,
+    pending: &mut BTreeMap<String, PendingPermissionSlot>,
+    state: &mut TurnAccumulator,
+    recorder: &mut Recorder,
+) -> Result<(), Failure> {
+    let permission_id = agent::uuid()?;
+    let title = redactor.redact_all(&req.title);
+    let summary = redactor.redact_all(&req.summary);
+    let detail = req.detail.as_deref().map(|d| redactor.redact_all(d));
+    let (options, agent_option_ids) = display_permission_options(req.options, redactor);
     // Redact agent-supplied text RPC IDs before persisting; raw `req.rpc_id` stays in memory
     // on `PendingPermissionSlot` strictly for sending the ACP JSON-RPC reply.
     let rpc_request_id = req.rpc_id.label().to_owned();
@@ -1528,5 +1534,32 @@ fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> To
         old_text,
         new_text,
         truncated: diff.truncated || old_trunc || new_trunc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artifactize_acp::{PermissionOption, PermissionOptionKind::*};
+
+    #[test]
+    fn all_permission_choices_disclose_possible_agent_persistence() {
+        let reported = [AllowOnce, RejectOnce, AllowAlways, RejectAlways]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| PermissionOption {
+                option_id: i.to_string(),
+                name: "Current request".into(),
+                kind,
+            })
+            .collect();
+        let redactor = StreamRedactor::new(Vec::<String>::new());
+        let (options, _) = display_permission_options(reported, &redactor);
+        assert_eq!(options.len(), 4);
+        assert!(
+            options
+                .iter()
+                .all(|option| option.persists_in_agent_settings)
+        );
     }
 }

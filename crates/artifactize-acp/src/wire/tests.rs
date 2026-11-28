@@ -117,10 +117,10 @@ fn acp_v1_schema_contract_validates_outbound_and_inbound_frames() {
         panic!("expected permission request");
     };
     assert_eq!(req.options.len(), 2);
-    assert!(!req.options[0].kind.may_persist_in_agent_settings());
-    assert!(req.options[1].kind.may_persist_in_agent_settings());
+    assert_eq!(req.options[0].kind, PermissionOptionKind::AllowOnce);
+    assert_eq!(req.options[1].kind, PermissionOptionKind::AllowAlways);
 
-    // When a preset hides always options with unverified persistence scopes:
+    // Host-managed filesystem callbacks are not part of the advertised capability set.
     let unknown = json!({
         "jsonrpc": "2.0",
         "id": 12,
@@ -137,7 +137,7 @@ fn acp_v1_schema_contract_validates_outbound_and_inbound_frames() {
 }
 
 #[test]
-fn normalize_session_handles_legacy_models_and_modes_with_bypass_flag() {
+fn every_legacy_mode_warns_without_claiming_that_models_are_modes() {
     let raw: RawSession = serde_json::from_value(json!({
         "sessionId": "s-legacy",
         "models": {
@@ -161,8 +161,31 @@ fn normalize_session_handles_legacy_models_and_modes_with_bypass_flag() {
         .iter()
         .find(|opt| opt.category == ConfigCategory::Mode)
         .unwrap();
-    assert!(!mode.choices[0].bypass_warning);
-    assert!(mode.choices[1].bypass_warning);
+    assert_eq!(mode.choices.len(), 2);
+    assert!(mode.choices.iter().all(|choice| choice.bypass_warning));
+    assert!(!session.config_options[0].choices[0].bypass_warning);
+}
+
+#[test]
+fn grouped_mode_choices_warn_regardless_of_their_ids_and_names() {
+    let raw: RawSession = serde_json::from_value(json!({
+        "sessionId": "s-modern",
+        "configOptions": [{
+            "type": "select",
+            "id": "agent-permissions",
+            "category": "mode",
+            "currentValue": "standard",
+            "options": [
+                { "value": "standard", "name": "Standard" },
+                { "options": [{ "value": "review", "name": "Review changes" }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    let session = normalize_session(raw);
+    let choices = &session.config_options[0].choices;
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().all(|choice| choice.bypass_warning));
 }
 
 #[test]
