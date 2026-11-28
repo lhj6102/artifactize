@@ -142,26 +142,29 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
             status: cast(permission.status)?,
             selected_option_id: permission.selected_option_id,
         })],
-        Kind::AcpToolCall(call) => vec![block(Block::Tool {
-            call_id: Some(call.call_id),
-            name: call.name,
-            plugin_name: call.plugin_name,
-            tool_name: call.tool_name,
-            title: Some(call.title),
-            arguments: call.arguments,
-            tool_kind: cast(call.tool_kind)?,
-            status: cast(call.status)?,
-            summary: call.summary,
-            locations: cast(call.locations)?,
-            diff: cast(call.diff)?,
-            result: call.output.map(|output| client::ToolResult {
-                output,
-                failed: None,
-                exit_code: None,
-                omitted_lines: 0,
-                output_truncated: call.output_truncated,
-            }),
-        })],
+        Kind::AcpToolCall(call) => {
+            let status: ToolStatus = cast(call.status)?;
+            vec![block(Block::Tool {
+                call_id: Some(call.call_id),
+                name: call.name,
+                plugin_name: call.plugin_name,
+                tool_name: call.tool_name,
+                title: (!call.title.is_empty()).then_some(call.title),
+                arguments: call.arguments,
+                tool_kind: cast(call.tool_kind)?,
+                status,
+                summary: call.summary,
+                locations: cast(call.locations)?,
+                diff: cast(call.diff)?,
+                result: call.output.map(|output| client::ToolResult {
+                    output,
+                    failed: Some(status == ToolStatus::Failed),
+                    exit_code: None,
+                    omitted_lines: 0,
+                    output_truncated: call.output_truncated,
+                }),
+            })]
+        }
         Kind::AcpToolUpdate(call) => vec![block(Block::Tool {
             call_id: Some(call.call_id),
             name: String::new(),

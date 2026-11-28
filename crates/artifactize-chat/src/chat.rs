@@ -895,6 +895,7 @@ impl Chat {
     ) -> Result<Session, String> {
         let (workspace, repository) = checkout_for(workspace, branch).await?;
         let worktree = workspace.as_path();
+        crate::workspace::check_state(&self.state, worktree)?;
         let target = if let Some(selection) = selection {
             let previous = self.last_target(worktree, &repository).await?;
             Some(
@@ -932,7 +933,6 @@ impl Chat {
         if let Some(reason) = &session.unavailable {
             return Err(reason.clone());
         }
-        crate::workspace::check_state(&self.state, worktree)?;
         self.receipts.create_chat(&session).await?;
         Ok(session)
     }
@@ -1410,6 +1410,8 @@ impl Chat {
                 if let Some(reason) = session.unavailable.take() {
                     return Err(SendError::Failed(reason));
                 }
+                crate::workspace::check_state(&self.state, &session.worktree)
+                    .map_err(SendError::Failed)?;
                 let previous_target = session.target.clone();
                 let explicit_selection = if let Some(selection) = selection {
                     Some(tokio::select! {
@@ -1624,7 +1626,7 @@ impl Chat {
             Ok(plugin_definitions) => {
                 let inventory = crate::inventory(&self.state);
                 let skills = crate::plugins::Skills::new(&plugin_definitions);
-                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
+                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner)
                     .guard_checkout(session.repository.as_ref());
                 match engine {
                     ChatEngine::Direct {

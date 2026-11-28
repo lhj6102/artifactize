@@ -2,7 +2,6 @@
 use crate::{platform, repository::Identity};
 use artifactize_chat_client::platform::{Owner, STATE_MARKER};
 use artifactize_foundation::platform::{files::EntryName, private::open_workspace_file};
-use artifactize_provider::secret::Inventory;
 use rig_core::completion::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,25 +15,21 @@ use tokio_util::sync::CancellationToken;
 
 /// Binding read, edit, and tool-output size keeps tool replay bounded.
 const FILE_BYTES: u64 = 4 * 1024 * 1024;
-const OUTPUT_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 4096;
 /// A search match includes only enough context to identify the matching line.
 const MATCH_CHARS: usize = 512;
-const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Tools<'a> {
     root: &'a Path,
     owner: &'a Owner,
     checkout: Option<&'a Identity>,
-    inventory: &'a Inventory,
 }
 
 impl<'a> Tools<'a> {
-    pub(crate) fn new(root: &'a Path, owner: &'a Owner, inventory: &'a Inventory) -> Self {
+    pub(crate) fn new(root: &'a Path, owner: &'a Owner) -> Self {
         Self {
             root,
             owner,
-            inventory,
             checkout: None,
         }
     }
@@ -87,12 +82,6 @@ impl<'a> Tools<'a> {
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
                 &["path", "old_text", "new_text"],
             ),
-            definition(
-                "run_command",
-                "Run a native executable with literal arguments in the workspace.",
-                json!({"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}}),
-                &["program"],
-            ),
         ]
     }
     pub(crate) async fn call(
@@ -103,82 +92,20 @@ impl<'a> Tools<'a> {
     ) -> Result<String, String> {
         let root = self.root.to_owned();
         let expected = self.checkout.cloned();
-        crate::task::blocking(move || super::verify_checkout(&root, expected.as_ref())).await??;
-        if name == "run_command" {
-            return self.command(parse(arguments)?, cancel).await;
-        }
         let name = name.to_owned();
-        let root = self.root.to_owned();
-        crate::task::blocking(move || file_tool(&root, &name, arguments)).await?
-    }
-    async fn command(
-        &self,
-        options: Command,
-        cancel: &CancellationToken,
-    ) -> Result<String, String> {
-        use artifactize_foundation::platform::executable;
-        use tokio::io::{AsyncRead, AsyncReadExt};
-        let cwd = target(self.root, &options.cwd)?;
-        let directory = workspace_directory(self.root, &cwd)?;
-        let mut environment = platform::environment::for_command();
-        environment.retain(|_, value| {
-            !self
-                .inventory
-                .contains(&artifactize_chat_client::platform::os_text(value))
-        });
-        platform::environment::strip_relative_path_entries(&mut environment);
-        let program = platform::program_path(&options.program).map_err(text_error)?;
-        let path = platform::program::resolve_with(&program, &cwd, |name| {
-            platform::environment::lookup(&environment, name).map(ToOwned::to_owned)
+        let cancel = cancel.clone();
+        let owner = self.owner.clone();
+        crate::task::blocking(move || {
+            // Stop/timeout can drop the awaiting future but cannot join an in-progress
+            // filesystem operation. The closure keeps the lease until it has finished.
+            if cancel.is_cancelled() {
+                return Err("Workspace tool stopped.".into());
+            }
+            crate::workspace::check_state(owner.state(), &root)?;
+            super::verify_checkout(&root, expected.as_ref())?;
+            file_tool(&root, &name, arguments)
         })
-        .map_err(text_error)?;
-        let mut file = executable::open_verified_executable(&path).map_err(text_error)?;
-        let sha256 = executable::hash(&mut file).map_err(text_error)?;
-        let args: Vec<_> = options.args.iter().map(Into::into).collect();
-        let mut child = crate::children::spawn_verified(
-            self.owner,
-            executable::Launch {
-                path: &path,
-                file,
-                sha256: &sha256,
-                cwd: &cwd,
-                directory,
-                environment: &environment,
-                args: &args,
-            },
-        )
-        .await
-        .map_err(text_error)?;
-        let child = &mut child.child;
-        child.stdin().take();
-        let stdout = child.stdout().take().expect("verified spawn pipes stdout");
-        let stderr = child.stderr().take().expect("verified spawn pipes stderr");
-        async fn capture(mut stream: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            (&mut stream)
-                .take(OUTPUT_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .await?;
-            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-            Ok(bytes)
-        }
-        let output =
-            async { tokio::try_join!(child.wait_leader(), capture(stdout), capture(stderr)) };
-        let result = tokio::select! {
-            _ = cancel.cancelled() => Err("Command stopped.".into()),
-            output = tokio::time::timeout(TOOL_TIMEOUT, output) => output.map_err(|_| "Command timed out.".to_owned()).and_then(|output| output.map_err(text_error)),
-        };
-        child.cleanup().await.map_err(text_error)?;
-        let (status, mut stdout, mut stderr) = result?;
-        let truncated = stdout.len().max(stderr.len()) > OUTPUT_BYTES as usize;
-        stdout.truncate(OUTPUT_BYTES as usize);
-        stderr.truncate(OUTPUT_BYTES as usize);
-        let output = json!({"exitCode":status.code(), "stdout":platform::clean_program_text(&stdout), "stderr":platform::clean_program_text(&stderr), "truncated":truncated}).to_string();
-        if status.success() {
-            Ok(output)
-        } else {
-            Err(output)
-        }
+        .await?
     }
 }
 
@@ -235,15 +162,6 @@ struct List {
     #[serde(default)]
     path: String,
 }
-#[derive(Deserialize)]
-struct Command {
-    program: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    cwd: String,
-}
-
 fn read(root: &Path, path: &Path) -> Result<String, String> {
     let parent = workspace_parent(root, path)?;
     let name = path
@@ -306,6 +224,7 @@ fn write(root: &Path, path: &Path, text: &str) -> Result<String, String> {
     Ok(format!("Wrote {}.", platform::path_text(path)))
 }
 fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String> {
+    crate::workspace::outside_stores(root)?;
     match name {
         "read" => {
             let ReadFile {
