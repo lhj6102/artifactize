@@ -1023,6 +1023,20 @@ async fn released_plugin_mutations_share_the_cli_project() {
             .any(|plugin| plugin["namespace"] == "fixture"),
         "MCP-VERIFY-TOOLS: removed plugin is no longer installed"
     );
+    let installed = project.json(
+        "CLI-JSON",
+        &["plugin", "add", package.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(
+        installed,
+        json!({"namespace":"fixture","title":"Contract plugin","builtin":false,"viewer":false}),
+        "CLI-JSON: plugin add prints the released plugin information"
+    );
+    assert_eq!(
+        project.json("CLI-JSON", &["plugin", "remove", "fixture", "--json"]),
+        json!("fixture"),
+        "CLI-JSON: plugin remove prints the released namespace result"
+    );
     host.close().await;
 }
 

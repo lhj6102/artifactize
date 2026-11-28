@@ -512,6 +512,12 @@ async fn mixed_tool_response_cannot_reassemble_a_credential(location: &Location)
             Ok(Answer::ToolsDisabled) => String::new(),
             Err(failure) => failure.message,
         };
+        if tools == Tools::Disabled {
+            assert!(
+                caller.invocations.is_empty(),
+                "PRV-TOOLS-INJECTED: tools are disabled"
+            );
+        }
         // The caller must not be able to recover both halves, even if one appears
         // in delivery and the other in an invocation, replay, output, or diagnostic.
         let surfaces = [
@@ -568,6 +574,7 @@ async fn protected_tool_rounds(location: &Location, protected: [&str; 5]) {
                 Tools::Disabled,
                 false,
             ),
+            (call_reply("clean input"), Tools::Disabled, false),
             (call_reply("clean input"), Tools::Offered, true),
         ])
     {
@@ -576,7 +583,12 @@ async fn protected_tool_rounds(location: &Location, protected: [&str; 5]) {
         let mut caller = Caller::default();
         let mut request = offered_request();
         let result = drive(&client, &model, &mut caller, &mut request, tools).await;
-        if allowed {
+        if tools == Tools::Disabled {
+            assert!(
+                caller.invocations.is_empty(),
+                "PRV-TOOLS-INJECTED: tools are disabled"
+            );
+        } else if allowed {
             assert!(matches!(&result, Ok(Answer::Final(_))));
         }
         for arguments in caller
@@ -690,11 +702,12 @@ pub(super) fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_too
 #[test]
 pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
     scenario(|root| {
-        const SHORT_KEY: &str = "1";
-        const ORDINARY: &str = "step 1 is done";
-        let text = format!("{ORDINARY}: {ANTHROPIC_KEY}");
+        const SHORT_KEY: &str = "step123"; // Seven characters are ordinary text.
+        const SCRUB_KEY: &str = "token123"; // Eight characters must be scrubbed.
+        const ORDINARY: &str = "step123 is done";
+        let text = format!("{ORDINARY}: {SCRUB_KEY}, {ANTHROPIC_KEY}");
         let echoed = serde_json::json!({"role": "assistant", "content": text}).to_string();
-        let args = serde_json::json!({"payload": "1", "count": 1});
+        let args = serde_json::json!({"payload": SHORT_KEY, "count": 1});
         let endpoint = Endpoint::new([
             call_with_arguments(args.clone()),
             chat_reply(&[(&echoed, r#""stop""#)]),
@@ -702,9 +715,15 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
         run(async {
             let location = location(root);
             configure_route(&location, "local", &endpoint.root(), SHORT_KEY).await;
+            providers::save_key(&location, HttpProvider::Openai, SCRUB_KEY.parse().unwrap())
+                .await
+                .unwrap();
             let inventory = Inventory::read(Some(&location), None);
             assert_eq!(inventory.diagnostic(ORDINARY, 100), ORDINARY);
-            assert!(!inventory.diagnostic(&text, 100).contains(ANTHROPIC_KEY));
+            let scrubbed = inventory.scrub(&text);
+            assert!(scrubbed.contains(ORDINARY));
+            assert!(!scrubbed.contains(SCRUB_KEY));
+            assert!(!scrubbed.contains(ANTHROPIC_KEY));
 
             let (client, model) = connect_route(&location, "local");
             let mut caller = Caller::default();
@@ -719,6 +738,7 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
                 serde_json::to_string(&caller.output).unwrap(),
             ] {
                 assert!(visible.contains(ORDINARY));
+                assert!(!visible.contains(SCRUB_KEY));
                 assert!(!visible.contains(ANTHROPIC_KEY));
             }
         });
@@ -726,7 +746,8 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
         assert_eq!(requests.len(), 2);
         for request in requests {
             assert_eq!(request.method_path(), ("POST", "/chat/completions"));
-            assert_eq!(request.header("authorization"), Some("Bearer 1"));
+            assert_eq!(request.header("authorization"), Some("Bearer step123"));
+            assert!(!request.contains(SCRUB_KEY));
             assert!(!request.contains(ANTHROPIC_KEY));
         }
     });

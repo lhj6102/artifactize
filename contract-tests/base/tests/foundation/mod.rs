@@ -114,24 +114,40 @@ fn probe_payload() {
     platform::share(&outside);
     let workspace_native = fs::canonicalize(&workspace).unwrap();
 
-    let alias = platform::directory_alias(&enclosed, &root.join("alias"));
+    let aliases = root.join("aliases");
+    fs::create_dir(&aliases).unwrap();
+    let alias = platform::directory_alias(&enclosed, &aliases.join("workspace"));
     let classified = |ancestor: &Path| Ok(fs::canonicalize(ancestor)? == workspace_native);
-    for lease in [
-        probe::directory("probe-", &enclosed, Some(&workspace_native), |_| Ok(false)),
-        probe::directory("probe-", &enclosed, None, classified),
-        probe::directory("probe-", &alias, None, classified),
-        probe::directory("probe-", &alias, Some(&workspace_native), |_| Ok(false)),
-        probe::directory("probe-", &enclosed, Some(&outside), classified),
-        probe::directory(
-            "../workspace/probe-",
-            &outside,
+    for parent in [&enclosed, &alias] {
+        for refused in [
+            probe::directory("probe-", parent, Some(&workspace_native), |_| Ok(false)),
+            probe::directory("probe-", parent, None, classified),
+        ] {
+            assert!(
+                matches!(refused, Err(probe::Error::Enclosed(path)) if path == workspace_native)
+            );
+        }
+
+        // This isolated test process can start the probe from inside the workspace.
+        // Both native cwd spellings are the same depth from the outside scratch directory.
+        env::set_current_dir(parent).unwrap();
+        let relative_scratch = Path::new("..").join("..").join("scratch");
+        let lease = probe::directory(
+            "probe-",
+            &relative_scratch,
             Some(&workspace_native),
-            |_| Ok(false),
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    {
+            classified,
+        )
+        .expect("FND-PROBE: a start inside the workspace can allocate outside it");
+        assert_probe(lease, &[&workspace_native]);
+    }
+    env::set_current_dir(&root).unwrap();
+    if let Ok(lease) = probe::directory(
+        "../workspace/probe-",
+        &outside,
+        Some(&workspace_native),
+        |_| Ok(false),
+    ) {
         assert_probe(lease, &[&workspace_native]);
     }
     assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
