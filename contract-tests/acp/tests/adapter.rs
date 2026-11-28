@@ -924,8 +924,17 @@ fn check_probe_locations(entries: &[Value], workspace: &Path) {
 /// The environment is scoped to a subprocess; never mutate the concurrent test runner's PATH.
 fn run_native_case(case: &str, bin_dir: &Path, fixture_root: &Path) {
     copy_native("agy", bin_dir);
-    let path =
-        std::env::join_paths(std::iter::once(bin_dir.to_owned()).chain(parent_path())).unwrap();
+    run_catalog_case(case, &[bin_dir], fixture_root);
+}
+
+fn run_catalog_case(case: &str, directories: &[&Path], fixture_root: &Path) {
+    let path = std::env::join_paths(
+        directories
+            .iter()
+            .map(|dir| dir.to_path_buf())
+            .chain(parent_path()),
+    )
+    .unwrap();
     let probes = make_directory(fixture_root.join("probes"));
     let mut child = Command::new(std::env::current_exe().unwrap());
     redirect_temporary_directory(&mut child, &probes);
@@ -1016,6 +1025,67 @@ fn builtin_preset_refuses_workspace_executable_and_launches_outside_one() {
 }
 
 #[test]
+fn builtin_preset_checks_the_interpreter_resolved_for_an_outside_shim() {
+    for inside in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = make_directory(root.path().join("workspace"));
+        let bin = install_preset_shim(root.path());
+        let runtimes = if inside {
+            workspace
+        } else {
+            make_directory(root.path().join("runtimes"))
+        };
+        copy_native("node", &runtimes);
+        let case = if inside {
+            "script-inside"
+        } else {
+            "script-outside"
+        };
+        run_catalog_case(case, &[&bin, &runtimes], root.path());
+        assert!(!root.path().join("events.jsonl").exists());
+    }
+}
+
+#[test]
+fn builtin_preset_cannot_stage_a_workspace_nested_inside_its_package() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let bin = install_preset_shim(root.path());
+    let runtimes = make_directory(root.path().join("runtimes"));
+    copy_native("node", &runtimes);
+    std::fs::write(root.path().join("package.json"), "{}\n").unwrap();
+    std::fs::write(workspace.join("local.mjs"), "export const local = true;\n").unwrap();
+    run_catalog_case("script-inside", &[&bin, &runtimes], root.path());
+    assert!(!root.path().join("events.jsonl").exists());
+}
+
+// Windows can require special privileges for file symlinks. The portable case above
+// checks the workspace runtime image itself; this one also checks its lookup path.
+#[cfg(unix)]
+#[test]
+fn builtin_preset_rejects_a_workspace_interpreter_alias_to_an_outside_image() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let bin = install_preset_shim(root.path());
+    let outside = copy_native("node", root.path());
+    platform::link_runtime(&outside, &workspace.join(executable_name("node")));
+    run_catalog_case("script-inside", &[&bin, &workspace], root.path());
+    assert!(!root.path().join("events.jsonl").exists());
+}
+
+fn install_preset_shim(root: &Path) -> PathBuf {
+    let bin = make_directory(root.join("bin"));
+    let package = make_directory(root.join("agent"));
+    std::fs::write(
+        package.join("agent.mjs"),
+        include_str!("../fixture/script.mjs"),
+    )
+    .unwrap();
+    write_npm_shim(&bin, "agy");
+    bin
+}
+
+#[test]
 fn antigravity_uses_native_login_and_isolated_status_and_models() {
     for case in ["login", "status", "models"] {
         let root = tempfile::tempdir().unwrap();
@@ -1048,10 +1118,14 @@ async fn native_catalog_fixture() {
     let case = std::env::var("ACP_CONTRACT_CASE").unwrap();
     tokio::time::timeout(DEADLINE, async {
         match case.as_str() {
-            "inside" => {
+            "inside" | "script-inside" => {
                 let selected = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
                 assert!(selected.iter().any(|e| e.id == id && e.tier == AgentTier::Preset));
-                assert!(matches!(verify_launch(&state, &workspace, &id), Err(error) if error.contains("inside the workspace")), "ACP-PRESET-OUTSIDE: catalog preset cannot authorize the workspace-executable");
+                assert!(matches!(verify_launch(&state, &workspace, &id), Err(error) if error.contains("inside the workspace")), "ACP-PRESET-OUTSIDE: catalog preset refuses a workspace launch input");
+            }
+            "script-outside" => {
+                let result = verify_launch(&state, &workspace, &id).unwrap();
+                assert!(result.is_err(), "ACP-TRUST: an outside script preset still requires consent");
             }
             "outside" => {
                 let requirement = verify_launch(&state, &workspace, &id).unwrap().err().expect("preset consent");
@@ -1153,7 +1227,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
         );
         let mut shim = fixture.agent();
         let bin = make_directory(modules.join(".bin"));
-        shim.command = write_npm_shim(&bin).to_str().unwrap().into();
+        shim.command = write_npm_shim(&bin, "agent").to_str().unwrap().into();
         fixture.save(&fixture.state, shim).await;
         let updated = fixture.requirement(&fixture.workspace, &fixture.id);
         fixture.grant(updated).await;

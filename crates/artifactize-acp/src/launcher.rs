@@ -102,27 +102,8 @@ impl Launcher {
         env: &Environment,
         stage: Option<&Path>,
     ) -> Result<Self, String> {
-        let opened = |path: &Path| -> Result<File, String> {
-            if let Some(workspace) = excluded
-                && platform::is_within(path, workspace)
-            {
-                return Err(format!(
-                    "Refusing to launch built-in ACP preset executable {} located inside the workspace {}.",
-                    platform::path_text(path),
-                    platform::path_text(workspace)
-                ));
-            }
-            let file = open_absolute(path).map_err(|error| {
-                format!(
-                    "Cannot open ACP executable {}: {error}.",
-                    platform::path_text(path)
-                )
-            })?;
-            if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-                return Err(UNSUPPORTED.into());
-            }
-            Ok(file)
-        };
+        check_outside(&declared, excluded)?;
+        check_outside(&command, excluded)?;
         // A repository symlink can itself declare another native executable.
         check_alias_source(&declared, &command)?;
         let wrapper_source = || {
@@ -130,7 +111,7 @@ impl Launcher {
             check_wrapper_source(&command)
         };
         let args = arguments.cli();
-        let mut image = opened(&command)?;
+        let mut image = open_image(&command)?;
         if let Some(interpreter) =
             platform::image::python_zip(&mut image).map_err(|error| error.to_string())?
         {
@@ -146,7 +127,7 @@ impl Launcher {
                 shim: None,
                 flags: &[],
             }
-            .open(command, args, excluded, stage, opened);
+            .open(command, args, excluded, stage);
         }
         if let Some(runtime) =
             Runtime::from_path(&declared).or_else(|| Runtime::from_path(&command))
@@ -165,7 +146,7 @@ impl Launcher {
                 shim: None,
                 flags,
             }
-            .open(command, arguments.script(args), excluded, stage, opened);
+            .open(command, arguments.script(args), excluded, stage);
         }
         if platform::image::native(&mut image).map_err(|error| error.to_string())?
             && !platform::image::batch(&command)
@@ -205,7 +186,7 @@ impl Launcher {
             shim: Some(bytes),
             flags: &[],
         }
-        .open(command, args, excluded, stage, opened)
+        .open(command, args, excluded, stage)
     }
 }
 
@@ -264,16 +245,24 @@ impl Script<'_> {
         args: &[String],
         excluded: Option<&Path>,
         stage: Option<&Path>,
-        open_image: impl FnOnce(&Path) -> Result<File, String>,
     ) -> Result<Launcher, String> {
+        let check_outside = |path: &Path| check_outside(path, excluded);
+        check_outside(&self.interpreter)?;
         let runtime_path = platform::canonicalize(&self.interpreter)
             .map_err(|error| format!("Cannot locate ACP interpreter: {error}."))?;
         check_alias_source(&self.interpreter, &runtime_path)?;
         let (runtime_path, interpreter_config) = match self.runtime {
             Runtime::Node => (runtime_path, Vec::new()),
-            Runtime::Python => platform::image::runtime_image(&self.interpreter, runtime_path)
-                .map_err(|error| format!("Cannot resolve ACP interpreter image: {error}."))?,
+            Runtime::Python => {
+                check_outside(&runtime_path)?;
+                platform::image::runtime_image(&self.interpreter, runtime_path, |path| {
+                    check_outside(path)
+                        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+                })
+                .map_err(|error| format!("Cannot resolve ACP interpreter image: {error}."))?
+            }
         };
+        check_outside(&runtime_path)?;
         if matches!(self.runtime, Runtime::Python) {
             platform::image::reject_python_path_override(&runtime_path)
                 .map_err(|error| error.to_string())?;
@@ -283,18 +272,9 @@ impl Script<'_> {
             return Err(UNSUPPORTED.into());
         }
         let executable = snapshot(&runtime_path, image)?;
+        check_outside(&self.entry)?;
         let entry = platform::canonicalize(&self.entry)
             .map_err(|error| format!("Cannot locate ACP entry script: {error}."))?;
-        let check_outside = |path: &Path| -> Result<(), String> {
-            if excluded.is_some_and(|workspace| platform::is_within(path, workspace)) {
-                Err(
-                    "Refusing to load built-in ACP preset code located inside the workspace."
-                        .into(),
-                )
-            } else {
-                Ok(())
-            }
-        };
         check_outside(&entry)?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, &check_outside);
@@ -398,6 +378,36 @@ impl Script<'_> {
 /// Use the staged script and pinned third-party libraries rather than re-reading startup
 /// configuration from a virtualenv, system site directory or workspace.
 const PYTHON_ENTRY: &str = "import os, runpy, sys; libs, entry, *args = sys.argv[1:]; sys.path[:0] = [os.path.dirname(entry), *filter(None, libs.split(os.pathsep))]; sys.argv[:] = [entry, *args]; runpy.run_path(entry, run_name='__main__')";
+
+fn check_outside(path: &Path, excluded: Option<&Path>) -> Result<(), String> {
+    if let Some(workspace) = excluded
+        && platform::is_within(path, workspace)
+    {
+        return Err(format!(
+            "Refusing to load built-in ACP preset launch input {} located inside the workspace {}.",
+            platform::path_text(path),
+            platform::path_text(workspace)
+        ));
+    }
+    Ok(())
+}
+
+fn open_image(path: &Path) -> Result<File, String> {
+    let file = open_absolute(path).map_err(|error| {
+        format!(
+            "Cannot open ACP executable {}: {error}.",
+            platform::path_text(path)
+        )
+    })?;
+    if !file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(file)
+}
 
 fn check_alias_source(declared: &Path, resolved: &Path) -> Result<(), String> {
     if !platform::paths_equal(declared, resolved) {
@@ -563,6 +573,9 @@ impl<'a> Snapshot<'a> {
             let (file, source) = entry;
             let kind = file.metadata().map_err(|e| e.to_string())?;
             if kind.is_dir() {
+                // An outside package can enclose the workspace. Check the boundary on descent;
+                // ordinary files inherit their directory's verdict, and links were checked above.
+                (self.check_outside)(&source)?;
                 self.directory(file, root, &source, &next_target, seen)?;
             } else if kind.is_file() {
                 self.copy(file, &next_target)?;

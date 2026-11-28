@@ -195,6 +195,7 @@ pub(crate) fn python_zip(_: &mut File) -> io::Result<Option<String>> {
 pub(crate) fn runtime_image(
     declared: &Path,
     resolved: std::path::PathBuf,
+    check_input: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<(std::path::PathBuf, Vec<u8>)> {
     let Some(venv) = declared.parent().and_then(Path::parent) else {
         return Ok((resolved, Vec::new()));
@@ -203,7 +204,9 @@ pub(crate) fn runtime_image(
     let mut bytes = Vec::new();
     match super::open_executable(&config) {
         Ok(file) => {
+            check_input(&config)?;
             let canonical = super::canonicalize(&config)?;
+            check_input(&canonical)?;
             if !super::same_file(&file, &canonical)?
                 || !super::launch_source::outside_repository(&config)?
                 || !super::launch_source::outside_repository(&canonical)?
@@ -235,9 +238,9 @@ pub(crate) fn runtime_image(
     if !home.is_absolute() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let image =
-        super::canonicalize(&home.join(declared.file_name().ok_or(io::ErrorKind::InvalidInput)?))?;
-    Ok((image, bytes))
+    let image = home.join(declared.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    check_input(&image)?;
+    Ok((super::canonicalize(&image)?, bytes))
 }
 
 /// A Windows isolated path descriptor can override the command-line isolation flags and

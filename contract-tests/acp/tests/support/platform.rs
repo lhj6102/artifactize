@@ -49,8 +49,8 @@ pub fn write_node_shim(directory: &Path) -> PathBuf {
 
 // Windows npm emits a batch shim in node_modules/.bin, not a symlink to the entry.
 #[cfg(windows)]
-pub fn write_npm_shim(bin: &Path) -> PathBuf {
-    let shim = bin.join("agent.cmd");
+pub fn write_npm_shim(bin: &Path, name: &str) -> PathBuf {
+    let shim = bin.join(format!("{name}.cmd"));
     std::fs::write(&shim, include_str!("../../fixture/npm-agent.cmd")).unwrap();
     shim
 }
@@ -58,8 +58,8 @@ pub fn write_npm_shim(bin: &Path) -> PathBuf {
 // Unix npm links .bin to the executable with a shebang; the fixture also works on
 // filesystems without symlink support by using the equivalent standard shell shim.
 #[cfg(unix)]
-pub fn write_npm_shim(bin: &Path) -> PathBuf {
-    let shim = bin.join("agent");
+pub fn write_npm_shim(bin: &Path, name: &str) -> PathBuf {
+    let shim = bin.join(name);
     std::fs::write(
         &shim,
         "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/../agent/agent.mjs\" \"$@\"\n",
@@ -80,4 +80,10 @@ pub fn python_runtime() -> String {
         .expect("Python, declared by the platform test toolchain");
     assert!(output.status.success(), "Python test prerequisite");
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Windows can require privileges to create file symlinks; the portable case uses a real copy.
+#[cfg(unix)]
+pub fn link_runtime(source: &Path, destination: &Path) {
+    std::os::unix::fs::symlink(source, destination).unwrap();
 }
