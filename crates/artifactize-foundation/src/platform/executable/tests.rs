@@ -134,3 +134,38 @@ async fn extensionless_launch_uses_only_the_verified_image() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
 }
+
+// Unix stages the executable bytes rather than preventing changes to the original file.
+#[cfg(unix)]
+#[tokio::test]
+async fn editing_the_source_after_staging_cannot_change_the_launched_image() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = canonicalize(work.path()).unwrap();
+    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
+    let path = cwd.join("verified");
+    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+    let mut file = open_verified_executable(&path).unwrap();
+    let digest = hash(&mut file).unwrap();
+    let (child, _stage) = Launch {
+        path: &path,
+        file,
+        sha256: &digest,
+        cwd: &cwd,
+        directory: open_verified_directory(&cwd).unwrap(),
+        args: &[
+            "--exact".into(),
+            "platform::executable::tests::payload".into(),
+            "--nocapture".into(),
+        ],
+        environment: &BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]),
+    }
+    .spawn_with(async |mut staged| {
+        std::fs::write(&path, b"changed bytes").unwrap();
+        staged.spawn()
+    })
+    .await
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+}

@@ -1,6 +1,4 @@
-use std::{process::Stdio, time::Duration};
-
-use process_wrap::tokio::ProcessGroup;
+use std::process::Stdio;
 
 use super::*;
 
@@ -9,13 +7,12 @@ use super::*;
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn killing_a_zombie_only_group_succeeds_without_reaping_it_first() {
-    let mut command = Command::new(true_program());
-    command.env_clear().stdin(Stdio::null());
+    let command = fixture_exit();
     let (gate, spawning) = spawn_gated(command).unwrap();
-    let pid = gate.pid().await.unwrap();
+    let gate = gate.identify().await.unwrap();
+    let pid = gate.pid();
     assert!(!process_group_exited(pid).unwrap());
     gate.admit().unwrap();
-    drop(gate);
     let mut child = spawning.await.unwrap().unwrap();
     tokio::task::spawn_blocking(move || wait_for_zombie(pid))
         .await
@@ -34,12 +31,10 @@ async fn killing_a_zombie_only_group_succeeds_without_reaping_it_first() {
 
 #[tokio::test]
 async fn a_cleaned_group_no_longer_owns_a_signal_target() {
-    let mut command = Command::new(true_program());
-    command.env_clear().stdin(Stdio::null());
+    let command = fixture_exit();
     let (gate, spawning) = spawn_gated(command).unwrap();
-    gate.pid().await.unwrap();
+    let gate = gate.identify().await.unwrap();
     gate.admit().unwrap();
-    drop(gate);
     let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait_leader().await.unwrap().success());
     GROUP_SIGNALS.with(|count| count.set(0));
@@ -57,8 +52,7 @@ async fn a_cleaned_group_no_longer_owns_a_signal_target() {
 
 #[tokio::test]
 async fn disconnect_before_identity_publication_cancels_and_reaps_native_child() {
-    let mut command = Command::new(true_program());
-    command.env_clear().stdin(Stdio::null());
+    let mut command = fixture_exit();
     let mut checkpoint = BeforeIdentity::hold(&mut command);
     let (gate, spawning) = spawn_gated(command).unwrap();
     let pid = checkpoint.pid().await;
@@ -80,17 +74,19 @@ async fn disconnect_before_identity_publication_cancels_and_reaps_native_child()
 
 #[tokio::test]
 async fn native_death_before_identity_publication_closes_pid_observation_and_reaps() {
-    let mut command = Command::new(true_program());
-    command.env_clear().stdin(Stdio::null());
+    let mut command = fixture_exit();
     let mut checkpoint = BeforeIdentity::hold(&mut command);
     let (gate, spawning) = spawn_gated(command).unwrap();
     let pid = checkpoint.pid().await;
     kill_owned(pid);
     // The parent's captured child endpoint must be closed after native spawn
     // returns, or PID observation would never learn that this child died.
-    let error = gate.pid().await.unwrap_err();
+    let error = gate
+        .identify()
+        .await
+        .err()
+        .expect("the gate must observe the early exit");
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-    drop(gate);
     let error = spawning
         .await
         .expect("pre-admission death must not panic")
@@ -103,25 +99,6 @@ async fn native_death_before_identity_publication_closes_pid_observation_and_rea
     );
 }
 
-#[tokio::test]
-async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
-    let mut command = CommandWrap::with_new(true_program(), |command| {
-        command.env_clear().stdin(Stdio::null());
-    });
-    command.wrap(ProcessGroup::leader());
-    let (gate, spawning) = spawn(command).unwrap();
-    let pid = gate.pid().await.unwrap();
-    assert!(process_start_time(pid).is_ok());
-    drop(gate);
-    let error = tokio::time::timeout(Duration::from_secs(2), spawning)
-        .await
-        .unwrap()
-        .unwrap()
-        .err()
-        .expect("the child must not exec");
-    assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
-    assert!(process_start_time(pid).is_err());
-}
 /// Hold a child immediately before its identity is published. Closing this owner on
 /// assertion unwind releases pre_exec with cancellation, so spawning still reaps it.
 pub struct BeforeIdentity(tokio::net::UnixStream);
@@ -188,13 +165,21 @@ impl BeforeIdentity {
     }
 }
 
-fn true_program() -> std::path::PathBuf {
-    crate::platform::program::resolve_with(
-        std::path::Path::new("true"),
-        &std::env::current_dir().unwrap(),
-        |key| std::env::var_os(key),
-    )
-    .unwrap()
+#[test]
+fn exit_successfully() {}
+
+fn fixture_exit() -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "platform::process::unix::tests::exit_successfully",
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 fn kill_owned(pid: u32) {

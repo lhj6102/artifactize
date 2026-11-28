@@ -47,7 +47,7 @@ use crate::{
         providers::{self, ApiKey, Custom},
     },
     names::{DirectBackend, HttpProvider, ModelId},
-    secret::Inventory,
+    secret::{Inventory, history::History},
 };
 
 /// Attempts per turn: the first and up to two retries.
@@ -66,7 +66,7 @@ const ANTHROPIC_OUTPUT_TOKENS: u64 = 16_384;
 /// shared rule for server text.
 pub struct Client {
     transport: Transport,
-    managed: Inventory,
+    managed: History,
     sources: Sources,
 }
 
@@ -241,8 +241,10 @@ impl Client {
             providers: location,
             codex: codex_location.as_ref().ok().cloned(),
         };
-        let mut managed = sources.inventory();
+        let managed = History::watch(sources.providers.as_ref(), sources.codex.as_ref());
+        let mut observed = sources.inventory();
         if api == Api::Codex {
+            managed.update(observed);
             return Ok(Self {
                 transport: Transport::Codex(Box::new(codex::Codex::new(
                     model,
@@ -256,7 +258,8 @@ impl Client {
         let base = adapter_base(&base);
         // An endpoint without a key sends an empty one, which keyless servers ignore.
         let key = key.map(|key| key.expose().to_owned()).unwrap_or_default();
-        managed.include(key.clone());
+        observed.include(key.clone());
+        managed.update(observed);
         let http = delivery::Tap::new(http_client()?);
         let openai = || {
             openai::OpenAIConfig::new(key.clone())
@@ -293,9 +296,11 @@ impl Client {
         model: Box<Model<openai::responses_api::wire::Responses>>,
         key: String,
     ) -> Self {
+        let managed = History::default();
+        managed.update(Inventory::new([key]));
         Self {
             transport: Transport::Openai(model),
-            managed: Inventory::new([key]),
+            managed,
             sources: Sources::default(),
         }
     }
@@ -303,9 +308,11 @@ impl Client {
     /// An Anthropic model already configured by its caller (also used by fixtures).
     #[doc(hidden)]
     pub fn from_anthropic(model: Box<Model<anthropic::wire::Messages>>, key: String) -> Self {
+        let managed = History::default();
+        managed.update(Inventory::new([key]));
         Self {
             transport: Transport::Anthropic(model),
-            managed: Inventory::new([key]),
+            managed,
             sources: Sources::default(),
         }
     }
@@ -438,16 +445,15 @@ impl Client {
                 model.stream_observed(request, observed)
             }
         }
-        .map_err(|error| self.classify(&error, time::OffsetDateTime::now_utc()))
+        .map_err(|error| self.classify(&error, time::OffsetDateTime::now_utc(), &self.inventory()))
     }
 
     fn inventory(&self) -> Inventory {
         let mut inventory = self.sources.inventory();
-        inventory.merge(self.managed.clone());
         if let Transport::Codex(client) = &self.transport {
             inventory.merge(client.known());
         }
-        inventory
+        self.managed.update(inventory)
     }
 
     fn scrub_failure(&self, mut failure: Failure) -> Failure {
@@ -458,7 +464,12 @@ impl Client {
     /// The error code of a provider failure, from its status, codes and message. Its message
     /// is the shared rule's: text holding part of a credential this client sent is withheld
     /// before it reaches output, delivery events, attempts or saved sessions.
-    fn classify(&self, error: &ProviderError, now: time::OffsetDateTime) -> Classified {
+    fn classify(
+        &self,
+        error: &ProviderError,
+        now: time::OffsetDateTime,
+        inventory: &Inventory,
+    ) -> Classified {
         let response = error.provider_response();
         let body = response.and_then(|response| Body::parse(response.body.as_bytes()));
         let body = body.as_ref();
@@ -479,11 +490,11 @@ impl Client {
                 let unix = u64::try_from(now.unix_timestamp())
                     .ok()
                     .map(crate::auth::codex::Timestamp::from_seconds);
-                codex::diagnostic_text(http, body, fallback, unix)
+                codex::diagnostic_text(http, body, fallback, unix, inventory)
             }
             _ => fallback(),
         };
-        let message = self.inventory().diagnostic(&text, MAX_DIAGNOSTIC_CHARS);
+        let message = inventory.diagnostic(&text, MAX_DIAGNOSTIC_CHARS);
         // Classified by the whole text (codes and words), never shown.
         let text = format!("{} {text}", code.unwrap_or_default()).to_lowercase();
         let any = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
@@ -655,9 +666,8 @@ pub fn variable_endpoint_in(
     let Some(value) = var(variable).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    value
-        .to_str()
-        .ok_or_else(|| "it is not UTF-8".to_owned())
+    crate::platform::as_text(&value)
+        .map_err(str::to_owned)
         .and_then(loopback_url)
         .map(Some)
         .map_err(|error| format!("{variable}: {error}."))

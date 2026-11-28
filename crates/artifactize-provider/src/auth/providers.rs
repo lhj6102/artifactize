@@ -9,6 +9,7 @@ use super::storage::{Location, Storage};
 use crate::{
     llm::EndpointApi,
     names::{CustomBackendName, HttpProvider},
+    secret::history::{self, Source},
 };
 
 pub(super) const FILE: &str = "providers.json";
@@ -247,6 +248,18 @@ struct Saved {
     custom: BTreeMap<CustomBackendName, Custom>,
 }
 
+impl Saved {
+    fn secrets(&self) -> impl Iterator<Item = &str> {
+        self.keys
+            .values()
+            .chain(self.custom.values().filter_map(|custom| match custom {
+                Custom::Endpoint { key, .. } => key.as_ref(),
+                Custom::Alias { .. } => None,
+            }))
+            .map(ApiKey::expose)
+    }
+}
+
 /// The environment variable that holds an API-key provider's key; `None` for Codex and Claude
 /// Code, which sign in instead.
 pub fn key_variable(provider: HttpProvider) -> Option<&'static str> {
@@ -262,10 +275,11 @@ pub fn key_variable(provider: HttpProvider) -> Option<&'static str> {
 /// an error, never a reason to fall back to a saved key from another account.
 fn environment_key(provider: HttpProvider) -> Option<Result<ApiKey, String>> {
     let variable = key_variable(provider)?;
-    let value = crate::platform::var_text(variable)?;
+    let value = crate::platform::var(variable)?;
     Some(
-        value
-            .parse()
+        crate::platform::as_text(&value)
+            .map_err(str::to_owned)
+            .and_then(str::parse)
             .map_err(|error| format!("{variable} is set but invalid: {error}")),
     )
 }
@@ -276,7 +290,8 @@ fn read(location: &Location) -> Result<(Saved, Option<String>), String> {
     if let Some(refusal) = location.refusal(FILE)? {
         return Ok((Saved::default(), Some(refusal)));
     }
-    let saved = Storage::inspect(location)?.read(FILE)?.unwrap_or_default();
+    let saved: Saved = Storage::inspect(location)?.read(FILE)?.unwrap_or_default();
+    history::record(Source::Providers, location.path(), saved.secrets());
     Ok((saved, None))
 }
 
@@ -339,7 +354,9 @@ async fn update(
     let storage = Storage::new(location)?;
     let _lock = storage.lock(LOCK).await?;
     let mut saved: Saved = storage.read(FILE)?.unwrap_or_default();
+    history::record(Source::Providers, location.path(), saved.secrets());
     change(&mut saved)?;
+    history::record(Source::Providers, location.path(), saved.secrets());
     storage.save(FILE, &saved)
 }
 
@@ -419,27 +436,37 @@ mod tests;
 
 /// Saved and configured API key values, including custom endpoints.
 pub(crate) fn secret_values(location: Option<&Location>) -> impl Iterator<Item = String> {
-    let saved = location
-        .and_then(|location| read(location).ok())
-        .map(|(saved, _)| saved)
+    // Inventory is deliberately more tolerant than configuration loading: a malformed
+    // provider entry or unknown field must not make intact secret fields unsafe to scrub.
+    let stored = location
+        .and_then(|location| Storage::inspect(location).ok())
+        .and_then(|storage| storage.read::<serde_json::Value>(FILE).ok().flatten())
+        .map(|document| {
+            let fields = |name| {
+                document
+                    .get(name)
+                    .and_then(serde_json::Value::as_object)
+                    .into_iter()
+                    .flat_map(|map| map.values())
+            };
+            fields("keys")
+                .chain(fields("custom").filter_map(|entry| entry.get("key")))
+                .filter_map(serde_json::Value::as_str)
+                .flat_map(|value| [value.trim().to_owned(), value.to_owned()])
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
-    let stored = saved
-        .keys
-        .into_values()
-        .chain(
-            saved
-                .custom
-                .into_values()
-                .filter_map(|custom| match custom {
-                    Custom::Endpoint { key, .. } => key,
-                    Custom::Alias { .. } => None,
-                }),
-        )
-        .map(|key| key.0);
+    if let Some(location) = location {
+        history::record(
+            Source::Providers,
+            location.path(),
+            stored.iter().map(String::as_str),
+        );
+    }
     let environment = HttpProvider::ALL
         .into_iter()
         .filter_map(key_variable)
         .filter_map(crate::platform::var_text)
         .flat_map(|value| [value.trim().to_owned(), value]);
-    stored.chain(environment)
+    stored.into_iter().chain(environment)
 }

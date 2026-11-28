@@ -173,6 +173,10 @@ fn fnd_private_files_and_directories_exclude_other_users_in_a_shared_tree() {
     let private = shared.join("owner directory");
     create_private_dir(&private).unwrap();
     platform::assert_owner_only(&private);
+    let entry = private.join("owner entry");
+    fs::write(&entry, b"owner can create entries").unwrap();
+    assert_eq!(fs::read_dir(&private).unwrap().count(), 1);
+    assert_eq!(fs::read(&entry).unwrap(), b"owner can create entries");
     let fresh = shared.join("fresh file");
     drop(create_private_file(&fresh).unwrap());
     platform::assert_owner_only(&fresh);
@@ -198,6 +202,11 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let alias = platform::native_alias(&real, &root.path().join("alias"));
     assert_ne!(real.as_os_str(), alias.as_os_str());
     let expected = canonical_target(&real).unwrap();
+    // The host resolves the returned path and the fixture independently of the API.
+    assert_eq!(
+        fs::canonicalize(&expected).unwrap(),
+        fs::canonicalize(&real).unwrap()
+    );
     assert_eq!(canonical_target(&alias).unwrap(), expected);
     assert_eq!(
         canonical_target(&alias.join("nested").join("..").join("not created")).unwrap(),

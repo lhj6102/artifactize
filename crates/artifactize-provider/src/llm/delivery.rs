@@ -102,14 +102,29 @@ struct Buffer {
     summaries: BTreeMap<Block, Summary>,
     ended_summaries: BTreeSet<usize>,
     live_text: Option<Block>,
+    live_summary: Option<Block>,
     dropped: bool,
     ordinal: usize,
 }
+impl Buffer {
+    fn update_inventory(&mut self, current: Inventory) {
+        let mut inventory = self.inventory.clone();
+        inventory.merge(current);
+        if inventory != self.inventory {
+            let pattern = inventory.stream();
+            for stream in self.scrubbers.values_mut() {
+                stream.update(&pattern);
+            }
+            self.inventory = inventory;
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Sink(Arc<Mutex<Buffer>>);
 tokio::task_local! { static ACTIVE: Sink; }
 pub(super) fn register(inventory: Inventory) {
-    let _ = ACTIVE.try_with(|sink| sink.0.lock().unwrap().inventory.merge(inventory));
+    let _ = ACTIVE.try_with(|sink| sink.0.lock().unwrap().update_inventory(inventory));
 }
 
 impl Sink {
@@ -207,19 +222,12 @@ impl Sink {
         attempt: usize,
         current: impl FnOnce() -> Inventory,
     ) -> Vec<Delivery> {
-        let mut buffer = self.0.lock().unwrap();
-        if buffer.pending.is_empty() {
+        if self.0.lock().unwrap().pending.is_empty() {
             return Vec::new();
         }
-        let mut inventory = buffer.inventory.clone();
-        inventory.merge(current());
-        if inventory != buffer.inventory {
-            let pattern = inventory.stream();
-            for stream in buffer.scrubbers.values_mut() {
-                stream.update(&pattern);
-            }
-            buffer.inventory = inventory;
-        }
+        let inventory = current();
+        let mut buffer = self.0.lock().unwrap();
+        buffer.update_inventory(inventory);
         let pending = std::mem::take(&mut buffer.pending);
         let mut ordered = pending.into_iter().collect::<Vec<_>>();
         ordered.sort_by_key(|(_, entry)| entry.order);
@@ -228,9 +236,11 @@ impl Sink {
             .filter_map(|((kind, block), entry)| {
                 let text = match entry.state {
                     DeliveryState::Delta if !buffer.inventory.is_empty() => {
-                        if kind == DeliveryKind::Text
-                            && buffer.live_text.get_or_insert_with(|| block.clone()) != &block
-                        {
+                        let live = match kind {
+                            DeliveryKind::Text => &mut buffer.live_text,
+                            DeliveryKind::Summary => &mut buffer.live_summary,
+                        };
+                        if live.get_or_insert_with(|| block.clone()) != &block {
                             return None;
                         }
                         let key = (kind, block.clone());
@@ -317,21 +327,22 @@ impl Sink {
         }
         self.push(DeliveryKind::Summary, block, &text);
     }
-    fn final_summary(&self, part: usize, content: &AssistantContent) {
+    fn final_summary(&self, part: usize, content: &AssistantContent, inventory: &Inventory) {
         let AssistantContent::Reasoning(sealed) = content else {
             return;
         };
         let Some(reasoning) = sealed.open(sealed.issuer()) else {
             return;
         };
-        let summaries = reasoning
+        let mut summaries = reasoning
             .content
             .iter()
             .filter_map(|part| match part {
-                ReasoningContent::Summary(text) => Some(text),
+                ReasoningContent::Summary(text) => Some(text.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
+        inventory.scrub_joined(&mut summaries.iter_mut().collect::<Vec<_>>());
         for (index, text) in summaries.into_iter().enumerate() {
             // Prefer recorded item identity+summary index. Equality is a safe fallback for
             // providers omitting item identity; never join a summary to "the latest" block.
@@ -344,18 +355,22 @@ impl Sink {
                         entry.index == index
                             && (reasoning.id.as_ref().is_some_and(|id| {
                                 entry.item.as_ref().is_some_and(|item| item == id)
-                            }) || entry.text == *text)
+                            }) || entry.text == text)
                     })
                     .map(|(block, _)| block.clone())
             };
             self.complete(
                 DeliveryKind::Summary,
                 block.unwrap_or_else(|| Block::summary(&format!("final-{part}"), index)),
-                text.clone(),
+                text,
             );
         }
     }
-    pub fn normalized(&self, item: &Item<StreamEvent>) {
+    pub(super) fn normalized(
+        &self,
+        item: &Item<StreamEvent>,
+        inventory: impl FnOnce() -> Inventory,
+    ) {
         match item {
             Item::Event(StreamEvent::Text { part, text }) => {
                 self.push(DeliveryKind::Text, Block::text(part.index()), text);
@@ -365,7 +380,7 @@ impl Sink {
             Item::Event(StreamEvent::End { part, content })
                 if matches!(content, AssistantContent::Reasoning(_)) =>
             {
-                self.final_summary(part.index(), content);
+                self.final_summary(part.index(), content, &inventory());
                 self.0.lock().unwrap().ended_summaries.insert(part.index());
             }
             // Reasoning deltas conflate raw thought and public summaries in rig 0.43.
@@ -395,7 +410,7 @@ impl Sink {
                 (AssistantContent::Reasoning(_), _) => {
                     let ended = self.0.lock().unwrap().ended_summaries.contains(&index);
                     if !ended {
-                        self.final_summary(index, content);
+                        self.final_summary(index, content, inventory);
                     }
                 }
                 _ => {}

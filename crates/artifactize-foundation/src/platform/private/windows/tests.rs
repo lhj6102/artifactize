@@ -1,3 +1,4 @@
+use super::super::private_tempdir_in;
 use super::*;
 
 #[test]

@@ -401,13 +401,74 @@ fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_ori
     );
 }
 
+// Expiry is state, not a wait or an assumption about the provider's eager-refresh margin.
+fn expire_fixture_sign_in(location: &Location) {
+    let path = location.path().join("codex.json");
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["expires_at"] = 1.into();
+    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+}
+
+#[test]
+fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
+    if let Some(root) = child_root() {
+        run(async {
+            let location = location(&root);
+            codex::login_with(
+                &location,
+                None,
+                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                CallbackPort::Ephemeral,
+                |prompt| submit_oauth_callback(&prompt.url),
+            )
+            .await
+            .unwrap();
+            expire_fixture_sign_in(&location);
+            let route = builtin(HttpProvider::Codex, &location);
+            let failure = models::list(&route, Ok(&location))
+                .await
+                .expect_err("refresh must reject the redirect");
+            assert!(failure.contains("HTTP 307"));
+            assert!(!failure.contains(REFRESH_TOKEN));
+        });
+        return;
+    }
+    let root = temp_in(&env::temp_dir());
+    let unrelated = Endpoint::new([]);
+    let auth = Endpoint::new([
+        Reply::json(format!(
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
+        )),
+        Reply::redirect(format!("{}/unrelated-origin", unrelated.root())),
+    ]);
+    let model = Endpoint::new([]);
+    in_isolation(root.path(), |command| {
+        command
+            .env(AUTH_URL_VARIABLE, auth.root())
+            .env(base_url_variable(HttpProvider::Codex), model.root());
+    });
+    assert!(
+        auth.finish()
+            .iter()
+            .any(|request| request.body.contains("grant_type=refresh_token")
+                && request.contains(REFRESH_TOKEN))
+    );
+    assert!(model.finish().is_empty());
+    assert!(
+        unrelated
+            .finish()
+            .iter()
+            .all(|request| !request.contains(REFRESH_TOKEN))
+    );
+}
+
 #[test]
 fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation() {
     const ROTATED: &str = "fixture-rotated-refresh-token-17f";
     const MODEL: &str = "fixture-codex-model";
     if let Some(root) = child_root() {
         run(async {
-            use artifactize_provider::llm::{Client, Turn, driver};
+            use artifactize_provider::llm::Client;
 
             let location = location(&root);
             codex::login_with(
@@ -423,38 +484,30 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
             let client = Client::at(
                 builtin(HttpProvider::Codex, &location),
                 &model,
-                Ok(location),
+                Ok(location.clone()),
             )
             .unwrap();
-            let mut deliveries = String::new();
-            let answer = client
-                .turn_observed(
-                    &driver::CompletionRequest::new("fixture question"),
-                    Turn {
-                        number: 1,
-                        model: &model,
-                        deadline: (std::time::Instant::now() + std::time::Duration::from_secs(10))
-                            .into(),
-                        cancellation: &Default::default(),
-                        max_tokens: None,
-                        tokens_used: &mut 0,
-                    },
-                    &mut Vec::new(),
-                    &mut |event| deliveries.push_str(&event.text),
-                )
-                .await
-                .unwrap();
-            let text = driver::text(&answer);
+            expire_fixture_sign_in(&location);
+            let mut caller = driver::Caller::default();
+            let answer = driver::ask(&client, &model, &mut caller).await.unwrap();
+            let artifactize_provider::llm::driver::Answer::Final(answer) = answer else {
+                panic!("expected a completed Codex turn");
+            };
+            let text = artifactize_provider::llm::driver::text(&answer);
             assert!(text.starts_with("before ") && text.ends_with(" after"));
-            assert!(!text.contains(ROTATED) && !deliveries.contains(ROTATED));
+            assert!(!text.contains(ROTATED));
+            assert!(!caller.delivered_text().contains(ROTATED));
+            let cleaned =
+                Inventory::read(None, Some(&location)).scrub(&format!("before {ROTATED} after"));
+            assert!(cleaned.starts_with("before ") && cleaned.ends_with(" after"));
+            assert!(!cleaned.contains(ROTATED));
         });
         return;
     }
     let root = temp_in(&env::temp_dir());
     let auth = Endpoint::new([
-        // Always due for refresh: this grant is shorter than the provider's refresh margin.
         Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":1}}"#
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
         )),
         Reply::json(format!(
             r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#

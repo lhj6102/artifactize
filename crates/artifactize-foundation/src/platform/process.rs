@@ -88,3 +88,6 @@ pub async fn terminate(child: &mut Child) -> io::Result<()> {
     child.cleanup().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

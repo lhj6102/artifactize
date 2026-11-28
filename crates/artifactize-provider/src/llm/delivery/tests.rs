@@ -101,3 +101,49 @@ fn delivery_checks_rotated_credentials_and_joins_completed_text_items() {
     assert!(text.starts_with("before ") && text.ends_with(" after"));
     assert!(!text.contains(key));
 }
+
+#[test]
+fn summary_deltas_and_completed_items_cannot_reassemble_a_credential() {
+    use rig_core::message::Reasoning;
+
+    let key = "fixture-reasoning-credential";
+    let (head, tail) = key.split_at(key.len() / 2);
+    let inventory = Inventory::new([key.to_owned()]);
+    let sink = Sink::with_inventory(inventory.clone());
+    let before = format!("before {head}");
+    let after = format!("{tail} after");
+    sink.delta(
+        DeliveryKind::Summary,
+        Block::summary("reasoning", 0),
+        &before,
+    );
+    sink.delta(
+        DeliveryKind::Summary,
+        Block::summary("reasoning", 1),
+        &after,
+    );
+    let streamed: String = sink
+        .take(1, 1)
+        .into_iter()
+        .map(|event| event.text)
+        .collect();
+    assert_eq!(streamed, "before ");
+
+    let reasoning = Reasoning {
+        id: Some("reasoning".into()),
+        content: vec![
+            ReasoningContent::Summary(before),
+            ReasoningContent::Summary(after),
+        ],
+    };
+    sink.final_response(
+        &[AssistantContent::Reasoning(reasoning.sealed("fixture"))],
+        &inventory,
+    );
+    let completed: String = sink
+        .take(1, 1)
+        .into_iter()
+        .map(|event| event.text)
+        .collect();
+    assert_eq!(completed, "before [REDACTED] after");
+}

@@ -2,11 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-    },
+    sync::mpsc::{self, Receiver},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -121,9 +117,11 @@ impl Reply {
     }
 }
 
+// A request sent by teardown on its own connection, behind any queued client traffic.
+const STOP_LINE: &str = "STOP /__base_contract_fixture__ HTTP/1.1";
+
 pub struct Endpoint {
     address: SocketAddr,
-    stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<()>>>,
     requests: Receiver<Request>,
 }
@@ -132,21 +130,17 @@ impl Endpoint {
     pub fn new<const N: usize>(replies: [Reply; N]) -> Self {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopping);
         let (record, requests) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut replies = replies.into_iter();
             loop {
                 let (stream, _) = listener.accept()?;
-                if stop.load(Ordering::Acquire) {
+                let request = Request::read(&stream)?;
+                if request.line == STOP_LINE {
                     return Ok(());
                 }
-                // Record before delivering the corresponding reply; a client that has
-                // finished an operation has already made its traffic observable.
-                record
-                    .send(Request::read(&stream)?)
-                    .map_err(io::Error::other)?;
+                // Record before replying, and process queued connections before the stop marker.
+                record.send(request).map_err(io::Error::other)?;
                 let reply = replies.next().unwrap_or_else(|| Reply {
                     status: "400 Bad Request",
                     ..Reply::json(r#"{"error":{"message":"unexpected fixture request"}}"#)
@@ -156,7 +150,6 @@ impl Endpoint {
         });
         Self {
             address,
-            stopping,
             worker: Some(worker),
             requests,
         }
@@ -173,12 +166,12 @@ impl Endpoint {
 
     fn stop(&mut self) -> io::Result<()> {
         if let Some(worker) = self.worker.take() {
-            self.stopping.store(true, Ordering::Release);
-            // Wake blocking accept without a polling loop or sleep.
-            let _ = TcpStream::connect(self.address);
+            let stop = TcpStream::connect(self.address)
+                .and_then(|mut stream| write!(stream, "{STOP_LINE}\r\n\r\n"));
             worker
                 .join()
                 .map_err(|_| io::Error::other("HTTP fixture thread panicked"))??;
+            stop?;
         }
         Ok(())
     }

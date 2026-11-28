@@ -1,10 +1,16 @@
 //! Platform entry points used at credential, transport and diagnostic edges.
 
-use std::{ffi::OsString, fs::File, io, path::Path, sync::OnceLock};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io,
+    path::Path,
+    sync::OnceLock,
+};
 
 pub(crate) mod net;
 pub(crate) use artifactize_foundation::platform::{
-    files::{open_no_follow, open_regular, path_text},
+    files::{open_no_follow, open_regular, path_from_text, path_text},
     paths::canonical_target,
     private::{
         PRIVATE_DIRECTORY, PRIVATE_FILE, create_private_dir_all, is_private_dir, is_private_file,
@@ -17,6 +23,27 @@ pub(crate) fn var(name: &str) -> Option<OsString> {
 }
 pub(crate) fn var_text(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+pub(crate) fn as_text(value: &OsStr) -> Result<&str, &'static str> {
+    value.to_str().ok_or("it is not valid Unicode text")
+}
+
+pub(crate) fn env_path(value: OsString) -> std::path::PathBuf {
+    // Preserve a native path (including non-Unicode and Windows verbatim spelling),
+    // while also accepting the path spelling that the CLI reports.
+    if let Ok(text) = as_text(&value)
+        && (text.starts_with("native-path:/") || cfg!(windows) && text.starts_with("//?/"))
+        && let Ok(path) = path_from_text(text)
+    {
+        return path;
+    }
+    value.into()
+}
+
+pub(crate) fn entry_missing(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 pub(crate) fn label() -> &'static str {
@@ -41,6 +68,7 @@ pub(crate) fn remove_regular(path: &Path) -> io::Result<()> {
     if !is_private_file(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    drop(file);
     std::fs::remove_file(path)
 }
 
