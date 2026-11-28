@@ -13,7 +13,6 @@ use tauri::{
 };
 
 /// The CLI tests' owned provider, Run and operating-system fixtures.
-#[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
 use support::{FakeProvider, Reply, os, runs as run_fixture};
 
@@ -139,6 +138,7 @@ fn launched_window(fixture: &Fixture, mode: Mode, repo: Option<std::path::PathBu
         repo,
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         // This command-only fixture does not need the live event subscription. Do not start

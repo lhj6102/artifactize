@@ -152,10 +152,18 @@ impl Client {
         }
     }
 
-    async fn connect(&self) -> Result<Channel, Error> {
+    /// A channel to the daemon; with `start` false, `None` when no local daemon runs.
+    async fn connect(&self, start: bool) -> Result<Option<Channel>, Error> {
         let mut channel = match &self.location {
-            Location::Local { state, executable } => {
+            Location::Local { state, executable } if start => {
                 Channel::new(connect_local(state, executable.as_deref()).await?, None)
+            }
+            Location::Local { state, .. } => {
+                match platform::Endpoint::for_state(state)?.connect().await {
+                    Ok(stream) => Channel::new(stream, None),
+                    Err(error) if not_running(&error) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                }
             }
             Location::Remote(host) => platform::ssh(host).map_err(Error::Refused)?,
         };
@@ -176,7 +184,7 @@ impl Client {
                 Error::Refused("The Chat daemon did not answer its protocol handshake.".into())
             })??;
         match welcome.revision {
-            Some(wire::REVISION) => Ok(channel),
+            Some(wire::REVISION) => Ok(Some(channel)),
             None if welcome.maximum < wire::REVISION => Err(Error::Version(
                 "Update the Chat daemon on the host: this client requires a newer protocol.",
             )),
@@ -188,25 +196,41 @@ impl Client {
     }
 
     /// Send one typed request. Requests are not silently retried after writing them.
-    pub async fn call(&self, mut request: Request) -> Result<Reply, Error> {
+    pub async fn call(&self, request: Request) -> Result<Reply, Error> {
+        self.exchange(request, true)
+            .await?
+            .ok_or_else(|| Error::Refused("The Chat daemon did not start.".into()))
+    }
+
+    /// Send one typed request only to a daemon that already runs; `None` when none does. A
+    /// client that only looks something up need not start Chat for it.
+    pub async fn call_if_running(&self, request: Request) -> Result<Option<Reply>, Error> {
+        self.exchange(request, false).await
+    }
+
+    async fn exchange(&self, mut request: Request, start: bool) -> Result<Option<Reply>, Error> {
         if let Location::Local { .. } = self.location
             && let Some(workspace) = request.workspace()
             && !platform::is_absolute(workspace)
         {
             *workspace = platform::absolute(workspace)?;
         }
-        let mut channel = self.connect().await?;
+        let Some(mut channel) = self.connect(start).await? else {
+            return Ok(None);
+        };
         wire::write(&mut channel.stream, &request).await?;
         let reply = read_reply(&mut channel).await?;
         if matches!(reply, Reply::ReplayStart { .. }) {
             let (view, _) = read_replay(&mut channel, reply).await?;
-            return Ok(Reply::View(Box::new(view)));
+            return Ok(Some(Reply::View(Box::new(view))));
         }
-        Ok(reply)
+        Ok(Some(reply))
     }
 
     pub async fn attach(&self, id: SessionId) -> Result<Attachment, Error> {
-        let mut channel = self.connect().await?;
+        let Some(mut channel) = self.connect(true).await? else {
+            return Err(Error::Refused("The Chat daemon did not start.".into()));
+        };
         wire::write(&mut channel.stream, &Request::Attach { id }).await?;
         Ok(Attachment { channel })
     }
@@ -274,12 +298,8 @@ pub async fn connect_local(
     executable: Option<&Path>,
 ) -> Result<platform::Stream, Error> {
     let endpoint = platform::Endpoint::for_state(state)?;
-    let retryable = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock
-        )
-    };
+    let retryable =
+        |error: &io::Error| not_running(error) || error.kind() == io::ErrorKind::WouldBlock;
     match endpoint.connect().await {
         Ok(stream) => return Ok(stream),
         Err(error) if retryable(&error) => {}
@@ -309,4 +329,12 @@ pub async fn connect_local(
             platform::path_text(state)
         ))
     })?
+}
+
+/// No daemon listens on the endpoint (yet).
+fn not_running(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }

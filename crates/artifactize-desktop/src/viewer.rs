@@ -872,6 +872,7 @@ mod tests {
             repo: None,
             reviewer: "alice".parse().unwrap(),
             request: None,
+            chat_state: None,
         });
         let first = app
             .viewers

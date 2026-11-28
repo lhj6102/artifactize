@@ -201,7 +201,7 @@ impl App {
     pub fn new(launch: Launch) -> Self {
         Self {
             browse: browse::Browse::new(launch.repo.clone()),
-            chat: chat::Chat::new(&launch.state),
+            chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
             chat_worktrees: watch::ChatWorktrees::default(),
             launch,
             human: human::Reviews::default(),
@@ -231,10 +231,16 @@ impl App {
         let request = artifactize_chat_client::Request::Workspace {
             branch: crate::chat::chat_place(branch),
         };
-        // A checkout only Chat knows of; without Chat there is none beyond the listed one.
+        // A checkout only Chat knows of: asked for once this app uses Chat.
+        if !self.chat.in_use() {
+            return Err(listed_error);
+        }
         match self.chat.call(request).await {
             Ok(artifactize_chat_client::Reply::Workspace(Some(workspace))) => Ok(workspace),
-            _ => Err(listed_error),
+            Ok(_) => Err(listed_error),
+            Err(error) => Err(Failure::Read(format!(
+                "Chat cannot be reached, so the checkouts only Chat knows are not shown: {error}"
+            ))),
         }
     }
 

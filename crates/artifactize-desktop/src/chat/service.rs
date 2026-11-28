@@ -39,13 +39,15 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
-    /// Chat for the Verify state `state`: its own state beside it, its daemon and MCP server
-    /// the ones this install brings.
-    pub fn new(state: &Path) -> Self {
+    /// Chat for the Verify state `state`: its own state beside it, or `chat_state` when the
+    /// launch names one; its daemon and MCP server the ones this install brings.
+    pub fn new(state: &Path, chat_state: Option<&Path>) -> Self {
         let runtimes = crate::runtimes::Runtimes::locate();
-        let client = client::Client::for_profile(state)
-            .map_err(|error| error.to_string())
-            .and_then(|client| Ok(client.with_daemon(runtimes.daemon.clone()?)));
+        let client = match chat_state {
+            Some(chat_state) => Ok(client::Client::local(chat_state.to_owned())),
+            None => client::Client::for_profile(state).map_err(|error| error.to_string()),
+        }
+        .and_then(|client| Ok(client.with_daemon(runtimes.daemon.clone()?)));
         Self {
             client,
             cli: runtimes.cli,
@@ -62,6 +64,21 @@ impl Chat {
     /// Where a changed session is announced: once, when the app's window is set up.
     pub fn on_change(&self, notify: impl Fn(SessionKey) + Send + Sync + 'static) {
         let _ = self.notify.set(Arc::new(notify));
+    }
+
+    /// Whether this app has used Chat: what Chat alone knows is asked for from then on.
+    pub fn in_use(&self) -> bool {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// One request to a daemon that already runs, before this app has used Chat; `None` when
+    /// none does. Looking something up never starts Chat for a person who has not used it.
+    async fn look_up(&self, request: Request) -> Option<Reply> {
+        if self.in_use() {
+            return self.call(request).await.ok();
+        }
+        let client = self.client.as_ref().ok()?;
+        client.call_if_running(request).await.ok().flatten()
     }
 
     pub fn verify_state(&self) -> &Path {
@@ -208,10 +225,10 @@ impl Chat {
     }
 
     /// The session the Run `run` of `branch` was started from (J-RUN-ORIGIN): the session of
-    /// the branch whose conversation refers to it.
+    /// the branch whose conversation refers to it. Chat is asked only when it runs.
     pub async fn run_origin(&self, run: &RunId, branch: &BranchKey) -> Option<RunOrigin> {
-        let Ok(Reply::Sessions(sessions)) = self
-            .call(Request::Sessions {
+        let Some(Reply::Sessions(sessions)) = self
+            .look_up(Request::Sessions {
                 worktree: None,
                 query: None,
             })
@@ -236,7 +253,8 @@ impl Chat {
         }
         let mut origin = None;
         for session in candidates {
-            let Ok(Reply::View(view)) = self.call(Request::Read { id: session.id }).await else {
+            let Some(Reply::View(view)) = self.look_up(Request::Read { id: session.id }).await
+            else {
                 continue;
             };
             let refers = view
