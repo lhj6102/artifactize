@@ -9,50 +9,19 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(in crate::platform) mod shebang;
+pub(super) mod shebang;
 
 /// Matches Linux's cap for symlink resolution (and bounds a cycle on other Unix hosts).
 const MAX_LINKS: usize = 40;
 
 pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
-    protected(path, Parents::Private, |_, _| Ok(()))
-}
-
-/// A native launch keeps its original image on disk (e.g. programs locating resources
-/// next to themselves). In a sticky directory such as the system temp directory,
-/// other users can add their own names but cannot replace an entry owned by us or root.
-pub(in crate::platform) fn launch_source(path: &Path) -> io::Result<(PathBuf, File)> {
-    protected(path, Parents::Sticky, |_, _| Ok(()))
-}
-
-/// Unlike a script interpreter we invoke ourselves, a native loader's name is
-/// opened by the kernel as written in the image. Observe its original lookup
-/// components so callers can recheck them without allocating after fork.
-pub(in crate::platform) fn launch_loader(
-    path: &Path,
-    visit: impl FnMut(&Path, bool) -> io::Result<()>,
-) -> io::Result<(PathBuf, File)> {
-    protected(path, Parents::Sticky, visit)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Parents {
-    Private,
-    Sticky,
-}
-
-fn protected(
-    path: &Path,
-    parents: Parents,
-    mut visit: impl FnMut(&Path, bool) -> io::Result<()>,
-) -> io::Result<(PathBuf, File)> {
     if !path.is_absolute() {
         return Err(unprotected());
     }
     let root = Path::new("/");
     #[cfg(target_os = "linux")]
     let kernel = open_without_magic_links(path)?;
-    check_directory(&super::open_verified_directory(root)?, parents)?;
+    check(&super::open_verified_directory(root)?)?;
     let mut prefix = root.to_owned();
     let mut pending = components(path);
     let mut links = 0;
@@ -77,7 +46,6 @@ fn protected(
                     if links > MAX_LINKS {
                         return Err(unprotected());
                     }
-                    visit(&next, true)?;
                     for component in components(&fs::read_link(next)?).into_iter().rev() {
                         pending.push_front(component);
                     }
@@ -100,8 +68,7 @@ fn protected(
                     }
                     return Ok((next, file));
                 } else {
-                    check_directory(&super::open_verified_directory(&next)?, parents)?;
-                    visit(&next, false)?;
+                    check(&super::open_verified_directory(&next)?)?;
                     prefix = next;
                 }
             }
@@ -118,14 +85,6 @@ fn components(path: &Path) -> VecDeque<OsString> {
 }
 
 pub(super) fn check(file: &File) -> io::Result<()> {
-    check_mode(file, false)
-}
-
-fn check_directory(file: &File, parents: Parents) -> io::Result<()> {
-    check_mode(file, parents == Parents::Sticky)
-}
-
-fn check_mode(file: &File, allow_sticky: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let filesystem = rustix::fs::fstatfs(file)?.f_type;
@@ -138,7 +97,9 @@ fn check_mode(file: &File, allow_sticky: bool) -> io::Result<()> {
     }
     let metadata = file.metadata()?;
     // Only the current UID and the system are trusted to change the image or its name.
-    if !protected_mode(metadata.uid(), metadata.mode(), allow_sticky) {
+    // Linux POSIX ACLs include their effective group mask in the mode.
+    const SHARED_WRITE: u32 = 0o022;
+    if !trusted_owner(metadata.uid()) || metadata.mode() & SHARED_WRITE != 0 {
         return Err(unprotected());
     }
     #[cfg(target_os = "macos")]
@@ -146,18 +107,6 @@ fn check_mode(file: &File, allow_sticky: bool) -> io::Result<()> {
         return Err(unprotected());
     }
     Ok(())
-}
-
-pub(in crate::platform) fn protected_mode(
-    uid: u32,
-    mode: impl Into<u32>,
-    allow_sticky: bool,
-) -> bool {
-    // POSIX group/other write bits and the directory sticky bit.
-    const SHARED_WRITE: u32 = 0o022;
-    const STICKY: u32 = 0o1000;
-    let mode = mode.into();
-    trusted_owner(uid) && (mode & SHARED_WRITE == 0 || allow_sticky && mode & STICKY != 0)
 }
 
 fn trusted_owner(uid: u32) -> bool {
@@ -206,6 +155,6 @@ fn open_without_magic_links(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-pub(in crate::platform) mod elf;
+pub(super) mod elf;
 #[cfg(target_os = "macos")]
-pub(in crate::platform) mod macho;
+pub(super) mod macho;

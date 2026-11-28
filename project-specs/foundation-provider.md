@@ -13,7 +13,7 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 ## Guarantees: foundation
 
 - **FND-NO-DOMAIN**: `foundation` knows no LLM, ACP, `.artf`, Chat or Verify concept.
-- **FND-SPAWN**: a spawn runs the executable the caller resolved, in the working directory and with the environment the caller gave, and nothing else.
+- **FND-SPAWN**: a spawn runs the executable the caller resolved, in the working directory and with the environment the caller gave, and nothing else. An ordinary spawn does not require that the executable or its path be protected from other users.
 - **FND-PROBE**: the isolation probe gives a working directory that is empty, private to the current user and outside every workspace, and removes it afterwards.
 - **FND-PRIVATE**: a private file or directory is readable and writable only by the current operating-system user, on every supported system.
 - **FND-PATHS**: one path names one place: two spellings of the same location normalize to the same value on every supported system.
@@ -30,6 +30,6 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 
 ## Review invariants
 
-- **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
+- **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning executables, binding verified images, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
 - **FND-SPAWN-IDENTITY**: when a caller verifies an executable before spawning it (for consent or by digest), then between that verification and the spawn neither another operating-system user nor a change to the verified file's content can put a different file in its place. A process of the same user that replaces the path is outside this guarantee. So is a descriptor another user opened for writing while the file was still writable to them.
 - **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.

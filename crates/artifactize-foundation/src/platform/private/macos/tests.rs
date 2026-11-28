@@ -35,7 +35,6 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
     let path = parent.path();
     apply_inheritable_grant(&File::open(path).unwrap());
     assert!(!is_private_dir(path).unwrap());
-    assert!(!path_has_no_grants(&native_path(path).unwrap()).unwrap());
 
     let shared = path.join("ordinary child");
     let file = OpenOptions::new()
@@ -47,10 +46,8 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
         .unwrap();
     assert!(!is_private_file(&file).unwrap());
     assert!(!is_owner_only(&file).unwrap());
-    assert!(!path_has_no_grants(&native_path(&shared).unwrap()).unwrap());
     restrict_file(&file).unwrap();
     assert!(is_private_file(&file).unwrap());
-    assert!(path_has_no_grants(&native_path(&shared).unwrap()).unwrap());
 
     let file = create_private_file(&path.join("protected child")).unwrap();
     assert!(is_private_file(&file).unwrap());
@@ -63,7 +60,7 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
 }
 
 #[tokio::test]
-async fn native_spawn_refuses_an_ancestor_that_gained_an_acl_grant_while_held() {
+async fn ordinary_spawn_allows_an_ancestor_that_gained_an_acl_grant_while_held() {
     use crate::platform::process::{resolved_command, spawn_gated};
     use std::fs;
 
@@ -82,8 +79,7 @@ async fn native_spawn_refuses_an_ancestor_that_gained_an_acl_grant_while_held() 
         c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow:add_file\n",
     );
     gate.admit().unwrap();
-    assert_eq!(
-        spawning.await.unwrap().err().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
+    let mut child = spawning.await.unwrap().unwrap();
+    assert!(child.wait().await.unwrap().success());
+    child.cleanup().await.unwrap();
 }

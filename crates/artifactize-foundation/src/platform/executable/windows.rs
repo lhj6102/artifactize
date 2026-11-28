@@ -1,6 +1,7 @@
 use super::super::private::{
     create_private_file, file_identity, is_owner_only, private_tempdir_in,
 };
+use super::super::process::{Program, ResolvedCommand};
 use super::{DigestBytes, Launch, Lease, Prepared, verify_image};
 use std::{
     ffi::{OsStr, OsString},
@@ -86,98 +87,38 @@ fn is_batch(path: &Path) -> bool {
     extension_is(path, "cmd") || extension_is(path, "bat")
 }
 
-/// An image opened without sharing writes or deletes, under pinned ancestors.
-pub struct Program {
-    path: PathBuf,
-    canonical: PathBuf,
-    image: File,
-    ancestors: Vec<File>,
-}
-
 impl Program {
-    pub(in crate::platform) fn open(
-        path: &Path,
-        _cwd: Option<&Path>,
-        _variable: &impl Fn(&str) -> Option<OsString>,
-    ) -> io::Result<Self> {
-        if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "launch requires a resolved absolute program",
-            ));
-        }
-        // Bind the caller's spelling first; canonicalization must not change which
-        // file is selected if an alias or ancestor is replaced before it is pinned.
-        let selected = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
-        let canonical = std::fs::canonicalize(path)?;
-        let ancestors = pin_ancestors(&canonical)?;
-        let image = open_verified_executable(&canonical)?;
-        if file_identity(&selected)? != file_identity(&image)? {
-            return Err(changed());
-        }
-        Ok(Self {
-            path: path.to_owned(),
-            canonical,
-            image,
-            ancestors,
-        })
-    }
-
-    /// The selected spelling, before reparse point expansion.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The pinned name of the selected image.
-    pub fn canonical_path(&self) -> &Path {
-        &self.canonical
-    }
-
-    /// Execute an exact `.exe` name, dispatch a pinned script, or stage an extensionless
+    /// Execute an exact `.exe` name, dispatch a batch script, or stage an extensionless
     /// native image so Rust's appended `.exe` search never selects a different file.
     pub fn command(
         self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> io::Result<super::super::process::ResolvedCommand> {
-        use super::super::process::ResolvedCommand;
-        let Self {
-            canonical,
-            image,
-            mut ancestors,
-            ..
-        } = self;
-        if extension_is(&canonical, "exe") {
-            ancestors.push(image);
+    ) -> io::Result<ResolvedCommand> {
+        let canonical = self.canonical_path();
+        if extension_is(canonical, "exe") {
             let mut command = Command::new(canonical);
             command.args(args);
-            return ResolvedCommand::native(command, Lease::default(), false, ancestors, None);
+            return Ok(ResolvedCommand::ordinary(command, Lease::default(), false));
         }
         let args = args
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
-        if is_batch(&canonical) {
-            ancestors.push(image);
-            let (command, interpreter_guards) = batch::command(&canonical, &args)?;
-            return ResolvedCommand::native(
-                command,
-                Lease::pinned(ancestors),
-                true,
-                interpreter_guards,
-                None,
-            );
+        if is_batch(canonical) {
+            let command = batch::command(canonical, &args)?;
+            return Ok(ResolvedCommand::ordinary(command, Lease::default(), true));
         }
-        let (command, stage, staged_guards) = stage_native(image, &args, None)?;
-        ResolvedCommand::native(
+        let mut source = File::open(canonical)?;
+        let stage = private_tempdir_in("artifactize-image-", &std::env::temp_dir())?;
+        let target = stage.path().join("exec.exe");
+        copy_image(&mut source, &target)?;
+        let mut command = Command::new(&target);
+        command.args(args);
+        Ok(ResolvedCommand::ordinary(
             command,
-            Lease::staged(stage, staged_guards),
+            Lease::staged(stage, Vec::new()),
             false,
-            Vec::new(),
-            None,
-        )
+        ))
     }
 }
 
@@ -281,12 +222,12 @@ pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Pre
         // interpreter opens it after process creation, potentially more than once.
         // The read-only share mode excludes writable opens while the lease lives.
         let files = executable_guards.into_iter().chain([pinned_file]).collect();
-        let (command, interpreter_guards) = batch::command(&path, args)?;
+        let (command, interpreter_guards) = batch::verified_command(&path, args)?;
         until_spawn.extend(interpreter_guards);
         (command, Lease::pinned(files))
     } else {
         // Hash the private copy CreateProcess will open, not the source pathname.
-        let (command, stage, guards) = stage_native(pinned_file, args, Some(digest))?;
+        let (command, stage, guards) = stage_native(pinned_file, args, digest)?;
         until_spawn.extend(guards);
         (command, Lease::staged(stage, Vec::new()))
     };
@@ -298,20 +239,15 @@ pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Pre
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let command = super::ResolvedCommand::native(
-        command,
-        lease.clone(),
-        is_batch(&path),
-        until_spawn,
-        image,
-    )?;
+    let command =
+        ResolvedCommand::verified(command, lease.clone(), is_batch(&path), until_spawn, image)?;
     Ok(Prepared { command, lease })
 }
 
 fn stage_native(
     mut source: File,
     args: &[std::ffi::OsString],
-    digest: Option<DigestBytes>,
+    digest: DigestBytes,
 ) -> io::Result<(Command, super::PrivateTempDir, Vec<File>)> {
     let parent = std::fs::canonicalize(std::env::temp_dir())?;
     let mut guards = pin_ancestors(&parent)?;
@@ -322,22 +258,25 @@ fn stage_native(
         return Err(changed());
     }
     let target = stage.path().join("exec.exe");
-    let mut staged = create_private_file(&target)?;
-    source.seek(SeekFrom::Start(0))?;
-    io::copy(&mut source, &mut staged)?;
+    let staged = copy_image(&mut source, &target)?;
     let identity = file_identity(&staged)?;
     drop(staged);
     let mut pinned = open_verified_executable(&target)?;
     if file_identity(&pinned)? != identity {
         return Err(changed());
     }
-    if let Some(digest) = digest {
-        verify_image(&mut pinned, digest)?;
-    }
+    verify_image(&mut pinned, digest)?;
     guards.extend([directory, pinned]);
     let mut command = Command::new(&target);
     command.args(args);
     Ok((command, stage, guards))
+}
+
+fn copy_image(source: &mut File, target: &Path) -> io::Result<File> {
+    let mut staged = create_private_file(target)?;
+    source.seek(SeekFrom::Start(0))?;
+    io::copy(source, &mut staged)?;
+    Ok(staged)
 }
 
 fn changed() -> io::Error {

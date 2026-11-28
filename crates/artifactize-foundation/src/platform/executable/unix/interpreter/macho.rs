@@ -24,7 +24,7 @@ pub(in crate::platform::executable::unix) fn loader(file: &File) -> io::Result<O
         .transpose()
 }
 
-pub(in crate::platform) fn loader_path(file: &File) -> io::Result<Option<&'static Path>> {
+fn loader_path(file: &File) -> io::Result<Option<&'static Path>> {
     let len = file.metadata()?.len();
     let mut start = [0; FAT_HEADER as usize];
     file.read_exact_at(&mut start, 0)?;

@@ -158,7 +158,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
     let guards = (lease.clone(), directory, staged, scripts, loader);
     let mut command = Command::from(command);
     command.kill_on_drop(true);
-    let command = ResolvedCommand::native(command, move || {
+    let command = ResolvedCommand::verified(command, move || {
         // Keep these descriptors (including the working directory) and any private
         // stage live even if a supervisor hands off or cancels the spawn future.
         let _guards = &guards;

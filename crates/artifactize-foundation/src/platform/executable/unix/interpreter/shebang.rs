@@ -1,4 +1,4 @@
-//! Parse and resolve the interpreter arguments for both Unix launch routes.
+//! Parse and resolve the interpreter arguments for verified Unix launches.
 
 use std::{
     ffi::{OsStr, OsString},

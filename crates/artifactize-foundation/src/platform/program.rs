@@ -20,22 +20,12 @@ pub fn resolve_with(
     cwd: &Path,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<PathBuf> {
-    select(program, cwd, &variable, |path| Ok(path.to_owned()))
-}
-
-pub(super) fn select<T>(
-    program: &Path,
-    cwd: &Path,
-    variable: &impl Fn(&str) -> Option<OsString>,
-    pin: impl FnOnce(&Path) -> io::Result<T>,
-) -> io::Result<T> {
-    let path = resolve_from(
+    resolve_from(
         program,
         cwd,
-        lookup_variable(variable, SEARCH_PATH).as_deref(),
-        extensions(variable).as_deref(),
-    )?;
-    pin(&path)
+        lookup_variable(&variable, SEARCH_PATH).as_deref(),
+        extensions(&variable).as_deref(),
+    )
 }
 
 #[cfg(unix)]

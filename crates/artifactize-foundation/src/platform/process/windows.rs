@@ -50,31 +50,45 @@ use windows_sys::Win32::{
     },
 };
 
-pub use crate::platform::executable::windows::Program;
-
-/// Windows denies write/delete sharing on the image and its ancestors. Keep
-/// those pins through CreateProcess and the admission of its suspended child.
 pub(super) struct Binding {
-    path: PathBuf,
-    file: File,
+    identity: Option<Identity>,
     image: Lease,
     batch: bool,
+}
+
+/// Windows denies write/delete sharing on the verified image and its ancestors. Keep
+/// those pins through CreateProcess and the admission of its suspended child.
+struct Identity {
+    path: PathBuf,
+    file: File,
     _guards: Vec<File>,
     _section: Option<ImageView>,
 }
 
 impl Binding {
     fn verify(&self) -> io::Result<()> {
-        if same_file(&self.file, &self.path)? {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::PermissionDenied.into())
+        if let Some(identity) = &self.identity
+            && !same_file(&identity.file, &identity.path)?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
+        Ok(())
     }
 }
 
 impl ResolvedCommand {
-    pub(in crate::platform) fn native(
+    pub(in crate::platform) fn ordinary(command: Command, image: Lease, batch: bool) -> Self {
+        Self {
+            command,
+            binding: Binding {
+                identity: None,
+                image,
+                batch,
+            },
+        }
+    }
+
+    pub(in crate::platform) fn verified(
         command: Command,
         image: Lease,
         batch: bool,
@@ -83,15 +97,19 @@ impl ResolvedCommand {
     ) -> io::Result<Self> {
         let path = PathBuf::from(command.as_std().get_program());
         let file = open_verified_executable(&path)?;
-        let binding = Binding {
-            path,
-            file,
-            image,
-            batch,
-            _guards: guards,
-            _section: section,
-        };
-        Ok(Self { command, binding })
+        Ok(Self {
+            command,
+            binding: Binding {
+                identity: Some(Identity {
+                    path,
+                    file,
+                    _guards: guards,
+                    _section: section,
+                }),
+                image,
+                batch,
+            },
+        })
     }
 
     fn check_working_directory(&self) -> io::Result<()> {
@@ -367,7 +385,7 @@ impl IdentifiedGate {
     }
 }
 
-/// Spawn a bound image suspended in an owned Job, then recheck it before resuming.
+/// Spawn a program suspended in an owned Job until the gate admits it.
 pub fn spawn_gated(command: ResolvedCommand) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     spawn_gated_with(command, 0)
 }

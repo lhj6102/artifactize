@@ -19,29 +19,44 @@ use tokio::{
     task::JoinHandle,
 };
 
-mod program;
-pub use program::Program;
+use super::{Program, ResolvedCommand};
 
-use super::ResolvedCommand;
+pub(super) type Binding = Option<Box<dyn Fn() -> io::Result<()> + Send + Sync>>;
 
-pub(super) type Binding = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+impl Program {
+    /// Execute the resolved path. The kernel handles its native loader or shebang.
+    pub fn command(
+        self,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> io::Result<ResolvedCommand> {
+        let mut command = Command::new(self.canonical);
+        // Multicall binaries (including toolchain shims) select a mode from argv[0].
+        command.arg0(self.path).args(args);
+        Ok(ResolvedCommand {
+            command,
+            binding: None,
+        })
+    }
+}
 
 impl ResolvedCommand {
-    pub(in crate::platform) fn native(
+    pub(in crate::platform) fn verified(
         command: Command,
         verify: impl Fn() -> io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         Self {
             command,
-            binding: Box::new(verify),
+            binding: Some(Box::new(verify)),
         }
     }
 
     /// Start the exact image without altering its process group.
     pub fn spawn(mut self) -> io::Result<tokio::process::Child> {
-        // SAFETY: each binding uses only async-signal-safe operations and memory
-        // prepared before fork. It runs last, immediately before native exec.
-        unsafe { self.command.pre_exec(self.binding) };
+        if let Some(verify) = self.binding {
+            // SAFETY: each binding uses only async-signal-safe operations and memory
+            // prepared before fork. It runs last, immediately before native exec.
+            unsafe { self.command.pre_exec(verify) };
+        }
         self.command.spawn()
     }
 }
@@ -367,7 +382,7 @@ impl Drop for Child {
     }
 }
 
-/// Spawn a bound image in a new session and recheck it after the gate admits it.
+/// Spawn a program in a new session and hold it until the gate admits it.
 pub fn spawn_gated(
     mut command: ResolvedCommand,
 ) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
@@ -729,7 +744,7 @@ fn spawn(command: ResolvedCommand) -> io::Result<(Gate, JoinHandle<io::Result<Ch
             loop {
                 match libc::read(fd, (&mut admission as *mut u8).cast(), 1) {
                     1 if admission == GATE_ADMIT => {
-                        return binding();
+                        return binding.as_ref().map_or(Ok(()), |verify| verify());
                     }
                     -1 => {
                         let error = io::Error::last_os_error();

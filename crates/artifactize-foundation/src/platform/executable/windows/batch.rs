@@ -1,5 +1,5 @@
-//! Invoke the system interpreter on the pinned script, without Windows Command resolving
-//! a different application first. Keep cmd.exe's argument-vector encoding in this layer.
+//! Invoke the system interpreter on the selected script without Windows Command
+//! resolving a different application first. Keep cmd.exe's argument-vector encoding in this layer.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -14,13 +14,19 @@ use std::{
 use tokio::process::Command;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<(Command, Vec<File>)> {
+pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<Command> {
     let interpreter = std::fs::canonicalize(system_interpreter()?)?;
-    let mut guards = super::pin_ancestors(&interpreter)?;
-    guards.push(super::open_verified_executable(&interpreter)?);
     let mut command = std::process::Command::new(interpreter);
     command.raw_arg(command_line(path, args)?);
-    Ok((Command::from(command), guards))
+    Ok(Command::from(command))
+}
+
+pub(super) fn verified_command(path: &Path, args: &[OsString]) -> io::Result<(Command, Vec<File>)> {
+    let command = command(path, args)?;
+    let interpreter = Path::new(command.as_std().get_program());
+    let mut guards = super::pin_ancestors(interpreter)?;
+    guards.push(super::open_verified_executable(interpreter)?);
+    Ok((command, guards))
 }
 
 pub(in crate::platform) fn check_working_directory(cwd: &Path) -> io::Result<()> {

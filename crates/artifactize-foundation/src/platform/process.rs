@@ -2,7 +2,7 @@
 use std::{
     ffi::{OsStr, OsString},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -21,8 +21,8 @@ use windows as native;
 #[cfg(windows)]
 pub use windows::*;
 
-/// A native command bound to its admitted executable and any interpreters.
-/// Configure the launch without exposing a mutable command that could replace the image.
+/// A launch with a fixed program. Configure it without exposing a mutable command
+/// that could change which program runs. Only verified launches carry an identity binding.
 pub struct ResolvedCommand {
     command: Command,
     binding: self::native::Binding,
@@ -83,26 +83,53 @@ impl ResolvedCommand {
     }
 }
 
-/// Select and bind the executable and any script interpreters using the child's lookup
-/// environment. A writable or replaceable first match is an error, not permission
-/// to launch another PATH entry.
+/// An ordinary program selected by the caller, without an executable identity guarantee.
+pub struct Program {
+    path: PathBuf,
+    canonical: PathBuf,
+}
+
+impl Program {
+    fn resolve(path: PathBuf) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch requires a resolved absolute program",
+            ));
+        }
+        let canonical = std::fs::canonicalize(&path)?;
+        Ok(Self { path, canonical })
+    }
+
+    /// The selected spelling, before resolving aliases.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The resolved absolute name of the program.
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+/// Select the executable using the caller's lookup environment. The resulting command
+/// runs the selected path even if its launch environment has a different search path.
 pub fn resolve_with(
     program: &Path,
     cwd: &Path,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Program> {
-    super::program::select(program, cwd, &variable, |path| {
-        Program::open(path, Some(cwd), &variable)
-    })
+    Program::resolve(super::program::resolve_with(program, cwd, variable)?)
 }
 
-/// Bind a path supplied by the caller (for example its own installed executable).
-/// For a custom lookup environment, use [`resolve_with`].
+/// Build an ordinary command from an absolute path supplied by the caller.
+/// For a custom lookup environment, use [`resolve_with`]. For an identity guarantee,
+/// use [`super::executable::Launch`].
 pub fn resolved_command(
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> io::Result<ResolvedCommand> {
-    Program::open(program, None, &|name| std::env::var_os(name))?.command(args)
+    Program::resolve(program.to_owned())?.command(args)
 }
 
 mod outcome;
