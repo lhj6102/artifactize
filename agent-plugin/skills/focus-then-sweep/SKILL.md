@@ -29,9 +29,14 @@ for progress. In another terminal, or after Ctrl+C stops the watch without cance
 verification, run `artifactize run show RUN_ID --json` to inspect the saved Run and its
 individual requests. The watch is optional: `run show` can inspect an open Run directly.
 
-**MCP:** Keep the Run ID from `verify_start` and pass it as `run` to `verify_wait` and
-`run_show`. For paged inspection results, concatenate `entries[].text`, passing
-`next_cursor` back as `cursor` on the same call until it is `null`.
+**MCP:** Submit with `verify` and keep the returned Run ID (from the Task metadata if
+supported by the host). Read a first snapshot with `run_show` using that ID as `run`.
+While the Run is preparing or machine work can still run, use a bounded wait, for example
+`run_show` with `{"run": "RUN_ID", "seconds": 30}`. This returns at a change, settlement,
+or the timeout; inspect the result before deciding whether to wait again. For paged
+inspection results, concatenate `entries[].text`, passing `next_cursor` back as
+`cursor` until it is `null`. For `YELLOW`, identify the waiting requests and hand
+those sign-offs to people in Review, never through MCP.
 
 On either surface, if the Run ends ERROR without a failed request (for example failed
 preparation or cancellation), read the Run's `error`, remedy the cause, and repeat the
@@ -40,8 +45,8 @@ finished. If you cannot remedy the cause, stop and report the blocker.
 
 ## Plan A: focus first, sweep last (the default)
 
-**Focus.** Take one RED eval and read its issues: `verify_result` names the failing
-requests of the Run and their request IDs, `request_show` returns the reviewer's reported
+**Focus.** Take one RED eval and read its issues: `run_show` identifies the failing
+requests and their IDs, `request_show` returns the reviewer's reported
 result and `request_logs` a runtime eval's output (CLI: `artifactize run show RUN_ID --json`
 for the request ID, `artifactize request show REQUEST_ID --json` for the saved result,
 and `artifactize request logs REQUEST_ID` for runtime `stdout`/`stderr`). If an unselected
@@ -51,14 +56,10 @@ obligation has a cached RED but no request, find its eval ID in the settled Run'
 64-hex reuse key, pass it to `cache_show` as `key` (CLI: `artifactize cache show KEY`).
 Fix the Artifact the eval evaluates, then rerun only that eval:
 
-- MCP: `verify_start` with `scope` `{"kind": "eval", "evalId": "app/review"}` and
-  `speculate: true`; keep the returned Run ID, call `verify_wait` (repeating while the Run is
-  still executing machine work—check individual request states in `run_show` or `request_list`
-  when `verify_wait` returns in `"waiting_human"`, since aggregate counts include Human
-  requests and an Agent request can wait on a gate or backend slot; even while `verify_result`
-  still returns `ready: false` because a selected sign-off is `DEFERRED`, inspect all
-  selected requests in `run_show` / `request_list` and `evidence` in `run_show`), and once
-  settled read `verify_result` (`ready: true`) / `run_show` / `request_show`.
+- MCP: `verify` with `scope: {"kind": "eval", "evalId": "app/review"}` and
+  `speculate: true`. Use `run_show` as above, inspecting the selected requests and
+  evidence even while the Run is `WAITING_HUMAN`. A machine request can still be
+  running or waiting on a gate or backend slot.
 - CLI: `artifactize verify --eval app/review --speculate`. Use the printed ID to observe
   the Run as above. Inspect the machine verdicts and evidence even if a widened focus
   also selected a sign-off and remains `WAITING_HUMAN`.
@@ -68,12 +69,11 @@ or `request_list` with `run` and check its `status` or `request_show`; in the CL
 eval's output line or `run show RUN_ID`), not the Run's overall outcome. A focused machine
 eval that passes (`GREEN`, or `PROVISIONAL` when a widened focus also selected an upstream
 sign-off that is still pending) is done for focus. Whether the Run has settled or is still
-open in `WAITING_HUMAN` (`verify_result` `ready: false`) because a selected sign-off is
-`DEFERRED`, if another selected request (machine or non-superseded Human—a sign-off marked
-`ERROR/SUPERSEDED` because a newer Run replaced it is treated as unanswered rather than a
-failure, and the reviewer signs off the replacement request in the newer Run) or required
-obligation in the selected target's dependency closure is **RED** or **ERROR**, take that RED
-or ERROR eval into focus next without waiting for the `DEFERRED` sign-off; if the Run ends **INCOMPLETE** (exit 4)
+open in `WAITING_HUMAN`, take another **RED** or **ERROR** eval into focus next if a
+selected request or required obligation in the dependency closure failed. Do not wait
+for a `DEFERRED` sign-off. A sign-off marked `ERROR/SUPERSEDED` is unanswered, not
+failed; the reviewer signs off the replacement in the newer Run. If the Run ends
+**INCOMPLETE** (exit 4)
 with `Unmet obligation:` lines when other obligations in that closure have no valid reusable
 evidence—whether because your fix made them stale, because they were never reviewed yet, or
 because they have no reuse key such as `fingerprint = false` or a Live runtime check—leave
@@ -92,7 +92,7 @@ changed during execution); repair its cause, never the verdict.
 
 A RED sign-off is a person's verdict: make the changes they asked for, then focus on its
 Artifact rather than the eval. When the sign-off's upstream dependency gates are already
-satisfied, select the Artifact (`artifactize verify app`, or MCP `verify_start` with
+satisfied, select the Artifact (`artifactize verify app`, or MCP `verify` with
 `scope: {"kind": "artifact", "artifactId": "app"}`); when stale upstream prerequisites outside
 `app` also need to run before the sign-off can be requested, use the recursive CLI command
 `artifactize verify app --recursive`. In MCP, trace upstream inputs in `config_graph`
@@ -109,35 +109,28 @@ RUN_ID` in the CLI), move on to the next RED eval or the sweep without waiting f
 
 **Sweep.** Once the RED evals you focused on are passing (or waiting on a replacement sign-off),
 run everything once:
-- MCP: `verify_start` with `scope: {"kind": "all"}`, then call `verify_wait` while the Run is
-  `"preparing"`, `"waiting"`, or `"running"`. Whenever `verify_wait` returns in `"waiting_human"`
-  (`verify_result` returns `ready: false` while a Run is open), inspect `run_show` /
-  `request_list` first (note that a sign-off marked `ERROR/SUPERSEDED` because a newer Run
-  replaced that waiting sign-off is treated as unanswered rather than an operational failure—the
-  pending sign-off belongs to the newer Run, while the older Run can still settle `YELLOW`):
-  1. **Failure takes priority**: if any machine request or non-superseded Human request in
-     the Run is already `RED` or `ERROR` (even if other machine requests are still `RUNNING`
-     or `QUEUED`), read its issues with `request_show` / `request_logs` and return to focus
-     immediately without calling `verify_wait` again or waiting for pending sign-offs.
-  2. **Otherwise wait for runnable machine work**: if no request has failed (`RED` or
-     non-superseded `ERROR`) and any machine request is still in `RUNNING`, `QUEUED`, or
-     `WAIT_DEPENDENCY` whose upstream prerequisites have not failed with `ERROR`, call
-     `verify_wait` again.
-  3. **Once no runnable machine work remains** (or once the Run settles and `verify_result`
-     returns `ready: true`): check `run_show` (`requests`, `evidence`, and at settlement
-     `validation.obligations`; while still open in `"waiting_human"`, also check
-     `config_graph` or `status` to confirm no Artifact is bare with no evals, `parts`, or
-     `basis = true`, since a bare Artifact has no request or `evidence` entry and populates
-     `validation.obligations` only at settlement). If any non-sign-off obligation is unmet
-     (`INCOMPLETE`), resolve it and sweep again, or stop and report it if you cannot resolve it;
-     only when all
-     machine checks passed (`GREEN` or `PROVISIONAL`), no Human request is `RED` or
-     non-superseded `ERROR`, no other obligation is unmet, and only unsubmitted sign-offs
-     remain, hand off the pending sign-offs.
-- CLI: `artifactize verify --all`. Observe the printed Run ID as above and apply the same
-  three decisions in order, using `artifactize run show RUN_ID --json` for requests and
-  obligations, and `artifactize status` or `artifactize config graph` for bare Artifacts
-  while the Run is open. Stop the watch when returning to focus or handing off.
+
+- MCP: `verify` with `scope: {"kind": "all"}`. Inspect the result of each bounded
+  `run_show` read, even when the Run is `WAITING_HUMAN`.
+- CLI: `artifactize verify --all`. Observe the printed Run ID as above, using
+  `artifactize run show RUN_ID --json` to inspect requests and obligations. Stop the
+  watch when returning to focus or handing off.
+
+On either surface, decide in this order:
+
+1. **Failure takes priority.** If any machine or non-superseded Human request is already
+   `RED` or `ERROR`, read its issues and return to focus without waiting for other work.
+   A sign-off marked `ERROR/SUPERSEDED` counts as unanswered, not failed. Its replacement
+   is in the newer Run.
+2. **Otherwise wait for runnable machine work.** Keep observing during Run preparation
+   and while a machine request is `RUNNING`, `QUEUED`, or in `WAIT_DEPENDENCY` and can
+   still run. Use `run_show` with `seconds` in MCP rather than short polling.
+3. **Check what remains.** Read the Run's `requests`, `evidence`, and, at settlement,
+   `validation.obligations`. While the Run is open, use `config_graph` or `status`
+   (CLI: `artifactize config graph` or `artifactize status`) to check for bare Artifacts
+   with no evals, `parts`, or `basis = true`. Resolve any non-sign-off unmet obligation
+   (`INCOMPLETE`) before sweeping again, or report the blocker. Hand off sign-offs once
+   the Run is `YELLOW` or you confirm that only sign-offs remain.
 
 Results with a reuse key whose inputs did not change are reused, the focus Runs' GREEN
 results included (evals without a reuse key, such as Live runtime evals and `fingerprint = false`
@@ -168,7 +161,7 @@ as a specification, a rule document or a library, focus on those evals too:
    and add every eval on every Artifact in that reference cycle (including the remaining
    evals on the Artifact already in focus) to the same focus Run with speculation (for
    example, `artifactize verify --evals app/review,docs/matches-app,docs/style,docs-ko/matches-en --speculate`,
-   or MCP `verify_start` with `scope: {"kind": "evals", "evalIds": [...]}` and `speculate: true`
+   or MCP `verify` with `scope: {"kind": "evals", "evalIds": [...]}` and `speculate: true`
    for up to 64 eval IDs; if the combined set exceeds MCP's 64-ID `evalIds` limit, select the
    covering Artifacts with `scope: {"kind": "artifacts", "artifactIds": [...]}` or use CLI
    `--evals-file PATH`).
@@ -177,9 +170,9 @@ Then sweep as in Plan A.
 
 ## Plan C: always sweep
 
-Run a full sweep after every fix (`artifactize verify --all`, or MCP `verify_start`
+Run a full sweep after every fix (`artifactize verify --all`, or MCP `verify`
 with `scope: {"kind": "all"}` followed by the same observation, unmet-obligation check, and
-sign-off handoff steps as the Sweep in Plan A, except that if an open `"waiting_human"` or
+sign-off handoff steps as the Sweep in Plan A, except that if an open `WAITING_HUMAN` or
 settled sweep exposes a `RED`, non-superseded `ERROR`, or non-sign-off `INCOMPLETE`
 obligation, you fix or resolve it without waiting for sign-offs and run another full sweep
 rather than returning to targeted focus). Choose it when focusing saves little: the evals
@@ -203,7 +196,7 @@ the Run ends **YELLOW** (exit 5): everything else passed and only sign-offs rema
 
 That is the target of the loop. Keep working while sign-offs wait, and do not wait, poll
 or keep turns alive for them. YELLOW is not approval: name the waiting sign-offs
-(`request_list`, `request_show`) and hand them to the people who give them, who sign off
-later, for example with `artifactize review REQUEST_ID`. Never claim or submit a sign-off
+(`request_list`, `request_show`) and direct the people who give them to Review, for
+example with `artifactize review REQUEST_ID`. Never claim or submit a sign-off
 yourself, and never weaken an eval to reach GREEN. After people sign off, verify again:
 when fingerprinting is enabled and inputs still match, the new Run reuses their sign-offs.

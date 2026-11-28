@@ -55,18 +55,17 @@ python3 -I harness/hey-arti/host_smoke.py --host codex \
 It follows the docs' `mcp add`/`mcp get` registration, launching in a private
 project with temporary `CLAUDE_CONFIG_DIR`/`CODEX_HOME` and a child PATH containing
 only the selected candidate ahead of the normal PATH. Claude Code's actual startup
-inventory and Codex's actual app-server `mcpServerStatus/list` must contain exactly
-20 tools. Registration/get output, host transcripts and result JSON remain
+inventory and Codex's actual app-server `mcpServerStatus/list` must expose the same
+21 tools as the Verify MCP contract. Registration/get output, host transcripts and result JSON remain
 external. No owner's configuration or credentials are copied or changed.
 
-The inventory includes `config_graph`, `request_logs` and `verify_watch`.
-The Rust MCP seams exercise change-driven notification delivery, final-outcome
-separation, bounded long-log tail/range/search and missing/pruned evidence.
-These deterministic checks are not evidence that a real host injects notifications
-into an agent conversation. The live builder prompt asks for graph discovery and
-impact, log-specific diagnosis where needed, and watch where the host supports it;
-bounded wait remains a valid fallback. Keep actual host transcripts as evidence,
-never replace them with a claimed stream delivery.
+The inventory includes `verify`, `run_show`, `run_cancel`, and the existing
+inspection and plugin tools. The Rust MCP contract separately checks bounded Run
+reads, Task outcomes and cancellation, and paged log evidence. The live builder
+prompt asks for graph discovery and impact, log-specific diagnosis where needed,
+and bounded `run_show` waits while machine work remains. The inventory checks
+confirm discovery, not that a real builder follows the workflow. Keep actual host
+transcripts as evidence.
 
 ## Manual live builders
 

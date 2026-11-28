@@ -14,9 +14,11 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import driver
 
-TOOLS = {"verify_start", "verify_status", "verify_wait", "verify_watch", "verify_result", "verify_cancel",
-         "status", "config_check", "config_graph", "request_logs", "run_list", "run_show", "request_list", "request_show",
-         "session_show", "tools_check", "doctor", "models", "remote_status", "cache_show"}
+TOOLS = {
+    "cache_show", "config_check", "config_expand", "config_graph", "config_symbols", "doctor", "models",
+    "plugin_add", "plugin_list", "plugin_remove", "remote_status", "request_list", "request_logs",
+    "request_show", "run_cancel", "run_list", "run_show", "session_show", "status", "tools_check", "verify",
+}
 
 
 def capture(commands, command, repo, env, timeout, stdout_path, stderr_path=None):
@@ -185,9 +187,9 @@ def inventory(host, candidate, output, model, commands):
         else:
             write_transcript()
     if names != TOOLS:
-        raise RuntimeError(f"{host}: expected 20 tools, got {sorted(names)}")
+        raise RuntimeError(f"{host}: missing tools {sorted(TOOLS - names)}; unexpected tools {sorted(names - TOOLS)}")
     (output / "result.json").write_text(json.dumps({"host": host, "tools": sorted(names), "passed": True}, indent=2))
-    print(f"{host}: all 20 tools listed; {output.as_posix()}")
+    print(f"{host}: all {len(TOOLS)} tools listed; {output.as_posix()}")
 
 
 if __name__ == "__main__":

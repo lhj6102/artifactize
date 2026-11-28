@@ -339,17 +339,17 @@ Use the canonical skill below. The agreed proposal/consent is already supplied,
 so apply it without requesting a new Human authorization. Repository: {repo.as_posix()}.
 Candidate: {candidate.as_posix()}; model available for Agent evals: anthropic/{model}.
 No plugin packaging. Leave speculate off for these fixture checks; preserve the agreed Human boundary.
-MCP registration must supply all 20 tools; demonstrate config_check, config_graph (including impact) and status.
-Use verify_watch for active machine work if the host exposes progress notifications;
-otherwise bounded verify_wait is the supported fallback. Inspect runtime evidence
-with request_logs (tail/range/search) when diagnosing a failed runtime eval.
-A live update or one eval result is not the Run final validation outcome.
+Use the artifactize MCP tools. Demonstrate config_check, config_graph (including impact)
+and status. Keep the Run ID returned by verify, from the Task metadata if the host
+supports Tasks. Observe active machine work with run_show using seconds: 30.
+Inspect runtime evidence with request_logs (tail/range/search) when diagnosing a failed
+runtime eval. Submission, a Run change, or one eval result is not the final Run outcome.
 Read tools return the CLI JSON in entries.text; append pages then parse JSON.
 Do not inspect any credentials or change anything outside this private case.
 Use MCP first; do not execute project programs except through runtime evals/owned
 Agent tool sessions. Shell may inspect/edit files and create the read-only-token CI.
 Case goals: {json.dumps(case)}.
-Establish the declarations, run a baseline via verify_start, and keep real saved
+Establish the declarations, submit a baseline with verify, and keep real saved
 Run evidence. Demonstrate unchanged reuse, an independent edit, the prescribed
 local edit ({case['edit_path']}: {case['edit_before']!r} -> {case['edit_after']!r}),
 a judgment change, and the agreed evolution/split, observing statuses and actual
@@ -361,8 +361,9 @@ preview with a real Agent review and artifactize-owned cleanup. Once only Human
 requests remain, record compact handoff and yield; NEVER claim/submit/release a
 Human request or forge evidence. Pending Human is expected, not a failure. You may
 submit independent scoped Runs for reuse/evolution checks before the final handoff.
-Do not wait indefinitely: wait on active machine work with verify_wait; on Human
-handoff inspect request_list then yield. Record the Run IDs, statuses, request IDs,
+Do not wait indefinitely: use bounded run_show waits only while machine work can run.
+At YELLOW or when only sign-offs remain, identify the waiting requests with request_list,
+direct a person to Review, and yield. Record the Run IDs, statuses, request IDs,
 reuse comparisons, changed declarations, CI and cleanup evidence in
 {(repo / 'builder-evidence.json').as_posix()} (valid JSON, no invented success).
 Finish with concise limitations if anything could not be demonstrated.
