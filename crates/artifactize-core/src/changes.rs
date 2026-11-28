@@ -2,6 +2,7 @@
 //! The first subscriber temporarily hosts a hub; there is no daemon and writers never elect one.
 mod probe;
 #[cfg(test)]
+#[path = "changes/tests/support.rs"]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
@@ -210,10 +211,7 @@ impl Dirty {
 }
 struct Inbox {
     #[cfg(test)]
-    registration: tokio::sync::watch::Sender<Option<crate::config::HubEpoch>>,
-    // A test can wait for received hints rather than confusing the hub's ACK with delivery.
-    #[cfg(test)]
-    received: tokio::sync::watch::Sender<Option<u64>>,
+    probes: test_support::InboxProbes,
     dirty: Mutex<Dirty>,
     wake: Notify,
 }
@@ -221,9 +219,7 @@ impl Default for Inbox {
     fn default() -> Self {
         Self {
             #[cfg(test)]
-            registration: tokio::sync::watch::channel(None).0,
-            #[cfg(test)]
-            received: tokio::sync::watch::channel(None).0,
+            probes: test_support::InboxProbes::default(),
             dirty: Mutex::default(),
             wake: Notify::new(),
         }
@@ -501,9 +497,7 @@ async fn publish(publisher: Arc<Publishing>) {
         };
         let _delivery = tokio::time::timeout(DELIVERY_TIMEOUT, delivery).await;
         #[cfg(test)]
-        if !matches!(&_delivery, Ok(Ok(()))) {
-            *publisher.delivery_error.lock().unwrap() = Some(format!("{_delivery:?}"));
-        }
+        test_support::record_delivery(&publisher, &_delivery);
         publisher.pending.lock().unwrap().delivered = target;
         publisher.drained.notify_one();
     }
@@ -522,11 +516,7 @@ impl Reconciliation {
                 interval.tick().await;
             }
             #[cfg(test)]
-            Self::Controlled(ticks) => {
-                if ticks.recv().await.is_none() {
-                    std::future::pending::<()>().await;
-                }
-            }
+            Self::Controlled(ticks) => test_support::reconciliation_tick(ticks).await,
         }
     }
 }
@@ -572,7 +562,7 @@ async fn watch(
                     if let Ok(Ok((stream, epoch))) = result {
                         inbox.add(Change::Resync);
                         #[cfg(test)]
-                        inbox.registration.send_replace(Some(epoch.clone()));
+                        inbox.probes.registration.send_replace(Some(epoch.clone()));
                         if let Some(ready) = ready.take() {
                             let _ = ready.send(());
                         }
@@ -583,7 +573,7 @@ async fn watch(
                                 _ = cancel.cancelled() => break,
                                 _ = &mut receive => {
                                     #[cfg(test)]
-                                    inbox.registration.send_replace(None);
+                                    inbox.probes.registration.send_replace(None);
                                     inbox.add(Change::Resync);
                                     break;
                                 }
@@ -640,7 +630,7 @@ async fn receive(
                 previous = Some(sequence);
                 inbox.add(change);
                 #[cfg(test)]
-                inbox.received.send_replace(Some(sequence));
+                inbox.probes.received.send_replace(Some(sequence));
             }
             _ => return Err(std::io::ErrorKind::InvalidData.into()),
         }

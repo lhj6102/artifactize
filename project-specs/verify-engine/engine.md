@@ -11,8 +11,6 @@ and [cli.md](cli.md). Shape of its evals: [../eval-graph.md](../eval-graph.md).
 
 ## Guarantees
 
-- **VE-ENGINE-OWNS**: `artifactize-engine` owns the `.artf` language, the Artifact graph, fingerprints and reuse, Runs and their scheduling, Human review, the team review store and the Verify state directory.
-- **VE-HARNESS-OWNS**: `verify-harness` runs Agent evals, through the provider's turn driver or an isolated `claude-agent`. It owns the verdict format, the budgets, format repair and the list of eval backends.
 - **VE-BACKENDS-CLOSED**: the list of eval backends is closed. A backend outside it is rejected in a declaration, in a profile and when a Run admits an eval, so no ACP agent ever executes an eval.
 - **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness. The harness knows no `.artf` type.
 - **VE-STATE-SHARED**: the command line, MCP servers, the desktop app and CI jobs use one Verify state directory at the same time, safely, with no daemon running.
@@ -22,4 +20,6 @@ and [cli.md](cli.md). Shape of its evals: [../eval-graph.md](../eval-graph.md).
 
 ## Review invariants
 
+- **VE-ENGINE-OWNS**: `artifactize-engine` owns the `.artf` language, the Artifact graph, fingerprints and reuse, Runs and their scheduling, Human review, the team review store and the Verify state directory.
+- **VE-HARNESS-OWNS**: `verify-harness` runs Agent evals, through the provider's turn driver or an isolated `claude-agent`. It owns the verdict format, the budgets, format repair and the list of eval backends.
 - **VE-NO-CHAT-KNOWLEDGE**: no Verify code names a Chat session, a Chat store, an ACP catalog or Workspace Trust.

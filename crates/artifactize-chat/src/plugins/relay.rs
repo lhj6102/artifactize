@@ -46,10 +46,9 @@ impl Relays {
         if plugins.is_empty() {
             return Ok(this);
         }
-        let state = turn
-            .state
-            .to_str()
-            .ok_or("Cannot give a non-Unicode state path to the ACP MCP relay.")?;
+        // ACP arguments are Unicode. Carry the reversible path encoding as data; the relay
+        // decodes it back to the native path before it asks the OS for an endpoint.
+        let state = artifactize_chat_client::platform::path_text(&turn.state);
         let command = artifactize_chat_client::platform::daemon_executable()?;
         for plugin in plugins {
             let token = crate::agent::uuid()?;
@@ -58,13 +57,13 @@ impl Relays {
                 Route {
                     turn: turn.clone(),
                     plugin: plugin.clone(),
-                    cancel: this.cancel.clone(),
+                    cancel: this.cancel.child_token(),
                 },
             );
             this.servers.push(McpServer {
                 name: plugin.name.clone(),
                 command: command.clone(),
-                args: vec!["__plugin".into(), state.into(), token.clone()],
+                args: vec!["__plugin".into(), state.clone(), token.clone()],
                 env: Vec::new(),
             });
             this.tokens.push(token);
@@ -88,6 +87,7 @@ impl Drop for Relays {
 pub(crate) async fn serve(
     mut stream: artifactize_chat_client::platform::Stream,
     token: &str,
+    shutdown: &CancellationToken,
 ) -> io::Result<()> {
     let route = routes()
         .lock()
@@ -104,6 +104,7 @@ pub(crate) async fn serve(
     let connected = tokio::select! {
         connected = Host::connect(&route.turn, &route.plugin) => connected,
         _ = route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
+        _ = shutdown.cancelled() => return Ok(()),
     };
     let host = match connected {
         Ok(host) => Arc::new(host),
@@ -115,14 +116,30 @@ pub(crate) async fn serve(
             .await;
         }
     };
-    wire::write(&mut stream, &Reply::Accepted).await?;
-    let cancel = route.cancel.clone();
+    tokio::select! {
+        result = wire::write(&mut stream, &Reply::Accepted) => result?,
+        _ = shutdown.cancelled() => return Ok(()),
+    }
+    // rmcp cancels its connection token on drop, not the turn or another plugin.
+    let cancel = route.cancel.child_token();
+    let route = Route {
+        cancel: cancel.clone(),
+        ..route
+    };
     let (read, write) = tokio::io::split(stream);
-    let service = Server { route, host }
-        .serve_with_ct((read, write), cancel)
-        .await
-        .map_err(io::Error::other)?;
-    service.waiting().await.map_err(io::Error::other)?;
+    let service = tokio::select! {
+        result = (Server { route, host }).serve_with_ct((read, write), cancel.clone()) => result.map_err(io::Error::other)?,
+        _ = shutdown.cancelled() => return Ok(()),
+    };
+    let waiting = service.waiting();
+    tokio::pin!(waiting);
+    tokio::select! {
+        result = &mut waiting => result.map_err(io::Error::other)?,
+        _ = shutdown.cancelled() => {
+            cancel.cancel();
+            waiting.await.map_err(io::Error::other)?
+        }
+    };
     Ok(())
 }
 

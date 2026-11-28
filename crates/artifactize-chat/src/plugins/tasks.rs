@@ -89,6 +89,7 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
     let mut pending = Vec::new();
     for (path, saved) in records {
         let turn = Turn {
+            owner: chat.owner().map_err(io::Error::other)?.clone(),
             state: state.to_owned(),
             workspace: saved.workspace.clone(),
             session: saved.session.clone(),
@@ -138,16 +139,14 @@ async fn drive(
         let elapsed = saved
             .native
             .ttl_ms
+            .map(Duration::from_millis)
             .and_then(|ttl| {
                 let created = time::OffsetDateTime::parse(
                     &saved.native.created_at,
                     &time::format_description::well_known::Rfc3339,
                 )
                 .ok()?;
-                Some(
-                    (time::OffsetDateTime::now_utc() - created).whole_milliseconds()
-                        >= i128::from(ttl),
-                )
+                Some(time::OffsetDateTime::now_utc() - created >= ttl)
             })
             .unwrap_or(false);
         if elapsed {

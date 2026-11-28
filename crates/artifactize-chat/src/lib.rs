@@ -24,18 +24,13 @@ mod broker {
     }
 }
 
-fn profile(state: &std::path::Path) -> &std::path::Path {
-    state
-}
 fn credentials(state: &std::path::Path) -> Result<artifactize_provider::auth::Location, String> {
-    let mut name = state
-        .file_name()
-        .ok_or("Chat state requires a named directory.")?
-        .to_os_string();
-    if let Some(profile) = name.to_str().and_then(|name| name.strip_suffix(".chat")) {
-        name = profile.into();
-    }
-    artifactize_provider::auth::Location::beside(&profile(state).with_file_name(name))
+    let profile = if state.extension() == Some(std::ffi::OsStr::new("chat")) {
+        state.with_extension("")
+    } else {
+        state.to_owned()
+    };
+    artifactize_provider::auth::Location::beside(&profile)
 }
 fn inventory(state: &std::path::Path) -> artifactize_provider::secret::Inventory {
     let location = credentials(state).ok();

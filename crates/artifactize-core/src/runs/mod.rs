@@ -1,5 +1,6 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
 #[cfg(test)]
+#[path = "tests/lifetime.rs"]
 mod lifetime_tests;
 mod observe;
 mod reference;

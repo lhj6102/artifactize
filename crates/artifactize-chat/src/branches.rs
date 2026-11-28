@@ -42,7 +42,7 @@ impl Place {
     pub async fn checked_workspace(&self, workspace: PathBuf) -> Result<PathBuf, String> {
         let place = self.clone();
         crate::task::blocking(move || {
-            if !workspace.is_dir() {
+            if !artifactize_chat_client::platform::is_directory(&workspace) {
                 return Err("This worktree no longer exists.".into());
             }
             let path =
@@ -94,7 +94,7 @@ impl Label {
         let name = |path: &Path| {
             path.file_name().map_or_else(
                 || crate::platform::path_text(path),
-                |name| name.to_string_lossy().into_owned(),
+                |name| crate::platform::path_text(Path::new(name)),
             )
         };
         let project_name = match &project {

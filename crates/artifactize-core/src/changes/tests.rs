@@ -90,7 +90,7 @@ async fn next(subscription: &mut Subscription) -> Change {
 }
 async fn registration(subscription: &Subscription, previous: Option<&str>) -> String {
     // Wait for the real ACK, including a different hub epoch after owner death.
-    let mut registered = subscription.inbox.registration.subscribe();
+    let mut registered = subscription.inbox.probes.registration.subscribe();
     tokio::time::timeout(crate::test_os::patience(WAIT), async {
         loop {
             if let Some(epoch) = registered.borrow_and_update().as_ref()
@@ -110,7 +110,7 @@ async fn registered(subscription: &mut Subscription) {
 }
 
 async fn received(subscription: &Subscription, sequence: u64) {
-    let mut hints = subscription.inbox.received.subscribe();
+    let mut hints = subscription.inbox.probes.received.subscribe();
     tokio::time::timeout(crate::test_os::patience(WAIT), async {
         loop {
             if hints

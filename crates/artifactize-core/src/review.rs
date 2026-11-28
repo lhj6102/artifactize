@@ -566,78 +566,9 @@ pub fn shell<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 #[cfg(test)]
-mod submission_tests {
-    use super::Submission;
-    use crate::runtime::Verdict;
-    use serde_json::json;
-
-    #[test]
-    fn green_approves_without_issues_and_red_lists_them() {
-        for (value, verdict) in [
-            (json!({"verdict":"GREEN","issues":[]}), Verdict::Green),
-            (
-                json!({"verdict":"RED","issues":["needs work"]}),
-                Verdict::Red,
-            ),
-        ] {
-            let submitted = Submission::try_from(value.clone()).unwrap();
-            assert_eq!(submitted.verdict(), verdict);
-            assert_eq!(submitted.to_json(), value);
-        }
-        for invalid in [
-            json!({"issues":[]}),
-            json!({"verdict":"ERROR"}),
-            json!({"verdict":"GREEN","approved":true}),
-            json!({"verdict":"GREEN","issues":["still a problem"]}),
-            json!({"verdict":"RED"}),
-            json!({"verdict":"RED","issues":["  "]}),
-        ] {
-            assert!(Submission::try_from(invalid.clone()).is_err(), "{invalid}");
-        }
-    }
-}
+#[path = "review/tests/submission.rs"]
+mod submission_tests;
 
 #[cfg(test)]
-mod artifact_tool_tests {
-    use super::*;
-    use crate::monitor::live::Place;
-
-    #[tokio::test]
-    async fn a_detail_tool_refuses_to_run_after_the_worktree_switches_branches() {
-        let workspace = crate::test_os::tempdir();
-        let root = crate::test_os::canonical(workspace.path());
-        std::fs::create_dir(root.join(".artifactize")).unwrap();
-        std::fs::write(
-            root.join(".artifactize/app.artf"),
-            r#"
-tool reader = {
-  human notes = builtin(op = "read", args = ["@{path self}"])
-}
-
-artf app : reader = { path = "notes.md" }
-"#,
-        )
-        .unwrap();
-        std::fs::write(root.join("notes.md"), "# Notes").unwrap();
-        crate::test_os::git(&root, &["init", "--quiet", "--initial-branch=expected"]);
-        let checkout = Place::for_checkout(&root, &crate::repository::identify(&root));
-        let artifact = "app".parse().unwrap();
-        let sites = crate::config::read_sites(&root).unwrap();
-        let app = ArtifactDeclarations::read(&root, &artifact, &sites[&artifact]).unwrap();
-        let tool = "reader_notes_app".parse().unwrap();
-        let run = || {
-            app.run_tool(
-                &checkout,
-                &tool,
-                CancellationToken::new(),
-                log::Run::unwatched(),
-            )
-        };
-        assert!(!run().await.unwrap().is_error());
-        crate::test_os::git(&root, &["symbolic-ref", "HEAD", "refs/heads/other"]);
-        assert_eq!(
-            run().await.unwrap_err(),
-            "This branch is no longer checked out in the worktree."
-        );
-    }
-}
+#[path = "review/tests/artifact_tool.rs"]
+mod artifact_tool_tests;

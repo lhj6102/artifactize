@@ -123,12 +123,6 @@ pub struct Loader {
     reset_git: bool,
 }
 impl Loader {
-    /// The SELECT statements read since the last call, for tests that count what a read costs.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn traced_statements(&self) -> Vec<String> {
-        self.reader.traced_statements()
-    }
-
     pub fn load(&mut self, mut input: Input) -> Result<Snapshot, String> {
         if self.reset_git {
             input.catalog.reset_git();
@@ -314,3 +308,6 @@ fn load(reader: &mut Reader, input: Input) -> Result<Snapshot, String> {
         selected,
     })
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod tests;

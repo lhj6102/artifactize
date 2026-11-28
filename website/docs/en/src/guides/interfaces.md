@@ -1,6 +1,6 @@
 # Desktop App
 
-The desktop app (`artifactize-desktop`) uses the same local state as the CLI and MCP server. Runs, review changes, and worktrees update without a reload. The bottom bar stays in place: the brand opens the command palette, **Chat**, **Verify**, and **Review** switch workspaces, and **Settings** opens settings. Switching modes preserves each workspace's selection, scroll position, open panes, and text. **Review** shows how many unclaimed Human reviews are waiting, regardless of the current filter.
+The desktop app (`artifactize-desktop`) uses the same Verify and Review state as `artifactize` and its MCP server. Runs, review changes, and worktrees update without a reload. The bottom bar stays in place: the brand opens the command palette, **Chat**, **Verify**, and **Review** switch workspaces, and **Settings** opens settings. Switching modes preserves each workspace's selection, scroll position, open panes, and text. **Review** shows how many unclaimed Human reviews are waiting, regardless of the current filter.
 
 ## Opening the app {#open-the-app}
 
@@ -17,23 +17,78 @@ artifactize review [REQUEST_ID] [--repo PATH | --all] [--reviewer NAME]  # CLI s
 
 `graph --repo PATH` opens Chat on the newest session of PATH's branch that can still be worked on, in its **Graph** view. If none can, it opens the newest saved session, which says why. If the branch has no session yet, it opens **New chat** on that branch.
 
-Click the brand or press `Ctrl+K` to open the command palette. Use **Show or hide the Pane** (`Ctrl+B`) to toggle the Pane, or **Open a request by ID** to jump directly to a request. **Keyboard shortcuts** lists the available keys. The palette offers Verify commands only while Verify is open. You can drag the divider to resize a Pane and drag the left edge of **Detail** to adjust its width. If you quit while still holding claims this app took, choose **Stay** or **Release and quit**. The app releases only those claims. If you release a claim and take it again from the CLI, quitting the app leaves the new claim in place. Releasing a claim doesn't discard your draft. Quitting also stops a running Chat turn.
+Click the brand or press `Ctrl+K` to open the command palette. Use **Show or hide the Pane** (`Ctrl+B`) to toggle the Pane, or **Open a request by ID** to jump directly to a request. **Keyboard shortcuts** lists the available keys. The palette offers Verify commands only while Verify is open. You can drag the divider to resize a Pane and drag the left edge of **Detail** to adjust its width. If you quit while still holding claims this app took, choose **Stay** or **Release and quit**. The app releases only those claims. If you release a claim and take it again from the CLI, quitting the app leaves the new claim in place. Releasing a claim doesn't discard your draft.
 
 ## Chat: work with an agent {#chat}
 
-Artifactize owns the Chat session, tools and transcript. To use your Google account in Chat, [connect Antigravity](../getting-started/install.md#antigravity-for-chat-only). A session belongs to the branch you started it on and uses the environment you'd get in a terminal in that worktree. If you check out another branch there, Chat tells you why you can't send messages or use tools. Check out the original branch in that worktree to resume. Every model uses the same tools: read, list, find, search, edit and write files, run commands, and use Verify tools to start, observe, or cancel Runs and inspect declarations and saved results. Chat doesn't ask you to approve each tool call.
+A Chat session works in its branch's worktree. If you check out a different branch there, switch back or use **Move** to continue from a different checkout. An ACP coding agent uses its own tools; a direct provider model uses Chat's file and command tools. To work with Verify in Chat, use the [Artifactize MCP plugin](#connect-chat-to-verify).
 
-1. Click **New chat** and choose a live branch. **Model** preselects the last model used on that branch if it is still available, or the first model a connected provider lists. You can click **Create** without a model and open the **Graph** view to work with Current. To send a message, first choose a model in the composer. In the Pane, **New chat** sits above the sessions, which are grouped by project and branch, newest first. The first message gives a session its title. The session and its transcript stay available after you restart the app.
-2. The selector at the bottom left of the composer shows the current model. Open it to choose a model from the providers listed there. If needed, choose **Connect provider** to open **Settings → Providers**. You can change the session's model for later turns without changing how Chat works.
-3. Once a model is selected, write a message and click **Send** or press Enter; Shift+Enter starts a new line. The response appears as the turn runs. Each tool call gets one line describing the action and target, or why it failed. **Stop** or Esc in the composer interrupts the turn and its running tool without deleting the conversation or cancelling a Run that Verify has already accepted. Text typed during a turn stays in the composer; use **Send** when the turn ends. A stopped or failed turn also leaves the composer usable.
+1. Click **New chat** and choose a live branch. Chat suggests the branch's last available target or chooses an available model or agent. You can click **Create** without a target and use **Graph** to view Current. Choose a target in the composer before sending a message. The Pane lists sessions by project, with the newest first and the branch shown on each row. The first message gives a session its title.
+2. Open the selector below the message box to choose a Chat agent or a provider model for the next turn. Use **Manage chat agents** to open **Settings → Chat Agents**, or **Connect provider** for **Settings → Providers**.
+3. Write a message and click **Send** or press Enter; Shift+Enter starts a new line. If **Trust workspace** opens for an ACP agent, check the agent, scope and executable before choosing **Trust and continue**. The response appears as the turn runs. Answer any permission request in the conversation. **Stop** or Esc in the composer interrupts the turn without deleting the conversation or cancelling a Run that Verify already accepted.
 4. Switch the session to **Graph** to see its branch's Current: the worktree's current declarations and what would happen on the next verify, much like `artifactize status`. **Refresh** scans again, and Current is where you [read definitions](#read-definitions-in-current). The composer floats over the graph, so you can write to the agent while you look at it.
-5. Ask the agent to verify its work. Each accepted Run appears separately in the conversation with its Run ID, current status, and what failed or needs a person. Click **Open in Verify** on the Run you want. In Verify, the first item in the Run header is **Chat · {session title}**. Click it to open the session at that Run card.
+5. With the MCP plugin connected, ask the agent to verify its work. Keep the returned Run ID and check the Run in **Verify**. Give pending sign-offs to a person in **Review**.
 
 ### Read definitions in Current {#read-definitions-in-current}
 
 Current draws the project as its [`.artf` code](../reference/declarations.md) declares it, laid out automatically. It reads the code and never changes it: change Artifacts, parts and inputs by editing the files, in Chat or anywhere else, and **Refresh** to see the result.
 
 In an Artifact's Detail, **Definition** shows where it is bound (its file and line) and, for an Artifact a macro made, the macro it calls; its **Path** (a missing target is said in red beside it); its **Parts**, each opening that part's Detail; and its **Tools**, the toolsets it composes. Unfold **Source** to read the code that binds it, with its line numbers. For an Artifact a macro made, **Authored** shows the call as written and **Expanded** the declaration it expands to, every parameter filled in, as `artifactize config expand` prints it.
+
+## Chat from the terminal
+
+Use `artifactize-chat`, not `artifactize`, for workspace conversations. For a local source install, install both Chat programs from the repository root:
+
+```sh
+cargo install --path crates/artifactize-chat --locked
+cargo install --path crates/artifactize-chat-cli --locked
+```
+
+Chat starts automatically when needed. Its conversations are separate from Verify state. For direct models, [connect Codex or an API-key provider](../getting-started/install.md#2-connect-ai-backends-optional). To use ACP instead, install a coding agent and choose it with `--agent`. `artifactize-chat doctor` shows the Chat agent catalog and Workspace Trust records; it does not launch an agent.
+
+```sh
+artifactize-chat run . "Summarize this project" --detach
+artifactize-chat ls
+artifactize-chat attach SESSION
+artifactize-chat send SESSION "What should I look at next?"
+artifactize-chat logs SESSION
+```
+
+Replace `SESSION` with the ID printed by `run` or `ls`. Omit `--detach` to follow the first reply. `attach` shows the saved conversation and then follows new activity; `logs` reads without following. While attached, use another terminal to send a follow-up once the current turn ends. Ctrl+C detaches without stopping the turn, even if no clients remain. Use `artifactize-chat stop SESSION` to stop the turn explicitly.
+
+To use Chat on another machine, put `artifactize-chat-daemon` on the remote account's `PATH` and use your normal SSH login:
+
+```sh
+artifactize-chat --host ssh://developer@build.example ls
+```
+
+Pass the same `--host` to other Chat commands. Workspace paths are on that machine; use absolute paths. Its account supplies the agents, plugins and conversations. See the [Chat CLI reference](../reference/cli-and-mcp.md#chat-cli) for all commands.
+
+### Use Antigravity in Chat
+
+Install Google's Antigravity CLI (`agy` 1.5.1 or newer) on the Chat host and put it on `PATH`. If you already signed in with Google, Chat uses that sign-in. Otherwise, run `artifactize-chat login antigravity`, open the Google link and paste the code back in the terminal. Antigravity keeps its own sign-in. Use `artifactize-chat models antigravity` to see its models, `--agent antigravity` to select it, and `artifactize-chat logout antigravity` to sign out. For Agent evals, use the `gemini` API-key backend instead.
+
+### Workspace Trust
+
+Chat asks you to trust an ACP agent's executable for the project before it can run there, and asks again if the executable changes. At the terminal, run `artifactize-chat chat-agent trust check AGENT WORKSPACE`. If it replies with `kind: "trustRequired"`, review the agent, scope and executable, and save the `data` object as `trust.json`. Only if you trust what it shows, run `artifactize-chat chat-agent trust grant WORKSPACE trust.json`, then send the message.
+
+### Connect Chat to Verify
+
+Chat uses the [Artifactize MCP server](../reference/cli-and-mcp.md#mcp-stdio-server) as a plugin, whether your target is an ACP agent or a direct provider model. For terminal setup, add this entry to a JSON array in `chat-plugins.json`, replacing the example path with the absolute path to `artifactize` on the Chat host:
+
+```json
+[
+  {
+    "name": "artifactize",
+    "command": "/absolute/path/to/artifactize",
+    "args": ["mcp"]
+  }
+]
+```
+
+Apply it with `artifactize-chat plugins --configure chat-plugins.json`. This replaces the Chat account's whole plugin list; keep the entries you still want in the array. `artifactize-chat plugins` shows the saved list. This does not change plugins in Claude Code or Codex.
+
+Ask the agent to verify your work. A completed Task does not mean the Run passed. Keep the Run ID it gives you and use Verify or `artifactize run show RUN_ID` to inspect the result where the Run was submitted. The Chat turn and its MCP Task are separate from the Run: ending the conversation or cancelling the Task does not cancel the Run. If the Run reaches `YELLOW`, complete the pending sign-offs in **Review**, not in Chat.
 
 ## Verify: branches and timelines {#pane}
 
@@ -42,7 +97,7 @@ In an Artifact's Detail, **Definition** shows where it is bound (its file and li
 
 ## Verify: Run and Detail {#current}
 
-- **Run**: see the selected Run's graph of its Artifacts and their verdicts. **Run details** shows its outcome, the evals that failed or are waiting, and what started it: the CLI, an MCP client, or a Chat session. **Open in Chat** opens the branch's latest Chat session in **Graph** view to show Current, or opens **New chat** on that branch if it has no session yet.
+- **Run**: see the selected Run's graph of its Artifacts and their verdicts. **Run details** shows its outcome, the evals that failed or are waiting, and what started it: the CLI or an MCP client. **Open in Chat** opens the branch's latest Chat session in **Graph** view to show Current, or opens **New chat** on that branch if it has no session yet.
 - **Graph and Detail**: use **Find** to jump to an Artifact, eval, or starred favorite. Drag the background to pan, scroll to zoom, and use **Fit View** to bring the graph into view. The **Navigator** appears when part of the graph is off-screen. Click a node to open **Detail** on the right. Click an eval to see its summary and any Agent transcript or Runtime log. The Artifact's own tab shows its evals, neighbors, and Human tools. You can run those tools in the current worktree without claiming a review.
 - **Human review links**: from a Run's Artifact Detail, use **Claim to review** or **Release claim** for its waiting Human eval, or **Open in Review** for the full review. It's the same claim and draft in both places.
 
@@ -65,6 +120,7 @@ Use [**Point**](viewer-plugins.md#point-into-the-active-review) in a supported v
 
 ## Settings {#settings}
 
-- **Providers** connects built-in or custom providers and lists their available models. Chat uses the selected provider and model; Agent evals declare theirs in their profile.
+- **Providers** connects built-in or custom providers and lists their available models. A direct provider model can be selected in Chat; Agent evals declare a backend and model in their profile.
+- **Chat Agents** manages ACP coding agents and Workspace Trust. Select **Antigravity** here to sign in or out and list models.
 - **Remote** signs in to the [team review store](team-and-ci.md), checks status, previews a push, or pushes results.
 - **Limits** sets the sign-off idle grace for future Runs. The Settings header shows your reviewer name and, except on Microsoft Store installations (which update through the Store), a notice when a newer stable release is available that opens update instructions. Artifactize doesn't download or install updates for you.

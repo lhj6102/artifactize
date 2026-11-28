@@ -7,6 +7,7 @@ use artifactize_foundation::platform::{
 use std::{
     io,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 
 pub(crate) struct Registration {
@@ -52,27 +53,59 @@ pub(crate) fn recover(state: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep the exact image lease and death record for the life of the native child.
+/// Keep the death record, and any verified-image lease, for the life of the native child.
 pub(crate) struct ChildLease {
     pub child: Child,
-    _image: executable::Lease,
+    _image: Option<executable::Lease>,
     _registration: Registration,
 }
 
-pub(crate) async fn spawn(state: &Path, launch: executable::Launch<'_>) -> io::Result<ChildLease> {
-    let (owned, image) = launch
-        .spawn_with(|command| async move {
-            let (gate, spawning) = process::spawn_gated(command)?;
-            let gate = gate.identify().await?;
-            let registration = Registration::new(state, process::child_identity(gate.pid())?)?;
-            gate.admit()?;
-            let child = spawning.await.map_err(io::Error::other)??;
-            Ok((child, registration))
-        })
-        .await?;
+pub(crate) async fn spawn_verified(
+    state: &Path,
+    launch: executable::Launch<'_>,
+) -> io::Result<ChildLease> {
+    let ((child, registration), image) = launch.spawn_with(|command| admit(state, command)).await?;
     Ok(ChildLease {
-        child: owned.0,
-        _image: image,
-        _registration: owned.1,
+        child,
+        _image: Some(image),
+        _registration: registration,
     })
+}
+
+/// Owner-configured MCP servers run from their installed location so they can open adjacent
+/// resources and launch themselves again. They still use the same gated crash registration.
+pub(crate) async fn spawn_plugin(
+    state: &Path,
+    path: &Path,
+    workspace: &Path,
+    args: &[String],
+    environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> io::Result<ChildLease> {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .args(args)
+        .current_dir(workspace)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, registration) = admit(state, command).await?;
+    Ok(ChildLease {
+        child,
+        _image: None,
+        _registration: registration,
+    })
+}
+
+async fn admit(
+    state: &Path,
+    command: tokio::process::Command,
+) -> io::Result<(Child, Registration)> {
+    let (gate, spawning) = process::spawn_gated(command)?;
+    let gate = gate.identify().await?;
+    let registration = Registration::new(state, process::child_identity(gate.pid())?)?;
+    gate.admit()?;
+    let child = spawning.await.map_err(io::Error::other)??;
+    Ok((child, registration))
 }

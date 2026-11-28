@@ -10,7 +10,6 @@ need. Shape of its evals: [eval-graph.md](eval-graph.md).
 
 ## Guarantees: foundation
 
-- **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
 - **FND-NO-DOMAIN**: `foundation` knows no LLM, ACP, `.artf`, Chat or Verify concept.
 - **FND-SPAWN**: a spawn runs the executable the caller resolved, in the working directory and with the environment the caller gave, and nothing else.
 - **FND-PROBE**: the isolation probe gives a working directory that is empty, private to the current user and outside every workspace, and removes it afterwards.
@@ -29,5 +28,6 @@ need. Shape of its evals: [eval-graph.md](eval-graph.md).
 
 ## Review invariants
 
+- **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
 - **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file can put a different file in its place.
 - **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.

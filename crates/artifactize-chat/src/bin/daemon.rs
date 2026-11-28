@@ -1,4 +1,5 @@
 //! Internal daemon entry point and SSH stdio relay.
+use artifactize_chat_client::platform;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 #[tokio::main(flavor = "current_thread")]
@@ -18,11 +19,10 @@ async fn run(args: Vec<OsString>) -> Result<(), String> {
             artifactize_chat::daemon::serve(PathBuf::from(state)).await
         }
         [command, state, token] if command == "__plugin" => {
-            artifactize_chat::daemon::plugin_relay(
-                &PathBuf::from(state),
-                token.to_string_lossy().into_owned(),
-            )
-            .await
+            let state = platform::path_from_text(&platform::os_text(state))
+                .map_err(|error| error.to_string())?;
+            artifactize_chat::daemon::plugin_relay(&state, platform::os_text(token).into_owned())
+                .await
         }
         [command] if command == "__relay" => artifactize_chat::daemon::relay().await,
         _ => Err("The Chat daemon is started by a Chat client. Use artifactize-chat.".into()),

@@ -3,6 +3,7 @@
 pub use artifactize_tools::builtin;
 pub mod human;
 #[cfg(test)]
+#[path = "tools/tests/image.rs"]
 mod image;
 pub mod pins;
 mod result;

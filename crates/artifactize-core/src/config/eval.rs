@@ -209,8 +209,7 @@ impl EvalDeclaration {
     pub fn red_at(&self) -> Option<Priority> {
         self.body.red_at
     }
-    #[cfg(test)]
-    pub(crate) fn profile_mut(&mut self) -> &mut Profile {
-        &mut self.body.profile
-    }
 }
+
+#[cfg(test)]
+mod tests;

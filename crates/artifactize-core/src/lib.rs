@@ -46,6 +46,7 @@ pub mod workspace;
 mod test_os;
 
 #[cfg(test)]
+#[path = "tests/declaration.rs"]
 mod test_declaration;
 
 /// A saved request shared by test fixtures.
