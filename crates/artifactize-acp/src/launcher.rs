@@ -316,7 +316,12 @@ impl Script<'_> {
         let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
-                let target = if let Some(package) = node_root(&entry)? {
+                let target = if let Some(package) = node_root(&entry).map_err(|error| {
+                    format!(
+                        "Cannot find Node package root for {}: {error}.",
+                        platform::path_text(&entry)
+                    )
+                })? {
                     check_outside(&package)?;
                     let relative = entry
                         .strip_prefix(&package)
@@ -483,8 +488,12 @@ impl<'a> Snapshot<'a> {
 
     fn tree(&mut self, source: &Path, link_root: &Path, target: &Path) -> Result<(), String> {
         (self.check_outside)(source)?;
-        let directory =
-            platform::open_verified_worktree(source).map_err(|error| error.to_string())?;
+        let directory = platform::open_verified_worktree(source).map_err(|error| {
+            format!(
+                "Cannot open ACP launch package directory {}: {error}.",
+                platform::path_text(source)
+            )
+        })?;
         self.field(platform::path_text(source).as_bytes());
         self.directory(directory, link_root, source, target, &mut Vec::new())
     }
@@ -510,11 +519,22 @@ impl<'a> Snapshot<'a> {
         if let Some(draft) = &mut self.draft {
             draft.directory(target).map_err(|error| error.to_string())?;
         }
-        let entries = platform::files::read_dir(&directory).map_err(|error| error.to_string())?;
+        let inspect = |path: &Path, error: io::Error| {
+            format!(
+                "Cannot inspect ACP launch package entry {}: {error}.",
+                platform::path_text(path)
+            )
+        };
+        let entries = platform::files::read_dir(&directory).map_err(|error| {
+            format!(
+                "Cannot enumerate ACP launch package directory {}: {error}.",
+                platform::path_text(source)
+            )
+        })?;
         let mut names = entries
             .map(|entry| entry.map(|entry| entry.file_name().to_owned()))
             .collect::<io::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| inspect(source, error))?;
         names.sort_unstable();
         for name in names {
             if name == ".git" {
@@ -543,7 +563,7 @@ impl<'a> Snapshot<'a> {
                     let opened = open_absolute(&canonical).map_err(|error| error.to_string())?;
                     (opened, canonical)
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(inspect(&next_source, error)),
             };
             let (file, source) = entry;
             let kind = file.metadata().map_err(|e| e.to_string())?;

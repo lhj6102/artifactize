@@ -19,6 +19,7 @@ const DECOY_SECRET: &str = "decoy-contract-secret-00469";
 const DEADLINE: Duration = Duration::from_secs(30);
 const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
+const DECOY_IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-decoy");
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -147,8 +148,29 @@ fn parent_path() -> Vec<PathBuf> {
 
 fn copy_native(name: &str, dir: &Path) -> PathBuf {
     let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(IMAGE, &path).unwrap();
+    copy_image(&path, IMAGE);
     path
+}
+
+fn copy_image(destination: &Path, built: &str) {
+    let built = Path::new(built);
+    let source = if built.is_file() {
+        built.to_owned()
+    } else {
+        // A cross-built suite runs with its Cargo-built fixture images beside the test binary,
+        // since the target OS may not be able to see Cargo's original build-host path.
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name(built.file_name().unwrap())
+    };
+    std::fs::copy(source, destination).unwrap();
+}
+
+// A Unix process cannot start the fixture without the executable bit.
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn make_directory(path: PathBuf) -> PathBuf {
@@ -354,7 +376,7 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
     // A nonstandard extension lets Windows pin the running image without also freezing
     // the source file. This simulates a native agent update while a child remains live.
     fixture.program = fixture.root.path().join("contract-agent.native");
-    std::fs::copy(IMAGE, &fixture.program).unwrap();
+    copy_image(&fixture.program, IMAGE);
     fixture.save(&fixture.state, fixture.agent()).await;
     let launch = fixture.consent().await;
     let sibling = make_directory(fixture.root.path().join("sibling"));
@@ -544,7 +566,7 @@ async fn committed_configuration_cannot_control_a_launch() {
         .root
         .path()
         .join(format!("decoy-agent{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(env!("CARGO_BIN_EXE_acp-contract-decoy"), &decoy_path).unwrap();
+    copy_image(&decoy_path, DECOY_IMAGE);
     decoy.command = decoy_path.to_str().unwrap().into();
     decoy.args = vec!["--agent=from-repository".into()];
     decoy
@@ -681,14 +703,13 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
 // The two platforms declare the same shim via different native file formats.
 #[cfg(unix)]
 fn write_node_shim(directory: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let wrapper = directory.join("agent-wrapper");
     std::fs::write(
         &wrapper,
         "#!/bin/sh\nexec \"$FIXTURE_INTERPRETER\" \"$FIXTURE_ENTRY\" \"$@\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    make_executable(&wrapper);
     wrapper
 }
 
@@ -702,6 +723,28 @@ fn write_node_shim(directory: &Path) -> PathBuf {
     )
     .unwrap();
     wrapper
+}
+
+// Windows npm emits a batch shim in node_modules/.bin, not a symlink to the entry.
+#[cfg(windows)]
+fn write_npm_shim(bin: &Path) -> PathBuf {
+    let shim = bin.join("agent.cmd");
+    std::fs::write(&shim, include_str!("../fixture/npm-agent.cmd")).unwrap();
+    shim
+}
+
+// Unix npm links .bin to the executable with a shebang; the fixture also works on
+// filesystems without symlink support by using the equivalent standard shell shim.
+#[cfg(unix)]
+fn write_npm_shim(bin: &Path) -> PathBuf {
+    let shim = bin.join("agent");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/../agent/agent.mjs\" \"$@\"\n",
+    )
+    .unwrap();
+    make_executable(&shim);
+    shim
 }
 
 fn node_runtime() -> String {
@@ -892,7 +935,8 @@ async fn native_catalog_fixture() {
 async fn script_launch_pins_the_interpreter_entry_and_package_before_admission() {
     let fixture = Fixture::new().await;
     let node = node_runtime();
-    let package = make_directory(fixture.root.path().join("agent-package"));
+    let modules = make_directory(fixture.root.path().join("node_modules"));
+    let package = make_directory(modules.join("agent"));
     std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
     let dependency = package.join("message.mjs");
     std::fs::write(&dependency, "export default 'original pinned code';").unwrap();
@@ -904,7 +948,7 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
     let entry = package.join("agent.mjs");
     std::fs::write(&entry, include_str!("../fixture/script.mjs")).unwrap();
     let mut script = fixture.agent();
-    script.command = node.clone();
+    script.command = node;
     script.args = vec![entry.to_str().unwrap().to_owned()];
     fixture.save(&fixture.state, script).await;
     let launch = fixture.consent().await;
@@ -942,14 +986,8 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
             "ACP-TRUST: package code participates in consent"
         );
         let mut shim = fixture.agent();
-        shim.command = write_node_shim(fixture.root.path())
-            .to_str()
-            .unwrap()
-            .into();
-        shim.env.extend([
-            ("FIXTURE_INTERPRETER".into(), node),
-            ("FIXTURE_ENTRY".into(), entry.to_str().unwrap().into()),
-        ]);
+        let bin = make_directory(modules.join(".bin"));
+        shim.command = write_npm_shim(&bin).to_str().unwrap().into();
         fixture.save(&fixture.state, shim).await;
         let updated = fixture.requirement(&fixture.workspace, &fixture.id);
         fixture.grant(updated).await;

@@ -1,20 +1,16 @@
 //! Handle-pinned Windows directory queries and bounded native record decoding.
-use super::{FileKind, WIDE_UNIT_BYTES, kind};
+use super::{FileKind, WIDE_UNIT_BYTES, kind, open_relative};
 use std::{
     ffi::OsString,
     fs::File,
     io, mem,
-    os::windows::{
-        ffi::OsStringExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
+    os::windows::{ffi::OsStringExt, io::AsRawHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+    Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-        GetFileInformationByHandleEx, ReOpenFile,
+        FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FileIdBothDirectoryInfo,
+        FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
     },
 };
 
@@ -30,22 +26,10 @@ struct Page([u8; DIRECTORY_PAGE_BYTES]);
 /// The entries of a pinned directory, read from its handle rather than a path that could
 /// have been replaced by a link.
 pub fn read_dir(directory: &File) -> io::Result<impl Iterator<Item = io::Result<DirEntry>>> {
-    // Reopen the pinned directory, not its pathname or a duplicated file object: each
-    // scan needs an independent kernel enumeration cursor.
-    // SAFETY: an open handle, directory access, and compatible share and open flags.
-    let handle = unsafe {
-        ReOpenFile(
-            directory.as_raw_handle(),
-            FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: ReOpenFile returned a fresh handle owned by this scan.
-    let scan = unsafe { File::from_raw_handle(handle) };
+    // ReOpenFile rejects directory handles on Windows. An empty NT name relative to this
+    // handle opens the same directory object with an independent enumeration cursor. It
+    // never traverses a pathname, even if the directory has since been renamed.
+    let scan = open_relative(directory, &[], FILE_LIST_DIRECTORY | SYNCHRONIZE)?;
     Ok(ReadDir::new(move |query, buffer: &mut Page| {
         query_directory(&scan, query, buffer)
     }))

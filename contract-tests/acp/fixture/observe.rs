@@ -12,7 +12,7 @@ pub fn observe(operation: &str, detail: Value) -> Result<(), Box<dyn std::error:
             file,
             "{}",
             json!({
-                "cwd": std::env::current_dir()?,
+                "cwd": std::fs::canonicalize(std::env::current_dir()?)?,
                 "operation": operation,
                 "detail": detail,
                 "probeDirs": probe_directories()?,

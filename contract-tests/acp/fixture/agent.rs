@@ -47,7 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
             }
             "session/new" => {
-                observe("models", json!(request["params"]["cwd"]))?;
+                let declared = PathBuf::from(request["params"]["cwd"].as_str().unwrap());
+                let location = std::fs::canonicalize(&declared).unwrap_or(declared);
+                observe("models", json!(location))?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
             }
             "session/prompt" => {
