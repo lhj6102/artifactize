@@ -14,7 +14,7 @@ unsafe extern "C" {
 fn apply_inheritable_grant(directory: &File) {
     // Darwin's well-known Everyone UUID. Deliberately grant access through an ACL while
     // leaving the POSIX mode unchanged; an ordinary child will inherit the grant.
-    let text = c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow,file_inherit,directory_inherit:read,list,search\n";
+    let text = c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow,file_inherit,directory_inherit:read,execute\n";
     // SAFETY: text is terminated; check for NULL before owning the allocation.
     let acl = unsafe { acl_from_text(text.as_ptr()) };
     assert!(!acl.is_null(), "{}", io::Error::last_os_error());
