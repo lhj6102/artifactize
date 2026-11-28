@@ -1,6 +1,6 @@
-#[cfg(not(target_os = "linux"))]
-use super::super::private::PrivateTempDir;
 use super::super::private::file_identity;
+#[cfg(not(target_os = "linux"))]
+use super::super::private::private_tempdir_in;
 use super::{Launch, Prepared};
 use std::{
     fs::File,
@@ -171,7 +171,7 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     ) = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let staged_dir = super::private_tempdir_in("artifactize-verified-", &std::env::temp_dir())?;
+        let staged_dir = private_tempdir_in("artifactize-verified-", &std::env::temp_dir())?;
         let staged_path = staged_dir.path().join("exec");
         let mut staged = std::fs::OpenOptions::new()
             .write(true)
