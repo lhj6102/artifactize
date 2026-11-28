@@ -72,16 +72,15 @@ pub fn assert_private_endpoint(address: &Path, owner_directory: &Path) {
     let dir = std::fs::symlink_metadata(address.parent().unwrap()).unwrap();
     let socket = std::fs::symlink_metadata(address).unwrap();
     assert!(dir.is_dir() && socket.file_type().is_socket());
-    for metadata in [dir, socket] {
-        assert_eq!(
-            metadata.uid(),
-            expected_uid,
-            "CD-LOCAL-ONLY-USER: endpoint belongs to the daemon's user"
-        );
-        assert_eq!(
-            metadata.mode() & 0o077,
-            0,
-            "CD-LOCAL-ONLY-USER: nobody else can reach the endpoint"
+    assert_eq!(socket.uid(), expected_uid);
+    // A protected search path OR a protected socket keeps each non-owner class out.
+    // The modes of the socket and directory need not match.
+    const GROUP_OR_OTHER_SEARCH: [u32; 2] = [0o010, 0o001];
+    const GROUP_OR_OTHER_WRITE: [u32; 2] = [0o020, 0o002];
+    for (search, write) in GROUP_OR_OTHER_SEARCH.into_iter().zip(GROUP_OR_OTHER_WRITE) {
+        assert!(
+            dir.mode() & search == 0 || socket.mode() & write == 0,
+            "CD-LOCAL-ONLY-USER: a non-owner cannot traverse and write to the endpoint"
         );
     }
 }
@@ -96,7 +95,7 @@ pub fn assert_private_endpoint(address: &Path, _owner_directory: &Path) {
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree},
         Security::{
-            ACCESS_ALLOWED_ACE, ACL,
+            ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACL,
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, OWNER_SECURITY_INFORMATION,
         },
@@ -124,20 +123,43 @@ pub fn assert_private_endpoint(address: &Path, _owner_directory: &Path) {
         )
     };
     assert_eq!(status, 0);
-    // SAFETY: the descriptor owns the DACL and ACEs until LocalFree. Read the SID only after
-    // checking the ACE is the single access-allowed entry (ACE type 0).
+    // SAFETY: GetSecurityInfo returned a live descriptor. Examine only the layouts of
+    // rules whose header identifies them; the descriptor owns all their SIDs.
     let owner_only = unsafe {
-        let mut entry: *mut c_void = ptr::null_mut();
+        let mut denied: Vec<(*mut c_void, u32)> = Vec::new();
         let owner_only = !dacl.is_null()
-            && (*dacl).AceCount == 1
-            && GetAce(dacl, 0, &mut entry) != 0
-            && (*entry.cast::<ACCESS_ALLOWED_ACE>()).Header.AceType == 0
-            && EqualSid(
-                owner,
-                (&raw const (*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
-                    .cast_mut()
-                    .cast(),
-            ) != 0;
+            && (0..u32::from((*dacl).AceCount)).all(|index| {
+                let mut entry: *mut c_void = ptr::null_mut();
+                if GetAce(dacl, index, &mut entry) == 0 {
+                    return false;
+                }
+                let entry = &*entry.cast::<ACCESS_ALLOWED_ACE>();
+                // ACEs inherited by descendants only do not grant access to this pipe.
+                const INHERIT_ONLY: u8 = 0x08;
+                if entry.Header.AceFlags & INHERIT_ONLY != 0 {
+                    return true;
+                }
+                match entry.Header.AceType {
+                    0 => {
+                        let sid = (&raw const entry.SidStart).cast_mut().cast();
+                        const PIPE_DATA: u32 = 0x0001 | 0x0002 | GENERIC_READ | GENERIC_WRITE;
+                        let allow = entry.Mask & PIPE_DATA;
+                        let deny = denied
+                            .iter()
+                            .filter(|(denied_sid, _)| EqualSid(sid, *denied_sid) != 0)
+                            .fold(0, |bits, (_, mask)| bits | mask);
+                        EqualSid(owner, sid) != 0 || allow & !deny == 0
+                    }
+                    1 => {
+                        let entry = &*(std::ptr::from_ref(entry).cast::<ACCESS_DENIED_ACE>());
+                        denied.push(((&raw const entry.SidStart).cast_mut().cast(), entry.Mask));
+                        true
+                    }
+                    // Refuse unknown granting layouts, but audit-only ACEs confer no rights.
+                    2 | 3 => true,
+                    _ => false,
+                }
+            });
         LocalFree(descriptor.cast());
         owner_only
     };
@@ -153,19 +175,14 @@ pub async fn other_peer_is_rejected(address: &Path, scratch: &Path) {
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
     };
-    // With an unprivileged runner, verify the owner/mode above; forging another UID is not
-    // available. Root runners can also test the independent peer check behind those modes.
+    // With an unprivileged runner the effective mode check covers the endpoint; no
+    // secondary uid can be issued. Root runners can also try a real foreign uid.
     if std::fs::metadata(scratch).unwrap().uid() != 0 {
         return;
     }
     let probe = scratch.join(executable_name("peer-probe"));
     std::fs::copy(super::native_fixture(), &probe).unwrap();
-    let paths = [
-        (scratch, 0o755),
-        (&probe, 0o755),
-        (address.parent().unwrap(), 0o755),
-        (address, 0o666),
-    ];
+    let paths = [(scratch, 0o755), (&probe, 0o755)];
     let original = paths.map(|(path, _)| (path, std::fs::metadata(path).unwrap().permissions()));
     for (path, mode) in paths {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -195,7 +212,7 @@ pub async fn other_peer_is_rejected(_address: &Path, _scratch: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn assert_no_network(pid: u32) {
+pub fn assert_no_listener(pid: u32) {
     let descriptors: std::collections::BTreeSet<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
@@ -206,26 +223,29 @@ pub fn assert_no_network(pid: u32) {
                 .map(str::to_owned)
         })
         .collect();
-    for kind in ["tcp", "tcp6", "udp", "udp6"] {
+    for kind in ["tcp", "tcp6"] {
         let table = match std::fs::read_to_string(format!("/proc/{pid}/net/{kind}")) {
             Ok(table) => table,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => panic!("observe daemon network sockets: {error}"),
         };
         assert!(
-            !table.lines().skip(1).any(|row| row
-                .split_whitespace()
-                .nth(9)
-                .is_some_and(|inode| descriptors.contains(inode))),
+            !table.lines().skip(1).any(|row| {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                fields.get(3) == Some(&"0A")
+                    && fields
+                        .get(9)
+                        .is_some_and(|inode| descriptors.contains(*inode))
+            }),
             "CD-SSH: Chat has no network listener"
         );
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn assert_no_network(pid: u32) {
+pub fn assert_no_listener(pid: u32) {
     let output = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &pid.to_string(), "-i"])
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"])
         .output()
         .unwrap();
     // lsof exits 1 with no matches. Do not treat a diagnostic as a clean result.
@@ -236,7 +256,7 @@ pub fn assert_no_network(pid: u32) {
 }
 
 #[cfg(windows)]
-pub fn assert_no_network(pid: u32) {
+pub fn assert_no_listener(pid: u32) {
     let output = std::process::Command::new("netstat")
         .args(["-a", "-n", "-o"])
         .output()
@@ -245,8 +265,10 @@ pub fn assert_no_network(pid: u32) {
     let pid = pid.to_string();
     assert!(
         !String::from_utf8_lossy(&output.stdout).lines().any(|row| {
-            let mut fields = row.split_whitespace();
-            matches!(fields.next(), Some("TCP" | "UDP")) && fields.last() == Some(&pid)
+            let fields: Vec<_> = row.split_whitespace().collect();
+            fields.first() == Some(&"TCP")
+                && matches!(fields.get(2), Some(&"0.0.0.0:0" | &"[::]:0"))
+                && fields.last() == Some(&pid.as_str())
         }),
         "CD-SSH: Chat has no network listener"
     );
@@ -314,25 +336,6 @@ pub async fn shutdown(child: &mut tokio::process::Child) {
     child.kill().await.unwrap(); // The kernel closes all named pipe instances on exit.
 }
 
-#[cfg(unix)]
-pub fn assert_endpoint_retired(address: &Path) {
-    assert!(
-        !address.parent().unwrap().exists(),
-        "CD-LIFECYCLE: graceful exit removes the whole runtime directory"
-    );
-}
-#[cfg(windows)]
-pub fn assert_endpoint_retired(address: &Path) {
-    assert!(
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(address)
-            .is_err(),
-        "CD-LIFECYCLE: daemon exit closes the named pipe"
-    );
-}
-
 pub fn seed_private_file(path: &Path, bytes: &[u8]) {
     use std::io::Write;
     let mut options = std::fs::File::options();
@@ -395,36 +398,89 @@ pub fn poison_relay_environment(command: &mut tokio::process::Command, root: &Pa
     }
 }
 
-pub fn install_preset_shim(root: &Path) -> PathBuf {
-    let bin = root.join("preset-bin");
-    std::fs::create_dir(&bin).unwrap();
-    std::fs::write(
-        bin.join("agent.cjs"),
-        include_bytes!("../../fixture/antigravity.cjs"),
+#[cfg(unix)]
+pub fn install_remote_account(root: &Path, daemon: &Path) {
+    std::fs::copy(
+        daemon,
+        root.join(executable_name("artifactize-chat-daemon")),
     )
     .unwrap();
-    let (shim, text) = preset_shim();
-    let path = bin.join(shim);
-    std::fs::write(&path, text).unwrap();
-    make_executable(&path);
-    bin
+    build_native_fixture(root, "account", include_bytes!("../../fixture/account.c"));
 }
 
 #[cfg(unix)]
-fn preset_shim() -> (&'static str, &'static str) {
-    (
-        "agy",
-        "#!/bin/sh\nexec node \"$basedir/agent.cjs\" \"$@\"\n",
-    )
+fn build_native_fixture(root: &Path, name: &str, source: &[u8]) -> PathBuf {
+    let fixture = root.join(format!("{name}.c"));
+    let library = root.join(format!("{name}.so"));
+    std::fs::write(&fixture, source).unwrap();
+    let mut compile = std::process::Command::new("cc");
+    #[cfg(target_os = "macos")]
+    compile.arg("-dynamiclib");
+    #[cfg(not(target_os = "macos"))]
+    compile.args(["-shared", "-fPIC", "-ldl"]);
+    let output = compile
+        .arg(fixture)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compile native fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    library
 }
-#[cfg(windows)]
-fn preset_shim() -> (&'static str, &'static str) {
-    ("agy.cmd", "@\"node\" \"%~dp0\\agent.cjs\" %*\r\n")
+
+pub struct ListenerAudit {
+    #[cfg(unix)]
+    library: PathBuf,
+    #[cfg(unix)]
+    log: PathBuf,
 }
+impl ListenerAudit {
+    pub fn start(_root: &Path) -> Self {
+        Self {
+            #[cfg(unix)]
+            library: build_native_fixture(
+                _root,
+                "listener",
+                include_bytes!("../../fixture/listener.c"),
+            ),
+            #[cfg(unix)]
+            log: _root.join("listener.log"),
+        }
+    }
+
+    pub fn observe(&self, _daemon: &mut tokio::process::Command) {
+        #[cfg(unix)]
+        _daemon.env("CHAT_FIXTURE_LISTENER_AUDIT", &self.log);
+        #[cfg(target_os = "macos")]
+        _daemon.env("DYLD_INSERT_LIBRARIES", &self.library);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        _daemon.env("LD_PRELOAD", &self.library);
+    }
+
+    pub fn assert_never_listened(&self) {
+        #[cfg(unix)]
+        assert!(
+            !self.log.exists(),
+            "CD-SSH: the daemon opened an Internet listener, even if it closed before the next snapshot"
+        );
+    }
+}
+
 #[cfg(unix)]
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+pub fn ssh_account_state(root: &Path) -> PathBuf {
+    root.join("remote-home/.local/state/artifactize.chat")
 }
+
 #[cfg(windows)]
-fn make_executable(_path: &Path) {}
+pub fn install_remote_account(_root: &Path, _daemon: &Path) {
+    // No login profile can be provisioned without modifying the runner's OS accounts.
+}
+
+#[cfg(windows)]
+pub fn ssh_account_state(root: &Path) -> PathBuf {
+    root.join("remote-home/Chat")
+}

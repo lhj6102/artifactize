@@ -14,27 +14,54 @@ pub fn launch_environment(command: &mut Command) {
 }
 
 #[cfg(unix)]
-pub fn connect(address: &Path) -> std::io::Result<impl std::io::Read + std::io::Write> {
-    std::os::unix::net::UnixStream::connect(address)
+pub fn ssh_relay(arguments: &[std::ffi::OsString]) -> super::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CHAT_FIXTURE_SSH_ROOT").ok_or("Missing SSH fixture")?,
+    );
+    let library = root.join("account.so");
+    let mut relay = Command::new(root.join(&arguments[0]));
+    relay
+        .args(&arguments[1..])
+        .env("CHAT_FIXTURE_ACCOUNT_HOME", root.join("remote-home"));
+    // Model the native account database supplied by the remote host, not client profile
+    // variables. The real relay derives the profile, state and IPC endpoint on its own.
+    #[cfg(target_os = "macos")]
+    relay.env("DYLD_INSERT_LIBRARIES", library);
+    #[cfg(not(target_os = "macos"))]
+    relay.env("LD_PRELOAD", library);
+    Err(relay.exec().into())
 }
+
 #[cfg(windows)]
-pub fn connect(address: &Path) -> std::io::Result<impl std::io::Read + std::io::Write> {
-    std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(address)
+pub fn ssh_relay(_arguments: &[std::ffi::OsString]) -> super::Result<()> {
+    use tokio::{io, net::windows::named_pipe::ClientOptions};
+    // The Windows runner has no disposable account token/profile database. The remote
+    // behavior contract still goes through the SSH command and the real daemon's pipe.
+    let endpoint = std::env::var_os("CHAT_FIXTURE_SSH_PIPE").ok_or("Missing remote pipe")?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?
+        .block_on(async {
+            let mut daemon = ClientOptions::new().open(endpoint)?;
+            let mut transport = io::join(io::stdin(), io::stdout());
+            io::copy_bidirectional(&mut transport, &mut daemon).await?;
+            Ok(())
+        })
 }
 
 #[cfg(unix)]
 pub fn probe(address: &Path) -> super::Result<()> {
-    use serde_json::json;
     use std::{
         io::{self, Read},
         os::unix::net::UnixStream,
     };
-    let mut socket = UnixStream::connect(address)?;
+    let mut socket = match UnixStream::connect(address) {
+        Ok(socket) => socket,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let _ = super::send_frame(&mut socket, &json!({"minimum":1,"maximum":1}));
     match socket.read(&mut [0u8]) {
         Ok(0) => Ok(()),
         Err(error)
@@ -52,35 +79,6 @@ pub fn probe(address: &Path) -> super::Result<()> {
 #[cfg(windows)]
 pub fn probe(_address: &Path) -> super::Result<()> {
     Err("The fixture has no secondary Windows token".into())
-}
-
-/// A server installed next to its resources must see that installation when re-launching
-/// itself. Check before answering initialize, as the Artifactize MCP server does.
-pub fn initialize_installed_plugin() -> super::Result<std::path::PathBuf> {
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let resource = executable.with_file_name("mcp-adjacent-resource");
-    let outcome = super::Process(
-        Command::new(&executable)
-            .arg("self-probe")
-            .arg(resource)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?,
-    )
-    .0
-    .wait()?;
-    if !outcome.success() {
-        return Err("MCP server could not start a worker from its installed executable".into());
-    }
-    Ok(executable)
-}
-
-pub fn self_probe(resource: &Path) -> super::Result<()> {
-    if std::fs::read_to_string(resource)? != "resource next to the installed executable" {
-        return Err("MCP server worker did not find its installed resource".into());
-    }
-    Ok(())
 }
 
 #[cfg(unix)]

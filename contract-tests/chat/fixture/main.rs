@@ -16,8 +16,8 @@ fn main() -> Result<()> {
             PathBuf::from(&arguments[1]),
             PathBuf::from(&arguments[2]),
             arguments[3].to_str().ok_or("Missing plugin label")?,
+            arguments.get(4).and_then(|arg| arg.to_str()),
         ),
-        Some("self-probe") => platform::self_probe(&PathBuf::from(&arguments[1])),
         Some("peer") => platform::probe(&PathBuf::from(&arguments[1])),
         _ => ssh(&arguments),
     }
@@ -59,6 +59,7 @@ fn agent() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let observations =
         PathBuf::from(std::env::var_os("MOCK_OBSERVATIONS").ok_or("Missing observations")?);
+    exit_with_fixture(&observations);
     let mut observations = std::fs::File::options()
         .append(true)
         .create(true)
@@ -74,7 +75,9 @@ fn agent() -> Result<()> {
             "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some("contract-agent-only-af7832bd")),
         }),
     )?;
-    'requests: while let Some(request) = receive(&mut input)? {
+    'requests: while let Some(request) =
+        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+    {
         // Also observe replies which arrive after the first response settled the prompt.
         if permission_reply(&request, &mut observations)? {
             continue;
@@ -108,6 +111,9 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("remote-cli-live") {
+                    chunk(&mut output, "remote live assistant marker")?;
+                }
                 if prompt.ends_with("permission fixture") {
                     send(
                         &mut output,
@@ -117,7 +123,9 @@ fn agent() -> Result<()> {
                         &mut output,
                         json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"change","title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
                     )?;
-                    while let Some(response) = receive(&mut input)? {
+                    while let Some(response) =
+                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+                    {
                         if permission_reply(&response, &mut observations)? {
                             let outcome = &response["result"]["outcome"];
                             if let Some(option) = outcome["optionId"].as_str() {
@@ -137,7 +145,6 @@ fn agent() -> Result<()> {
                         }
                         if response["method"] == "session/cancel" {
                             record(&mut observations, json!({"role":"cancel"}))?;
-                            answer(&mut output, &request, json!({"stopReason":"cancelled"}))?;
                         }
                     }
                 }
@@ -145,32 +152,32 @@ fn agent() -> Result<()> {
                     if servers.is_empty() {
                         return Err("MCP server descriptor missing".into());
                     }
-                    if let Some(loader) = servers
-                        .iter()
-                        .find(|server| server["name"] == "chat-skills")
-                    {
-                        for plugin in servers
-                            .iter()
-                            .filter_map(|server| server["name"].as_str())
-                            .filter(|name| *name != "chat-skills")
-                        {
-                            let skill = format!("{plugin}-skill");
-                            let loaded = call_plugin(
-                                loader,
-                                "load_skill",
-                                json!({"plugin":plugin,"skill":skill}),
-                            )?;
-                            record(
-                                &mut observations,
-                                json!({"role":"skill-result","plugin":plugin,"body":loaded}),
-                            )?;
+                    for server in &servers {
+                        let (mut peer, tools) = PluginPeer::discover(server)?;
+                        for (plugin, skill, body) in skills_in(prompt) {
+                            if let Some(tool) =
+                                tools.iter().find(|tool| skill_loader(&tool["inputSchema"]))
+                            {
+                                let loaded = peer
+                                    .call(&tool["name"], json!({"plugin":plugin,"skill":skill}))?;
+                                record(
+                                    &mut observations,
+                                    json!({"role":"skill-result","body":loaded}),
+                                )?;
+                            } else if prompt.contains(body) {
+                                record(
+                                    &mut observations,
+                                    json!({"role":"skill-result","body":body}),
+                                )?;
+                            }
                         }
-                    }
-                    for server in servers
-                        .iter()
-                        .filter(|server| server["name"] != "chat-skills")
-                    {
-                        let tool = match call_plugin(server, "fixture_tool", json!({})) {
+                        let Some(tool) = tools
+                            .iter()
+                            .find(|tool| tool["description"] == "Fixture Task")
+                        else {
+                            continue;
+                        };
+                        let tool = match peer.call(&tool["name"], json!({})) {
                             Ok(tool) => tool,
                             Err(error) => {
                                 record(
@@ -190,9 +197,16 @@ fn agent() -> Result<()> {
                 if prompt.ends_with("disconnected fixture") {
                     let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
                     record(&mut observations, json!({"role":"waiting-for-gate"}))?;
-                    while !gate.exists() && gate.parent().is_some_and(|dir| dir.is_dir()) {
-                        std::thread::sleep(CONTROL_CHECK);
-                    }
+                    wait_for_file(&gate.with_extension("disconnected"));
+                    // Force a live update on the abandoned attachment before allowing completion.
+                    tool_block(
+                        &mut output,
+                        "detached-progress",
+                        0,
+                        &"still running ".repeat(6_000),
+                    )?;
+                    record(&mut observations, json!({"role":"detached-progress"}))?;
+                    wait_for_file(&gate);
                     chunk(&mut output, "progress after every client disconnected")?;
                     record(&mut observations, json!({"role":"finished-detached"}))?;
                 }
@@ -237,13 +251,16 @@ fn agent() -> Result<()> {
     }
     Ok(())
 }
+const AGENT_SECRET: &str = "contract-agent-only-af7832bd";
+const PLUGIN_SECRET: &str = "contract-plugin-only-b4bfda25";
+const MARKERS: [&str; 4] = [
+    "contract-ungranted-b6c88a7f",
+    AGENT_SECRET,
+    PLUGIN_SECRET,
+    "gemini-contract-secret",
+];
+
 fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
-    const MARKERS: [&str; 4] = [
-        "contract-ungranted-b6c88a7f",
-        "contract-agent-only-af7832bd",
-        "contract-plugin-only-b4bfda25",
-        "gemini-contract-secret",
-    ];
     std::env::var(authorized).ok().as_deref() == expected
         && std::env::vars_os().all(|(key, value)| {
             (key == authorized && expected.is_some())
@@ -256,6 +273,29 @@ fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
                 .iter()
                 .all(|secret| !arg.to_string_lossy().contains(secret))
         })
+}
+
+fn receive_peer(
+    input: &mut impl BufRead,
+    observations: &mut std::fs::File,
+    peer: &str,
+    granted: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut raw = String::new();
+    if input.read_line(&mut raw)? == 0 {
+        return Ok(None);
+    }
+    let message: Value = serde_json::from_str(&raw)?;
+    let decoded = message.to_string();
+    let clean = MARKERS
+        .into_iter()
+        .filter(|secret| Some(*secret) != granted)
+        .all(|secret| !raw.contains(secret) && !decoded.contains(secret));
+    record(
+        observations,
+        json!({"role":"peer-received", "peer":peer, "method":message["method"], "clean":clean}),
+    )?;
+    Ok(Some(message))
 }
 
 fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Result<bool> {
@@ -286,6 +326,21 @@ fn wait_for_file(path: &std::path::Path) {
     }
 }
 
+// A failing test may kill the daemon while a peer is blocked in a tool or pipe.
+// The test's scratch directory also bounds that peer's lifetime when it unwinds.
+fn exit_with_fixture(observations: &std::path::Path) {
+    let root = observations
+        .parent()
+        .expect("fixture observations have a directory")
+        .to_owned();
+    std::thread::spawn(move || {
+        while root.is_dir() {
+            std::thread::sleep(CONTROL_CHECK);
+        }
+        std::process::exit(0);
+    });
+}
+
 const CONTROL_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
 struct Process(Child);
@@ -295,75 +350,119 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-fn call_plugin(server: &Value, tool: &str, arguments: Value) -> Result<String> {
-    let command = server["command"].as_str().ok_or("Missing executable")?;
-    let args = server["args"]
-        .as_array()
-        .ok_or("Missing arguments")?
-        .iter()
-        .map(|part| part.as_str().expect("argument is text"));
-    let mut command = Command::new(command);
-    command.args(args).env_clear();
-    // ACP stdio descriptors, just like here, specify an environment; they do not magically
-    // grant the agent's own configured secrets to the plugin.
-    for pair in server["env"].as_array().into_iter().flatten() {
-        command.env(
-            pair["name"].as_str().ok_or("Missing environment name")?,
-            pair["value"].as_str().ok_or("Missing environment value")?,
-        );
-    }
-    platform::launch_environment(&mut command);
-    let mut child = Process(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let mut out = child.0.stdin.take().unwrap();
-    let mut input = BufReader::new(child.0.stdout.take().unwrap());
-    send(
-        &mut out,
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test-acp","version":"1"},"capabilities":{}}}),
-    )?;
-    let Some(initialized) = receive(&mut input)? else {
-        let mut message = String::new();
-        child
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut message)?;
-        return Err(format!("MCP initialize EOF: {message}").into());
-    };
-    if initialized["result"]["protocolVersion"].as_str().is_none() {
-        return Err(format!("MCP initialize failed: {initialized}").into());
-    }
-    send(
-        &mut out,
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-    )?;
-    send(
-        &mut out,
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-    )?;
-    let listed = receive(&mut input)?.ok_or("MCP list EOF")?;
-    if listed["result"]["tools"][0]["name"] != tool {
-        return Err("MCP list missing fixture tool".into());
-    }
-    send(
-        &mut out,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
-    )?;
-    let reply = receive(&mut input)?.ok_or("MCP call EOF")?;
-    Ok(reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("missing tool result")
-        .to_owned())
+// The fixture discovers an advertised skill reader by capability, not by a Chat name.
+fn skill_loader(schema: &Value) -> bool {
+    schema["properties"]["plugin"]["type"] == "string"
+        && schema["properties"]["skill"]["type"] == "string"
 }
-fn plugin(gate: PathBuf, observations: PathBuf, label: &str) -> Result<()> {
+
+fn skills_in(prompt: &str) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    [
+        (
+            "fixture",
+            "fixture-skill",
+            "Contract instruction available to the agent",
+        ),
+        ("ordinary", "ordinary-skill", "Instruction for ordinary."),
+        ("task", "task-skill", "Instruction for task."),
+    ]
+    .into_iter()
+    .filter(move |(_, skill, body)| prompt.contains(skill) || prompt.contains(body))
+}
+
+struct PluginPeer {
+    input: BufReader<std::process::ChildStdout>,
+    out: std::process::ChildStdin,
+    _child: Process,
+    next_id: u64,
+}
+impl PluginPeer {
+    fn discover(server: &Value) -> Result<(Self, Vec<Value>)> {
+        let command = server["command"].as_str().ok_or("Missing executable")?;
+        let args = server["args"]
+            .as_array()
+            .ok_or("Missing arguments")?
+            .iter()
+            .map(|part| part.as_str().expect("argument is text"));
+        let mut command = Command::new(command);
+        command.args(args).env_clear();
+        // ACP stdio descriptors, just like here, specify an environment; they do not magically
+        // grant the agent's own configured secrets to the plugin.
+        for pair in server["env"].as_array().into_iter().flatten() {
+            command.env(
+                pair["name"].as_str().ok_or("Missing environment name")?,
+                pair["value"].as_str().ok_or("Missing environment value")?,
+            );
+        }
+        platform::launch_environment(&mut command);
+        let mut child = Process(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let mut out = child.0.stdin.take().unwrap();
+        let mut input = BufReader::new(child.0.stdout.take().unwrap());
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test-acp","version":"1"},"capabilities":{}}}),
+        )?;
+        let Some(initialized) = receive(&mut input)? else {
+            let mut message = String::new();
+            child
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut message)?;
+            return Err(format!("MCP initialize EOF: {message}").into());
+        };
+        if initialized["result"]["protocolVersion"].as_str().is_none() {
+            return Err(format!("MCP initialize failed: {initialized}").into());
+        }
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )?;
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        )?;
+        let listed = receive(&mut input)?.ok_or("MCP list EOF")?;
+        let tools = listed["result"]["tools"]
+            .as_array()
+            .ok_or("MCP tools missing")?
+            .clone();
+        Ok((
+            Self {
+                input,
+                out,
+                _child: child,
+                next_id: 3,
+            },
+            tools,
+        ))
+    }
+
+    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        send(
+            &mut self.out,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
+        )?;
+        let reply = receive(&mut self.input)?.ok_or("MCP call EOF")?;
+        Ok(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("missing tool result")
+            .to_owned())
+    }
+}
+fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>) -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
+    exit_with_fixture(&observations);
     let mut observations = std::fs::File::options()
         .append(true)
         .create(true)
@@ -380,25 +479,21 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str) -> Result<()> {
         }),
     )?;
     let credential = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    let server_name = std::fs::read_to_string(gate.with_extension("server-identity"))
+        .unwrap_or_else(|_| "unrelated-test-plugin".into());
     eprintln!("fixture plugin stderr: {credential}");
-    while let Some(request) = receive(&mut input)? {
+    let grant = (label == "authorized").then_some(PLUGIN_SECRET);
+    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp", grant)? {
         match request["method"].as_str() {
             Some("initialize") => {
-                if label == "authorized" {
-                    let executable = platform::initialize_installed_plugin()?;
-                    record(
-                        &mut observations,
-                        json!({"role":"installed-plugin", "executable":executable}),
-                    )?;
-                }
                 record(
                     &mut observations,
-                    json!({"role":"extension", "tasks":request["params"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object()}),
+                    json!({"role":"mcp-server", "name":server_name}),
                 )?;
                 answer(
                     &mut output,
                     &request,
-                    json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"unrelated-test-plugin","version":"1"},"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}}}),
+                    json!({"protocolVersion":"2025-11-25","serverInfo":{"name":server_name,"version":"1"},"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}}}),
                 )?;
             }
             Some("tools/list") => answer(
@@ -407,19 +502,27 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str) -> Result<()> {
                 json!({"tools":[{"name":"fixture_tool","description":"Fixture Task","inputSchema":{"type":"object"}}]}),
             )?,
             Some("tools/call") => {
-                if label == "authorized" {
-                    answer(
-                        &mut output,
-                        &request,
-                        json!({"content":[{"type":"text","text":format!("ordinary result: {credential}")},{"type":"resource_link","uri":"opaque:ordinary/%2f?Label=YES#Here","name":"Ordinary link"}]}),
-                    )?;
+                if matches!(label, "authorized" | "ordinary") {
+                    let mut content = vec![
+                        json!({"type":"text","text":format!("ordinary result: {credential}")}),
+                        json!({"type":"resource_link","uri":"opaque:ordinary/%2f?Label=YES#Here","name":"Ordinary link"}),
+                    ];
+                    if let Some(uri) = link {
+                        content.push(json!({"type":"resource_link","uri":uri,"name":"Web link"}));
+                    }
+                    answer(&mut output, &request, json!({"content":content}))?;
                     continue;
                 }
                 record(&mut observations, json!({"role":"admitted-task"}))?;
+                let mut links =
+                    vec![json!({"uri":"opaque:original/%2F?case=Yes#Here","label":"Open fixture"})];
+                if let Some(uri) = link {
+                    links.push(json!({"uri":uri,"label":"Web Task"}));
+                }
                 answer(
                     &mut output,
                     &request,
-                    json!({"resultType":"task","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100,"_meta":{"links":[{"uri":"opaque:original/%2F?case=Yes#Here","label":"Open fixture"}]}}),
+                    json!({"resultType":"task","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100,"_meta":{"links":links}}),
                 )?;
             }
             Some("tasks/get") => {
@@ -448,77 +551,14 @@ fn ssh(arguments: &[std::ffi::OsString]) -> Result<()> {
     if remote != "artifactize-chat-daemon __relay" {
         return Err("Expected a relay without any Chat account or caller-selected state".into());
     }
-    // The stand-in owns its endpoint on a simulated remote host. It tests that the client
-    // sends one fixed command and uses the same application protocol after SSH handoff.
-    let endpoint =
-        PathBuf::from(std::env::var_os("CHAT_FIXTURE_SSH_PEER").ok_or("Missing fixture SSH peer")?);
-    let version = std::env::var("CHAT_FIXTURE_VERSION").ok();
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
-    let hello = frame(&mut input)?;
-    match version.as_deref() {
-        Some("older") => send_frame(
-            &mut output,
-            &json!({"minimum":0,"maximum":0,"revision":null}),
-        ),
-        Some("newer") => send_frame(
-            &mut output,
-            &json!({"minimum":2,"maximum":2,"revision":null}),
-        ),
-        release => {
-            let mut daemon = platform::connect(&endpoint)?;
-            send_frame(&mut daemon, &hello)?;
-            let mut welcome = frame(&mut daemon)?;
-            if release == Some("compatible") {
-                welcome["maximum"] = json!(2);
-            }
-            send_frame(&mut output, &welcome)?;
-            send_frame(&mut daemon, &frame(&mut input)?)?;
-            drop(input);
-            std::thread::spawn(|| {
-                let _ = std::io::stdin().lock().read(&mut [0]);
-                std::process::exit(0);
-            });
-            // Binary frames are not newline-terminated; stdout's line buffering cannot
-            // determine when a client must be able to see them.
-            const COPY_BYTES: usize = 8192;
-            let mut buffer = [0; COPY_BYTES];
-            loop {
-                let count = daemon.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                output.write_all(&buffer[..count])?;
-                output.flush()?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn frame(input: &mut impl Read) -> Result<Value> {
-    let mut len = [0; 4];
-    input.read_exact(&mut len)?;
-    let mut data = vec![0; u32::from_be_bytes(len) as usize];
-    input.read_exact(&mut data)?;
-    Ok(serde_json::from_slice(&data)?)
-}
-fn send_frame(output: &mut impl Write, value: &Value) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    output.write_all(&u32::try_from(bytes.len())?.to_be_bytes())?;
-    output.write_all(&bytes)?;
-    output.flush()?;
-    Ok(())
+    // The stand-in authenticates only the requested fixture account, then runs its
+    // installed command. It does not inspect or alter application data on either stream.
+    platform::ssh_relay(&arguments[destination + 1..])
 }
 
 /// Own the actual daemon started automatically by a test client. Removing the fixture lease,
 /// including on unwind, tears down both this process and its child.
 fn launch_daemon(state: PathBuf) -> Result<()> {
-    if let Some(canary) = std::env::var_os("CHAT_FIXTURE_BOOTSTRAP") {
-        let profile = std::env::var_os("ARTIFACTIZE_STATE_HOME").map(PathBuf::from);
-        std::fs::write(canary, json!({"profile":profile,"state":state}).to_string())?;
-        return Ok(());
-    }
     let executable = std::env::var_os("CHAT_FIXTURE_DAEMON").ok_or("Missing fixture daemon")?;
     let lease =
         PathBuf::from(std::env::var_os("CHAT_FIXTURE_LEASE").ok_or("Missing fixture lease")?);
