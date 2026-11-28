@@ -491,22 +491,6 @@ fn launch_detached(
     Ok(())
 }
 
-/// A program that hands part of its work to the desktop, such as a sign-in that opens the
-/// browser, with its standard streams piped to this process and no console window. It and
-/// what it starts are stopped when the child drops, also when its owner dies where the
-/// system allows; [`Child::release`] lets what it started go on once it has ended.
-pub(crate) async fn spawn_handoff(command: &Command) -> Result<Child, Error> {
-    let mut child = child_command(command)?;
-    child
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    platform::spawn_windowless(child)
-        .await
-        .map_err(Error::Spawn)
-}
-
 /// A desktop handoff whose output a Tool log shows: like [`launch_detached`] it is never
 /// owned, killed or waited on by the review, but its stdout and stderr are pipes, drained
 /// line by line into `run` until the program closes them and exits, whoever still listens.

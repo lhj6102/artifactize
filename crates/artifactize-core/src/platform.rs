@@ -51,7 +51,7 @@ pub use os::stop_requested;
 pub(crate) use os::{
     CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
     hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
-    path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated, spawn_windowless,
+    path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
     transient_file_access,
 };
 
@@ -411,11 +411,6 @@ pub(crate) fn entry_exists(path: &std::path::Path) -> std::io::Result<bool> {
 /// search (execute) permission on every ancestor up to it.
 pub(crate) fn marker_metadata(path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
     path.symlink_metadata()
-}
-
-#[cfg(test)]
-pub(crate) fn successful_outcome() -> ProcessOutcome {
-    ProcessOutcome::from_native(std::process::ExitStatus::default())
 }
 
 #[cfg(test)]

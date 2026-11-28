@@ -528,8 +528,8 @@ impl Conversation {
     /// Every message in order, the review's and its follow-ups', ready to send again. Tool
     /// calls anywhere in the history whose turn stopped before answering get an error result
     /// right after that assistant message, preserving any already-recorded `ToolOutcome` results
-    /// so an interrupted follow-up never
-    /// drops saved tool outcomes or sends unanswered `ToolCall`s to Anthropic/OpenAI.
+    /// so an interrupted follow-up never drops saved tool outcomes or sends unanswered
+    /// `ToolCall`s to Anthropic/OpenAI.
     pub fn history(&self) -> Result<Vec<Message>, String> {
         enum HistoryEntry {
             Message(Message),

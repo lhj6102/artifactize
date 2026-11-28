@@ -9,7 +9,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 pub(crate) use artifactize_foundation::platform::process::{
     Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
-    spawn_run, spawn_watched, spawn_windowless,
+    spawn_run, spawn_watched,
 };
 
 /// Give the heap memory freed so far back to the system. glibc keeps freed memory in its
