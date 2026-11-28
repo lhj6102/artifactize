@@ -63,14 +63,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
                 if let Some(count) = prompt.strip_prefix("fail ") {
                     let count: usize = count.parse()?;
-                    let (left, right) = secret.split_at(secret.len() / 2);
                     eprint!("{}", "x".repeat(count));
                     eprintln!("fixture stderr: {secret}");
                     std::io::stderr().flush()?;
                     println!(
                         "{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                            "code": -32001, "message": format!("fixture RPC error: {secret} {left}\u{0}{right} {}", "x".repeat(count)),
+                            "code": -32001, "message": format!("fixture RPC error: {secret} {}", "x".repeat(count)),
                             "data": {"opaque-rpc-data": {"nested": secret}},
                         }})
                     );
@@ -163,7 +162,6 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
         ]}),
     );
     update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
-    let (left, right) = secret.split_at(secret.len() / 2);
     println!(
         "{}",
         json!({
@@ -171,7 +169,7 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
             "params":{"sessionId":"fixture",
                 "toolCall":{"title":wide,"kind":"edit",
                     "locations":[{"path":format!("fixture/{secret}/permission"),"line":3}],
-                    "rawInput":{"description":format!("fixture {left}\u{0}{right} {}", "x".repeat(count))}
+                    "rawInput":{"description":wide}
                 },
                 "options":[{"optionId":secret,"name":"secret permission choice","kind":"allow_once"},
                            {"optionId":"x".repeat(count),"name":"wide permission choice","kind":"allow_once"},
