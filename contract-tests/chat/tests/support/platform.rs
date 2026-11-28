@@ -349,13 +349,13 @@ pub fn seed_private_file(path: &Path, bytes: &[u8]) {
 }
 
 pub fn seed_private_folder(path: &Path) {
-    let mut options = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        options.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
-    options.create(path).unwrap();
+    #[cfg(windows)]
+    std::fs::create_dir(path).unwrap();
 }
 
 pub struct RuntimeAlias(Option<(PathBuf, PathBuf)>);
@@ -471,8 +471,8 @@ impl ListenerAudit {
 }
 
 #[cfg(unix)]
-pub fn ssh_account_state(root: &Path) -> PathBuf {
-    root.join("remote-home/.local/state/artifactize.chat")
+pub fn ssh_account_state(home: &Path) -> PathBuf {
+    home.join(".local/state/artifactize.chat")
 }
 
 #[cfg(windows)]
@@ -481,6 +481,6 @@ pub fn install_remote_account(_root: &Path, _daemon: &Path) {
 }
 
 #[cfg(windows)]
-pub fn ssh_account_state(root: &Path) -> PathBuf {
-    root.join("remote-home/Chat")
+pub fn ssh_account_state(home: &Path) -> PathBuf {
+    home.join("Chat")
 }

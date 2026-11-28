@@ -657,7 +657,7 @@ impl Connection {
 
     fn received_session(&self, raw: RawSession) -> Result<OpenedSession, Problem> {
         let session = normalize_session(raw);
-        if self.redactor.redact_all(&session.session_id) != session.session_id {
+        if safe_label(&self.redactor, &session.session_id) != session.session_id {
             return Err(Problem::Failed(
                 "ACP returned an unsafe session identifier.".into(),
             ));
@@ -1250,6 +1250,7 @@ impl Connection {
                 WireFrame::Update { .. } => {}
                 WireFrame::PermissionRequest(mut req)
                     if req.session_id == session_id
+                        && safe_label(&self.redactor, &req.session_id) == req.session_id
                         && req.rpc_id.observed_prompt == prompt_request_id
                         && self.signals.active_prompt_id.load(Ordering::SeqCst)
                             == prompt_request_id =>
@@ -1584,7 +1585,8 @@ fn classify_rpc_error(
             ))
         } else {
             Problem::Failed(format!(
-                "{agent_name} rejected ACP {method} (error {code}): {detail}"
+                "{agent_name} rejected ACP {method} (error {code}): {}",
+                safe_label(redactor, &detail)
             ))
         }
     })
@@ -2649,8 +2651,21 @@ pub fn bound_text(text: &str, max_bytes: usize) -> (String, bool) {
 
 /// Keep paths typed through the adapter. They are UI hints, never reopened by the host.
 fn display_path(redactor: &StreamRedactor, path: &Path) -> PathBuf {
-    let safe = safe_label(redactor, &platform::path_text(path));
-    platform::files::path_from_text(&safe).unwrap_or_else(|_| PathBuf::from(safe))
+    let safe = safe_path_text(redactor, path);
+    platform::files::path_from_text(&safe)
+        .ok()
+        .filter(|native| {
+            let text = native.to_string_lossy();
+            redactor.redact_all(&text) == text
+        })
+        .unwrap_or_else(|| PathBuf::from(safe))
+}
+
+fn safe_path_text(redactor: &StreamRedactor, path: &Path) -> String {
+    // Check both forms: converting separators can hide a native credential, or recreate
+    // a credential spelled with portable separators.
+    let native = redactor.redact_all(&path.to_string_lossy());
+    safe_label(redactor, &platform::path_text(Path::new(&native)))
 }
 
 fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
@@ -2738,7 +2753,10 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
                 .map(|entry| PlanStep {
                     content: safe_label(redactor, &entry.content),
                     status: map_plan_status(entry.status.as_deref()),
-                    priority: entry.priority,
+                    priority: entry
+                        .priority
+                        .as_deref()
+                        .map(|text| safe_label(redactor, text)),
                 })
                 .collect(),
         }),
@@ -2786,12 +2804,18 @@ fn format_permission_detail(
             if let Some(path) = fields.path
                 && !path.trim().is_empty()
             {
-                lines.push(("Path", platform::normalize_external_path(&path)));
+                lines.push((
+                    "Path",
+                    platform::normalize_external_path(&redactor.redact_all(&path)),
+                ));
             }
             if let Some(cwd) = fields.cwd
                 && !cwd.trim().is_empty()
             {
-                lines.push(("Directory", platform::normalize_external_path(&cwd)));
+                lines.push((
+                    "Directory",
+                    platform::normalize_external_path(&redactor.redact_all(&cwd)),
+                ));
             }
             if let Some(url) = fields.url
                 && !url.trim().is_empty()
@@ -2815,7 +2839,7 @@ fn format_permission_detail(
         }
         RawPermissionInput::Other(_) => return None,
     };
-    let cleaned = platform::clean_program_text(raw.as_bytes());
+    let cleaned = platform::clean_program_text(redactor.redact_all(&raw).as_bytes());
     let redacted = redactor.redact_all(&cleaned);
     let (bounded, _) = bound_text(&redacted, PERMISSION_DETAIL_BYTES);
     (!bounded.trim().is_empty()).then_some(bounded)
@@ -2842,7 +2866,7 @@ fn normalize_permission(
             .locations
             .iter()
             .map(|loc| {
-                let path = platform::path_text(&loc.path);
+                let path = safe_path_text(redactor, &loc.path);
                 match loc.line {
                     Some(line) => format!("{path}:{line}"),
                     None => path,

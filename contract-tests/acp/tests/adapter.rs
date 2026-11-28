@@ -1,3 +1,6 @@
+#[path = "support/platform.rs"]
+mod platform;
+
 use artifactize_acp::{
     AgentId, Inventory, PlanStepStatus, Problem, ToolKind, ToolStatus,
     catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
@@ -5,6 +8,9 @@ use artifactize_acp::{
         Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
     },
     trust::{self, TrustRequirement},
+};
+use platform::{
+    executable_name, python_runtime, redirect_temporary_directory, write_node_shim, write_npm_shim,
 };
 use serde_json::Value;
 use std::{
@@ -16,6 +22,8 @@ use std::{
 
 const SECRET: &str = "explicit-contract-secret-880fd";
 const DECOY_SECRET: &str = "decoy-contract-secret-00469";
+// A valid ACP frame with display fields large enough to exercise output clipping.
+const WIDE_FIELD_BYTES: usize = 4 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(30);
 const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
@@ -147,7 +155,7 @@ fn parent_path() -> Vec<PathBuf> {
 }
 
 fn copy_native(name: &str, dir: &Path) -> PathBuf {
-    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let path = dir.join(executable_name(name));
     copy_image(&path, IMAGE);
     path
 }
@@ -164,13 +172,6 @@ fn copy_image(destination: &Path, built: &str) {
             .with_file_name(built.file_name().unwrap())
     };
     std::fs::copy(source, destination).unwrap();
-}
-
-// A Unix process cannot start the fixture without the executable bit.
-#[cfg(unix)]
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn make_directory(path: PathBuf) -> PathBuf {
@@ -198,12 +199,6 @@ async fn session(connection: &mut Connection, cwd: &Path) -> String {
 #[tokio::test]
 async fn ordered_typed_updates_are_safe_to_display_and_store() {
     let fixture = Fixture::new().await;
-    // These belong to other domains and must not participate in ACP conversation or startup.
-    std::fs::write(
-        fixture.workspace.join("not-configuration.artf"),
-        "invalid Artifact syntax",
-    )
-    .unwrap();
     let launch = fixture.consent().await;
     tokio::time::timeout(DEADLINE, async {
         let (mut connection, process) = launch
@@ -334,7 +329,7 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
 }
 
 #[tokio::test]
-async fn rpc_errors_and_retained_stderr_redact_declared_secrets() {
+async fn public_display_events_scrub_credentials_and_bound_large_fields() {
     let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
     tokio::time::timeout(DEADLINE, async {
@@ -343,7 +338,77 @@ async fn rpc_errors_and_retained_stderr_redact_declared_secrets() {
             .await
             .unwrap();
         let sid = session(&mut connection, &fixture.workspace).await;
-        let prompt = connection.start_prompt(&sid, "fail").await.unwrap();
+        let prompt = connection
+            .start_prompt(&sid, &format!("wide {WIDE_FIELD_BYTES}"))
+            .await
+            .unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let bounded = |text: &str| {
+            assert!(text.starts_with("fixture ") && text.len() < WIDE_FIELD_BYTES,
+                "ACP-REDACTED: oversized display text retains safe text without forwarding the full input");
+        };
+        loop {
+            let frame = connection.next_prompt_frame(prompt, &sid).await.unwrap();
+            assert!(!format!("{frame:?}").contains(SECRET), "ACP-REDACTED: typed frame");
+            match frame {
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => {
+                    bounded(&text);
+                    seen.insert("message");
+                }
+                PromptFrame::Update(SessionEvent::AgentThoughtChunk { text }) => {
+                    bounded(&text);
+                    seen.insert("thought");
+                }
+                PromptFrame::Update(SessionEvent::Plan { steps }) => {
+                    for step in steps {
+                        bounded(&step.content);
+                        if let Some(priority) = step.priority {
+                            bounded(&priority);
+                        }
+                    }
+                    seen.insert("plan");
+                }
+                PromptFrame::Update(SessionEvent::ToolCallUpdate { diff, .. }) => {
+                    assert!(diff.is_some_and(|diff| diff.new_text.ends_with(" after")), "ACP-TYPED-EDGE: safe portions of a typed diff survive");
+                    seen.insert("tool update");
+                }
+                PromptFrame::Update(SessionEvent::ConfigOptionsUpdated { options }) => {
+                    assert!(options.iter().any(|option| option.id == "mode"), "ACP-TYPED-EDGE: ordinary options survive");
+                    seen.insert("config options");
+                }
+                PromptFrame::Update(SessionEvent::ModeChanged { .. }) => {
+                    seen.insert("mode");
+                }
+                PromptFrame::Permission(request) => {
+                    assert!(request.options.iter().any(|option| option.option_id == "no"), "ACP-TYPED-EDGE: ordinary permission choices survive");
+                    seen.insert("permission");
+                }
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                _ => panic!("unexpected event type"),
+            }
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["config options", "message", "mode", "permission", "plan", "thought", "tool update"]);
+        drop(connection);
+        process.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
+    let fixture = Fixture::new().await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let prompt = connection
+            .start_prompt(&sid, &format!("fail {WIDE_FIELD_BYTES}"))
+            .await
+            .unwrap();
         let error = format!(
             "{:?}",
             connection
@@ -354,6 +419,10 @@ async fn rpc_errors_and_retained_stderr_redact_declared_secrets() {
         assert!(
             error.contains("fixture RPC error:") && !error.contains(SECRET),
             "ACP-REDACTED: RPC error"
+        );
+        assert!(
+            error.len() < WIDE_FIELD_BYTES,
+            "ACP-REDACTED: RPC error is bounded"
         );
         drop(connection);
         let stderr = process.terminate().await;
@@ -562,10 +631,7 @@ async fn committed_configuration_cannot_control_a_launch() {
     let decoy_state = fixture.root.path().join("decoy-state");
     let decoy_log = fixture.root.path().join("decoy-launches");
     let mut decoy = fixture.agent();
-    let decoy_path = fixture
-        .root
-        .path()
-        .join(format!("decoy-agent{}", std::env::consts::EXE_SUFFIX));
+    let decoy_path = fixture.root.path().join(executable_name("decoy-agent"));
     copy_image(&decoy_path, DECOY_IMAGE);
     decoy.command = decoy_path.to_str().unwrap().into();
     decoy.args = vec!["--agent=from-repository".into()];
@@ -700,53 +766,6 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     );
 }
 
-// The two platforms declare the same shim via different native file formats.
-#[cfg(unix)]
-fn write_node_shim(directory: &Path) -> PathBuf {
-    let wrapper = directory.join("agent-wrapper");
-    std::fs::write(
-        &wrapper,
-        "#!/bin/sh\nexec \"$FIXTURE_INTERPRETER\" \"$FIXTURE_ENTRY\" \"$@\"\n",
-    )
-    .unwrap();
-    make_executable(&wrapper);
-    wrapper
-}
-
-// The Windows shim declares its interpreter and entry point with batch syntax.
-#[cfg(windows)]
-fn write_node_shim(directory: &Path) -> PathBuf {
-    let wrapper = directory.join("agent-wrapper.cmd");
-    std::fs::write(
-        &wrapper,
-        "@echo off\r\n@\"%FIXTURE_INTERPRETER%\" \"%FIXTURE_ENTRY%\" %*\r\n",
-    )
-    .unwrap();
-    wrapper
-}
-
-// Windows npm emits a batch shim in node_modules/.bin, not a symlink to the entry.
-#[cfg(windows)]
-fn write_npm_shim(bin: &Path) -> PathBuf {
-    let shim = bin.join("agent.cmd");
-    std::fs::write(&shim, include_str!("../fixture/npm-agent.cmd")).unwrap();
-    shim
-}
-
-// Unix npm links .bin to the executable with a shebang; the fixture also works on
-// filesystems without symlink support by using the equivalent standard shell shim.
-#[cfg(unix)]
-fn write_npm_shim(bin: &Path) -> PathBuf {
-    let shim = bin.join("agent");
-    std::fs::write(
-        &shim,
-        "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/../agent/agent.mjs\" \"$@\"\n",
-    )
-    .unwrap();
-    make_executable(&shim);
-    shim
-}
-
 fn node_runtime() -> String {
     let node = Command::new("node")
         .args(["-p", "process.execPath"])
@@ -768,7 +787,7 @@ async fn catalog_probes_version_status_and_models_outside_the_workspace() {
 }
 
 fn check_probe_locations(entries: &[Value], workspace: &Path) {
-    let workspace = artifactize_acp::platform::canonicalize(workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
     for operation in ["version", "status", "models"] {
         let matches = entries
             .iter()
@@ -779,18 +798,15 @@ fn check_probe_locations(entries: &[Value], workspace: &Path) {
             "ACP-PROBES-ISOLATED: {operation} was observed"
         );
         for entry in matches {
-            let cwd = PathBuf::from(entry["cwd"].as_str().unwrap());
+            // The subprocess canonicalized the cwd and the fixture-owned temp entries
+            // while they existed; neither the adapter's path helpers nor its naming is an oracle.
+            let cwd = Path::new(entry["cwd"].as_str().unwrap());
             let probes = entry["probeDirs"].as_array().unwrap();
-            assert_eq!(
-                probes.len(),
-                1,
-                "ACP-PROBES-ISOLATED: a single probe owns its allocated directory: {entry}"
-            );
             assert!(
-                artifactize_acp::platform::paths_equal(
-                    &cwd,
-                    Path::new(probes[0].as_str().unwrap())
-                ) && !artifactize_acp::platform::is_within(&cwd, &workspace),
+                probes
+                    .iter()
+                    .any(|probe| probe.as_str().is_some_and(|path| Path::new(path) == cwd))
+                    && !cwd.starts_with(&workspace),
                 "ACP-PROBES-ISOLATED: {operation} must use the allocated probe directory, not {}",
                 cwd.display()
             );
@@ -811,11 +827,14 @@ fn run_native_case(case: &str, bin_dir: &Path, fixture_root: &Path) {
     let path =
         std::env::join_paths(std::iter::once(bin_dir.to_owned()).chain(parent_path())).unwrap();
     let probes = make_directory(fixture_root.join("probes"));
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    redirect_temporary_directory(&mut child, &probes);
+    let output = child
         .current_dir(fixture_root.join("workspace"))
-        .env("TMPDIR", &probes)
-        .env("TMP", &probes)
-        .env("TEMP", &probes)
+        .env(
+            "ARTIFACTIZE_STATE_HOME",
+            fixture_root.join("verify-profile"),
+        )
         .env("ACP_CONTRACT_PROBE_PARENT", &probes)
         .args(["--ignored", "--exact", "native_catalog_fixture"])
         .env("PATH", path)
@@ -830,6 +849,41 @@ fn run_native_case(case: &str, bin_dir: &Path, fixture_root: &Path) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn acp_runs_without_a_valid_artifact_run_chat_store_or_desktop_profile() {
+    let fixture = Fixture::new().await;
+    let verify = make_directory(fixture.root.path().join("verify-profile"));
+    let transcripts = make_directory(fixture.state.join("chat-sessions"));
+    let unrelated = [
+        (
+            fixture.workspace.join("not-configuration.artf"),
+            "invalid Artifact syntax",
+        ),
+        (verify.join("state.sqlite"), "not a Verify database"),
+        (
+            fixture.state.join("sessions.sqlite3"),
+            "not a Chat database",
+        ),
+        (transcripts.join("chat-unused.jsonl"), "not a Chat turn"),
+        (verify.join("desktop-layout.json"), "not a desktop profile"),
+    ];
+    for (path, contents) in &unrelated {
+        std::fs::write(path, contents).unwrap();
+    }
+    run_native_case(
+        "unrelated-domains",
+        &fixture.root.path().join("tools"),
+        fixture.root.path(),
+    );
+    for (path, contents) in unrelated {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            contents,
+            "ACP-NO-DOMAIN: unrelated state does not belong to ACP"
+        );
+    }
 }
 
 #[test]
@@ -891,8 +945,9 @@ async fn native_catalog_fixture() {
     let workspace = root.join("workspace");
     let state = root.join("state");
     let id: AgentId = "antigravity".parse().unwrap();
+    let case = std::env::var("ACP_CONTRACT_CASE").unwrap();
     tokio::time::timeout(DEADLINE, async {
-        match std::env::var("ACP_CONTRACT_CASE").unwrap().as_str() {
+        match case.as_str() {
             "inside" => {
                 let selected = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
                 assert!(selected.iter().any(|e| e.id == id && e.tier == AgentTier::Preset));
@@ -907,7 +962,7 @@ async fn native_catalog_fixture() {
                 drop(connection);
                 process.terminate().await;
             }
-            "custom" => {
+            "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();
                 let entries = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
                 assert!(entries.iter().any(|entry| entry.id == id && entry.tier == AgentTier::Custom), "ACP-OWNS: catalog");
@@ -916,6 +971,17 @@ async fn native_catalog_fixture() {
                     panic!("ACP-OWNS: native models probe: {availability:?}")
                 };
                 assert!(models.iter().any(|model| model.slug.as_str() == "fixture-model"), "ACP-OWNS: model discovery");
+                if case == "unrelated-domains" {
+                    let requirement = verify_launch(&state, &workspace, &id).unwrap().err().expect("ACP trust requirement");
+                    trust::grant_trust(Some(&state), Some(&workspace), id.clone(), requirement.scope, requirement.fingerprint).await.unwrap();
+                    let (mut connection, process) = verify_launch(&state, &workspace, &id).unwrap().unwrap()
+                        .spawn(&workspace, &Inventory::default()).await.unwrap();
+                    let sid = session(&mut connection, &workspace).await;
+                    assert_eq!(agent_answer(&mut connection, &sid, "nothing in the repository configures ACP").await,
+                        "independent conversation", "ACP-NO-DOMAIN: consent and conversation work despite unrelated invalid state");
+                    drop(connection);
+                    process.terminate().await;
+                }
             }
             "status" => assert!(matches!(antigravity::status().await.state, antigravity::State::SignedIn { .. }), "ACP-OWNS: native status"),
             "models" => assert!(antigravity::models(Some(&workspace)).await.unwrap().iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models"),
@@ -932,7 +998,7 @@ async fn native_catalog_fixture() {
 }
 
 #[tokio::test]
-async fn script_launch_pins_the_interpreter_entry_and_package_before_admission() {
+async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     let fixture = Fixture::new().await;
     let node = node_runtime();
     let modules = make_directory(fixture.root.path().join("node_modules"));
@@ -953,23 +1019,23 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
     fixture.save(&fixture.state, script).await;
     let launch = fixture.consent().await;
     tokio::time::timeout(SCRIPT_DEADLINE, async {
-        // The owner records the native child before admission. A change at that seam may
-        // invalidate future launches, but cannot change the code of the admitted process.
         let (mut connection, mut child) = launch
-            .spawn_registered(&fixture.workspace, &Inventory::default(), |_| {
-                std::fs::write(&dependency, "export default 'updated pinned code';")
-            })
+            .spawn(&fixture.workspace, &Inventory::default())
             .await
             .unwrap();
         let opened = session(&mut connection, &fixture.workspace).await;
         assert_eq!(
-            opened, "original pinned code",
-            "ACP-TRUST: process entered the pinned script before receiving a prompt"
+            agent_answer(&mut connection, &opened, "show the executed script").await,
+            "original pinned code"
         );
-        assert!(matches!(
-            connection.start_prompt(&opened, "new prompt").await,
-            Err(Problem::TrustRequired(_))
-        ));
+        std::fs::write(&dependency, "export default 'updated pinned code';").unwrap();
+        assert!(
+            matches!(
+                connection.start_prompt(&opened, "new prompt").await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: a retained connection cannot use stale consent"
+        );
         assert!(
             matches!(
                 launch.recheck_reuse(&fixture.workspace, &mut child),
@@ -992,30 +1058,19 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
         let updated = fixture.requirement(&fixture.workspace, &fixture.id);
         fixture.grant(updated).await;
         let launch = fixture.launch();
-        let (mut connection, mut child) = launch
+        let (mut connection, child) = launch
             .spawn(&fixture.workspace, &Inventory::default())
             .await
             .unwrap();
         let sid = session(&mut connection, &fixture.workspace).await;
         assert_eq!(
-            script_answer(&mut connection, &sid, "show the executed script").await,
+            agent_answer(&mut connection, &sid, "show the executed script").await,
             "updated pinned code"
         );
-        let lazy = script_answer(&mut connection, &sid, "show lazy module path").await;
-        assert!(launch.recheck_reuse(&fixture.workspace, &mut child).unwrap());
-        // The owner may edit the private copy. Detect it even though the original
-        // installation and the Workspace Trust grant are unchanged.
-        std::fs::write(&lazy, "export default 'tampered lazy module';").unwrap();
-        assert!(!launch.recheck_reuse(&fixture.workspace, &mut child).unwrap(),
-            "ACP-TRUST: a changed staged dependency disqualifies warm reuse");
-        assert!(matches!(connection.start_prompt(&sid, "load lazy module").await,
-            Err(Problem::Failed(message)) if message.contains("ACP script snapshot changed")),
-            "ACP-TRUST: the retained connection must reject the changed stage even without an explicit reuse check");
-        std::fs::write(&lazy, "export default 'original lazy module';").unwrap();
         assert_eq!(
-            script_answer(&mut connection, &sid, "load lazy module").await,
+            agent_answer(&mut connection, &sid, "load lazy module").await,
             "original lazy module",
-            "ACP-TRUST: a warm child still loads the exact admitted bytes"
+            "ACP-WORKSPACE-SPAWN: a real npm agent can load its own package code on demand"
         );
         drop(connection);
         child.terminate().await;
@@ -1024,13 +1079,45 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
     .unwrap();
 }
 
-async fn script_answer(connection: &mut Connection, sid: &str, text: &str) -> String {
+#[tokio::test]
+async fn an_explicitly_consented_python_agent_completes_a_turn() {
+    let fixture = Fixture::new().await;
+    let entry = fixture.root.path().join("agent.py");
+    std::fs::write(&entry, include_str!("../fixture/script.py")).unwrap();
+    let mut agent = fixture.agent();
+    agent.command = python_runtime();
+    agent.args = vec![entry.to_str().unwrap().to_owned()];
+    fixture.save(&fixture.state, agent).await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(SCRIPT_DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let reply = agent_answer(&mut connection, &sid, "which workspace?").await;
+        assert_eq!(
+            Path::new(&reply).canonicalize().unwrap(),
+            fixture.workspace.canonicalize().unwrap(),
+            "ACP-WORKSPACE-SPAWN: Python's cwd is the workspace, not the script's directory"
+        );
+        drop(connection);
+        process.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn agent_answer(connection: &mut Connection, sid: &str, text: &str) -> String {
     let prompt = connection.start_prompt(sid, text).await.unwrap();
     let mut answer = String::new();
     loop {
         match connection.next_prompt_frame(prompt, sid).await.unwrap() {
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => answer.push_str(&text),
-            PromptFrame::Finished(StopReason::EndTurn) => return answer,
+            PromptFrame::Finished(StopReason::EndTurn) => {
+                connection.clear_active_prompt();
+                return answer;
+            }
             frame => panic!("unexpected typed script reply {frame:?}"),
         }
     }

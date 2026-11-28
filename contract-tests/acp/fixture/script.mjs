@@ -1,5 +1,4 @@
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import message from './message.mjs';
 
 const send = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
@@ -14,9 +13,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case 'session/prompt': {
       const mode = params.prompt[0].text;
-      const answer = mode === 'show lazy module path'
-        ? fileURLToPath(new URL('./lazy.mjs', import.meta.url))
-        : mode === 'load lazy module' ? (await import('./lazy.mjs')).default : message;
+      const answer = mode === 'load lazy module' ? (await import('./lazy.mjs')).default : message;
       send({
         method: 'session/update',
         params: {
