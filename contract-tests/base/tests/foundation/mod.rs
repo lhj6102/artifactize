@@ -65,8 +65,9 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     assert_eq!(launches(), 1);
     assert!(receipts.join(pid.to_string()).is_file());
 
-    // An ordinary launch also avoids the decoy, even under a shared install prefix.
+    // An ordinary launch accepts a shared executable as well as a shared install prefix.
     platform::share(&bin);
+    platform::share_executable(&selected);
     run(async {
         let program = process::resolve_with(Path::new(&program), &cwd, |key| {
             (key == "PATH").then(|| env::join_paths([&bin]).unwrap())

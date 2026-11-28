@@ -53,6 +53,20 @@ pub fn share(path: &Path) {
     assert!(output.status.success(), "icacls: {output:?}");
 }
 
+#[cfg(unix)]
+pub fn share_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Shared with other users, while remaining executable by the test runner.
+    const SHARED_EXECUTABLE: u32 = 0o777;
+    fs::set_permissions(path, fs::Permissions::from_mode(SHARED_EXECUTABLE)).unwrap();
+}
+
+#[cfg(windows)]
+pub fn share_executable(path: &Path) {
+    share(path);
+}
+
 // Unix has group/other mode bits; independent Windows ACL checks are below.
 #[cfg(unix)]
 pub fn assert_owner_only(path: &Path) {

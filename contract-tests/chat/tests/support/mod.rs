@@ -166,6 +166,31 @@ impl Fixture {
             client,
         }
     }
+    pub async fn assert_duplicate_refused(&self) {
+        let _runtime = relocate_runtime(&self.endpoint);
+        let owner = self.daemon.id().unwrap();
+        assert_no_duplicate_endpoint(&self.endpoint, owner).await;
+        let mut duplicate = daemon(&self.state);
+        let audit = ListenerAudit::start(self.root.path());
+        audit.observe_all(&mut duplicate);
+        let log = self.root.path().join("duplicate.log");
+        let mut child = logged(&mut duplicate, &log).spawn().unwrap();
+        let status = match tokio::time::timeout(LIMIT, child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                child.kill().await.unwrap();
+                panic!("CD-SINGLE-OWNER: a second owner must end, not begin serving");
+            }
+        };
+        let output = std::fs::read_to_string(log).unwrap();
+        assert!(
+            !status.success() && !output.contains(LISTENING),
+            "CD-SINGLE-OWNER: the second daemon must fail without announcing an endpoint: {status} {output}"
+        );
+        audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
+        assert_no_duplicate_endpoint(&self.endpoint, owner).await;
+    }
+
     pub async fn restart(&mut self) {
         self.daemon.kill().await.unwrap();
         self.start_again().await;
@@ -627,14 +652,13 @@ pub fn logged<'a>(command: &'a mut Command, log: &Path) -> &'a mut Command {
     command.stdout(file.try_clone().unwrap()).stderr(file)
 }
 
+const LISTENING: &str = "Chat listening on ";
+
 pub async fn await_daemon(log: &Path, child: &mut Child) -> PathBuf {
     let limit = tokio::time::Instant::now() + LIMIT;
     loop {
         let output = std::fs::read_to_string(log).unwrap();
-        if let Some(address) = output
-            .lines()
-            .find_map(|line| line.strip_prefix("Chat listening on "))
-        {
+        if let Some(address) = output.lines().find_map(|line| line.strip_prefix(LISTENING)) {
             return native_path(address);
         }
         if let Some(exit) = child.try_wait().unwrap() {
@@ -776,7 +800,10 @@ pub async fn in_ssh_environment(test: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    listeners.assert_never_listened();
+    for fixture in [&remote, &alternate] {
+        assert_no_network_listener(fixture.daemon.id().unwrap());
+    }
+    listeners.assert_never_listened("CD-SSH: the daemon opened a network listener");
 }
 
 pub fn ssh_cli() -> Command {

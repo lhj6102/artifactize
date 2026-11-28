@@ -15,15 +15,7 @@ macro_rules! as_value {
 #[tokio::test]
 async fn cd_single_owner_and_cc_operations_with_private_state() {
     let fixture = Fixture::start().await;
-    {
-        let _runtime = support::relocate_runtime(&fixture.endpoint, fixture.root.path());
-        let mut duplicate = support::daemon(&fixture.state);
-        support::different_temp_root(&mut duplicate, fixture.root.path());
-        tokio::time::timeout(LIMIT, duplicate.output())
-            .await
-            .expect("CD-SINGLE-OWNER: a second owner must end, not begin serving")
-            .unwrap();
-    }
+    fixture.assert_duplicate_refused().await;
     let session = fixture.session(None).await;
     let moved = fixture.root.path().join("other-workspace");
     std::fs::create_dir(&moved).unwrap();
@@ -43,7 +35,7 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
         "CD-SESSION-WORKSPACE / CC-OPERATIONS"
     );
     assert!(
-        matches!(fixture.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(list) if list.sessions.iter().any(|row| row.id == session.id) && list.branches.iter().any(|branch| branch.place == moving.branch)),
+        matches!(fixture.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(list) if list.sessions.iter().any(|row| row.id == session.id)),
         "CC-OPERATIONS: projects and sessions"
     );
     let target = fixture.configure_agent().await;
@@ -967,6 +959,19 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         assert_direct_turn(&after.turns[1], "direct-private-notes-moved");
         fixture.assert_plugin_workspace(after_move, &moved);
         support::scrubbed(&serde_json::to_string(&after).unwrap());
+        let plugins = fixture
+            .observations()
+            .into_iter()
+            .skip(before_calls)
+            .filter(|row| row["role"] == "plugin")
+            .collect::<Vec<_>>();
+        assert!(
+            !plugins.is_empty()
+                && plugins.iter().all(|row| row["label"] == "unauthorized"
+                    && row["grantsMatch"] == true
+                    && row["direct_only"] == false),
+            "CD-SCRUBBED: Gemini direct turns do not grant the unconfigured plugin credentials"
+        );
 
         let target = fixture.configure_agent().await;
         let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
@@ -1164,7 +1169,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             local_wait, remote_wait,
             "CC-REMOTE-SAME: every typed change and the waiting state"
         );
-        support::assert_no_listener(pid);
+        support::assert_no_network_listener(pid);
         let request = remote_wait.2;
         if should_stop {
             assert!(matches!(

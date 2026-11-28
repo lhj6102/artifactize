@@ -791,7 +791,17 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
             };
             let answer = driver::text(&answer);
             assert_scrubbed(&answer);
-            for visible in [&answer, &caller.deltas, &caller.completions.concat()] {
+            let output = serde_json::to_string(&caller.output).unwrap();
+            assert!(
+                output.contains("before ") && output.contains(" after"),
+                "PRV-WITHHELD: the fixture's response reached the structured output callback"
+            );
+            for visible in [
+                &answer,
+                &caller.deltas,
+                &caller.completions.concat(),
+                &output,
+            ] {
                 for value in [
                     ROUTE_KEY,
                     OPENAI_KEY,
@@ -801,7 +811,7 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
                 ] {
                     assert!(
                         !visible.contains(value),
-                        "managed credential survived delivery"
+                        "PRV-WITHHELD: managed credential survived in an answer or event"
                     );
                 }
             }

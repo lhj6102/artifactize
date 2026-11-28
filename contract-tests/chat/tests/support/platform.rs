@@ -212,7 +212,7 @@ pub async fn other_peer_is_rejected(_address: &Path, _scratch: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn assert_no_listener(pid: u32) {
+pub fn assert_no_network_listener(pid: u32) {
     let descriptors: std::collections::BTreeSet<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
@@ -223,7 +223,14 @@ pub fn assert_no_listener(pid: u32) {
                 .map(str::to_owned)
         })
         .collect();
-    for kind in ["tcp", "tcp6"] {
+    for (kind, stream) in [
+        ("tcp", true),
+        ("tcp6", true),
+        ("udp", false),
+        ("udp6", false),
+        ("udplite", false),
+        ("udplite6", false),
+    ] {
         let table = match std::fs::read_to_string(format!("/proc/{pid}/net/{kind}")) {
             Ok(table) => table,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -232,31 +239,42 @@ pub fn assert_no_listener(pid: u32) {
         assert!(
             !table.lines().skip(1).any(|row| {
                 let fields: Vec<_> = row.split_whitespace().collect();
-                fields.get(3) == Some(&"0A")
+                let listening = if stream {
+                    fields.get(3) == Some(&"0A")
+                } else {
+                    fields
+                        .get(1)
+                        .and_then(|local| local.rsplit_once(':'))
+                        .is_some_and(|(_, port)| port != "0000")
+                };
+                listening
                     && fields
                         .get(9)
                         .is_some_and(|inode| descriptors.contains(*inode))
             }),
-            "CD-SSH: Chat has no network listener"
+            "CD-SSH: Chat has no {kind} network listener"
         );
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn assert_no_listener(pid: u32) {
-    let output = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"])
-        .output()
-        .unwrap();
-    // lsof exits 1 with no matches. Do not treat a diagnostic as a clean result.
-    assert!(
-        output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty(),
-        "CD-SSH: Chat has no network listener"
-    );
+pub fn assert_no_network_listener(pid: u32) {
+    for filters in [&["-iTCP", "-sTCP:LISTEN"][..], &["-iUDP"][..]] {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string()])
+            .args(filters)
+            .output()
+            .unwrap();
+        // lsof exits 1 with no matches. Do not treat a diagnostic as a clean result.
+        assert!(
+            output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty(),
+            "CD-SSH: Chat has no network listener: {output:?}"
+        );
+    }
 }
 
 #[cfg(windows)]
-pub fn assert_no_listener(pid: u32) {
+pub fn assert_no_network_listener(pid: u32) {
     let output = std::process::Command::new("netstat")
         .args(["-a", "-n", "-o"])
         .output()
@@ -266,9 +284,13 @@ pub fn assert_no_listener(pid: u32) {
     assert!(
         !String::from_utf8_lossy(&output.stdout).lines().any(|row| {
             let fields: Vec<_> = row.split_whitespace().collect();
-            fields.first() == Some(&"TCP")
-                && matches!(fields.get(2), Some(&"0.0.0.0:0" | &"[::]:0"))
-                && fields.last() == Some(&pid.as_str())
+            let listening = match fields.first() {
+                Some(&"TCP") => matches!(fields.get(2), Some(&"0.0.0.0:0" | &"[::]:0")),
+                // Windows lists IPv4 and IPv6 UDP endpoints with the same protocol label.
+                Some(&"UDP") => true,
+                _ => false,
+            };
+            listening && fields.last() == Some(&pid.as_str())
         }),
         "CD-SSH: Chat has no network listener"
     );
@@ -383,34 +405,71 @@ pub fn seed_private_folder(path: &Path) {
 pub struct RuntimeAlias(Option<(PathBuf, PathBuf)>);
 impl Drop for RuntimeAlias {
     fn drop(&mut self) {
-        if let Some((original, moved)) = self.0.as_ref() {
-            std::fs::rename(moved, original).expect("restore fixture socket namespace");
+        if let Some((endpoint, moved)) = self.0.as_ref() {
+            // Remove any residue the duplicate created before restoring the real owner's address.
+            retire_endpoint(endpoint);
+            std::fs::rename(moved, endpoint.parent().unwrap())
+                .expect("restore fixture socket namespace");
         }
     }
 }
 
 #[cfg(unix)]
-pub fn relocate_runtime(endpoint: &Path, _scratch: &Path) -> RuntimeAlias {
+pub fn relocate_runtime(endpoint: &Path) -> RuntimeAlias {
     let original = endpoint.parent().unwrap();
     // Move within the same volume even when TMPDIR and the runtime root differ.
     let moved = original.with_extension("contract-moved");
     std::fs::rename(original, &moved).unwrap();
-    RuntimeAlias(Some((original.to_owned(), moved)))
+    RuntimeAlias(Some((endpoint.to_owned(), moved)))
 }
 
 #[cfg(windows)]
-pub fn relocate_runtime(_endpoint: &Path, _scratch: &Path) -> RuntimeAlias {
-    // No filesystem directory for a named pipe; vary the second process's temp root instead.
+pub fn relocate_runtime(_endpoint: &Path) -> RuntimeAlias {
+    // Named pipe addresses do not depend on a runtime directory.
     RuntimeAlias(None)
 }
 
 #[cfg(unix)]
-pub fn different_temp_root(_command: &mut tokio::process::Command, _scratch: &Path) {}
+pub async fn assert_no_duplicate_endpoint(endpoint: &Path, _owner: u32) {
+    assert!(
+        tokio::net::UnixStream::connect(endpoint).await.is_err(),
+        "CD-SINGLE-OWNER: no endpoint answers at the displaced address"
+    );
+}
+
 #[cfg(windows)]
-pub fn different_temp_root(command: &mut tokio::process::Command, scratch: &Path) {
-    let temp = scratch.join("alternate-temp");
-    std::fs::create_dir(&temp).unwrap();
-    command.env("TEMP", &temp).env("TMP", &temp);
+pub async fn assert_no_duplicate_endpoint(endpoint: &Path, owner: u32) {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::ERROR_PIPE_BUSY,
+        Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+        System::Pipes::GetNamedPipeServerProcessId,
+    };
+
+    // The address cannot be displaced on Windows. Inspect the live connection's server PID.
+    let pipe = super::wait_for(|| {
+        match std::fs::File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT)
+            .open(endpoint)
+        {
+            Ok(pipe) => Some(pipe),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => None,
+            Err(error) => panic!("CD-SINGLE-OWNER: connect to the live owner's pipe: {error}"),
+        }
+    })
+    .await;
+    let mut server = 0;
+    // SAFETY: the connected pipe handle is live and `server` is a writable process ID output.
+    assert_ne!(
+        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) },
+        0
+    );
+    assert_eq!(
+        server, owner,
+        "CD-SINGLE-OWNER: only the first daemon answers the pipe"
+    );
 }
 
 pub fn poison_relay_environment(command: &mut tokio::process::Command, root: &Path) {
@@ -483,12 +542,18 @@ impl ListenerAudit {
         _daemon.env("LD_PRELOAD", &self.library);
     }
 
-    pub fn assert_never_listened(&self) {
+    pub fn observe_all(&self, daemon: &mut tokio::process::Command) {
+        self.observe(daemon);
         #[cfg(unix)]
-        assert!(
-            !self.log.exists(),
-            "CD-SSH: the daemon opened an Internet listener, even if it closed before the next snapshot"
-        );
+        daemon.env("CHAT_FIXTURE_AUDIT_LOCAL_LISTENERS", "1");
+    }
+
+    pub fn assert_never_listened(&self, _reason: &str) {
+        #[cfg(unix)]
+        match std::fs::read_to_string(&self.log) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            observation => panic!("{_reason}: {observation:?}"),
+        }
     }
 }
 
