@@ -193,8 +193,6 @@ impl From<String> for SendError {
 pub enum MoveError {
     #[error("Not an available Chat worktree: {0}")]
     Invalid(String),
-    #[error("Stop the running turn first")]
-    Busy,
     #[error("{0}")]
     Failed(String),
 }
@@ -238,6 +236,14 @@ struct Activity {
 /// so historical sessions pointing at `"antigravity"` or `"claude-agent"` always open cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct NextWorkspace {
+    #[serde(with = "crate::platform::path_serde")]
+    pub path: PathBuf,
+    pub repository: repository::Identity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionWire {
     id: SessionId,
     title: String,
@@ -261,6 +267,8 @@ struct SessionWire {
         with = "crate::platform::path_serde::option"
     )]
     moved_from: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_workspace: Option<NextWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_binding: Option<AcpBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -345,6 +353,7 @@ pub struct Session {
     pub updated_at: Timestamp,
     activity: Option<Activity>,
     pub(crate) moved_from: Option<PathBuf>,
+    pub(crate) next_workspace: Option<NextWorkspace>,
     pub(crate) acp_binding: Option<AcpBinding>,
     /// Live ownership of a turn, read separately from the saved session.
     pub running: bool,
@@ -352,7 +361,6 @@ pub struct Session {
     pub waiting_permission: bool,
     /// Live ACP `configOptions` snapshot while a turn is running.
     pub live_config_options: Vec<ConfigOption>,
-    /// Live Verify MCP bridge state while an ACP turn is running.
     /// True when this historical session was saved on a legacy engine (`claude-agent` or legacy
     /// `antigravity`) so the UI and handoff surface the transition explicitly (`C-NO-SILENT-REGRESSION`).
     pub legacy_migration_notice: bool,
@@ -391,6 +399,7 @@ impl From<SessionWire> for Session {
             updated_at: wire.updated_at,
             activity: wire.activity,
             moved_from: wire.moved_from,
+            next_workspace: wire.next_workspace,
             acp_binding: wire.acp_binding,
             running: false,
             waiting_permission: false,
@@ -416,6 +425,7 @@ impl From<Session> for SessionWire {
             updated_at: session.updated_at,
             activity: session.activity,
             moved_from: session.moved_from,
+            next_workspace: session.next_workspace,
             acp_binding: session.acp_binding,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
@@ -487,6 +497,21 @@ impl Session {
                 unseen: false,
             })
         };
+    }
+
+    pub(crate) fn use_workspace(&mut self, workspace: NextWorkspace) -> bool {
+        if self.worktree == workspace.path {
+            return false;
+        }
+        self.moved_from = Some(std::mem::replace(&mut self.worktree, workspace.path));
+        self.repository = Some(workspace.repository);
+        if let Some(binding) = self.acp_binding.as_mut() {
+            binding.generation = binding.generation.saturating_add(1);
+            binding.remote_session_id = None;
+            binding.warm_owner = None;
+        }
+        self.updated_at = crate::broker::now().max(self.updated_at);
+        true
     }
 
     pub(crate) fn settle_from(&mut self, turn: &Self) {
@@ -589,6 +614,9 @@ pub struct Chat {
     active: Arc<ActiveTurns>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
+    pub(crate) changed: Arc<Notify>,
+    pub(crate) plugins_active: tokio_util::task::TaskTracker,
+    pub(crate) shutdown: CancellationToken,
 }
 
 #[derive(Default)]
@@ -651,12 +679,14 @@ impl Chat {
             active: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
+            changed: Arc::new(Notify::new()),
+            plugins_active: tokio_util::task::TaskTracker::new(),
+            shutdown: CancellationToken::new(),
         }
     }
 
     /// Stop accepting work, commit durable Stop in SQLite before cancelling owned turns, wait for
     /// their saved outcomes and ownership release, and drain all warm ACP children.
-    /// Verify Runs already admitted remain independent of Chat.
     pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
         let entries: Vec<(SessionId, ActiveEntry)> = {
             let mut active = self.active.state.lock().expect("Chat active turns lock");
@@ -753,6 +783,15 @@ impl Chat {
     pub async fn reconcile_interrupted(&self) -> Result<Vec<SessionId>, String> {
         let mut changed = Vec::new();
         for (session, owner) in store::chat::active_turns(&self.state, false).await? {
+            let file = path(&self.state, &session.id);
+            if let Some(saved) = Conversation::load(&file)?
+                && saved.sends() > 0
+                && transcript::last_outcome(&saved) == Some(Outcome::Interrupted)
+            {
+                let mut recorder = Recorder::chat(&self.state, &file, &session.id, saved.sends())?;
+                recorder.event(Kind::Answer(Answer::Empty));
+                recorder.check_saved()?;
+            }
             let receipts = Receipts::open(&self.state, &session.worktree).await?;
             let settled = receipts
                 .finish_chat(&session.id, &owner, Some(&session), None)
@@ -899,6 +938,7 @@ impl Chat {
             updated_at: now,
             activity: None,
             moved_from: None,
+            next_workspace: None,
             acp_binding: None,
             running: false,
             waiting_permission: false,
@@ -918,7 +958,7 @@ impl Chat {
         Ok(session)
     }
 
-    /// Discover the live choices used by the Chat branch picker, independently of Verify search.
+    /// Discover the live choices used by the Chat branch picker, from saved sessions and the launch workspace.
     pub async fn branches(&self, launch: Option<&Path>) -> Result<BranchListing, String> {
         let sessions = self.list(None, None).await?;
         let launch = launch.map(Path::to_owned);
@@ -967,7 +1007,7 @@ impl Chat {
         .await
     }
 
-    /// Rebind the saved conversation to a live choice, excluding active turns in any process.
+    /// A live choice takes effect now when idle, or when this session next claims a turn.
     /// Evicts any warm ACP child owned by this process for the moved session.
     pub async fn set_worktree(
         &self,
@@ -997,8 +1037,7 @@ impl Chat {
         let closed = receipts.close().await;
         let (saved, changed) = result
             .and_then(|saved| closed.map(|()| saved))
-            .map_err(MoveError::Failed)?
-            .ok_or(MoveError::Busy)?;
+            .map_err(MoveError::Failed)?;
         if changed && let Some(child) = self.pool.take_any(id) {
             let _ = child.terminate().await;
         }
@@ -1131,7 +1170,7 @@ impl Chat {
         .await
     }
 
-    /// The oldest usable checkout anchors Current when there is no Verify workspace.
+    /// The oldest usable checkout anchors Current when there is no recorded branch projection.
     /// Activity in a newer session must not redirect scans, edits or tools.
     pub async fn current_worktree(&self, branch: &Place) -> Result<Option<PathBuf>, String> {
         let sessions = store::chat::for_branch(&self.state, branch).await?;
@@ -1198,8 +1237,39 @@ impl Chat {
         }
     }
 
+    pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
+        if self
+            .active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .turns
+            .contains_key(id)
+        {
+            return Err("Cannot remove a Chat session during its turn.".into());
+        }
+        let saved = store::chat::load(&self.state, id).await?;
+        let receipts = Receipts::open(&self.state, &saved.worktree).await?;
+        let removed = receipts.remove_chat(id).await;
+        let closed = receipts.close().await;
+        if !removed.and_then(|removed| closed.map(|()| removed))? {
+            return Ok(false);
+        }
+        if let Some(child) = self.pool.take_any(id) {
+            let _ = child.terminate().await;
+        }
+        crate::platform::paths::remove_regular(&path(&self.state, id))
+            .map_err(|error| error.to_string())?;
+        self.changed.notify_waiters();
+        Ok(true)
+    }
+
     /// The model/agent's streamed text, rich ACP blocks, live permissions, and Run cards.
     pub async fn open(&self, id: &SessionId) -> Result<View, String> {
+        self.open_snapshot(id).await.map(|(view, _)| view)
+    }
+
+    pub(crate) async fn open_snapshot(&self, id: &SessionId) -> Result<(View, u64), String> {
         let session = store::chat::load(&self.state, id).await?;
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         let running = session.running;
@@ -1218,14 +1288,18 @@ impl Chat {
             })
         });
         let turns = transcript::turns(conversation.as_ref(), running, &live_permissions);
-        Ok(View {
-            session,
-            running,
-            waiting_permission,
-            turns,
-            live_config_options,
-            handoff_from,
-        })
+        let cursor = conversation.as_ref().map_or(0, Conversation::cursor);
+        Ok((
+            View {
+                session,
+                running,
+                waiting_permission,
+                turns,
+                live_config_options,
+                handoff_from,
+            },
+            cursor,
+        ))
     }
 
     /// Save a Chat target for the next turn without adding a message. An accepted turn keeps
@@ -1445,11 +1519,14 @@ impl Chat {
                 // Validate target and enforce Workspace Trust BEFORE recording Kind::Send into JSONL.
                 let conversation = Conversation::load(&file)?;
                 let send = conversation.as_ref().map(Conversation::sends).unwrap_or(0) + 1;
-                let history = conversation
+                let mut history = conversation
                     .as_ref()
                     .map(Conversation::history)
                     .transpose()?
                     .unwrap_or_default();
+                if let Some(conversation) = &conversation {
+                    history.extend(conversation.late_task_results());
+                }
 
                 let effective_engine_label =
                     resolved_engine_label(&effective_target, &self.state, &session.worktree);
@@ -1571,6 +1648,7 @@ impl Chat {
                         .expect("nonblank prompt contains a title");
                 }
                 let mut recorder = Recorder::chat(&self.state, &file, id, send)?;
+                recorder.observe(self.changed.clone());
                 recorder.event(Kind::Send(Send {
                     text: Some(text.to_owned()),
                     engine: Some(effective_engine_label),
@@ -1626,19 +1704,23 @@ impl Chat {
             mut recorder,
             history,
         } = prepared;
-        let directory = self.state.join("chat-output");
-        let output = crate::workspace::prepare_directory(&directory, &session.worktree)
-            .map_err(|error| agent::error::Failure::from(error.to_string()))
-            .and_then(|directory| {
-                crate::platform::private_tempdir_in("turn-", &directory)
-                    .map_err(|error| agent::error::Failure::from(error.to_string()))
-            });
+        let plugin_turn = crate::plugins::Turn {
+            state: self.state.clone(),
+            workspace: session.worktree.clone(),
+            session: session.id.clone(),
+            send,
+            change: self.changed.clone(),
+            active: self.plugins_active.clone(),
+            shutdown: self.shutdown.clone(),
+        };
+        let plugin_definitions =
+            crate::plugins::load(&self.state).map_err(agent::error::Failure::from);
         let mut settled_acp: Option<(u64, Option<usize>, Option<WarmOwner>)> = None;
         let mut park_reaper = false;
-        let result = match output {
-            Ok(_output) => {
+        let result = match plugin_definitions {
+            Ok(plugin_definitions) => {
                 let inventory = crate::inventory(&self.state);
-                let tools = tools::Tools::new(&session.worktree, &inventory)
+                let tools = tools::Tools::new(&session.worktree, &self.state, &inventory)
                     .guard_checkout(session.repository.as_ref());
                 match engine {
                     ChatEngine::Direct {
@@ -1658,15 +1740,21 @@ impl Chat {
                                 ),
                             }));
                         }
+                        let plugins =
+                            crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions)
+                                .await;
+                        let skills = crate::plugins::instructions(&plugin_definitions, &inventory);
                         let turn = agent::chat_turn(
                             &selection,
                             &self.state,
                             &tools,
+                            (&plugins, &plugin_turn),
                             agent::ChatPrompt::new(
                                 history,
                                 text,
                                 session.moved_from.as_deref(),
                                 &session.worktree,
+                                &skills,
                             ),
                             &mut recorder,
                             &active.cancel,
@@ -1713,6 +1801,8 @@ impl Chat {
                                 binding: acp_binding,
                                 launch: *launch,
                                 state: &self.state,
+                                plugin_turn: &plugin_turn,
+                                plugins: &plugin_definitions,
                                 receipts: &receipts,
                                 owner: &owner,
                                 pool: &self.pool,
@@ -1800,7 +1890,7 @@ impl Chat {
         });
     }
 
-    /// Stop the active turn, even if another app owns it. Accepted Verify Runs are independent.
+    /// Stop the active turn, and settle its pending permissions.
     /// Always commits the SQLite Stop transaction (`stop_requested = true` + permission
     /// cancellation) BEFORE firing the in-memory CancellationToken.
     pub async fn stop(&self, id: &SessionId) -> Result<bool, String> {
@@ -2200,6 +2290,6 @@ impl Drop for Active {
     }
 }
 
-fn path(state: &Path, id: &SessionId) -> PathBuf {
+pub(crate) fn path(state: &Path, id: &SessionId) -> PathBuf {
     state.join("chat-sessions").join(format!("{id}.jsonl"))
 }

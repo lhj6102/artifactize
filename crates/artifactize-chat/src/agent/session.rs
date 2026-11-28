@@ -14,6 +14,7 @@ pub(crate) struct Recorder {
     file: Option<File>,
     send: usize,
     inventory: artifactize_provider::secret::Inventory,
+    observer: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 impl Recorder {
     pub(crate) fn chat(
@@ -25,6 +26,7 @@ impl Recorder {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
         match platform::open_no_follow(std::fs::File::options().read(true).append(true), path) {
             Ok(mut file) => {
+                file.lock().map_err(|error| error.to_string())?;
                 let end = file
                     .seek(SeekFrom::End(0))
                     .map_err(|error| error.to_string())?;
@@ -56,11 +58,13 @@ impl Recorder {
                         }
                     }
                 }
+                file.unlock().map_err(|error| error.to_string())?;
                 Ok(Self {
                     id: id.clone(),
                     file: Some(file),
                     send,
                     inventory: crate::inventory(state),
+                    observer: None,
                 })
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -70,6 +74,7 @@ impl Recorder {
                     file: Some(file),
                     send,
                     inventory: crate::inventory(state),
+                    observer: None,
                 })
             }
             Err(error) => Err(error.to_string()),
@@ -87,7 +92,14 @@ impl Recorder {
     pub fn id(&self) -> &SessionId {
         &self.id
     }
-    pub fn notify(&self) {} // The daemon's change feed observes committed transcript records.
+    pub fn observe(&mut self, observer: std::sync::Arc<tokio::sync::Notify>) {
+        self.observer = Some(observer);
+    }
+    pub fn notify(&self) {
+        if let Some(observer) = &self.observer {
+            observer.notify_waiters();
+        }
+    }
     pub fn event(&mut self, mut kind: Kind) {
         if !self.inventory.is_empty() {
             let mut payload = serde_json::to_value(&kind).expect("Chat events encode as JSON");
@@ -102,6 +114,8 @@ impl Recorder {
             && write_event(file, Some(self.send), kind).is_err()
         {
             self.file = None;
+        } else {
+            self.notify();
         }
     }
     /// One message of `turn`; `repair` marks the prompt that asked for the verdict again.
@@ -141,7 +155,10 @@ fn write_event(file: &mut File, send: Option<usize>, kind: Kind) -> std::io::Res
     };
     let mut line = serde_json::to_vec(&event).expect("session events are JSON");
     line.push(b'\n');
-    file.write_all(&line).and_then(|()| file.flush())
+    file.lock()?;
+    let result = file.write_all(&line).and_then(|()| file.flush());
+    let unlocked = file.unlock();
+    result.and(unlocked)
 }
 
 /// A new owner-only session file in an owner-only session store.
@@ -165,8 +182,40 @@ fn create(path: &Path) -> Result<File, String> {
 
 pub struct Conversation {
     events: Vec<Event>,
+    cursor: u64,
 }
 impl Conversation {
+    pub fn late_task_results(&self) -> Vec<Message> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut ended = BTreeSet::new();
+        let mut results = BTreeMap::new();
+        for event in &self.events {
+            match &event.kind {
+                Kind::Answer(_) => {
+                    ended.insert(event.send);
+                }
+                Kind::Task(task) if ended.contains(&event.send) => {
+                    if let Some(result) = &task.result {
+                        results.insert(&task.id, (&task.tool, result));
+                    }
+                }
+                _ => {}
+            }
+        }
+        results
+            .into_values()
+            .map(|(tool, result)| {
+                Message::assistant(format!(
+                    "The previously detached MCP task for {tool} completed. Tool result: {result}"
+                ))
+            })
+            .collect()
+    }
+
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
     pub fn events(&self) -> &[Event] {
         &self.events
     }
@@ -189,31 +238,12 @@ impl Conversation {
                 crate::platform::path_text(path)
             ));
         }
-        let mut reader = BufReader::new(file);
-        let mut events = Vec::new();
-        for number in 1.. {
-            let mut line = String::new();
-            if reader
-                .read_line(&mut line)
-                .map_err(|error| format!("Cannot read {}: {error}", platform::path_text(path)))?
-                == 0
-            {
-                break;
-            }
-            match Event::parse(line.as_bytes()) {
-                Ok(event) => {
-                    events.push(event);
-                }
-                Err(error) if error.is_eof() && !line.ends_with('\n') => break,
-                Err(error) => {
-                    return Err(format!(
-                        "{} line {number} is not a session event: {error}",
-                        platform::path_text(path)
-                    ));
-                }
-            }
-        }
-        Ok(Some(Self { events }))
+        let frames = read_frames(file, path, 0)?;
+        let cursor = frames.last().map_or(0, |(offset, _)| *offset);
+        Ok(Some(Self {
+            events: frames.into_iter().map(|(_, event)| event).collect(),
+            cursor,
+        }))
     }
 
     pub fn sends(&self) -> usize {
@@ -424,4 +454,39 @@ impl Conversation {
         }
         Ok(normalized)
     }
+}
+
+/// Read only durable, complete JSONL records beyond the replay cursor. A concurrent append or
+/// crash can leave a final partial line; a later read retries from the same committed offset.
+pub(crate) fn after(path: &Path, offset: u64) -> Result<Vec<(u64, Event)>, String> {
+    match platform::open_regular(path) {
+        Ok(file) => read_frames(file, path, offset),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+fn read_frames(mut file: File, path: &Path, mut offset: u64) -> Result<Vec<(u64, Event)>, String> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file);
+    let mut frames = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| error.to_string())?;
+        if read == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        offset += read as u64;
+        let event = Event::parse(&line).map_err(|error| {
+            format!(
+                "{} has an invalid conversation record: {error}",
+                platform::path_text(path)
+            )
+        })?;
+        frames.push((offset, event));
+    }
+    Ok(frames)
 }

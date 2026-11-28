@@ -179,21 +179,54 @@ name = "artifactize-chat"
 version = "0.0.0-dev"
 dependencies = [
  "artifactize-acp",
+ "artifactize-chat-client",
  "artifactize-foundation",
  "artifactize-provider",
  "futures-util",
  "getrandom 0.4.3",
  "globset",
  "rig-core",
+ "rmcp",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rusqlite",
  "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "artifactize-chat-cli"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-chat-client",
+ "artifactize-provider",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "artifactize-chat-client"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -910,6 +943,17 @@ dependencies = [
  "artifactize-provider",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "contract-tests-chat"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-chat-client",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4118,6 +4162,7 @@ version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab5023804cbe0304cbe06197ac16e645a0a0d0ffa2953bf735c15c2fa0213350"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "futures",
  "indexmap 2.14.2",

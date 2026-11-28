@@ -16,8 +16,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .open(path)?;
         writeln!(file, "{observation}")?;
     }
+    if std::env::args().any(|argument| argument == "--login") {
+        println!(
+            "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+        );
+        std::io::stdout().flush()?;
+        let mut code = String::new();
+        std::io::stdin().read_line(&mut code)?;
+        if code.trim() != "contract-native-code" {
+            return Err("fixture received the wrong code".into());
+        }
+        return Ok(());
+    }
     if std::env::args().any(|argument| argument == "--version") {
-        println!("contract-agent 1.2.3");
+        println!("contract-agent 2.0.0");
         return Ok(());
     }
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
@@ -29,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result = match method {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{"logout":{}}}})
             }
             "session/new" => {
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})

@@ -15,6 +15,7 @@ use super::{
     AcpBinding, AgentId, Inventory, Problem, WarmOwner,
     transport::{AgentProcess, Connection, VerifiedAcpLaunch},
 };
+use crate::children::Registration;
 use crate::{platform, types::SessionId};
 
 /// Bound idle warm child lifetime so Windows CWD locks do not outlive inactive sessions (`P-FILES`).
@@ -45,16 +46,19 @@ impl WarmChild {
         launch: &VerifiedAcpLaunch,
         generation: u64,
         worktree: &Path,
-        managed: &Inventory,
+        (managed, state): (&Inventory, &Path),
     ) -> Result<Self, Problem> {
         let cwd_identity = launch.recheck(worktree)?;
-        let (connection, child) = launch.spawn(worktree, managed).await?;
-        let spec = &launch.spec;
-        let executable_sha256 = launch.fingerprint.executable_sha256.clone();
-        let runtime_fingerprint = launch.runtime_fingerprint.clone();
+        let (connection, child) = launch
+            .spawn_registered(worktree, managed, |identity| {
+                Registration::new(state, identity)
+            })
+            .await?;
+        let executable_sha256 = launch.fingerprint().executable_sha256.clone();
+        let runtime_fingerprint = launch.runtime_fingerprint().to_owned();
         Ok(Self {
             session_id,
-            agent_id: spec.id.clone(),
+            agent_id: launch.agent().clone(),
             generation,
             executable_sha256,
             runtime_fingerprint,

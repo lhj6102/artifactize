@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools", "crates/artifactize-foundation", "crates/artifactize-provider", "contract-tests/base", "crates/artifactize-harness", "contract-tests/verify", "crates/artifactize-acp", "crates/artifactize-chat", "contract-tests/acp"]
+members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools", "crates/artifactize-foundation", "crates/artifactize-provider", "contract-tests/base", "crates/artifactize-harness", "contract-tests/verify", "crates/artifactize-acp", "crates/artifactize-chat", "contract-tests/acp", "crates/artifactize-chat-client", "crates/artifactize-chat-cli", "contract-tests/chat"]
 exclude = ["crates/artifactize-desktop/vendor/tauri-plugin-wdio-webdriver"]
 # Plain `cargo build/clippy/test` at the root cover the CLI and its tools. The desktop app
 # needs WebKitGTK and a built frontend, so it builds only when named (`-p artifactize-desktop`)
 # and has its own CI job; the CLI's builds, releases and lockfile versions stay as they were.
-default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp", "crates/artifactize-foundation", "crates/artifactize-provider", "contract-tests/base", "crates/artifactize-harness", "contract-tests/verify", "crates/artifactize-acp", "crates/artifactize-chat", "contract-tests/acp"]
+default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp", "crates/artifactize-foundation", "crates/artifactize-provider", "contract-tests/base", "crates/artifactize-harness", "contract-tests/verify", "crates/artifactize-acp", "crates/artifactize-chat", "contract-tests/acp", "crates/artifactize-chat-client", "crates/artifactize-chat-cli", "contract-tests/chat"]
 
 [workspace.package]
 version = "0.0.0-dev"
@@ -24,6 +24,9 @@ path = "crates/artifactize-acp"
 
 [workspace.dependencies.artifactize-chat]
 path = "crates/artifactize-chat"
+
+[workspace.dependencies.artifactize-chat-client]
+path = "crates/artifactize-chat-client"
 
 [workspace.dependencies.artifactize-core]
 version = "0.0.0-dev"

@@ -18,14 +18,16 @@ const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Tools<'a> {
     root: &'a Path,
+    state: &'a Path,
     checkout: Option<&'a Identity>,
     inventory: &'a Inventory,
 }
 
 impl<'a> Tools<'a> {
-    pub(crate) fn new(root: &'a Path, inventory: &'a Inventory) -> Self {
+    pub(crate) fn new(root: &'a Path, state: &'a Path, inventory: &'a Inventory) -> Self {
         Self {
             root,
+            state,
             inventory,
             checkout: None,
         }
@@ -108,7 +110,7 @@ impl<'a> Tools<'a> {
         options: Command,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        use artifactize_foundation::platform::{executable, process};
+        use artifactize_foundation::platform::executable;
         use tokio::io::{AsyncRead, AsyncReadExt};
         let cwd = target(self.root, &options.cwd)?;
         let directory = executable::open_verified_directory(&cwd).map_err(text_error)?;
@@ -123,17 +125,21 @@ impl<'a> Tools<'a> {
         let mut file = executable::open_verified_executable(&path).map_err(text_error)?;
         let sha256 = executable::hash(&mut file).map_err(text_error)?;
         let args: Vec<_> = options.args.iter().map(Into::into).collect();
-        let mut child = process::spawn_verified(executable::Launch {
-            path: &path,
-            file,
-            sha256: &sha256,
-            cwd: &cwd,
-            directory,
-            environment: &environment,
-            args: &args,
-        })
+        let mut child = crate::children::spawn(
+            self.state,
+            executable::Launch {
+                path: &path,
+                file,
+                sha256: &sha256,
+                cwd: &cwd,
+                directory,
+                environment: &environment,
+                args: &args,
+            },
+        )
         .await
         .map_err(text_error)?;
+        let child = &mut child.child;
         child.stdin().take();
         let stdout = child.stdout().take().expect("verified spawn pipes stdout");
         let stderr = child.stderr().take().expect("verified spawn pipes stderr");

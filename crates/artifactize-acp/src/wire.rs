@@ -37,10 +37,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// JSON-RPC error for agent-to-client methods this host does not implement.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-/// Opaque request handle to return with the corresponding permission answer.
+/// A JSON-RPC id inside the wire parser.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RpcId {
+pub(crate) enum RpcId {
     Number(i64),
     Text(String),
 }
@@ -48,6 +48,24 @@ pub enum RpcId {
 impl std::fmt::Debug for RpcId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RpcId(…)")
+    }
+}
+
+/// Opaque handle for the corresponding permission response. Only its already-scrubbed
+/// diagnostic label can be seen outside the protocol adapter.
+#[derive(Clone)]
+pub struct PermissionId {
+    wire: RpcId,
+    label: String,
+}
+impl PermissionId {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+impl std::fmt::Debug for PermissionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.label.fmt(formatter)
     }
 }
 
@@ -145,7 +163,7 @@ pub enum StopReason {
 /// Typed ACP `session/request_permission` payload parsed at the edge.
 #[derive(Debug, Clone)]
 pub struct IncomingPermission {
-    pub rpc_id: RpcId,
+    pub rpc_id: PermissionId,
     pub session_id: String,
     pub title: String,
     pub tool_kind: ToolKind,
@@ -280,24 +298,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(
-        agent_name: impl Into<String>,
-        auth_hint: impl Into<String>,
-        stdout: ChildStdout,
-        stdin: ChildStdin,
-        hide_always_options: bool,
-        known_secrets: Vec<String>,
-    ) -> Self {
-        Self::with_redactor(
-            agent_name,
-            auth_hint,
-            stdout,
-            stdin,
-            hide_always_options,
-            StreamRedactor::new(known_secrets),
-        )
-    }
-
     pub(crate) fn with_redactor(
         agent_name: impl Into<String>,
         auth_hint: impl Into<String>,
@@ -306,6 +306,8 @@ impl Connection {
         hide_always_options: bool,
         redactor: StreamRedactor,
     ) -> Self {
+        let agent_name = redactor.redact_all(&agent_name.into());
+        let auth_hint = redactor.redact_all(&auth_hint.into());
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let signals = Arc::new(ReaderSignals::default());
@@ -318,8 +320,8 @@ impl Connection {
         ));
         Self {
             id,
-            agent_name: agent_name.into(),
-            auth_hint: auth_hint.into(),
+            agent_name,
+            auth_hint,
             redactor,
             write: stdin,
             frames: rx,
@@ -536,13 +538,17 @@ impl Connection {
             })?;
         if let Some(system) = system_append {
             params["_meta"] = json!({
-                "antigravity": { "systemPrompt": { "append": system } },
-                "systemPrompt": { "append": system }
+                "antigravity": { "systemPrompt": { "append": self.redactor.redact_all(system) } },
+                "systemPrompt": { "append": self.redactor.redact_all(system) }
             });
         }
         let raw: RawSession = self
             .request_with_timeout("session/new", params, SESSION_OPEN_TIMEOUT)
             .await?;
+        self.received_session(raw)
+    }
+
+    fn received_session(&self, raw: RawSession) -> Result<OpenedSession, Problem> {
         let session = normalize_session(raw);
         if self.redactor.redact_all(&session.session_id) != session.session_id {
             return Err(Problem::Failed(
@@ -607,14 +613,14 @@ impl Connection {
                                     self.agent_name
                                 ))
                             })?;
-                        return Ok(normalize_session(RawSession {
+                        return self.received_session(RawSession {
                             session_id: raw
                                 .session_id
                                 .unwrap_or_else(|| remote_session_id.to_owned()),
                             config_options: raw.config_options,
                             models: raw.models,
                             modes: raw.modes,
-                        }));
+                        });
                     }
                     WireFrame::Error {
                         id,
@@ -670,7 +676,10 @@ impl Connection {
                 CONFIG_TIMEOUT,
             )
             .await?;
-        Ok(normalize_config_options(updated.config_options))
+        Ok(super::transport::redact_options(
+            &normalize_config_options(updated.config_options),
+            &self.redactor,
+        ))
     }
 
     pub async fn set_legacy_model(
@@ -685,7 +694,7 @@ impl Connection {
                 CONFIG_TIMEOUT,
             )
             .await?;
-        Ok(extract_confirmed_legacy_model(&result))
+        Ok(extract_confirmed_legacy_model(&result).map(|model| safe_label(&self.redactor, &model)))
     }
 
     pub async fn set_legacy_mode(
@@ -728,7 +737,9 @@ impl Connection {
                         _ => {}
                     },
                     WireFrame::Response { id, result } if id == request_id => {
-                        return Ok(extract_confirmed_legacy_mode(&result).or(observed_mode));
+                        return Ok(extract_confirmed_legacy_mode(&result)
+                            .or(observed_mode)
+                            .map(|mode| safe_label(&self.redactor, &mode)));
                     }
                     WireFrame::Error {
                         id,
@@ -1158,16 +1169,17 @@ impl Connection {
     /// Send ACP `session/request_permission` `selected` outcome on the wire.
     pub async fn send_permission_selected(
         &mut self,
-        rpc_id: RpcId,
+        rpc_id: PermissionId,
         option_id: &str,
     ) -> Result<(), Problem> {
-        self.send_json(&permission_selected_reply(rpc_id, option_id))
+        self.send_json(&permission_selected_reply(rpc_id.wire, option_id))
             .await
     }
 
     /// Send ACP `session/request_permission` `cancelled` outcome per ACP v1 spec.
-    pub async fn send_permission_cancelled(&mut self, rpc_id: RpcId) -> Result<(), Problem> {
-        self.send_json(&permission_cancelled_reply(rpc_id)).await
+    pub async fn send_permission_cancelled(&mut self, rpc_id: PermissionId) -> Result<(), Problem> {
+        self.send_json(&permission_cancelled_reply(rpc_id.wire))
+            .await
     }
 
     /// Send `session/cancel` notification with bounded write timeout.
@@ -1696,8 +1708,12 @@ pub(crate) fn parse_wire_frame(
     hide_always_options: bool,
     redactor: &StreamRedactor,
 ) -> Result<Option<WireFrame>, String> {
-    let incoming: RawIncoming = serde_json::from_slice(bytes)
-        .map_err(|error| format!("ACP agent wrote an invalid JSON-RPC message: {error}."))?;
+    let incoming: RawIncoming = serde_json::from_slice(bytes).map_err(|error| {
+        safe_label(
+            redactor,
+            &format!("ACP agent wrote an invalid JSON-RPC message: {error}."),
+        )
+    })?;
     match incoming {
         RawIncoming::ServerRequest { id, method, params } => {
             if method == "session/request_permission" {
@@ -2670,8 +2686,15 @@ fn normalize_permission(
             })
         })
         .collect();
+    let label = match &rpc_id {
+        RpcId::Number(id) => id.to_string(),
+        RpcId::Text(id) => safe_label(redactor, id),
+    };
     IncomingPermission {
-        rpc_id,
+        rpc_id: PermissionId {
+            wire: rpc_id,
+            label,
+        },
         session_id: raw.session_id,
         title: safe_label(redactor, &title),
         tool_kind,

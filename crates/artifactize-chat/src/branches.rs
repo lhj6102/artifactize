@@ -80,7 +80,7 @@ impl Project {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub project: String,
     pub project_key: Option<Project>,
@@ -97,9 +97,12 @@ impl Label {
                 |name| name.to_string_lossy().into_owned(),
             )
         };
-        let project_name = match &identity.worktree_path {
-            Some(root) => name(root),
-            None => name(workspace),
+        let project_name = match &project {
+            Project::Git(common) if common.file_name().is_some_and(|entry| entry == ".git") => {
+                name(common.parent().unwrap_or(common))
+            }
+            Project::Git(common) => name(common),
+            Project::Folder(path) => name(path),
         };
         let branch = match place {
             Place::Git {
