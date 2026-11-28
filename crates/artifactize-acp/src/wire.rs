@@ -298,24 +298,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(
-        agent_name: impl Into<String>,
-        auth_hint: impl Into<String>,
-        stdout: ChildStdout,
-        stdin: ChildStdin,
-        hide_always_options: bool,
-        known_secrets: Vec<String>,
-    ) -> Self {
-        Self::with_redactor(
-            agent_name,
-            auth_hint,
-            stdout,
-            stdin,
-            hide_always_options,
-            StreamRedactor::new(known_secrets),
-        )
-    }
-
     pub(crate) fn with_redactor(
         agent_name: impl Into<String>,
         auth_hint: impl Into<String>,
@@ -324,6 +306,8 @@ impl Connection {
         hide_always_options: bool,
         redactor: StreamRedactor,
     ) -> Self {
+        let agent_name = redactor.redact_all(&agent_name.into());
+        let auth_hint = redactor.redact_all(&auth_hint.into());
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let signals = Arc::new(ReaderSignals::default());
@@ -336,8 +320,8 @@ impl Connection {
         ));
         Self {
             id,
-            agent_name: agent_name.into(),
-            auth_hint: auth_hint.into(),
+            agent_name,
+            auth_hint,
             redactor,
             write: stdin,
             frames: rx,
@@ -554,13 +538,17 @@ impl Connection {
             })?;
         if let Some(system) = system_append {
             params["_meta"] = json!({
-                "antigravity": { "systemPrompt": { "append": system } },
-                "systemPrompt": { "append": system }
+                "antigravity": { "systemPrompt": { "append": self.redactor.redact_all(system) } },
+                "systemPrompt": { "append": self.redactor.redact_all(system) }
             });
         }
         let raw: RawSession = self
             .request_with_timeout("session/new", params, SESSION_OPEN_TIMEOUT)
             .await?;
+        self.received_session(raw)
+    }
+
+    fn received_session(&self, raw: RawSession) -> Result<OpenedSession, Problem> {
         let session = normalize_session(raw);
         if self.redactor.redact_all(&session.session_id) != session.session_id {
             return Err(Problem::Failed(
@@ -625,14 +613,14 @@ impl Connection {
                                     self.agent_name
                                 ))
                             })?;
-                        return Ok(normalize_session(RawSession {
+                        return self.received_session(RawSession {
                             session_id: raw
                                 .session_id
                                 .unwrap_or_else(|| remote_session_id.to_owned()),
                             config_options: raw.config_options,
                             models: raw.models,
                             modes: raw.modes,
-                        }));
+                        });
                     }
                     WireFrame::Error {
                         id,
@@ -688,7 +676,10 @@ impl Connection {
                 CONFIG_TIMEOUT,
             )
             .await?;
-        Ok(normalize_config_options(updated.config_options))
+        Ok(super::transport::redact_options(
+            &normalize_config_options(updated.config_options),
+            &self.redactor,
+        ))
     }
 
     pub async fn set_legacy_model(
@@ -703,7 +694,7 @@ impl Connection {
                 CONFIG_TIMEOUT,
             )
             .await?;
-        Ok(extract_confirmed_legacy_model(&result))
+        Ok(extract_confirmed_legacy_model(&result).map(|model| safe_label(&self.redactor, &model)))
     }
 
     pub async fn set_legacy_mode(
@@ -746,7 +737,9 @@ impl Connection {
                         _ => {}
                     },
                     WireFrame::Response { id, result } if id == request_id => {
-                        return Ok(extract_confirmed_legacy_mode(&result).or(observed_mode));
+                        return Ok(extract_confirmed_legacy_mode(&result)
+                            .or(observed_mode)
+                            .map(|mode| safe_label(&self.redactor, &mode)));
                     }
                     WireFrame::Error {
                         id,

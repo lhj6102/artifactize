@@ -49,7 +49,8 @@ pub async fn serve(state: PathBuf) -> Result<(), String> {
             return Err("Chat state cannot be placed inside a repository.".into());
         }
     }
-    let _owner = ipc::take_owner(&state).map_err(string)?;
+    let endpoint = ipc::Endpoint::for_state(&state).map_err(string)?;
+    let owner = endpoint.take_owner(&state).map_err(string)?;
     crate::children::recover(&state).map_err(string)?;
     let chat = Chat::at(state.clone());
     chat.reconcile_interrupted().await?;
@@ -58,9 +59,7 @@ pub async fn serve(state: PathBuf) -> Result<(), String> {
         login: Mutex::default(),
         shutdown: CancellationToken::new(),
     });
-    let mut listener = ipc::Endpoint::for_state(&state)
-        .and_then(|endpoint| endpoint.listen())
-        .map_err(string)?;
+    let mut listener = endpoint.listen(&owner).map_err(string)?;
     crate::plugins::recover(&daemon.chat).map_err(string)?;
     let mut clients = JoinSet::new();
     let stop = tokio::signal::ctrl_c();

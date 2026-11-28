@@ -466,3 +466,31 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         "CD-PERMISSION-ONCE: stopping invalidates all outstanding permissions"
     );
 }
+
+#[tokio::test]
+async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn() {
+    tokio::time::timeout(LIMIT, async {
+        let fixture = Fixture::start().await;
+        let target = fixture.configure_agent().await;
+        let next_workspace = fixture.root.path().join("queued-workspace");
+        std::fs::create_dir(&next_workspace).unwrap();
+        let artifactize_chat_client::Target::Acp { agent, .. } = &target else { unreachable!() };
+        fixture.allow(agent, &next_workspace).await;
+        let session = fixture.session(Some(target)).await;
+        let mut attachment = fixture.client.attach(session.id.clone()).await.unwrap();
+        next(&mut attachment).await;
+        fixture.post(&session.id, "permission fixture").await;
+        let permission = observed(&mut attachment, |change| matches!(changed_block(change), Some(Block::Permission { .. }))).await;
+        let Some(Block::Permission { permission_id, .. }) = changed_block(&permission) else { unreachable!() };
+        let replied = fixture.client.call(Request::Move { id: session.id.clone(), workspace: next_workspace.clone() }).await.unwrap();
+        assert!(matches!(replied, Reply::Session(active) if active.running && active.worktree == session.worktree), "CD-SESSION-WORKSPACE: pending move does not rebind the running turn");
+        let choice = fixture.client.call(Request::Permission { id: session.id.clone(), request: permission_id.clone(), choice: "yes".into() }).await.unwrap();
+        assert!(matches!(choice, Reply::Flag(true)), "CC-OPERATIONS: active workspace permission remains answerable after the move");
+        observed(&mut attachment, |change| matches!(change, Follow::Change { item: Item::TurnEnded { state: TurnState::Completed }, .. })).await;
+        observed(&mut attachment, |change| matches!(change, Follow::State { session, .. } if !session.running)).await;
+        fixture.post(&session.id, "Continue in new workspace.").await;
+        observed(&mut attachment, |change| matches!(change, Follow::Change { item: Item::TurnEnded { state: TurnState::Completed }, .. })).await;
+        let observed: Vec<_> = fixture.observations().into_iter().filter(|row| row["role"] == "prompt").map(|row| std::fs::canonicalize(row["cwd"].as_str().unwrap()).unwrap()).collect();
+        assert_eq!(observed, [std::fs::canonicalize(&fixture.worktree).unwrap(), std::fs::canonicalize(next_workspace).unwrap()], "CD-SESSION-WORKSPACE: agent working directory changes exactly once, on the next prompt");
+    }).await.unwrap();
+}

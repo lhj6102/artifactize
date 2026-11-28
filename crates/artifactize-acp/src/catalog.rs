@@ -432,6 +432,14 @@ impl AgentSpec {
         env
     }
 
+    fn probe_env(&self, inventory: &crate::Inventory) -> BTreeMap<OsString, OsString> {
+        let mut env = self.build_env(true);
+        env.retain(|key, value| {
+            !inventory.contains(&value.to_string_lossy()) || self.explicit_env(key)
+        });
+        env
+    }
+
     pub(crate) fn explicit_env(&self, key: &std::ffi::OsStr) -> bool {
         key.to_str().is_some_and(|key| {
             self.extra_env.contains_key(key) || self.secret_env.contains_key(key)
@@ -779,6 +787,7 @@ struct ProbeCacheKey {
     agent_id: AgentId,
     resolved_executable: PathBuf,
     args_hash: String,
+    environment: String,
     mtime_secs: Option<u64>,
     auth_generation: u64,
 }
@@ -817,7 +826,7 @@ pub async fn probe_agent(
             };
         }
     };
-    probe_spec(&spec, repo, force_refresh).await
+    probe(&spec, repo, force_refresh, &inventory(state)).await
 }
 
 /// Probe `spec` as `probe_agent` does. With a `worktree`, a built-in preset whose executable
@@ -827,6 +836,25 @@ pub async fn probe_spec(
     worktree: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
+    probe(spec, worktree, force_refresh, &inventory(None)).await
+}
+
+fn inventory(state: Option<&Path>) -> crate::Inventory {
+    let parent = state.and_then(|state| {
+        let name = state.file_name()?.to_str()?.strip_suffix(".chat")?;
+        Some(state.with_file_name(name))
+    });
+    let location = platform::credentials(parent.as_deref().or(state));
+    crate::Inventory::read(location.as_ref(), location.as_ref())
+}
+
+async fn probe(
+    spec: &AgentSpec,
+    worktree: Option<&Path>,
+    force_refresh: bool,
+    inventory: &crate::Inventory,
+) -> AgentAvailability {
+    let redactor = inventory.stream_with(spec.known_secrets());
     let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-probe-", worktree) {
         Ok(dir) => dir,
         Err(error) => {
@@ -843,7 +871,8 @@ pub async fn probe_spec(
             return AgentAvailability::Failed {
                 executable: None,
                 version: None,
-                error: format!("Invalid ACP command {:?}: {error}.", spec.program),
+                error: redactor
+                    .redact_all(&format!("Invalid ACP command {:?}: {error}.", spec.program)),
             };
         }
     };
@@ -881,6 +910,7 @@ pub async fn probe_spec(
         agent_id: spec.id.clone(),
         resolved_executable: resolved.clone(),
         args_hash: trust::hash_args(&spec.args),
+        environment: spec.environment_digest(),
         mtime_secs,
         auth_generation: auth_generation(),
     };
@@ -889,10 +919,10 @@ pub async fn probe_spec(
         && let Some(entry) = cache.get(&cache_key)
         && entry.recorded_at.elapsed() < PROBE_CACHE_TTL
     {
-        return entry.availability.clone();
+        return scrub_availability(entry.availability.clone(), inventory);
     }
 
-    let availability = run_live_probe(spec, &resolved, worktree).await;
+    let availability = run_live_probe(spec, &resolved, worktree, inventory).await;
     drop(probe_dir);
     if let Ok(mut cache) = probe_cache().lock() {
         cache.insert(
@@ -903,7 +933,17 @@ pub async fn probe_spec(
             },
         );
     }
-    availability
+    scrub_availability(availability, inventory)
+}
+
+fn scrub_availability(value: AgentAvailability, inventory: &crate::Inventory) -> AgentAvailability {
+    let mut value = serde_json::to_value(value).expect("ACP availability serializes");
+    inventory.scrub_json(&mut value);
+    serde_json::from_value(value).unwrap_or_else(|_| AgentAvailability::Failed {
+        executable: None,
+        version: None,
+        error: "The agent status contained unsafe text.".into(),
+    })
 }
 
 /// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
@@ -933,15 +973,14 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
     let stdin = child.stdin().take().expect("logout stdin piped");
     let mut stderr = child.stderr().take().expect("logout stderr piped");
     let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
-    let known_secrets = spec.known_secrets();
-    let redactor = super::redactor::StreamRedactor::new(known_secrets.clone());
-    let mut conn = Connection::new(
+    let redactor = inventory(None).stream_with(spec.known_secrets());
+    let mut conn = Connection::with_redactor(
         &spec.name,
         &spec.install_hint,
         stdout,
         stdin,
         false,
-        known_secrets,
+        redactor.clone(),
     );
     let result = tokio::time::timeout(PROBE_TIMEOUT, conn.logout())
         .await
@@ -981,7 +1020,9 @@ async fn run_live_probe(
     spec: &AgentSpec,
     executable: &Path,
     worktree: Option<&Path>,
+    inventory: &crate::Inventory,
 ) -> AgentAvailability {
+    let redactor = inventory.stream_with(spec.known_secrets());
     let cancel = CancellationToken::new();
     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
 
@@ -995,8 +1036,15 @@ async fn run_live_probe(
             };
         }
     };
-    let detected_version =
-        probe_version(spec, executable, version_dir.path(), deadline, &cancel).await;
+    let detected_version = probe_version(
+        spec,
+        executable,
+        version_dir.path(),
+        deadline,
+        &cancel,
+        inventory,
+    )
+    .await;
     drop(version_dir);
     if let Some(minimum) = &spec.minimum_version {
         match &detected_version {
@@ -1046,7 +1094,7 @@ async fn run_live_probe(
         program: executable.as_os_str().to_owned(),
         args,
         cwd: probe_dir.path().to_path_buf(),
-        env: spec.build_env(true),
+        env: spec.probe_env(inventory),
         timeout: PROBE_TIMEOUT,
     };
     let process_cancel = CancellationToken::new();
@@ -1064,13 +1112,13 @@ async fn run_live_probe(
     let stdin = child.stdin().take().expect("probe stdin piped");
     let mut stderr = child.stderr().take().expect("probe stderr piped");
     let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
-    let mut conn = Connection::new(
+    let mut conn = Connection::with_redactor(
         &spec.name,
         &spec.install_hint,
         stdout,
         stdin,
         spec.hide_always_options,
-        spec.known_secrets(),
+        redactor.clone(),
     );
     let result = tokio::time::timeout(PROBE_TIMEOUT, conn.inspect_models(probe_dir.path()))
         .await
@@ -1090,7 +1138,6 @@ async fn run_live_probe(
     match result {
         // What the agent advertised reaches Settings and a session's default target: redacted.
         Ok((models, config_options)) => {
-            let redactor = super::redactor::StreamRedactor::new(spec.known_secrets());
             AgentAvailability::Ready {
                 executable: executable.to_path_buf(),
                 version: version_str,
@@ -1138,7 +1185,8 @@ async fn run_live_probe(
                 other => AgentAvailability::Failed {
                     executable: Some(executable.to_path_buf()),
                     version: version_str,
-                    error: artifactize_provider::llm::Failure::from(other).message,
+                    error: redactor
+                        .redact_all(&artifactize_provider::llm::Failure::from(other).message),
                 },
             }
         }
@@ -1171,6 +1219,7 @@ async fn probe_version(
     probe_dir: &Path,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
+    inventory: &crate::Inventory,
 ) -> Option<semver::Version> {
     if spec.version_args.is_empty() {
         return None;
@@ -1179,7 +1228,7 @@ async fn probe_version(
         program: executable.as_os_str().to_owned(),
         args: spec.version_args.iter().map(OsString::from).collect(),
         cwd: probe_dir.to_path_buf(),
-        env: spec.build_env(true),
+        env: spec.probe_env(inventory),
         timeout: deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(INITIALIZE_TIMEOUT),

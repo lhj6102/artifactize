@@ -25,7 +25,18 @@ pub use files::path_text;
 
 /// Endpoint identity is derived from the canonical state directory and the OS principal.
 /// The transport authenticates the principal, not knowledge of this digest.
-pub struct Endpoint(PathBuf);
+pub struct Endpoint {
+    address: PathBuf,
+    lease: PathBuf,
+}
+/// Pins the namespace owner even if the separate conversation directory is absent or replaced.
+pub struct Owner(std::fs::File);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Endpoint {
     pub fn for_state(state: &Path) -> io::Result<Self> {
         let state = paths::canonical_target(state)?;
@@ -41,16 +52,30 @@ impl Endpoint {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let directory = native::directory(&identity, &user)?;
-        Ok(Self(native::address(&directory, &identity)))
+        Ok(Self {
+            address: native::address(&directory, &identity),
+            lease: directory.join("owner.lock"),
+        })
     }
 
     /// Only the recorded state owner may bind. Keep the supplied lock open until after the
     /// listener drops so stale-endpoint retirement cannot race two owners.
-    pub fn listen(&self) -> io::Result<Listener> {
-        native::listen(&self.0).map(Listener)
+    pub fn listen(&self, _owner: &Owner) -> io::Result<Listener> {
+        native::listen(&self.address).map(Listener)
+    }
+    pub fn take_owner(&self, state: &Path) -> io::Result<Owner> {
+        let owner = Owner(lock_owner(&self.lease)?);
+        private::create_private_dir_all(state)?;
+        if !private::is_private_dir(state)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Chat state must be owner-only",
+            ));
+        }
+        Ok(owner)
     }
     pub async fn connect(&self) -> io::Result<Stream> {
-        native::connect(&self.0)
+        native::connect(&self.address)
             .await
             .map(|stream| Box::new(stream) as Stream)
     }
@@ -134,21 +159,14 @@ fn native_profile(path: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         })
 }
 
-pub fn take_owner(state: &Path) -> io::Result<std::fs::File> {
-    private::create_private_dir_all(state)?;
-    if !private::is_private_dir(state)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Chat state must be owner-only",
-        ));
-    }
+fn lock_owner(path: &Path) -> io::Result<std::fs::File> {
     let file = files::open_no_follow(
         private::private_options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false),
-        &state.join("owner.lock"),
+        path,
     )?;
     if !private::is_private_file(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());

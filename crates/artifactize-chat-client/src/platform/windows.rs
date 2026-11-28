@@ -12,7 +12,7 @@ use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, READ_CONTROL, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
@@ -93,7 +93,14 @@ pub async fn connect(address: &Path) -> io::Result<Stream> {
     let file = File::options()
         .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL)
         .custom_flags(FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT)
-        .open(address)?;
+        .open(address)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+                io::ErrorKind::WouldBlock.into()
+            } else {
+                error
+            }
+        })?;
     if !platform::is_owner_only(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }

@@ -13,7 +13,7 @@ use crate::{
         transport::MAX_PENDING_PERMISSIONS,
     },
     branches::Place,
-    chat::{ChatTarget, Session, SessionView, ToolKind},
+    chat::{ChatTarget, NextWorkspace, Session, SessionView, ToolKind},
     process::{self, ChildIdentity},
     repository,
     types::{SessionId, Timestamp},
@@ -504,6 +504,7 @@ impl Receipts {
                 };
                 session.target = Some(target.clone());
                 session.view = current.view;
+                session.next_workspace = current.next_workspace;
                 session.acp_binding = acp_binding.clone();
                 session.moved_from = None;
                 save(&transaction, &session)?;
@@ -604,30 +605,27 @@ impl Receipts {
         id: &SessionId,
         worktree: PathBuf,
         repository: repository::Identity,
-    ) -> Result<Option<(Session, bool)>, String> {
+    ) -> Result<(Session, bool), String> {
         let state = state.to_owned();
         let id = id.clone();
         self.connection
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mut session = load_session(&transaction, &state, &id)?;
-                if session.running {
-                    return Ok::<_, Error>(None);
-                }
-                let changed = session.worktree != worktree;
-                if changed {
-                    session.moved_from = Some(std::mem::replace(&mut session.worktree, worktree));
-                    session.repository = Some(repository);
-                    if let Some(binding) = session.acp_binding.as_mut() {
-                        binding.generation = binding.generation.saturating_add(1);
-                        binding.remote_session_id = None;
-                        binding.warm_owner = None;
-                    }
-                    session.updated_at = crate::broker::now().max(session.updated_at);
-                    save(&transaction, &session)?;
-                }
+                let next = NextWorkspace {
+                    path: worktree,
+                    repository,
+                };
+                let changed = if session.running {
+                    session.next_workspace = (session.worktree != next.path).then_some(next);
+                    false
+                } else {
+                    session.next_workspace = None;
+                    session.use_workspace(next)
+                };
+                save(&transaction, &session)?;
                 transaction.commit()?;
-                Ok(Some((session, changed)))
+                Ok::<_, Error>((session, changed))
             })
             .await
             .map_err(|error| error.to_string())
@@ -677,7 +675,11 @@ impl Receipts {
                     ));
                 }
                 cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
-                let session = load_session(&transaction, &state, &id)?;
+                let mut session = load_session(&transaction, &state, &id)?;
+                if let Some(workspace) = session.next_workspace.take() {
+                    session.use_workspace(workspace);
+                    save(&transaction, &session)?;
+                }
                 let pid = claimant.birth.pid.get();
                 let start = i64::try_from(claimant.birth.start_time)
                     .map_err(|error| Error::Invalid(error.to_string()))?;

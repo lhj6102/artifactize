@@ -971,7 +971,6 @@ pub async fn chat_set_worktree(
         .await
         .map_err(|error| match error {
             chat::MoveError::Invalid(_) => Failure::Invalid(error.to_string()),
-            chat::MoveError::Busy => Failure::Busy(error.to_string()),
             chat::MoveError::Failed(message) => Failure::Action(message),
         })?;
     app.chat_worktrees.watch(std::slice::from_ref(&session));

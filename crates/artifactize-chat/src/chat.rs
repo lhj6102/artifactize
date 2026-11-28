@@ -193,8 +193,6 @@ impl From<String> for SendError {
 pub enum MoveError {
     #[error("Not an available Chat worktree: {0}")]
     Invalid(String),
-    #[error("Stop the running turn first")]
-    Busy,
     #[error("{0}")]
     Failed(String),
 }
@@ -238,6 +236,14 @@ struct Activity {
 /// so historical sessions pointing at `"antigravity"` or `"claude-agent"` always open cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct NextWorkspace {
+    #[serde(with = "crate::platform::path_serde")]
+    pub path: PathBuf,
+    pub repository: repository::Identity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionWire {
     id: SessionId,
     title: String,
@@ -261,6 +267,8 @@ struct SessionWire {
         with = "crate::platform::path_serde::option"
     )]
     moved_from: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_workspace: Option<NextWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_binding: Option<AcpBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -345,6 +353,7 @@ pub struct Session {
     pub updated_at: Timestamp,
     activity: Option<Activity>,
     pub(crate) moved_from: Option<PathBuf>,
+    pub(crate) next_workspace: Option<NextWorkspace>,
     pub(crate) acp_binding: Option<AcpBinding>,
     /// Live ownership of a turn, read separately from the saved session.
     pub running: bool,
@@ -390,6 +399,7 @@ impl From<SessionWire> for Session {
             updated_at: wire.updated_at,
             activity: wire.activity,
             moved_from: wire.moved_from,
+            next_workspace: wire.next_workspace,
             acp_binding: wire.acp_binding,
             running: false,
             waiting_permission: false,
@@ -415,6 +425,7 @@ impl From<Session> for SessionWire {
             updated_at: session.updated_at,
             activity: session.activity,
             moved_from: session.moved_from,
+            next_workspace: session.next_workspace,
             acp_binding: session.acp_binding,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
@@ -486,6 +497,21 @@ impl Session {
                 unseen: false,
             })
         };
+    }
+
+    pub(crate) fn use_workspace(&mut self, workspace: NextWorkspace) -> bool {
+        if self.worktree == workspace.path {
+            return false;
+        }
+        self.moved_from = Some(std::mem::replace(&mut self.worktree, workspace.path));
+        self.repository = Some(workspace.repository);
+        if let Some(binding) = self.acp_binding.as_mut() {
+            binding.generation = binding.generation.saturating_add(1);
+            binding.remote_session_id = None;
+            binding.warm_owner = None;
+        }
+        self.updated_at = crate::broker::now().max(self.updated_at);
+        true
     }
 
     pub(crate) fn settle_from(&mut self, turn: &Self) {
@@ -912,6 +938,7 @@ impl Chat {
             updated_at: now,
             activity: None,
             moved_from: None,
+            next_workspace: None,
             acp_binding: None,
             running: false,
             waiting_permission: false,
@@ -980,7 +1007,7 @@ impl Chat {
         .await
     }
 
-    /// Rebind the saved conversation to a live choice, excluding active turns in any process.
+    /// A live choice takes effect now when idle, or when this session next claims a turn.
     /// Evicts any warm ACP child owned by this process for the moved session.
     pub async fn set_worktree(
         &self,
@@ -1010,8 +1037,7 @@ impl Chat {
         let closed = receipts.close().await;
         let (saved, changed) = result
             .and_then(|saved| closed.map(|()| saved))
-            .map_err(MoveError::Failed)?
-            .ok_or(MoveError::Busy)?;
+            .map_err(MoveError::Failed)?;
         if changed && let Some(child) = self.pool.take_any(id) {
             let _ = child.terminate().await;
         }
