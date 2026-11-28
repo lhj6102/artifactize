@@ -107,8 +107,8 @@ pub const PRESETS: &[Preset] = &[
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         hide_always_options: false,
-        install_hint: "Install the Antigravity CLI (`agy`), then sign in via `artifactize login antigravity` or Settings → Chat Agents.",
-        login_action: "artifactize login antigravity",
+        install_hint: "Install the Antigravity CLI (`agy`), then sign in via `artifactize-chat login antigravity` or Settings → Chat Agents.",
+        login_action: "artifactize-chat login antigravity",
     },
     Preset {
         id: "claude-acp",
