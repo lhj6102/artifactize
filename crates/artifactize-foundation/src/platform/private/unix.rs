@@ -163,6 +163,11 @@ pub fn file_identity(file: &File) -> io::Result<super::FileIdentity> {
     })
 }
 
+/// Stable effective UID, not an environment-provided username.
+pub fn user_identity() -> io::Result<String> {
+    Ok(rustix::process::geteuid().as_raw().to_string())
+}
+
 fn owner_only_mode(metadata: &fs::Metadata, user: u32) -> bool {
     metadata.mode() & GROUP_OTHER_BITS == 0 && metadata.uid() == user
 }

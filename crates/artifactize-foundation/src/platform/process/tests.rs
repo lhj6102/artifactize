@@ -89,9 +89,11 @@ fn descendant_address() -> std::net::SocketAddr {
 #[ignore = "launched only by the descendant cleanup fixture"]
 #[tokio::test]
 async fn descendant_leader() {
-    let child = descendant_command(DESCENDANT_LEAF, descendant_address())
-        .spawn()
-        .unwrap();
+    let mut command = descendant_command(DESCENDANT_LEAF, descendant_address());
+    // Unix job control can put the leaf in a subordinate group of the same session.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command.spawn().unwrap();
     // Intentionally orphan the child to exercise cleanup after the leader exits.
     drop(child);
 }
@@ -144,7 +146,7 @@ async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
     );
 }
 
-// Only Windows has a Job breakaway creation flag (Unix documents group detachment).
+// Only Windows has a Job breakaway creation flag.
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "launched only inside the breakaway test's owned Job"]
@@ -161,7 +163,7 @@ async fn descendant_breakaway_is_denied() {
     }
 }
 
-// Only Windows has a Job breakaway creation flag (Unix documents group detachment).
+// Only Windows has a Job breakaway creation flag.
 #[cfg(windows)]
 #[tokio::test]
 async fn the_job_disallows_breakaway() {
@@ -179,4 +181,27 @@ async fn the_job_disallows_breakaway() {
             .success()
     );
     child.cleanup().await.unwrap();
+}
+
+// cmd.exe cannot honor a UNC working directory, even for a resolved ordinary batch file.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_ordinary_batch_launch_rejects_a_unc_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("fixture.cmd");
+    std::fs::write(&script, "@exit /b 0\r\n").unwrap();
+    let command = || {
+        let mut command = resolved_command(&script, std::iter::empty::<&str>()).unwrap();
+        // Syntactic UNC refusal occurs before any network or native process operation.
+        command.current_dir(r"\\fixture.invalid\share");
+        command
+    };
+    assert_eq!(
+        spawn_now(command()).await.err().unwrap().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        spawn_detached(command()).err().unwrap().kind(),
+        io::ErrorKind::Unsupported
+    );
 }

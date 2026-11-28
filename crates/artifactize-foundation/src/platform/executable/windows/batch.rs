@@ -23,7 +23,8 @@ pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<(Command, Ve
     Ok((Command::from(command), guards))
 }
 
-pub(super) fn check_working_directory(cwd: &Path) -> io::Result<()> {
+pub(in crate::platform) fn check_working_directory(cwd: &Path) -> io::Result<()> {
+    let cwd = std::path::absolute(cwd)?;
     if matches!(cwd.components().next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
     {

@@ -407,7 +407,7 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let Some(register) = register else {
-        return artifactize_foundation::platform::process::spawn_now(child)
+        return artifactize_foundation::platform::process::spawn_in_owner_session(child)
             .await
             .map_err(Error::Spawn);
     };

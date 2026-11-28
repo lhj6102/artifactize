@@ -13,6 +13,8 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     #[cfg(windows)]
     let (base, tail) = (PathBuf::new(), absolute.as_path());
+    #[cfg(windows)]
+    let verbatim = matches!(tail.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim());
     #[cfg(unix)]
     let (base, tail) = anchor(path)?;
     let mut resolved = base;
@@ -27,12 +29,25 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
             Component::Normal(name) => {
                 push_name(&mut resolved, name);
                 match resolved.symlink_metadata() {
-                    Ok(_) => resolved = super::files::canonicalize(&resolved)?,
+                    Ok(_) => {
+                        #[cfg(windows)]
+                        if verbatim {
+                            // Keep the native prefix until every input component has been
+                            // interpreted. A later literal name may not have a plain spelling.
+                            resolved = std::fs::canonicalize(&resolved)?;
+                            continue;
+                        }
+                        resolved = super::files::canonicalize(&resolved)?;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
         }
+    }
+    #[cfg(windows)]
+    if verbatim && let Some(plain) = super::files::plain(&resolved) {
+        return Ok(plain);
     }
     Ok(resolved)
 }
@@ -81,3 +96,7 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
 pub fn is_within(path: &Path, root: &Path) -> bool {
     path.ancestors().any(|ancestor| paths_equal(ancestor, root))
 }
+
+// Only verbatim Windows path syntax distinguishes the trailing-dot fixture name.
+#[cfg(all(test, windows))]
+mod tests;

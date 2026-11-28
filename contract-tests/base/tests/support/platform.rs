@@ -132,6 +132,26 @@ pub fn file_alias(target: &Path, alias: &Path) {
     fs::hard_link(target, alias).unwrap();
 }
 
+// Unix symbolic file aliases have a canonical target spelling; Windows hard links
+// share identity but need not have a preferred pathname.
+#[cfg(unix)]
+pub fn assert_file_normalization(target: &Path, alias: &Path) {
+    use artifactize_foundation::platform::paths::canonical_target;
+    assert_eq!(
+        canonical_target(alias).unwrap(),
+        canonical_target(target).unwrap()
+    );
+}
+
+#[cfg(windows)]
+pub fn assert_file_normalization(target: &Path, _: &Path) {
+    use artifactize_foundation::platform::paths::canonical_target;
+    assert_eq!(
+        canonical_target(target).unwrap(),
+        canonical_target(&fs::canonicalize(target).unwrap()).unwrap()
+    );
+}
+
 // Native symlinks exercise alias normalization on Unix.
 #[cfg(unix)]
 pub use directory_alias as native_alias;
@@ -196,7 +216,7 @@ pub fn privacy_process() -> std::process::Command {
 pub fn launch_program(bin: &Path, decoy: &Path) -> (String, std::path::PathBuf) {
     let name = "contract-child.native";
     let selected = bin.join(name);
-    fs::copy(std::env::current_exe().unwrap(), &selected).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_base-fixture-child"), &selected).unwrap();
     executable(&selected);
     for path in [bin.join(format!("{name}.exe")), decoy.join(name)] {
         fs::write(&path, b"not the resolved program").unwrap();
@@ -236,3 +256,6 @@ pub fn user_environment(command: &mut std::process::Command, home: &Path) {
 pub fn user_environment(command: &mut std::process::Command, home: &Path) {
     command.env("USERPROFILE", home);
 }
+
+mod children;
+pub use children::NoChildren;

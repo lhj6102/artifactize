@@ -186,7 +186,7 @@ pub(crate) fn pipe_grace_armed() {
     }
 }
 
-/// The process a `leave` step starts outside the run's group, known by the process id the step
+/// The process a `leave` step starts outside the run's session, known by the process id the step
 /// records in this file. The test owns it from before the run starts: it is killed when the
 /// test ends, whatever failed in between, and gone before the test's temporary directory is.
 #[cfg(unix)]
@@ -207,16 +207,22 @@ impl Drop for Left {
         // only stops at the watchdog.
         let killed = std::time::Instant::now();
         while !crate::test_os::gone(pid) && killed.elapsed() < WATCHDOG {
+            // On Linux this test process can adopt the deliberately detached fixture.
+            #[cfg(target_os = "linux")]
+            // SAFETY: `pid` is our recorded fixture; waitpid cannot reap a non-child.
+            unsafe {
+                libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
-// Only on Unix can a descendant leave the run's process group: a Windows job that forbids
+// Only on Unix can a descendant leave the run's process session: a Windows job that forbids
 // breakaway, as the run's does, keeps every descendant in it.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn output_a_process_outside_the_group_still_holds_is_named_and_the_exit_is_kept() {
+async fn output_a_process_outside_the_session_still_holds_is_named_and_the_exit_is_kept() {
     let scratch = crate::test_os::tempdir();
     let record = scratch.path().join("left");
     // Declared after `scratch`, so it is dropped first.

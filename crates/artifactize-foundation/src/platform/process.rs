@@ -40,8 +40,8 @@ pub fn resolved_command(
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect::<Vec<_>>();
-        let (command, lease) = super::executable::windows::resolved_command(program, &args)?;
-        Ok(ResolvedCommand::native(command, lease))
+        let (command, lease, batch) = super::executable::windows::resolved_command(program, &args)?;
+        Ok(ResolvedCommand::native(command, lease, batch))
     }
 }
 

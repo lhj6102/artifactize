@@ -9,12 +9,25 @@ publish = false
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true
 base64 = "0.22"
+rig-core = { version = "=0.43.0", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "time"] }
 url = "2"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [[bin]]
 name = "base-fixture-agent"
 path = "tests/support/agent.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "base-fixture-child"
+path = "tests/support/child.rs"
 test = false
 bench = false
