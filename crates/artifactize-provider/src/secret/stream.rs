@@ -11,6 +11,7 @@ pub const REDACTED: &str = "[REDACTED]";
 pub struct StreamRedactor {
     secrets: std::sync::Arc<[String]>,
     pending: String,
+    replacement: std::sync::Arc<str>,
 }
 
 impl StreamRedactor {
@@ -21,8 +22,10 @@ impl StreamRedactor {
             .collect();
         unique.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         unique.dedup();
+        let replacement = replacement(&unique).into();
         Self {
             secrets: unique.into(),
+            replacement,
             pending: String::new(),
         }
     }
@@ -35,6 +38,12 @@ impl StreamRedactor {
         }
         self.pending.push_str(chunk);
         self.redact_streaming(false)
+    }
+
+    /// In-flight credentials can rotate before the next chunk is released.
+    pub(crate) fn update(&mut self, pattern: &Self) {
+        self.secrets = pattern.secrets.clone();
+        self.replacement = pattern.replacement.clone();
     }
 
     /// Emit what a display boundary inside the same stream (a tool call between two runs of
@@ -67,6 +76,7 @@ impl StreamRedactor {
         }
         let mut copy = Self {
             secrets: self.secrets.clone(),
+            replacement: self.replacement.clone(),
             pending: text.to_owned(),
         };
         copy.redact_streaming(true)
@@ -76,6 +86,10 @@ impl StreamRedactor {
     /// suffix that is a proper prefix of some known secret so a shorter prefix secret is never
     /// replaced before we know whether the next chunk completes a longer secret.
     fn redact_streaming(&mut self, final_flush: bool) -> String {
+        if self.replacement.is_empty() {
+            self.pending.clear();
+            return String::new();
+        }
         let mut out = String::new();
         let mut pos = 0;
         let len = self.pending.len();
@@ -85,7 +99,7 @@ impl StreamRedactor {
                 break;
             }
             if let Some(secret) = self.secrets.iter().find(|s| rest.starts_with(s.as_str())) {
-                out.push_str(REDACTED);
+                out.push_str(&self.replacement);
                 pos += secret.len();
             } else {
                 let ch = rest.chars().next().expect("pos < len");
@@ -101,6 +115,24 @@ impl StreamRedactor {
         self.secrets
             .iter()
             .any(|secret| secret.len() > rest.len() && secret.starts_with(rest))
+    }
+}
+
+// A replacement must neither contain a managed value nor complete one with its neighbors.
+// Private-use characters provide a visible separator outside the ASCII key alphabet.
+fn replacement(secrets: &[String]) -> String {
+    let contains_secret = secrets.iter().any(|secret| REDACTED.contains(secret));
+    if !contains_secret && !secrets.iter().any(|secret| secret.contains(['[', ']'])) {
+        return REDACTED.to_owned();
+    }
+    let separator = ('\u{e000}'..='\u{f8ff}')
+        .chain('\u{f0000}'..='\u{ffffd}')
+        .find(|character| !secrets.iter().any(|secret| secret.contains(*character)));
+    match (separator, contains_secret) {
+        (Some(separator), false) => format!("{separator}{REDACTED}{separator}"),
+        (Some(separator), true) => separator.to_string(),
+        // Withhold text if the inventory leaves no safe separator.
+        (None, _) => String::new(),
     }
 }
 

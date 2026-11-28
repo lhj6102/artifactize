@@ -81,7 +81,7 @@ impl Serialize for EndpointUrl {
 impl std::str::FromStr for EndpointUrl {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let mut url = Url::parse(value.trim()).map_err(|_| format!("{value:?} is not a URL."))?;
+        let mut url = Url::parse(value.trim()).map_err(|_| "Enter a valid endpoint URL.")?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
             return Err("An endpoint URL uses http:// or https:// and names a host.".into());
         }

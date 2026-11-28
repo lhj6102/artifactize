@@ -72,3 +72,32 @@ fn oversized_frame_does_not_prevent_later_summary_delivery() {
     );
     assert_eq!(sink.take(1, 1)[0].text, "recovered");
 }
+
+#[test]
+fn delivery_checks_rotated_credentials_and_joins_completed_text_items() {
+    let key = "rotated-stream-credential";
+    let inventory = Inventory::new([key.to_owned()]);
+    let (first, last) = key.split_at(key.len() / 2);
+    let sink = Sink::default();
+    sink.delta(
+        DeliveryKind::Text,
+        Block::text(0),
+        &format!("before {first}"),
+    );
+    let events = sink.take_using(1, 1, || inventory.clone());
+    assert_eq!(events[0].text, "before ");
+    sink.delta(DeliveryKind::Text, Block::text(1), &format!("{last} after"));
+    assert!(sink.take_using(1, 1, || inventory.clone()).is_empty());
+    let choice = [
+        AssistantContent::text(format!("before {first}")),
+        AssistantContent::text(format!("{last} after")),
+    ];
+    sink.final_response(&choice, &inventory);
+    let text: String = sink
+        .take_using(1, 1, || inventory)
+        .into_iter()
+        .map(|event| event.text)
+        .collect();
+    assert!(text.starts_with("before ") && text.ends_with(" after"));
+    assert!(!text.contains(key));
+}

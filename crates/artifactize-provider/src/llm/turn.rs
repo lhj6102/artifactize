@@ -68,7 +68,7 @@ impl Client {
                             _ = context.cancellation.cancelled() => break Err(cancelled()),
                             _ = tokio::time::sleep_until(deadline) => break Err(timeout()),
                             _ = cadence.tick() => {
-                                for event in sink.take(context.number, attempt) {
+                                for event in sink.take_using(context.number, attempt, || self.inventory()) {
                                     observe(event);
                                 }
                             }
@@ -82,7 +82,7 @@ impl Client {
                                         break Err(Classified::from(failure));
                                     }
                                     if sink.ready() {
-                                        for event in sink.take(context.number, attempt) {
+                                        for event in sink.take_using(context.number, attempt, || self.inventory()) {
                                             observe(event);
                                         }
                                     }
@@ -92,7 +92,7 @@ impl Client {
                             }
                         }
                     };
-                    for event in sink.take(context.number, attempt) {
+                    for event in sink.take_using(context.number, attempt, || self.inventory()) {
                         observe(event);
                     }
                     let partial = stream.partial();
@@ -102,9 +102,9 @@ impl Client {
                     };
                     let final_response = result.as_ref().ok().unwrap_or(&partial);
                     if result.is_ok() {
-                        sink.final_response(&final_response.choice);
+                        sink.final_response(&final_response.choice, &self.inventory());
                     }
-                    for event in sink.take(context.number, attempt) {
+                    for event in sink.take_using(context.number, attempt, || self.inventory()) {
                         observe(event);
                     }
                     if let Err(error) = &result {
@@ -113,7 +113,7 @@ impl Client {
                             attempt,
                             block: delivery::Block::Attempt,
                             kind: delivery::DeliveryKind::Text,
-                            text: error.message.clone(),
+                            text: self.inventory().scrub(&error.message),
                             state: delivery::DeliveryState::Interrupted,
                         });
                     }
@@ -136,14 +136,17 @@ impl Client {
                 .and_then(|response| response.usage.total_tokens)
                 .unwrap_or(0);
             *context.tokens_used = context.tokens_used.saturating_add(spent);
-            let result = result.and_then(|response| {
-                let inventory = self.inventory();
-                validate_response(&response, context.model).map_err(|mut error| {
+            let inventory = self.inventory();
+            counters.retain(|_, counter| !inventory.contains(&counter.to_string()));
+            let result = result
+                .and_then(|response| {
+                    validate_response(&response, context.model)?;
+                    protect_response(response, &inventory).map_err(Classified::from)
+                })
+                .map_err(|mut error| {
                     error.message = inventory.scrub(&error.message);
                     error
-                })?;
-                protect_response(response, &inventory).map_err(Classified::from)
-            });
+                });
             attempts.push(Attempt {
                 turn: context.number,
                 attempt,
@@ -185,14 +188,14 @@ impl Client {
                     .checked_add(wait)
                     .is_none_or(|end| end >= context.deadline)
             {
-                return Err(Failure::new(
+                return Err(self.scrub_failure(Failure::new(
                     failure.code,
                     format!(
                         "{}. The provider asked to retry after {:.1} s, past the request deadline.",
                         failure.message.trim_end_matches('.'),
                         wait.as_secs_f64()
                     ),
-                ));
+                )));
             }
             tokio::select! {
                 _ = context.cancellation.cancelled() => return Err(Failure::cancelled()),
@@ -278,6 +281,16 @@ fn protect_response(
             "Provider response contained a protected credential in a tool call.",
         )
     };
+    inventory.scrub_joined(
+        &mut response
+            .choice
+            .iter_mut()
+            .filter_map(|item| match item {
+                AssistantContent::Text(text) => Some(&mut text.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    );
     for item in &mut response.choice {
         match item {
             AssistantContent::ToolCall(call) => {
@@ -286,12 +299,21 @@ fn protect_response(
                     return Err(invalid());
                 }
             }
-            AssistantContent::Text(text) => text.text = inventory.scrub(&text.text),
+            AssistantContent::Text(text) => {
+                if let Some(parameters) = text.additional_params.take() {
+                    let mut value = parameters.into_value();
+                    inventory.scrub_json(&mut value);
+                    let Value::Object(fields) = value else {
+                        unreachable!("additional parameters remain an object");
+                    };
+                    text.additional_params = rig_core::message::AdditionalParams::new(fields);
+                }
+            }
             other => {
                 // Altering opaque replay/signature data would make the replay invalid.
                 let mut wire = serde_json::to_value(&*other).map_err(|_| invalid())?;
                 if inventory.scrub_json(&mut wire) {
-                    *other = AssistantContent::text(crate::secret::REDACTED);
+                    *other = AssistantContent::text(inventory.scrub(crate::secret::REDACTED));
                 }
             }
         }
@@ -308,5 +330,8 @@ fn protect_response(
     }
     response.provider = inventory.scrub(&response.provider);
     inventory.scrub_json(&mut response.raw);
+    inventory
+        .scrub_typed(&mut response.usage)
+        .map_err(|_| invalid())?;
     Ok(response)
 }

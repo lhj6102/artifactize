@@ -60,8 +60,6 @@ const REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Best-effort logout should finish sooner than an ordinary token exchange.
 const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
-/// OAuth error codes are diagnostics, not arbitrary provider text; keep them short.
-const MAX_OAUTH_ERROR_CHARS: usize = 64;
 const LOGIN_REQUIRED: &str =
     "Codex is not signed in; run `artifactize login codex` or set ARTIFACTIZE_CODEX_AUTH_FILE.";
 
@@ -103,6 +101,7 @@ impl From<&str> for TokenError {
 pub(crate) struct Token {
     pub access_token: String,
     pub account_id: crate::names::CodexAccountId,
+    pub refresh_token: Option<String>,
 }
 
 pub(crate) fn now() -> Result<Timestamp, String> {
@@ -339,6 +338,7 @@ async fn stored_token_at(
     if stored.expires_at > clock()?.saturating_add(REFRESH_MARGIN) {
         return Ok(Token {
             access_token: stored.access_token,
+            refresh_token: Some(stored.refresh_token),
             account_id: stored.account_id,
         });
     }
@@ -362,6 +362,7 @@ async fn stored_token_at(
     storage.save(CREDENTIALS, &refreshed)?;
     Ok(Token {
         access_token: refreshed.access_token,
+        refresh_token: Some(refreshed.refresh_token),
         account_id: refreshed.account_id,
     })
 }

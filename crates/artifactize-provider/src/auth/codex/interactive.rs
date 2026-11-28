@@ -153,16 +153,11 @@ impl Pending {
         if parameters.get("state").map(String::as_str) != Some(self.state.as_str()) {
             return ("400 Bad Request", "State mismatch.", None);
         }
-        if let Some(error) = parameters.get("error") {
-            let error: String = error
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .take(MAX_OAUTH_ERROR_CHARS)
-                .collect();
+        if parameters.contains_key("error") {
             return (
                 "400 Bad Request",
                 "Codex sign-in was not completed. Return to artifactize.",
-                Some(Err(format!("Codex sign-in failed ({error})."))),
+                Some(Err("Codex sign-in was not completed.".into())),
             );
         }
         match parameters.get("code").filter(|code| !code.is_empty()) {
