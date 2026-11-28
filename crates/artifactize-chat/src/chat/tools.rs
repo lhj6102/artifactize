@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 const FILE_BYTES: u64 = 4 * 1024 * 1024;
 const OUTPUT_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 4096;
+/// A search match includes only enough context to identify the matching line.
+const MATCH_CHARS: usize = 512;
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Tools<'a> {
@@ -115,7 +117,11 @@ impl<'a> Tools<'a> {
         let cwd = target(self.root, &options.cwd)?;
         let directory = executable::open_verified_directory(&cwd).map_err(text_error)?;
         let mut environment = platform::environment::for_command();
-        environment.retain(|_, value| !self.inventory.contains(&value.to_string_lossy()));
+        environment.retain(|_, value| {
+            !self
+                .inventory
+                .contains(&artifactize_chat_client::platform::os_text(value))
+        });
         platform::environment::strip_relative_path_entries(&mut environment);
         let program = platform::program_path(&options.program).map_err(text_error)?;
         let path = platform::program::resolve_with(&program, &cwd, |name| {
@@ -125,7 +131,7 @@ impl<'a> Tools<'a> {
         let mut file = executable::open_verified_executable(&path).map_err(text_error)?;
         let sha256 = executable::hash(&mut file).map_err(text_error)?;
         let args: Vec<_> = options.args.iter().map(Into::into).collect();
-        let mut child = crate::children::spawn(
+        let mut child = crate::children::spawn_verified(
             self.state,
             executable::Launch {
                 path: &path,
@@ -359,7 +365,7 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                                         "{}:{}:{}",
                                         platform::path_text(rel),
                                         index + 1,
-                                        line.chars().take(512).collect::<String>()
+                                        line.chars().take(MATCH_CHARS).collect::<String>()
                                     )
                                 }),
                         );

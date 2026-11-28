@@ -109,6 +109,7 @@ pub struct ConfigSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolLocation {
+    #[serde(with = "crate::platform::path_serde::display")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
@@ -118,6 +119,7 @@ pub struct ToolLocation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDiff {
+    #[serde(with = "crate::platform::path_serde::display")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
@@ -472,6 +474,7 @@ impl fmt::Display for SessionId {
 impl FromStr for SessionId {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // IDs are portable single path components; leave space for on-disk suffixes.
         const MAX_ID_BYTES: usize = 128;
         if (1..=MAX_ID_BYTES).contains(&value.len())
             && !matches!(value, "." | "..")

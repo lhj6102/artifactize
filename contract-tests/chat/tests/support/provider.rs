@@ -59,15 +59,24 @@ async fn respond(mut stream: TcpStream) {
         {
             json!({"text": "both workspace and plugin tool results reached the direct model"})
         } else if serialized.contains("direct-private-notes") {
-            assert!(
-                serialized.contains("fixture__fixture_tool"),
-                "CD-PLUGINS: the same plugin is available to a direct model"
-            );
+            let plugin_tool = input["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|group| {
+                    group["functionDeclarations"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                })
+                .find(|tool| tool["description"] == "Fixture Task")
+                .and_then(|tool| tool["name"].as_str())
+                .expect("CD-PLUGINS: configured MCP tool available to the direct model");
             assert!(
                 serialized.contains("Contract instruction available to the direct model"),
                 "CD-PLUGINS: configured skill injected into the model turn"
             );
-            json!({"functionCall":{"name":"fixture__fixture_tool","args":{}}})
+            json!({"functionCall":{"name":plugin_tool,"args":{}}})
         } else {
             json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
         };

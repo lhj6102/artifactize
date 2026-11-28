@@ -140,6 +140,9 @@ impl Choice {
     }
 }
 
+/// POSIX-style CLI status for interrupt (128 + SIGINT), shared on every OS.
+const INTERRUPTED: u8 = 130;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let result = run(Cli::parse());
@@ -148,7 +151,7 @@ async fn main() -> ExitCode {
             Ok(exit) => ExitCode::from(exit),
             Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
         },
-        _ = tokio::signal::ctrl_c() => ExitCode::from(130),
+        _ = artifactize_chat_client::platform::terminal::interrupt() => ExitCode::from(INTERRUPTED),
     }
 }
 
@@ -333,6 +336,8 @@ async fn send(
     }
 }
 async fn follow(mut attachment: Attachment, json: bool, once: bool) -> Result<u8, String> {
+    let mut end = None;
+    let mut running = true;
     loop {
         let event = attachment.next().await.map_err(string)?;
         if json {
@@ -343,13 +348,13 @@ async fn follow(mut attachment: Attachment, json: bool, once: bool) -> Result<u8
                 if !json {
                     replay(&view)?;
                 }
-                if once
-                    && !view.session.running
-                    && let Some(last) = view.turns.last()
-                {
-                    return Ok(code(&last.state));
-                }
+                running = view.session.running;
+                end = view.turns.last().and_then(|last| match &last.state {
+                    TurnState::Running | TurnState::WaitingPermission => None,
+                    state => Some(code(state)),
+                });
             }
+            Follow::State { session, .. } => running = session.running,
             Follow::Change {
                 item:
                     Item::TextDelta {
@@ -369,12 +374,18 @@ async fn follow(mut attachment: Attachment, json: bool, once: bool) -> Result<u8
                 if !json {
                     output(&state)?;
                 }
-                if once {
-                    return Ok(code(&state));
-                }
+                end = Some(code(&state));
             }
             Follow::Removed => return Ok(0),
             _ => {}
+        }
+        // An answer may already be in the replay before the SQLite owner publishes idle.
+        // In that case the matching TurnEnded is behind our cursor, not another live event.
+        if once
+            && !running
+            && let Some(end) = end
+        {
+            return Ok(end);
         }
     }
 }

@@ -100,7 +100,9 @@ impl Channel {
     }
 }
 
+/// Bound startup if the installed daemon cannot publish an endpoint.
 const READY_LIMIT: Duration = Duration::from_secs(10);
+/// Poll startup without repeatedly spawning the daemon while it initializes.
 const READY_INTERVAL: Duration = Duration::from_millis(25);
 /// Enough time for OpenSSH handshake and interactive authentication without hanging forever.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(120);
@@ -178,7 +180,7 @@ impl Client {
     pub async fn call(&self, mut request: Request) -> Result<Reply, Error> {
         if let Location::Local { .. } = self.location
             && let Some(workspace) = request.workspace()
-            && !workspace.is_absolute()
+            && !platform::is_absolute(workspace)
         {
             *workspace = platform::absolute(workspace)?;
         }

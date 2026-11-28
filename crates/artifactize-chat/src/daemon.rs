@@ -3,14 +3,13 @@
 use crate::{
     agent,
     chat::{self, Chat},
-    platform,
     types::SessionId,
 };
 use artifactize_acp::{antigravity, catalog, trust};
 use artifactize_chat_client as client;
 use client::{
     Reply, Request,
-    platform::{self as ipc, Stream},
+    platform::{self as ipc, Caller, Stream},
     wire::{self, Hello, Welcome},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -35,6 +34,7 @@ struct Daemon {
     chat: Chat,
     login: Mutex<BTreeMap<String, Login>>,
     shutdown: CancellationToken,
+    logins: tokio_util::task::TaskTracker,
 }
 struct Login {
     state: client::settings::LoginState,
@@ -43,34 +43,40 @@ struct Login {
 }
 
 pub async fn serve(state: PathBuf) -> Result<(), String> {
-    let state = platform::paths::canonical_target(&state).map_err(string)?;
-    for ancestor in state.ancestors() {
-        if platform::entry_exists(&ancestor.join(".git")).map_err(string)? {
-            return Err("Chat state cannot be placed inside a repository.".into());
-        }
-    }
-    let endpoint = ipc::Endpoint::for_state(&state).map_err(string)?;
-    let owner = endpoint.take_owner(&state).map_err(string)?;
-    crate::children::recover(&state).map_err(string)?;
-    let chat = Chat::at(state.clone());
+    let inventory = crate::inventory(&state);
+    serve_owned(&state)
+        .await
+        .map_err(|error| inventory.scrub(&error))
+}
+
+async fn serve_owned(state: &Path) -> Result<(), String> {
+    let owner = Chat::take_owner(state)?;
+    crate::children::recover(owner.state()).map_err(string)?;
+    let chat = Chat::at(owner.clone());
     chat.reconcile_interrupted().await?;
     let daemon = Arc::new(Daemon {
         chat,
         login: Mutex::default(),
         shutdown: CancellationToken::new(),
+        logins: tokio_util::task::TaskTracker::new(),
     });
-    let mut listener = endpoint.listen(&owner).map_err(string)?;
+    let mut listener = owner.listen().map_err(string)?;
     crate::plugins::recover(&daemon.chat).map_err(string)?;
+    let endpoint = ipc::path_text(listener.address());
+    eprintln!(
+        "Chat listening on {}",
+        crate::inventory(owner.state()).scrub(&endpoint)
+    );
     let mut clients = JoinSet::new();
-    let stop = tokio::signal::ctrl_c();
+    let stop = ipc::terminal::shutdown();
     tokio::pin!(stop);
     let result = loop {
         tokio::select! {
             result = &mut stop => break result.map_err(string),
             peer = listener.accept() => match peer {
-                Ok(peer) => {
+                Ok((caller, stream)) => {
                     let daemon = daemon.clone();
-                    clients.spawn(async move { let _ = daemon.handle(peer).await; });
+                    clients.spawn(async move { let _ = daemon.handle(&caller, stream).await; });
                 }
                 Err(error) => break Err(string(error)),
             },
@@ -79,13 +85,15 @@ pub async fn serve(state: PathBuf) -> Result<(), String> {
     };
     daemon.shutdown.cancel();
     drop(listener);
-    clients.abort_all();
+    // Never abort admitted RPCs. A write may already be running on a SQLite worker.
+    // Closing streams is safe only while waiting for input, or after the operation.
     while let Some(result) = clients.join_next().await {
         crate::task::joined(result).ok();
     }
     // No client owns a turn. Only process shutdown stops admission; drain owned turns/children
     // before the OS releases the state lock and a successor can begin recovery.
-    daemon.chat.shutdown.cancel();
+    daemon.logins.close();
+    daemon.logins.wait().await;
     daemon.chat.close().await;
     daemon.chat.plugins_active.close();
     daemon.chat.plugins_active.wait().await;
@@ -98,7 +106,7 @@ pub async fn plugin_relay(state: &Path, token: String) -> Result<(), String> {
 
 pub async fn relay() -> Result<(), String> {
     let state = ipc::default_state()?;
-    let executable = std::env::current_exe().map_err(string)?;
+    let executable = ipc::current_executable().map_err(string)?;
     let mut daemon = client::connect_local(&state, Some(&executable))
         .await
         .map_err(string)?;
@@ -110,29 +118,17 @@ pub async fn relay() -> Result<(), String> {
 }
 
 impl Daemon {
-    async fn handle(self: Arc<Self>, mut stream: Stream) -> io::Result<()> {
-        let hello: Hello =
-            tokio::time::timeout(LOCAL_HELLO_LIMIT, wire::read(&mut stream)).await??;
-        let revision = (hello.minimum..=hello.maximum)
-            .contains(&wire::REVISION)
-            .then_some(wire::REVISION);
-        wire::write(
-            &mut stream,
-            &Welcome {
-                minimum: wire::REVISION,
-                maximum: wire::REVISION,
-                revision,
-            },
-        )
-        .await?;
-        if revision.is_none() {
+    async fn handle(self: Arc<Self>, caller: &Caller, mut stream: Stream) -> io::Result<()> {
+        // All sessions in this directory belong to its OS owner. Authorize the
+        // transport-issued principal before request parsing/dispatch, including Read,
+        // Attach and Permission. Neither SSH nor the RPC payload supplies an account.
+        self.chat.authorize(caller)?;
+        let Some(mut request) = self.receive(&mut stream).await? else {
             return Ok(());
-        }
-        let mut request: Request =
-            tokio::time::timeout(LOCAL_HELLO_LIMIT, wire::read(&mut stream)).await??;
+        };
         if request
             .workspace()
-            .is_some_and(|workspace| !workspace.is_absolute())
+            .is_some_and(|workspace| !ipc::is_absolute(workspace))
         {
             return self
                 .write(
@@ -160,7 +156,7 @@ impl Daemon {
                 }
             }
             Request::PluginPipe { token } => {
-                return crate::plugins::relay::serve(stream, &token).await;
+                return crate::plugins::relay::serve(stream, &token, &self.shutdown).await;
             }
             request => request,
         };
@@ -169,18 +165,51 @@ impl Daemon {
         self.write(&mut stream, reply).await
     }
 
+    async fn receive(&self, stream: &mut Stream) -> io::Result<Option<Request>> {
+        let exchange = async {
+            let hello: Hello = wire::read(stream).await?;
+            let revision = (hello.minimum..=hello.maximum)
+                .contains(&wire::REVISION)
+                .then_some(wire::REVISION);
+            wire::write(
+                stream,
+                &Welcome {
+                    minimum: wire::REVISION,
+                    maximum: wire::REVISION,
+                    revision,
+                },
+            )
+            .await?;
+            if revision.is_none() {
+                return Ok(None);
+            }
+            wire::read(stream).await.map(Some)
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Ok(None),
+            result = tokio::time::timeout(LOCAL_HELLO_LIMIT, exchange) => result?,
+        }
+    }
+
     async fn write(
         &self,
         stream: &mut (impl tokio::io::AsyncWrite + Unpin),
         reply: Reply,
     ) -> io::Result<()> {
-        let inventory = crate::inventory(self.chat.state());
-        if inventory.is_empty() {
-            return wire::write(stream, &reply).await;
+        let send = async {
+            let inventory = crate::inventory(self.chat.state());
+            if inventory.is_empty() {
+                return wire::write(stream, &reply).await;
+            }
+            let mut message = serde_json::to_value(&reply).map_err(io::Error::other)?;
+            inventory.scrub_json(&mut message);
+            wire::write(stream, &message).await
+        };
+        tokio::select! {
+            result = send => result,
+            _ = self.shutdown.cancelled() => Err(io::ErrorKind::Interrupted.into()),
         }
-        let mut message = serde_json::to_value(&reply).map_err(io::Error::other)?;
-        inventory.scrub_json(&mut message);
-        wire::write(stream, &message).await
     }
 
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
@@ -250,8 +279,9 @@ impl Daemon {
             Request::Workspace { branch } => {
                 Reply::Workspace(chat.current_worktree(&cast(branch)?).await?)
             }
-            Request::Read { id } => Reply::View(Box::new(view(chat.open(&parse_id(&id)?).await?)?)),
-            Request::Attach { .. } => unreachable!("attachment owns its RPC stream"),
+            Request::Read { .. } | Request::Attach { .. } => {
+                unreachable!("replay owns its RPC stream")
+            }
             Request::Send { id, text, target } => match chat
                 .send(&parse_id(&id)?, text, optional_target(target)?)
                 .await
@@ -393,7 +423,7 @@ impl Daemon {
         );
         let connection = self.clone();
         let task_id = id.clone();
-        tokio::spawn(async move {
+        self.logins.spawn(async move {
             let result = tokio::select! {
                 result = antigravity::login_with(pasted, |prompt| {
                     let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string() });

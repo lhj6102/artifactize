@@ -105,8 +105,12 @@ pub fn build_handoff(
         }
     }
 
+    const ENTRY_SEPARATOR: &str = "\n\n";
     let base_len = header.len() + prefix.len();
-    let total_turns_len: usize = turn_entries.iter().map(|entry| entry.len() + 2).sum();
+    let total_turns_len: usize = turn_entries
+        .iter()
+        .map(|entry| entry.len() + ENTRY_SEPARATOR.len())
+        .sum();
     let mut out = String::with_capacity(HANDOFF_MAX_BYTES.min(4096));
     out.push_str(header);
     out.push_str(&prefix);
@@ -123,17 +127,19 @@ pub fn build_handoff(
             "[{} earlier turn(s) omitted to stay within 128 KiB handoff cap]\n\n",
             turn_entries.len()
         );
+        // Preserve at least one complete four-byte Unicode scalar before the ellipsis.
+        const MIN_TRUNCATED_TEXT: usize = 4;
+        const TRUNCATION_OVERHEAD: usize = "…".len() + ENTRY_SEPARATOR.len();
         let mut budget = HANDOFF_MAX_BYTES.saturating_sub(base_len + max_note.len());
         let mut kept_rev = Vec::new();
         let mut omitted = 0usize;
         for entry in turn_entries.into_iter().rev() {
-            let needed = entry.len() + 2;
+            let needed = entry.len() + ENTRY_SEPARATOR.len();
             if needed <= budget {
                 budget -= needed;
                 kept_rev.push(entry);
-            } else if kept_rev.is_empty() && budget > 8 {
-                // `truncate_utf8` appends a 3-byte ellipsis (`…`), plus 2 bytes for `\n\n`.
-                let max_body = budget.saturating_sub(5);
+            } else if kept_rev.is_empty() && budget >= MIN_TRUNCATED_TEXT + TRUNCATION_OVERHEAD {
+                let max_body = budget - TRUNCATION_OVERHEAD;
                 kept_rev.push(truncate_utf8(&entry, max_body));
                 budget = 0;
             } else {
@@ -150,7 +156,7 @@ pub fn build_handoff(
             }
         }
         for entry in kept_rev {
-            if out.len() + entry.len() + 2 <= HANDOFF_MAX_BYTES {
+            if out.len() + entry.len() + ENTRY_SEPARATOR.len() <= HANDOFF_MAX_BYTES {
                 out.push_str(&entry);
                 out.push_str("\n\n");
             }

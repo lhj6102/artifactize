@@ -1,8 +1,7 @@
 use artifactize_foundation::platform::private as platform;
 use std::{
-    fs::{self, File},
+    fs::File,
     io,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
@@ -14,42 +13,19 @@ use tokio::{
 use windows_sys::Win32::{
     Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, READ_CONTROL, SECURITY_IDENTIFICATION,
-        SECURITY_SQOS_PRESENT,
+        FILE_FLAG_OVERLAPPED, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     },
 };
 
 pub fn user() -> io::Result<String> {
     platform::user_identity()
 }
-pub fn validate_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || !platform::is_private_dir(path)?
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
-/// Use 96 bits of the full digest in the runtime directory name to fit Unix socket paths.
-/// It is not authentication; ownership and the complete registration identity still apply.
-const NAMESPACE_HEX_CHARS: usize = 24;
+pub const DEFAULT_CASE_SENSITIVE: bool = false;
 
-/// The private directory for one state namespace, created when missing and then validated.
-pub fn directory(identity: &str, _user: &str) -> io::Result<PathBuf> {
-    let namespace = &identity[..NAMESPACE_HEX_CHARS];
-    let directory = std::env::temp_dir().join(format!("artifactize-chat-{namespace}"));
-    match platform::create_private_dir(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    validate_directory(&directory)?;
-    Ok(directory)
-}
-pub fn address(_directory: &Path, identity: &str) -> PathBuf {
-    PathBuf::from(format!(r"\\.\pipe\artifactize-chat-{identity}"))
+pub fn address(identity: &str, _user: &str) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(format!(
+        r"\\.\pipe\artifactize-chat-{identity}"
+    )))
 }
 fn instance(address: &Path, first: bool) -> io::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
@@ -82,9 +58,10 @@ impl Listener {
         Ok(Stream::Server(connected))
     }
 }
-// The private pipe DACL and reject_remote_clients enforce peer access at connect.
-pub fn validate_peer(_stream: &Stream) -> io::Result<()> {
-    Ok(())
+// The owner-only DACL and reject_remote_clients make a successful connection the OS
+// authorization check for this principal. The pipe is created with that exact DACL.
+pub fn peer(_stream: &Stream, owner: &str) -> io::Result<String> {
+    Ok(owner.to_owned())
 }
 pub async fn connect(address: &Path) -> io::Result<Stream> {
     use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};

@@ -5,6 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -12,6 +13,7 @@ use tokio::{
 };
 
 pub mod path_serde;
+pub mod terminal;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -21,27 +23,82 @@ use unix as native;
 #[cfg(windows)]
 use windows as native;
 
-pub use files::path_text;
+pub use files::{path_from_text, path_text};
 
 /// Endpoint identity is derived from the canonical state directory and the OS principal.
 /// The transport authenticates the principal, not knowledge of this digest.
-pub struct Endpoint {
-    address: PathBuf,
-    lease: PathBuf,
+pub struct Endpoint(PathBuf);
+
+/// The lease is stored with the canonical state, independently of any IPC runtime directory.
+#[derive(Clone)]
+pub struct Owner(Arc<OwnedState>);
+struct OwnedState {
+    path: PathBuf,
+    principal: String,
+    _lease: std::fs::File,
 }
-/// Pins the namespace owner even if the separate conversation directory is absent or replaced.
-pub struct Owner(std::fs::File);
-impl Drop for Owner {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+
+impl Owner {
+    pub fn take(state: &Path) -> io::Result<Self> {
+        let path = paths::canonical_target(state)?;
+        if let Some(profile) = default_profile() {
+            exclusive_path(&path, &paths::canonical_target(&profile)?)?;
+        }
+        private::create_private_dir_all(&path)?;
+        if !private::is_private_dir(&path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Chat state must be owner-only",
+            ));
+        }
+        let principal = native::user()?;
+        let lease = lock_owner(&path.join("owner.lock"))?;
+        Ok(Self(Arc::new(OwnedState {
+            path,
+            principal,
+            _lease: lease,
+        })))
     }
+
+    pub fn state(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Only this state's owner can bind, and the listener itself pins the lease.
+    pub fn listen(&self) -> io::Result<Listener> {
+        let endpoint = Endpoint::for_principal(self.state(), &self.0.principal)?;
+        Ok(Listener {
+            socket: native::listen(&endpoint.0)?,
+            address: endpoint.0,
+            owner: self.clone(),
+        })
+    }
+
+    pub fn authorize(&self, caller: &Caller) -> io::Result<()> {
+        if self.0.principal == caller.principal && Arc::ptr_eq(&self.0, &caller.owner.0) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This caller does not own the Chat state.",
+            ))
+        }
+    }
+}
+
+/// Issued only by the owned listener after OS peer authentication.
+pub struct Caller {
+    principal: String,
+    owner: Owner,
 }
 
 impl Endpoint {
     pub fn for_state(state: &Path) -> io::Result<Self> {
-        let state = paths::canonical_target(state)?;
-        let user = native::user()?;
-        let path = canonical_key(&state);
+        Self::for_principal(&paths::canonical_target(state)?, &native::user()?)
+    }
+
+    fn for_principal(state: &Path, user: &str) -> io::Result<Self> {
+        let path = canonical_key(state);
         let mut hash = Sha256::new();
         hash.update(user.as_bytes());
         hash.update([0]);
@@ -51,31 +108,11 @@ impl Endpoint {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let directory = native::directory(&identity, &user)?;
-        Ok(Self {
-            address: native::address(&directory, &identity),
-            lease: directory.join("owner.lock"),
-        })
+        native::address(&identity, user).map(Self)
     }
 
-    /// Only the recorded state owner may bind. Keep the supplied lock open until after the
-    /// listener drops so stale-endpoint retirement cannot race two owners.
-    pub fn listen(&self, _owner: &Owner) -> io::Result<Listener> {
-        native::listen(&self.address).map(Listener)
-    }
-    pub fn take_owner(&self, state: &Path) -> io::Result<Owner> {
-        let owner = Owner(lock_owner(&self.lease)?);
-        private::create_private_dir_all(state)?;
-        if !private::is_private_dir(state)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Chat state must be owner-only",
-            ));
-        }
-        Ok(owner)
-    }
     pub async fn connect(&self) -> io::Result<Stream> {
-        native::connect(&self.address)
+        native::connect(&self.0)
             .await
             .map(|stream| Box::new(stream) as Stream)
     }
@@ -84,23 +121,40 @@ impl Endpoint {
 fn canonical_key(path: &Path) -> String {
     let sensitive = path
         .ancestors()
+        .skip(1)
         .find_map(|ancestor| {
             files::open_directory(ancestor)
                 .ok()
                 .and_then(|file| files::case_sensitive(&file).ok())
         })
-        .unwrap_or(cfg!(unix));
+        .unwrap_or(native::DEFAULT_CASE_SENSITIVE);
     let text = path_text(path);
     if sensitive { text } else { text.to_lowercase() }
 }
 
-pub struct Listener(native::Listener);
+pub struct Listener {
+    socket: native::Listener,
+    address: PathBuf,
+    owner: Owner,
+}
 impl Listener {
-    pub async fn accept(&mut self) -> io::Result<Stream> {
+    pub fn address(&self) -> &Path {
+        &self.address
+    }
+
+    pub async fn accept(&mut self) -> io::Result<(Caller, Stream)> {
         loop {
-            let stream = self.0.accept().await?;
-            match native::validate_peer(&stream) {
-                Ok(()) => return Ok(Box::new(stream)),
+            let stream = self.socket.accept().await?;
+            match native::peer(&stream, &self.owner.0.principal) {
+                Ok(principal) => {
+                    return Ok((
+                        Caller {
+                            principal,
+                            owner: self.owner.clone(),
+                        },
+                        Box::new(stream),
+                    ));
+                }
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
                 Err(error) => return Err(error),
             }
@@ -112,21 +166,39 @@ pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 pub type Stream = Box<dyn Duplex>;
 
+pub fn os_text(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+    value.to_string_lossy()
+}
+
+pub fn is_directory(path: &Path) -> bool {
+    path.is_dir()
+}
+
+pub fn current_executable() -> io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+pub fn is_absolute(path: &Path) -> bool {
+    path.is_absolute()
+}
+
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
 pub fn default_state() -> Result<PathBuf, String> {
+    state_beside(&default_profile().ok_or("Could not locate the user state directory.")?)
+}
+
+fn default_profile() -> Option<PathBuf> {
     let path = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
-    let profile = path("ARTIFACTIZE_STATE_HOME")
+    path("ARTIFACTIZE_STATE_HOME")
         .or_else(|| path("XDG_STATE_HOME").map(|dir| dir.join("artifactize")))
         .or_else(|| native_profile(path))
-        .ok_or("Could not locate the user state directory.")?;
-    state_beside(&profile)
 }
 
 pub fn state_beside(profile: &Path) -> Result<PathBuf, String> {
@@ -138,10 +210,19 @@ pub fn state_beside(profile: &Path) -> Result<PathBuf, String> {
     let rooted = paths::canonical_target(profile).map_err(|error| error.to_string())?;
     let state = paths::canonical_target(&profile.with_file_name(name))
         .map_err(|error| error.to_string())?;
-    if paths::is_within(&state, &rooted) || paths::is_within(&rooted, &state) {
-        return Err("Chat state must resolve outside the profile directory.".into());
-    }
+    exclusive_path(&state, &rooted).map_err(|error| error.to_string())?;
     Ok(state)
+}
+
+fn exclusive_path(state: &Path, profile: &Path) -> io::Result<()> {
+    if paths::is_within(state, profile) || paths::is_within(profile, state) {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Chat state must resolve outside the profile directory.",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -182,7 +263,7 @@ fn lock_owner(path: &Path) -> io::Result<std::fs::File> {
 }
 
 pub fn daemon_executable() -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    let current = current_executable().map_err(|error| error.to_string())?;
     const NAME: &str = "artifactize-chat-daemon";
     let cwd = files::current_directory().map_err(|error| error.to_string())?;
     let resolve =

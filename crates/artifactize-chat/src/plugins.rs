@@ -6,7 +6,6 @@ use crate::{
     types::SessionId,
 };
 use artifactize_chat_client::{Link, settings::Plugin};
-use artifactize_foundation::platform::executable;
 use artifactize_provider::secret::Inventory;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -54,7 +53,7 @@ pub(crate) fn save(state: &Path, plugins: &[Plugin]) -> Result<(), String> {
                     .into(),
             );
         }
-        if !plugin.command.is_absolute() {
+        if !artifactize_chat_client::platform::is_absolute(&plugin.command) {
             return Err("A plugin command must be an absolute executable path.".into());
         }
         if plugin
@@ -110,6 +109,7 @@ pub(crate) fn save_file(path: &Path, value: &impl Serialize) -> io::Result<()> {
 
 #[derive(Clone)]
 pub(crate) struct Turn {
+    pub owner: artifactize_chat_client::platform::Owner,
     pub state: PathBuf,
     pub workspace: PathBuf,
     pub session: SessionId,
@@ -120,7 +120,7 @@ pub(crate) struct Turn {
 }
 impl Turn {
     fn append(&self, kind: Kind) -> Result<(), String> {
-        let path = crate::chat::path(&self.state, &self.session);
+        let path = crate::chat::path(self.owner.state(), &self.session);
         let mut recorder = Recorder::chat(&self.state, &path, &self.session, self.send)?;
         recorder.observe(self.change.clone());
         recorder.event(kind);
@@ -176,31 +176,25 @@ impl Host {
             return Err("A plugin command or argument contains a managed credential. Configure that credential explicitly as a plugin environment variable.".into());
         }
         let workspace = &turn.workspace;
-        let directory = executable::open_verified_directory(workspace).map_err(string)?;
-        let path = platform::program::resolve(&plugin.command, workspace).map_err(string)?;
-        let mut file = executable::open_verified_executable(&path).map_err(string)?;
-        let sha256 = executable::hash(&mut file).map_err(string)?;
         let mut environment = platform::environment::for_command();
-        environment.retain(|_, value| !inventory.contains(&value.to_string_lossy()));
+        environment.retain(|_, value| {
+            !inventory.contains(&artifactize_chat_client::platform::os_text(value))
+        });
         for (key, value) in &plugin.env {
             platform::environment::set(&mut environment, key, value);
         }
         platform::environment::strip_relative_path_entries(&mut environment);
-        let args: Vec<_> = plugin.args.iter().map(Into::into).collect();
-        let mut child = children::spawn(
-            &turn.state,
-            executable::Launch {
-                path: &path,
-                file,
-                sha256: &sha256,
-                args: &args,
-                cwd: workspace,
-                directory,
-                environment: &environment,
-            },
-        )
-        .await
+        let path = platform::program::resolve_with(&plugin.command, workspace, |name| {
+            platform::environment::lookup(&environment, name).map(ToOwned::to_owned)
+        })
         .map_err(string)?;
+        if inventory.contains(&platform::path_text(&path)) {
+            return Err("A resolved plugin executable path contains a managed credential.".into());
+        }
+        let mut child =
+            children::spawn_plugin(&turn.state, &path, workspace, &plugin.args, &environment)
+                .await
+                .map_err(string)?;
         let write = child
             .child
             .stdin()

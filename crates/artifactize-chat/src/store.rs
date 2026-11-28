@@ -1,5 +1,6 @@
 //! Chat state, never shared with Verify.
 use crate::platform;
+use artifactize_chat_client::platform::Owner;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{fs::File, path::Path};
 
@@ -22,10 +23,16 @@ const SCHEMA_VERSION: u32 = 1;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) struct Receipts {
-    connection: tokio_rusqlite::Connection,
+    connection: OwnedConnection,
+}
+
+struct OwnedConnection {
+    db: tokio_rusqlite::Connection,
+    owner: Owner,
 }
 impl Receipts {
-    pub(crate) async fn open(state: &Path, worktree: &Path) -> Result<Self, String> {
+    pub(crate) async fn open(owner: &Owner, worktree: &Path) -> Result<Self, String> {
+        let state = owner.state();
         crate::workspace::prepare_directory(state, worktree).map_err(|err| err.to_string())?;
         let db = state.join(DATABASE);
         match platform::open_no_follow(
@@ -37,10 +44,13 @@ impl Receipts {
             Err(error) => return Err(error.to_string()),
         }
         check_file(&db)?;
-        let connection =
-            tokio_rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .await
-                .map_err(|err| err.to_string())?;
+        let db = tokio_rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .await
+            .map_err(|err| err.to_string())?;
+        let connection = OwnedConnection {
+            db,
+            owner: owner.clone(),
+        };
         connection
             .call(|db| {
                 wait_when_busy(db)?;
@@ -67,7 +77,32 @@ impl Receipts {
         Ok(Self { connection })
     }
     pub(crate) async fn close(self) -> Result<(), String> {
-        self.connection.close().await.map_err(|err| err.to_string())
+        self.connection
+            .db
+            .close()
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl OwnedConnection {
+    async fn call<R, E>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, E> + Send + 'static,
+    ) -> Result<R, tokio_rusqlite::Error<E>>
+    where
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        let owner = self.owner.clone();
+        self.db
+            .call(move |db| {
+                // SQLite runs on its own thread. Dropping the awaiting task must not release
+                // the state lease while this transaction can still commit.
+                let _owner = owner;
+                f(db)
+            })
+            .await
     }
 }
 
@@ -96,3 +131,6 @@ async fn open_read(state: &Path) -> Result<Option<tokio_rusqlite::Connection>, S
         .map(Some)
         .map_err(|err| err.to_string())
 }
+
+#[cfg(test)]
+mod tests;
