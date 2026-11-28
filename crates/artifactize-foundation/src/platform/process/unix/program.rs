@@ -46,6 +46,9 @@ impl Program {
     }
 
     /// Prepare the selected image without searching for it again.
+    /// The protected path guards against replacement by other unprivileged OS users, and the
+    /// pre-exec check rejects changes to the verified file's content up to that check. It does
+    /// not guard against a process of the same user replacing the path before exec.
     pub fn command(
         self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,

@@ -77,7 +77,9 @@ pub(crate) mod history;
 mod stream;
 pub use stream::{REDACTED, StreamRedactor};
 
-/// Managed credentials. A consumer can scrub text and payloads without exposing their values.
+/// Managed credential values that can be distinguished from ordinary text.
+/// Credentials shorter than eight characters remain usable but are not treated as secrets
+/// when scrubbing text or payloads.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
     values: Vec<String>,
@@ -115,7 +117,7 @@ impl Inventory {
     }
 
     pub fn include(&mut self, value: String) {
-        if value.is_empty() || self.values.contains(&value) {
+        if value.chars().nth(PIECE - 1).is_none() || self.values.contains(&value) {
             return;
         }
         // The same credential may reach an error via Rust Debug or a structured JSON

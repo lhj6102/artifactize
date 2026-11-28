@@ -41,6 +41,18 @@ fn other_text_loses_control_characters_and_is_clipped() {
 }
 
 #[test]
+fn inventory_counts_characters_before_registering_escaped_spellings() {
+    let short = "éééééé\n";
+    let escaped = r"éééééé\n";
+    let long = "éééééééé";
+    let inventory = Inventory::new([short, long].map(str::to_owned));
+    assert_eq!(inventory.scrub(short), short);
+    assert_eq!(inventory.scrub(escaped), escaped);
+    assert_eq!(inventory.scrub(long), REDACTED);
+    assert_eq!(inventory.diagnostic(long, 100), WITHHELD);
+}
+
+#[test]
 fn scrub_json_redacts_all_nested_values_and_object_keys() {
     let inventory = Inventory::new([
         "fixture-access-value".into(),
