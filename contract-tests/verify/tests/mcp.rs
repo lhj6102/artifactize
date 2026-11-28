@@ -1,6 +1,4 @@
-use crate::support::{
-    Host, Project, WATCHDOG, artifact, declare_outcomes, json_output, runtime, until,
-};
+use crate::support::{Host, Project, WATCHDOG, artifact, declare_outcomes, runtime, until};
 use rmcp::model::{
     CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, TaskPayload, TaskStatus,
 };
@@ -423,7 +421,8 @@ async fn project_precedence_and_task_binding_are_stable() {
 #[tokio::test]
 async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
     let project = Project::new();
-    const SECRET: &str = "sk-contract-test-secret-that-must-not-escape";
+    // A real saved credential, chosen so the same value can occur in a waiting eval's ID.
+    const SECRET: &str = "contractcredentialthatmustnotescape";
     fs::write(
         project.repo.join("log-text"),
         format!("before {SECRET} after"),
@@ -439,63 +438,101 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
     writeln!(login.stdin.take().unwrap(), "{SECRET}").unwrap();
     assert!(
         login.wait().unwrap().success(),
-        "MCP-SCRUBBED: fixture manages a synthetic key through public login"
+        "save a synthetic managed key through public login"
     );
+
+    // Keep an ordinary result containing recorded output and check both representations,
+    // any metadata, and notifications before the result or until the pipe closes.
     project.declare(&artifact("app", &runtime("check", "announce")));
-    let output = project.run(&["verify", "--all", "--wait", "--json"]);
-    assert!(
-        output.status.success(),
-        "MCP-SCRUBBED: create a Run with fixture output: {output:?}"
-    );
-    let audit = json_output(&output);
+    let audit = project.json("MCP-SCRUBBED", &["verify", "--all", "--wait", "--json"]);
     let id = &audit["requests"][0]["id"];
-    let host = Host::start(project.command(), false, None).await;
-    let bad = host
-        .result("verify", json!({"scope":{"kind":"all"},"comment":SECRET}))
-        .await;
+    let mut wire = crate::support::wire::Wire::start(project.command(), SECRET, false).await;
+    let args = json!({"id":id});
+    let logs = wire.tool("request_logs", args).await;
+    for payload in [
+        &logs["result"]["content"],
+        &logs["result"]["structuredContent"],
+    ] {
+        let text = payload.to_string();
+        assert!(
+            text.contains("before") && text.contains("after"),
+            "MCP-SCRUBBED: preserve useful log text in each result representation"
+        );
+    }
+
+    // This error originates inside Verify and includes a project-authored name,
+    // rather than depending on the server refusing any particular client input.
+    project.declare(&artifact(
+        "app",
+        &format!("eval review : {SECRET} = {{ title = \"Broken profile\" }}"),
+    ));
+    let broken = wire.tool("config_check", json!({})).await;
     assert_eq!(
-        bad.is_error,
-        Some(true),
-        "MCP-SCRUBBED: refuses input carrying a saved credential"
+        broken["result"]["isError"], true,
+        "MCP-SCRUBBED: the tool reports a bad declaration without exposing its secret"
     );
     assert!(
-        !serde_json::to_string(&bad).unwrap().contains(SECRET),
-        "MCP-SCRUBBED: an operational error cannot echo its input credential"
+        broken.to_string().contains("Unknown profile"),
+        "MCP-SCRUBBED: a scrubbed operational diagnostic stays useful"
     );
-    // The SDK rejects an unsupported protocol version before the tool handler. It
-    // normally echoes the rejected value in error data, so check that boundary too.
-    use rmcp::{
-        ServiceError,
-        model::{CallToolRequest, CallToolRequestParams, ClientRequest, RequestMetaObject},
-        service::PeerRequestOptions,
-    };
-    let meta: RequestMetaObject =
-        serde_json::from_value(json!({"io.modelcontextprotocol/protocolVersion":SECRET})).unwrap();
-    let call = CallToolRequest::new(CallToolRequestParams::new("doctor"));
-    let request = host
-        .peer
-        .send_request_with_option(
-            ClientRequest::CallToolRequest(call),
-            PeerRequestOptions::with_timeout(WATCHDOG).with_meta(meta),
+
+    // rmcp rejects unsupported protocol metadata before invoking the tool. It normally
+    // echoes the rejected value in error data, so this exercises the error path too.
+    let bad = wire
+        .request(
+            "tools/call",
+            json!({
+                "name":"doctor", "arguments": {},
+                "_meta": {"io.modelcontextprotocol/protocolVersion": SECRET}
+            }),
         )
-        .await
+        .await;
+    assert!(
+        bad["error"].is_object(),
+        "MCP-STANDARD: unsupported protocol metadata is a JSON-RPC error"
+    );
+    wire.close().await;
+
+    project.declare(&artifact("app", &format!(
+        "eval sign-{SECRET} : human = {{ title = \"Human review\"\n instruction = \"Review the input.\" }}"
+    )));
+    project.json(
+        "MCP-SIGNOFFS",
+        &["limits", "--signoff-idle-grace", "0", "--json"],
+    );
+    let mut wire = crate::support::wire::Wire::start(project.command(), SECRET, true).await;
+    let seed = wire.tool("verify", json!({"scope":{"kind":"all"}})).await;
+    let run = seed["result"]["_meta"]["dev.artifactize/run"]
+        .as_str()
         .unwrap();
-    let Err(ServiceError::McpError(protocol)) = request.await_response().await else {
-        panic!("MCP-SCRUBBED: unsupported protocol metadata must produce a JSON-RPC error");
-    };
-    assert!(
-        !serde_json::to_string(&protocol).unwrap().contains(SECRET),
-        "MCP-SCRUBBED: SDK-generated JSON-RPC error data is scrubbed too"
+    let task = seed["result"]["taskId"].as_str().unwrap();
+    let audit = project.run(&["run", "show", run, "--wait"]);
+    assert_eq!(
+        audit.status.code(),
+        Some(5),
+        "MCP-SIGNOFFS: Task's Run settled YELLOW"
     );
-    let logs = host
-        .read("MCP-SCRUBBED", "request_logs", json!({"id":id}))
-        .await
-        .to_string();
-    assert!(
-        logs.contains("before") && logs.contains("after") && !logs.contains(SECRET),
-        "MCP-SCRUBBED: show useful log text without the managed secret: {logs}"
+    let done = wire.request("tasks/get", json!({"taskId":task})).await;
+    assert_eq!(
+        done["result"]["status"], "completed",
+        "MCP-TASK-OUTCOME: Task settled"
     );
-    host.close().await;
+    let result = &done["result"]["result"];
+    assert_eq!(
+        result["structuredContent"]["run"], run,
+        "MCP-TASK-OUTCOME: result retains the Run reference"
+    );
+    assert_eq!(
+        result["structuredContent"]["outcome"], "YELLOW",
+        "MCP-TASK-OUTCOME: result retains the Run outcome"
+    );
+    for payload in [&result["content"], &result["structuredContent"]] {
+        assert!(
+            payload.to_string().contains("app/sign-"),
+            "MCP-SCRUBBED: preserve the nonsecret part of the sign-off reference in the Task result"
+        );
+    }
+    wire.close().await;
 }
 
 #[tokio::test]
@@ -550,7 +587,7 @@ async fn released_logs_are_paged_and_project_bound_and_match_cli() {
             .await
             .is_error,
         Some(true),
-        "MCP-PROJECT / VE-STATE-PRIVATE: another project cannot inspect a request by knowing its ID"
+        "MCP-PROJECT: another project cannot inspect a request by knowing its ID"
     );
     host.close().await;
 }
