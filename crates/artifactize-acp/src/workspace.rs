@@ -111,10 +111,15 @@ pub fn isolated_probe(
     prefix: &str,
     workspace: Option<&std::path::Path>,
 ) -> Result<crate::platform::PrivateTempDir, artifactize_foundation::platform::probe::Error> {
-    artifactize_foundation::platform::probe::directory(
-        prefix,
-        &crate::platform::temporary_directory(),
-        workspace,
-        |ancestor| crate::platform::entry_exists(&ancestor.join(".git")),
-    )
+    isolated_probe_in(prefix, &crate::platform::temporary_directory(), workspace)
+}
+
+pub(crate) fn isolated_probe_in(
+    prefix: &str,
+    parent: &Path,
+    workspace: Option<&Path>,
+) -> Result<crate::platform::PrivateTempDir, artifactize_foundation::platform::probe::Error> {
+    artifactize_foundation::platform::probe::directory(prefix, parent, workspace, |ancestor| {
+        crate::platform::entry_exists(&ancestor.join(".git"))
+    })
 }

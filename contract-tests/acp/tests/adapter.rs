@@ -964,15 +964,16 @@ async fn script_launch_pins_the_interpreter_entry_and_package_before_admission()
             "updated pinned code"
         );
         let lazy = script_answer(&mut connection, &sid, "show lazy module path").await;
-        assert!(
-            std::fs::write(&lazy, "export default 'changed after admission';").is_err(),
-            "ACP-TRUST: the interpreter's actual lazy dependency must not be owner-writable"
-        );
-        assert!(
-            launch
-                .recheck_reuse(&fixture.workspace, &mut child)
-                .unwrap()
-        );
+        assert!(launch.recheck_reuse(&fixture.workspace, &mut child).unwrap());
+        // The owner may edit the private copy. Detect it even though the original
+        // installation and the Workspace Trust grant are unchanged.
+        std::fs::write(&lazy, "export default 'tampered lazy module';").unwrap();
+        assert!(!launch.recheck_reuse(&fixture.workspace, &mut child).unwrap(),
+            "ACP-TRUST: a changed staged dependency disqualifies warm reuse");
+        assert!(matches!(connection.start_prompt(&sid, "load lazy module").await,
+            Err(Problem::Failed(message)) if message.contains("ACP script snapshot changed")),
+            "ACP-TRUST: the retained connection must reject the changed stage even without an explicit reuse check");
+        std::fs::write(&lazy, "export default 'original lazy module';").unwrap();
         assert_eq!(
             script_answer(&mut connection, &sid, "load lazy module").await,
             "original lazy module",

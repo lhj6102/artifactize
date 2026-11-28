@@ -91,7 +91,7 @@ impl Launcher {
             cwd,
             checkout.as_deref().or(excluded),
             env,
-            stage,
+            stage.then_some(worktree.unwrap_or(cwd)),
         )
     }
 
@@ -101,7 +101,7 @@ impl Launcher {
         cwd: &Path,
         excluded: Option<&Path>,
         env: &Environment,
-        stage: bool,
+        stage: Option<&Path>,
     ) -> Result<Self, String> {
         let opened = |path: &Path| -> Result<File, String> {
             if let Some(workspace) = excluded
@@ -147,7 +147,7 @@ impl Launcher {
                 shim: None,
                 flags: &[],
             }
-            .open(command, args, cwd, excluded, stage, opened);
+            .open(command, args, excluded, stage, opened);
         }
         if let Some(runtime) =
             Runtime::from_path(&declared).or_else(|| Runtime::from_path(&command))
@@ -166,14 +166,7 @@ impl Launcher {
                 shim: None,
                 flags,
             }
-            .open(
-                command,
-                arguments.script(args),
-                cwd,
-                excluded,
-                stage,
-                opened,
-            );
+            .open(command, arguments.script(args), excluded, stage, opened);
         }
         if platform::image::native(&mut image).map_err(|error| error.to_string())?
             && !platform::image::batch(&command)
@@ -215,7 +208,7 @@ impl Launcher {
             shim: Some(bytes),
             flags: &[],
         }
-        .open(command, args, cwd, excluded, stage, opened)
+        .open(command, args, excluded, stage, opened)
     }
 }
 
@@ -272,9 +265,8 @@ impl Script<'_> {
         self,
         command: PathBuf,
         args: &[String],
-        cwd: &Path,
         excluded: Option<&Path>,
-        stage: bool,
+        stage: Option<&Path>,
         open_image: impl FnOnce(&Path) -> Result<File, String>,
     ) -> Result<Launcher, String> {
         let runtime_path = platform::canonicalize(&self.interpreter)
@@ -307,9 +299,7 @@ impl Script<'_> {
             }
         };
         check_outside(&entry)?;
-        let draft = stage
-            .then(|| platform::script_stage::Draft::new(cwd))
-            .transpose()?;
+        let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, &check_outside);
         snapshot.field(b"acp-script-launch-v2");
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
@@ -326,11 +316,6 @@ impl Script<'_> {
         let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
-                launch_args.extend(
-                    platform::image::NODE_SNAPSHOT_FLAGS
-                        .iter()
-                        .map(OsString::from),
-                );
                 let target = if let Some(package) = node_root(&entry)? {
                     check_outside(&package)?;
                     let relative = entry
@@ -378,7 +363,7 @@ impl Script<'_> {
         snapshot.field(trust::hash_args(args).as_bytes());
         let stage = snapshot
             .draft
-            .map(platform::script_stage::Draft::seal)
+            .map(platform::script_stage::Draft::finish)
             .transpose()
             .map_err(|error| error.to_string())?;
         let staged_path = |path: PathBuf| match &stage {

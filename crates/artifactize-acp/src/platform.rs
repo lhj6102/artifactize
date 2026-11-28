@@ -10,6 +10,7 @@ pub(crate) mod launch_source;
 pub mod path_serde;
 pub mod paths;
 pub mod program;
+mod script_parent;
 pub(crate) mod script_stage;
 
 pub use artifactize_foundation::platform::{
@@ -276,3 +277,17 @@ pub(crate) async fn spawn_windowless_verified(
 
 #[cfg(unix)]
 pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;
+
+/// Keep absolute interpreter paths in a trusted namespace, even when a caller redirected
+/// its temp directory somewhere other OS users can rename entries.
+pub(crate) fn script_directory(workspace: &Path) -> io::Result<PrivateTempDir> {
+    const PREFIX: &str = "artifactize-acp-script-";
+    let allocate = |parent: PathBuf| {
+        let parent = canonicalize(&parent)?;
+        script_parent::verify(&parent)?;
+        crate::workspace::isolated_probe_in(PREFIX, &parent, Some(workspace))
+            .map_err(io::Error::other)
+    };
+    allocate(temporary_directory())
+        .or_else(|error| std::env::home_dir().map_or(Err(error), allocate))
+}

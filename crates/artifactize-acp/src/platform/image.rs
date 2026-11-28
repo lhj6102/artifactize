@@ -376,13 +376,6 @@ pub(crate) fn set_executable(_: &File, _: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Node must preserve the descriptor-relative names of the detached Linux mount.
-#[cfg(target_os = "linux")]
-pub(crate) const NODE_SNAPSHOT_FLAGS: &[&str] =
-    &["--preserve-symlinks", "--preserve-symlinks-main"];
-#[cfg(not(target_os = "linux"))]
-pub(crate) const NODE_SNAPSHOT_FLAGS: &[&str] = &[];
-
 #[cfg(target_os = "linux")]
 fn native_magic(magic: [u8; 4]) -> bool {
     magic == *b"\x7fELF"

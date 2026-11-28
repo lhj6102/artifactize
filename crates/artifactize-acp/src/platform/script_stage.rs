@@ -7,20 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{PrivateTempDir, files, image};
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(windows)]
-mod windows;
-#[cfg(target_os = "linux")]
-use linux as os;
-#[cfg(target_os = "macos")]
-use macos as os;
-#[cfg(windows)]
-use windows as os;
+use super::{PrivateTempDir, files, image, private};
 
 #[derive(Clone, Copy)]
 enum Entry {
@@ -32,16 +19,15 @@ enum Entry {
     },
 }
 
-/// The draft can be written but is never passed to an interpreter.
+/// Assemble a private copy before publishing any of its paths to the interpreter.
 pub(crate) struct Draft {
     entries: BTreeMap<PathBuf, Entry>,
     directory: PrivateTempDir,
 }
 
 impl Draft {
-    pub fn new(cwd: &Path) -> Result<Self, String> {
-        let directory = crate::workspace::isolated_probe("artifactize-acp-script-", Some(cwd))
-            .map_err(|error| error.to_string())?;
+    pub fn new(workspace: &Path) -> Result<Self, String> {
+        let directory = super::script_directory(workspace).map_err(|error| error.to_string())?;
         Ok(Self {
             entries: BTreeMap::new(),
             directory,
@@ -79,44 +65,39 @@ impl Draft {
         );
     }
 
-    pub fn seal(self) -> io::Result<Stage> {
-        let sealed = os::Sealed::new(self.directory, &self.entries)?;
-        let root = sealed.root()?;
-        let mut current = self.entries.len();
-        verify_tree(&root, &mut current, Path::new(""), &self.entries)?;
-        if current != 0 || !sealed.is_current()? {
-            return Err(changed());
-        }
+    pub fn finish(self) -> io::Result<Stage> {
+        let root = private::PinnedDir::open(self.directory.path())?;
         Ok(Stage {
-            sealed,
+            root,
+            directory: self.directory,
             entries: self.entries,
         })
     }
 }
 
+/// The lease owns the pathname passed to the interpreter, with no additional OS privileges or
+/// locks. An OS user other than the owner cannot replace the private tree. Reattesting both
+/// names and contents detects changes to the copy independently of changes to the sources.
 pub(crate) struct Stage {
-    sealed: os::Sealed,
+    root: private::PinnedDir,
+    directory: PrivateTempDir,
     entries: BTreeMap<PathBuf, Entry>,
 }
 
 impl Stage {
     pub fn path(&self) -> &Path {
-        self.sealed.path()
+        self.directory.path()
     }
 
     pub fn verify(&self) -> io::Result<()> {
-        if !self.sealed.is_current()? {
+        let mut remaining = self.entries.len();
+        let root = self.root.handle();
+        if !private::is_owner_only(root)? || !super::same_directory(root, self.path())? {
             return Err(changed());
         }
-        // The detached Linux mount cannot gain writes and has no name to substitute. On the
-        // named platforms also attest the sealed tree at the live interpreter's path.
-        if os::RECHECK_CONTENTS {
-            let root = self.sealed.root()?;
-            let mut expected = self.entries.len();
-            verify_tree(&root, &mut expected, Path::new(""), &self.entries)?;
-            if expected != 0 {
-                return Err(changed());
-            }
+        verify_tree(root, &mut remaining, Path::new(""), &self.entries)?;
+        if remaining != 0 || !super::same_directory(root, self.path())? {
+            return Err(changed());
         }
         Ok(())
     }
@@ -132,6 +113,9 @@ fn verify_tree(
         let item = item?;
         let name = files::EntryName::new(&item.file_name()).ok_or_else(changed)?;
         let mut file = files::open_entry(directory, &name)?;
+        if !private::is_owner_only(&file)? {
+            return Err(changed());
+        }
         let metadata = file.metadata()?;
         let path = parent.join(item.file_name());
         match entries.get(&path) {
