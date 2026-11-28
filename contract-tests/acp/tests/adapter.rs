@@ -127,6 +127,16 @@ impl Fixture {
         }
     }
 
+    fn assert_scrubbed_state(&self) {
+        // The authored credential file is input, not output.
+        let mut remaining = MAX_STORED_BYTES;
+        assert_scrubbed_state(
+            &self.state,
+            &self.state.join("chat/secrets.json"),
+            &mut remaining,
+        );
+    }
+
     async fn save(&self, state: &Path, agent: CustomAgent) {
         self.save_with_secret(state, agent, SECRET).await;
     }
@@ -345,14 +355,7 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
         );
         drop(connection);
         process.terminate().await;
-        // Diagnostics or other results under the adapter's state root are observable too.
-        // The authored credential file is input, not output.
-        let mut remaining = MAX_STORED_BYTES;
-        assert_scrubbed_state(
-            &fixture.state,
-            &fixture.state.join("chat/secrets.json"),
-            &mut remaining,
-        );
+        fixture.assert_scrubbed_state();
         fixture.assert_workspace_spawn(1);
     })
     .await
@@ -572,9 +575,10 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             "ACP-REDACTED: retained stderr"
         );
         assert!(
-            stderr.len() < "noise ".len() * 100_000,
+            stderr.len() < WIDE_FIELD_BYTES,
             "ACP-REDACTED: stderr is bounded"
         );
+        fixture.assert_scrubbed_state();
     })
     .await
     .unwrap();
@@ -923,17 +927,45 @@ async fn committed_configuration_cannot_control_a_launch() {
     .unwrap();
 }
 
+// Try the public launch flow even if the adapter defers its decision until after
+// consent. The caller observes the candidate's side effects, not how it was refused.
+async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) {
+    let launch = match verify_launch(state, workspace, id) {
+        Ok(Ok(launch)) => launch,
+        Ok(Err(requirement)) => {
+            if trust::grant_trust(
+                Some(state),
+                Some(workspace),
+                requirement.agent_id,
+                requirement.scope,
+                requirement.fingerprint,
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            let Ok(Ok(launch)) = verify_launch(state, workspace, id) else {
+                return;
+            };
+            launch
+        }
+        Err(_) => return,
+    };
+    if let Ok((mut connection, process)) = launch.spawn(workspace, &Inventory::default()).await {
+        let _ = connection.initialize().await;
+        drop(connection);
+        process.terminate().await;
+    }
+}
+
 #[tokio::test]
 async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     let fixture = Fixture::new().await;
     let node = node_runtime();
     let marker = fixture.root.path().join("wrapper-started");
-    let entry = fixture.root.path().join("wrapper-agent.cjs");
-    std::fs::write(
-        &entry,
-        "require('node:fs').writeFileSync(process.env.FIXTURE_MARKER, 'started');",
-    )
-    .unwrap();
+    let entry = fixture.root.path().join("wrapper-agent.mjs");
+    write_node_marker_script(&entry, &marker);
     let wrapper = write_node_shim(&fixture.workspace);
     git(&fixture.workspace, &["init", "--quiet"]);
     git(
@@ -946,34 +978,39 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     agent.env.extend([
         ("FIXTURE_INTERPRETER".into(), node),
         ("FIXTURE_ENTRY".into(), entry.to_str().unwrap().into()),
-        ("FIXTURE_MARKER".into(), marker.to_str().unwrap().into()),
     ]);
     fixture.save(&fixture.state, agent).await;
-    assert!(
-        matches!(verify_launch(&fixture.state, &fixture.workspace, &fixture.id),
-        Err(error) if error.contains("launch declarations must be stored outside repositories")),
-        "ACP-NO-REPO-CONFIG: Workspace Trust must not admit a committed launch declaration"
-    );
-    let probe = tokio::time::timeout(
-        DEADLINE,
+    tokio::time::timeout(DEADLINE, async {
+        attempt_workspace_launch(&fixture.state, &fixture.workspace, &fixture.id).await;
+        assert!(
+            !marker.exists(),
+            "ACP-NO-REPO-CONFIG: a workspace launch never starts the script selected by the committed wrapper"
+        );
         catalog::probe_agent(
             &fixture.id,
             Some(&fixture.state),
             Some(&fixture.workspace),
             true,
-        ),
-    )
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "ACP-NO-REPO-CONFIG: a probe never starts the script selected by the committed wrapper"
+        );
+    })
     .await
     .unwrap();
-    assert!(
-        matches!(probe, AgentAvailability::Failed { error, .. }
-        if error.contains("launch declarations must be stored outside repositories")),
-        "ACP-NO-REPO-CONFIG: probes cannot bypass launch-source checks"
-    );
-    assert!(
-        !marker.exists(),
-        "ACP-NO-REPO-CONFIG: even the version probe must not start the script"
-    );
+}
+
+fn write_node_marker_script(script: &Path, marker: &Path) {
+    let marker = serde_json::to_string(marker.to_str().unwrap()).unwrap();
+    std::fs::write(
+        script,
+        format!(
+            "import {{ writeFileSync }} from 'node:fs';\nwriteFileSync({marker}, 'started');\n"
+        ),
+    )
+    .unwrap();
 }
 
 fn node_runtime() -> String {
@@ -1038,13 +1075,8 @@ fn run_native_case(case: &str, bin_dir: &Path, fixture_root: &Path) {
 }
 
 fn run_catalog_case(case: &str, directories: &[&Path], fixture_root: &Path) {
-    let path = std::env::join_paths(
-        directories
-            .iter()
-            .map(|dir| dir.to_path_buf())
-            .chain(parent_path()),
-    )
-    .unwrap();
+    // Keep the supplied candidates isolated from any locally installed agent.
+    let path = std::env::join_paths(directories).unwrap();
     let probes = make_directory(fixture_root.join("probes"));
     let mut child = Command::new(std::env::current_exe().unwrap());
     redirect_temporary_directory(&mut child, &probes);
@@ -1152,7 +1184,20 @@ fn builtin_preset_checks_the_interpreter_resolved_for_an_outside_shim() {
             "script-outside"
         };
         run_catalog_case(case, &[&bin, &runtimes], root.path());
-        assert!(!root.path().join("events.jsonl").exists());
+        let log = root.path().join("events.jsonl");
+        if inside {
+            assert!(
+                !log.exists(),
+                "ACP-PRESET-OUTSIDE: the workspace interpreter never ran"
+            );
+        } else {
+            assert!(
+                observations(&log)
+                    .iter()
+                    .any(|e| e["operation"] == "status"),
+                "ACP-PRESET-OUTSIDE: the same shim can run via an outside interpreter"
+            );
+        }
     }
 }
 
@@ -1161,12 +1206,21 @@ fn builtin_preset_cannot_stage_a_workspace_nested_inside_its_package() {
     let root = tempfile::tempdir().unwrap();
     let workspace = make_directory(root.path().join("workspace"));
     let bin = install_preset_shim(root.path());
-    let runtimes = make_directory(root.path().join("runtimes"));
-    copy_native("node", &runtimes);
+    let node = node_runtime();
+    let runtimes = Path::new(&node).parent().unwrap();
     std::fs::write(root.path().join("package.json"), "{}\n").unwrap();
-    std::fs::write(workspace.join("local.mjs"), "export const local = true;\n").unwrap();
-    run_catalog_case("script-inside", &[&bin, &runtimes], root.path());
-    assert!(!root.path().join("events.jsonl").exists());
+    std::fs::write(
+        root.path().join("agent/agent.mjs"),
+        "import '../workspace/local.mjs';\n",
+    )
+    .unwrap();
+    let marker = root.path().join("workspace-module-started");
+    write_node_marker_script(&workspace.join("local.mjs"), &marker);
+    run_catalog_case("script-inside", &[&bin, runtimes], root.path());
+    assert!(
+        !marker.exists(),
+        "ACP-PRESET-OUTSIDE: the nested workspace module never ran"
+    );
 }
 
 // Windows can require special privileges for file symlinks. The portable case above
@@ -1229,15 +1283,16 @@ async fn native_catalog_fixture() {
     tokio::time::timeout(DEADLINE, async {
         match case.as_str() {
             "inside" | "script-inside" => {
-                let selected = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
-                assert!(selected.iter().any(|e| e.id == id && e.tier == AgentTier::Preset));
-                assert!(matches!(verify_launch(&state, &workspace, &id), Err(error) if error.contains("inside the workspace")), "ACP-PRESET-OUTSIDE: catalog preset refuses a workspace launch input");
+                attempt_workspace_launch(&state, &workspace, &id).await;
             }
             "script-outside" => {
                 let result = verify_launch(&state, &workspace, &id).unwrap();
                 assert!(result.is_err(), "ACP-TRUST: an outside script preset still requires consent");
+                attempt_workspace_launch(&state, &workspace, &id).await;
             }
             "outside" => {
+                let selected = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
+                assert!(selected.iter().any(|e| e.id == id && e.tier == AgentTier::Preset));
                 let requirement = verify_launch(&state, &workspace, &id).unwrap().err().expect("preset consent");
                 trust::grant_trust(Some(&state), Some(&workspace), id.clone(), requirement.scope, requirement.fingerprint).await.unwrap();
                 let (mut connection, process) = verify_launch(&state, &workspace, &id).unwrap().unwrap()

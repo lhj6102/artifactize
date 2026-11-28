@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(count) = prompt.strip_prefix("fail ") {
                     let count: usize = count.parse()?;
                     let (left, right) = secret.split_at(secret.len() / 2);
-                    eprint!("{}", "noise ".repeat(100_000));
+                    eprint!("{}", "x".repeat(count));
                     eprintln!("fixture stderr: {secret}");
                     std::io::stderr().flush()?;
                     println!(
