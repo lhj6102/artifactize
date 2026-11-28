@@ -39,3 +39,38 @@ pub(crate) fn interrupt(pid: u32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
+
+/// Observe processes associated with this fixture, including ones started implicitly
+/// by an entry point. Both commands query the local operating system read-only.
+pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
+    #[cfg(unix)]
+    let mut inspect = {
+        let mut ps = Command::new("ps");
+        ps.args(["-ww", "-e", "-o", "pid=", "-o", "args="]);
+        ps
+    };
+    #[cfg(windows)]
+    let mut inspect = {
+        let mut cim = Command::new("powershell.exe");
+        cim.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"]);
+        cim
+    };
+    let output = super::checked_output(&mut inspect);
+    assert!(
+        output.status.success(),
+        "VE-STATE-SHARED: read fixture process inventory: {output:?}"
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            command.contains(tag).then(|| pid.parse().unwrap())
+        })
+        .collect()
+}
+
+pub(crate) fn program_alias(exe: &std::path::Path, dir: &std::path::Path, name: &str) {
+    let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe, alias).unwrap();
+}

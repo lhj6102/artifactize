@@ -1,0 +1,12 @@
+type = "files"
+path = "content.txt"
+
+[evals.agent]
+title = "Recorded Agent review"
+profile = { kind = "agent", backend = "release-fixture", model = "contract-model" }
+payload = { instruction = "Review the released fixture." }
+
+[evals.sign]
+title = "Recorded Human review"
+profile = { kind = "human" }
+payload = { instruction = "Read the released fixture." }

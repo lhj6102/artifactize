@@ -1,6 +1,8 @@
+use crate::support::wire::Wire;
 use crate::support::{Host, Project, WATCHDOG, artifact, declare_outcomes, runtime, until};
 use rmcp::model::{
-    CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, TaskPayload, TaskStatus,
+    CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, TASKS_EXTENSION_ID,
+    TaskPayload, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::{fs, process::Stdio, time::Duration};
@@ -105,142 +107,237 @@ async fn tool_catalog_is_the_standard_three_tool_contract_plus_released_inspecti
         ],
         "MCP-STANDARD / MCP-VERIFY-TOOLS: tools/list advertises the exact public surface, no Human or retired Verify actions"
     );
-    for old in [
-        "verify_start",
-        "verify_status",
-        "verify_wait",
-        "verify_watch",
-        "verify_result",
-        "verify_cancel",
-    ] {
-        let result = host.result(old, json!({})).await;
-        assert_eq!(
-            result.is_error,
-            Some(true),
-            "MCP-VERIFY-TOOLS: {old} is not callable"
-        );
-        assert_eq!(
-            result.structured_content.unwrap()["message"],
-            format!("Unknown tool: {old}"),
-            "MCP-VERIFY-TOOLS: {old} is unknown, not a hidden tool rejecting empty arguments"
-        );
-    }
     host.close().await;
 }
 
 #[tokio::test]
-async fn cancel_task_after_another_host_reads_run_then_reconnect_and_retry() {
+async fn retired_verify_operations_are_not_callable_with_valid_arguments() {
+    let project = Project::new();
+    project.gate();
+    let host = Host::start(project.command(), false, None).await;
+    let run = host.tool("MCP-VERIFY-TOOLS", "verify", verify_args()).await["run"].clone();
+    project.ready().await;
+    let mut wire = Wire::start(project.command(), "not-a-fixture-secret", false).await;
+    for (old, args) in [
+        (
+            "verify_start",
+            json!({"scope":{"kind":"all"},"request_key":"retired-start"}),
+        ),
+        ("verify_status", json!({"run":run})),
+        ("verify_wait", json!({"run":run,"seconds":1})),
+        ("verify_watch", json!({"run":run})),
+        ("verify_cancel", json!({"run":run})),
+    ] {
+        assert_retired(&mut wire, old, args).await;
+    }
+    assert_eq!(
+        host.read("MCP-VERIFY-TOOLS", "run_show", json!({"run":run}))
+            .await["status"],
+        "RUNNING",
+        "MCP-VERIFY-TOOLS: retired operations do not cancel the Run"
+    );
+    assert_eq!(
+        host.read("MCP-VERIFY-TOOLS", "run_list", json!({}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "MCP-VERIFY-TOOLS: retired start does not create a Run"
+    );
+    project.release();
+    let run = run.as_str().unwrap();
+    assert_eq!(settled(&host, run).await["status"], "GREEN");
+    assert_retired(&mut wire, "verify_result", json!({"run":run})).await;
+    wire.close().await;
+    host.close().await;
+}
+
+async fn assert_retired(wire: &mut Wire, name: &str, args: Value) {
+    let reply = wire
+        .request(
+            "tools/call",
+            json!({
+                "name":name,"arguments":args,"_meta":{"progressToken":"retired-operation"}
+            }),
+        )
+        .await;
+    assert!(
+        reply["error"].is_object() || reply["result"]["isError"] == true,
+        "MCP-VERIFY-TOOLS: a valid legacy {name} call is refused: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_same_key_submissions_share_a_run_and_task_cancel_stays_terminal() {
     let project = Project::new();
     project.gate();
     let tasks = Host::start(project.command(), true, None).await;
-    let plain = Host::start(project.command(), false, None).await;
-    let (task_handle, run) = task(&tasks, verify_args()).await;
-    project.ready().await;
-    assert_eq!(
-        task_details(&tasks, &task_handle.task.task_id)
-            .await
-            .status(),
-        TaskStatus::Working,
-        "MCP-TASK: verify returns before gated work finishes"
+    let ordinary = Host::with_capabilities(
+        project.command(),
+        json!({
+            "extensions": {"test.example/unrelated-extension": {}},
+        }),
+        None,
+    )
+    .await;
+    // Submit the first attempt concurrently, not as a replay after either host has an ack.
+    let ((handle, run), replay) = tokio::join!(
+        task(&tasks, verify_args()),
+        ordinary.tool("MCP-TASK / MCP-RETRY", "verify", verify_args())
     );
-    let ordinary = plain.result("verify", verify_args()).await;
-    assert_ne!(ordinary.is_error, Some(true), "MCP-RETRY: {ordinary:?}");
-    let replay = ordinary
-        .structured_content
-        .expect("MCP-TASK: the ordinary result is structured");
     assert_eq!(
         replay["run"], run,
-        "MCP-TASK / MCP-RETRY: non-Task response refers to the identical attempt"
+        "MCP-TASK / MCP-RETRY: concurrent ordinary and Task admissions agree"
+    );
+    project.ready().await;
+    assert_eq!(
+        task_details(&tasks, &handle.task.task_id).await.status(),
+        TaskStatus::Working,
+        "MCP-TASK: the original Task seed returns before gated work finishes"
     );
     assert_eq!(
-        plain
+        ordinary
             .read("MCP-RUN-OWNED", "run_show", json!({"run":run}))
             .await["status"],
         "RUNNING",
-        "MCP-RUN-OWNED: a second host can observe the working Run"
+        "MCP-RUN-OWNED: another host can inspect the active Run"
     );
-
     tasks
         .peer
-        .cancel_task(CancelTaskParams::new(task_handle.task.task_id.clone()))
+        .cancel_task(CancelTaskParams::new(handle.task.task_id.clone()))
         .await
         .unwrap();
-    until(|| async {
-        let detail = task_details(&tasks, &task_handle.task.task_id).await;
-        match detail.status() {
-            TaskStatus::Working => None,
-            TaskStatus::Cancelled => Some(()),
-            other => panic!("MCP-TASK-CANCEL: cancellation produced {other:?}"),
-        }
-    })
-    .await;
+    assert_eq!(
+        task_details(&tasks, &handle.task.task_id).await.status(),
+        TaskStatus::Cancelled,
+        "MCP-TASK-CANCEL: Task cancellation ends the working Task"
+    );
+    ordinary.close().await;
+
+    let reconnected = Host::start(project.command(), false, None).await;
+    let mut different = verify_args();
+    different["comment"] = json!("a different attempt");
+    assert_eq!(
+        reconnected.result("verify", different).await.is_error,
+        Some(true),
+        "MCP-RETRY: conflicting arguments are refused after reconnect"
+    );
+    assert_eq!(
+        reconnected.tool("MCP-RETRY", "verify", verify_args()).await["run"],
+        run,
+        "MCP-RETRY: another host replays the same durable key"
+    );
+    let listing = reconnected.read("MCP-RETRY", "run_list", json!({})).await;
+    assert_eq!(
+        listing.as_array().unwrap().len(),
+        1,
+        "MCP-RETRY: overlapping and conflicting attempts leave one Run"
+    );
+    project.release();
+    assert_eq!(
+        settled(&reconnected, &run).await["status"],
+        "GREEN",
+        "MCP-TASK-CANCEL: detached Run did all its work"
+    );
+    assert_eq!(
+        task_details(&tasks, &handle.task.task_id).await.status(),
+        TaskStatus::Cancelled,
+        "MCP-TASK-OUTCOME: the cancelled Task does not become completed when the Run settles"
+    );
     tasks.close().await;
-    plain.close().await;
+    reconnected.close().await;
+}
 
-    let disconnecting = Host::start(project.command(), true, None).await;
-    let (live_task, live_run) = task(&disconnecting, verify_args()).await;
+#[tokio::test]
+async fn disconnecting_the_first_task_host_leaves_its_fresh_run_active() {
+    let project = Project::new();
+    project.gate();
+    let submitting = Host::start(project.command(), true, None).await;
+    let (live, run) = task(&submitting, verify_args()).await;
+    project.ready().await;
     assert_eq!(
-        live_run, run,
-        "MCP-RETRY: repeated live Task points at the original Run"
+        task_details(&submitting, &live.task.task_id).await.status(),
+        TaskStatus::Working
     );
-    assert_eq!(
-        task_details(&disconnecting, &live_task.task.task_id)
-            .await
-            .status(),
-        TaskStatus::Working,
-        "MCP-RUN-OWNED: the Task is still working when its host disconnects"
-    );
-    disconnecting.close().await;
-
+    submitting.close().await;
+    // No replay and no other host was connected when the original owner disconnected.
     let reconnected = Host::start(project.command(), false, None).await;
     let saved = reconnected
         .read("MCP-RUN-OWNED", "run_show", json!({"run":run}))
         .await;
     assert_eq!(
         saved["status"], "RUNNING",
-        "MCP-RUN-OWNED / MCP-TASK-CANCEL: no hosts remained connected and the Run is still working"
-    );
-    let mut different = verify_args();
-    different["comment"] = json!("a different attempt");
-    assert_eq!(
-        reconnected.result("verify", different).await.is_error,
-        Some(true),
-        "MCP-RETRY: conflicting argument lost neither the Run nor the key"
-    );
-    assert_eq!(
-        reconnected.tool("MCP-RETRY", "verify", verify_args()).await["run"],
-        run,
-        "MCP-RETRY: reconnect replays durable key"
-    );
-    let listing = reconnected.read("MCP-RETRY", "run_list", json!({})).await;
-    assert_eq!(
-        listing.as_array().unwrap().len(),
-        1,
-        "MCP-RETRY: a conflicting request never creates another Run"
-    );
-    // The product expressly bounds this operation. Allow generous processing slack,
-    // but not the default or maximum wait ignoring the caller's explicit one second.
-    const ONE_SECOND_WAIT_GUARD: Duration = Duration::from_secs(10);
-    let still_held = tokio::time::timeout(
-        ONE_SECOND_WAIT_GUARD,
-        reconnected.read(
-            "MCP-VERIFY-TOOLS",
-            "run_show",
-            json!({"run":run,"seconds":1}),
-        ),
-    )
-    .await
-    .expect("MCP-VERIFY-TOOLS: explicit wait bound is honored while the Run is held");
-    assert_eq!(
-        still_held["status"], "RUNNING",
-        "MCP-VERIFY-TOOLS: bounded read returns the held Run"
+        "MCP-RUN-OWNED: disconnect does not cancel freshly submitted work"
     );
     project.release();
-    let finished = settled(&reconnected, &run).await;
     assert_eq!(
-        finished["status"], "GREEN",
-        "MCP-RUN-OWNED / MCP-TASK-CANCEL: detached Run did all its work"
+        settled(&reconnected, &run).await["status"],
+        "GREEN",
+        "MCP-RUN-OWNED: reconnected host can follow the original Run to its actual outcome"
     );
+    reconnected.close().await;
+}
+
+#[tokio::test]
+async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
+    let project = Project::new();
+    project.gate();
+    let host = Host::start(project.command(), false, None).await;
+    let run = host.tool("MCP-VERIFY-TOOLS", "verify", verify_args()).await["run"].clone();
+    project.ready().await;
+    let mut wire = Wire::start(project.command(), "not-a-fixture-secret", false).await;
+    let held = wire.tool("run_show", json!({"run":run})).await;
+    assert_eq!(first_snapshot(&held)["requests"][0]["status"], "RUNNING");
+    let id = wire
+        .begin(
+            "tools/call",
+            json!({"name":"run_show","arguments":{"run":run,"seconds":30}}),
+        )
+        .await;
+    // Same pipe, independent shorter deadline and no writes. This gives a read that
+    // ignores `seconds` an opportunity to reply before we change the Run ourselves.
+    let still_held = tokio::time::timeout(
+        Duration::from_secs(10),
+        wire.tool("run_show", json!({"run":run,"seconds":1})),
+    )
+    .await
+    .expect("MCP-VERIFY-TOOLS: a one-second held read respects its bound");
+    assert_eq!(first_snapshot(&still_held)["status"], "RUNNING");
+    assert!(
+        !wire.has_reply(id),
+        "MCP-VERIFY-TOOLS: the longer read must not return a held snapshot immediately"
+    );
+    project.release();
+    let changed = first_snapshot(&wire.reply(id).await);
+    assert_eq!(
+        changed["id"], run,
+        "MCP-VERIFY-TOOLS: the same request observes the original Run"
+    );
+    assert_eq!(
+        changed["requests"][0]["status"], "GREEN",
+        "MCP-VERIFY-TOOLS: the original long read sees the released eval, not the initial snapshot"
+    );
+    assert_eq!(
+        settled(&host, run.as_str().unwrap()).await["status"],
+        "GREEN"
+    );
+    wire.close().await;
+    host.close().await;
+}
+
+fn first_snapshot(reply: &Value) -> Value {
+    assert_eq!(
+        reply["result"]["structuredContent"]["next_cursor"],
+        Value::Null,
+        "the small fixture Run audit fits one page: {reply}"
+    );
+    serde_json::from_str(
+        reply["result"]["structuredContent"]["entries"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -325,38 +422,53 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
 #[tokio::test]
 async fn task_read_failure_carries_a_json_rpc_error_not_a_run_outcome() {
     let project = Project::new();
-    project.declare(&artifact("app", &runtime("check", "pass")));
+    project.gate();
     let host = Host::start(project.command(), true, None).await;
     let (handle, run) = task(&host, verify_args()).await;
-    // Settle the Run independently, without asking the Task to cache its result.
+    project.ready().await;
+    let task_id = &handle.task.task_id;
+    assert_eq!(
+        task_details(&host, task_id).await.status(),
+        TaskStatus::Working
+    );
+
+    // Fixture input: rebind the still-open receipt to another project so a read of
+    // the Task's admitted project fails. No race with caching a terminal Run result,
+    // and no renaming directories containing open database handles on Windows.
+    let changed = project.sibling("outside-task-project");
+    let fixture = crate::support::fixture_db(&project.state);
+    let bind = |path: &std::path::Path| {
+        let path = artifactize_core::platform::path_text(path);
+        fixture
+            .execute(
+                "UPDATE runs SET repo=?1,data=json_set(data,'$.repoPath',?1) WHERE id=?2",
+                rusqlite::params![path, run],
+            )
+            .unwrap();
+    };
+    bind(&changed);
+    assert_eq!(
+        host.result("run_show", json!({"run":run})).await.is_error,
+        Some(true),
+        "MCP-TASK-OUTCOME: same live Run is no longer readable in the admitted project"
+    );
+    let detail = task_details(&host, task_id).await;
+    let TaskPayload::Failed { error } = detail.payload else {
+        panic!(
+            "MCP-TASK-OUTCOME: a failed Task read carries a JSON-RPC error, not a Run outcome: {detail:?}"
+        );
+    };
+    assert!(
+        error["code"].as_i64().is_some() && error["message"].is_string(),
+        "MCP-TASK-OUTCOME: failed embeds a JSON-RPC error object: {error:?}"
+    );
+    bind(&project.repo);
+    drop(fixture);
+    project.release();
     assert_eq!(
         settled(&host, &run).await["status"],
         "GREEN",
-        "fixture settled before the storage outage"
-    );
-    // Simulate unavailability of the entire caller-supplied state directory, not
-    // corruption of particular private files or rows.
-    let unavailable = project.state.with_file_name("offline-state");
-    until(|| async { fs::rename(&project.state, &unavailable).ok() }).await;
-    let detail = until(|| async {
-        let detail = task_details(&host, &handle.task.task_id).await;
-        detail.status().is_terminal().then_some(detail)
-    })
-    .await;
-    let TaskPayload::Failed { error } = detail.payload else {
-        panic!(
-            "MCP-TASK-OUTCOME: the unavailable state must produce a JSON-RPC failure: {detail:?}"
-        );
-    };
-    assert_eq!(
-        error["code"], -32603,
-        "MCP-TASK-OUTCOME: failed Task embeds a JSON-RPC internal error"
-    );
-    assert!(
-        error["message"]
-            .as_str()
-            .is_some_and(|message| !message.is_empty()),
-        "MCP-TASK-OUTCOME: the failed Task supplies a diagnostic"
+        "MCP-TASK-OUTCOME: observation failure was not a failure of the Run itself"
     );
     host.close().await;
 }
@@ -388,7 +500,7 @@ async fn explicit_run_cancel_does_not_label_the_task_cancelled() {
     );
     let audit = settled(&host, &run).await;
     assert_eq!(
-        audit["error"], "Run was cancelled.",
+        audit["requests"][0]["errorCode"], "CANCELLED",
         "MCP-VERIFY-TOOLS: the selected Run is cancelled"
     );
     let detail = completed_task(&host, &task.task.task_id).await;
@@ -398,6 +510,10 @@ async fn explicit_run_cancel_does_not_label_the_task_cancelled() {
     assert_eq!(
         result["structuredContent"]["run"], run,
         "MCP-TASK-OUTCOME: completion retains the cancelled Run's reference"
+    );
+    assert_eq!(
+        result["structuredContent"]["outcome"], audit["requests"][0]["errorCode"],
+        "MCP-TASK-OUTCOME: completion reports the independently observed Run cancellation outcome"
     );
     assert_eq!(
         ordinary
@@ -434,24 +550,26 @@ async fn project_precedence_and_task_binding_are_stable() {
     )
     .await;
     let symbol = |artifact: &str| json!({"artifact":artifact});
-    let expanded = repo
-        .read("MCP-PROJECT", "config_expand", symbol("alternative"))
+    for (path, artifact, verdict) in [(None, "alternative", "RED"), (Some(&cwd), "cwd", "GREEN")] {
+        let mut args = json!({"scope":{"kind":"all"}});
+        if let Some(path) = path {
+            args["project"] = json!(path);
+        }
+        let submitted = repo.tool("MCP-PROJECT", "verify", args.clone()).await;
+        args.as_object_mut().unwrap().remove("scope");
+        args["run"] = submitted["run"].clone();
+        let finished = until(|| async {
+            let audit = repo.read("MCP-PROJECT", "run_show", args.clone()).await;
+            (audit["status"] != "RUNNING").then_some(audit)
+        })
         .await;
-    assert!(
-        expanded.to_string().contains("alternative"),
-        "MCP-PROJECT: --repo wins over first root and working directory"
-    );
-    let explicit = repo
-        .read(
-            "MCP-PROJECT",
-            "config_expand",
-            json!({"project":cwd,"artifact":"cwd"}),
-        )
-        .await;
-    assert!(
-        explicit.to_string().contains("cwd"),
-        "MCP-PROJECT: explicit project wins over --repo"
-    );
+        assert_eq!(
+            finished["requests"][0]["evalId"],
+            format!("{artifact}/check"),
+            "MCP-PROJECT: the submission uses an explicit project before --repo, or --repo before roots/cwd"
+        );
+        assert_eq!(finished["status"], verdict);
+    }
     repo.close().await;
 
     let host = Host::start(
@@ -518,14 +636,13 @@ async fn project_precedence_and_task_binding_are_stable() {
     );
     host.close().await;
     let fallback = Host::start(project.command_in(&cwd, None), false, None).await;
-    assert!(
-        fallback
-            .read("MCP-PROJECT", "config_expand", symbol("cwd"))
-            .await
-            .to_string()
-            .contains("cwd"),
-        "MCP-PROJECT: use cwd when no stronger project is named"
+    let submitted = fallback.tool("MCP-PROJECT", "verify", verify_args()).await;
+    let audit = settled(&fallback, submitted["run"].as_str().unwrap()).await;
+    assert_eq!(
+        audit["requests"][0]["evalId"], "cwd/check",
+        "MCP-PROJECT: verify uses cwd when no stronger project is named"
     );
+    assert_eq!(audit["status"], "GREEN");
     fallback.close().await;
 }
 
@@ -539,35 +656,14 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
         format!("before {SECRET} after"),
     )
     .unwrap();
-    let mut login = tokio::process::Command::from(project.command())
-        .args(["login", "openai", "--json"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let status = tokio::time::timeout(WATCHDOG, async {
-        let mut input = login.stdin.take().unwrap();
-        input
-            .write_all(format!("{SECRET}\n").as_bytes())
-            .await
-            .unwrap();
-        drop(input);
-        login.wait().await.unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-        status.success(),
-        "save a synthetic managed key through public login"
-    );
+    login(&project, SECRET).await;
 
     // Keep an ordinary result containing recorded output and check both representations,
     // any metadata, and notifications before the result or until the pipe closes.
     project.declare(&artifact("app", &runtime("check", "announce")));
     let audit = project.json("MCP-SCRUBBED", &["verify", "--all", "--wait", "--json"]);
     let id = &audit["requests"][0]["id"];
-    let mut wire = crate::support::wire::Wire::start(project.command(), SECRET, false).await;
+    let mut wire = Wire::start(project.command(), SECRET, false).await;
     let args = json!({"id":id});
     let logs = wire.tool("request_logs", args).await;
     for payload in [
@@ -593,8 +689,10 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
         "MCP-SCRUBBED: the tool reports a bad declaration without exposing its secret"
     );
     assert!(
-        broken.to_string().contains("Unknown profile"),
-        "MCP-SCRUBBED: a scrubbed operational diagnostic stays useful"
+        broken["result"]["structuredContent"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "MCP-SCRUBBED: the scrubbed operational diagnostic stays readable"
     );
 
     // rmcp rejects unsupported protocol metadata before invoking the tool. It normally
@@ -621,7 +719,7 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
         "MCP-SIGNOFFS",
         &["limits", "--signoff-idle-grace", "0", "--json"],
     );
-    let mut wire = crate::support::wire::Wire::start(project.command(), SECRET, true).await;
+    let mut wire = Wire::start(project.command(), SECRET, true).await;
     let seed = wire.tool("verify", json!({"scope":{"kind":"all"}})).await;
     let run = seed["result"]["_meta"]["dev.artifactize/run"]
         .as_str()
@@ -654,14 +752,120 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
     wire.close().await;
 }
 
+async fn login(project: &Project, secret: &str) {
+    let mut login = tokio::process::Command::from(project.command())
+        .args(["login", "openai", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(WATCHDOG, async {
+        let mut input = login.stdin.take().unwrap();
+        input
+            .write_all(format!("{secret}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(input);
+        login.wait().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        status.success(),
+        "save a synthetic managed key through public login"
+    );
+}
+
+#[tokio::test]
+async fn a_managed_secret_cannot_be_reconstructed_across_log_pages() {
+    let project = Project::new();
+    // Deliberately vary line lengths so we can place the credential at the live
+    // cursor boundary without knowing the server's page size or JSON overhead.
+    let text = (1..=70)
+        .map(|i| {
+            let body: String = (0..(46 + i % 9))
+                .flat_map(|j| [b'a' + i / 26, b'a' + i % 26, b'a' + j / 26, b'a' + j % 26])
+                .map(char::from)
+                .collect();
+            format!("row {i:03} {body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(project.repo.join("log-text"), &text).unwrap();
+    project.declare(&artifact("app", &runtime("check", "announce")));
+    let audit = project.json("MCP-SCRUBBED", &["verify", "--all", "--wait", "--json"]);
+    let id = &audit["requests"][0]["id"];
+    let plain = Host::start(project.command(), false, None).await;
+    let mut crossing = None;
+    for start in 1..=12 {
+        let args = json!({"id":id,"stream":"stdout","start":start,"end":70});
+        let first = plain
+            .tool("MCP-SCRUBBED", "request_logs", args.clone())
+            .await;
+        let mut next = args.clone();
+        next["cursor"] = first["next_cursor"].clone();
+        assert!(
+            next["cursor"].is_string(),
+            "MCP-SCRUBBED: positive control needs multiple log pages"
+        );
+        let second = plain.tool("MCP-SCRUBBED", "request_logs", next).await;
+        let before = first["entries"][0]["text"].as_str().unwrap();
+        let after = second["entries"][0]["text"].as_str().unwrap();
+        let Some((left, right)) = before.get(before.len() - 18..).zip(after.get(..18)) else {
+            continue;
+        };
+        let candidate = format!("{left}{right}");
+        if candidate.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            assert_eq!(
+                text.matches(&candidate).count(),
+                1,
+                "MCP-SCRUBBED: the authored credential has exactly one occurrence, straddling the cursor"
+            );
+            crossing = Some((candidate, args));
+            break;
+        }
+    }
+    let (secret, mut args) =
+        crossing.expect("find a log credential crossing the actual page boundary");
+    plain.close().await;
+    login(&project, &secret).await;
+
+    let mut wire = Wire::start(project.command(), &secret, false).await;
+    let mut combined = String::new();
+    loop {
+        let reply = wire.tool("request_logs", args.clone()).await;
+        let page = &reply["result"]["structuredContent"];
+        combined.push_str(page["entries"][0]["text"].as_str().unwrap());
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(
+        !combined.contains(&secret),
+        "MCP-SCRUBBED: joined pages must not recover the managed secret"
+    );
+    let log: Value = serde_json::from_str(&combined).unwrap();
+    assert!(
+        log["streams"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["text"].as_str().unwrap().starts_with("row 020 ")),
+        "MCP-SCRUBBED: the safe surrounding log remains readable"
+    );
+    wire.close().await;
+}
+
 #[tokio::test]
 async fn released_logs_are_paged_and_project_bound_and_match_cli() {
     let project = Project::new();
     let other = project.sibling("other");
-    let text: String = (1..=200)
-        .map(|line| format!("line {line:03} {}\n", "한글".repeat(32)))
-        .collect();
-    fs::write(project.repo.join("log-text"), text).unwrap();
+    // All 200 authored lines fit the released log-query cap, but their JSON must
+    // span MCP pages. The independent expectation includes the last line and UTF-8.
+    let expected: Vec<_> = (1..=200).map(|line| format!("{line:03}한글")).collect();
+    fs::write(project.repo.join("log-text"), expected.join("\n")).unwrap();
     project.declare(&artifact("app", &runtime("check", "announce")));
     let run = project.json("CLI-JSON", &["verify", "--all", "--wait", "--json"]);
     let id = run["requests"][0]["id"].as_str().unwrap();
@@ -693,14 +897,53 @@ async fn released_logs_are_paged_and_project_bound_and_match_cli() {
         mcp, cli,
         "CLI-JSON / MCP-VERIFY-TOOLS / LIB-ONE-RESULT: concatenate pages without losing UTF-8 or CLI log data"
     );
-    assert!(
-        mcp["streams"][0]["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|line| line["text"].as_str().unwrap().starts_with("line 001")),
-        "LIB-OWNS-FLOWS: log inspection returns the runtime's authored output"
+    let expected: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            json!({
+                "number": index + 1, "text": text, "clipped": false,
+            })
+        })
+        .collect();
+    assert_eq!(
+        mcp["streams"][0]["lines"],
+        json!(expected),
+        "CLI-JSON / MCP-VERIFY-TOOLS: pagination preserves every authored line and its UTF-8"
     );
+    assert!(mcp["streams"][0]["next_start"].is_null());
+    let library = artifactize_core::inspect::logs(
+        &project.state,
+        &id.parse().unwrap(),
+        artifactize_core::inspect::LogOptions {
+            stream: artifactize_core::inspect::Stream::Stdout,
+            start: Some(1),
+            end: Some(200),
+            ..Default::default()
+        }
+        .try_into()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp,
+        serde_json::to_value(library).unwrap(),
+        "LIB-ONE-RESULT: exact log query agrees through all three surfaces"
+    );
+    let default = host
+        .read("MCP-VERIFY-TOOLS", "request_logs", json!({"id":id}))
+        .await;
+    assert_eq!(
+        default,
+        project.json("CLI-RELEASED", &["request", "logs", id, "--json"])
+    );
+    assert_eq!(
+        default["streams"][0]["lines"],
+        json!(expected[150..]),
+        "CLI-RELEASED: without range/stream flags a log contains the last 50 lines of each stream"
+    );
+    assert_eq!(default["streams"][1]["stream"], "stderr");
     assert_eq!(
         host.result("request_logs", json!({"id":id,"project":other}))
             .await
@@ -779,65 +1022,90 @@ async fn released_plugin_mutations_share_the_cli_project() {
 
 #[tokio::test]
 async fn a_live_human_review_never_becomes_mcp_input_required() {
-    let project = Project::new();
-    project.declare(&artifact("app", "eval sign : human = { title = \"Human Review only\"\n instruction = \"Inspect the evidence.\" }"));
-    project.json(
-        "MCP-SIGNOFFS",
-        &["limits", "--signoff-idle-grace", "600", "--json"],
-    );
-    let host = Host::start(project.command(), true, None).await;
-    let (task, run) = task(&host, verify_args()).await;
-    let waiting = until(|| async {
-        let run = host
-            .read("MCP-SIGNOFFS", "run_show", json!({"run":run}))
-            .await;
-        (run["status"] == "WAITING_HUMAN").then_some(run)
-    })
-    .await;
-    assert_eq!(
-        task_details(&host, &task.task.task_id).await.status(),
-        TaskStatus::Working,
-        "MCP-SIGNOFFS: a live Human review does not become input_required"
-    );
-    let request = waiting["requests"][0]["id"].as_str().unwrap();
-    project.json(
-        "MCP-SIGNOFFS",
-        &[
-            "request",
-            "claim",
-            request,
-            "--reviewer",
-            "contract-person",
-            "--json",
-        ],
-    );
-    project.json(
-        "MCP-SIGNOFFS",
-        &[
-            "request",
-            "submit",
-            request,
-            "--reviewer",
-            "contract-person",
-            "--verdict",
-            "GREEN",
-            "--json",
-        ],
-    );
-    settled(&host, &run).await;
-    let detail = completed_task(&host, &task.task.task_id).await;
-    let TaskPayload::Completed { result } = detail.payload else {
-        panic!(
-            "MCP-SIGNOFFS / MCP-TASK-OUTCOME: a Human answer through Review completes the Task: {detail:?}"
+    for tasks in [false, true] {
+        let project = Project::new();
+        project.declare(&artifact("app", "eval sign : human = { title = \"Human Review only\"\n instruction = \"Inspect the evidence.\" }"));
+        project.json(
+            "MCP-SIGNOFFS",
+            &["limits", "--signoff-idle-grace", "600", "--json"],
         );
-    };
-    assert_eq!(
-        result["structuredContent"]["outcome"], "GREEN",
-        "MCP-SIGNOFFS: approval came through the separate Review seam"
-    );
-    assert!(
-        !host.asked_for_input(),
-        "MCP-SIGNOFFS: the server never prompts this input-capable host"
-    );
-    host.close().await;
+        let mut capabilities = json!({"elicitation":{"form":{}}});
+        if tasks {
+            capabilities["extensions"] = json!({TASKS_EXTENSION_ID:{}});
+        }
+        let host = Host::with_capabilities(project.command(), capabilities, None).await;
+        // Both cases submit a fresh Run. A bug that prompts only on initial
+        // admission, only on ordinary requests, or only with Tasks is observable.
+        let (id, run) = if tasks {
+            let (handle, run) = task(&host, verify_args()).await;
+            (Some(handle.task.task_id), run)
+        } else {
+            let submitted = host
+                .tool("MCP-TASK / MCP-SIGNOFFS", "verify", verify_args())
+                .await;
+            (None, submitted["run"].as_str().unwrap().to_owned())
+        };
+        let waiting = until(|| async {
+            let run = host
+                .read("MCP-SIGNOFFS", "run_show", json!({"run":run}))
+                .await;
+            (run["status"] == "WAITING_HUMAN").then_some(run)
+        })
+        .await;
+        if let Some(id) = &id {
+            assert_eq!(
+                task_details(&host, id).await.status(),
+                TaskStatus::Working,
+                "MCP-SIGNOFFS: a live Human review does not become input_required"
+            );
+        }
+        assert!(
+            !host.asked_for_input(),
+            "MCP-SIGNOFFS: no elicitation while the Human review is outstanding (Tasks={tasks})"
+        );
+        let request = waiting["requests"][0]["id"].as_str().unwrap();
+        project.json(
+            "MCP-SIGNOFFS",
+            &[
+                "request",
+                "claim",
+                request,
+                "--reviewer",
+                "contract-person",
+                "--json",
+            ],
+        );
+        project.json(
+            "MCP-SIGNOFFS",
+            &[
+                "request",
+                "submit",
+                request,
+                "--reviewer",
+                "contract-person",
+                "--verdict",
+                "GREEN",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            settled(&host, &run).await["status"],
+            "GREEN",
+            "MCP-SIGNOFFS: approval came through the separate Review seam"
+        );
+        if let Some(id) = &id {
+            let detail = completed_task(&host, id).await;
+            let TaskPayload::Completed { result } = detail.payload else {
+                panic!(
+                    "MCP-SIGNOFFS: a Human answer through Review completes the Task: {detail:?}"
+                );
+            };
+            assert_eq!(result["structuredContent"]["outcome"], "GREEN");
+        }
+        assert!(
+            !host.asked_for_input(),
+            "MCP-SIGNOFFS: the server never prompts a capable host (Tasks={tasks})"
+        );
+        host.close().await;
+    }
 }

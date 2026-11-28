@@ -1,5 +1,5 @@
 use crate::support::{
-    Host, Project, WATCHDOG, artifact, checked_output, json_output, runtime, until,
+    Host, Project, WATCHDOG, artifact, checked_output, json_output, platform, runtime, until,
 };
 use artifactize_core::{
     changes::Subscription,
@@ -24,7 +24,7 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
         artifact("basis", "basis = true"),
         artifact(
             "app",
-            &runtime("check", "pass")
+            &runtime("check", "count")
                 .replace("title = \"check\"", "title = \"check\"\n deps = [basis]")
         )
     ));
@@ -132,18 +132,21 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
         first.run.as_str(),
         "VE-UNCHANGED: CLI reuses a library-submitted Run's evidence"
     );
-    fs::write(
-        project.repo.join("content.txt"),
-        "changed fingerprint input",
-    )
-    .unwrap();
-    // No new Run is submitted. The current-worktree follower independently gets the
-    // new plan from the file change, rather than replaying the last Run's result.
-    let ready = |snapshot: &live::Current| {
+    let marker = project.repo.join("runtime-count");
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "ran\n",
+        "VE-UNCHANGED: the original eval executed once and an unchanged Verify did not run it again"
+    );
+    // Change the worktree while one scan is publishing its steps, not before a
+    // second scan. A one-shot final snapshot cannot pass this callback contract.
+    let plan_of = |snapshot: &live::Current| {
         snapshot
             .artifacts
             .iter()
-            .any(|artifact| artifact.name == "app" && artifact.plan == Plan::Run)
+            .find(|artifact| artifact.name == "app")
+            .unwrap()
+            .plan
     };
     let mut plans = Vec::new();
     let current = live::scan(
@@ -151,14 +154,34 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
         &project.state,
         CancellationToken::new(),
         |snapshot| {
-            plans.push(ready(&snapshot));
+            let plan = plan_of(&snapshot);
+            if plans.is_empty() {
+                assert_eq!(
+                    plan,
+                    Plan::Check,
+                    "LIB-FOLLOW: subscriber first sees this eval awaiting fingerprints"
+                );
+                fs::write(
+                    project.repo.join("content.txt"),
+                    "changed fingerprint input",
+                )
+                .unwrap();
+            }
+            plans.push(plan);
         },
     )
     .await
     .unwrap();
-    assert!(
-        ready(&current) && plans.contains(&true),
-        "LIB-FOLLOW: worktree updates report fresh evidence needs independently of Run settlement"
+    assert_eq!(plan_of(&current), Plan::Run);
+    assert_eq!(
+        plans.first(),
+        Some(&Plan::Check),
+        "LIB-FOLLOW: the scan emitted its initial live state"
+    );
+    assert_eq!(
+        plans.last(),
+        Some(&Plan::Run),
+        "LIB-FOLLOW: the same worktree follower publishes the changed plan with no new Run"
     );
     let changed = predict().await.unwrap();
     assert_eq!(
@@ -168,6 +191,15 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
     assert_ne!(
         before.evals[0].key, changed.evals[0].key,
         "VE-UNCHANGED: derive a different reuse identity for different inputs"
+    );
+    assert_eq!(
+        project.json("VE-UNCHANGED", &["verify", "--all", "--wait", "--json"])["status"],
+        "GREEN"
+    );
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "ran\nran\n",
+        "VE-UNCHANGED: changed input positively executes again"
     );
     host.close().await;
 }
@@ -384,7 +416,40 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
             "VE-STATE-SHARED: all writers made progress without an observation daemon"
         );
     }
+    let fixture_tag = project
+        .state
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let mut run_workers = std::collections::BTreeSet::new();
+    for id in &ids {
+        let view = runs::view(&context, id).await.unwrap();
+        if let Some(control) = view.run.control {
+            if let runs::Worker::Admitted { owner } = control.worker {
+                run_workers.insert(owner.pid.get());
+            }
+            run_workers.extend(control.supervisor.map(|owner| owner.pid.get()));
+        }
+    }
+    let permitted: std::collections::BTreeSet<_> =
+        run_workers.iter().copied().chain([host.pid]).collect();
+    let live_processes = platform::fixture_processes(fixture_tag);
+    assert!(
+        live_processes.contains(&host.pid),
+        "VE-STATE-SHARED: process inventory observes the live stdio positive control"
+    );
+    assert!(
+        live_processes.is_subset(&permitted),
+        "VE-STATE-SHARED: only the stdio host and processes owned by an individual Run may access fixture state; live {live_processes:?}, allowed {permitted:?}"
+    );
     host.close().await;
+    assert!(
+        platform::fixture_processes(fixture_tag).is_subset(&run_workers),
+        "VE-STATE-SHARED: the Runs stay active without either an observation host or a daemon"
+    );
     project.release();
     for id in &ids {
         let result = runs::wait(&context, id, Some(WATCHDOG), CancellationToken::new())
@@ -401,6 +466,12 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
             "LIB-ONE-RESULT: CLI reads the same settled result"
         );
     }
+    until(|| async {
+        platform::fixture_processes(fixture_tag)
+            .is_empty()
+            .then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -623,7 +694,7 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
 
     let publisher = Project::new();
     let reader = Project::new();
-    let declaration = artifact("app", &runtime("check", "pass"));
+    let declaration = artifact("app", &runtime("check", "count"));
     publisher.declare(&declaration);
     reader.declare(&declaration);
     let service_state = publisher.state.with_file_name("team-store");
@@ -656,17 +727,19 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
             output.status.success(),
             "LIB-OWNS-FLOWS: the team store provisions access to the test publisher and reader"
         );
-        remote::BearerToken::try_from(json_output(&output)["token"].as_str().unwrap().to_owned())
-            .unwrap()
+        json_output(&output)["token"].as_str().unwrap().to_owned()
     };
     let publisher_token = token("fixture-publisher", "read,publish");
     let reader_token = token("fixture-reader", "read");
+    // The authenticated team review store is also a real HTTP service, but does
+    // not offer either Streamable HTTP MCP or the old event-stream transport.
+    assert_not_mcp_over_http(&url, &reader_token).await;
     remote::login(
         Some(&publisher.state),
         Some(&publisher.repo),
         url.clone(),
         Share::Summary,
-        publisher_token,
+        remote::BearerToken::try_from(publisher_token).unwrap(),
     )
     .await
     .unwrap();
@@ -675,21 +748,26 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
         Some(&reader.repo),
         url,
         Share::Summary,
-        reader_token,
+        remote::BearerToken::try_from(reader_token).unwrap(),
     )
     .await
     .unwrap();
-    let published = publisher
-        .command()
-        .env_remove("ARTIFACTIZE_REMOTE")
-        .args(["verify", "--all", "--wait", "--json"])
-        .output()
-        .unwrap();
+    let published = checked_output(
+        publisher
+            .command()
+            .env_remove("ARTIFACTIZE_REMOTE")
+            .args(["verify", "--all", "--wait", "--json"]),
+    );
     assert!(
         published.status.success(),
         "LIB-OWNS-FLOWS: Verify publishes reusable evidence through the team store: {published:?}"
     );
     let audit = json_output(&published);
+    assert_eq!(
+        fs::read_to_string(publisher.repo.join("runtime-count")).unwrap(),
+        "ran\n",
+        "VE-UNCHANGED: the publishing fixture executes and records its evidence once"
+    );
     let key = audit["requests"][0]["key"]
         .as_str()
         .unwrap()
@@ -708,12 +786,12 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
         1,
         "LIB-OWNS-FLOWS: independent library client finds shared evidence without opening the publisher's state"
     );
-    let consumer = reader
-        .command()
-        .env_remove("ARTIFACTIZE_REMOTE")
-        .args(["verify", "--all", "--wait", "--json"])
-        .output()
-        .unwrap();
+    let consumer = checked_output(
+        reader
+            .command()
+            .env_remove("ARTIFACTIZE_REMOTE")
+            .args(["verify", "--all", "--wait", "--json"]),
+    );
     assert!(
         consumer.status.success(),
         "VE-UNCHANGED: a second machine can use the team store: {consumer:?}"
@@ -727,5 +805,54 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
         consumer["requests"][0]["source"]["runId"], audit["id"],
         "LIB-ONE-RESULT: remote reuse resolves the original Run"
     );
+    let marker = reader.repo.join("runtime-count");
+    assert!(
+        !marker.exists(),
+        "VE-UNCHANGED: the remote reuse did not run the eval on the second machine"
+    );
+    let forced = reader.json(
+        "VE-UNCHANGED",
+        &["verify", "--all", "--wait", "--force", "--json"],
+    );
+    assert_eq!(forced["status"], "GREEN");
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "ran\n",
+        "VE-UNCHANGED: executing this same eval on the reader writes the marker"
+    );
     server.kill().await.unwrap();
+}
+
+async fn assert_not_mcp_over_http(url: &url::Url, token: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = url.socket_addrs(|| None).unwrap()[0];
+    let initialize = json!({"jsonrpc":"2.0","id":47,"method":"initialize","params":{
+        "protocolVersion":rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
+        "capabilities":{},"clientInfo":{"name":"verify-contract","version":"1"},
+    }})
+    .to_string();
+    for (method, route, body) in [
+        ("POST", "/mcp", initialize.as_str()),
+        ("POST", "/", initialize.as_str()),
+        ("GET", "/sse", ""),
+    ] {
+        let reply = tokio::time::timeout(WATCHDOG, async {
+            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+            connection.write_all(format!("{method} {route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token, body.len()).as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            connection.read_to_string(&mut reply).await.unwrap();
+            reply
+        }).await.expect("MCP-STANDARD: the HTTP review-store probe does not start a persistent MCP session");
+        let (headers, body) = reply
+            .split_once("\r\n\r\n")
+            .expect("fixture received an HTTP response");
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("content-type: text/event-stream")
+                && !serde_json::from_str::<serde_json::Value>(body)
+                    .is_ok_and(|value| value["jsonrpc"] == "2.0" && value["id"] == 47),
+            "MCP-STANDARD: team review store is not an alternate MCP transport at {method} {route}: {reply}"
+        );
+    }
 }
