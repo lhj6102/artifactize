@@ -60,11 +60,7 @@ Runtime and Human evals need no model service, so you can go straight to [First 
 
 Run `artifactize doctor` at any time to check your state directory, configured credentials, desktop app, and whether a newer release is available. See [Agent evals](../concepts/evals.md#agent-evals) for custom providers and `logout`.
 
-### Antigravity for Chat only
-
-Install Google's Antigravity CLI (`agy` 1.5.1 or newer) and make it available on `PATH`. If you already signed into Antigravity with your Google account, Artifactize uses that sign-in. Otherwise, run `artifactize login antigravity`. Open the Google link and paste the code from the Antigravity page. The Antigravity CLI keeps your sign-in; Artifactize does not store it.
-
-Select an Antigravity model in Chat, or see your account's list with `artifactize models antigravity` (MCP: `models` with `provider: "antigravity"`). Sign out with `artifactize logout antigravity`; if your CLI does not support this, use `/logout` in Antigravity. For Agent evals, use the `gemini` API-key backend instead. Antigravity cannot be the target of a custom provider alias.
+To set up Chat, including Antigravity, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). `artifactize doctor` does not check Chat.
 
 ## Update and uninstall {#3-update-and-uninstall}
 
@@ -77,4 +73,4 @@ Select an Antigravity model in Chat, or see your account's list with `artifactiz
 | AppImage | Download and run the newer AppImage | Delete the AppImage file; if first launch installed the CLI commands, remove the `artifactize` and `artifactize-tools` symlinks in `~/.local/bin` and the command binaries in `${XDG_DATA_HOME:-$HOME/.local/share}/artifactize/bin` |
 | Cargo | Re-run `cargo binstall` or `cargo install --locked` | `cargo uninstall artifactize artifactize-tools` |
 
-Unpackaged installs keep their state in `~/.local/state/artifactize` (`%LOCALAPPDATA%\artifactize` on Windows); delete the directory printed on the first line of `artifactize doctor` if you want to remove all local history and caches.
+Unpackaged installs keep their state in `~/.local/state/artifactize` (`%LOCALAPPDATA%\artifactize` on Windows); delete the directory printed on the first line of `artifactize doctor` if you want to remove local Verify and Review history and caches.

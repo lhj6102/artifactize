@@ -114,11 +114,11 @@ Arti는 저장소를 살펴보고 팀에서 중요하게 여기는 기준을 물
 | **세 종류의 평가** | 한 워크플로에서 세 가지 평가 방식을 모두 쓸 수 있습니다. `runtime`에서는 테스트나 린터를 실행하고, `agent`에서는 LLM이 읽기 전용 도구로 평가 대상을 살펴보고 판정하며, `human`에서는 사람이 승인합니다. |
 | **입력 기반 재사용** | 평가에 쓰는 입력 내용으로 fingerprint(기본값 `artifactsum`)를 계산해 입력이 바뀌었는지 확인합니다. 다른 브랜치에서도 평가 입력이 바뀌지 않았다면 이전 결과를 그대로 재사용합니다. 팀원의 개발 환경과 CI에서도 마찬가지입니다. |
 | **백그라운드에서 계속 실행되는 Run** | `artifactize verify`로 시작한 Run은 백그라운드에서 실행됩니다. 에이전트가 평가에서 드러난 문제를 고치는 동안에도 Run은 계속 실행됩니다. 모든 자동 평가를 통과해야 Artifactize가 사람에게 승인을 요청합니다. |
-| **데스크톱 앱** | **Chat**에서 내장 에이전트와 작업합니다. **Verify**에서 Run을 살펴보고, Current에서 선언을 코드로 읽습니다. **Review**에서는 Human 리뷰를 맡아 판정을 제출합니다. |
+| **데스크톱 앱** | **Chat**에서 코딩 에이전트나 프로바이더 모델과 작업합니다. **Verify**에서 Run을 살펴보고, Current에서 선언을 코드로 읽습니다. **Review**에서는 Human 리뷰를 맡아 판정을 제출합니다. |
 | **Artifact 뷰어** | Artifact의 유형을 지정해 리뷰 도구를 재사용합니다. 전용 뷰어에서 파일, Markdown, 지정한 범위의 Artifactize 선언을 엽니다. Point를 지원하는 뷰어에서는 리뷰에 위치를 남길 수 있습니다. |
 
 ## 더 알아보기
 
-- [문서](https://artifactize.dev/docs/ko/): 핵심 개념, 가이드, 예제, CLI 및 MCP 레퍼런스를 확인할 수 있습니다.
+- [문서](https://artifactize.dev/docs/ko/): 핵심 개념, 가이드, 예제, CLI 및 MCP 레퍼런스를 확인할 수 있습니다. [터미널에서 Chat을 쓰는 방법](https://artifactize.dev/docs/ko/guides/interfaces.html#chat-from-the-terminal)도 볼 수 있습니다.
 - [Discord 커뮤니티](https://discord.gg/VswgKkPkS9): 질문을 올리고, 아이디어를 나누고, 도움을 요청할 수 있습니다.
 - [라이선스](../../LICENSE): Apache License 2.0에 따라 소스 코드를 공개합니다.

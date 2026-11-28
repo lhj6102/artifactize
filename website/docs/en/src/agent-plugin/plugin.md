@@ -30,6 +30,8 @@ Start a new Codex session in your project directory. Update later with `codex pl
 
 **Other hosts (manual setup)**: register `artifactize mcp` over stdio ([Register the MCP server](../reference/cli-and-mcp.md#register-the-mcp-server)) and attach the canonical [`hey-arti/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/hey-arti/SKILL.md) and [`focus-then-sweep/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/focus-then-sweep/SKILL.md) files to your conversation. Do not combine the plugin and a manual MCP registration in the same host.
 
+For Artifactize Chat, [configure its own MCP plugin](../guides/interfaces.md#connect-chat-to-verify) instead. The Claude Code and Codex installs above do not configure Chat.
+
 ## Hey Arti: shape and audit your project
 
 Invoke `/artifactize:hey-arti` in Claude Code or select `$artifactize:hey-arti` from the `$` skill picker in Codex:
