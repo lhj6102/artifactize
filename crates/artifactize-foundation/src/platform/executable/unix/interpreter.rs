@@ -17,6 +17,8 @@ pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
         return Err(unprotected());
     }
     let root = Path::new("/");
+    #[cfg(target_os = "linux")]
+    let kernel = open_without_magic_links(path)?;
     check(&super::open_verified_directory(root)?)?;
     let mut prefix = root.to_owned();
     let mut pending = components(path);
@@ -44,6 +46,20 @@ pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
                 } else if pending.is_empty() {
                     let file = super::open_verified_executable(&next)?;
                     check(&file)?;
+                    #[cfg(target_os = "linux")]
+                    if !super::same_file(&kernel, &next)? {
+                        return Err(unprotected());
+                    }
+                    // Use the caller's spelling for this final check so component
+                    // normalization cannot accidentally accept a non-file path.
+                    #[cfg(target_os = "macos")]
+                    if !super::same_file(&file, &fs::canonicalize(path)?)? {
+                        return Err(unprotected());
+                    }
+                    const EXECUTE_BITS: u32 = 0o111;
+                    if file.metadata()?.mode() & EXECUTE_BITS == 0 {
+                        return Err(unprotected());
+                    }
                     return Ok((next, file));
                 } else {
                     check(&super::open_verified_directory(&next)?)?;
@@ -63,6 +79,16 @@ fn components(path: &Path) -> VecDeque<OsString> {
 }
 
 pub(super) fn check(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let filesystem = rustix::fs::fstatfs(file)?.f_type;
+        // A user-supplied FUSE server can forge owner/mode for its inodes.
+        if filesystem == libc::FUSE_SUPER_MAGIC as rustix::fs::FsWord
+            || filesystem == rustix::fs::PROC_SUPER_MAGIC
+        {
+            return Err(unprotected());
+        }
+    }
     let metadata = file.metadata()?;
     let user = rustix::process::geteuid().as_raw();
     // Group or other users must not change an image or replace an ancestor. The
@@ -73,10 +99,27 @@ pub(super) fn check(file: &File) -> io::Result<()> {
         return Err(unprotected());
     }
     #[cfg(target_os = "macos")]
-    if !crate::platform::private::macos::has_no_grants(file)? {
+    if is_descriptor_filesystem(file)? || !crate::platform::private::macos::has_no_grants(file)? {
         return Err(unprotected());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_descriptor_filesystem(file: &File) -> io::Result<bool> {
+    use std::{ffi::CStr, mem::MaybeUninit, os::fd::AsRawFd};
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor remains open, fstatfs gets a full output buffer,
+    // and the successful result contains a NUL-terminated filesystem type.
+    unsafe {
+        if libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(matches!(
+            CStr::from_ptr(info.assume_init().f_fstypename.as_ptr()).to_bytes(),
+            b"devfs" | b"fdesc"
+        ))
+    }
 }
 
 fn unprotected() -> io::Error {
@@ -87,13 +130,21 @@ fn unprotected() -> io::Error {
 }
 
 #[cfg(target_os = "linux")]
-mod elf;
-#[cfg(target_os = "linux")]
-pub(super) use elf::validate as validate_native;
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn validate_native(_file: &File) -> io::Result<()> {
-    // Darwin's native image activator owns dyld selection. Unlike Linux it provides
-    // no user-configurable binfmt interpreter lookup for otherwise unrecognized images.
-    Ok(())
+fn open_without_magic_links(path: &Path) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    // Native lookup with the original spelling also rejects cwd-/process-dependent
+    // procfs links, including ones reached by a conventional symlink or a bind mount.
+    let fd = openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_MAGICLINKS,
+    )?;
+    Ok(fd.into())
 }
+
+#[cfg(target_os = "linux")]
+pub(super) mod elf;
+#[cfg(target_os = "macos")]
+pub(super) mod macho;

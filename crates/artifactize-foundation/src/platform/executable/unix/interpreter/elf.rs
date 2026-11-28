@@ -1,74 +1,128 @@
-//! Refuse an ELF interpreter lookup through shared or user-untrusted locations.
+//! Linux chooses the ELF reader from the machine ABI, not from EI_CLASS alone.
 
 use std::{
     ffi::OsStr,
     fs::File,
-    io,
+    io::{self, Read},
     os::unix::{ffi::OsStrExt, fs::FileExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-/// Program-header type for the path to the runtime loader, from the ELF ABI.
+/// Linux release builds support native little-endian x86-64 and AArch64.
+#[cfg(target_arch = "x86_64")]
+const MACHINE: u16 = 62;
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = 183;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const MACHINE: u16 = 0; // No native reader is declared for this target.
+/// Program-header type for the loader, from the ELF ABI.
 const PT_INTERP: u32 = 3;
 /// The kernel bounds the interpreter name including its NUL to PATH_MAX.
 const MAX_LOADER_NAME: u64 = libc::PATH_MAX as u64;
-/// Every supported ELF header fits; the 32-bit header is shorter than the 64-bit one.
+/// Native ELF64 header and program-header sizes.
 const ELF_HEADER: usize = 64;
-/// The largest native ELF32 or ELF64 program header occupies 56 bytes.
 const PROGRAM_HEADER: usize = 56;
+/// The kernel rejects zero or oversized tables before opening any loader.
+const MAX_TABLE_BYTES: u64 = 65_536;
 
-pub(in super::super) fn validate(file: &File) -> io::Result<()> {
+pub(in super::super) struct Loader {
+    pub path: PathBuf,
+    entry: u64,
+}
+
+impl Loader {
+    pub fn bound_image<'a>(&self, file: &'a File, pinned: &'a Path) -> io::Result<impl Read + 'a> {
+        // The original has already been sealed and checked. Only redirect the
+        // kernel's pathname lookup to a sealed snapshot of its original loader.
+        let path = pinned.as_os_str().as_bytes();
+        let start = file.metadata()?.len().to_le_bytes();
+        let length = (path.len() as u64 + 1).to_le_bytes();
+        // ELF64 p_offset and p_filesz are the fields Linux reads for PT_INTERP.
+        const OFFSET: u64 = 8;
+        const FILE_SIZE: u64 = 32;
+        const WORD: u64 = size_of::<u64>() as u64;
+        let prefix = Segment::new(file, 0, self.entry + OFFSET);
+        let middle = Segment::new(file, self.entry + OFFSET + WORD, FILE_SIZE - OFFSET - WORD);
+        let body = Segment::new(
+            file,
+            self.entry + FILE_SIZE + WORD,
+            u64::from_le_bytes(start) - (self.entry + FILE_SIZE + WORD),
+        );
+        Ok(prefix
+            .chain(io::Cursor::new(start))
+            .chain(middle)
+            .chain(io::Cursor::new(length))
+            .chain(body)
+            .chain(path)
+            .chain(&[0_u8][..]))
+    }
+}
+
+// File clones share a seek cursor. Positional reads let each slice hold a
+// separate cursor without depending on another slice's previous read length.
+struct Segment<'a> {
+    file: &'a File,
+    offset: u64,
+    remaining: u64,
+}
+
+impl<'a> Segment<'a> {
+    fn new(file: &'a File, offset: u64, remaining: u64) -> Self {
+        Self {
+            file,
+            offset,
+            remaining,
+        }
+    }
+}
+
+impl Read for Segment<'_> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let limit = (data.len() as u64).min(self.remaining) as usize;
+        let count = self.file.read_at(&mut data[..limit], self.offset)?;
+        self.offset += count as u64;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
+pub(in super::super) fn loader(file: &File) -> io::Result<Option<Loader>> {
     let mut header = [0; ELF_HEADER];
-    let size = file.read_at(&mut header, 0)?;
-    if header[..size].get(..4) != Some(b"\x7fELF") {
-        // Do not hand a verified image to ambient binfmt handlers by accident.
+    file.read_exact_at(&mut header, 0)?;
+    // Reject competing ABI or binfmt interpretations (including ELF32 compat
+    // binaries); the only accepted layout is the native one checked below.
+    if MACHINE == 0
+        || &header[..7] != b"\x7fELF\x02\x01\x01"
+        || u16_at(&header, 18) != MACHINE
+        || !matches!(u16_at(&header, 16), 2 | 3) // ET_EXEC or ET_DYN
+        || usize::from(u16_at(&header, 52)) != ELF_HEADER
+        || usize::from(u16_at(&header, 54)) != PROGRAM_HEADER
+    {
         return Err(invalid());
     }
-    let (class, endian) = match &header[4..6] {
-        [1, 1] => (Class::Elf32, Endian::Little),
-        [1, 2] => (Class::Elf32, Endian::Big),
-        [2, 1] => (Class::Elf64, Endian::Little),
-        [2, 2] => (Class::Elf64, Endian::Big),
-        _ => return Err(invalid()),
-    };
-    // e_phoff, e_phentsize, and e_phnum from the kernel's ELF32/ELF64 header layouts.
-    let (table, size, count, expected) = match class {
-        Class::Elf32 => (
-            u64::from(endian.u32(&header[28..32])),
-            endian.u16(&header[42..44]),
-            endian.u16(&header[44..46]),
-            32,
-        ),
-        Class::Elf64 => (
-            endian.u64(&header[32..40]),
-            endian.u16(&header[54..56]),
-            endian.u16(&header[56..58]),
-            PROGRAM_HEADER as u16,
-        ),
-    };
-    // Linux rejects a zero, oversized, or extended-size table before it opens any loader.
-    const MAX_TABLE_BYTES: u64 = 65_536;
-    if size != expected || count == 0 || u64::from(size) * u64::from(count) > MAX_TABLE_BYTES {
+    let table = u64_at(&header, 32);
+    let size = PROGRAM_HEADER as u64;
+    let count = u64::from(u16_at(&header, 56));
+    let end = table.checked_add(size * count).ok_or_else(invalid)?;
+    if table < ELF_HEADER as u64
+        || count == 0
+        || size * count > MAX_TABLE_BYTES
+        || end > file.metadata()?.len()
+    {
         return Err(invalid());
     }
-    let mut entry = [0; PROGRAM_HEADER];
-    for index in 0..count {
-        let offset = table
-            .checked_add(u64::from(index) * u64::from(size))
-            .ok_or_else(invalid)?;
-        file.read_exact_at(&mut entry[..usize::from(size)], offset)?;
-        if endian.u32(&entry[..4]) != PT_INTERP {
+    let mut loader = None;
+    let mut program = [0; PROGRAM_HEADER];
+    for entry in (table..end).step_by(PROGRAM_HEADER) {
+        file.read_exact_at(&mut program, entry)?;
+        if u32::from_le_bytes(program[..4].try_into().expect("ELF p_type")) != PT_INTERP {
             continue;
         }
-        // p_offset and p_filesz are 32-bit fields in ELF32, 64-bit in ELF64.
-        let (start, length) = match class {
-            Class::Elf32 => (
-                u64::from(endian.u32(&entry[4..8])),
-                u64::from(endian.u32(&entry[16..20])),
-            ),
-            Class::Elf64 => (endian.u64(&entry[8..16]), endian.u64(&entry[32..40])),
-        };
-        if !(2..=MAX_LOADER_NAME).contains(&length) {
+        // One declaration, as produced by normal linkers. Reject ambiguity rather
+        // than choose among duplicated entries or reinterpret an embedded NUL.
+        let start = u64_at(&program, 8);
+        let length = u64_at(&program, 32);
+        if loader.is_some() || !(2..=MAX_LOADER_NAME).contains(&length) {
             return Err(invalid());
         }
         let mut name = vec![0; length as usize];
@@ -77,43 +131,22 @@ pub(in super::super) fn validate(file: &File) -> io::Result<()> {
             .strip_suffix(&[0])
             .filter(|name| !name.contains(&0))
             .ok_or_else(invalid)?;
-        super::trusted(Path::new(OsStr::from_bytes(raw)))?;
+        let path = Path::new(OsStr::from_bytes(raw)).to_owned();
+        loader = Some(Loader { path, entry });
     }
-    Ok(())
+    Ok(loader)
 }
 
-enum Class {
-    Elf32,
-    Elf64,
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("ELF halfword"))
 }
 
-enum Endian {
-    Little,
-    Big,
-}
-
-impl Endian {
-    fn u16(&self, bytes: &[u8]) -> u16 {
-        let bytes = bytes.try_into().expect("ELF halfword layout");
-        match self {
-            Self::Little => u16::from_le_bytes(bytes),
-            Self::Big => u16::from_be_bytes(bytes),
-        }
-    }
-    fn u32(&self, bytes: &[u8]) -> u32 {
-        let bytes = bytes.try_into().expect("ELF word layout");
-        match self {
-            Self::Little => u32::from_le_bytes(bytes),
-            Self::Big => u32::from_be_bytes(bytes),
-        }
-    }
-    fn u64(&self, bytes: &[u8]) -> u64 {
-        let bytes = bytes.try_into().expect("ELF doubleword layout");
-        match self {
-            Self::Little => u64::from_le_bytes(bytes),
-            Self::Big => u64::from_be_bytes(bytes),
-        }
-    }
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(
+        bytes[offset..offset + 8]
+            .try_into()
+            .expect("ELF doubleword"),
+    )
 }
 
 fn invalid() -> io::Error {
