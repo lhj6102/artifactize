@@ -60,7 +60,7 @@ async fn completed_task(host: &Host, id: &str) -> rmcp::model::DetailedTask {
 }
 
 #[tokio::test]
-async fn tool_catalog_is_the_standard_three_tool_contract_plus_released_inspections() {
+async fn tool_catalog_is_the_standard_three_tool_contract_plus_other_released_tools() {
     let project = Project::new();
     let host = Host::start(project.command(), true, None).await;
     assert!(
@@ -105,7 +105,7 @@ async fn tool_catalog_is_the_standard_three_tool_contract_plus_released_inspecti
             "tools_check",
             "verify"
         ],
-        "MCP-STANDARD / MCP-VERIFY-TOOLS: tools/list advertises the exact public surface, no Human or retired Verify actions"
+        "MCP-STANDARD / MCP-VERIFY-TOOLS: tools/list exposes the three Verify tools; every other tool stays as released"
     );
     host.close().await;
 }
@@ -538,6 +538,8 @@ async fn project_precedence_and_task_binding_are_stable() {
     project.gate();
     let alternative = project.sibling("alt");
     let cwd = project.sibling("cwd");
+    let explicit = project.sibling("explicit");
+    Project::declare_in(&explicit, &artifact("explicit", &runtime("check", "pass")));
     Project::declare_in(
         &alternative,
         &artifact("alternative", &runtime("check", "red")),
@@ -550,7 +552,10 @@ async fn project_precedence_and_task_binding_are_stable() {
     )
     .await;
     let symbol = |artifact: &str| json!({"artifact":artifact});
-    for (path, artifact, verdict) in [(None, "alternative", "RED"), (Some(&cwd), "cwd", "GREEN")] {
+    for (path, artifact, verdict) in [
+        (None, "alternative", "RED"),
+        (Some(&explicit), "explicit", "GREEN"),
+    ] {
         let mut args = json!({"scope":{"kind":"all"}});
         if let Some(path) = path {
             args["project"] = json!(path);
@@ -956,6 +961,7 @@ async fn released_logs_are_paged_and_project_bound_and_match_cli() {
 
 #[tokio::test]
 async fn released_plugin_mutations_share_the_cli_project() {
+    // MCP-VERIFY-TOOLS: "Every other tool stays as released" includes plugin mutations.
     let project = Project::new();
     let package = project.sibling("package");
     fs::write(
