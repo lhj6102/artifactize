@@ -39,3 +39,30 @@ fn other_text_loses_control_characters_and_is_clipped() {
         "[withheld: it contained part of the credential sent]"
     );
 }
+
+#[test]
+fn scrub_json_redacts_all_nested_values_and_object_keys() {
+    let inventory = Inventory::new([
+        "fixture-access-value".into(),
+        "fixture-refresh-value".into(),
+    ]);
+    let mut payload = serde_json::json!({
+        "unchanged": [17, "plain"],
+        "fixture-access-value": [
+            { "first": "Bearer fixture-refresh-value" },
+            "echoed fixture-access-value and fixture-refresh-value",
+        ],
+    });
+    assert!(inventory.scrub_json(&mut payload));
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "unchanged": [17, "plain"],
+            "[REDACTED]": [
+                { "first": "Bearer [REDACTED]" },
+                "echoed [REDACTED] and [REDACTED]",
+            ],
+        })
+    );
+    assert!(!inventory.scrub_json(&mut payload));
+}
