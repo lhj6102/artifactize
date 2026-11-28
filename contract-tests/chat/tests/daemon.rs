@@ -173,25 +173,26 @@ async fn cd_permission_once_the_first_answer_wins_and_only_it_reaches_the_agent(
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
     let other = artifactize_chat_client::Client::local(fixture.state.clone());
-    check_permission_order(
-        &fixture,
-        target.clone(),
-        &fixture.client,
-        "yes",
-        &other,
-        "no",
-    )
-    .await;
-    check_permission_order(&fixture, target, &other, "no", &fixture.client, "yes").await;
+    for answers in [
+        PermissionAnswers::YesFirst,
+        PermissionAnswers::NoFirst,
+        PermissionAnswers::Concurrent,
+    ] {
+        check_permission_answers(&fixture, target.clone(), &other, answers).await;
+    }
 }
 
-async fn check_permission_order(
+enum PermissionAnswers {
+    YesFirst,
+    NoFirst,
+    Concurrent,
+}
+
+async fn check_permission_answers(
     fixture: &Fixture,
     target: artifactize_chat_client::Target,
-    first: &artifactize_chat_client::Client,
-    winner: &str,
-    second: &artifactize_chat_client::Client,
-    loser: &str,
+    other: &artifactize_chat_client::Client,
+    answers: PermissionAnswers,
 ) {
     let previous_responses = fixture
         .observations()
@@ -199,10 +200,10 @@ async fn check_permission_order(
         .filter(|row| row["role"] == "permission-response")
         .count();
     let session = fixture.session(Some(target)).await;
-    let mut attached = first.attach(session.id.clone()).await.unwrap();
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
     next(&mut attached).await;
-    let prompt = format!("{winner} first permission fixture");
-    fixture.post(&session.id, &prompt).await;
+    let prompt = "gated permission fixture";
+    fixture.post(&session.id, prompt).await;
     let mut prefix = Vec::new();
     let permission = loop {
         let event = next(&mut attached).await;
@@ -210,7 +211,7 @@ async fn check_permission_order(
             Follow::Change {
                 item: Item::User { text },
                 ..
-            } if text == &prompt => prefix.push("user"),
+            } if text == prompt => prefix.push("user"),
             Follow::Change {
                 item: Item::TextDelta { text, .. },
                 ..
@@ -228,7 +229,7 @@ async fn check_permission_order(
         "CC-TYPED: separate plans and permission cards follow the user message"
     );
     observed(&mut attached, |event| matches!(event, Follow::State { session, .. } if session.running && session.waiting_permission)).await;
-    let mut other_view = second.attach(session.id.clone()).await.unwrap();
+    let mut other_view = other.attach(session.id.clone()).await.unwrap();
     assert!(
         matches!(next(&mut other_view).await, Follow::Replay { view, .. } if view.session.running && view.session.waiting_permission)
     );
@@ -237,31 +238,46 @@ async fn check_permission_order(
         request: permission.clone(),
         choice: choice.into(),
     };
-    // Both clients saw the same open request. The first reply is the daemon's
-    // acknowledgment, so the other answer cannot arrive ahead of it.
-    let first_reply = tokio::time::timeout(LIMIT, first.call(response(winner)))
-        .await
-        .expect("daemon acknowledges the first permission answer");
-    assert!(
-        matches!(first_reply, Ok(Reply::Flag(true))),
-        "CD-PERMISSION-ONCE: the first answer ({winner}) is accepted"
-    );
-    let second_reply = tokio::time::timeout(LIMIT, second.call(response(loser)))
-        .await
-        .expect("daemon acknowledges the later permission answer");
-    assert!(
-        refused_permission(&second_reply),
-        "CD-PERMISSION-ONCE: the later answer ({loser}) is refused"
-    );
-    // Hold the agent until both replies so the second answer is refused while the turn
+    // Both clients saw the same open request. In the ordered cases the acknowledgment
+    // proves which reached the daemon first. For the race, poll both calls together.
+    let yes = fixture.client.call(response("yes"));
+    let no = other.call(response("no"));
+    let (yes, no) = tokio::time::timeout(LIMIT, async {
+        match answers {
+            PermissionAnswers::YesFirst => (yes.await, no.await),
+            PermissionAnswers::NoFirst => {
+                let no = no.await;
+                (yes.await, no)
+            }
+            PermissionAnswers::Concurrent => tokio::join!(yes, no),
+        }
+    })
+    .await
+    .expect("daemon acknowledges both permission answers");
+    let winner = match (&yes, &no) {
+        (Ok(Reply::Flag(true)), refused) if refused_permission(refused) => "yes",
+        (refused, Ok(Reply::Flag(true))) if refused_permission(refused) => "no",
+        _ => panic!(
+            "CD-PERMISSION-ONCE: exactly one answer is accepted: yes={:?}, no={:?}",
+            yes.as_ref().map(|reply| as_value!(reply)),
+            no.as_ref().map(|reply| as_value!(reply)),
+        ),
+    };
+    match answers {
+        PermissionAnswers::YesFirst => assert_eq!(winner, "yes"),
+        PermissionAnswers::NoFirst => assert_eq!(winner, "no"),
+        PermissionAnswers::Concurrent => {}
+    }
+    // Hold the agent until both replies so the losing answer is refused while the turn
     // is still active, not just because the turn has already ended.
     let gate = fixture
         .root
         .path()
         .join("release-agent")
-        .with_extension(winner);
-    std::fs::write(gate, "finish the permission turn").unwrap();
+        .with_extension("permission");
+    std::fs::write(&gate, "finish the permission turn").unwrap();
     let saved = fixture.settled(&session.id).await;
+    std::fs::remove_file(gate).unwrap();
     assert_eq!(saved.turns[0].state, TurnState::Completed);
     assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Plan { steps } if steps.iter().any(|step| step.content == "Fixture plan step"))),
         "CC-TYPED: plans remain typed in the saved conversation");
