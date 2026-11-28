@@ -46,7 +46,7 @@ Crate names in these specs name roles. The published package names are the build
 
 ## Reviewer roles
 
-- **EG-ROLES**: `.artfprofiles` declares two reviewer roles, strict and standard. The strict role has no cheaper branch.
+- **EG-ROLES**: `.artfprofiles` declares two reviewer roles, strict and standard. Both follow `REVIEW_TIER`: `cheap` for fast, repeated verifies while the work still changes, `heavy` for the large final review.
 - **EG-ROLE-USE**: the strict role reviews the Base and Verify domains, every coverage eval, and the Review-invariant evals of ACP and Chat. Everything else uses the standard role. Which models a role runs is tuning and is not specified.
 
 ## What the shape achieves
