@@ -122,16 +122,14 @@ async fn run_show_reports_cli_origin() {
     let fixture = Fixture::new();
     fs::write(fixture.repo.join("release"), "released").unwrap();
     let cli = fixture.submit(None);
-    for (run, origin) in [(cli, json!({"kind":"cli"}))] {
-        let output = support::os::run(fixture.command().args(["run", "show", run.as_str()]));
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["origin"], origin);
-    }
+    let output = support::os::run(fixture.command().args(["run", "show", cli.as_str()]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["origin"], json!({"kind":"cli"}));
 }
 
 #[tokio::test]
