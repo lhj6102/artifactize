@@ -1,4 +1,4 @@
-//! Offline native Agent stand-in for the harness's prepared tool seam.
+//! Offline native Agent used by a declared Verify eval.
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -28,13 +28,15 @@ pub(super) fn run() {
     );
     assert_eq!(response(read())["protocolVersion"], "2025-11-25");
     mcp(2, "tools/list", json!({}));
-    assert_eq!(
-        response(read())["tools"],
-        json!([{
-            "name":"opaque_lookup","description":"Resolve the caller's opaque ticket",
-            "inputSchema":{"type":"object","required":["ticket"],"properties":{"ticket":{"type":"integer"}}},
-        }])
-    );
+    let listed = response(read());
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "contract_read_app")
+        .expect("VE-TOOLS-FROM-ENGINE: native eval received the declared, scoped tool");
+    assert_eq!(tool["description"], "Read this contract's authored content");
+    assert_eq!(tool["inputSchema"]["properties"]["path"]["type"], "string");
     write(
         json!({"type":"control_response","response":{"subtype":"success",
         "request_id":init["request_id"],"response":{"claude_code_version":"2.1.322","models":[]}}}),
@@ -43,11 +45,17 @@ pub(super) fn run() {
     mcp(
         3,
         "tools/call",
-        json!({"name":"opaque_lookup","arguments":{"ticket":47}}),
+        json!({"name":"contract_read_app","arguments":{"path":"content.txt"}}),
     );
-    assert_eq!(
-        response(read())["content"][0]["text"],
-        "opaque ticket accepted"
+    let result = response(read());
+    assert_ne!(result["isError"], true, "VE-TOOLS-FROM-ENGINE: {result}");
+    assert!(
+        result["content"].as_array().unwrap().iter().any(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("authored dependency contract marker"))
+        }),
+        "VE-TOOLS-FROM-ENGINE: the declared tool read the project's scoped file: {result}"
     );
     write(
         json!({"type":"result","subtype":"success","is_error":false,"result":"",
