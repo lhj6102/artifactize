@@ -24,10 +24,10 @@ need. Shape of its evals: [eval-graph.md](eval-graph.md).
 - **PRV-NO-DOMAIN**: `provider` knows no ACP, Chat session, `.artf` or Verify scheduling concept.
 - **PRV-TOOLS-INJECTED**: the turn driver runs only the tools its caller supplies. Which tools exist, who may run them and what they may touch is the caller's policy.
 - **PRV-CREDENTIAL-USE**: a managed credential is sent only to the provider endpoint it belongs to.
-- **PRV-WITHHELD**: a managed credential is never placed in a tool's arguments, a child process's environment or a plugin's configuration unless the user configured exactly that.
-- **PRV-SCRUB**: scrubbing a text removes every managed secret value from it. Each boundary that emits or stores text applies it: ACP, the Chat daemon and the Verify MCP server.
+- **PRV-WITHHELD**: a managed credential leaves `provider` only in a request to the endpoint it belongs to, or when a caller asks for that credential by name. The turn driver never places one in a tool's arguments.
+- **PRV-SCRUB**: scrubbing a text removes every managed secret value from it, including a value replaced while the text was being produced.
 
 ## Review invariants
 
-- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it there is no moment at which a different file can be run in its place.
+- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file can put a different file in its place.
 - **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.
