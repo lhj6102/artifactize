@@ -6,7 +6,7 @@ pub(crate) mod ipc;
 mod process;
 mod security;
 
-use std::{future::Future, io, ptr};
+use std::{future::Future, io, path::Path, ptr};
 
 use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 use windows_sys::Win32::{
