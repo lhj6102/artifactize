@@ -1,12 +1,13 @@
 //! The engine's session-history adapter for isolated Claude Code follow-ups.
 
-use artifactize_harness::{budgets::Budgets, claude};
+use artifactize_harness::claude;
 use rig_core::message::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     Continuation, FOLLOW_UP, ReviewSink, StartedFollowUp, definitions,
     error::{Code, Failure},
+    follow_up_limits,
     session::{self, Recorder},
 };
 use crate::{
@@ -53,8 +54,6 @@ pub(super) async fn follow_up(
             "The saved session does not name its backend and model.",
         )
     })?;
-    let defaults = session::Budgets::default();
-    let budgets = header.budgets.as_ref().unwrap_or(&defaults);
     let history = continuation
         .conversation
         .history()
@@ -89,6 +88,7 @@ pub(super) async fn follow_up(
     let tools = registry.sessions(continuation.state, None, cancellation.clone());
     let registry = registry.with_sessions(&tools);
     let definitions = definitions(registry.list());
+    let limits = follow_up_limits(continuation.conversation)?;
     recorder.event(session::Kind::Send(session::Send {
         text: Some(message.into()),
         framing: Some(framing),
@@ -107,12 +107,6 @@ pub(super) async fn follow_up(
         Vec::new(),
         Some(message.into()),
     )));
-    let limits = Budgets {
-        timeout: budgets.timeout_ms,
-        max_tokens: budgets.max_tokens,
-        max_tool_calls: budgets.max_tool_calls,
-    }
-    .resolve()?;
     let turn = claude::Turn {
         model,
         reasoning: header.reasoning.map(crate::config::Reasoning::as_str),

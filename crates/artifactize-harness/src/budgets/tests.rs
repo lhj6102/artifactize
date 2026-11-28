@@ -23,3 +23,16 @@ fn a_review_deadline_comes_from_the_profile_then_the_variable_then_thirty_minute
         );
     }
 }
+
+#[test]
+fn declared_deadlines_outside_the_protocol_bound_are_errors() {
+    for declared in [Duration::ZERO, Duration::MAX] {
+        let failure = Budgets {
+            timeout: Some(declared),
+            ..Budgets::default()
+        }
+        .resolve()
+        .unwrap_err();
+        assert_eq!(failure.code, Code::AgentError);
+    }
+}

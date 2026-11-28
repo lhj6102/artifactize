@@ -21,7 +21,7 @@ use budgets::Limits;
 use error::Attempt;
 use verdict::Priority;
 
-pub use http::review as review_http;
+pub use http::{FollowUp, follow_up as follow_up_http, review as review_http};
 
 /// The prepared inputs for a review. The engine builds the prompt and tool definitions.
 pub struct Review<'a> {

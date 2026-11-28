@@ -179,6 +179,22 @@ impl Context {
             origin: Origin::Cli,
         })
     }
+    /// Resolve a Run reference on this state directory, including its owning repository.
+    pub async fn for_run(
+        state: Option<&Path>,
+        id: &RunId,
+        executable: &Path,
+    ) -> Result<Self, String> {
+        let state = crate::store::state_dir(state)?;
+        let repo = crate::store::read_run_repo(&state, id).await?;
+        Self::new(&repo, Some(&state), executable)
+    }
+
+    /// Bounded, best-effort operational diagnostics from the Run's worker.
+    pub fn worker_diagnostics(&self, id: &RunId) -> String {
+        crate::process::run_worker_diagnostics(&self.state, id)
+    }
+
     /// Set the origin for new Runs started in this context, without changing read scope.
     #[must_use]
     pub fn with_origin(self, origin: Origin) -> Self {
@@ -190,6 +206,20 @@ impl Context {
         let executable = process::artifactize_executable()?;
         Self::new(repo, state, &executable)
     }
+}
+
+/// Check whether a backend may take an Agent execution in this project and state.
+/// This checks admission, not credentials or provider access; a custom HTTP name
+/// needs a local registration, and an unsupported backend cannot take a slot.
+pub fn check_eval_backend(
+    backend: &crate::config::Backend,
+    state: Option<&Path>,
+    repo: Option<&Path>,
+) -> Result<(), crate::agent::error::Failure> {
+    backend.admit(|name| {
+        let providers = crate::auth::providers::list(state, repo)?;
+        Ok(providers.custom.contains_key(name.as_str()))
+    })
 }
 
 pub async fn start(

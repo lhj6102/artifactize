@@ -55,8 +55,7 @@ pub(super) async fn verify(
         artifactize_core::runs::start(&runs, &selection, &options, request_key).await?;
     match follow {
         Follow::Watch => {
-            return super::run::watch(context_for_watch(&runs, context.json), observation.run)
-                .await;
+            return super::run::watch_run(&runs, observation.run).await;
         }
         Follow::Submit => {
             if context.json {
@@ -85,32 +84,13 @@ pub(super) async fn verify(
     }
     result?;
     let view = artifactize_core::runs::view(&runs, &observation.run).await?;
-    let diagnostics = runs
-        .state()
-        .join("runs")
-        .join(view.run.id.as_str())
-        .join("worker.stderr");
-    if let Ok(log) = artifactize_core::platform::open_regular(&diagnostics) {
-        use std::io::Read;
-        // Operational diagnostics stay bounded independently of owner command output.
-        const DIAGNOSTIC_BYTES: u64 = 64 * 1024;
-        let mut bytes = Vec::new();
-        let _ = log.take(DIAGNOSTIC_BYTES).read_to_end(&mut bytes);
-        let text = artifactize_core::platform::output_lines(&bytes);
-        let _ = io::stderr().lock().write_all(text.as_bytes());
-    }
+    let _ = io::stderr()
+        .lock()
+        .write_all(runs.worker_diagnostics(&view.run.id).as_bytes());
     if let Some(error) = view.run.error() {
         let _ = writeln!(io::stderr().lock(), "{error}");
     }
     let observed_at = time::OffsetDateTime::now_utc();
     super::render::verify(&view, context.json, observed_at)?;
     Ok(outcome_code(&view.run))
-}
-
-fn context_for_watch(runs: &artifactize_core::runs::Context, json: bool) -> Context {
-    Context {
-        repo: Some(runs.repo().to_path_buf()),
-        state_dir: Some(runs.state().to_path_buf()),
-        json,
-    }
 }

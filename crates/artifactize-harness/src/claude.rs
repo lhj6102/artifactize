@@ -185,6 +185,7 @@ pub async fn review(
     io: &mut impl Io,
 ) -> Result<Judgment, Failure> {
     let issues = Issues::new(review.red_at);
+    let system = crate::verdict::review_system(review.system);
     let mut parameters = api::parameters(Api::ClaudeAgent, review.reasoning, review.cache_key)?;
     api::output_format(Api::ClaudeAgent, &mut parameters, issues.schema.clone());
     io.event(Event::Started {
@@ -193,7 +194,7 @@ pub async fn review(
     });
     io.event(Event::Message {
         turn: 1,
-        message: &Message::system(review.system.clone()),
+        message: &Message::system(system.clone()),
         repair: false,
     });
     io.event(Event::Message {
@@ -204,7 +205,7 @@ pub async fn review(
     let turn = Turn {
         model: review.model,
         reasoning: review.reasoning,
-        system: &review.system,
+        system: &system,
         prompt: &review.prompt,
         tools: &review.tools,
         limits: review.limits,

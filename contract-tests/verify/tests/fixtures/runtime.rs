@@ -1,5 +1,11 @@
 //! Tiny cross-platform runtime eval; the test controls its continuation with files.
-use std::{env, fs, path::Path, process::ExitCode, thread, time::Duration};
+use std::{
+    env, fs,
+    path::Path,
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
+};
 
 fn main() -> ExitCode {
     let action = env::args().nth(1).expect("fixture action");
@@ -7,9 +13,17 @@ fn main() -> ExitCode {
         "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" => {
             if action.starts_with("gate") {
                 let marker = action.strip_prefix("gate").unwrap();
-                fs::write(format!("ready{marker}"), "ready").expect("publish fixture readiness");
+                let ready = format!("ready{marker}");
+                fs::write(&ready, "ready").expect("publish fixture readiness");
                 const MARKER_POLL: Duration = Duration::from_millis(10);
+                // The workspace owns this gate, not the CLI. Exit even if a failing test
+                // removes the workspace, or a faulty worker never requests cancellation.
+                const GATE_WATCHDOG: Duration = Duration::from_secs(120);
+                let deadline = Instant::now() + GATE_WATCHDOG;
                 while !Path::new("release").is_file() {
+                    if !Path::new(&ready).is_file() || Instant::now() >= deadline {
+                        return ExitCode::FAILURE;
+                    }
                     thread::sleep(MARKER_POLL);
                 }
             }
@@ -18,6 +32,11 @@ fn main() -> ExitCode {
             } else {
                 println!("contract runtime ran");
             }
+            ExitCode::SUCCESS
+        }
+        "mark" => {
+            fs::write("tool-ran", "ran").expect("publish the tool's side effect");
+            println!("{{}}");
             ExitCode::SUCCESS
         }
         "red" => ExitCode::from(7),

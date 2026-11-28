@@ -6,20 +6,20 @@ use std::{
 };
 
 use artifactize_core::{
-    inspect, store,
+    inspect,
     types::{RequestId, RunId},
 };
 
 use super::super::print_json;
 
 pub(super) async fn list(state: &Path, run: Option<RunId>, json: bool) -> Result<(), String> {
+    let views = inspect::requests(state, run.as_ref(), None).await?;
     if json {
-        print_json(
-            &inspect::request_list(state, run.as_ref(), None, time::OffsetDateTime::now_utc())
-                .await?,
-        )?;
+        print_json(&inspect::request_list_output(
+            &views,
+            time::OffsetDateTime::now_utc(),
+        ))?;
     } else {
-        let views = store::read_requests(state, run.as_deref()).await?;
         let mut out = io::stdout().lock();
         writeln!(out, "REQUEST\tRUN\tEVAL\tSTATUS\tREVIEWER").map_err(|e| e.to_string())?;
         for view in views {

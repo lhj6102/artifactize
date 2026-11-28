@@ -130,13 +130,12 @@ pub(super) async fn show(
     run_id: artifactize_core::types::RunId,
     mode: ShowMode,
 ) -> Result<u8, String> {
-    let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
-    let repo = artifactize_core::store::read_run_repo(&state, &run_id).await?;
-    let runs = artifactize_core::runs::Context::new(
-        &repo,
-        Some(&state),
+    let runs = artifactize_core::runs::Context::for_run(
+        context.state_dir.as_deref(),
+        &run_id,
         &artifactize_core::platform::current_executable().map_err(|e| e.to_string())?,
-    )?;
+    )
+    .await?;
     if let ShowMode::Wait { timeout } = mode {
         let (cancellation, listener) = super::cancellation_listener()?;
         let result =
@@ -175,13 +174,12 @@ pub(super) async fn cancel(
     context: Context,
     id: artifactize_core::types::RunId,
 ) -> Result<u8, String> {
-    let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
-    let repo = artifactize_core::store::read_run_repo(&state, &id).await?;
-    let runs = artifactize_core::runs::Context::new(
-        &repo,
-        Some(&state),
+    let runs = artifactize_core::runs::Context::for_run(
+        context.state_dir.as_deref(),
+        &id,
         &artifactize_core::platform::current_executable().map_err(|e| e.to_string())?,
-    )?;
+    )
+    .await?;
     print_json(&artifactize_core::runs::cancel(&runs, &id).await?)?;
     Ok(0)
 }
@@ -191,16 +189,22 @@ pub(super) async fn watch(
     context: Context,
     id: artifactize_core::types::RunId,
 ) -> Result<u8, String> {
-    let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
-    let repo = artifactize_core::store::read_run_repo(&state, &id).await?;
-    let runs = artifactize_core::runs::Context::new(
-        &repo,
-        Some(&state),
+    let runs = artifactize_core::runs::Context::for_run(
+        context.state_dir.as_deref(),
+        &id,
         &artifactize_core::platform::current_executable().map_err(|e| e.to_string())?,
-    )?;
+    )
+    .await?;
+    watch_run(&runs, id).await
+}
+
+pub(super) async fn watch_run(
+    runs: &artifactize_core::runs::Context,
+    id: RunId,
+) -> Result<u8, String> {
     let (cancellation, listener) = super::cancellation_listener()?;
     let result =
-        artifactize_core::runs::watch(&runs, &id, None, cancellation.clone(), |event| async move {
+        artifactize_core::runs::watch(runs, &id, None, cancellation.clone(), |event| async move {
             let mut out = io::stdout().lock();
             serde_json::to_writer(&mut out, &event).map_err(|e| e.to_string())?;
             writeln!(out)
@@ -214,7 +218,7 @@ pub(super) async fn watch(
     }
     result?;
     Ok(outcome_code(
-        &artifactize_core::runs::view(&runs, &id).await?.run,
+        &artifactize_core::runs::view(runs, &id).await?.run,
     ))
 }
 

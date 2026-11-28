@@ -61,6 +61,7 @@ libc = "0.2"
 hostname = "0.4.2"
 
 [target.'cfg(windows)'.dev-dependencies]
+artifactize-foundation.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

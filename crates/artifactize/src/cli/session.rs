@@ -9,8 +9,8 @@ use clap::Subcommand;
 use serde_json::json;
 
 use super::{cancellation_listener, print_json};
-use artifactize_core::agent::{self, session::Summary};
-use artifactize_core::inspect::session::{Selector, locate, send};
+use artifactize_core::agent;
+use artifactize_core::inspect::session::{self, Body, Selector};
 
 mod text;
 
@@ -44,27 +44,22 @@ pub(super) async fn execute(
 ) -> Result<u8, String> {
     match command {
         SessionCommand::Show { reference, summary } => {
+            let shown = session::inspect(state, &reference, summary).await?;
             if json {
-                print_json(
-                    &artifactize_core::inspect::session::show(state, &reference, summary).await?,
-                )?;
+                print_json(&shown.into_json())?;
             } else {
-                let located = locate(state, &reference).await?;
-                let conversation = located.load()?;
-                if summary {
-                    text::show_summary(&located, &Summary::new(&conversation))
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    text::show(&located, &conversation).map_err(|e| e.to_string())?;
+                match &shown.body {
+                    Body::Summary(summary) => text::show_summary(&shown.located, summary),
+                    Body::Events(conversation) => text::show(&shown.located, conversation),
                 }
+                .map_err(|e| e.to_string())?;
             }
         }
         SessionCommand::Send { reference, message } => {
-            let located = locate(state, &reference).await?;
             let (cancellation, listener) = cancellation_listener()?;
-            let result = send(state, repo, &located, &message, cancellation).await;
+            let result = session::send_to(state, repo, &reference, &message, cancellation).await;
             listener.abort();
-            let (send, answer) = result?;
+            let (located, send, answer) = result?;
             let (answer_text, attempts) = match answer {
                 agent::FollowUp::Started {
                     answer: Ok(text),

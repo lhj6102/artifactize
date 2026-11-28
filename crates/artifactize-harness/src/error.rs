@@ -53,12 +53,6 @@ impl Code {
     pub fn retryable(self) -> bool {
         matches!(self, Self::RateLimit | Self::Transient)
     }
-
-    /// Failures that every later review on the backend would repeat: the Run stops
-    /// admitting reviews on it.
-    pub fn stops_backend(code: &str) -> bool {
-        code == Self::Authentication.as_str() || code == Self::Quota.as_str()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

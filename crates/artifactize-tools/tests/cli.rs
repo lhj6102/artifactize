@@ -168,62 +168,83 @@ async fn normal_leader_exit_cleans_up_a_descendant_that_inherited_output() {
     assert!(finished.status.success(), "{finished:?}");
 }
 
-// A closing terminal sends SIGHUP: the launch stops and its program goes with it, long before
-// the help timeout would end it.
+// Only Unix sends SIGHUP and runs a subprocess for the native desktop opener.
 #[cfg(unix)]
-#[test]
-fn a_terminal_hang_up_stops_the_launch_and_its_program() {
-    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
-    use std::time::{Duration, Instant};
+#[tokio::test]
+async fn a_terminal_hang_up_stops_the_help_and_open_launches() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, net::TcpListener};
 
-    let root = os::tempdir();
-    let started = root.path().join("started");
-    os::compile(
-        root.path(),
-        "stub",
-        &format!(
-            r#"fn main() {{
-        std::fs::write({started:?}, std::process::id().to_string()).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(60));
-    }}"#
-        ),
-    );
-    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_artifactize-tools"))
-        .current_dir(root.path())
-        .env("PATH", root.path())
-        .args(["help", "stub", "sub"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let program = loop {
-        if let Some(pid) = fs::read_to_string(&started)
-            .ok()
-            .and_then(|text| text.parse().ok())
-        {
-            break Pid::from_raw(pid).unwrap();
+    // A test guard, not an ordering delay: the fixture's connection proves it has started.
+    const WATCHDOG: Duration = Duration::from_secs(30);
+    const FIXTURE: &str = r#"
+        use std::{io::{Read, Write}, net::TcpStream};
+        fn main() {
+            let mut connection = TcpStream::connect(std::env::var("TOOL_FIXTURE_ADDRESS").unwrap()).unwrap();
+            connection.write_all(b"ready").unwrap();
+            // Independently exit if the test drops its connection on failure.
+            let _ = connection.read(&mut [0]);
         }
-        assert!(Instant::now() < deadline, "the program did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let hung_up = Instant::now();
-    kill_process(Pid::from_child(&cli), Signal::HUP).unwrap();
-    // Well under the 10 s help timeout, which would otherwise be what ends it.
-    let bound = Duration::from_secs(5);
-    while cli.try_wait().unwrap().is_none() {
+    "#;
+    let root = os::tempdir();
+    os::compile(root.path(), "stub", FIXTURE);
+    os::compile(root.path(), os::opener_program(), FIXTURE);
+    let file = os::opener_input(root.path());
+    for (args, diagnostic) in [
+        (vec!["help", "stub", "sub"], "cancelled"),
+        (
+            vec!["open", file.file_name().unwrap().to_str().unwrap()],
+            "interrupted",
+        ),
+    ] {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut command =
+            tokio::process::Command::from(os::tools(env!("CARGO_BIN_EXE_artifactize-tools")));
+        let cli = command
+            .current_dir(root.path())
+            .env("PATH", root.path())
+            .env(
+                "TOOL_FIXTURE_ADDRESS",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut fixture = tokio::time::timeout(WATCHDOG, async {
+            let (mut fixture, _) = listener.accept().await.unwrap();
+            let mut ready = [0; 5];
+            fixture.read_exact(&mut ready).await.unwrap();
+            assert_eq!(&ready, b"ready");
+            fixture
+        })
+        .await
+        .expect("tool started before the interrupt");
+        os::hang_up(cli.id().unwrap()).unwrap();
+        let output = tokio::time::timeout(WATCHDOG, cli.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(os::exit_code(&output), 1);
         assert!(
-            hung_up.elapsed() < bound,
-            "the CLI kept running after SIGHUP"
+            artifactize_tools::text::output(&output.stderr)
+                .to_lowercase()
+                .contains(diagnostic),
+            "{args:?}: {output:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    while test_kill_process(program).is_ok() {
-        assert!(
-            hung_up.elapsed() < bound,
-            "the launched program outlived the hang-up"
+        assert_eq!(
+            tokio::time::timeout(WATCHDOG, fixture.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "opener or help program still owns its connection after the CLI returned"
         );
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

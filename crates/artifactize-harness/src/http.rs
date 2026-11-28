@@ -11,7 +11,7 @@ use crate::{
     Content, Event, ImageMime, Io, Review, api,
     budgets::check_deadline,
     error::Failure,
-    verdict::{Issues, Judgment},
+    verdict::{Issues, Judgment, review_system},
 };
 
 pub async fn review(
@@ -20,7 +20,7 @@ pub async fn review(
     io: &mut impl Io,
 ) -> Result<Judgment, Failure> {
     let issues = Issues::new(review.red_at);
-    let mut request = CompletionRequest::new(review.prompt).preamble(review.system);
+    let mut request = CompletionRequest::new(review.prompt).preamble(review_system(review.system));
     request.tools = review.tools;
     let api = client.api().into();
     let mut parameters = api::parameters(api, review.reasoning, review.cache_key)?;
@@ -83,6 +83,40 @@ pub async fn review(
             repair: true,
         });
         request.chat_history.push(repair);
+    }
+}
+
+/// The saved provider history and the new question, with no structured verdict format.
+/// The caller records the question before handing off the turn.
+pub struct FollowUp<'a> {
+    pub model: &'a artifactize_provider::names::ModelId,
+    pub request: CompletionRequest,
+    pub limits: crate::budgets::Limits,
+    pub cancellation: &'a tokio_util::sync::CancellationToken,
+}
+
+pub async fn follow_up(
+    client: &Client,
+    follow: FollowUp<'_>,
+    io: &mut impl Io,
+) -> Result<String, Failure> {
+    let mut request = follow.request;
+    let mut driver = driver::Driver::new(
+        client,
+        driver::Options {
+            model: follow.model,
+            deadline: follow.limits.deadline,
+            cancellation: follow.cancellation,
+            max_tokens: follow.limits.max_tokens,
+            max_tool_calls: follow.limits.max_tool_calls,
+        },
+    );
+    match driver
+        .run(&mut request, driver::Tools::Offered, &mut Handler(io))
+        .await?
+    {
+        driver::Answer::Final(response) => Ok(driver::text(&response)),
+        driver::Answer::ToolsDisabled => unreachable!("follow-up permits tools"),
     }
 }
 

@@ -22,6 +22,21 @@ use windows_sys::Win32::{
 mod desktop;
 pub(crate) use desktop::open_desktop;
 
+/// Arm console interrupt, break and close events now, before spawning a child.
+pub(crate) fn stop_requested() -> io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let mut interrupt = ctrl_c()?;
+    let mut brk = ctrl_break()?;
+    let mut close = ctrl_close()?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = brk.recv() => {},
+            _ = close.recv() => {},
+        }
+    })
+}
+
 /// A started program in a kill-on-close Job Object, so that its children die with it.
 pub(crate) struct Tree {
     // Close the job first if the caller drops without waiting.

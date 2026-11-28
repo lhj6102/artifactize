@@ -27,7 +27,16 @@ fn resolve_timeout(
     variable: Option<std::ffi::OsString>,
 ) -> Result<Duration, Failure> {
     if let Some(declared) = declared {
-        return Ok(declared);
+        return if declared.is_zero() || declared > Duration::from_millis(MAX_TIMEOUT_MS) {
+            Err(Failure::new(
+                Code::AgentError,
+                format!(
+                    "Agent timeout must be positive and at most {MAX_TIMEOUT_MS} milliseconds."
+                ),
+            ))
+        } else {
+            Ok(declared)
+        };
     }
     let Some(value) = variable else {
         return Ok(DEFAULT_TIMEOUT);
