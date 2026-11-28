@@ -197,16 +197,11 @@ fn split_list(list: &OsStr) -> Vec<OsString> {
 /// Unix names programs exactly; extensions carry no meaning for lookup.
 const USES_PATHEXT: bool = false;
 
-/// Any execute bit is the declared-command preflight rule.
-#[cfg(unix)]
-const EXECUTE_BITS: u32 = 0o111;
-
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata().is_ok_and(|metadata| {
-        metadata.is_file() && metadata.permissions().mode() & EXECUTE_BITS != 0
-    })
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+
+    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 #[cfg(windows)]

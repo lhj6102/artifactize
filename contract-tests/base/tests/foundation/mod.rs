@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, env, ffi::OsString, fs, path::Path};
 
 use artifactize_foundation::platform::{
     executable::{Launch, hash, open_verified_directory, open_verified_executable},
-    paths::canonical_target,
+    paths::{canonical_target, paths_equal},
     private::{create_private_dir, create_private_file, restrict_file},
     probe,
     process::{resolved_command, spawn_now},
@@ -13,6 +13,7 @@ use crate::support::{platform, run, temp_in};
 
 const SPAWN_PAYLOAD: &str = "BASE_CONTRACT_SPAWN_PAYLOAD";
 const SPAWN_VALUE: &str = "literal value with spaces";
+const PRIVACY_CASE: &str = "BASE_PRIVATE_FIXTURE";
 
 #[test]
 #[ignore = "launched by the resolved-executable fixture"]
@@ -60,7 +61,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     ]);
     let mut file = open_verified_executable(&path).unwrap();
     let digest = hash(&mut file).unwrap();
-    let output = run(async {
+    let (pid, output) = run(async {
         let (child, _lease) = Launch {
             path: &path,
             file,
@@ -78,7 +79,8 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
         .spawn_with(async |mut command| command.spawn())
         .await
         .unwrap();
-        child.wait_with_output().await.unwrap()
+        let pid = child.id().unwrap();
+        (pid, child.wait_with_output().await.unwrap())
     });
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -89,6 +91,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     );
     let launches = || fs::read_dir(cwd.join("launches")).unwrap().count();
     assert_eq!(launches(), 1);
+    assert!(cwd.join("launches").join(pid.to_string()).is_file());
 
     // The ordinary process seam must likewise avoid the adjacent native decoy.
     run(async {
@@ -121,10 +124,19 @@ fn decoy_path() -> OsString {
 
 #[test]
 fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory() {
-    let root = temp_in(&env::temp_dir());
-    let workspace = root.path().join("workspace");
+    privacy_case("foundation::probe_payload");
+}
+
+#[test]
+#[ignore = "launched with the native permission fixture"]
+fn probe_payload() {
+    if env::var_os(PRIVACY_CASE).is_none() {
+        return;
+    }
+    let root = env::current_dir().unwrap();
+    let workspace = root.join("workspace");
     let enclosed = workspace.join("nested");
-    let outside = root.path().join("scratch");
+    let outside = root.join("scratch");
     fs::create_dir_all(&enclosed).unwrap();
     fs::create_dir(&outside).unwrap();
     platform::share(&outside);
@@ -136,7 +148,7 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
         Ok(fs::canonicalize(ancestor)? == workspace_native)
     });
     assert!(error.is_err());
-    let alias = platform::directory_alias(&enclosed, &root.path().join("alias"));
+    let alias = platform::directory_alias(&enclosed, &root.join("alias"));
     assert!(
         probe::directory("probe-", &alias, None, |ancestor| Ok(
             ancestor == workspace || ancestor == workspace_native
@@ -150,6 +162,16 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
         .is_err()
     );
     assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
+    assert!(
+        probe::directory(
+            "../workspace/probe-",
+            &outside,
+            Some(&workspace_native),
+            |_| Ok(false)
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
 
     let lease = probe::directory("probe-", &outside, Some(&workspace_native), |ancestor| {
         Ok(fs::canonicalize(ancestor)? == workspace_native)
@@ -181,6 +203,21 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
     )
     .unwrap();
     fs::write(root.path().join("custom-enclosure"), b"").unwrap();
+    for name in [
+        "acp-agent.json",
+        "chat-session.json",
+        "verify-schedule.json",
+        "llm-catalog.json",
+    ] {
+        fs::write(root.path().join(name), b"not Foundation policy").unwrap();
+    }
+    let name = format!("acp-chat-verify.artf{}", std::env::consts::EXE_SUFFIX);
+    let program = parent.join(&name);
+    fs::copy(env::current_exe().unwrap(), &program).unwrap();
+    platform::executable(&program);
+    let resolved =
+        resolve_with(&program, &parent, |_| None).expect("domain terms are opaque names");
+    assert!(paths_equal(&resolved, &program));
 
     let lease = probe::directory("probe-", &parent, None, |_| Ok(false))
         .expect("Foundation does not interpret a caller's workspace files");
@@ -193,24 +230,25 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
 
 #[test]
 fn fnd_private_files_and_directories_exclude_other_users_in_a_shared_tree() {
+    privacy_case("foundation::private_files_payload");
+}
+
+fn privacy_case(case: &str) {
     let root = temp_in(&env::temp_dir());
     let output = platform::privacy_process()
         .current_dir(root.path())
-        .env("BASE_PRIVATE_FIXTURE", "1")
-        .args(["--ignored", "--exact", "foundation::private_files_payload"])
+        .env(PRIVACY_CASE, "1")
+        .args(["--ignored", "--exact", case])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("test foundation::private_files_payload ... ok")
-    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("test {case} ... ok")));
 }
 
 #[test]
 #[ignore = "launched with the native permission fixture"]
 fn private_files_payload() {
-    if env::var_os("BASE_PRIVATE_FIXTURE").is_none() {
+    if env::var_os(PRIVACY_CASE).is_none() {
         return;
     }
     let root = env::current_dir().unwrap();
@@ -263,9 +301,23 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let separate = root.path().join("separate");
     fs::create_dir(&separate).unwrap();
     let link = platform::directory_alias(&nested, &separate.join("link"));
+    // Existing entries reveal which spelling the host selects before the test
+    // asks the normalizer to resolve an uncreated suffix through the same alias.
+    for directory in [&separate, &real] {
+        fs::create_dir(directory.join("native target")).unwrap();
+    }
+    let through_link = link.join("..").join("native target");
+    let native = fs::canonicalize(&through_link).unwrap();
+    let normalized = canonical_target(&through_link).unwrap();
+    assert_eq!(fs::canonicalize(&normalized).unwrap(), native);
     assert_eq!(
-        canonical_target(&link.join("..").join("leaf")).unwrap(),
-        expected.join("leaf")
+        canonical_target(&through_link.join("leaf")).unwrap(),
+        normalized.join("leaf")
     );
+    let record = real.join("record");
+    fs::write(&record, b"identity").unwrap();
+    let record_alias = separate.join("record alias");
+    platform::file_alias(&record, &record_alias);
+    assert!(paths_equal(&record, &record_alias));
     assert_ne!(canonical_target(&nested).unwrap(), expected);
 }

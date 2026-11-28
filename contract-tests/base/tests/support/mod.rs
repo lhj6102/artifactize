@@ -1,7 +1,6 @@
 use std::{future::Future, path::Path};
 
 use artifactize_foundation::platform::private::{PrivateTempDir, private_tempdir_in};
-use artifactize_provider::llm::RuntimeBuilder;
 
 pub mod platform;
 
@@ -10,7 +9,7 @@ pub fn temp_in(parent: &Path) -> PrivateTempDir {
 }
 
 pub fn run<T>(future: impl Future<Output = T>) -> T {
-    RuntimeBuilder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("create fixture runtime")

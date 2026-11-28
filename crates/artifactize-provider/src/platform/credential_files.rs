@@ -1,22 +1,35 @@
 //! Native edges for provider-owned, atomically replaced credential files.
 
-use std::{fs::File, io, path::Path, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    path::Path,
+    time::Duration,
+};
 
-use super::{create_private_file, is_private_file, open_no_follow, open_regular, private_options};
+use super::{create_private_file, is_private_file, open_no_follow, open_regular};
 
 /// Wait briefly between attempts when another process has an exclusive native lock.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
-pub(crate) async fn lock(path: &Path) -> io::Result<File> {
+fn open_existing(path: &Path) -> io::Result<File> {
+    open_no_follow(OpenOptions::new().read(true).write(true), path)
+}
+
+fn private_lock(path: &Path) -> io::Result<File> {
+    // The file is private from its creation; an existing lock is checked on its handle.
     let file = match create_private_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            open_no_follow(private_options().read(true).write(true), path)?
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_existing(path)?,
         result => result?,
     };
     if !is_private_file(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(file)
+}
+
+pub(crate) async fn lock(path: &Path) -> io::Result<File> {
+    let file = private_lock(path)?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -82,21 +95,13 @@ fn with_delete_sharing(mut operation: impl FnMut() -> io::Result<()>) -> io::Res
 }
 
 pub(crate) fn exclusive(path: &Path) -> io::Result<File> {
-    let file = match create_private_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            open_no_follow(private_options().read(true).write(true), path)?
-        }
-        result => result?,
-    };
-    if !is_private_file(&file)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    let file = private_lock(path)?;
     file.lock()?;
     Ok(file)
 }
 
 pub(crate) fn held(path: &Path) -> io::Result<bool> {
-    let file = open_no_follow(private_options().read(true).write(true), path)?;
+    let file = open_existing(path)?;
     match file.try_lock() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),

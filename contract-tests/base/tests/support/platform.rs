@@ -41,7 +41,7 @@ pub fn share(path: &Path) {
 
     // Use the well-known Everyone SID rather than its localized display name.
     let grant = if path.is_dir() {
-        "*S-1-1-0:(OI)(CI)(M)"
+        "*S-1-1-0:(OI)(CI)(RD,WD,AD,DC)"
     } else {
         "*S-1-1-0:(M)"
     };
@@ -95,8 +95,14 @@ $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $acl = Get-Acl -LiteralPath $env:BASE_CONTRACT_ACL_PATH
 # Default ownership may be administrative on an elevated token; check access grants.
 $other = $acl.GetAccessRules($true, $true, $sidType) | Where-Object {
-    $readWrite = [Security.AccessControl.FileSystemRights]::ReadData -bor [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData
-    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $user -and ($_.FileSystemRights -band $readWrite)
+    $rights = [Security.AccessControl.FileSystemRights]::ReadData -bor
+        [Security.AccessControl.FileSystemRights]::WriteData -bor
+        [Security.AccessControl.FileSystemRights]::AppendData -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -ne $user -and ($_.FileSystemRights -band $rights)
 }
 if ($other) { throw 'Non-owner allow rule on a private path' }
 "#,
@@ -112,6 +118,18 @@ if ($other) { throw 'Non-owner allow rule on a private path' }
 pub fn directory_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
     std::os::unix::fs::symlink(path, alias).unwrap();
     alias.to_owned()
+}
+
+// Unix file symlinks need no special privileges.
+#[cfg(unix)]
+pub fn file_alias(target: &Path, alias: &Path) {
+    std::os::unix::fs::symlink(target, alias).unwrap();
+}
+
+// A hard link on Windows gives the same file identity without requiring Developer Mode.
+#[cfg(windows)]
+pub fn file_alias(target: &Path, alias: &Path) {
+    fs::hard_link(target, alias).unwrap();
 }
 
 // Native symlinks exercise alias normalization on Unix.
@@ -206,4 +224,15 @@ pub fn socket_environment(_: &mut std::process::Command) {}
 pub fn socket_environment(command: &mut std::process::Command) {
     let root = std::env::var_os("SystemRoot").expect("Windows system directory");
     command.env("SystemRoot", root);
+}
+
+// Give process discovery a test-owned user installation in addition to PATH.
+#[cfg(unix)]
+pub fn user_environment(command: &mut std::process::Command, home: &Path) {
+    command.env("HOME", home);
+}
+
+#[cfg(windows)]
+pub fn user_environment(command: &mut std::process::Command, home: &Path) {
+    command.env("USERPROFILE", home);
 }

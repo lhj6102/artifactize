@@ -14,7 +14,7 @@ pub(crate) use artifactize_foundation::platform::{
     paths::{canonical_target, is_within, paths_equal},
     private::{
         PRIVATE_DIRECTORY, PRIVATE_FILE, create_private_dir_all, create_private_file,
-        is_private_dir, is_private_file, private_options, remove_tree, sync_dir,
+        is_private_dir, is_private_file, remove_tree, sync_dir,
     },
 };
 

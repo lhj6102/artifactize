@@ -71,7 +71,12 @@ fn isolated_case() {
 fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     let thread = std::thread::current();
     let test = thread.name().expect("libtest named this test thread");
-    let shims = trap_agent_commands(root);
+    let shims = root.join("agent commands");
+    let home = root.join("fake home");
+    let absolute_bin = home.join(".local").join("bin");
+    for directory in [&shims, &absolute_bin] {
+        trap_agent_commands(directory);
+    }
     let unexpected_proxy = Endpoint::new([]);
     let mut command = Command::new(env::current_exe().unwrap());
     // Never read the developer's credentials, auth imports or proxy configuration. If a
@@ -87,6 +92,7 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     }
     command.env("NO_PROXY", "127.0.0.1,localhost");
     platform::socket_environment(&mut command);
+    platform::user_environment(&mut command, &home);
     configure(&mut command);
     let output = command.output().expect("run the isolated contract case");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -96,8 +102,10 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
         stdout.contains("test provider::isolated_case ... ok"),
         "{stdout}\n{stderr}"
     );
-    // PRV-NO-PROCESS: this is a real executable with every agent's native name.
-    assert!(!shims.join("agent-invoked").try_exists().unwrap());
+    // Observe both PATH dispatch and lookup via a user-local absolute executable path.
+    for directory in [&shims, &absolute_bin] {
+        assert!(!directory.join("agent-invoked").try_exists().unwrap());
+    }
     // The proxy keeps the fixture offline; only credential disclosure violates the contract.
     assert!(unexpected_proxy.finish().iter().all(|request| {
         [
@@ -152,11 +160,9 @@ pub(super) fn rotate_in_process(root: &Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
-fn trap_agent_commands(root: &Path) -> PathBuf {
-    let shims = root.join("agent commands");
-    fs::create_dir_all(&shims).unwrap();
-    platform::agent_shims(&shims, &["claude", "codex", "gemini", "opencode", "pi"]);
-    shims
+fn trap_agent_commands(directory: &Path) {
+    fs::create_dir_all(directory).unwrap();
+    platform::agent_shims(directory, &["claude", "codex", "gemini", "opencode", "pi"]);
 }
 
 fn location(root: &Path) -> Location {
@@ -580,8 +586,10 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
             };
             let text = artifactize_provider::llm::driver::text(&answer);
             assert!(text.starts_with("before ") && text.ends_with(" after"));
-            assert!(!text.contains(ROTATED));
-            assert!(!caller.delivered_text().contains(ROTATED));
+            for value in [REFRESH_TOKEN, ROTATED] {
+                assert!(!text.contains(value));
+                assert!(!caller.delivered_text().contains(value));
+            }
             let cleaned =
                 Inventory::read(None, Some(&location)).scrub(&format!("before {ROTATED} after"));
             assert!(cleaned.starts_with("before ") && cleaned.ends_with(" after"));
@@ -602,7 +610,7 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
         "type":"response.completed", "sequence_number":0, "response":{
             "id":"resp_fixture", "object":"response", "created_at":1, "model":MODEL, "status":"completed",
             "output":[{"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
-                "content":[{"type":"output_text","text":format!("before {ROTATED} after"),"annotations":[]}] }],
+                "content":[{"type":"output_text","text":format!("before {REFRESH_TOKEN} then {ROTATED} after"),"annotations":[]}] }],
         },
     });
     let model = Endpoint::new([Reply::sse(format!("data: {answer}\n\n"))]);

@@ -44,6 +44,7 @@ fn holds_piece(text: &str, secret: &str) -> bool {
 mod tests;
 
 mod escapes;
+pub(crate) use escapes::MARKERS as ESCAPE_MARKERS;
 pub(crate) mod history;
 mod stream;
 pub use stream::{REDACTED, StreamRedactor};
@@ -68,9 +69,12 @@ impl Inventory {
         providers: Option<&crate::auth::Location>,
         codex: Option<&crate::auth::Location>,
     ) -> Self {
-        match crate::auth::codex::secret_values(codex) {
-            Ok(codex) => Self::new(crate::auth::providers::secret_values(providers).chain(codex)),
-            Err(_) => Self::withheld(),
+        match (
+            crate::auth::providers::secret_values(providers),
+            crate::auth::codex::secret_values(codex),
+        ) {
+            (Ok(providers), Ok(codex)) => Self::new(providers.chain(codex)),
+            _ => Self::withheld(),
         }
     }
 
@@ -135,7 +139,7 @@ impl Inventory {
         if !self.contains(text) {
             return text.to_owned();
         }
-        if !text.contains('\\') {
+        if !text.contains(ESCAPE_MARKERS) {
             return self.stream().redact_all(text);
         }
         let mut clean = text.to_owned();
@@ -152,7 +156,7 @@ impl Inventory {
         if !self.contains(&joined) {
             return;
         }
-        if joined.contains('\\') {
+        if joined.contains(ESCAPE_MARKERS) {
             self.scrub_escaped(&joined, parts);
             return;
         }

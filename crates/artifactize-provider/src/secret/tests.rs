@@ -90,3 +90,17 @@ fn redaction_sees_surrogate_pairs_and_escaped_slashes_in_nested_json() {
     assert_eq!(clean, serde_json::json!({"[REDACTED]":"[REDACTED]"}));
     assert!(!inventory.contains(&clean.to_string()));
 }
+
+#[test]
+fn inventory_scrubs_mixed_percent_and_json_escape_layers() {
+    let inventory = Inventory::new(["fixture-🙂-key".to_owned()]);
+    let text = r"before fixture-%255CuD83D%5CuDE42-key after";
+    // Each half of the Unicode scalar can arrive at a different escape layer.
+    let clean = inventory.scrub(text);
+    assert!(!clean.contains("DE42"));
+    assert_eq!(clean, "before [REDACTED] after");
+    assert_eq!(
+        inventory.diagnostic("Proxy error: fixture-%f0%9f%99%82-key", 200),
+        WITHHELD
+    );
+}

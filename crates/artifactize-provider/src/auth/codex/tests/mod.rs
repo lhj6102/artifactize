@@ -739,3 +739,24 @@ fn token_expiry_seconds_are_converted_once_and_overflow_is_rejected() {
 
 mod callback;
 mod redirect;
+
+#[test]
+fn sign_in_status_never_presents_credentials_as_paths_or_timestamps() {
+    let secret = "fixture-auth-path-key";
+    let seconds = 729_361_453;
+    let managed = crate::secret::Inventory::new([secret.to_owned(), seconds.to_string()]);
+    let status = public_status(
+        Status::File {
+            path: PathBuf::from("fixture-%61uth-path-key"),
+            expiry: FileExpiry::Usable {
+                expires_at: Some(Timestamp::from_seconds(seconds)),
+            },
+        },
+        &managed,
+    )
+    .unwrap();
+    let wire = serde_json::to_value(status).unwrap();
+    assert_eq!(wire["source"], "file");
+    assert_eq!(wire["authFile"], "");
+    assert_eq!(wire["expiresAt"], Value::Null);
+}

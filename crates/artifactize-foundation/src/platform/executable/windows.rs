@@ -128,6 +128,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Pre
         command.args(args);
         (command, Lease::default())
     } else if is_batch(&path) {
+        batch::check_working_directory(&cwd)?;
         // The interpreter opens the pinned script after process creation, potentially more
         // than once. Retain its file and ancestor handles through the child lifetime.
         executable_guards.push(pinned_file);

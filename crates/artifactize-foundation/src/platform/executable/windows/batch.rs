@@ -9,7 +9,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 use tokio::process::Command;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -21,6 +21,19 @@ pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<(Command, Ve
     let mut command = std::process::Command::new(interpreter);
     command.raw_arg(command_line(path, args)?);
     Ok((Command::from(command), guards))
+}
+
+pub(super) fn check_working_directory(cwd: &Path) -> io::Result<()> {
+    if matches!(cwd.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    {
+        // cmd silently substitutes the Windows directory for a UNC working directory.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows batch launches require a local working directory",
+        ));
+    }
+    Ok(())
 }
 
 fn command_line(path: &Path, args: &[OsString]) -> io::Result<OsString> {
