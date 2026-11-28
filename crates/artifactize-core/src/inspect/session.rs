@@ -106,17 +106,18 @@ pub async fn locate(state: &Path, selector: &Selector) -> Result<Located, String
         }
         Selector::Id(id) => match store::read_request_id(state, id).await {
             Ok(view) => view,
-            Err(_) => store::read_request_by_session(
-                state,
-                crate::types::SessionId::from_bare_request(id),
-            )
-            .await?
-            .ok_or_else(|| {
-                format!(
-                    "No Agent request or session {id} in this state ({}).",
-                    crate::platform::path_text(state)
-                )
-            })?,
+            Err(_) => {
+                let not_found = || {
+                    format!(
+                        "No Agent request or session {id} in this state ({}).",
+                        crate::platform::path_text(state)
+                    )
+                };
+                let session_id = id.as_str().parse().map_err(|_| not_found())?;
+                store::read_request_by_session(state, session_id)
+                    .await?
+                    .ok_or_else(not_found)?
+            }
         },
     };
     let mut reused_by = None;

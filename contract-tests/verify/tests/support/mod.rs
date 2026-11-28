@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod platform;
 pub(crate) mod provider;
+pub(crate) mod wire;
 
 pub(crate) use client::Host;
 use serde_json::Value;
@@ -59,6 +60,7 @@ pub(crate) struct Project {
     _root: tempfile::TempDir,
     pub repo: PathBuf,
     pub state: PathBuf,
+    named_cli: Option<PathBuf>,
 }
 
 impl Project {
@@ -67,7 +69,12 @@ impl Project {
         let directory = fs::canonicalize(_root.path()).expect("canonical fixture workspace");
         let repo = Self::create_repo(&directory, "repo");
         let state = directory.join("state");
-        Self { _root, repo, state }
+        Self {
+            _root,
+            repo,
+            state,
+            named_cli: None,
+        }
     }
 
     pub fn sibling(&self, name: &str) -> PathBuf {
@@ -89,8 +96,15 @@ impl Project {
         fs::write(repo.join(".artifactize/project.artf"), text).unwrap();
     }
 
+    pub fn named_cli(&mut self) {
+        self.named_cli = Some(platform::named_executable(
+            binary(),
+            self.repo.parent().unwrap(),
+        ));
+    }
+
     pub fn executable(&self) -> &Path {
-        binary()
+        self.named_cli.as_deref().unwrap_or_else(|| binary())
     }
 
     pub fn command_in(&self, cwd: &Path, repo: Option<&Path>) -> Command {

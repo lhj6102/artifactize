@@ -142,7 +142,7 @@ impl Loader {
             self.discovery.rescan();
         }
         let database = input.state.join(store::DATABASE);
-        if !database.try_exists().map_err(|error| error.to_string())? {
+        if !crate::platform::paths::target_exists(&database).map_err(|error| error.to_string())? {
             // Empty state is a normal baseline; its file safety checks still run here.
             store::check_probe_files(&input.state)?;
             self.reader.reset();

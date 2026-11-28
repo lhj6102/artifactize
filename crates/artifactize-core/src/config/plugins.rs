@@ -377,6 +377,12 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
             "Built-in plugin namespaces are reserved.",
         ));
     }
+    if platform::is_within(&source, &directory) || platform::is_within(&directory, &source) {
+        return Err(ConfigError::new(
+            &source,
+            "The source must be outside the installed plugins directory and cannot contain it.",
+        ));
+    }
     ensure_directory(&definitions, DIRECTORY)
         .map_err(|error| ConfigError::new(&directory, error))?;
     if platform::paths::reusable_directory(&directory, plugin.info.name.as_str())
@@ -392,12 +398,6 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
         .tempdir_in(&directory)
         .map_err(|error| ConfigError::new(&directory, error))?;
     let payload = staged.path().join("plugin");
-    if source.starts_with(&directory) || directory.starts_with(&source) {
-        return Err(ConfigError::new(
-            &source,
-            "The source must be outside the installed plugins directory and cannot contain it.",
-        ));
-    }
     let source =
         platform::open_directory(&source).map_err(|error| ConfigError::new(&source, error))?;
     platform::paths::copy_portable_tree(&source, &payload)

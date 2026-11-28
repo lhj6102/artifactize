@@ -64,6 +64,12 @@ fn identities_validate_json_and_sql_edges() {
         assert!(value.parse::<RequestId>().is_err());
         assert!(value.parse::<ExecutionId>().is_err());
     }
+    for value in ["NuL", "LPT2.old", "Com1"] {
+        assert!(value.parse::<SessionId>().is_err(), "{value:?}");
+        assert!(value.parse::<RunId>().is_err());
+        assert!(value.parse::<RequestId>().is_ok());
+        assert!(value.parse::<ExecutionId>().is_ok());
+    }
     assert!("legacy.session-1".parse::<SessionId>().is_ok());
     assert!("v1:Mixed_CASE.42".parse::<Fingerprint>().is_ok());
     assert!("x".repeat(128).parse::<Fingerprint>().is_ok());

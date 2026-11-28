@@ -24,8 +24,9 @@ pub(crate) use desktop::open_desktop;
 
 /// A started program in a kill-on-close Job Object, so that its children die with it.
 pub(crate) struct Tree {
-    pub(crate) child: tokio::process::Child,
+    // Close the job first if the caller drops without waiting.
     job: Option<OwnedHandle>,
+    child: tokio::process::Child,
 }
 
 /// Start `command` suspended, put it in a new kill-on-close job, then let it run: every
@@ -141,16 +142,22 @@ fn resume(child: &SuspendedChild) -> io::Result<()> {
 }
 
 impl Tree {
-    /// Close the job, which kills every process still in it.
-    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
-        self.job.take();
-        Ok(())
+    pub(crate) fn take_output(
+        &mut self,
+    ) -> (tokio::process::ChildStdout, tokio::process::ChildStderr) {
+        (
+            self.child.stdout.take().expect("piped stdout"),
+            self.child.stderr.take().expect("piped stderr"),
+        )
     }
-}
 
-impl Drop for Tree {
-    fn drop(&mut self) {
-        // Closing the job cannot fail; the result only matches the Unix tree's.
-        let _ = self.kill();
+    pub(crate) async fn exited(&mut self) -> io::Result<()> {
+        self.child.wait().await.map(|_| ())
+    }
+
+    pub(crate) async fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        // Closing the job kills the descendants even if the direct child has exited.
+        self.job.take();
+        self.child.wait().await
     }
 }

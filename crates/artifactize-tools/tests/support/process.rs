@@ -26,6 +26,21 @@ pub async fn timeout_tree(root: &Path) -> LaunchResult {
     result
 }
 
+/// Let the leader exit normally while a descendant still holds the capture pipes.
+pub async fn completed_tree(root: &Path) -> LaunchResult {
+    let (mut tree, result) = NativeTree::start(root).await;
+    tree.connections
+        .parent
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let result = tokio::time::timeout(NATIVE_WATCHDOG, result)
+        .await
+        .expect("natural exit must not wait for descendant-owned pipes")
+        .unwrap();
+    tree.connections.assert_terminated();
+    result
+}
+
 /// Exercise fixture ownership when an async caller unwinds after the native handshake.
 pub async fn unwind_tree(root: &Path) {
     let (mut tree, result) = NativeTree::start(root).await;
@@ -68,14 +83,13 @@ fn main() {
     let child = args.next().is_some();
     let mut stream = std::net::TcpStream::connect(&address).unwrap();
     stream.write_all(if child { b"C" } else { b"P" }).unwrap();
-    let child_process = (!child).then(|| std::process::Command::new(std::env::current_exe().unwrap())
-        .args([&address, "child"]).spawn().unwrap());
+    if !child {
+        let _ = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&address, "child"]).spawn().unwrap();
+    }
     // Do not exit when the other process dies. Closing the test side of this
     // socket independently releases each process if launcher cleanup fails.
     let _ = stream.read(&mut [0]);
-    if let Some(mut child) = child_process {
-        child.wait().unwrap();
-    }
     // Let the operating system close our stream at process exit, not before.
     std::process::exit(0);
 }"#,

@@ -86,3 +86,25 @@ artf app = checked!(input = docs)
         assert!(error.contains("already declared as"), "{taken}: {error}");
     }
 }
+
+#[test]
+fn a_reserved_definition_filename_is_refused_before_rewriting_sources() {
+    let directory = crate::test_os::tempdir();
+    let root = directory.path();
+    let definitions = root.join(".artifactize");
+    fs::create_dir(&definitions).unwrap();
+    let bound = definitions.join("docs.artf");
+    let reader = definitions.join("app.artf");
+    let docs = "artf docs : files = { path = \"docs/\" }\n";
+    let app = "artf app : files = { path = \"src/\"\n parts = [docs] }\n";
+    fs::write(&bound, docs).unwrap();
+    fs::write(&reader, app).unwrap();
+
+    let error = rename(root, &name("docs"), &name("NUL")).unwrap_err();
+    assert!(
+        error.to_string().contains("reserved device name"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(bound).unwrap(), docs);
+    assert_eq!(fs::read_to_string(reader).unwrap(), app);
+}

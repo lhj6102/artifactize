@@ -186,7 +186,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
         let state = workspace::canonical_target(&state)?;
         if let Some(repo) = repo {
             let repo = workspace::canonical_target(repo)?;
-            let repo = if repo.is_file() {
+            let repo = if crate::platform::paths::target_is_file(&repo) {
                 repo.parent().unwrap()
             } else {
                 &repo

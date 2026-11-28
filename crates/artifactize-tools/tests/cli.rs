@@ -161,6 +161,13 @@ async fn help_timeout_ends_the_program_and_the_children_it_starts_at_once() {
     );
 }
 
+#[tokio::test]
+async fn normal_leader_exit_cleans_up_a_descendant_that_inherited_output() {
+    let root = os::tempdir();
+    let finished = process::completed_tree(root.path()).await.unwrap();
+    assert!(finished.status.success(), "{finished:?}");
+}
+
 // A closing terminal sends SIGHUP: the launch stops and its program goes with it, long before
 // the help timeout would end it.
 #[cfg(unix)]

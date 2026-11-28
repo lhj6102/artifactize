@@ -182,7 +182,12 @@ identity!(
     )
 );
 
-identity!(RunId, segment);
+// Run IDs become directory names; never accept one that is a native alias or device.
+identity!(RunId, |value: &str| segment(value)
+    && crate::platform::paths::portable_component(
+        std::ffi::OsStr::new(value)
+    )
+    .is_ok());
 identity!(RequestId, segment);
 // Stored mirrors predate typed identities and can be 207 bytes: the unchanged
 // `remote-` prefix plus a maximum-length 200-byte wire identity. Only that
@@ -204,13 +209,13 @@ impl ExecutionId {
         format!("{REMOTE_EXECUTION_PREFIX}{self}").parse()
     }
 }
-identity!(SessionId, segment);
-impl SessionId {
-    /// A bare conversation selector tries the same validated segment in both namespaces.
-    pub(crate) fn from_bare_request(id: &RequestId) -> Self {
-        Self(id.0.clone())
-    }
-}
+// A suffix is always appended to a session ID. Check the stem before its first dot to
+// ensure that neither `<id>.jsonl` nor `<id>.lock` can name a Windows device.
+identity!(SessionId, |value: &str| segment(value)
+    && crate::platform::paths::portable_stem(
+        value.split_once('.').map_or(value, |(stem, _)| stem)
+    )
+    .is_ok());
 // A tool name as a model called it: the model controls it, so it is only bounded and printable.
 identity!(CalledTool, |value: &str| (1..=MAX_CALLED_TOOL_BYTES)
     .contains(&value.len())

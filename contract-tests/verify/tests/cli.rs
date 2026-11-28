@@ -139,39 +139,61 @@ async fn explicit_cancel_targets_the_run_and_keeps_released_status() {
 #[test]
 fn cli_reports_only_its_own_stack() {
     let project = Project::new();
+    project.declare(&crate::support::artifact("app", "basis = true"));
     let output = project.run(&["--help"]);
     let help = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        help.contains("verify") && help.contains("review"),
-        "CLI-OWN-STACK: Verify and Review remain available"
-    );
-    assert!(
-        !help.contains("chat-agent"),
-        "CLI-OWN-STACK: Chat is not a CLI command"
-    );
-    let command = project.run(&["chat-agent", "list"]);
+    let commands: Vec<_> = help
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
     assert_eq!(
-        command.status.code(),
-        Some(2),
-        "CLI-OWN-STACK: Chat command not dispatchable"
+        commands,
+        [
+            "monitor", "review", "tools", "mcp", "login", "logout", "provider", "plugin", "remote",
+            "doctor", "prune", "limits", "models", "verify", "status", "run", "request", "session",
+            "cache", "config", "server", "help"
+        ],
+        "CLI-OWN-STACK / CLI-RELEASED: only the released Verify and Review commands are advertised"
     );
-    let doctor = project.json("CLI-OWN-STACK", &["doctor", "--json"]);
-    let checks = doctor["checks"]
-        .as_array()
-        .expect("CLI-JSON: diagnostic check list");
-    assert!(
-        !checks.is_empty(),
-        "CLI-OWN-STACK: diagnostics still inspect Verify"
-    );
-    for check in checks {
-        let text = check.to_string().to_lowercase();
-        assert!(
-            !["workspace trust", "chat-agent", "antigravity", "acp"]
-                .iter()
-                .any(|needle| text.contains(needle)),
-            "CLI-OWN-STACK: unexpected Chat diagnostic {check}"
+    for name in ["chat", "chat-agent", "chat-cli", "chat-daemon"] {
+        let command = project.run(&[name, "list"]);
+        assert_eq!(
+            command.status.code(),
+            Some(2),
+            "CLI-OWN-STACK: {name} is not dispatchable"
         );
     }
+    let doctor = project.json("CLI-OWN-STACK", &["doctor", "--json"]);
+    let mut checks: Vec<_> = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    checks.sort_unstable();
+    assert_eq!(
+        checks,
+        [
+            "anthropic",
+            "claude-agent",
+            "codex",
+            "config",
+            "desktop",
+            "gemini",
+            "limits",
+            "openai",
+            "providers",
+            "release",
+            "remote",
+            "schema",
+            "sessions",
+            "state"
+        ],
+        "CLI-OWN-STACK: diagnostics check only the local Verify stack"
+    );
     let bad = project.run(&["config", "check", "--not-a-flag", "--json"]);
     assert_eq!(
         bad.status.code(),

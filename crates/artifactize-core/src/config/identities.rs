@@ -157,7 +157,7 @@ identity!(PluginName, |value: &str| {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && crate::platform::paths::portable_filename(value).is_ok()
+        && crate::platform::paths::portable_component(std::ffi::OsStr::new(value)).is_ok()
 });
 
 impl ToolFqn {
