@@ -229,18 +229,48 @@ pub(crate) fn json_output(output: &Output) -> Value {
 pub(crate) fn assert_verify_records(value: &Value) {
     match value {
         Value::Object(record) => {
+            let discriminator = ["kind", "type", "method", "protocol"]
+                .iter()
+                .filter_map(|key| record.get(*key).and_then(Value::as_str))
+                .map(str::to_ascii_lowercase)
+                .any(|tag| {
+                    tag == "chat"
+                        || tag.starts_with("acp")
+                        || tag.starts_with("chat/")
+                        || tag.starts_with("session/")
+                        || matches!(tag.as_str(), "handoff" | "task" | "links" | "notice")
+                });
+            let foreign_field = record.keys().any(|key| {
+                let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+                key.starts_with("chat")
+                    || key.starts_with("acp")
+                    || matches!(key.as_str(), "sessionupdate" | "jsonrpc")
+            });
+            let chat_answer = record.get("kind").and_then(Value::as_str) == Some("answer")
+                && record.contains_key("outcome");
             assert!(
-                !record.contains_key("sessionUpdate")
-                    && !record.contains_key("jsonrpc")
-                    && !matches!(
-                        record.get("kind").and_then(Value::as_str),
-                        Some("chat" | "acp")
-                    ),
-                "VE-OWN-RECORDS: a foreign protocol event is nested in a Verify record: {value}"
+                !discriminator && !foreign_field && !chat_answer,
+                "VE-OWN-RECORDS: foreign protocol data is nested in saved Verify records: {value}"
             );
             record.values().for_each(assert_verify_records);
         }
         Value::Array(values) => values.iter().for_each(assert_verify_records),
+        Value::String(text) => {
+            // Tool results and metadata can carry JSON as escaped text. Decode it
+            // instead of treating an opaque string as proof of a native record.
+            if let Ok(nested) = serde_json::from_str::<Value>(text) {
+                assert_verify_records(&nested);
+            } else {
+                for nested in text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                {
+                    if nested.is_object() || nested.is_array() || nested.is_string() {
+                        assert_verify_records(&nested);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -299,4 +329,16 @@ pub(crate) fn declare_outcomes(project: &Project) {
         "CLI-OUTCOME / MCP-SIGNOFFS",
         &["limits", "--signoff-idle-grace", "0", "--json"],
     );
+}
+
+/// Only fixture setup uses SQL: rebase a frozen release or inject an input that
+/// the public writer will not create. Product observations use the consumer seams.
+pub(crate) fn fixture_db(state: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("state.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    db.busy_timeout(WATCHDOG).unwrap();
+    db
 }

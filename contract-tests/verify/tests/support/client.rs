@@ -21,6 +21,7 @@ use std::{
 
 pub(crate) struct Host {
     pub peer: RunningService<RoleClient, Client>,
+    pub pid: u32,
     roots: Arc<Mutex<Vec<Root>>>,
     elicited: Arc<AtomicBool>,
 }
@@ -55,18 +56,27 @@ impl ClientHandler for Client {
 }
 
 impl Host {
-    pub async fn start(mut command: Command, tasks: bool, roots: Option<&[&Path]>) -> Self {
+    pub async fn start(command: Command, tasks: bool, roots: Option<&[&Path]>) -> Self {
+        let capabilities = if tasks {
+            serde_json::json!({"extensions": {TASKS_EXTENSION_ID: {}}})
+        } else {
+            serde_json::json!({})
+        };
+        Self::with_capabilities(command, capabilities, roots).await
+    }
+
+    pub async fn with_capabilities(
+        mut command: Command,
+        mut capabilities: Value,
+        roots: Option<&[&Path]>,
+    ) -> Self {
         command.arg("mcp");
         let transport = TokioChildProcess::new(tokio::process::Command::from(command))
             .expect("start stdio server");
+        let pid = transport.id().expect("stdio host has a child process");
         let roots_uris = root_list(roots.unwrap_or_default());
-        let mut capabilities = serde_json::json!({});
         if roots.is_some() {
             capabilities["roots"] = serde_json::json!({"listChanged": true});
-        }
-        if tasks {
-            capabilities["extensions"] = serde_json::json!({TASKS_EXTENSION_ID: {}});
-            capabilities["elicitation"] = serde_json::json!({"form": {}});
         }
         let capabilities = serde_json::from_value(capabilities).unwrap();
         let mut info = ClientConfig::new(
@@ -89,6 +99,7 @@ impl Host {
             .expect("MCP-STANDARD: negotiate with an independent rmcp stdio client");
         Self {
             peer,
+            pid,
             roots,
             elicited,
         }
@@ -139,20 +150,33 @@ impl Host {
     }
 
     pub async fn read(&self, clause: &str, name: &str, mut args: Value) -> Value {
-        let mut text = String::new();
-        loop {
-            let page = self.tool(clause, name, args.clone()).await;
-            text.push_str(
-                page["entries"][0]["text"]
-                    .as_str()
-                    .expect("inspection returns CLI JSON text"),
-            );
-            if page["next_cursor"].is_null() {
-                return serde_json::from_str(&text)
-                    .expect("CLI-JSON: all inspection pages form valid JSON");
+        tokio::time::timeout(WATCHDOG, async {
+            let mut text = String::new();
+            loop {
+                let page = self.tool(clause, name, args.clone()).await;
+                for entry in page["entries"]
+                    .as_array()
+                    .expect("inspection pages contain entries")
+                {
+                    text.push_str(
+                        entry["text"]
+                            .as_str()
+                            .expect("inspection returns CLI JSON text"),
+                    );
+                }
+                if page["next_cursor"].is_null() {
+                    return serde_json::from_str(&text)
+                        .expect("CLI-JSON: all inspection pages form valid JSON");
+                }
+                assert_ne!(
+                    args["cursor"], page["next_cursor"],
+                    "CLI-JSON: an inspection cursor advances"
+                );
+                args["cursor"] = page["next_cursor"].clone();
             }
-            args["cursor"] = page["next_cursor"].clone();
-        }
+        })
+        .await
+        .expect("CLI-JSON: complete paged inspection finishes")
     }
 }
 

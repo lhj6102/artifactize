@@ -1,0 +1,7 @@
+artf released : files = {
+  path = "content.txt"
+  eval agent : released-reviewer = { title = "Recorded Agent review"
+    instruction = "Review the released fixture." }
+  eval sign : human = { title = "Recorded Human review"
+    instruction = "Read the released fixture." }
+}

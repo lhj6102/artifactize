@@ -1,4 +1,5 @@
 //! Tiny cross-platform runtime eval; the test controls its continuation with files.
+mod native_agent;
 use std::{
     env, fs,
     path::Path,
@@ -35,8 +36,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "mark" => {
-            fs::write("tool-ran", "ran").expect("publish the tool's side effect");
+            let marker = env::args_os().nth(2).expect("absolute tool marker");
+            fs::write(marker, "ran").expect("publish the tool's side effect");
             println!("{{}}");
+            ExitCode::SUCCESS
+        }
+        "count" => {
+            use std::io::Write;
+            let mut marker = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("runtime-count")
+                .unwrap();
+            writeln!(marker, "ran").unwrap();
+            println!("contract runtime ran");
+            ExitCode::SUCCESS
+        }
+        "-p" => {
+            native_agent::run();
             ExitCode::SUCCESS
         }
         "red" => ExitCode::from(7),

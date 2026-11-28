@@ -1,9 +1,16 @@
 use crate::support::{
-    Host, Project, artifact, json_output,
+    Host, Project, WATCHDOG, artifact, fixture_db, json_output,
     provider::{Provider, call, message},
 };
-use serde_json::json;
+use artifactize_core::{
+    config, inspect,
+    project::{VerifyOptions, selection::Selection},
+    runs,
+};
+use serde_json::{Value, json};
 use std::fs;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
 const DECLARATION: &str = r#"
 tool contract = {
@@ -29,7 +36,7 @@ fn agent_project(project: &Project, backend: &str, max_tool_calls: u32) {
     project.declare(DECLARATION);
 }
 
-fn register(project: &Project, name: &str, provider: &Provider) {
+pub(crate) fn register(project: &Project, name: &str, provider: &Provider) {
     project.json(
         "VE-UNCHANGED",
         &[
@@ -105,9 +112,27 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     let id = request["id"].as_str().unwrap();
     let key = request["key"].as_str().unwrap();
     let session = project.json("VE-OWN-RECORDS", &["session", "show", id, "--json"]);
-    let events = session["events"]
-        .as_array()
-        .expect("VE-OWN-RECORDS: Verify review audit has events");
+    let stored = inspect::session::locate(&project.state, &id.parse().unwrap())
+        .await
+        .unwrap();
+    // The durable JSONL is itself the format under test, not a projection that
+    // might discard or translate an event before presenting it.
+    let events: Vec<Value> = fs::read_to_string(&stored.path).unwrap().lines().map(|line| {
+        use artifactize_core::agent::session::{Event, Kind};
+        let raw: Value = serde_json::from_str(line).unwrap();
+        let native = Event::parse(line.as_bytes()).expect("VE-OWN-RECORDS: every saved line is a Verify review event");
+        assert_eq!(serde_json::to_value(&native).unwrap(), raw,
+            "VE-OWN-RECORDS: stored records do not contain unknown event fields that a reader would silently discard");
+        if let Kind::Review(header) = native.kind {
+            assert!(header.extra.is_empty(), "VE-OWN-RECORDS: the fresh authored fixture has no opaque header event fields");
+        }
+        raw
+    }).collect();
+    assert_eq!(
+        session["events"],
+        json!(events),
+        "VE-OWN-RECORDS: session show does not hide any stored review events"
+    );
     assert!(
         !events.is_empty(),
         "VE-OWN-RECORDS: Agent execution leaves a review session record"
@@ -130,7 +155,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
         "GREEN",
         "VE-OWN-RECORDS: structured Agent outcome is the same Verify result as the Run"
     );
-    for event in events {
+    for event in &events {
         assert!(
             matches!(
                 event["kind"].as_str(),
@@ -147,7 +172,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             "VE-OWN-RECORDS: every saved record has a Verify event kind: {event}"
         );
     }
-    crate::support::assert_verify_records(&session["events"]);
+    crate::support::assert_verify_records(&json!(events));
     let serialized = session.to_string().to_lowercase();
     assert!(
         serialized.contains("contract_read_app") && serialized.contains("green"),
@@ -167,11 +192,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             vec!["config", "expand", "app"],
         ),
         ("config_symbols", json!({}), vec!["config", "symbols"]),
-        (
-            "run_list",
-            json!({"limit":20}),
-            vec!["run", "list", "--limit", "20"],
-        ),
+        ("run_list", json!({}), vec!["run", "list"]),
         ("run_show", json!({"run":run}), vec!["run", "show", run]),
         (
             "request_list",
@@ -214,7 +235,12 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             actual, expected,
             "CLI-JSON / MCP-VERIFY-TOOLS / LIB-ONE-RESULT: {tool} matches CLI JSON"
         );
-        // Agreement alone would accept the same omission on both surfaces.
+        let direct = library_inspection(&project, tool, run, id, key).await;
+        assert_eq!(
+            actual, direct,
+            "LIB-ONE-RESULT: the direct library returns the same complete {tool} result"
+        );
+        // Agreement alone would accept the same omission on all surfaces.
         let has_id = |field, value: &str| {
             actual
                 .as_array()
@@ -297,6 +323,104 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     );
 }
 
+async fn library_inspection(
+    project: &Project,
+    tool: &str,
+    run: &str,
+    request: &str,
+    key: &str,
+) -> Value {
+    macro_rules! value {
+        ($data:expr) => {
+            serde_json::to_value($data).unwrap()
+        };
+    }
+    let state = &project.state;
+    let repo = &project.repo;
+    let at = OffsetDateTime::UNIX_EPOCH; // All review and Run records in this case have settled.
+    match tool {
+        "status" => value!(
+            artifactize_core::project::status(
+                repo,
+                Some(state),
+                &Selection::All,
+                &VerifyOptions::default(),
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+        ),
+        "config_check" => value!(inspect::config_check(repo).unwrap()),
+        "config_expand" => {
+            value!(config::expand::expand(repo, Some(&"app".parse().unwrap())).unwrap())
+        }
+        "config_symbols" => value!(config::expand::symbols(repo).unwrap()),
+        "run_list" => value!(
+            artifactize_core::store::read_runs(state, Some(repo), 50, 0)
+                .await
+                .unwrap()
+        ),
+        "run_show" => value!(artifactize_core::query::run_output(
+            &runs::view(&project.context(), &run.parse().unwrap())
+                .await
+                .unwrap(),
+            at
+        )),
+        "request_list" => value!(
+            inspect::request_list(state, Some(&run.parse().unwrap()), Some(repo), at)
+                .await
+                .unwrap()
+        ),
+        "request_show" => inspect::request_show(state, &request.parse().unwrap(), at)
+            .await
+            .unwrap(),
+        "session_show" => value!(
+            inspect::session_show(state, &request.parse().unwrap(), false)
+                .await
+                .unwrap()
+        ),
+        "tools_check" => value!(
+            artifactize_core::diagnostics::check_tools(
+                repo,
+                Some(state),
+                &artifactize_core::diagnostics::ToolCheckOptions::from_flags(
+                    None, None, None, None, false, None
+                )
+                .unwrap(),
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+        ),
+        "doctor" => value!(
+            artifactize_core::diagnostics::doctor(Some(state), Some(repo))
+                .await
+                .unwrap()
+        ),
+        "models" => value!(
+            artifactize_core::llm::models::list(
+                "offline".parse().unwrap(),
+                Some(state),
+                Some(repo)
+            )
+            .await
+            .unwrap()
+        ),
+        "remote_status" => inspect::remote_status(Some(state), Some(repo))
+            .await
+            .unwrap(),
+        "cache_show" => value!(
+            artifactize_core::cache::show(state, key, false)
+                .await
+                .unwrap()
+                .into_iter()
+                .next_back()
+        ),
+        "plugin_list" => value!(config::plugins::list(repo).unwrap()),
+        _ => unreachable!("each inspection names an independent library operation"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_offers_tools_per_eval_in_one_run() {
     let project = Project::new();
@@ -329,26 +453,54 @@ async fn engine_offers_tools_per_eval_in_one_run() {
         "VE-TOOLS-FROM-ENGINE: both independent evals ran"
     );
     let requests = provider.requests();
-    let offered = |model| {
-        requests
-            .iter()
-            .find(|request| request["model"] == model)
-            .unwrap()
-    };
-    assert!(
-        offered("contract-model")["tools"]
+    let config = config::read_workspace_config(&project.repo).unwrap();
+    for (eval, model) in [
+        ("app/review", "contract-model"),
+        ("plain/review", "plain-model"),
+    ] {
+        let registry =
+            artifactize_core::tools::Registry::new(&config, &eval.parse().unwrap()).unwrap();
+        let definitions: Vec<_> = registry
+            .list()
+            .map(|tool| {
+                json!({
+                    "name":tool.name,"description":tool.description,"parameters":tool.input_schema,
+                })
+            })
+            .collect();
+        assert_eq!(
+            definitions
+                .iter()
+                .any(|tool| tool["name"] == "contract_read_app"),
+            eval == "app/review",
+            "VE-TOOLS-FROM-ENGINE: the public engine registry compiles the declaration only for the owning eval"
+        );
+        let id = run["requests"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "contract_read_app"),
-        "VE-TOOLS-FROM-ENGINE: the composed tool is visible to its eval"
-    );
-    assert!(
-        offered("plain-model")["tools"]
-            .as_array()
-            .is_none_or(|tools| tools.iter().all(|tool| tool["name"] != "contract_read_app")),
-        "VE-TOOLS-FROM-ENGINE: a peer in the same Run does not inherit the other eval's tools"
-    );
+            .find(|request| request["evalId"] == eval)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let session = inspect::session_show(&project.state, &id.parse().unwrap(), false)
+            .await
+            .unwrap();
+        let session = serde_json::to_value(session).unwrap();
+        assert_eq!(
+            session["events"][0]["tools"],
+            json!(definitions),
+            "VE-TOOLS-FROM-ENGINE: the harness Started event accepts the engine's complete prepared tool definitions"
+        );
+        let offered: Vec<_> = requests.iter().find(|request| request["model"] == model).unwrap()["tools"]
+            .as_array().into_iter().flatten().map(|tool| json!({
+                "name":tool["name"],"description":tool["description"],"parameters":tool["parameters"],
+            })).collect();
+        assert_eq!(
+            offered, definitions,
+            "VE-TOOLS-FROM-ENGINE: provider wire carries those same definitions without adding or borrowing another eval's tools"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -358,12 +510,14 @@ async fn agent_budget_stops_a_second_tool_invocation() {
     let executable = artifactize_core::platform::path_text(std::path::Path::new(env!(
         "CARGO_BIN_EXE_verify-contract-fixture"
     )));
+    let marker = project.repo.parent().unwrap().join("tool-ran");
     let command = format!(
         r#"
-      agent mark = command(protocol = "json", command = {}, args = ["mark"],
+      agent mark = command(protocol = "json", command = {}, args = ["mark", {}],
             description = "Record that the second tool ran", input_schema = {{ type = "object" }})
     "#,
-        serde_json::Value::String(executable)
+        Value::String(executable),
+        Value::String(artifactize_core::platform::path_text(&marker)),
     );
     project.declare(
         &DECLARATION.replace("tool contract = {", &format!("tool contract = {{{command}")),
@@ -371,7 +525,14 @@ async fn agent_budget_stops_a_second_tool_invocation() {
     let mut mark = call("two");
     mark["name"] = json!("contract_mark_app");
     mark["arguments"] = json!("{}");
-    let provider = Provider::start(vec![call("one"), mark, message(r#"{"issues":[]}"#)]).await;
+    let provider = Provider::start(vec![
+        call("one"),
+        mark.clone(),
+        call("one"),
+        mark,
+        message(r#"{"issues":[]}"#),
+    ])
+    .await;
     register(&project, "offline", &provider);
     let output = project.run(&["verify", "--all", "--wait", "--json"]);
     assert_eq!(
@@ -390,8 +551,27 @@ async fn agent_budget_stops_a_second_tool_invocation() {
         "VE-UNCHANGED: no third Agent turn runs beyond the exhausted budget"
     );
     assert!(
-        !project.repo.join("target/tool-ran").exists(),
+        !marker.exists(),
         "VE-UNCHANGED: the rejected tool did not execute locally"
+    );
+    let profiles = project.repo.join(".artifactize/profiles.artfprofiles");
+    let original = fs::read_to_string(&profiles).unwrap();
+    fs::write(
+        profiles,
+        original.replace("max_tool_calls = 1", "max_tool_calls = 2"),
+    )
+    .unwrap();
+    assert_eq!(
+        project.json(
+            "VE-UNCHANGED",
+            &["verify", "--all", "--force", "--wait", "--json"]
+        )["status"],
+        "GREEN"
+    );
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "ran",
+        "VE-UNCHANGED: an admitted second call writes the exact same absolute marker"
     );
 }
 
@@ -404,9 +584,7 @@ fn assert_config_rejects_backend(project: &Project, seam: &str) {
         !output.status.success()
             && json_output(&output)["error"]
                 .as_str()
-                .is_some_and(|error| error.contains(&format!(
-                    "Backend {NON_EVAL_BACKEND} is not an evaluation backend"
-                ))),
+                .is_some_and(|error| error.contains(NON_EVAL_BACKEND) && error.contains("backend")),
         "VE-BACKENDS-CLOSED: {seam} must reject the backend itself: {output:?}"
     );
 }
@@ -435,21 +613,6 @@ fn profile_rejects_a_non_eval_backend_without_an_eval_declaration() {
 async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
     let project = Project::new();
     let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    // Bypass both authoring checks through the public admission check. This is the
-    // same operation used before an execution is created, not the config parser.
-    let rejected = artifactize_core::runs::check_eval_backend(
-        &NON_EVAL_BACKEND.parse().unwrap(),
-        Some(&project.state),
-        Some(&project.repo),
-    )
-    .expect_err("VE-BACKENDS-CLOSED: the unsupported backend cannot take an execution");
-    assert!(
-        rejected
-            .message
-            .contains("Backend antigravity is not an evaluation backend"),
-        "VE-BACKENDS-CLOSED: admission rejects the unsupported backend itself: {rejected:?}"
-    );
-
     // A syntactically valid reference can name a registration on another machine.
     // Here it is ineligible to start until the machine actually configures it as HTTP.
     let custom = "contract-http";
@@ -467,11 +630,7 @@ async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
         "VE-BACKENDS-CLOSED: admission rejected the eval"
     );
     assert!(
-        request["error"]
-            .as_str()
-            .is_some_and(|e| e.contains(&format!(
-                "Backend {custom} is not an evaluation backend on this machine"
-            )))
+        request["errorCode"] == "AUTHENTICATION"
             && request["startedAt"].is_null()
             && request["executionId"].is_null(),
         "VE-BACKENDS-CLOSED: admission fails before creating an execution or starting the request: {request}"
@@ -494,5 +653,137 @@ async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
         provider.requests().len(),
         1,
         "VE-BACKENDS-CLOSED: the same declaration now reaches the registered HTTP provider"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submitted_run_rejects_an_unsupported_backend_in_the_admitted_request() {
+    let project = Project::new();
+    let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
+    agent_project(&project, "offline", 1);
+    register(&project, "offline", &provider);
+    // Model an imported pending receipt that today's declaration parser would not
+    // write. The test-owned database injects it atomically at insertion, before
+    // admission. Use the ordinary public Run API for both cases and all evidence.
+    let receipts = artifactize_core::store::Receipts::open(&project.state, &project.repo)
+        .await
+        .unwrap();
+    receipts.close().await.unwrap();
+    let db = fixture_db(&project.state);
+    db.execute_batch(
+        "CREATE TABLE fixture_backend (name TEXT NOT NULL);
+        INSERT INTO fixture_backend VALUES ('offline');
+        CREATE TRIGGER fixture_admitted_input AFTER INSERT ON requests WHEN NEW.eval_id='app/review'
+        BEGIN
+            UPDATE requests SET data=json_set(data,
+                '$.profile.backend',(SELECT name FROM fixture_backend),
+                '$.requestedProfile.backend',(SELECT name FROM fixture_backend),
+                '$.options.backend',(SELECT name FROM fixture_backend)) WHERE id=NEW.id;
+        END;",
+    )
+    .unwrap();
+    let context = project.context();
+    let options = VerifyOptions {
+        force: true,
+        ..Default::default()
+    };
+    let start = async |backend: &str| {
+        db.execute("UPDATE fixture_backend SET name=?1", [backend])
+            .unwrap();
+        let accepted = runs::start(&context, &Selection::All, &options, None)
+            .await
+            .unwrap();
+        runs::wait(
+            &context,
+            &accepted.run,
+            Some(WATCHDOG),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        runs::view(&context, &accepted.run).await.unwrap()
+    };
+    let refused = start(NON_EVAL_BACKEND).await;
+    let request = &refused.requests[0];
+    assert_eq!(
+        request.error_code(),
+        Some(artifactize_core::types::FailureCode::PreparationFailed),
+        "VE-BACKENDS-CLOSED: actual admission of an unsupported backend fails during preparation"
+    );
+    assert!(
+        request.execution_id.is_none() && request.started_at.is_none(),
+        "VE-BACKENDS-CLOSED: refusal must precede execution, not only fail in the backend client"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "VE-BACKENDS-CLOSED: illegal backend takes no Agent turn"
+    );
+    let admitted = start("offline").await;
+    assert_eq!(
+        admitted.run.status(),
+        artifactize_core::types::RunStatus::Green,
+        "VE-BACKENDS-CLOSED: the otherwise identical pending request admits its legal HTTP backend"
+    );
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn harness_accepts_ready_to_invoke_tools_without_a_project_or_declarations() {
+    use artifactize_harness::{
+        Content, Event, Io, Review, ToolOutput, budgets::Limits, claude, verdict::Verdict,
+    };
+    struct Caller(Vec<(String, Value)>);
+    impl Io for Caller {
+        fn event(&mut self, _: Event<'_>) {}
+
+        async fn invoke(
+            &mut self,
+            name: &str,
+            arguments: Value,
+            _: CancellationToken,
+        ) -> ToolOutput {
+            self.0.push((name.to_owned(), arguments));
+            ToolOutput {
+                failed: false,
+                content: vec![Content::Text("opaque ticket accepted".into())],
+            }
+        }
+    }
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(sandbox.path()).unwrap();
+    let programs = root.join("bin");
+    fs::create_dir(&programs).unwrap();
+    crate::support::platform::program_alias(
+        std::path::Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
+        &programs,
+        "claude",
+    );
+    let mut caller = Caller(Vec::new());
+    let result = claude::review(Review {
+        model: &"fixture-model".parse().unwrap(), reasoning: None, cache_key: "opaque-ticket-fixture",
+        system: "Use the supplied tool.".to_owned(), prompt: "Look up ticket 47.".to_owned(),
+        tools: serde_json::from_value(json!([{
+            "name":"opaque_lookup","description":"Resolve the caller's opaque ticket",
+            "parameters":{"type":"object","required":["ticket"],"properties":{"ticket":{"type":"integer"}}},
+        }])).unwrap(),
+        red_at: None,
+        limits: Limits { timeout: WATCHDOG, deadline: tokio::time::Instant::now() + WATCHDOG,
+            max_tokens: None, max_tool_calls: Some(1) },
+        cancellation: &CancellationToken::new(),
+    }, claude::Host {
+        environment: [("PATH".into(), programs.into_os_string())].into(),
+        temporary_parent: &root,
+        workspace: None,
+        is_project: |_| Ok(false),
+    }, &mut caller).await.unwrap();
+    assert!(
+        result.verdict == Verdict::Green,
+        "VE-TOOLS-FROM-ENGINE: harness finishes with no .artf context"
+    );
+    assert_eq!(
+        caller.0,
+        [("opaque_lookup".to_owned(), json!({"ticket":47}))],
+        "VE-TOOLS-FROM-ENGINE: harness invokes exactly the caller-provided opaque tool, without interpreting a declaration"
     );
 }

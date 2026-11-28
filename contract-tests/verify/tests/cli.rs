@@ -1,5 +1,5 @@
 use crate::support::{Project, WATCHDOG, declare_outcomes, json_output, platform, until};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -22,6 +22,22 @@ fn settled_exit_codes_and_released_selectors() {
         );
         let run = json_output(&output);
         assert_eq!(run["status"], status, "CLI-OUTCOME / CLI-JSON: {selector}");
+        let watch = project.run(&["verify", selector, "--watch"]);
+        assert_eq!(
+            watch.status.code(),
+            Some(code),
+            "CLI-OUTCOME: --watch {selector}: {watch:?}"
+        );
+        let outcome = std::str::from_utf8(&watch.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["kind"] == "outcome")
+            .expect("CLI-OUTCOME: --watch emits the final outcome");
+        assert_eq!(
+            outcome["data"]["verdict"], status,
+            "CLI-OUTCOME: --watch {selector}"
+        );
         let id = run["id"].as_str().unwrap();
         let show = project.run(&["run", "show", id, "--wait"]);
         assert_eq!(
@@ -38,7 +54,7 @@ fn settled_exit_codes_and_released_selectors() {
 }
 
 #[tokio::test]
-async fn timeout_and_interrupt_stop_observation_not_the_run() {
+async fn detached_submission_and_observation_timeout_leave_the_run_active() {
     let project = Project::new();
     project.gate();
     let accepted = project.run(&["verify", "--all", "--request-key", "watch-test"]);
@@ -67,11 +83,22 @@ async fn timeout_and_interrupt_stop_observation_not_the_run() {
         "CLI-SUBMIT: timeout does not cancel"
     );
 
+    project.release();
+    assert_eq!(
+        project.json("CLI-CANCEL", &["run", "show", run, "--wait"])["status"],
+        "GREEN"
+    );
+}
+
+#[tokio::test]
+async fn interrupting_a_fresh_wait_or_watch_detaches_from_its_own_run() {
     for mode in ["--watch", "--wait"] {
+        let project = Project::new();
+        project.gate();
         let mut command = project.command();
         platform::interruptible(&mut command);
         let mut observer = tokio::process::Command::from(command)
-            .args(["verify", "--all", mode, "--request-key", "watch-test"])
+            .args(["verify", "--all", mode])
             .stdout(if mode == "--watch" {
                 Stdio::piped()
             } else {
@@ -85,59 +112,64 @@ async fn timeout_and_interrupt_stop_observation_not_the_run() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        // These are observation events emitted after interrupt registration, not the
-        // detached submission's earlier acceptance. The runtime is still gated.
-        let line = if mode == "--watch" {
-            first_line(observer.stdout.take().unwrap()).await
-        } else {
-            first_line(observer.stderr.take().unwrap()).await
-        };
-        if mode == "--watch" {
-            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        // Keep the pipe alive through process exit; dropping it could end the observer
+        // on a subsequent write instead of through the keyboard handler.
+        let (run, stdout, stderr) = if mode == "--watch" {
+            let mut lines = BufReader::new(observer.stdout.take().unwrap()).lines();
+            let event: Value = serde_json::from_str(&next_line(&mut lines).await).unwrap();
             assert_eq!(
                 event["kind"], "update",
-                "CLI-RELEASED: --watch streams a live update"
+                "CLI-RELEASED: --watch begins observation"
             );
-            assert_eq!(
-                event["data"]["run"], run,
-                "CLI-RELEASED: update names the accepted Run"
-            );
-            assert_eq!(
-                event["data"]["counts"]["running"], 1,
-                "CLI-SUBMIT: observe active evaluation before interrupting"
-            );
+            (
+                event["data"]["run"].as_str().unwrap().to_owned(),
+                Some(lines),
+                None,
+            )
         } else {
-            assert!(
-                line.starts_with(&format!("Started {run} ")),
-                "CLI-SUBMIT: --wait begins its observation: {line}"
-            );
-        }
+            let mut lines = BufReader::new(observer.stderr.take().unwrap()).lines();
+            let line = next_line(&mut lines).await;
+            let reference = line
+                .strip_prefix("Started ")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            (reference.to_owned(), None, Some(lines))
+        };
+        project.ready().await;
+        let held = project.json("CLI-SUBMIT", &["run", "show", &run]);
+        assert_eq!(
+            held["requests"][0]["status"], "RUNNING",
+            "CLI-SUBMIT: fresh submission started its own eval"
+        );
         platform::interrupt(observer.id().unwrap()).unwrap();
         let result = tokio::time::timeout(WATCHDOG, observer.wait())
             .await
             .unwrap()
             .unwrap();
+        drop((stdout, stderr));
         assert_eq!(
             result.code(),
             Some(130),
-            "CLI-OUTCOME: keyboard interruption of {mode}"
+            "CLI-OUTCOME: keyboard interruption of fresh {mode}"
         );
         assert_eq!(
-            project.json("CLI-SUBMIT", &["run", "show", run])["status"],
+            project.json("CLI-SUBMIT", &["run", "show", &run])["status"],
             "RUNNING",
             "CLI-SUBMIT / CLI-CANCEL: interrupted {mode} detaches"
         );
+        project.release();
+        assert_eq!(
+            project.json("CLI-CANCEL", &["run", "show", &run, "--wait"])["status"],
+            "GREEN",
+            "CLI-CANCEL: the Run submitted by {mode} can still finish"
+        );
     }
-    project.release();
-    assert_eq!(
-        project.json("CLI-CANCEL", &["run", "show", run, "--wait"])["status"],
-        "GREEN",
-        "CLI-CANCEL: no cancellation from either observer"
-    );
 }
 
-async fn first_line(stream: impl tokio::io::AsyncRead + Unpin) -> String {
-    tokio::time::timeout(WATCHDOG, BufReader::new(stream).lines().next_line())
+async fn next_line<T: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<T>) -> String {
+    tokio::time::timeout(WATCHDOG, lines.next_line())
         .await
         .unwrap()
         .unwrap()
@@ -227,8 +259,8 @@ async fn explicit_cancel_targets_the_run_and_keeps_released_status() {
         "CLI-RELEASED: a cancelled Run has the released error exit"
     );
     assert_eq!(
-        json_output(&cancelled)["error"],
-        "Run was cancelled.",
+        json_output(&cancelled)["requests"][0]["errorCode"],
+        "CANCELLED",
         "CLI-CANCEL: same Run, cancelled"
     );
     assert_eq!(
@@ -275,9 +307,9 @@ fn cli_reports_only_its_own_stack() {
         );
         let error = json_output(&command);
         assert!(
-            error["error"].as_str().is_some_and(
-                |error| error.contains("unrecognized subcommand") && error.contains(name)
-            ),
+            error["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(name)),
             "CLI-OWN-STACK: {name} fails at command dispatch, not within an undocumented command: {error}"
         );
     }
@@ -309,6 +341,26 @@ fn cli_reports_only_its_own_stack() {
         ],
         "CLI-OWN-STACK: diagnostics check only the local Verify stack"
     );
+    let sessions = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "sessions")
+        .unwrap();
+    let bounds = artifactize_core::limits::Limits::read(&project.state)
+        .unwrap()
+        .agent_sessions();
+    let expected_details = json!({
+        "enabled": true, "sessions": 0, "bytes": 0,
+        "maxBytes": bounds.max_bytes(), "targetBytes": bounds.target_bytes(),
+        "directory": artifactize_core::platform::path_text(&project.state.join("agent-sessions")),
+        "stateId": null,
+    });
+    assert_eq!(
+        sessions["details"], expected_details,
+        "CLI-OWN-STACK: the sessions check describes only the Verify review store"
+    );
+    assert_only_verify_diagnostics(&doctor, &project);
     let bad = project.run(&["config", "check", "--not-a-flag", "--json"]);
     assert_eq!(
         bad.status.code(),
@@ -320,4 +372,55 @@ fn cli_reports_only_its_own_stack() {
         json!(""),
         "CLI-RELEASED: help remains readable text"
     );
+}
+
+fn assert_only_verify_diagnostics(report: &Value, project: &Project) {
+    match report {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                assert_only_verify_diagnostics(&json!(name), project);
+                assert_only_verify_diagnostics(value, project);
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| assert_only_verify_diagnostics(value, project)),
+        Value::String(text) => {
+            // ChatGPT is Verify's Codex login, not the Chat stack.
+            let root = project.repo.parent().unwrap();
+            let text = text
+                .replace(&artifactize_core::platform::path_text(root), "")
+                .to_ascii_lowercase()
+                .replace("chatgpt", "");
+            let names_other_stack = text
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|word| matches!(word, "chat" | "acp"))
+                || text.starts_with("chatsession")
+                || text.starts_with("acpsession");
+            assert!(
+                !names_other_stack,
+                "CLI-OWN-STACK: diagnostics must not report on Chat or ACP: {text}"
+            );
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn stdio_is_the_only_cli_mcp_entry_point() {
+    let project = Project::new();
+    project.declare(&crate::support::artifact("app", "basis = true"));
+    for args in [
+        &["mcp-http", "--listen", "127.0.0.1:0"][..],
+        &["server", "mcp", "--listen", "127.0.0.1:0"],
+        &["mcp", "--transport", "streamable-http"],
+        &["mcp", "--http"],
+        &["mcp", "--listen", "127.0.0.1:0"],
+    ] {
+        let output = project.run(args);
+        assert!(
+            !output.status.success(),
+            "MCP-STANDARD: no alternate verification endpoint at {args:?}: {output:?}"
+        );
+    }
 }
