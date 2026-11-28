@@ -1,5 +1,5 @@
 //! Inspection argument envelopes and paging inputs.
-use super::{Run, Scope, decode};
+use super::{Scope, decode, verify::Show};
 use crate::verify_tools::{error::ArgumentsError, page, tool::ReadTool};
 use crate::{
     config::{Backend, ToolName},
@@ -27,7 +27,7 @@ pub(crate) enum Read {
     Expand(ExpandInput),
     Symbols,
     Runs(Runs),
-    Run(RunId),
+    Run(Show),
     Requests(Requests),
     Request(RequestId),
     Session(Session),
@@ -55,8 +55,14 @@ impl Inspection {
                     .map_err(ArgumentsError::Cursor)
             })
             .transpose()?;
+        // Waiting changes when a snapshot is read, not the identity of its detail query.
+        let mut query_arguments = arguments.clone();
+        if matches!(tool, ReadTool::Run) {
+            query_arguments.remove("seconds");
+        }
         let key = page::QueryKey::new(
-            &serde_json::to_vec(&(tool.name(), &arguments)).expect("JSON tool arguments serialize"),
+            &serde_json::to_vec(&(tool.name(), &query_arguments))
+                .expect("JSON tool arguments serialize"),
         );
         let read = match tool {
             ReadTool::Status => Read::Status(decode(arguments)?),
@@ -70,7 +76,7 @@ impl Inspection {
             ReadTool::Expand => Read::Expand(decode(arguments)?),
             ReadTool::Symbols => empty(arguments, Read::Symbols)?,
             ReadTool::Runs => Read::Runs(decode(arguments)?),
-            ReadTool::Run => Read::Run(decode::<Run>(arguments)?.run),
+            ReadTool::Run => Read::Run(decode(arguments)?),
             ReadTool::Requests => Read::Requests(decode(arguments)?),
             ReadTool::Request => Read::Request(decode::<Request>(arguments)?.id),
             ReadTool::Session => Read::Session(decode(arguments)?),

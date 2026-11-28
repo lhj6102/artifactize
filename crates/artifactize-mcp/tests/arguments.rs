@@ -30,12 +30,12 @@ async fn invalid_calls_are_rejected_without_asking_for_client_roots() {
 
     let invalid = [
         (
-            "verify_start",
+            "verify",
             json!({"scope":{"kind":"all"},"jobs":0}),
             "Invalid arguments:",
         ),
         (
-            "verify_wait",
+            "run_show",
             json!({"run":"run-test","seconds":41}),
             "seconds must be an integer from 0 through 40",
         ),

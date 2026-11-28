@@ -13,11 +13,12 @@ use crate::{
 };
 pub(crate) use observe::saved_state;
 pub use observe::{
-    Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_observing,
+    Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
+    wait_observing,
 };
 pub use result::{
-    Finding, PAGE_SIZE as RESULT_PAGE_SIZE, ResultCursor, ResultState, RunResultPage, RunVerdict,
-    result,
+    Completion, Finding, PAGE_SIZE as RESULT_PAGE_SIZE, ResultCursor, ResultState, RunResultPage,
+    RunVerdict, Signoff, completion, result,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -206,7 +207,7 @@ pub async fn start(
     start_with_args_hash(context, selection, options, request_key, None).await
 }
 
-/// Start a Run with an optional canonical `request_args_hash` enforced on internal `chat/*` keys.
+/// Start a Run with an optional attempt-argument fingerprint.
 pub(crate) async fn start_with_args_hash(
     context: &Context,
     selection: &Selection,
