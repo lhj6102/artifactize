@@ -8,7 +8,7 @@ Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `ar
 
 ## Boundary
 
-- **VE-DEPENDS**: the Verify crates depend only on the Base and on each other, in one direction: `verify-harness`, then `artifactize-engine`, then `artifactize-cli` and `artifactize-mcp`.
+- **VE-DEPENDS**: of the workspace's crates, the Verify crates depend only on the Base and on each other, in one direction: `verify-harness`, then `artifactize-engine`, then `artifactize-cli` and `artifactize-mcp`.
 - **VE-NO-CHAT**: no Verify crate depends on `acp`, `chat-daemon`, `chat-cli` or the desktop app.
 
 ## Guarantees

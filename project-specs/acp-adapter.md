@@ -8,7 +8,7 @@ Packages: `acp` is `artifactize-acp`.
 
 ## Boundary
 
-- **ACP-DEPENDS**: `acp` depends only on `foundation` and `provider`.
+- **ACP-DEPENDS**: of the workspace's crates, `acp` depends only on `foundation` and `provider`.
 
 ## Guarantees
 

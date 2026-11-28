@@ -8,7 +8,7 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 ## Boundary
 
 - **FND-DEPENDS**: `foundation` depends on no other workspace crate.
-- **PRV-DEPENDS**: `provider` depends only on `foundation`.
+- **PRV-DEPENDS**: of the workspace's crates, `provider` depends only on `foundation`.
 
 ## Guarantees: foundation
 

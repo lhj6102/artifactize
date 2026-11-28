@@ -7,7 +7,7 @@ documents; this spec states how the app is joined to the stacks. Shape of its ev
 
 ## Boundary
 
-- **DS-DEPENDS**: the desktop app links the Base, `artifactize-engine` and the Chat client seam. It links neither `chat-daemon` nor `acp`.
+- **DS-DEPENDS**: of the workspace's crates, the desktop app links the Base, `artifactize-engine` and the Chat client seam. It links neither `chat-daemon` nor `acp`.
 
 ## Guarantees
 

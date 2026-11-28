@@ -8,7 +8,7 @@ Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-c
 
 ## Boundary
 
-- **CD-DEPENDS**: `chat-daemon` depends only on `foundation`, `provider` and `acp`. `chat-cli` depends only on the Base and the client seam.
+- **CD-DEPENDS**: of the workspace's crates, `chat-daemon` depends only on `foundation`, `provider` and `acp`. `chat-cli` depends only on the Base and the client seam.
 - **CD-NO-VERIFY**: no Chat crate depends on a Verify crate or on the desktop app.
 
 ## Guarantees: ownership
