@@ -14,7 +14,7 @@ Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `ar
 ## Guarantees
 
 - **VE-BACKENDS-CLOSED**: the list of eval backends is closed. A backend outside it is rejected in a declaration, in a profile and when a Run admits an eval, so no ACP agent ever executes an eval.
-- **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness. The harness knows no `.artf` type.
+- **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness.
 - **VE-STATE-SHARED**: processes that run the Verify binaries or link the Verify library use one Verify state directory at the same time, safely, with no daemon running.
 - **VE-OWN-RECORDS**: review session records are Verify's own format and carry no Chat or ACP event.
 - **VE-UNCHANGED**: the split changes no released behaviour of `.artf` projects, Runs, reuse or reviews. The MCP verification tools change as [mcp.md](mcp.md) states.
