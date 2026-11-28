@@ -521,6 +521,11 @@ impl Browse {
         }
     }
 
+    /// Every live branch the state's Runs and Git know, whatever the pane's search keeps.
+    pub fn live(&self) -> Vec<Branch> {
+        self.shown().branches.clone()
+    }
+
     /// The listed branch at `place`: where its Current is scanned and its tools run.
     pub fn branch(&self, place: &Place) -> Result<Branch, Failure> {
         self.shown()

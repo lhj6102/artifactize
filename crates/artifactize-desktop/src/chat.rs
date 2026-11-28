@@ -926,7 +926,7 @@ pub async fn chat_branches(app: tauri::State<'_, App>) -> Result<Vec<ChatBranch>
         return Err(Failure::Read(service::unexpected()));
     };
     app.chat_worktrees.watch(&listing.sessions);
-    Ok(listing
+    let mut branches: Vec<_> = listing
         .branches
         .into_iter()
         .map(|branch| ChatBranch {
@@ -935,7 +935,20 @@ pub async fn chat_branches(app: tauri::State<'_, App>) -> Result<Vec<ChatBranch>
             name: branch.name,
             workspace: PathKey::new(&branch.workspace),
         })
-        .collect())
+        .collect();
+    // Chat knows the launch and its sessions' checkouts; the branches with Runs are Verify's.
+    for branch in app.browse.live() {
+        let key = BranchKey::new(&branch.place);
+        if !branches.iter().any(|listed| listed.key == key) {
+            branches.push(ChatBranch {
+                key,
+                project: branch.project,
+                name: branch.name,
+                workspace: PathKey::new(&branch.workspace),
+            });
+        }
+    }
+    Ok(branches)
 }
 
 /// Read the starting target for a new session. `null` means no agent or provider is ready and

@@ -74,11 +74,7 @@ impl Chat {
         self.used.store(true, Ordering::Release);
         // Chat still works without the plugin, its sessions then without Verify; the next
         // request tries again.
-        if let Err(error) = self
-            .plugin
-            .get_or_try_init(|| self.configure(client))
-            .await
-        {
+        if let Err(error) = self.plugin.get_or_try_init(|| self.configure(client)).await {
             eprintln!("cannot give Chat the Artifactize plugin: {error}");
         }
         client
