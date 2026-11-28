@@ -5,9 +5,7 @@ use std::{
     time::Duration,
 };
 
-use artifactize_foundation::platform::process::{
-    ResolvedCommand as NativeCommand, resolved_command,
-};
+use artifactize_foundation::platform::process::{ResolvedCommand as NativeCommand, resolve_with};
 use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
@@ -386,9 +384,8 @@ where
 
 /// Spawn shared by one-shot calls and long-lived tool sessions. With `register` the child is
 /// held before exec until registered; the caller must own this future in a supervisor so
-/// dropping a request cannot abandon admission. Without it the child runs at once: the hold
-/// would protect nothing, and on Unix it costs a `fork`, which slows with this process's
-/// memory.
+/// dropping a request cannot abandon admission. Without it the child runs at once:
+/// there is no registration to wait for.
 pub(crate) async fn spawn_owned<F, R>(
     command: &Command,
     input: bool,
@@ -453,13 +450,13 @@ where
 
 fn child_command(command: &Command) -> Result<NativeCommand, Error> {
     let environment = platform::environment::for_child(&command.env);
-    let program = platform::program::resolve_with(
+    let program = resolve_with(
         std::path::Path::new(&command.program),
         &command.cwd,
         |name| platform::environment::lookup(&environment, name).map(ToOwned::to_owned),
     )
     .map_err(Error::Spawn)?;
-    let mut child = resolved_command(&program, &command.args).map_err(Error::Spawn)?;
+    let mut child = program.command(&command.args).map_err(Error::Spawn)?;
     child
         .current_dir(&command.cwd)
         .env_clear()
@@ -474,9 +471,13 @@ fn launch_detached(
     cwd: &std::path::Path,
     run: &mut Run,
 ) -> Result<(), Error> {
-    let program =
-        platform::program::resolve(std::path::Path::new(program), cwd).map_err(Error::Spawn)?;
-    let mut command = resolved_command(&program, args).map_err(Error::Spawn)?;
+    let program = resolve_with(
+        std::path::Path::new(program),
+        cwd,
+        platform::environment::var,
+    )
+    .map_err(Error::Spawn)?;
+    let mut command = program.command(args).map_err(Error::Spawn)?;
     command
         .current_dir(cwd)
         .env_clear()
@@ -510,11 +511,15 @@ pub(crate) fn launch_watched(
             Err(error) => Err((error, run)),
         };
     }
-    let program = match platform::program::resolve(std::path::Path::new(program), cwd) {
+    let program = match resolve_with(
+        std::path::Path::new(program),
+        cwd,
+        platform::environment::var,
+    ) {
         Ok(program) => program,
         Err(error) => return Err((Error::Spawn(error), run)),
     };
-    let mut command = match resolved_command(&program, args) {
+    let mut command = match program.command(args) {
         Ok(command) => command,
         Err(error) => return Err((Error::Spawn(error), run)),
     };
@@ -597,7 +602,7 @@ pub(crate) fn spawn_run(
     let stderr = options
         .open(worker_stderr(&directory))
         .map_err(Error::Spawn)?;
-    let program = platform::program::resolve(program, repo).map_err(Error::Spawn)?;
+    let program = resolve_with(program, repo, platform::environment::var).map_err(Error::Spawn)?;
     let args = [
         std::ffi::OsStr::new("--repo"),
         repo.as_os_str(),
@@ -609,7 +614,7 @@ pub(crate) fn spawn_run(
         }),
         std::ffi::OsStr::new(id.as_str()),
     ];
-    let mut command = resolved_command(&program, args).map_err(Error::Spawn)?;
+    let mut command = program.command(args).map_err(Error::Spawn)?;
     command
         // Internal workers must not pin the repository after publishing a terminal Run.
         // Authored commands still use their declared repository cwd in `spawn_owned`.

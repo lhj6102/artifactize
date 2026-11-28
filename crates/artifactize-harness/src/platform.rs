@@ -70,14 +70,14 @@ pub fn command(
 ) -> io::Result<Command> {
     // If the input contains aliases on Windows, the last entry in map order wins when it
     // reaches Command::envs. Resolve PATH/PATHEXT using the same entry as the child receives.
-    let path =
-        artifactize_foundation::platform::program::resolve_with(Path::new(program), cwd, |name| {
+    let program =
+        artifactize_foundation::platform::process::resolve_with(Path::new(program), cwd, |name| {
             environment
                 .iter()
                 .rev()
                 .find_map(|(key, value)| same_name(key, OsStr::new(name)).then(|| value.clone()))
         })?;
-    let mut child = artifactize_foundation::platform::process::resolved_command(&path, args)?;
+    let mut child = program.command(args)?;
     child
         .current_dir(cwd)
         .env_clear()

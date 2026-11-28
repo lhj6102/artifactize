@@ -12,19 +12,30 @@ const SEARCH_PATH: &str = "PATH";
 /// The Windows variable listing the extensions an extensionless name is tried with.
 const EXTENSIONS: &str = "PATHEXT";
 
-/// Resolve using the environment that the child will receive, not the caller's PATH.
+/// Look up a pathname using the child environment, not the caller's PATH. This is for
+/// inspection only. Use [`super::process::resolve_with`] to select an image for execution.
 /// `variable` may be a case-sensitive lookup into a stored environment snapshot.
 pub fn resolve_with(
     program: &Path,
     cwd: &Path,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<PathBuf> {
-    resolve_from(
+    select(program, cwd, &variable, |path| Ok(path.to_owned()))
+}
+
+pub(super) fn select<T>(
+    program: &Path,
+    cwd: &Path,
+    variable: &impl Fn(&str) -> Option<OsString>,
+    pin: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    let path = resolve_from(
         program,
         cwd,
-        lookup_variable(&variable, SEARCH_PATH).as_deref(),
-        extensions(&variable).as_deref(),
-    )
+        lookup_variable(variable, SEARCH_PATH).as_deref(),
+        extensions(variable).as_deref(),
+    )?;
+    pin(&path)
 }
 
 #[cfg(unix)]

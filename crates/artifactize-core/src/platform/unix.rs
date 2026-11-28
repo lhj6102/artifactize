@@ -8,8 +8,8 @@ use std::{future::Future, io, path::Path};
 use tokio::signal::unix::{SignalKind, signal};
 
 pub(crate) use artifactize_foundation::platform::process::{
-    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
-    spawn_run, spawn_watched,
+    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached,
+    spawn_resolved_gated as spawn_gated, spawn_run, spawn_watched,
 };
 
 /// Give the heap memory freed so far back to the system. glibc keeps freed memory in its

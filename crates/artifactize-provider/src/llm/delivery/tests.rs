@@ -189,6 +189,36 @@ fn completion_does_not_reassemble_credentials_across_delivery_kinds() {
 }
 
 #[test]
+fn completion_withholds_a_credential_split_across_text_reasoning_and_arguments() {
+    use rig_core::message::{LocalCallId, Reasoning, ToolCall, ToolFunction, ToolName};
+
+    let (head, middle, tail) = ("fixture-", "three-channel-", "credential");
+    let inventory = Inventory::new([format!("{head}{middle}{tail}")]);
+    let sink = Sink::with_inventory(inventory.clone());
+    sink.final_response(
+        &[
+            AssistantContent::text(head),
+            AssistantContent::Reasoning(
+                Reasoning {
+                    id: None,
+                    content: vec![ReasoningContent::Summary(middle.into())],
+                }
+                .sealed("fixture"),
+            ),
+            AssistantContent::ToolCall(ToolCall::new(
+                LocalCallId::new().into(),
+                ToolFunction::new(
+                    ToolName::new("fixture").unwrap(),
+                    serde_json::json!({"nested":[tail]}),
+                ),
+            )),
+        ],
+        &inventory,
+    );
+    assert!(sink.take(1, 1).iter().all(|event| event.text.is_empty()));
+}
+
+#[test]
 fn delivery_never_exports_provider_indices_containing_a_numeric_credential() {
     let sink = Sink::with_inventory(Inventory::new(["62839172".to_owned()]));
     let mut observer = Observer::default();

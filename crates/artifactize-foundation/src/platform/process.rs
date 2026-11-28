@@ -1,5 +1,10 @@
 //! Native process lifetimes and admission, shared by process-owning callers.
-use std::{ffi::OsStr, io, path::Path, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::Path,
+    time::Duration,
+};
 use tokio::time::sleep;
 
 #[cfg(unix)]
@@ -11,38 +16,23 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
-#[cfg(unix)]
-pub use tokio::process::Command as ResolvedCommand;
-#[cfg(unix)]
-pub use unix::spawn_gated as spawn_resolved_gated;
+/// Select and bind the executable using the child's lookup environment. A writable or
+/// replaceable first match is an error, not permission to launch another PATH entry.
+pub fn resolve_with(
+    program: &Path,
+    cwd: &Path,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<Program> {
+    super::program::select(program, cwd, &variable, Program::open)
+}
 
-/// Specify the resolved executable and its complete argument vector before stdio and
-/// environment configuration. Windows must encode batch arguments before reaching std.
+/// Bind a path supplied by the caller (for example its own installed executable). For
+/// PATH lookup use [`resolve_with`], which returns the selected image rather than a path.
 pub fn resolved_command(
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> io::Result<ResolvedCommand> {
-    if !program.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "launch requires a resolved absolute program",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        let mut command = ResolvedCommand::new(program);
-        command.args(args);
-        Ok(command)
-    }
-    #[cfg(windows)]
-    {
-        let args = args
-            .into_iter()
-            .map(|arg| arg.as_ref().to_owned())
-            .collect::<Vec<_>>();
-        let (command, lease, batch) = super::executable::windows::resolved_command(program, &args)?;
-        Ok(ResolvedCommand::native(command, lease, batch))
-    }
+    Program::open(program)?.command(args)
 }
 
 mod outcome;

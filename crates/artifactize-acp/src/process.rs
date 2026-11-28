@@ -53,19 +53,18 @@ fn installer_command(command: &Install) -> io::Result<process::ResolvedCommand> 
         Installer::Npm => "npm",
         Installer::Uv => "uv",
     };
-    let program = platform::program::resolve_with(Path::new(name), &command.cwd, |key| {
+    let program = process::resolve_with(Path::new(name), &command.cwd, |key| {
         platform::environment::lookup(&env, key).map(ToOwned::to_owned)
     })?;
-    let canonical = platform::canonicalize(&program)?;
-    if !platform::launch_source::outside_repository(&program)?
-        || !platform::launch_source::outside_repository(&canonical)?
+    if !platform::launch_source::outside_repository(program.path())?
+        || !platform::launch_source::outside_repository(program.canonical_path())?
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "ACP installer must be outside repositories",
         ));
     }
-    let mut child = process::resolved_command(&canonical, &command.args)?;
+    let mut child = program.command(&command.args)?;
     child
         .env_clear()
         .envs(env.iter())

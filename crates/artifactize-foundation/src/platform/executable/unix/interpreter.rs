@@ -13,13 +13,30 @@ use std::{
 const MAX_LINKS: usize = 40;
 
 pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
+    protected(path, Parents::Private)
+}
+
+/// A native launch keeps its original image on disk (e.g. programs locating resources
+/// next to themselves). In a sticky directory such as the system temp directory,
+/// other users can add their own names but cannot replace an entry owned by us or root.
+pub(in crate::platform) fn launch_source(path: &Path) -> io::Result<(PathBuf, File)> {
+    protected(path, Parents::Sticky)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parents {
+    Private,
+    Sticky,
+}
+
+fn protected(path: &Path, parents: Parents) -> io::Result<(PathBuf, File)> {
     if !path.is_absolute() {
         return Err(unprotected());
     }
     let root = Path::new("/");
     #[cfg(target_os = "linux")]
     let kernel = open_without_magic_links(path)?;
-    check(&super::open_verified_directory(root)?)?;
+    check_directory(&super::open_verified_directory(root)?, parents)?;
     let mut prefix = root.to_owned();
     let mut pending = components(path);
     let mut links = 0;
@@ -35,7 +52,11 @@ pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
                 let next = prefix.join(&component);
                 // Every directory in prefix is already protected; only its trusted
                 // owner (this user or the system) can replace this path component.
-                if fs::symlink_metadata(&next)?.is_symlink() {
+                let entry = fs::symlink_metadata(&next)?;
+                if entry.is_symlink() {
+                    if !trusted_owner(entry.uid()) {
+                        return Err(unprotected());
+                    }
                     links += 1;
                     if links > MAX_LINKS {
                         return Err(unprotected());
@@ -62,7 +83,7 @@ pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
                     }
                     return Ok((next, file));
                 } else {
-                    check(&super::open_verified_directory(&next)?)?;
+                    check_directory(&super::open_verified_directory(&next)?, parents)?;
                     prefix = next;
                 }
             }
@@ -79,6 +100,14 @@ fn components(path: &Path) -> VecDeque<OsString> {
 }
 
 pub(super) fn check(file: &File) -> io::Result<()> {
+    check_mode(file, false)
+}
+
+fn check_directory(file: &File, parents: Parents) -> io::Result<()> {
+    check_mode(file, parents == Parents::Sticky)
+}
+
+fn check_mode(file: &File, allow_sticky: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let filesystem = rustix::fs::fstatfs(file)?.f_type;
@@ -90,12 +119,8 @@ pub(super) fn check(file: &File) -> io::Result<()> {
         }
     }
     let metadata = file.metadata()?;
-    let user = rustix::process::geteuid().as_raw();
-    // Group or other users must not change an image or replace an ancestor. The
-    // current UID and system-owned paths are inside the OS-user trust boundary.
-    const SHARED_WRITE: u32 = 0o022;
-    const ROOT_USER: u32 = 0;
-    if ![user, ROOT_USER].contains(&metadata.uid()) || metadata.mode() & SHARED_WRITE != 0 {
+    // Only the current UID and the system are trusted to change the image or its name.
+    if !protected_mode(metadata.uid(), metadata.mode(), allow_sticky) {
         return Err(unprotected());
     }
     #[cfg(target_os = "macos")]
@@ -103,6 +128,24 @@ pub(super) fn check(file: &File) -> io::Result<()> {
         return Err(unprotected());
     }
     Ok(())
+}
+
+pub(in crate::platform) fn protected_mode(
+    uid: u32,
+    mode: impl Into<u32>,
+    allow_sticky: bool,
+) -> bool {
+    // POSIX group/other write bits and the directory sticky bit.
+    const SHARED_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let mode = mode.into();
+    trusted_owner(uid) && (mode & SHARED_WRITE == 0 || allow_sticky && mode & STICKY != 0)
+}
+
+fn trusted_owner(uid: u32) -> bool {
+    // A system administrator is not an unprivileged peer.
+    const ROOT_USER: u32 = 0;
+    uid == ROOT_USER || uid == rustix::process::geteuid().as_raw()
 }
 
 #[cfg(target_os = "macos")]
@@ -125,7 +168,7 @@ fn is_descriptor_filesystem(file: &File) -> io::Result<bool> {
 fn unprotected() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "verified executable requires an interpreter protected from other users",
+        "executable and its path must be protected from other users",
     )
 }
 

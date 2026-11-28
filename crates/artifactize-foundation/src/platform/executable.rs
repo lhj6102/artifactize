@@ -16,7 +16,7 @@ use tokio::process::Command;
 use super::private::PrivateTempDir;
 
 #[cfg(unix)]
-mod unix;
+pub(super) mod unix;
 #[cfg(windows)]
 pub(super) mod windows;
 #[cfg(unix)]

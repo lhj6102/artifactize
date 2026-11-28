@@ -390,7 +390,11 @@ impl Sink {
     }
 
     pub(super) fn final_response(&self, choice: &[AssistantContent], inventory: &Inventory) {
-        let crossed = crosses_kinds(choice, inventory);
+        let crossed = match protection(choice, inventory) {
+            Protection::RejectCall => return,
+            Protection::WithholdDisplay => true,
+            Protection::WithholdReasoning | Protection::ScrubSeparately => false,
+        };
         let mut text = choice
             .iter()
             .map(|content| match content {
@@ -438,40 +442,107 @@ fn public_block(block: &Block, inventory: &Inventory) -> Option<Block> {
 }
 
 /// Redacting each channel alone is insufficient when one credential spans them.
-pub(super) fn crosses_kinds(choice: &[AssistantContent], inventory: &Inventory) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protection {
+    ScrubSeparately,
+    WithholdDisplay,
+    WithholdReasoning,
+    RejectCall,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Text,
+    Reasoning,
+    Arguments,
+}
+
+/// Inspect the normalized response before any complete delivery, output event, transcript,
+/// or tool invocation can expose pieces that are harmless when scrubbed separately.
+pub(super) fn protection(choice: &[AssistantContent], inventory: &Inventory) -> Protection {
+    use Channel::{Arguments, Reasoning, Text};
     if inventory.is_empty() {
-        return false;
+        return Protection::ScrubSeparately;
     }
-    let mut answer = String::new();
-    let mut summaries = String::new();
-    let mut ordered = String::new();
+    let mut parts = Vec::new();
     for item in choice {
-        match item {
+        let mut part = String::new();
+        let channel = match item {
             AssistantContent::Text(text) => {
-                answer.push_str(&text.text);
-                ordered.push_str(&text.text);
+                parts.push((Text, std::borrow::Cow::Borrowed(text.text.as_str())));
+                continue;
             }
             AssistantContent::Reasoning(sealed) => {
                 if let Some(reasoning) = sealed.open(sealed.issuer()) {
-                    for part in &reasoning.content {
-                        if let ReasoningContent::Summary(text) = part {
-                            summaries.push_str(text);
-                            ordered.push_str(text);
-                        }
+                    for contents in &reasoning.content {
+                        let text = match contents {
+                            ReasoningContent::Summary(text)
+                            | ReasoningContent::Text { text, .. } => text,
+                            // The consumer receives the sealed replay payload too.
+                            ReasoningContent::Encrypted(data)
+                            | ReasoningContent::Redacted { data } => data,
+                        };
+                        part.push_str(text);
                     }
                 }
+                Reasoning
             }
-            _ => {}
-        }
+            AssistantContent::ToolCall(call) => {
+                crate::secret::append_scalar_values(&call.function.arguments, &mut part);
+                Arguments
+            }
+            AssistantContent::Image(_) => continue,
+        };
+        parts.push((channel, std::borrow::Cow::Owned(part)));
     }
-    if answer.is_empty() || summaries.is_empty() {
-        return false;
+    let joined = |channels: &[Channel]| -> String {
+        parts
+            .iter()
+            .filter(|(kind, _)| channels.contains(kind))
+            .map(|(_, part)| part.as_ref())
+            .collect()
+    };
+    let text = joined(&[Text]);
+    let reasoning = joined(&[Reasoning]);
+    let args = joined(&[Arguments]);
+    let mixed = |a: &str, b: &str, channels: &[Channel]| {
+        !a.is_empty()
+            && !b.is_empty()
+            && (inventory.contains(&joined(channels))
+                || inventory.contains(&format!("{a}{b}"))
+                || inventory.contains(&format!("{b}{a}")))
+    };
+    // Readers may preserve item order or collect each kind separately.
+    let crosses_all = || {
+        !text.is_empty()
+            && !reasoning.is_empty()
+            && (inventory.contains(&joined(&[Text, Reasoning, Arguments]))
+                || [
+                    [&text, &reasoning, &args],
+                    [&text, &args, &reasoning],
+                    [&reasoning, &text, &args],
+                    [&reasoning, &args, &text],
+                    [&args, &text, &reasoning],
+                    [&args, &reasoning, &text],
+                ]
+                .into_iter()
+                .any(|items| inventory.contains(&format!("{}{}{}", items[0], items[1], items[2]))))
+    };
+    if !args.is_empty()
+        && (inventory.contains(&args)
+            || mixed(&args, &text, &[Arguments, Text])
+            || mixed(&args, &reasoning, &[Arguments, Reasoning])
+            || crosses_all())
+    {
+        return Protection::RejectCall;
     }
-    // Treat any protected combination as one unit. Withholding both channels
-    // keeps a previously displayed prefix from being completed by the other one.
-    inventory.contains(&ordered)
-        || inventory.contains(&format!("{answer}{summaries}"))
-        || inventory.contains(&format!("{summaries}{answer}"))
+    if mixed(&text, &reasoning, &[Text, Reasoning]) {
+        Protection::WithholdDisplay
+    } else if inventory.contains(&reasoning) {
+        Protection::WithholdReasoning
+    } else {
+        Protection::ScrubSeparately
+    }
 }
 
 #[derive(Clone)]

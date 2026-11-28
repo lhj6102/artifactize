@@ -207,3 +207,48 @@ fn wait_for_zombie(pid: u32) {
     };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
 }
+
+#[tokio::test]
+async fn changing_the_selected_image_while_admission_waits_prevents_exec() {
+    use crate::platform::process::{resolve_with, spawn_resolved_gated};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("fixture-program");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    // Owner-only execution, under the fixture's private directory.
+    const OWNER_EXECUTABLE: u32 = 0o700;
+    fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_EXECUTABLE)).unwrap();
+    let program = resolve_with(&path, fixture.path(), |_| None).unwrap();
+    let mut command = program.command(std::iter::empty::<&str>()).unwrap();
+    command
+        .current_dir(fixture.path())
+        .env_clear()
+        .stdin(Stdio::null());
+    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let gate = gate.identify().await.unwrap();
+    fs::write(&path, b"#!/bin/sh\nprintf replaced > marker\n").unwrap();
+    gate.admit().unwrap();
+    assert_eq!(
+        spawning.await.unwrap().err().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!fixture.path().join("marker").exists());
+}
+
+#[test]
+fn an_executable_under_a_shared_nonsticky_directory_is_refused() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let fixture = tempfile::tempdir().unwrap();
+    let shared = fixture.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    // Allow other users to replace entries, even though they cannot change the file itself.
+    const SHARED_DIRECTORY: u32 = 0o777;
+    fs::set_permissions(&shared, fs::Permissions::from_mode(SHARED_DIRECTORY)).unwrap();
+    let alias = shared.join("fixture");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &alias).unwrap();
+    let error = super::super::resolve_with(&alias, fixture.path(), |_| None)
+        .err()
+        .expect("another user can redirect this alias");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}

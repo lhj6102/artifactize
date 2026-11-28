@@ -205,3 +205,30 @@ async fn an_ordinary_batch_launch_rejects_a_unc_working_directory() {
         io::ErrorKind::Unsupported
     );
 }
+
+// Windows opening without write/delete sharing can prevent even this user's changes.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_selected_program_cannot_be_changed_or_renamed_until_spawn() {
+    use std::fs;
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("fixture.exe");
+    fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+    let program = resolve_with(&path, fixture.path(), |_| None).unwrap();
+    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+    assert!(fs::rename(&path, fixture.path().join("replacement.exe")).is_err());
+    let mut command = program
+        .command([
+            "--ignored",
+            "--exact",
+            "platform::process::tests::write_marker",
+        ])
+        .unwrap();
+    command
+        .current_dir(fixture.path())
+        .env_clear()
+        .stdin(Stdio::null());
+    let mut child = spawn_now(command).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert!(fixture.path().join("marker").is_file());
+}
