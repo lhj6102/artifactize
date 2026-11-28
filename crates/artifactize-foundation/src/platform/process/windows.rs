@@ -49,11 +49,32 @@ use windows_sys::Win32::{
 pub struct ResolvedCommand {
     command: tokio::process::Command,
     image: Lease,
+    batch: bool,
 }
 
 impl ResolvedCommand {
-    pub(in crate::platform) fn native(command: tokio::process::Command, image: Lease) -> Self {
-        Self { command, image }
+    pub(in crate::platform) fn native(command: Command, image: Lease, batch: bool) -> Self {
+        Self {
+            command,
+            image,
+            batch,
+        }
+    }
+
+    fn check_working_directory(&self) -> io::Result<()> {
+        if !self.batch {
+            return Ok(());
+        }
+        // The caller can set current_dir after resolving the program. Validate at
+        // the native spawn boundary, including an inherited working directory.
+        let cwd = self
+            .command
+            .as_std()
+            .get_current_dir()
+            .map_or_else(std::env::current_dir, |cwd| Ok(cwd.to_owned()))?;
+        use super::super::executable::windows::batch::check_working_directory;
+        check_working_directory(&cwd)?;
+        check_working_directory(&std::fs::canonicalize(cwd)?)
     }
 }
 
@@ -137,8 +158,7 @@ impl Child {
     }
 
     /// Stop the leader and every descendant in the Job (breakaway is disallowed),
-    /// and wait for termination. Unix's equivalent covers the original process
-    /// group; Unix descendants can deliberately detach via job control.
+    /// and wait for termination.
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
         let status = self.child.wait().await?;
@@ -157,8 +177,18 @@ impl Child {
     /// Let what the child left running, such as a browser it opened, go on: the job no longer
     /// kills its processes when it closes, and dropping this kills nothing.
     pub fn release(mut self) -> io::Result<()> {
+        let process = (self._image.has_resources()
+            || self._verified.as_ref().is_some_and(Lease::has_resources))
+        .then(|| self._leader.try_clone())
+        .transpose()?;
         self.job.keep_on_close()?;
         self.released = true;
+        if let Some(process) = process {
+            retain_images_until_exit(
+                process,
+                (self._verified.take(), mem::take(&mut self._image)),
+            );
+        }
         Ok(())
     }
 }
@@ -318,7 +348,7 @@ pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<
             "expected an exact prepared Windows application",
         ));
     }
-    spawn_resolved_gated(ResolvedCommand::native(command, Lease::default()))
+    spawn_resolved_gated(ResolvedCommand::native(command, Lease::default(), false))
 }
 
 /// Spawn a resolved ordinary command suspended; keep its image lease for the Job's child.
@@ -332,6 +362,7 @@ fn spawn_gated_with(
     mut command: ResolvedCommand,
     flags: u32,
 ) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    command.check_working_directory()?;
     let job = Job::new()?;
     command
         .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags)
@@ -395,6 +426,9 @@ pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
 pub async fn spawn_now(command: ResolvedCommand) -> io::Result<Child> {
     admitted(spawn_resolved_gated(command)?).await
 }
+
+/// Windows always uses its Job, including for work recovered by an owner.
+pub use spawn_now as spawn_in_owner_session;
 
 fn join_error(error: tokio::task::JoinError) -> io::Error {
     if error.is_panic() {
@@ -467,6 +501,7 @@ fn resume(pid: u32) -> io::Result<()> {
 /// job that forbids breakaway refuses that spawn with access denied; the handoff then starts
 /// inside the job, as it did before.
 pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+    command.check_working_directory()?;
     let _guard = SPAWN.lock().unwrap();
     let _suppressed = SuppressedStdio::new();
     let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
@@ -486,14 +521,17 @@ pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process
             .expect("a just-spawned child has a process handle");
         // SAFETY: Child still owns this handle; clone it for the detached waiter.
         let process = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
-        let lease = command.image;
-        std::thread::spawn(move || {
-            // SAFETY: own the process handle until it is signalled on exit.
-            unsafe { WaitForSingleObject(process.as_raw_handle(), u32::MAX) };
-            drop(lease);
-        });
+        retain_images_until_exit(process, command.image);
     }
     Ok(child)
+}
+
+fn retain_images_until_exit(process: OwnedHandle, images: impl Send + 'static) {
+    std::thread::spawn(move || {
+        // SAFETY: own the process handle until it is signalled on exit.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), u32::MAX) };
+        drop(images);
+    });
 }
 
 /// Detached children must not keep the launcher's pipes alive by inheriting its handles

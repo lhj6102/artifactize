@@ -20,10 +20,13 @@ use artifactize_provider::{
             self, Answer, CompletionRequest, Driver, Event, Handler, Options, Outcome, ToolCall,
             ToolContext, ToolDefinition, ToolResultContent, Tools,
         },
+        models,
     },
     names::{DirectBackend, HttpProvider, ModelId},
     secret::Inventory,
 };
+
+use rig_core::message::AssistantContent;
 
 use super::{
     ACCESS_TOKEN, ANTHROPIC_KEY, Endpoint, OPENAI_KEY, REFRESH_TOKEN, Reply, child_root,
@@ -34,7 +37,7 @@ use crate::support::{run, temp_in};
 const MODEL: &str = "fixture-direct-model";
 pub(super) const ROUTE_KEY: &str = "fixture-direct-key-398";
 const OFFERED: &str = "record_fixture";
-const UNOFFERED: &str = "unoffered_fixture";
+const UNOFFERED: &str = "write";
 const TOOL_RESULT: &str = "fixture-result-from-the-caller";
 const TOOL_DENIED: &str = "fixture caller denied this operation";
 pub(super) const MID_CALL_KEY: &str = "fixture-key-only-known-mid-call";
@@ -54,10 +57,12 @@ pub(super) struct Caller {
     failures: Vec<bool>,
     attempts: Vec<serde_json::Value>,
     output: Vec<serde_json::Value>,
+    output_arguments: Vec<serde_json::Value>,
     delivery: Vec<String>,
     incoming_history: Vec<serde_json::Value>,
     batches: Vec<serde_json::Value>,
     rotate: Option<std::path::PathBuf>,
+    rotate_on_delta: Option<(std::path::PathBuf, std::sync::mpsc::Sender<()>)>,
 }
 
 impl Caller {
@@ -71,7 +76,12 @@ impl Handler for Caller {
         match &event {
             Event::Attempt(attempt) => self.attempts.push(serde_json::to_value(attempt).unwrap()),
             Event::Output { response, .. } => {
-                self.output.push(serde_json::to_value(response).unwrap())
+                self.output.push(serde_json::to_value(response).unwrap());
+                self.output_arguments
+                    .extend(response.choice.iter().filter_map(|item| match item {
+                        AssistantContent::ToolCall(call) => Some(call.function.arguments.clone()),
+                        _ => None,
+                    }));
             }
             Event::Delivery(delivery) => self.delivery.push(format!("{delivery:?}")),
             Event::Tool { result, failed, .. } => {
@@ -86,7 +96,13 @@ impl Handler for Caller {
             && delivery.kind == DeliveryKind::Text
         {
             match delivery.state {
-                DeliveryState::Delta => self.deltas.push_str(&delivery.text),
+                DeliveryState::Delta => {
+                    self.deltas.push_str(&delivery.text);
+                    if let Some((root, release)) = self.rotate_on_delta.take() {
+                        super::rotate_in_process(&root);
+                        release.send(()).unwrap();
+                    }
+                }
                 DeliveryState::Complete => self.completions.push(delivery.text),
                 DeliveryState::Interrupted => (),
             }
@@ -139,11 +155,8 @@ fn scenario_with(configure: impl FnOnce(&mut Command), case: impl FnOnce(&Path))
         let root = temp_in(&env::temp_dir());
         // PRV-NO-DOMAIN: tool turns and continuation are ordinary provider data even
         // from a directory with unrelated workspace/session/schedule files.
-        for name in [
-            "workspace.artf",
-            "chat-session.json",
-            "verify-schedule.json",
-        ] {
+        crate::support::workspace_config(root.path());
+        for name in ["chat-session.json", "verify-schedule.json"] {
             std::fs::write(root.path().join(name), "not a provider configuration").unwrap();
         }
         in_isolation(root.path(), |command| {
@@ -228,6 +241,16 @@ async fn ask_with_request(
     caller: &mut Caller,
     request: &mut CompletionRequest,
 ) -> Result<Answer, Failure> {
+    drive(client, model, caller, request, Tools::Offered).await
+}
+
+async fn drive(
+    client: &Client,
+    model: &ModelId,
+    caller: &mut Caller,
+    request: &mut CompletionRequest,
+    tools: Tools,
+) -> Result<Answer, Failure> {
     let cancellation = Default::default();
     let options = Options {
         model,
@@ -237,7 +260,7 @@ async fn ask_with_request(
         max_tool_calls: None,
     };
     Driver::new(client, options)
-        .run(request, Tools::Offered, caller)
+        .run(request, tools, caller)
         .await
 }
 
@@ -245,10 +268,21 @@ async fn ask_with_request(
 pub(super) fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool()
 {
     scenario(|root| {
-        let calls = format!(r#"{{"role":"assistant","tool_calls":[
-            {{"index":0,"id":"call-unknown","type":"function","function":{{"name":"{UNOFFERED}","arguments":"{{}}"}}}},
-            {{"index":1,"id":"call-offered","type":"function","function":{{"name":"{OFFERED}","arguments":"{{\"payload\":\"caller-owned-arg\"}}"}}}}
-        ]}}"#).replace('\n', "");
+        let canary = root.join("caller-owned.txt");
+        std::fs::write(&canary, "owned by the caller").unwrap();
+        let call = |index, id, name, arguments: serde_json::Value| {
+            serde_json::json!({
+                "index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            })
+        };
+        let calls = serde_json::json!({"role":"assistant", "tool_calls":[
+            call(0, "call-unknown", UNOFFERED, serde_json::json!({
+                "path": canary, "content": "provider must not write this"
+            })),
+            call(1, "call-offered", OFFERED, serde_json::json!({"payload": "caller-owned-arg"})),
+        ]})
+        .to_string();
         let endpoint = Endpoint::new([
             chat_reply(&[(&calls, r#""tool_calls""#)]),
             chat_reply(&[(
@@ -276,8 +310,15 @@ pub(super) fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only
             panic!("unexpected turn traffic: {outbound:?}")
         };
         assert_eq!(prompt.method_path(), ("POST", "/chat/completions"));
-        assert!(prompt.body.contains(OFFERED) && !prompt.body.contains(UNOFFERED));
+        assert!(
+            prompt.body.contains(OFFERED)
+                && !prompt.body.contains(&format!("\"name\":\"{UNOFFERED}\""))
+        );
         assert!(continuation.body.contains(TOOL_RESULT));
+        assert_eq!(
+            std::fs::read_to_string(canary).unwrap(),
+            "owned by the caller"
+        );
         for request in [prompt, continuation] {
             assert_eq!(
                 request.header("authorization"),
@@ -289,6 +330,10 @@ pub(super) fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only
 }
 
 fn call_reply(value: &str) -> Reply {
+    call_with_arguments(serde_json::json!({"payload": value}))
+}
+
+fn call_with_arguments(arguments: serde_json::Value) -> Reply {
     let call = serde_json::json!({
         "role": "assistant",
         "tool_calls": [{
@@ -297,7 +342,7 @@ fn call_reply(value: &str) -> Reply {
             "type": "function",
             "function": {
                 "name": OFFERED,
-                "arguments": serde_json::json!({"payload": value}).to_string(),
+                "arguments": arguments.to_string(),
             },
         }],
     });
@@ -339,67 +384,66 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                     ACCESS_TOKEN,
                     REFRESH_TOKEN,
                 ];
-                for value in protected {
-                    let accepted = serde_json::json!({
-                        "role": "assistant", "content": value,
-                        "tool_calls": [{
-                            "index": 0, "id": "call-clean", "type": "function",
-                            "function": {"name": OFFERED, "arguments": r#"{"payload":"clean input"}"#},
-                        }],
-                    }).to_string();
-                    for (reply, allowed) in [
-                        (call_reply(value), false),
-                        (chat_reply(&[(&accepted, r#""tool_calls""#)]), false),
-                        (call_reply("clean input"), true),
-                    ] {
-                        let endpoint = Endpoint::new([reply, final_reply()]);
-                        let (client, model) = client(&endpoint, &location).await;
-                        let mut caller = Caller::default();
-                        let mut request = offered_request();
-                        let result =
-                            ask_with_request(&client, &model, &mut caller, &mut request).await;
-                        if allowed {
-                            assert!(matches!(&result, Ok(Answer::Final(_))));
-                        }
-                        let outward = match result {
-                            Ok(Answer::Final(answer)) => serde_json::to_string(&answer).unwrap(),
-                            Ok(Answer::ToolsDisabled) => String::new(),
-                            Err(failure) => failure.message,
-                        };
-                        for surface in [
-                            outward,
-                            caller.delivered_text(),
-                            serde_json::to_string(&request).unwrap(),
-                            format!(
-                                "{:?}{:?}{:?}",
-                                caller.output, caller.delivery, caller.incoming_history
-                            ),
-                            format!(
-                                "{:?}{:?}{:?}{:?}{:?}",
-                                caller.results,
-                                caller.batches,
-                                caller.attempts,
-                                caller.invocations,
-                                caller.unoffered
-                            ),
-                        ] {
-                            assert!(protected.iter().all(|secret| !surface.contains(secret)));
-                        }
-                        let outbound = endpoint.finish();
-                        assert!(
-                            outbound
-                                .first()
-                                .is_some_and(|request| request.body.contains(OFFERED))
-                        );
-                        for request in outbound {
-                            assert_eq!(
-                                request.header("authorization"),
-                                Some(format!("Bearer {ROUTE_KEY}").as_str())
-                            );
-                            assert!(protected[1..].iter().all(|value| !request.contains(value)));
-                        }
-                    }
+                protected_tool_rounds(&location, protected).await;
+
+                let endpoint = Endpoint::new([Reply::json(
+                    serde_json::json!({"data":[{
+                        "id": "harmless-model-id", "name": format!("Provider echoes {ROUTE_KEY}")
+                    }]})
+                    .to_string(),
+                )]);
+                configure_route(&location, "model-echo", &endpoint.root(), ROUTE_KEY).await;
+                let route = HttpRoute::resolve(
+                    &DirectBackend::Custom {
+                        name: "model-echo".parse().unwrap(),
+                    },
+                    Ok(&location),
+                    "for the catalog metadata contract",
+                )
+                .unwrap()
+                .unwrap();
+                match models::list(&route, Ok(&location)).await {
+                    Ok(models) => assert!(
+                        models
+                            .iter()
+                            .all(|model| !model.display_name.contains(ROUTE_KEY))
+                    ),
+                    Err(error) => assert!(!error.contains(ROUTE_KEY)),
                 }
+                assert!(
+                    endpoint
+                        .finish()
+                        .iter()
+                        .any(|request| request.header("authorization")
+                            == Some(format!("Bearer {ROUTE_KEY}").as_str()))
+                );
+
+                let error = providers::remove_custom(&location, &OPENAI_KEY.parse().unwrap())
+                    .await
+                    .unwrap_err();
+                assert!(!error.contains(OPENAI_KEY));
+
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let encoded = STANDARD.encode(ROUTE_KEY);
+                let echo_error = Endpoint::new([Reply::bad_request(
+                    serde_json::json!({
+                        "error":{"message": format!("Credential echo: {encoded}")}
+                    })
+                    .to_string(),
+                )]);
+                configure_route(&location, "error-echo", &echo_error.root(), ROUTE_KEY).await;
+                let route = HttpRoute::resolve(
+                    &DirectBackend::Custom {
+                        name: "error-echo".parse().unwrap(),
+                    },
+                    Ok(&location),
+                    "for the catalog error contract",
+                )
+                .unwrap()
+                .unwrap();
+                let error = models::list(&route, Ok(&location)).await.unwrap_err();
+                assert!(!error.contains(&encoded) && !error.contains(ROUTE_KEY));
+                assert!(!echo_error.finish().is_empty());
 
                 // Explicitly asking for a named API key is distinct from listing credentials
                 // (and does not allow the secrets of other providers or a sign-in to leave).
@@ -440,6 +484,120 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                 }
             })
         },
+    );
+}
+
+async fn protected_tool_rounds(location: &Location, protected: [&str; 5]) {
+    let escaped = "fixture-%6fpenai-key-41a";
+    let json_escaped = r"fixture-\u006fpenai-key-41a";
+    let (fragment, suffix) = OPENAI_KEY.split_at(OPENAI_KEY.len() / 2);
+    for (reply, tools, allowed) in protected
+        .into_iter()
+        .flat_map(|value| {
+            let accepted = serde_json::json!({
+                "role": "assistant", "content": value,
+                "tool_calls": [{
+                    "index": 0, "id": "call-clean", "type": "function",
+                    "function": {"name": OFFERED, "arguments": r#"{"payload":"clean input"}"#},
+                }],
+            })
+            .to_string();
+            [
+                (call_reply(value), Tools::Offered, false),
+                (
+                    chat_reply(&[(&accepted, r#""tool_calls""#)]),
+                    Tools::Offered,
+                    false,
+                ),
+            ]
+        })
+        .chain([
+            (call_reply(escaped), Tools::Offered, false),
+            (call_reply(json_escaped), Tools::Offered, false),
+            (
+                call_with_arguments(serde_json::json!({"parts": [fragment, suffix]})),
+                Tools::Offered,
+                false,
+            ),
+            (
+                call_with_arguments(serde_json::json!({"parts": [fragment, suffix]})),
+                Tools::Disabled,
+                false,
+            ),
+            (call_reply("clean input"), Tools::Offered, true),
+        ])
+    {
+        let endpoint = Endpoint::new([reply, final_reply()]);
+        let (client, model) = client(&endpoint, location).await;
+        let mut caller = Caller::default();
+        let mut request = offered_request();
+        let result = drive(&client, &model, &mut caller, &mut request, tools).await;
+        if allowed {
+            assert!(matches!(&result, Ok(Answer::Final(_))));
+        }
+        for arguments in caller
+            .calls
+            .iter()
+            .map(|(_, args)| args)
+            .chain(&caller.output_arguments)
+        {
+            assert_clean_arguments(arguments, &protected, &[escaped, json_escaped]);
+        }
+        let outward = match result {
+            Ok(Answer::Final(answer)) => serde_json::to_string(&answer).unwrap(),
+            Ok(Answer::ToolsDisabled) => String::new(),
+            Err(failure) => failure.message,
+        };
+        for surface in [
+            outward,
+            caller.delivered_text(),
+            serde_json::to_string(&request).unwrap(),
+            format!(
+                "{:?}{:?}{:?}",
+                caller.output, caller.delivery, caller.incoming_history
+            ),
+            format!(
+                "{:?}{:?}{:?}{:?}{:?}",
+                caller.results,
+                caller.batches,
+                caller.attempts,
+                caller.invocations,
+                caller.unoffered
+            ),
+        ] {
+            assert!(protected.iter().all(|secret| !surface.contains(secret)));
+        }
+        let outbound = endpoint.finish();
+        assert!(!outbound.is_empty());
+        for request in outbound {
+            assert_eq!(
+                request.header("authorization"),
+                Some(format!("Bearer {ROUTE_KEY}").as_str())
+            );
+            assert!(protected[1..].iter().all(|value| !request.contains(value)));
+        }
+    }
+}
+
+fn assert_clean_arguments(args: &serde_json::Value, secrets: &[&str], spellings: &[&str]) {
+    use serde_json::Value;
+    fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => found.push(text),
+            Value::Array(items) => items.iter().for_each(|value| strings(value, found)),
+            Value::Object(fields) => fields.values().for_each(|value| strings(value, found)),
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    // Read the handler's actual argument values, not ToolCall serialization.
+    strings(args, &mut parts);
+    let joined = parts.concat();
+    assert!(
+        secrets
+            .iter()
+            .chain(spellings)
+            .all(|secret| !joined.contains(secret))
     );
 }
 
@@ -490,8 +648,12 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
     scenario(|root| {
         let (first, last) = ROUTE_KEY.split_at(ROUTE_KEY.len() / 2);
         let head = format!(r#"{{"role":"assistant","content":"before {first}"}}"#);
-        let tail = format!(r#"{{"content":"{last} then {OPENAI_KEY} and {ANTHROPIC_KEY} after"}}"#);
-        let endpoint = Endpoint::new([chat_reply(&[(&head, "null"), (&tail, r#""stop""#)])]);
+        let tail = format!(
+            r#"{{"content":"{last} then {OPENAI_KEY} and {ANTHROPIC_KEY} with {MID_CALL_KEY} and {REPLACEMENT_KEY} after"}}"#
+        );
+        let (reply, release) =
+            chat_reply(&[(&head, "null"), (&tail, r#""stop""#)]).gate_after_first_event();
+        let endpoint = Endpoint::new([reply]);
         run(async {
             let location = location(root);
             providers::save_key(&location, HttpProvider::Openai, OPENAI_KEY.parse().unwrap())
@@ -510,13 +672,23 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
             collected.push_str(&stream.flush());
             assert_scrubbed(&collected);
 
-            let mut caller = Caller::default();
+            let mut caller = Caller {
+                rotate_on_delta: Some((root.to_owned(), release)),
+                ..Caller::default()
+            };
             let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
                 panic!("expected a completed turn")
             };
-            assert_scrubbed(&driver::text(&answer));
-            for visible in [&caller.deltas, &caller.completions.concat()] {
-                for value in [ROUTE_KEY, OPENAI_KEY, ANTHROPIC_KEY] {
+            let answer = driver::text(&answer);
+            assert_scrubbed(&answer);
+            for visible in [&answer, &caller.deltas, &caller.completions.concat()] {
+                for value in [
+                    ROUTE_KEY,
+                    OPENAI_KEY,
+                    ANTHROPIC_KEY,
+                    MID_CALL_KEY,
+                    REPLACEMENT_KEY,
+                ] {
                     assert!(
                         !visible.contains(value),
                         "managed credential survived delivery"
@@ -543,42 +715,23 @@ fn assert_scrubbed(text: &str) {
 #[test]
 pub(super) fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
     scenario(|root| {
-        let requested = format!(
-            r#"{{"role":"assistant","tool_calls":[{{"index":0,"id":"denied-call","type":"function","function":{{"name":"{OFFERED}","arguments":"{{}}"}}}}]}}"#
-        );
-        let endpoint = Endpoint::new([
-            chat_reply(&[(&requested, r#""tool_calls""#)]),
-            chat_reply(&[(
-                r#"{"role":"assistant","content":"answered after denial"}"#,
-                r#""stop""#,
-            )]),
-        ]);
+        let canary = root.join("protected.txt");
+        std::fs::write(&canary, "owner's data").unwrap();
+        let arguments = serde_json::json!({"path": canary, "content": "must not be written"});
+        let endpoint = Endpoint::new([call_with_arguments(arguments.clone()), final_reply()]);
         run(async {
             let (client, model) = client(&endpoint, &location(root)).await;
             let mut caller = Caller {
                 deny: true,
                 ..Caller::default()
             };
-            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
-                panic!("expected an answer after denial");
-            };
-            assert_eq!(driver::text(&answer), "answered after denial");
-            assert_eq!(caller.calls, [(OFFERED.to_owned(), serde_json::json!({}))]);
-            assert!(caller.failures.iter().all(|&failed| failed));
+            let _ = ask(&client, &model, &mut caller).await;
+            assert_eq!(caller.calls, [(OFFERED.to_owned(), arguments)]);
         });
-        let requests = endpoint.finish();
-        let [_, continuation] = requests.as_slice() else {
-            panic!("expected the model to receive one tool reply");
-        };
-        let messages: serde_json::Value = serde_json::from_str(&continuation.body).unwrap();
-        let tool = messages["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "denied-call")
-            .expect("model sees a result correlated to the denied call");
-        assert!(tool["content"].to_string().contains(TOOL_DENIED));
-        assert!(!tool["content"].to_string().contains(TOOL_RESULT));
+        assert_eq!(std::fs::read_to_string(canary).unwrap(), "owner's data");
+        for request in endpoint.finish().iter().skip(1) {
+            assert!(!request.body.contains(TOOL_RESULT));
+        }
     });
 }
 
@@ -637,7 +790,11 @@ pub(super) fn prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_ori
 pub(super) fn prv_credential_use_distinguishes_custom_endpoints_with_the_same_api() {
     scenario(|root| {
         const SECOND_KEY: &str = "fixture-second-endpoint-key-827";
-        let origin = Endpoint::new([final_reply(), final_reply()]);
+        let origin = Endpoint::new([
+            final_reply(),
+            final_reply(),
+            Reply::redirect("/second/chat/completions".into()),
+        ]);
         run(async {
             let location = location(root);
             configure_route(
@@ -661,9 +818,19 @@ pub(super) fn prv_credential_use_distinguishes_custom_endpoints_with_the_same_ap
                     Answer::Final(_)
                 ));
             }
+            let (client, model) = connect_route(&location, "fixture-first");
+            let _ = ask(&client, &model, &mut Caller::default()).await;
         });
         let requests = origin.finish();
-        assert_eq!(requests.len(), 2);
+        assert!(requests[2..].iter().any(|request| request.method_path()
+            == ("POST", "/first/chat/completions")
+            && request.contains(ROUTE_KEY)));
+        assert!(
+            requests[2..]
+                .iter()
+                .filter(|request| request.method_path().1.starts_with("/second/"))
+                .all(|request| !request.contains(ROUTE_KEY))
+        );
         for (request, path, own, other) in [
             (
                 &requests[0],

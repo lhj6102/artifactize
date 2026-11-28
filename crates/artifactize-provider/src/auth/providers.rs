@@ -505,7 +505,7 @@ pub async fn remove_custom(location: &Location, name: &CustomBackendName) -> Res
             .custom
             .remove(name)
             .map(drop)
-            .ok_or_else(|| format!("No custom provider is named {name}."))
+            .ok_or_else(|| "No custom provider has that name.".into())
     })
     .await
 }

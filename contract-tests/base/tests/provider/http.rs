@@ -144,6 +144,7 @@ pub struct Reply {
     content_type: &'static str,
     body: String,
     location: Option<String>,
+    gate: Option<(usize, Receiver<()>)>,
 }
 
 impl Reply {
@@ -153,7 +154,23 @@ impl Reply {
             content_type: "application/json",
             body: body.into(),
             location: None,
+            gate: None,
         }
+    }
+
+    pub fn bad_request(body: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            ..Self::json(body)
+        }
+    }
+
+    /// Hold the remaining SSE frames until the consumer has seen the first event.
+    pub fn gate_after_first_event(mut self) -> (Self, Sender<()>) {
+        let first_event_end = self.body.find("\n\n").expect("first SSE frame") + "\n\n".len();
+        let (release, gate) = mpsc::channel();
+        self.gate = Some((first_event_end, gate));
+        (self, release)
     }
 
     pub fn redirect(location: String) -> Self {
@@ -183,7 +200,15 @@ impl Reply {
         if let Some(location) = self.location {
             write!(stream, "Location: {location}\r\n")?;
         }
-        write!(stream, "\r\n{}", self.body)
+        stream.write_all(b"\r\n")?;
+        let body = self.body.as_bytes();
+        if let Some((offset, gate)) = self.gate {
+            stream.write_all(&body[..offset])?;
+            gate.recv_timeout(IO_DEADLINE).map_err(io::Error::other)?;
+            stream.write_all(&body[offset..])
+        } else {
+            stream.write_all(body)
+        }
     }
 }
 

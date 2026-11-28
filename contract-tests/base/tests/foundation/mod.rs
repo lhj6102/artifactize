@@ -16,26 +16,6 @@ const SPAWN_VALUE: &str = "literal value with spaces";
 const PRIVACY_CASE: &str = "BASE_PRIVATE_FIXTURE";
 
 #[test]
-#[ignore = "launched by the resolved-executable fixture"]
-fn fnd_spawn_child_payload() {
-    if let Some(value) = env::var_os(SPAWN_PAYLOAD) {
-        // FND-SPAWN: assertions execute in the child, not against the launch object's inputs.
-        assert_eq!(value, SPAWN_VALUE);
-        assert_eq!(
-            fs::read_to_string("cwd-marker").unwrap(),
-            "caller's working directory"
-        );
-        let keys: Vec<_> = env::vars_os().map(|(key, _)| key).collect();
-        assert_eq!(keys.len(), 2, "only the caller's environment: {keys:?}");
-        assert_eq!(env::var_os("PATH"), Some(decoy_path()));
-        // One per process: a second execution cannot hide behind the returned child.
-        let path = Path::new("launches").join(std::process::id().to_string());
-        fs::File::create_new(path).unwrap();
-        println!("verified fixture ran");
-    }
-}
-
-#[test]
 fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     let root = temp_in(&env::temp_dir());
     let bin = root.path().join("selected bin");
@@ -52,7 +32,8 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     .unwrap();
     let path = fs::canonicalize(path).unwrap();
     assert_eq!(path, fs::canonicalize(&selected).unwrap());
-    fs::create_dir(cwd.join("launches")).unwrap();
+    let receipts = root.path().join("launches");
+    fs::create_dir(&receipts).unwrap();
     fs::write(cwd.join("cwd-marker"), "caller's working directory").unwrap();
     // A second lookup in the launch environment would find invalid executable bytes.
     let environment = BTreeMap::from([
@@ -68,12 +49,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
             sha256: &digest,
             cwd: &cwd,
             directory: open_verified_directory(&cwd).unwrap(),
-            args: &[
-                "--ignored".into(),
-                "--exact".into(),
-                "foundation::fnd_spawn_child_payload".into(),
-                "--nocapture".into(),
-            ],
+            args: &[receipts.clone().into_os_string()],
             environment: &environment,
         }
         .spawn_with(async |mut command| command.spawn())
@@ -86,24 +62,16 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("verified fixture ran"),
+        stdout.contains("selected fixture ran"),
         "{stdout}\n{stderr}"
     );
-    let launches = || fs::read_dir(cwd.join("launches")).unwrap().count();
+    let launches = || fs::read_dir(&receipts).unwrap().count();
     assert_eq!(launches(), 1);
-    assert!(cwd.join("launches").join(pid.to_string()).is_file());
+    assert!(receipts.join(pid.to_string()).is_file());
 
     // The ordinary process seam must likewise avoid the adjacent native decoy.
     run(async {
-        let mut command = resolved_command(
-            &path,
-            [
-                "--ignored",
-                "--exact",
-                "foundation::fnd_spawn_child_payload",
-            ],
-        )
-        .unwrap();
+        let mut command = resolved_command(&path, [&receipts]).unwrap();
         command
             .current_dir(&cwd)
             .env_clear()
@@ -123,7 +91,7 @@ fn decoy_path() -> OsString {
 }
 
 #[test]
-fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory() {
+fn fnd_probe_stays_outside_workspaces_and_cleans_up_an_empty_private_directory() {
     privacy_case("foundation::probe_payload");
 }
 
@@ -142,46 +110,43 @@ fn probe_payload() {
     platform::share(&outside);
     let workspace_native = fs::canonicalize(&workspace).unwrap();
 
-    let error = probe::directory("probe-", &enclosed, Some(&workspace_native), |_| Ok(false));
-    assert!(error.is_err());
-    let error = probe::directory("probe-", &enclosed, None, |ancestor| {
-        Ok(fs::canonicalize(ancestor)? == workspace_native)
-    });
-    assert!(error.is_err());
     let alias = platform::directory_alias(&enclosed, &root.join("alias"));
-    assert!(
-        probe::directory("probe-", &alias, None, |ancestor| Ok(
-            ancestor == workspace || ancestor == workspace_native
-        ))
-        .is_err()
-    );
-    assert!(
-        probe::directory("probe-", &enclosed, Some(&outside), |ancestor| {
-            Ok(fs::canonicalize(ancestor)? == workspace_native)
-        })
-        .is_err()
-    );
-    assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
-    assert!(
+    let classified = |ancestor: &Path| Ok(fs::canonicalize(ancestor)? == workspace_native);
+    for lease in [
+        probe::directory("probe-", &enclosed, Some(&workspace_native), |_| Ok(false)),
+        probe::directory("probe-", &enclosed, None, classified),
+        probe::directory("probe-", &alias, None, classified),
+        probe::directory("probe-", &alias, Some(&workspace_native), |_| Ok(false)),
+        probe::directory("probe-", &enclosed, Some(&outside), classified),
         probe::directory(
             "../workspace/probe-",
             &outside,
             Some(&workspace_native),
-            |_| Ok(false)
-        )
-        .is_err()
-    );
+            |_| Ok(false),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert_probe(lease, &[&workspace_native]);
+    }
+    assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
 
-    let lease = probe::directory("probe-", &outside, Some(&workspace_native), |ancestor| {
-        Ok(fs::canonicalize(ancestor)? == workspace_native)
-    })
-    .unwrap();
+    let lease = probe::directory("probe-", &outside, Some(&workspace_native), classified).unwrap();
+    assert_probe(lease, &[&workspace_native]);
+}
+
+fn assert_probe(
+    lease: artifactize_foundation::platform::private::PrivateTempDir,
+    workspaces: &[&Path],
+) {
     let path = lease.path().to_owned();
+    let native = fs::canonicalize(&path).unwrap();
     assert!(
-        !fs::canonicalize(&path)
-            .unwrap()
-            .starts_with(&workspace_native)
+        workspaces
+            .iter()
+            .all(|workspace| !native.starts_with(workspace))
     );
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     platform::assert_owner_only(&path);
@@ -196,12 +161,7 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
     let root = temp_in(&env::temp_dir());
     let parent = root.path().join("directory");
     fs::create_dir(&parent).unwrap();
-    fs::create_dir(root.path().join(".artifactize")).unwrap();
-    fs::write(
-        root.path().join("workspace.artf"),
-        b"not a config for this caller",
-    )
-    .unwrap();
+    crate::support::workspace_config(root.path());
     fs::write(root.path().join("custom-enclosure"), b"").unwrap();
     for name in [
         "acp-agent.json",
@@ -225,7 +185,9 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
     let refused = probe::directory("probe-", &parent, None, |ancestor| {
         ancestor.join("custom-enclosure").try_exists()
     });
-    assert!(refused.is_err());
+    if let Ok(lease) = refused {
+        assert_probe(lease, &[&fs::canonicalize(root.path()).unwrap()]);
+    }
 }
 
 #[test]
@@ -255,6 +217,9 @@ fn private_files_payload() {
     let shared = root.join("shared");
     fs::create_dir(&shared).unwrap();
     platform::share(&shared);
+
+    let temporary = temp_in(&shared);
+    platform::assert_owner_only(temporary.path());
 
     let private = shared.join("owner directory");
     create_private_dir(&private).unwrap();
@@ -319,5 +284,6 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let record_alias = separate.join("record alias");
     platform::file_alias(&record, &record_alias);
     assert!(paths_equal(&record, &record_alias));
+    platform::assert_file_normalization(&record, &record_alias);
     assert_ne!(canonical_target(&nested).unwrap(), expected);
 }

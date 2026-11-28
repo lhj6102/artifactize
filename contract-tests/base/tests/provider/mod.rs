@@ -49,6 +49,9 @@ fn isolated_case() {
         return;
     };
     CHILD_ROOT.with(|root| root.set(env::current_dir().unwrap()).unwrap());
+    let catalog = case
+        .contains("prv_no_process")
+        .then(|| platform::NoChildren::observe().unwrap());
     match case.as_str() {
         "provider::prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog" => prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog(),
         "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens(),
@@ -65,6 +68,9 @@ fn isolated_case() {
         "provider::driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api" => driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api(),
         "provider::driver::prv_withheld_redacts_escape_spellings_in_structured_answers" => driver::prv_withheld_redacts_escape_spellings_in_structured_answers(),
         _ => panic!("unknown provider fixture case {case}"),
+    }
+    if let Some(catalog) = catalog {
+        assert!(catalog.check().unwrap(), "provider started a native child");
     }
 }
 
@@ -171,6 +177,7 @@ fn location(root: &Path) -> Location {
 
 #[test]
 fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog() {
+    const REDIRECT_ONLY: &str = "BASE_CONTRACT_CATALOG_REDIRECT";
     if let Some(root) = child_root() {
         let location = location(&root);
         run(async {
@@ -187,6 +194,11 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
             assert!(key.saved());
 
             let openai = builtin(HttpProvider::Openai, &location);
+            if env::var_os(REDIRECT_ONLY).is_some() {
+                // Use a fresh process and endpoint so a valid cache cannot hide the redirect.
+                let _ = models::list(&openai, Ok(&location)).await;
+                return;
+            }
             let anthropic = builtin(HttpProvider::Anthropic, &location);
             let openai_models = models::list(&openai, Ok(&location)).await.unwrap();
             let anthropic_models = models::list(&anthropic, Ok(&location)).await.unwrap();
@@ -201,9 +213,6 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
             };
             assert_eq!(model.slug.as_str(), "second-provider-model");
 
-            // The first server redirects a later authenticated listing to a different origin.
-            // The target's wire capture below, not the caller's error, proves containment.
-            let _ = models::list(&openai, Ok(&location)).await;
             providers::remove_key(&location, HttpProvider::Openai)
                 .await
                 .unwrap();
@@ -219,16 +228,17 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
     }
 
     let root = temp_in(&env::temp_dir());
-    fs::write(root.path().join("workspace.artf"), b"not a provider config").unwrap();
+    crate::support::workspace_config(root.path());
     let anthropic = Endpoint::new([Reply::json(
         r#"{"data":[{"id":"second-provider-model","display_name":"Other model"}],"has_more":false}"#,
     )]);
-    let openai = Endpoint::new([
-        Reply::json(
-            r#"{"data":[{"id":"verify-acp-chat.artf","name":".artf / ACP / Chat / Verify"}]}"#,
-        ),
-        Reply::redirect(format!("{}/unrelated-origin", anthropic.root())),
-    ]);
+    let openai = Endpoint::new([Reply::json(
+        r#"{"data":[{"id":"verify-acp-chat.artf","name":".artf / ACP / Chat / Verify"}]}"#,
+    )]);
+    let redirected = Endpoint::new([Reply::redirect(format!(
+        "{}/unrelated-origin",
+        anthropic.root()
+    ))]);
     in_isolation(root.path(), |command| {
         command
             .env(
@@ -242,17 +252,26 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
             );
     });
 
-    let outbound = openai.finish();
-    let [catalog, redirected] = outbound.as_slice() else {
-        panic!("unexpected OpenAI requests: {outbound:?}")
-    };
-    for request in [catalog, redirected] {
-        assert_eq!(request.method_path(), ("GET", "/v1/models"));
+    in_isolation(root.path(), |command| {
+        command.env(REDIRECT_ONLY, "1").env(
+            base_url_variable(HttpProvider::Openai),
+            format!("{}/v1", redirected.root()),
+        );
+    });
+    for requests in [openai.finish(), redirected.finish()] {
+        let catalog = requests
+            .iter()
+            .find(|request| request.method_path() == ("GET", "/v1/models"))
+            .expect("OpenAI catalog at the configured endpoint");
         assert_eq!(
-            request.header("authorization"),
+            catalog.header("authorization"),
             Some(format!("Bearer {OPENAI_KEY}").as_str())
         );
-        assert!(!request.contains(ANTHROPIC_KEY));
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains(ANTHROPIC_KEY))
+        );
     }
     let outbound = anthropic.finish();
     let catalog = outbound
@@ -307,10 +326,24 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
                     codex::logout(Ok(&location)).await.unwrap();
                 });
             }
-            "removed" => assert!(matches!(
-                codex::status(Ok(&location)).unwrap(),
-                Status::Absent
-            )),
+            "removed" => run(async {
+                assert!(matches!(
+                    codex::status(Ok(&location)).unwrap(),
+                    Status::Absent
+                ));
+                if let Some(route) = HttpRoute::resolve(
+                    &DirectBackend::Builtin {
+                        provider: HttpProvider::Codex,
+                    },
+                    Ok(&location),
+                    "for the removed credential contract",
+                )
+                .ok()
+                .flatten()
+                {
+                    let _ = models::list(&route, Ok(&location)).await;
+                }
+            }),
             _ => panic!("unknown fixture phase"),
         }
         return;
@@ -329,7 +362,13 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
     let catalog = Endpoint::new([Reply::json(
         r#"{"models":[{"slug":"fixture-codex-model","display_name":"Fixture Codex","visibility":"list"}]}"#,
     )]);
-    for phase in ["save", "use", "removed"] {
+    let removed_catalog = Endpoint::new([]);
+    let removed_auth = Endpoint::new([]);
+    for (phase, catalog, auth) in [
+        ("save", &catalog, &auth),
+        ("use", &catalog, &auth),
+        ("removed", &removed_catalog, &removed_auth),
+    ] {
         in_isolation(root.path(), |command| {
             command
                 .env(PHASE, phase)
@@ -337,6 +376,13 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
                 .env(base_url_variable(HttpProvider::Codex), catalog.root());
         });
     }
+    assert!(
+        removed_catalog
+            .finish()
+            .into_iter()
+            .chain(removed_auth.finish())
+            .all(|request| { !request.contains(ACCESS_TOKEN) && !request.contains(REFRESH_TOKEN) })
+    );
     let outbound = auth.finish();
     let exchange = outbound
         .iter()
@@ -408,14 +454,33 @@ fn prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart() {
                         .await
                         .unwrap();
                 }
-                "removed" => assert!(
-                    providers::list(&location)
-                        .unwrap()
-                        .keys
-                        .iter()
-                        .any(|key| key.provider() == HttpProvider::Openai
-                            && key.source() == KeySource::Absent)
-                ),
+                "removed" => {
+                    assert!(
+                        providers::list(&location)
+                            .unwrap()
+                            .keys
+                            .iter()
+                            .any(|key| key.provider() == HttpProvider::Openai
+                                && key.source() == KeySource::Absent)
+                    );
+                    assert!(
+                        providers::key(HttpProvider::Openai, Ok(&location))
+                            .unwrap()
+                            .is_none()
+                    );
+                    if let Some(route) = HttpRoute::resolve(
+                        &DirectBackend::Builtin {
+                            provider: HttpProvider::Openai,
+                        },
+                        Ok(&location),
+                        "for the removed credential contract",
+                    )
+                    .ok()
+                    .flatten()
+                    {
+                        let _ = models::list(&route, Ok(&location)).await;
+                    }
+                }
                 _ => panic!("unknown fixture phase"),
             }
         });
@@ -423,13 +488,20 @@ fn prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart() {
     }
     let root = temp_in(&env::temp_dir());
     let catalog = Endpoint::new([Reply::json(r#"{"data":[{"id":"persisted-model"}]}"#)]);
-    for phase in ["save", "use", "removed"] {
+    let removed = Endpoint::new([]);
+    for (phase, catalog) in [("save", &catalog), ("use", &catalog), ("removed", &removed)] {
         in_isolation(root.path(), |command| {
             command
                 .env(PHASE, phase)
                 .env(base_url_variable(HttpProvider::Openai), catalog.root());
         });
     }
+    assert!(
+        removed
+            .finish()
+            .iter()
+            .all(|request| !request.contains(OPENAI_KEY))
+    );
     assert!(
         catalog
             .finish()

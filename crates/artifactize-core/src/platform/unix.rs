@@ -35,12 +35,6 @@ pub(crate) const GROUP_OTHER_BITS: u32 = 0o077;
 /// Group and other write bits permit system aliases or IPC parents to be replaced.
 const GROUP_OTHER_WRITE_BITS: u32 = 0o022;
 
-/// The effective user, the owner that private paths must have.
-pub(crate) fn current_user() -> u32 {
-    // SAFETY: geteuid has no preconditions and does not mutate process identity.
-    unsafe { libc::geteuid() }
-}
-
 /// Environment variable names compare exactly.
 pub(crate) const ENV_NAMES_IGNORE_CASE: bool = false;
 

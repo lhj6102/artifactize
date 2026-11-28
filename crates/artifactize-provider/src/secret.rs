@@ -20,12 +20,40 @@ pub fn server_text(text: &str, secrets: &[&str], max_chars: usize) -> String {
         && escapes::matches(&text, |spelling| {
             let visible: String = spelling.chars().filter(|c| !c.is_control()).collect();
             secrets.iter().any(|secret| holds_piece(&visible, secret))
+                || encoded_credential(&visible, secrets)
         })
     {
         return StreamRedactor::new(secrets.iter().map(|value| (*value).to_owned()))
             .redact_all(WITHHELD);
     }
     text.chars().take(max_chars).collect()
+}
+
+/// Error diagnostics can carry complete credentials in Base64 as well as plain text.
+fn encoded_credential(text: &str, secrets: &[&str]) -> bool {
+    use base64::{Engine, engine::general_purpose};
+    [
+        &general_purpose::STANDARD,
+        &general_purpose::STANDARD_NO_PAD,
+        &general_purpose::URL_SAFE,
+        &general_purpose::URL_SAFE_NO_PAD,
+    ]
+    .into_iter()
+    .any(|encoding| {
+        secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && text.contains(&encoding.encode(secret)))
+            || text
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c))
+                .filter_map(|word| encoding.decode(word).ok())
+                .any(|decoded| {
+                    std::str::from_utf8(&decoded).is_ok_and(|decoded| {
+                        secrets
+                            .iter()
+                            .any(|secret| !secret.is_empty() && decoded.contains(secret))
+                    })
+                })
+    })
 }
 
 /// `text` contains `PIECE` consecutive characters of `secret` (all of a shorter one).
@@ -226,6 +254,32 @@ impl Inventory {
             &self.values.iter().map(String::as_str).collect::<Vec<_>>(),
             max_chars,
         )
+    }
+
+    /// Whether scalar values read in order reconstruct a managed credential. Separators
+    /// from the JSON encoding are not part of what a consumer receives as argument values.
+    pub(crate) fn contains_joined_values<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a serde_json::Value>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        fn append(value: &serde_json::Value, joined: &mut String) {
+            use serde_json::Value;
+            match value {
+                Value::String(text) => joined.push_str(text),
+                Value::Array(items) => items.iter().for_each(|item| append(item, joined)),
+                Value::Object(fields) => fields.values().for_each(|value| append(value, joined)),
+                Value::Number(_) | Value::Bool(_) => joined.push_str(&value.to_string()),
+                Value::Null => {}
+            }
+        }
+        let mut joined = String::new();
+        for value in values {
+            append(value, &mut joined);
+        }
+        self.contains(&joined)
     }
 
     /// Scrub string values and object keys before an external JSON payload crosses a boundary.

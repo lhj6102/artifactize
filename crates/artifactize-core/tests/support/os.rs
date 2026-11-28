@@ -664,7 +664,7 @@ pub fn waiting_program(directory: &Path) -> String {
 /// `hold FILE` starts a child that blocks until it is killed, appends the child's process id
 /// and waits for it, `spawn FILE` starts such a child, appends its process id and goes on
 /// without waiting, `start` starts such a child, prints its process id and goes on without
-/// waiting, `leave FILE` (Unix only) starts such a child in a process group of its own that
+/// waiting, `leave FILE` (Unix only) starts such a child in a session of its own that
 /// keeps this program's stdout and stderr, appends its process id and goes on, `child` runs the remaining steps in a child process and waits for it, `block`
 /// blocks until it is killed, `fill COUNT BYTE ECOUNT EBYTE` writes COUNT copies of the byte
 /// BYTE to stdout and ECOUNT of EBYTE to stderr at the same time, `cwd` prints the working
@@ -786,12 +786,14 @@ fn run(steps: Vec<String>) {
             #[cfg(unix)]
             "leave" => {
                 use std::os::unix::process::CommandExt;
-                let child = UnrecordedChild(Some(std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg("block")
-                    .process_group(0)
-                    .spawn()
-                    .unwrap()));
-                child.record(&next(&mut steps));
+                unsafe extern "C" { fn setsid() -> i32; }
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.arg("block");
+                // SAFETY: the child calls only async-signal-safe setsid before exec.
+                unsafe { command.pre_exec(|| {
+                    if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+                }); }
+                UnrecordedChild(Some(command.spawn().unwrap())).record(&next(&mut steps));
             }
             "start-marked" => {
                 let child = blocking_child().record(&next(&mut steps));

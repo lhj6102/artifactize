@@ -60,7 +60,7 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
     Ok(file_identity(dir)? == file_identity(&current)?)
 }
 
-mod batch;
+pub(in crate::platform) mod batch;
 
 pub(in crate::platform) fn extension_is(path: &Path, suffix: &str) -> bool {
     path.extension()
@@ -77,11 +77,11 @@ fn is_batch(path: &Path) -> bool {
 pub(in crate::platform) fn resolved_command(
     path: &Path,
     args: &[std::ffi::OsString],
-) -> io::Result<(Command, Lease)> {
+) -> io::Result<(Command, Lease, bool)> {
     if extension_is(path, "exe") {
         let mut command = Command::new(path);
         command.args(args);
-        return Ok((command, Lease::default()));
+        return Ok((command, Lease::default(), false));
     }
     let path = std::fs::canonicalize(path)?;
     let mut guards = pin_ancestors(&path)?;
@@ -90,11 +90,11 @@ pub(in crate::platform) fn resolved_command(
         guards.push(file);
         let (command, interpreter_guards) = batch::command(&path, args)?;
         guards.extend(interpreter_guards);
-        return Ok((command, Lease::pinned(guards)));
+        return Ok((command, Lease::pinned(guards), true));
     }
     let (command, stage, staged_guards) = stage_native(file, args, None)?;
     // The private stage, not the original name, is used after preparation.
-    Ok((command, Lease::staged(stage, staged_guards)))
+    Ok((command, Lease::staged(stage, staged_guards), false))
 }
 
 pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Prepared> {

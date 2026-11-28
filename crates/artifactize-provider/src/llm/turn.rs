@@ -282,6 +282,13 @@ fn protect_response(
         )
     };
     let crossed = delivery::crosses_kinds(&response.choice, inventory);
+    let arguments = response.choice.iter().filter_map(|item| match item {
+        AssistantContent::ToolCall(call) => Some(&call.function.arguments),
+        _ => None,
+    });
+    if inventory.contains_joined_values(arguments) {
+        return Err(invalid());
+    }
     inventory.scrub_joined(
         &mut response
             .choice

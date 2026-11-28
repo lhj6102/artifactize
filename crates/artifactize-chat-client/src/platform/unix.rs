@@ -16,7 +16,7 @@ pub struct Listener {
     _runtime: Runtime,
 }
 pub fn user() -> io::Result<String> {
-    Ok(current_user().to_string())
+    artifactize_foundation::platform::private::user_identity()
 }
 pub fn lock_state(directory: &platform::PinnedDir) -> io::Result<()> {
     // Lock the directory object as well as the legacy file. Unlinking owner.lock while
