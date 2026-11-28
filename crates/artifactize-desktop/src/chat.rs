@@ -627,6 +627,8 @@ impl From<client::Block> for ChatBlock {
             client::Block::Tool {
                 call_id,
                 name,
+                plugin_name,
+                tool_name,
                 title,
                 arguments,
                 result,
@@ -635,7 +637,6 @@ impl From<client::Block> for ChatBlock {
                 summary,
                 locations,
                 diff,
-                ..
             } => {
                 let (output, failed, exit_code, omitted_lines, output_truncated) = result
                     .map(|result| {
@@ -648,10 +649,11 @@ impl From<client::Block> for ChatBlock {
                         )
                     })
                     .unwrap_or_default();
-                let (name, tool_kind) = match verify_tool(&name) {
-                    Some(verify) => (verify.to_owned(), ChatToolKind::Verify),
-                    None => (name, tool_kind.into()),
-                };
+                let (name, tool_kind) =
+                    match verify_tool(plugin_name.as_deref(), tool_name.as_deref()) {
+                        Some(verify) => (verify.to_owned(), ChatToolKind::Verify),
+                        None => (name, tool_kind.into()),
+                    };
                 Self::Tool {
                     call_id,
                     name,
@@ -891,14 +893,15 @@ pub struct ChatBranch {
     pub workspace: PathKey,
 }
 
-/// The Run tool a plugin tool name names, as the default plugin offers it: `artifactize__verify`
-/// to a direct model, `mcp__artifactize__verify` as some ACP agents report it.
-fn verify_tool(name: &str) -> Option<&'static str> {
-    let tool = name.strip_prefix("mcp__").unwrap_or(name);
-    let tool = tool.strip_prefix(plugin::NAME)?.strip_prefix("__")?;
+/// The Run tool a call names, by the plugin and tool Chat recorded for it: one of the default
+/// plugin's Verify tools. A call without a recorded plugin is no plugin's tool.
+fn verify_tool(plugin: Option<&str>, tool: Option<&str>) -> Option<&'static str> {
+    if plugin != Some(plugin::NAME) {
+        return None;
+    }
     ["verify", "run_show", "run_cancel"]
         .into_iter()
-        .find(|known| *known == tool)
+        .find(|known| Some(*known) == tool)
 }
 
 /// How a trust scope reads in the trust prompt and in Settings.
@@ -1409,11 +1412,13 @@ mod tests {
 
     #[test]
     fn the_default_plugins_run_tools_read_as_verify_tools() {
-        assert_eq!(verify_tool("artifactize__verify"), Some("verify"));
-        assert_eq!(verify_tool("mcp__artifactize__run_show"), Some("run_show"));
-        assert_eq!(verify_tool("artifactize__status"), None);
-        assert_eq!(verify_tool("other__verify"), None);
-        assert_eq!(verify_tool("read"), None);
+        let artifactize = Some(plugin::NAME);
+        assert_eq!(verify_tool(artifactize, Some("verify")), Some("verify"));
+        assert_eq!(verify_tool(artifactize, Some("run_show")), Some("run_show"));
+        assert_eq!(verify_tool(artifactize, Some("status")), None);
+        assert_eq!(verify_tool(Some("other"), Some("verify")), None);
+        // A name alone, even one that looks like the plugin's, identifies no plugin tool.
+        assert_eq!(verify_tool(None, Some("artifactize__verify")), None);
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ import { claudeCode } from "../fixtures/claude.ts";
 import { check } from "../fixtures/declarations.ts";
 import { artifactizeAsync, createEmpty, createProject, createRelease, declareRelease, environment, newFixture, signoffGrace, type Fixture } from "../fixtures/repo.ts";
 import { portablePath, registryPlatform } from "../platform.ts";
-import { appendText, exists, fileSha256, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
+import { appendText, exists, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
 const KEY = "sk-environment-0123456789";
@@ -275,7 +275,9 @@ export const scenarios: Scenario[] = [
       assert.match(trust.agent, /Antigravity.*antigravity/, `trust dialog names the agent: ${trust.agent}`);
       assert.ok(trust.scope.includes(portablePath(realNativePath(fixture.repo))), `trust dialog names the repository scope: ${trust.scope}`);
       assert.equal(trust.executable, portablePath(realNativePath(installed)), "trust dialog names the resolved executable");
-      assert.equal(trust.sha256, fileSha256(installed), "trust dialog shows the executable SHA-256");
+      // ACP pins the whole launch chain (shim, interpreter, entry): the fingerprint is that
+      // chain's digest, which the saved trust names below.
+      assert.match(trust.sha256, /^[0-9a-f]{64}$/, "trust dialog shows the launcher's SHA-256 fingerprint");
       await app.chat.says(AGY_PROMPT);
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
@@ -294,6 +296,7 @@ export const scenarios: Scenario[] = [
       await app.settings.open();
       await app.settings.tab("Chat Agents");
       await app.settings.chatAgent("Antigravity");
+      await app.settings.until((each) => each.text.includes(`sha256:${trust.sha256.slice(0, 12)}`), "the saved trust names the fingerprint the dialog showed");
       await app.settings.button("Revoke");
       await app.settings.until((each) => /No workspaces trusted for Antigravity yet/.test(each.text), "trusted workspace revoked");
       await app.settings.button("Sign out of Antigravity");
