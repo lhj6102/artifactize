@@ -2,6 +2,7 @@
 //! Pinned file access lives in artifactize-tools.
 
 pub(crate) mod ipc;
+#[cfg(test)]
 mod process;
 mod security;
 
@@ -20,10 +21,9 @@ use windows_sys::Win32::{
 };
 
 pub(crate) use artifactize_foundation::platform::private::user_identity;
-pub(crate) use process::{
-    Child, hide_console_window, kill_saved_group, kill_saved_session, process_start_time,
-    running_process_start_time, spawn_detached, spawn_gated, spawn_now, spawn_run, spawn_verified,
-    spawn_watched, spawn_windowless,
+pub(crate) use artifactize_foundation::platform::process::{
+    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
+    spawn_now, spawn_run, spawn_verified, spawn_watched, spawn_windowless,
 };
 pub(crate) use security::private_pipe;
 

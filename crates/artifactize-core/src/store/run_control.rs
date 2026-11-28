@@ -244,7 +244,7 @@ impl Receipts {
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let executions = {
                     let mut statement = transaction.prepare("SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN')")?;
-                    statement.query_map(params![owner.pid, owner.start_time as i64], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
+                    statement.query_map(params![owner.pid.get(), owner.start_time as i64], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
                 };
                 for id in executions {
                     retire_execution(&transaction, &id, code, "Run worker stopped.")?;

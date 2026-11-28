@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, OnceLock, mpsc},
 };
 
-use artifactize_foundation::platform::executable::{Launch, Lease};
+use crate::platform::executable::{Launch, Lease};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
 use tokio::{
     io::unix::AsyncFd,
@@ -16,13 +16,13 @@ use tokio::{
 };
 
 /// The child's process group, killed when dropped.
-pub(crate) struct Child {
+pub struct Child {
     child: Box<dyn ChildWrapper>,
-    group: Option<crate::process::ChildIdentity>,
+    group: Option<super::ChildIdentity>,
     _verified: Option<Lease>,
 }
 
-use crate::platform::ProcessOutcome;
+use super::ProcessOutcome;
 
 impl Child {
     pub fn stdin(&mut self) -> &mut Option<ChildStdin> {
@@ -155,14 +155,14 @@ impl Drop for Child {
 }
 
 /// Spawn `command` as the leader of a new process group, held before exec until admitted.
-pub(crate) fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     let mut command = CommandWrap::from(command);
     command.wrap(ProcessGroup::leader());
     spawn(command)
 }
 
 /// Spawn the verified file with the stack's process-group/admission lifecycle.
-pub(crate) async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
+pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
     let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
     spawned._verified = Some(lease);
     Ok(spawned)
@@ -171,7 +171,7 @@ pub(crate) async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
 /// Spawn `command` as the leader of a new process group, running at once. Without the gate's
 /// `pre_exec` std starts it with `posix_spawn`, whose cost does not grow with this process's
 /// memory as `fork`'s copy of its page tables does.
-pub(crate) async fn spawn_now(command: Command) -> io::Result<Child> {
+pub async fn spawn_now(command: Command) -> io::Result<Child> {
     let mut command = CommandWrap::from(command);
     command.wrap(ProcessGroup::leader());
     let child = command.spawn()?;
@@ -180,14 +180,14 @@ pub(crate) async fn spawn_now(command: Command) -> io::Result<Child> {
         .id()
         .ok_or_else(|| io::Error::other("the child was reaped before its identity was read"))?;
     Ok(Child {
-        group: Some(crate::process::child_identity(pid)?),
+        group: Some(super::child_identity(pid)?),
         child,
         _verified: None,
     })
 }
 
 /// Spawn in a session of its own, for a desktop handoff that outlives artifactize.
-pub(crate) fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
     // SAFETY: the forked child calls only setsid, which is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -200,20 +200,20 @@ pub(crate) fn spawn_detached(mut command: Command) -> io::Result<tokio::process:
     command.spawn()
 }
 
-pub(crate) fn spawn_run(command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_run(command: Command) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }
 
 /// Spawn a program that hands part of its work to the desktop, such as a sign-in that opens
 /// the browser, as [`spawn_now`] does: Unix programs open no console window.
-pub(crate) async fn spawn_windowless(command: Command) -> io::Result<Child> {
+pub async fn spawn_windowless(command: Command) -> io::Result<Child> {
     spawn_now(command).await
 }
 
 /// A desktop handoff whose output pipes a Tool log drains. Like [`spawn_detached`] it gets
 /// its own session; it also ignores SIGPIPE, so that once nobody reads the pipes any more (the
 /// review's process exited) a write fails with EPIPE instead of killing the program.
-pub(crate) fn spawn_watched(mut command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_watched(mut command: Command) -> io::Result<tokio::process::Child> {
     // SAFETY: the forked child calls only setsid and signal, which are async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -230,7 +230,7 @@ pub(crate) fn spawn_watched(mut command: Command) -> io::Result<tokio::process::
 }
 
 /// Unix programs open no console window; a host probe runs as it is.
-pub(crate) fn hide_console_window(_command: &mut std::process::Command) {}
+pub fn hide_console_window(_command: &mut std::process::Command) {}
 
 /// The index of `starttime` (field 22 of /proc/PID/stat, see proc(5)) among the fields after
 /// the command name. The name, field 2, is cut off at its closing parenthesis because it may
@@ -240,7 +240,7 @@ const START_TIME_AFTER_NAME: usize = 22 - 3;
 
 /// Field 22 of /proc/PID/stat: the start time in clock ticks since boot.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
+pub fn process_start_time(pid: u32) -> io::Result<u64> {
     process_stat(pid).map(|(_, start)| start)
 }
 
@@ -273,7 +273,7 @@ fn process_stat(pid: u32) -> io::Result<(char, u64)> {
 
 /// An unreaped zombie still has an identity, but cannot own live execution.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn running_process_start_time(pid: u32) -> io::Result<u64> {
+pub fn running_process_start_time(pid: u32) -> io::Result<u64> {
     let (state, start) = process_stat(pid)?;
     if matches!(state, 'Z' | 'X' | 'x') {
         Err(io::ErrorKind::NotFound.into())
@@ -283,7 +283,7 @@ pub(crate) fn running_process_start_time(pid: u32) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn running_process_start_time(pid: u32) -> io::Result<u64> {
+pub fn running_process_start_time(pid: u32) -> io::Result<u64> {
     let pid = i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
     let info = process_info(pid)?;
     if info.pbi_status == libc::SZOMB || info.pbi_flags & PROC_FLAG_INEXIT != 0 {
@@ -296,7 +296,7 @@ pub(crate) fn running_process_start_time(pid: u32) -> io::Result<u64> {
 /// macOS exposes the kernel's process birth timestamp, in microseconds since the epoch.
 /// Keep its full precision: seconds alone cannot distinguish rapidly reused PIDs.
 #[cfg(target_os = "macos")]
-pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
+pub fn process_start_time(pid: u32) -> io::Result<u64> {
     let pid = i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
     if pid <= 0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -357,10 +357,10 @@ fn process_info(pid: i32) -> io::Result<libc::proc_bsdinfo> {
 /// that this exact byte, not some other write, arrived.
 const GATE_ADMIT: u8 = 1;
 
-pub(crate) struct Gate {
+pub struct Gate {
     socket: Arc<AsyncFd<UnixStream>>,
-    identity: OnceLock<crate::process::ChildIdentity>,
-    admitted: mpsc::Sender<crate::process::ChildIdentity>,
+    identity: OnceLock<super::ChildIdentity>,
+    admitted: mpsc::Sender<super::ChildIdentity>,
 }
 
 impl Gate {
@@ -378,7 +378,7 @@ impl Gate {
             }
         }
         let pid = u32::from_ne_bytes(bytes);
-        let identity = crate::process::child_identity(pid)?;
+        let identity = super::child_identity(pid)?;
         let _ = self.identity.set(identity);
         Ok(pid)
     }
@@ -413,7 +413,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
         admitted,
     };
     let parent = gate.socket.clone();
-    let mut inherited = super::descriptors::Inherited::reserve();
+    let mut inherited = descriptors::Inherited::reserve();
     // SAFETY: the forked child uses only async-signal-safe syscalls, stack data and the
     // memory reserved above. Both descriptors stay alive until spawn completes; CLOEXEC
     // closes the child endpoint on exec. Closing the inherited parent endpoint makes EOF
@@ -486,7 +486,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
 /// Detached Run workers own a session, including preparation commands that have no request
 /// row yet. Recover all its groups, not just the worker's group. The saved start identity
 /// excludes a reused session leader; group IDs remain reserved while members refer to them.
-pub(crate) fn kill_saved_session(leader: crate::process::ChildIdentity) -> io::Result<()> {
+pub fn kill_saved_session(leader: super::ChildIdentity) -> io::Result<()> {
     match process_start_time(leader.pid.get()) {
         Ok(start) if start != leader.start_time => return Ok(()),
         Ok(_) => {}
@@ -522,8 +522,8 @@ pub(crate) fn kill_saved_session(leader: crate::process::ChildIdentity) -> io::R
             return Ok(());
         }
         // Reuse identity checks and Darwin's zombie-only group handling too.
-        kill_saved_group(crate::process::ChildIdentity {
-            pid: crate::process::ProcessId::new(group as u32),
+        kill_saved_group(super::ChildIdentity {
+            pid: super::ProcessId::new(group as u32),
             start_time,
         })?;
     }
@@ -566,11 +566,11 @@ fn process_ids() -> io::Result<Vec<i32>> {
 
 /// Recover only the saved group, never a reused leader PID. An absent leader can
 /// still have live descendants; Darwin's zombie-only EPERM follows ordinary cleanup.
-pub(crate) fn kill_saved_group(leader: crate::process::ChildIdentity) -> io::Result<()> {
+pub fn kill_saved_group(leader: super::ChildIdentity) -> io::Result<()> {
     signal_saved_group(leader, libc::SIGKILL)
 }
 
-fn signal_saved_group(leader: crate::process::ChildIdentity, signal: i32) -> io::Result<()> {
+fn signal_saved_group(leader: super::ChildIdentity, signal: i32) -> io::Result<()> {
     match process_start_time(leader.pid.get()) {
         Ok(start) if start != leader.start_time => return Ok(()),
         Ok(_) => {}
@@ -596,8 +596,8 @@ fn signal_saved_group(leader: crate::process::ChildIdentity, signal: i32) -> io:
 
 // Observe actual OS-boundary signal attempts, not private Child fields. The
 // test catches an extra syscall even when the kernel answers ESRCH successfully.
-#[cfg(test)]
-thread_local! { static GROUP_SIGNALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+mod descriptors;
 
 fn signal_group(pgid: i32, signal: i32) -> i32 {
     #[cfg(test)]
@@ -607,124 +607,7 @@ fn signal_group(pgid: i32, signal: i32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{process::Stdio, time::Duration};
+thread_local! { static GROUP_SIGNALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-    use process_wrap::tokio::ProcessGroup;
-
-    use super::*;
-    use crate::test_os::BeforeIdentity;
-
-    // Darwin killpg excludes zombies and returns EPERM for a zombie-only group.
-    // Other Unix kernels already accept this signal; their cleanup tests cover it.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn killing_a_zombie_only_group_succeeds_without_reaping_it_first() {
-        let mut command = Command::new(crate::test_os::true_program());
-        command.env_clear().stdin(Stdio::null());
-        let (gate, spawning) = spawn_gated(command).unwrap();
-        let pid = gate.pid().await.unwrap();
-        assert!(!process_group_exited(pid).unwrap());
-        gate.admit().unwrap();
-        drop(gate);
-        let mut child = spawning.await.unwrap().unwrap();
-        tokio::task::spawn_blocking(move || crate::test_os::wait_for_zombie(pid))
-            .await
-            .unwrap();
-        assert!(process_group_exited(pid).unwrap());
-        // Exercise the real EPERM path, not an injected error or a delay.
-        assert_eq!(
-            child.child.start_kill().unwrap_err().raw_os_error(),
-            Some(libc::EPERM)
-        );
-        child.kill().unwrap();
-        assert!(child.wait().await.unwrap().success());
-        assert!(process_group_exited(pid).unwrap());
-        child.kill().unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_cleaned_group_no_longer_owns_a_signal_target() {
-        let mut command = Command::new(crate::test_os::true_program());
-        command.env_clear().stdin(Stdio::null());
-        let (gate, spawning) = spawn_gated(command).unwrap();
-        gate.pid().await.unwrap();
-        gate.admit().unwrap();
-        drop(gate);
-        let mut child = spawning.await.unwrap().unwrap();
-        assert!(child.wait_leader().await.unwrap().success());
-        GROUP_SIGNALS.with(|count| count.set(0));
-        child.cleanup().await.unwrap();
-        assert_eq!(GROUP_SIGNALS.with(std::cell::Cell::get), 1);
-        child.interrupt().unwrap();
-        child.cleanup().await.unwrap();
-        drop(child);
-        assert_eq!(
-            GROUP_SIGNALS.with(std::cell::Cell::get),
-            1,
-            "a cleaned group must never be signalled again"
-        );
-    }
-
-    #[tokio::test]
-    async fn disconnect_before_identity_publication_cancels_and_reaps_native_child() {
-        let mut command = Command::new(crate::test_os::true_program());
-        command.env_clear().stdin(Stdio::null());
-        let mut checkpoint = BeforeIdentity::hold(&mut command);
-        let (gate, spawning) = spawn_gated(command).unwrap();
-        let pid = checkpoint.pid().await;
-        // The native child exists, but it cannot publish its PID to the gate until
-        // released. Its PID write now meets a disconnected socket and SIGPIPE.
-        drop(gate);
-        checkpoint.release().await;
-        let error = spawning
-            .await
-            .expect("pre-admission cancellation must not panic")
-            .err()
-            .expect("an unadmitted native child must not be returned");
-        assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
-        assert!(crate::test_os::gone(pid), "the native child must be reaped");
-    }
-
-    #[tokio::test]
-    async fn native_death_before_identity_publication_closes_pid_observation_and_reaps() {
-        let mut command = Command::new(crate::test_os::true_program());
-        command.env_clear().stdin(Stdio::null());
-        let mut checkpoint = BeforeIdentity::hold(&mut command);
-        let (gate, spawning) = spawn_gated(command).unwrap();
-        let pid = checkpoint.pid().await;
-        crate::test_os::kill(pid);
-        // The parent's captured child endpoint must be closed after native spawn
-        // returns, or PID observation would never learn that this child died.
-        let error = gate.pid().await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        drop(gate);
-        let error = spawning
-            .await
-            .expect("pre-admission death must not panic")
-            .err()
-            .expect("an unadmitted native child must not be returned");
-        assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
-        assert!(crate::test_os::gone(pid), "the native child must be reaped");
-    }
-
-    #[tokio::test]
-    async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
-        let mut command = CommandWrap::with_new(crate::test_os::true_program(), |command| {
-            command.env_clear().stdin(Stdio::null());
-        });
-        command.wrap(ProcessGroup::leader());
-        let (gate, spawning) = spawn(command).unwrap();
-        let pid = gate.pid().await.unwrap();
-        assert!(process_start_time(pid).is_ok());
-        drop(gate);
-        let error = tokio::time::timeout(Duration::from_secs(2), spawning)
-            .await
-            .unwrap()
-            .unwrap()
-            .err()
-            .expect("the child must not exec");
-        assert_eq!(error.raw_os_error(), Some(libc::ECANCELED));
-        assert!(process_start_time(pid).is_err());
-    }
-}
+#[cfg(test)]
+mod tests;

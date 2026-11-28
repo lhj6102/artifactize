@@ -55,9 +55,8 @@ pub use os::stop_requested;
 pub(crate) use os::{
     CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
     hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
-    path_from_bytes, process_start_time, release_free_memory, resolve_system_aliases,
-    restrict_executable_file, running_process_start_time, spawn_gated, spawn_now, spawn_verified,
-    spawn_windowless, transient_file_access, venv_bin_dir,
+    path_from_bytes, release_free_memory, resolve_system_aliases, restrict_executable_file,
+    spawn_gated, spawn_now, spawn_verified, spawn_windowless, transient_file_access, venv_bin_dir,
 };
 
 /// A share in a large read's memory, such as an opened Run's: everyone who keeps part of the

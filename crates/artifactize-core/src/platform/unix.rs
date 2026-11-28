@@ -1,9 +1,7 @@
 //! Unix private file modes, process control, signals, and termios.
 //! Pinned file access lives in artifactize-tools.
 
-mod descriptors;
 pub(crate) mod ipc;
-mod process;
 
 use std::{
     fs::{File, Permissions},
@@ -15,10 +13,9 @@ use std::{
 
 use tokio::signal::unix::{SignalKind, signal};
 
-pub(crate) use process::{
-    Child, hide_console_window, kill_saved_group, kill_saved_session, process_start_time,
-    running_process_start_time, spawn_detached, spawn_gated, spawn_now, spawn_run, spawn_verified,
-    spawn_watched, spawn_windowless,
+pub(crate) use artifactize_foundation::platform::process::{
+    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
+    spawn_now, spawn_run, spawn_verified, spawn_watched, spawn_windowless,
 };
 
 /// Give the heap memory freed so far back to the system. glibc keeps freed memory in its
