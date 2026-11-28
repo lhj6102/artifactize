@@ -75,7 +75,11 @@ fn agent() -> Result<()> {
                 let prompt = request["params"]["prompt"][0]["text"]
                     .as_str()
                     .unwrap_or_default();
-                writeln!(observations, "{}", json!({"role":"prompt", "text":prompt}))?;
+                writeln!(
+                    observations,
+                    "{}",
+                    json!({"role":"prompt", "text":prompt, "cwd":cwd})
+                )?;
                 chunk(&mut output, "begin. ")?;
                 if prompt.ends_with("permission fixture") {
                     send(

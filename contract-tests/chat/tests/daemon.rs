@@ -41,6 +41,45 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
         matches!(fixture.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(list) if list.sessions.iter().any(|row| row.id == session.id)),
         "CC-OPERATIONS: projects and sessions"
     );
+    let target = fixture.configure_agent().await;
+    let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
+        unreachable!()
+    };
+    fixture.allow(agent, &moving.worktree).await;
+    assert!(
+        matches!(fixture.client.call(Request::Choose { id: session.id.clone(), target }).await.unwrap(), Reply::Session(saved) if saved.target.is_some()),
+        "CC-OPERATIONS: persist the selected target"
+    );
+    let mut attach = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attach).await;
+    fixture.post(&session.id, "Use the moved workspace.").await;
+    observed(&mut attach, |event| {
+        matches!(
+            event,
+            Follow::Change {
+                item: Item::TurnEnded {
+                    state: TurnState::Completed
+                },
+                ..
+            }
+        )
+    })
+    .await;
+    let seen = fixture
+        .observations()
+        .into_iter()
+        .find(|row| row["role"] == "prompt")
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&moving.worktree).unwrap(),
+        "CD-SESSION-WORKSPACE: a move affects the next native turn"
+    );
+    observed(
+        &mut attach,
+        |event| matches!(event, Follow::State { session, .. } if !session.running),
+    )
+    .await;
     assert!(
         matches!(
             fixture
@@ -181,6 +220,25 @@ async fn cc_cli_ls_logs_and_cd_ssh_same_relay_protocol() {
     assert!(logs.status.success(), "CC-CLI: logs");
     let json: Value = serde_json::from_slice(&logs.stdout).unwrap();
     assert_eq!(json["session"]["id"], id, "CC-ONE-SEAM / CC-CLI");
+    use tokio::io::AsyncBufReadExt;
+    let mut attached = fixture
+        .cli()
+        .args(["--json", "attach", &id])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    let mut messages = tokio::io::BufReader::new(attached.stdout.take().unwrap());
+    tokio::time::timeout(LIMIT, messages.read_line(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    let replay: Value = serde_json::from_str(&first).unwrap();
+    assert!(
+        replay["kind"] == "replay" && replay["view"]["session"]["id"] == id,
+        "CC-CLI: attach replays the same session as logs"
+    );
+    attached.kill().await.unwrap();
     let remote = fixture.root.path().join("remote.chat");
     let mut remote_daemon = support::daemon(&remote).spawn().unwrap();
     support::await_daemon(&remote, &mut remote_daemon).await;
