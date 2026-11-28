@@ -30,6 +30,92 @@ pub fn lock_state(directory: &platform::PinnedDir) -> io::Result<()> {
     })
 }
 
+// A bound Linux abstract name cannot be unlinked and leaves no filesystem entry
+// when an owner dies. This stream socket is never listened on or connectable.
+#[cfg(target_os = "linux")]
+pub struct StateClaim {
+    _socket: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+pub fn claim_state(identity: &str, _user: &str) -> io::Result<StateClaim> {
+    use std::{
+        mem,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        ptr,
+    };
+
+    let name = format!("artifactize-chat-owner-{identity}");
+    // SAFETY: a zeroed Unix socket address is valid storage. The leading zero
+    // in sun_path selects the abstract namespace instead of a path.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let Some(bytes) = address.sun_path.get_mut(1..=name.len()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    for (slot, byte) in bytes.iter_mut().zip(name.bytes()) {
+        *slot = byte as libc::c_char;
+    }
+    let len = mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len();
+    // SAFETY: socket returns a new descriptor or a negative error; CLOEXEC is atomic.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: this is the sole owner of the new descriptor.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the address covers the family, initial zero and exactly the name bytes.
+    if unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            ptr::from_ref(&address).cast(),
+            len as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(StateClaim { _socket: socket })
+}
+
+// Unix without abstract sockets uses a private, separately locked directory under the
+// stable system temporary root. It does not share a name or a lifetime with the listener.
+#[cfg(not(target_os = "linux"))]
+pub struct StateClaim {
+    path: PathBuf,
+    directory: platform::PinnedDir,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn claim_state(identity: &str, user: &str) -> io::Result<StateClaim> {
+    let path = sticky_runtime_root()?.join(format!("artifactize-chat-owner-{user}-{identity}"));
+    match platform::create_private_dir(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let directory = platform::PinnedDir::open(&path)?;
+    lock_state(&directory)?;
+    if !artifactize_foundation::platform::executable::same_directory(directory.handle(), &path)? {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    Ok(StateClaim { path, directory })
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for StateClaim {
+    fn drop(&mut self) {
+        if artifactize_foundation::platform::executable::same_directory(
+            self.directory.handle(),
+            &self.path,
+        )
+        .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
 pub fn account_profile() -> io::Result<PathBuf> {
     use std::{
         ffi::{CStr, OsStr},
@@ -104,6 +190,10 @@ fn directory(identity: &str, user: &str) -> io::Result<PathBuf> {
             return Ok(directory);
         }
     }
+    Ok(sticky_runtime_root()?.join(format!("artifactize-chat-{user}-{namespace}")))
+}
+
+fn sticky_runtime_root() -> io::Result<&'static Path> {
     // The standard OS temporary root is shared but sticky. The 0700 child is both short
     // enough for sockaddr_un and owned by this user. No environment-chosen endpoint path.
     // macOS's /tmp is a link. Use its fixed physical target, not a canonicalized path
@@ -125,7 +215,7 @@ fn directory(identity: &str, user: &str) -> io::Result<PathBuf> {
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & STICKY_BIT == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(root.join(format!("artifactize-chat-{user}-{namespace}")))
+    Ok(root)
 }
 pub fn address(identity: &str, user: &str) -> io::Result<PathBuf> {
     Ok(directory(identity, user)?.join(SOCKET))

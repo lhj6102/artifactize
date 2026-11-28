@@ -26,6 +26,47 @@ pub fn lock_state(_directory: &platform::PinnedDir) -> io::Result<()> {
     Ok(())
 }
 
+/// An owner-only global kernel name, independent of the named pipe or state directory.
+pub struct StateClaim {
+    _mutex: std::os::windows::io::OwnedHandle,
+}
+
+pub fn claim_state(identity: &str, _user: &str) -> io::Result<StateClaim> {
+    use std::{
+        mem,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Security::SECURITY_ATTRIBUTES,
+        System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
+    };
+    let name = format!(r"Global\artifactize-chat-owner-{identity}")
+        .encode_utf16()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let descriptor = platform::owner_descriptor()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.as_ptr(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: the attributes and the NUL-terminated name are live for the create call.
+    let mutex =
+        unsafe { CreateMutexExW(&attributes, name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE) };
+    if mutex.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: GetLastError is thread-local. Read it before making any other Win32 calls.
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: a successful CreateMutexExW returns one handle that we must close.
+    let mutex = unsafe { OwnedHandle::from_raw_handle(mutex) };
+    if exists {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    Ok(StateClaim { _mutex: mutex })
+}
+
 pub fn account_profile() -> io::Result<PathBuf> {
     use std::{
         ffi::OsString,

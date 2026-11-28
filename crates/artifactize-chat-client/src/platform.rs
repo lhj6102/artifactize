@@ -1,6 +1,6 @@
 //! Chat's local endpoint and literal process launches.
 use artifactize_foundation::platform::{
-    files, paths,
+    executable, files, paths,
     private::{self, PinnedDir, PinnedFile},
     process, program,
 };
@@ -32,7 +32,9 @@ pub use files::{path_from_text, path_text};
 /// The transport authenticates the principal, not knowledge of this digest.
 pub struct Endpoint(PathBuf);
 
-/// The lease is stored with the canonical state, independently of any IPC runtime directory.
+/// The lease covers both the directory object and its canonical name, independently
+/// of the listener. Moving either the state directory or the endpoint cannot let
+/// a replacement start writing under the same configured name.
 #[derive(Clone)]
 pub struct Owner(Arc<OwnedState>);
 struct OwnedState {
@@ -40,6 +42,7 @@ struct OwnedState {
     principal: String,
     directory: PinnedDir,
     _lease: std::fs::File,
+    _claim: native::StateClaim,
 }
 
 impl Owner {
@@ -48,17 +51,21 @@ impl Owner {
         if let Some(profile) = default_profile() {
             exclusive_path(&path, &paths::canonical_target(&profile)?)?;
         }
+        let principal = native::user()?;
         private::create_private_dir_all(&path)?;
         let directory = PinnedDir::open(&path)?;
-        let principal = native::user()?;
         native::lock_state(&directory)?;
+        let claim = native::claim_state(&state_identity(&path, &principal), &principal)?;
+        check_state_name(&directory, &path)?;
         let lease = lock_owner(&directory)?;
         directory.file(STATE_MARKER.as_ref(), PinnedFile::OpenOrCreate)?;
+        check_state_name(&directory, &path)?;
         Ok(Self(Arc::new(OwnedState {
             path,
             principal,
             directory,
             _lease: lease,
+            _claim: claim,
         })))
     }
 
@@ -92,6 +99,17 @@ impl Owner {
     }
 }
 
+fn check_state_name(directory: &PinnedDir, path: &Path) -> io::Result<()> {
+    if executable::same_directory(directory.handle(), path)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "The Chat state directory moved while taking ownership.",
+        ))
+    }
+}
+
 /// Issued only by the owned listener after OS peer authentication.
 pub struct Caller {
     principal: String,
@@ -104,18 +122,7 @@ impl Endpoint {
     }
 
     fn for_principal(state: &Path, user: &str) -> io::Result<Self> {
-        let path = canonical_key(state);
-        let mut hash = Sha256::new();
-        hash.update(user.as_bytes());
-        const IDENTITY_SEPARATOR: [u8; 1] = [0]; // Domain-separate principal and path.
-        hash.update(IDENTITY_SEPARATOR);
-        hash.update(path.as_bytes());
-        let identity = hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        native::address(&identity, user).map(Self)
+        native::address(&state_identity(state, user), user).map(Self)
     }
 
     pub async fn connect(&self) -> io::Result<Stream> {
@@ -123,6 +130,19 @@ impl Endpoint {
             .await
             .map(|stream| Box::new(stream) as Stream)
     }
+}
+
+fn state_identity(state: &Path, user: &str) -> String {
+    let path = canonical_key(state);
+    let mut hash = Sha256::new();
+    hash.update(user.as_bytes());
+    const IDENTITY_SEPARATOR: [u8; 1] = [0]; // Domain-separate principal and path.
+    hash.update(IDENTITY_SEPARATOR);
+    hash.update(path.as_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn canonical_key(path: &Path) -> String {
