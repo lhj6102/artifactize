@@ -5,7 +5,8 @@ use crate::{
     children, platform,
     types::SessionId,
 };
-use artifactize_chat_client::{Link, settings::Plugin};
+use artifactize_chat_client::{Link, platform::Owner, settings::Plugin};
+use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 use artifactize_provider::secret::Inventory;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
@@ -15,16 +16,18 @@ use rmcp::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeSet,
-    fs::File,
+    ffi::OsStr,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::Notify;
 
 pub(crate) mod relay;
+mod skills;
 mod tasks;
+pub(crate) use skills::{Skills, TOOL as LOAD_SKILL};
 pub(crate) use tasks::recover;
 
 const PLUGINS: &str = "plugins.json";
@@ -33,12 +36,12 @@ const PRIVATE_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 /// A broken plugin cannot indefinitely block a new turn or start several more processes.
 const EXCHANGE_LIMIT: Duration = Duration::from_secs(20);
 
-pub(crate) fn load(state: &Path) -> Result<Vec<Plugin>, String> {
-    Ok(read_file(&state.join(PLUGINS))
+pub(crate) fn load(owner: &Owner) -> Result<Vec<Plugin>, String> {
+    Ok(read_file(owner.directory(), PLUGINS.as_ref())
         .map_err(string)?
         .unwrap_or_default())
 }
-pub(crate) fn save(state: &Path, plugins: &[Plugin]) -> Result<(), String> {
+pub(crate) fn save(owner: &Owner, plugins: &[Plugin]) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for plugin in plugins {
         if plugin.name.is_empty()
@@ -53,6 +56,14 @@ pub(crate) fn save(state: &Path, plugins: &[Plugin]) -> Result<(), String> {
                     .into(),
             );
         }
+        let mut skills = BTreeSet::new();
+        if plugin
+            .skills
+            .iter()
+            .any(|skill| skill.name.trim().is_empty() || !skills.insert(&skill.name))
+        {
+            return Err("Each plugin needs distinct nonempty skill names.".into());
+        }
         if !artifactize_chat_client::platform::is_absolute(&plugin.command) {
             return Err("A plugin command must be an absolute executable path.".into());
         }
@@ -64,18 +75,18 @@ pub(crate) fn save(state: &Path, plugins: &[Plugin]) -> Result<(), String> {
             return Err("Invalid plugin environment variable name.".into());
         }
     }
-    save_file(&state.join(PLUGINS), &plugins).map_err(string)
+    save_file(owner.directory(), PLUGINS.as_ref(), &plugins).map_err(string)
 }
 
-pub(crate) fn read_file<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    let file = match platform::open_no_follow(File::options().read(true), path) {
+pub(crate) fn read_file<T: DeserializeOwned>(
+    directory: &PinnedDir,
+    name: &OsStr,
+) -> io::Result<Option<T>> {
+    let file = match directory.file(name, PinnedFile::Read) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if !platform::is_private_file(&file)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
     let mut bytes = Vec::new();
     file.take(PRIVATE_RECORD_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -88,23 +99,18 @@ pub(crate) fn read_file<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T
         .map(Some)
         .map_err(io::Error::other)
 }
-pub(crate) fn save_file(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if !platform::is_private_dir(directory)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+pub(crate) fn save_file(
+    directory: &PinnedDir,
+    name: &OsStr,
+    value: &impl Serialize,
+) -> io::Result<()> {
     let data = serde_json::to_vec(value).map_err(io::Error::other)?;
     if data.len() as u64 > PRIVATE_RECORD_BYTES {
         return Err(io::Error::other(
             "Private Chat record exceeds its size limit",
         ));
     }
-    let mut target = tempfile::NamedTempFile::new_in(directory)?;
-    platform::restrict_file(target.as_file())?;
-    target.write_all(&data)?;
-    target.as_file().sync_all()?;
-    platform::paths::replace_open_file(target, path)?;
-    platform::sync_dir(directory)
+    directory.replace(name, |file| file.write_all(&data))
 }
 
 #[derive(Clone)]
@@ -120,26 +126,11 @@ pub(crate) struct Turn {
 }
 impl Turn {
     fn append(&self, kind: Kind) -> Result<(), String> {
-        let path = crate::chat::path(self.owner.state(), &self.session);
-        let mut recorder = Recorder::chat(&self.state, &path, &self.session, self.send)?;
+        let mut recorder = Recorder::chat(&self.owner, &self.session, self.send)?;
         recorder.observe(self.change.clone());
         recorder.event(kind);
         recorder.check_saved()
     }
-}
-
-/// Skills are authored with the plugin, never inferred from a server's self-description.
-pub(crate) fn instructions(plugins: &[Plugin], inventory: &Inventory) -> String {
-    plugins
-        .iter()
-        .flat_map(|plugin| &plugin.skills)
-        .map(|skill| {
-            inventory.scrub(&format!(
-                "\n\nSkill {}:\n{}",
-                skill.name, skill.instructions
-            ))
-        })
-        .collect()
 }
 
 struct Roots {
@@ -192,7 +183,7 @@ impl Host {
             return Err("A resolved plugin executable path contains a managed credential.".into());
         }
         let mut child =
-            children::spawn_plugin(&turn.state, &path, workspace, &plugin.args, &environment)
+            children::spawn_plugin(&turn.owner, &path, workspace, &plugin.args, &environment)
                 .await
                 .map_err(string)?;
         let write = child
@@ -251,9 +242,19 @@ impl Catalog {
             match try_connect.await {
                 Ok((host, definitions)) => {
                     for tool in definitions {
-                        let name = format!("{}__{}", plugin.name, tool.name);
+                        let combined = format!("{}__{}", plugin.name, tool.name);
+                        // `__` can occur in either MCP name. Retain the historical alias
+                        // where possible, but never drop a tool when aliases collide.
+                        let alias = if tools.contains_key(&combined) {
+                            (2..)
+                                .map(|n| format!("{combined}__{n}"))
+                                .find(|name| !tools.contains_key(name))
+                                .expect("only finitely many configured tools exist")
+                        } else {
+                            combined
+                        };
                         tools.insert(
-                            name,
+                            alias,
                             Offered {
                                 host: host.clone(),
                                 plugin: plugin.clone(),
@@ -270,6 +271,19 @@ impl Catalog {
             }
         }
         Self { tools }
+    }
+
+    pub(crate) fn identity(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Option<crate::agent::session::PluginTool> {
+        let tool = self.tools.get(name)?;
+        Some(crate::agent::session::PluginTool {
+            index,
+            plugin_name: tool.plugin.name.clone(),
+            tool_name: tool.tool.name.to_string(),
+        })
     }
 
     pub(crate) fn definitions(&self) -> Vec<rig_core::completion::ToolDefinition> {

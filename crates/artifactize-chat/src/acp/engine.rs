@@ -81,6 +81,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub launch: VerifiedAcpLaunch,
     pub state: &'a Path,
     pub plugin_turn: &'a crate::plugins::Turn,
+    pub skills: &'a crate::plugins::Skills,
     pub plugins: &'a [artifactize_chat_client::settings::Plugin],
     pub receipts: &'a Receipts,
     pub owner: &'a Owner,
@@ -236,6 +237,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     let relay = match crate::plugins::relay::Relays::prepare(
         input.plugin_turn,
         input.plugins,
+        input.skills,
         input.turn_cancel,
     ) {
         Ok(relay) => relay,
@@ -291,7 +293,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     &input.launch,
                     generation,
                     input.worktree,
-                    (&managed, input.state),
+                    (&managed, &input.plugin_turn.owner),
                 )
                 .await
                 {
@@ -313,7 +315,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 &input.launch,
                 generation,
                 input.worktree,
-                (&managed, input.state),
+                (&managed, &input.plugin_turn.owner),
             )
             .await
             {
@@ -455,7 +457,7 @@ async fn execute_on_child(
         child.connection.capabilities().cloned().unwrap_or_default()
     };
 
-    let skills = crate::plugins::instructions(input.plugins, &crate::inventory(input.state));
+    let skills = input.skills.index(&crate::inventory(input.state));
     // 2. Open session: try `session/load` when eligible, otherwise `session/new` (+ Handoff).
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
@@ -1380,6 +1382,8 @@ impl TurnAccumulator {
                     Kind::AcpToolCall(AcpToolCallEvent {
                         call_id: redactor.redact_all(&call_id),
                         name: title.clone(),
+                        plugin_name: None,
+                        tool_name: None,
                         title,
                         tool_kind,
                         status,

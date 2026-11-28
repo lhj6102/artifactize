@@ -1,52 +1,56 @@
 //! Durable process registrations published before a daemon-owned program can execute.
-use crate::platform;
+use artifactize_chat_client::platform::Owner;
+use artifactize_foundation::platform::private::PinnedDir;
 use artifactize_foundation::platform::{
     executable,
     process::{self, Child, ChildIdentity},
 };
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{ffi::OsString, io, path::Path, process::Stdio};
 
 pub(crate) struct Registration {
-    path: PathBuf,
+    directory: PinnedDir,
+    name: OsString,
+    _owner: Owner,
 }
 impl Registration {
-    pub(crate) fn new(state: &Path, identity: ChildIdentity) -> io::Result<Self> {
-        let directory = state.join("children");
-        platform::create_private_dir_all(&directory)?;
-        let path = directory.join(format!("{}-{}.json", identity.pid, identity.start_time));
-        super::plugins::save_file(&path, &identity)?;
-        Ok(Self { path })
+    pub(crate) fn new(owner: &Owner, identity: ChildIdentity) -> io::Result<Self> {
+        let directory = owner.directory().create_child("children".as_ref())?;
+        let name = OsString::from(format!("{}-{}.json", identity.pid, identity.start_time));
+        super::plugins::save_file(&directory, &name, &identity)?;
+        Ok(Self {
+            directory,
+            name,
+            _owner: owner.clone(),
+        })
     }
 }
 impl Drop for Registration {
     fn drop(&mut self) {
         // Live ownership kills the group before reaping. A second numeric signal here
         // would race reuse after that ownership ended; recovery is only for crashes.
-        let _ = platform::paths::remove_regular(&self.path);
+        let _ = self.directory.remove(&self.name);
     }
 }
 
-pub(crate) fn recover(state: &Path) -> io::Result<()> {
-    let directory = state.join("children");
-    let handle = match platform::open_directory(&directory) {
+pub(crate) fn recover(owner: &Owner) -> io::Result<()> {
+    let directory = match owner.directory().child("children".as_ref()) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    for entry in platform::read_dir(&handle)? {
-        let path = directory.join(entry?.file_name());
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+    for name in directory.entries()? {
+        if Path::new(&name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("json")
+        {
             continue;
         }
-        let Some(identity) = super::plugins::read_file::<ChildIdentity>(&path)? else {
+        let Some(identity) = super::plugins::read_file::<ChildIdentity>(&directory, &name)? else {
             continue;
         };
         process::kill_saved_group(identity)?;
-        platform::paths::remove_regular(&path)?;
+        directory.remove(&name)?;
     }
     Ok(())
 }
@@ -59,10 +63,10 @@ pub(crate) struct ChildLease {
 }
 
 pub(crate) async fn spawn_verified(
-    state: &Path,
+    owner: &Owner,
     launch: executable::Launch<'_>,
 ) -> io::Result<ChildLease> {
-    let ((child, registration), image) = launch.spawn_with(|command| admit(state, command)).await?;
+    let ((child, registration), image) = launch.spawn_with(|command| admit(owner, command)).await?;
     Ok(ChildLease {
         child,
         _image: Some(image),
@@ -73,7 +77,7 @@ pub(crate) async fn spawn_verified(
 /// Owner-configured MCP servers run from their installed location so they can open adjacent
 /// resources and launch themselves again. They still use the same gated crash registration.
 pub(crate) async fn spawn_plugin(
-    state: &Path,
+    owner: &Owner,
     path: &Path,
     workspace: &Path,
     args: &[String],
@@ -88,7 +92,7 @@ pub(crate) async fn spawn_plugin(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (child, registration) = admit(state, command).await?;
+    let (child, registration) = admit(owner, command).await?;
     Ok(ChildLease {
         child,
         _image: None,
@@ -97,12 +101,12 @@ pub(crate) async fn spawn_plugin(
 }
 
 async fn admit(
-    state: &Path,
+    owner: &Owner,
     command: tokio::process::Command,
 ) -> io::Result<(Child, Registration)> {
     let (gate, spawning) = process::spawn_gated(command)?;
     let gate = gate.identify().await?;
-    let registration = Registration::new(state, process::child_identity(gate.pid())?)?;
+    let registration = Registration::new(owner, process::child_identity(gate.pid())?)?;
     gate.admit()?;
     let child = spawning.await.map_err(io::Error::other)??;
     Ok((child, registration))

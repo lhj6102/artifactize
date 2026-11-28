@@ -8,6 +8,7 @@ pub mod platform;
 mod process;
 pub(crate) mod redactor;
 mod storage;
+pub use storage::{PinnedState, State};
 pub mod transport;
 pub mod trust;
 mod wire;

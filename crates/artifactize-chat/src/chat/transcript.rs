@@ -41,6 +41,10 @@ pub enum Block {
         call_id: Option<String>,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         arguments: String,
         result: Option<ToolResult>,
@@ -190,6 +194,8 @@ impl Fold {
                 blocks.push(Block::Tool {
                     call_id: Some(call.call_id.clone()),
                     name: call.name.clone(),
+                    plugin_name: call.plugin_name.clone(),
+                    tool_name: call.tool_name.clone(),
                     title: (!call.title.is_empty()).then(|| call.title.clone()),
                     arguments: call.arguments.clone(),
                     result,
@@ -327,9 +333,12 @@ impl Fold {
                                 } else {
                                     details::summary(name, &call.function.arguments)
                                 };
+                                let (plugin_name, tool_name) = message.tool_identity(part_index, name);
                                 blocks.push(Block::Tool {
                                     call_id: Some(wire_id),
                                     name: name.to_owned(),
+                                    plugin_name,
+                                    tool_name,
                                     title: None,
                                     arguments: details::display_arguments(
                                         name,

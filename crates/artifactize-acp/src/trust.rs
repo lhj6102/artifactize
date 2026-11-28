@@ -13,6 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::State;
 use crate::{
     platform,
     storage::{Storage, Tokens},
@@ -312,6 +313,10 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
 
 /// Read all saved trust records from `$STATE/chat/trust.json`.
 pub fn list_trust(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
+    list_trust_in(State::Path(state), repo)
+}
+
+pub fn list_trust_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
     let storage = Storage::inspect(state, repo, Tokens::Trust)?;
     Ok(storage
         .read::<SavedTrust>(TRUST_FILE)?
@@ -328,7 +333,25 @@ pub fn check_trust(
     scope: &TrustScope,
     fingerprint: &LauncherFingerprint,
 ) -> Result<Result<(), TrustRequirement>, String> {
-    let entries = list_trust(state, repo)?;
+    check_trust_in(
+        State::Path(state),
+        repo,
+        agent_id,
+        agent_name,
+        scope,
+        fingerprint,
+    )
+}
+
+pub fn check_trust_in(
+    state: State<'_>,
+    repo: Option<&Path>,
+    agent_id: &AgentId,
+    agent_name: &str,
+    scope: &TrustScope,
+    fingerprint: &LauncherFingerprint,
+) -> Result<Result<(), TrustRequirement>, String> {
+    let entries = list_trust_in(state, repo)?;
     if entries.iter().any(|entry| {
         &entry.agent_id == agent_id && &entry.scope == scope && &entry.fingerprint == fingerprint
     }) {
@@ -364,6 +387,16 @@ pub async fn grant_trust(
     scope: TrustScope,
     fingerprint: LauncherFingerprint,
 ) -> Result<TrustRecord, String> {
+    grant_trust_in(State::Path(state), repo, agent_id, scope, fingerprint).await
+}
+
+pub async fn grant_trust_in(
+    state: State<'_>,
+    repo: Option<&Path>,
+    agent_id: AgentId,
+    scope: TrustScope,
+    fingerprint: LauncherFingerprint,
+) -> Result<TrustRecord, String> {
     let storage = Storage::new(state, repo, Tokens::Trust)?;
     let _lock = storage.lock(TRUST_LOCK).await?;
     let mut saved: SavedTrust = storage.read(TRUST_FILE)?.unwrap_or_default();
@@ -384,6 +417,15 @@ pub async fn grant_trust(
 /// Revoke workspace trust for `(agent_id, scope)`. Returns whether a matching entry existed.
 pub async fn revoke_trust(
     state: Option<&Path>,
+    repo: Option<&Path>,
+    agent_id: &AgentId,
+    scope: &TrustScope,
+) -> Result<bool, String> {
+    revoke_trust_in(State::Path(state), repo, agent_id, scope).await
+}
+
+pub async fn revoke_trust_in(
+    state: State<'_>,
     repo: Option<&Path>,
     agent_id: &AgentId,
     scope: &TrustScope,

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use crate::State;
 use crate::{
     platform, process,
     storage::{Storage, Tokens},
@@ -597,6 +598,10 @@ struct SavedSecrets {
 
 /// List all saved custom and Registry-installed ACP agents in `$STATE/chat/agents.json`.
 pub fn list_custom(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
+    list_custom_in(State::Path(state), repo)
+}
+
+pub fn list_custom_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
     let storage = Storage::inspect(state, repo, Tokens::Agents)?;
     Ok(storage
         .read::<SavedAgents>(AGENTS_FILE)?
@@ -609,6 +614,10 @@ pub fn list_catalog(
     state: Option<&Path>,
     repo: Option<&Path>,
 ) -> Result<Vec<CatalogEntry>, String> {
+    list_catalog_in(State::Path(state), repo)
+}
+
+pub fn list_catalog_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<CatalogEntry>, String> {
     let mut entries: Vec<CatalogEntry> = PRESETS
         .iter()
         .map(|preset| CatalogEntry {
@@ -626,7 +635,7 @@ pub fn list_catalog(
             registry: None,
         })
         .collect();
-    for custom in list_custom(state, repo)? {
+    for custom in list_custom_in(state, repo)? {
         let tier = if custom.registry.is_some() {
             AgentTier::Registry
         } else {
@@ -655,6 +664,14 @@ pub fn list_catalog(
 pub fn resolve_spec(
     agent_id: &AgentId,
     state: Option<&Path>,
+    repo: Option<&Path>,
+) -> Result<AgentSpec, String> {
+    resolve_spec_in(agent_id, State::Path(state), repo)
+}
+
+pub fn resolve_spec_in(
+    agent_id: &AgentId,
+    state: State<'_>,
     repo: Option<&Path>,
 ) -> Result<AgentSpec, String> {
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
@@ -703,6 +720,23 @@ pub fn resolve_spec(
 pub async fn save_custom_agent(
     state: Option<&Path>,
     repo: Option<&Path>,
+    agent: CustomAgent,
+    set_secrets: BTreeMap<String, SecretEnvValue>,
+    remove_secret_keys: &[String],
+) -> Result<CustomAgent, String> {
+    save_custom_agent_in(
+        State::Path(state),
+        repo,
+        agent,
+        set_secrets,
+        remove_secret_keys,
+    )
+    .await
+}
+
+pub async fn save_custom_agent_in(
+    state: State<'_>,
+    repo: Option<&Path>,
     mut agent: CustomAgent,
     set_secrets: BTreeMap<String, SecretEnvValue>,
     remove_secret_keys: &[String],
@@ -748,6 +782,14 @@ pub async fn save_custom_agent(
 /// Remove a custom or Registry-installed ACP agent and its stored secrets.
 pub async fn remove_custom_agent(
     state: Option<&Path>,
+    repo: Option<&Path>,
+    id: &AgentId,
+) -> Result<bool, String> {
+    remove_custom_agent_in(State::Path(state), repo, id).await
+}
+
+pub async fn remove_custom_agent_in(
+    state: State<'_>,
     repo: Option<&Path>,
     id: &AgentId,
 ) -> Result<bool, String> {
@@ -810,7 +852,16 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let spec = match resolve_spec(agent_id, state, repo) {
+    probe_agent_in(agent_id, State::Path(state), repo, force_refresh).await
+}
+
+pub async fn probe_agent_in(
+    agent_id: &AgentId,
+    state: State<'_>,
+    repo: Option<&Path>,
+    force_refresh: bool,
+) -> AgentAvailability {
+    let spec = match resolve_spec_in(agent_id, state, repo) {
         Ok(spec) => spec,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -820,7 +871,7 @@ pub async fn probe_agent(
             };
         }
     };
-    probe(&spec, repo, force_refresh, &inventory(state)).await
+    probe(&spec, repo, force_refresh, &inventory(state.path())).await
 }
 
 /// Probe `spec` as `probe_agent` does. With a `worktree`, a built-in preset whose executable
@@ -1370,6 +1421,14 @@ pub async fn install_registry_agent(
     repo: Option<&Path>,
     spec: RegistryInstallSpec,
 ) -> Result<CustomAgent, String> {
+    install_registry_agent_in(State::Path(state), repo, spec).await
+}
+
+pub async fn install_registry_agent_in(
+    state: State<'_>,
+    repo: Option<&Path>,
+    spec: RegistryInstallSpec,
+) -> Result<CustomAgent, String> {
     if is_builtin_preset(spec.registry_id.as_str()) {
         return Err(format!(
             "{} matches a built-in ACP preset and cannot shadow it.",
@@ -1395,7 +1454,20 @@ pub async fn install_registry_agent(
         ));
     }
     let chat_storage = Storage::new(state, repo, Tokens::Agents)?;
-    let runtimes_root = chat_storage.directory.join("runtimes");
+    let runtimes_root = match state {
+        State::Path(_) => chat_storage.directory.join("runtimes"),
+        State::Pinned(_) => {
+            // Native installers and venv launchers require a named final directory. Their
+            // files are installed separately from the daemon's handle-relative Chat store.
+            let state = state.path().expect("pinned ACP state has a display path");
+            let mut name = state
+                .file_name()
+                .ok_or("ACP state requires a named directory")?
+                .to_owned();
+            name.push(".runtimes");
+            state.with_file_name(name)
+        }
+    };
     platform::create_private_dir_all(&runtimes_root).map_err(|e| e.to_string())?;
     let target_dir = runtimes_root
         .join(spec.registry_id.as_str())
@@ -1434,7 +1506,7 @@ pub async fn install_registry_agent(
         registry: Some(spec),
         entrypoint_sha256: Some(entrypoint_sha256),
     };
-    save_custom_agent(state, repo, agent, BTreeMap::new(), &[]).await
+    save_custom_agent_in(state, repo, agent, BTreeMap::new(), &[]).await
 }
 
 async fn install_pinned_binary(

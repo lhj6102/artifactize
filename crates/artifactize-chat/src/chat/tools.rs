@@ -1,11 +1,15 @@
 //! Workspace-scoped tools injected into direct provider turns.
 use crate::{platform, repository::Identity};
+use artifactize_chat_client::platform::{Owner, STATE_MARKER};
+use artifactize_foundation::platform::{files::EntryName, private::open_workspace_file};
 use artifactize_provider::secret::Inventory;
 use rig_core::completion::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -20,16 +24,16 @@ const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Tools<'a> {
     root: &'a Path,
-    state: &'a Path,
+    owner: &'a Owner,
     checkout: Option<&'a Identity>,
     inventory: &'a Inventory,
 }
 
 impl<'a> Tools<'a> {
-    pub(crate) fn new(root: &'a Path, state: &'a Path, inventory: &'a Inventory) -> Self {
+    pub(crate) fn new(root: &'a Path, owner: &'a Owner, inventory: &'a Inventory) -> Self {
         Self {
             root,
-            state,
+            owner,
             inventory,
             checkout: None,
         }
@@ -115,7 +119,7 @@ impl<'a> Tools<'a> {
         use artifactize_foundation::platform::executable;
         use tokio::io::{AsyncRead, AsyncReadExt};
         let cwd = target(self.root, &options.cwd)?;
-        let directory = executable::open_verified_directory(&cwd).map_err(text_error)?;
+        let directory = workspace_directory(self.root, &cwd)?;
         let mut environment = platform::environment::for_command();
         environment.retain(|_, value| {
             !self
@@ -132,7 +136,7 @@ impl<'a> Tools<'a> {
         let sha256 = executable::hash(&mut file).map_err(text_error)?;
         let args: Vec<_> = options.args.iter().map(Into::into).collect();
         let mut child = crate::children::spawn_verified(
-            self.state,
+            self.owner,
             executable::Launch {
                 path: &path,
                 file,
@@ -240,11 +244,18 @@ struct Command {
     cwd: String,
 }
 
-fn read(path: &Path) -> Result<String, String> {
+fn read(root: &Path, path: &Path) -> Result<String, String> {
+    let parent = workspace_parent(root, path)?;
+    let name = path
+        .file_name()
+        .and_then(EntryName::new)
+        .ok_or("Expected a workspace file.")?;
+    let file = platform::files::open_entry(&parent, &name).map_err(text_error)?;
+    if !file.metadata().map_err(text_error)?.is_file() {
+        return Err("Expected a workspace file.".into());
+    }
     let mut text = String::new();
-    platform::open_regular(path)
-        .map_err(text_error)?
-        .take(FILE_BYTES + 1)
+    file.take(FILE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(text_error)?;
     if text.len() as u64 > FILE_BYTES {
@@ -252,20 +263,46 @@ fn read(path: &Path) -> Result<String, String> {
     }
     Ok(text)
 }
-fn write(path: &Path, text: &str) -> Result<String, String> {
+fn check_directory(directory: &File) -> Result<(), String> {
+    match platform::entry_kind(directory, OsStr::new(STATE_MARKER)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("Workspace tools cannot enter a private Chat state directory.".into()),
+        Err(error) => Err(text_error(error)),
+    }
+}
+
+fn workspace_directory(root: &Path, directory: &Path) -> Result<File, String> {
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(|_| "Tool path leaves the workspace.")?;
+    let mut opened = platform::open_directory(root).map_err(text_error)?;
+    check_directory(&opened)?;
+    for component in relative.components() {
+        let entry = EntryName::new(component.as_os_str())
+            .ok_or("Invalid workspace directory component.")?;
+        opened = platform::files::open_entry(&opened, &entry).map_err(text_error)?;
+        if !opened.metadata().map_err(text_error)?.is_dir() {
+            return Err("Expected a workspace directory.".into());
+        }
+        check_directory(&opened)?;
+    }
+    Ok(opened)
+}
+
+fn workspace_parent(root: &Path, path: &Path) -> Result<File, String> {
+    workspace_directory(root, path.parent().ok_or("File has no parent directory.")?)
+}
+
+fn write(root: &Path, path: &Path, text: &str) -> Result<String, String> {
     if text.len() as u64 > FILE_BYTES {
         return Err("File exceeds the workspace tool limit.".into());
     }
-    platform::open_no_follow(
-        std::fs::File::options()
-            .create(true)
-            .write(true)
-            .truncate(true),
-        path,
-    )
-    .map_err(text_error)?
-    .write_all(text.as_bytes())
-    .map_err(text_error)?;
+    let parent = workspace_parent(root, path)?;
+    let name = path.file_name().ok_or("Expected a workspace file.")?;
+    let mut file = open_workspace_file(&parent, name).map_err(text_error)?;
+    file.set_len(0)
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .map_err(text_error)?;
     Ok(format!("Wrote {}.", platform::path_text(path)))
 }
 fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String> {
@@ -276,7 +313,8 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                 start_line,
                 end_line,
             } = parse(arguments)?;
-            let text = read(&target(root, &path)?)?;
+            let path = target(root, &path)?;
+            let text = read(root, &path)?;
             let first = start_line.unwrap_or(1).max(1) - 1;
             let rest = end_line.unwrap_or(usize::MAX).saturating_sub(first);
             Ok(text
@@ -288,7 +326,7 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
         }
         "write" => {
             let WriteFile { path, text } = parse(arguments)?;
-            write(&target(root, &path)?, &text)
+            write(root, &target(root, &path)?, &text)
         }
         "edit" => {
             let Edit {
@@ -297,7 +335,7 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                 new_text,
             } = parse(arguments)?;
             let path = target(root, &path)?;
-            let mut text = read(&path)?;
+            let mut text = read(root, &path)?;
             if old_text.is_empty() {
                 return Err("old_text must not be empty.".into());
             }
@@ -309,12 +347,12 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                 return Err("old_text must occur exactly once.".into());
             }
             text.replace_range(start..start + old_text.len(), &new_text);
-            write(&path, &text)
+            write(root, &path, &text)
         }
         "list" => {
             let List { path } = parse(arguments)?;
             let path = target(root, &path)?;
-            let directory = platform::open_directory(&path).map_err(text_error)?;
+            let directory = workspace_directory(root, &path)?;
             let mut names = platform::read_dir(&directory)
                 .map_err(text_error)?
                 .take(MAX_FILES)
@@ -339,7 +377,7 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                 if visited > MAX_FILES || found.len() >= MAX_FILES {
                     break;
                 }
-                if let Ok(directory) = platform::open_directory(&path) {
+                if let Ok(directory) = workspace_directory(root, &path) {
                     if let Ok(entries) = platform::read_dir(&directory) {
                         pending.extend(
                             entries
@@ -354,7 +392,7 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
                         if glob.is_match(rel) {
                             found.push(platform::path_text(rel));
                         }
-                    } else if let Ok(text) = read(&path) {
+                    } else if let Ok(text) = read(root, &path) {
                         found.extend(
                             text.lines()
                                 .enumerate()
@@ -378,3 +416,6 @@ fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String
         _ => Err(format!("Unknown workspace tool {name}.")),
     }
 }
+
+#[cfg(test)]
+mod tests;

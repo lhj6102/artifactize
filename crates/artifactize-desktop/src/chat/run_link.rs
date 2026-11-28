@@ -142,6 +142,8 @@ mod tests {
         let tool = Block::Tool {
             call_id: None,
             name: "artifactize__verify".into(),
+            plugin_name: Some("artifactize".into()),
+            tool_name: Some("verify".into()),
             title: None,
             arguments: "{}".into(),
             result: Some(ToolResult {

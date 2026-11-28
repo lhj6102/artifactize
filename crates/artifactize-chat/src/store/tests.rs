@@ -9,12 +9,11 @@ async fn cancelled_await_keeps_owner_until_queued_sqlite_write_finishes() {
     std::fs::create_dir(&workspace).unwrap();
     let state = root.path().join("chat");
     let owner = Owner::take(&state).unwrap();
-    let receipts = Receipts::open(&owner, &workspace).await.unwrap();
+    let receipts = Receipts::new(owner.clone());
     let (started, writing) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     let rpc = tokio::spawn(async move {
         receipts
-            .connection
             .call(move |db| {
                 let write = db.transaction()?;
                 started.send(()).unwrap();
