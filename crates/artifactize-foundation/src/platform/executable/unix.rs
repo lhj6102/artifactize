@@ -4,7 +4,7 @@ use super::super::private::private_tempdir_in;
 use super::{Launch, Lease, Prepared};
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Seek, SeekFrom},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::Stdio,
@@ -57,14 +57,8 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
 /// The child's working directory is bound directly to the already-verified directory descriptor
 /// `verified_cwd` via POSIX async-signal-safe `fchdir` in `pre_exec` (never re-resolving the
 /// working directory pathname).
-/// On Linux, the bytes are streamed from `verified_file` into a sealed, immutable `memfd`
-/// (`MFD_CLOEXEC | MFD_ALLOW_SEALING` + `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`)
-/// while recomputing and checking `expected_sha256`, then executed directly via
-/// `/proc/self/fd/<memfd>` with `arg0` set to `path` (clearing `FD_CLOEXEC` in `pre_exec` only
-/// for `#!` scripts so the interpreter reads the exact sealed inode).
-/// On non-Linux Unix platforms (such as macOS), the verified bytes are streamed into a private
-/// `0700` directory as a read/execute-only (`0500`) file while checking `expected_sha256`,
-/// executed with `arg0` set to `path`, and kept alive on the returned `Child` until drop.
+/// Linux executes an immutable memfd through its descriptor. Other Unix hosts execute a
+/// private staged image under the user's protected home directory.
 pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     let Launch {
         path,
@@ -76,7 +70,6 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         environment,
     } = launch;
     let _ = cwd;
-    use sha2::{Digest, Sha256};
 
     let cwd_fd = verified_cwd.as_raw_fd();
 
@@ -103,37 +96,7 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         let mut memfd = unsafe { File::from_raw_fd(memfd_raw) };
 
         verified_file.seek(SeekFrom::Start(0))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; super::COPY_BUFFER];
-        let mut first_two = [0u8; 2];
-        let mut first_len = 0usize;
-        loop {
-            let count = verified_file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            if first_len < 2 {
-                let take = (2 - first_len).min(count);
-                first_two[first_len..first_len + take].copy_from_slice(&buffer[..take]);
-                first_len += take;
-            }
-            hasher.update(&buffer[..count]);
-            memfd.write_all(&buffer[..count])?;
-        }
-        memfd.flush()?;
-        memfd.seek(SeekFrom::Start(0))?;
-
-        let digest = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if digest != expected_sha256 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "verified executable changed before exec",
-            ));
-        }
+        io::copy(&mut verified_file, &mut memfd)?;
 
         // Permanently seal the memfd against any write, shrink, grow, or further seal changes so
         // the exact hashed bytes cannot be mutated in-place before or during `execve`.
@@ -144,7 +107,12 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
             return Err(io::Error::last_os_error());
         }
 
-        let is_script = first_len == 2 && first_two == *b"#!";
+        // Verify the actual image after sealing, including anything written to the memfd
+        // by another process that had access to it before the seals took effect.
+        verify_image(&mut memfd, expected_sha256)?;
+        use std::os::unix::fs::FileExt;
+        let mut magic = [0; 2];
+        let is_script = memfd.read_at(&mut magic, 0)? == magic.len() && magic == *b"#!";
         let raw_fd = memfd.as_raw_fd();
         let mut cmd = std::process::Command::new(format!("/proc/self/fd/{raw_fd}"));
         cmd.arg0(path);
@@ -171,7 +139,7 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     ) = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let staged_dir = private_tempdir_in("artifactize-verified-", &std::env::temp_dir())?;
+        let staged_dir = private_tempdir_in("artifactize-verified-", &staging_parent()?)?;
         let staged_path = staged_dir.path().join("exec");
         let mut staged = std::fs::OpenOptions::new()
             .write(true)
@@ -179,30 +147,13 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
             .mode(0o700)
             .open(&staged_path)?;
         verified_file.seek(SeekFrom::Start(0))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; super::COPY_BUFFER];
-        loop {
-            let count = verified_file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-            staged.write_all(&buffer[..count])?;
-        }
-        staged.flush()?;
+        io::copy(&mut verified_file, &mut staged)?;
         staged.set_permissions(std::fs::Permissions::from_mode(0o500))?;
         drop(staged);
-        let digest = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if digest != expected_sha256 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "verified executable changed before exec",
-            ));
-        }
+        verify_image(
+            &mut open_verified_executable(&staged_path)?,
+            expected_sha256,
+        )?;
         let mut cmd = std::process::Command::new(&staged_path);
         cmd.arg0(path);
         // SAFETY: `fchdir` is POSIX async-signal-safe; `verified_cwd` stays open in the parent
@@ -239,3 +190,48 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
             .collect(),
     })
 }
+
+fn verify_image(image: &mut File, expected: &str) -> io::Result<()> {
+    if super::hash(image)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "verified executable changed before exec",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn staging_parent() -> io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    // A writable ancestor could let a different user replace a whole staging subtree.
+    // Canonicalize first, then walk from the filesystem root without following links.
+    let home = std::env::home_dir()
+        .ok_or(io::ErrorKind::NotFound)?
+        .canonicalize()?;
+    let components = home.ancestors().collect::<Vec<_>>();
+    // SAFETY: geteuid has no preconditions and does not mutate process identity.
+    let user = unsafe { libc::geteuid() };
+    // No group/other write bit; the superuser (including system-owned roots) is trusted.
+    const SHARED_WRITE: u32 = 0o022;
+    const ROOT_USER: u32 = 0;
+    for path in components.into_iter().rev() {
+        let directory = open_verified_directory(path)?;
+        let metadata = directory.metadata()?;
+        if (metadata.uid() != user && (metadata.uid() != ROOT_USER || path == home))
+            || metadata.mode() & SHARED_WRITE != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "executable staging requires protected home directory ancestors",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        macos::reject_writable_acl(&directory)?;
+    }
+    Ok(home)
+}
+
+#[cfg(target_os = "macos")]
+mod macos;

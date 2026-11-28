@@ -54,7 +54,7 @@ impl Api {
             Ok(())
         } else {
             Err(format!(
-                "Unsupported reasoning {reasoning:?} for {self:?}; effort is never remapped."
+                "Unsupported reasoning effort for {self:?}; effort is never remapped."
             ))
         }
     }

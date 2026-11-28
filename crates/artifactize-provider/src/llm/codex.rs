@@ -83,8 +83,8 @@ pub struct Codex {
     base: reqwest::Url,
     location: Result<crate::auth::Location, String>,
     http: reqwest::Client,
-    /// Every access token a turn of this client sent: a provider error may echo any of them.
-    sent: std::sync::Mutex<Vec<String>>,
+    /// Keep used and rotated credentials protected even after a later rotation removes them.
+    known: std::sync::Mutex<crate::secret::Inventory>,
 }
 
 impl Codex {
@@ -98,23 +98,29 @@ impl Codex {
             base,
             location,
             http: super::http_client()?,
-            sent: std::sync::Mutex::new(Vec::new()),
+            known: std::sync::Mutex::default(),
         })
     }
 
-    /// The access tokens this client's turns sent.
-    pub(super) fn sent(&self) -> Vec<String> {
-        self.sent.lock().expect("sent tokens lock").clone()
+    pub(super) fn known(&self) -> crate::secret::Inventory {
+        self.known.lock().expect("known credentials lock").clone()
     }
 
     /// The Responses model for one turn, with credentials read (and refreshed) now.
     /// Callers must never print or log the token it carries.
     pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
-        let token = auth::access_token(self.location.as_ref().map_err(String::as_str)).await?;
+        let location = self.location.as_ref().map_err(String::as_str);
+        let before = crate::secret::Inventory::new(auth::secret_values(location.ok()));
+        self.known
+            .lock()
+            .expect("known credentials lock")
+            .merge(before);
+        let token = auth::access_token(location).await?;
         {
-            let mut sent = self.sent.lock().expect("sent tokens lock");
-            if !sent.contains(&token.access_token) {
-                sent.push(token.access_token.clone());
+            let mut known = self.known.lock().expect("known credentials lock");
+            known.include(token.access_token.clone());
+            if let Some(refresh) = token.refresh_token {
+                known.include(refresh);
             }
         }
         let mut dialect = chatgpt::DIALECT;
@@ -259,6 +265,9 @@ pub(super) async fn models(
         .await
         .map_err(|error| error.message)?;
     managed.include(token.access_token.clone());
+    if let Some(refresh) = token.refresh_token {
+        managed.include(refresh);
+    }
     let base = base.as_str().trim_end_matches('/');
     let response = super::http_client()?
         .get(format!("{base}/models?client_version={CLIENT_VERSION}"))

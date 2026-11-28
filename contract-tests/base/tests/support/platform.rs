@@ -114,28 +114,41 @@ pub fn directory_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
     alias.to_owned()
 }
 
-// Windows symlink creation can require elevation. Native verbatim spelling needs no privilege.
+// Native symlinks exercise alias normalization on Unix.
+#[cfg(unix)]
+pub use directory_alias as native_alias;
+
+// A Windows junction requires no symlink privilege and can spell a path outside a workspace
+// that actually enters it. Both names come from the owned test fixture.
 #[cfg(windows)]
-pub fn directory_alias(path: &Path, _: &Path) -> std::path::PathBuf {
-    fs::canonicalize(path).unwrap()
+pub fn directory_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([alias, path])
+        .output()
+        .expect("create the Windows junction fixture");
+    assert!(output.status.success(), "mklink: {output:?}");
+    alias.to_owned()
 }
 
-/// Provider model discovery must leave these fixture commands untouched.
-#[cfg(unix)] // Unix invokes a shebang, not `.cmd`.
-pub fn agent_shims(directory: &Path, names: &[&str]) {
-    for name in names {
-        let path = directory.join(name);
-        fs::write(&path, "#!/bin/sh\n: > \"${0%/*}/agent-invoked\"\n").unwrap();
-        executable(&path);
+// Windows' ordinary and verbatim spellings name the same existing directory.
+#[cfg(windows)]
+pub fn native_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
+    let verbatim = fs::canonicalize(path).unwrap();
+    if verbatim.as_os_str() != path.as_os_str() {
+        verbatim
+    } else {
+        directory_alias(path, alias)
     }
 }
 
-/// Provider model discovery must leave these fixture commands untouched.
-#[cfg(windows)] // A batch command on PATH avoids relying on installed agent executables.
+/// Install actual copies of a test-owned executable, including explicit executable names
+/// on Windows. A provider that launches one leaves a marker next to it.
 pub fn agent_shims(directory: &Path, names: &[&str]) {
     for name in names {
-        let path = directory.join(name).with_extension("cmd");
-        fs::write(path, "@type nul > \"%~dp0agent-invoked\"\r\n").unwrap();
+        let path = directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        fs::copy(env!("CARGO_BIN_EXE_base-fixture-agent"), &path).unwrap();
+        executable(&path);
     }
 }
 

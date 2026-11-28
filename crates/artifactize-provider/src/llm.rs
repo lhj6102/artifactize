@@ -67,6 +67,19 @@ const ANTHROPIC_OUTPUT_TOKENS: u64 = 16_384;
 pub struct Client {
     transport: Transport,
     managed: Inventory,
+    sources: Sources,
+}
+
+#[derive(Default)]
+struct Sources {
+    providers: Option<Location>,
+    codex: Option<Location>,
+}
+
+impl Sources {
+    fn inventory(&self) -> Inventory {
+        Inventory::read(self.providers.as_ref(), self.codex.as_ref())
+    }
 }
 
 enum Transport {
@@ -83,7 +96,7 @@ pub struct HttpRoute {
     api: Api,
     base: url::Url,
     key: Option<ApiKey>,
-    managed: Inventory,
+    location: Option<Location>,
 }
 
 impl HttpRoute {
@@ -98,7 +111,6 @@ impl HttpRoute {
         location: Result<&Location, &str>,
         purpose: &str,
     ) -> Result<Option<Self>, Failure> {
-        let managed = Inventory::read(location.ok(), None);
         let provider = match backend {
             DirectBackend::Builtin { provider } => *provider,
             DirectBackend::Custom { name } => {
@@ -109,7 +121,7 @@ impl HttpRoute {
                             api: api.into(),
                             base: url.into_url(),
                             key,
-                            managed,
+                            location: location.ok().cloned(),
                         }));
                     }
                     None => return Ok(None),
@@ -129,7 +141,7 @@ impl HttpRoute {
             api: provider.into(),
             base: base_url(provider)?,
             key,
-            managed,
+            location: location.ok().cloned(),
         }))
     }
 }
@@ -220,14 +232,16 @@ impl Client {
             api,
             base,
             key,
-            mut managed,
+            location,
         }: HttpRoute,
         model: &ModelId,
         codex_location: Result<Location, String>,
     ) -> Result<Self, Failure> {
-        managed.merge(Inventory::new(crate::auth::codex::secret_values(
-            codex_location.as_ref().ok(),
-        )));
+        let sources = Sources {
+            providers: location,
+            codex: codex_location.as_ref().ok().cloned(),
+        };
+        let mut managed = sources.inventory();
         if api == Api::Codex {
             return Ok(Self {
                 transport: Transport::Codex(Box::new(codex::Codex::new(
@@ -236,6 +250,7 @@ impl Client {
                     codex_location,
                 )?)),
                 managed,
+                sources,
             });
         }
         let base = adapter_base(&base);
@@ -265,7 +280,11 @@ impl Client {
             )),
             Api::Codex => unreachable!("handled above"),
         };
-        Ok(Self { transport, managed })
+        Ok(Self {
+            transport,
+            managed,
+            sources,
+        })
     }
 
     /// An OpenAI Responses model already configured by its caller (also used by fixtures).
@@ -277,6 +296,7 @@ impl Client {
         Self {
             transport: Transport::Openai(model),
             managed: Inventory::new([key]),
+            sources: Sources::default(),
         }
     }
 
@@ -286,6 +306,7 @@ impl Client {
         Self {
             transport: Transport::Anthropic(model),
             managed: Inventory::new([key]),
+            sources: Sources::default(),
         }
     }
 
@@ -421,13 +442,17 @@ impl Client {
     }
 
     fn inventory(&self) -> Inventory {
-        let mut inventory = self.managed.clone();
+        let mut inventory = self.sources.inventory();
+        inventory.merge(self.managed.clone());
         if let Transport::Codex(client) = &self.transport {
-            for secret in client.sent() {
-                inventory.include(secret);
-            }
+            inventory.merge(client.known());
         }
         inventory
+    }
+
+    fn scrub_failure(&self, mut failure: Failure) -> Failure {
+        failure.message = self.inventory().scrub(&failure.message);
+        failure
     }
 
     /// The error code of a provider failure, from its status, codes and message. Its message

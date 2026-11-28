@@ -124,6 +124,17 @@ impl<'a> Driver<'a> {
         tools: Tools,
         handler: &mut impl Handler,
     ) -> Result<Answer, Failure> {
+        self.run_turn(request, tools, handler)
+            .await
+            .map_err(|failure| self.client.scrub_failure(failure))
+    }
+
+    async fn run_turn(
+        &mut self,
+        request: &mut CompletionRequest,
+        tools: Tools,
+        handler: &mut impl Handler,
+    ) -> Result<Answer, Failure> {
         loop {
             let response = self.next(request, handler).await?;
             let calls = response
@@ -215,7 +226,16 @@ impl<'a> Driver<'a> {
                     content,
                     failed: is_error,
                 }) => {
-                    let result = call.result(content);
+                    let mut result = call.result(content);
+                    let inventory = self.client.inventory();
+                    let sanitized = scrub_result(&inventory, &mut result);
+                    if sanitized.is_err() {
+                        stopped = Some(Failure::new(
+                            Code::Configuration,
+                            "Cannot sanitize a tool result.",
+                        ));
+                        break;
+                    }
                     handler.event(Event::Tool {
                         turn,
                         result: &result,
@@ -235,8 +255,12 @@ impl<'a> Driver<'a> {
                 break;
             }
         }
-        let message = Message::tool_results(results);
+        let mut message = Message::tool_results(results);
         if !failed.is_empty() {
+            self.client
+                .inventory()
+                .scrub_typed(&mut message)
+                .map_err(|_| Failure::new(Code::Configuration, "Cannot sanitize tool results."))?;
             handler.event(Event::ToolBatch {
                 turn,
                 results: &message,
@@ -278,28 +302,34 @@ impl<'a> Driver<'a> {
             ));
         }
         let name = call.function.name.as_str();
-        if !request.tools.iter().any(|tool| tool.name == name) {
-            return Ok(Outcome {
+        if request.tools.iter().any(|tool| tool.name == name) {
+            let mut checked = call.clone();
+            if self
+                .client
+                .inventory()
+                .scrub_typed(&mut checked)
+                .unwrap_or(true)
+            {
+                return Err(Failure::new(
+                    Code::ProviderError,
+                    "Provider supplied a tool call containing a protected credential.",
+                ));
+            }
+            handler
+                .invoke(
+                    call,
+                    ToolContext {
+                        deadline: self.options.deadline,
+                        cancellation: self.options.cancellation,
+                    },
+                )
+                .await
+        } else {
+            Ok(Outcome {
                 content: vec![ToolResultContent::text(handler.unavailable(name))],
                 failed: true,
-            });
+            })
         }
-        let mut outcome = handler
-            .invoke(
-                call,
-                ToolContext {
-                    deadline: self.options.deadline,
-                    cancellation: self.options.cancellation,
-                },
-            )
-            .await?;
-        let inventory = self.client.inventory();
-        for content in &mut outcome.content {
-            inventory
-                .scrub_typed(content)
-                .map_err(|_| Failure::new(Code::Configuration, "Cannot sanitize a tool result."))?;
-        }
-        Ok(outcome)
     }
 
     fn check_deadline(&self) -> Result<(), Failure> {
@@ -311,6 +341,23 @@ impl<'a> Driver<'a> {
         }
         Ok(())
     }
+}
+
+fn scrub_result(
+    inventory: &crate::secret::Inventory,
+    result: &mut ToolResult,
+) -> Result<bool, serde_json::Error> {
+    inventory.scrub_joined(
+        &mut result
+            .content
+            .iter_mut()
+            .filter_map(|item| match item {
+                ToolResultContent::Text(text) => Some(&mut text.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    );
+    inventory.scrub_typed(result)
 }
 
 pub fn text(response: &CompletionResponse) -> String {

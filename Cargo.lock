@@ -854,6 +854,8 @@ version = "0.0.0-dev"
 dependencies = [
  "artifactize-foundation",
  "artifactize-provider",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

@@ -66,3 +66,15 @@ fn scrub_json_redacts_all_nested_values_and_object_keys() {
     );
     assert!(!inventory.scrub_json(&mut payload));
 }
+
+#[test]
+fn inventory_never_echoes_the_marker_or_debug_escaped_values() {
+    let key = r#"fixture-quote"-slash\-key"#;
+    let inventory = Inventory::new([key.to_owned(), REDACTED.to_owned()]);
+    let escaped = format!("{key:?}");
+    let escaped = escaped.trim_matches('"');
+    let text = format!("prefix {escaped} and {REDACTED} end");
+    let clean = inventory.scrub(&text);
+    assert!(!clean.contains(key) && !clean.contains(escaped) && !clean.contains(REDACTED));
+    assert!(clean.starts_with("prefix ") && clean.ends_with(" end"));
+}

@@ -54,8 +54,6 @@ fn readable(path: &Path) -> Option<String> {
 fn readable(path: &Path) -> Option<String> {
     use std::path::{Component, Prefix};
 
-    let plain = super::windows::plain(path);
-    let path = plain.as_deref().unwrap_or(path);
     let text = path.to_str()?;
     let verbatim = matches!(path.components().next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..)));

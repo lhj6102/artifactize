@@ -40,6 +40,7 @@ fn child_root() -> Option<PathBuf> {
 fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     let thread = std::thread::current();
     let test = thread.name().expect("libtest named this test thread");
+    let shims = trap_agent_commands(root);
     let unexpected_proxy = Endpoint::new([]);
     let mut command = Command::new(env::current_exe().unwrap());
     // Never read the developer's credentials, auth imports or proxy configuration. If a
@@ -48,7 +49,8 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
         .env_clear()
         .args(["--exact", test])
         .current_dir(root)
-        .env(CHILD_ROOT, root);
+        .env(CHILD_ROOT, root)
+        .env("PATH", &shims);
     for variable in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         command.env(variable, unexpected_proxy.root());
     }
@@ -63,10 +65,14 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
         stdout.contains(&format!("test {test} ... ok")),
         "{stdout}\n{stderr}"
     );
-    assert!(
-        unexpected_proxy.finish().is_empty(),
-        "provider attempted to leave loopback"
-    );
+    // PRV-NO-PROCESS: this is a real executable with every agent's native name.
+    assert!(!shims.join("agent-invoked").try_exists().unwrap());
+    // The proxy keeps the fixture offline; only credential disclosure violates the contract.
+    assert!(unexpected_proxy.finish().iter().all(|request| {
+        [OPENAI_KEY, ANTHROPIC_KEY, ACCESS_TOKEN, REFRESH_TOKEN]
+            .iter()
+            .all(|secret| !request.contains(secret))
+    }));
 }
 
 fn builtin(provider: HttpProvider, location: &Location) -> HttpRoute {
@@ -81,7 +87,7 @@ fn builtin(provider: HttpProvider, location: &Location) -> HttpRoute {
 
 fn trap_agent_commands(root: &Path) -> PathBuf {
     let shims = root.join("agent commands");
-    fs::create_dir(&shims).unwrap();
+    fs::create_dir_all(&shims).unwrap();
     platform::agent_shims(&shims, &["claude", "codex", "gemini", "opencode", "pi"]);
     shims
 }
@@ -140,7 +146,6 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
     }
 
     let root = temp_in(&env::temp_dir());
-    let shims = trap_agent_commands(root.path());
     fs::write(root.path().join("workspace.artf"), b"not a provider config").unwrap();
     let anthropic = Endpoint::new([Reply::json(
         r#"{"data":[{"id":"second-provider-model","display_name":"Other model"}],"has_more":false}"#,
@@ -153,7 +158,6 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
     ]);
     in_isolation(root.path(), |command| {
         command
-            .env("PATH", &shims)
             .env(
                 base_url_variable(HttpProvider::Openai),
                 format!("{}/v1", openai.root()),
@@ -164,7 +168,6 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
                 ANTHROPIC_KEY,
             );
     });
-    assert!(!shims.join("agent-invoked").try_exists().unwrap());
 
     let outbound = openai.finish();
     let [catalog, redirected] = outbound.as_slice() else {
@@ -189,87 +192,99 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
 
 #[test]
 fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens() {
+    const PHASE: &str = "BASE_CONTRACT_OAUTH_PHASE";
     if let Some(root) = child_root() {
         let location = location(&root);
-        assert!(matches!(
-            codex::status(Ok(&location)).unwrap(),
-            Status::Absent
-        ));
-        run(async {
-            codex::login_with(
-                &location,
-                None,
-                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                CallbackPort::Ephemeral,
-                |prompt| submit_oauth_callback(&prompt.url),
-            )
-            .await
-            .unwrap();
-            let reopened = Location::beside(&root.join("profile")).unwrap();
-            assert!(matches!(
-                codex::status(Ok(&reopened)).unwrap(),
-                Status::Stored {
-                    expiry: StoredExpiry::Usable { .. }
-                }
-            ));
-            let route = builtin(HttpProvider::Codex, &reopened);
-            let models = models::list(&route, Ok(&reopened)).await.unwrap();
-            let [model] = models.as_slice() else {
-                panic!("unexpected Codex catalog: {models:?}")
-            };
-            assert_eq!(model.slug.as_str(), "fixture-codex-model");
-
-            let text = format!("start {ACCESS_TOKEN} + {REFRESH_TOKEN} then {ACCESS_TOKEN} end");
-            let cleaned = Inventory::read(None, Some(&reopened)).scrub(&text);
-            assert!(cleaned.starts_with("start ") && cleaned.ends_with(" end"));
-            assert!(!cleaned.contains(ACCESS_TOKEN) && !cleaned.contains(REFRESH_TOKEN));
-
-            assert!(codex::logout(Ok(&reopened)).await.unwrap());
-            assert!(matches!(
-                codex::status(Ok(&reopened)).unwrap(),
+        match env::var(PHASE).unwrap().as_str() {
+            "save" => run(async {
+                assert!(matches!(
+                    codex::status(Ok(&location)).unwrap(),
+                    Status::Absent
+                ));
+                codex::login_with(
+                    &location,
+                    None,
+                    None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                    CallbackPort::Ephemeral,
+                    |prompt| submit_oauth_callback(&prompt.url),
+                )
+                .await
+                .unwrap();
+            }),
+            "use" => {
+                assert!(matches!(
+                    codex::status(Ok(&location)).unwrap(),
+                    Status::Stored {
+                        expiry: StoredExpiry::Usable { .. }
+                    }
+                ));
+                run(async {
+                    let route = builtin(HttpProvider::Codex, &location);
+                    let models = models::list(&route, Ok(&location)).await.unwrap();
+                    assert!(
+                        models
+                            .iter()
+                            .any(|model| model.slug.as_str() == "fixture-codex-model")
+                    );
+                    let text =
+                        format!("start {ACCESS_TOKEN} + {REFRESH_TOKEN} then {ACCESS_TOKEN} end");
+                    let cleaned = Inventory::read(None, Some(&location)).scrub(&text);
+                    assert!(cleaned.starts_with("start ") && cleaned.ends_with(" end"));
+                    assert!(!cleaned.contains(ACCESS_TOKEN) && !cleaned.contains(REFRESH_TOKEN));
+                    codex::logout(Ok(&location)).await.unwrap();
+                });
+            }
+            "removed" => assert!(matches!(
+                codex::status(Ok(&location)).unwrap(),
                 Status::Absent
-            ));
-        });
+            )),
+            _ => panic!("unknown fixture phase"),
+        }
         return;
     }
 
     let root = temp_in(&env::temp_dir());
-    let shims = trap_agent_commands(root.path());
+    let unrelated = Endpoint::new([]);
     let auth = Endpoint::new([
         // A fresh one-hour token keeps this login test off the expiry/refresh boundary.
         Reply::json(format!(
             r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
         )),
-        Reply::json("{}"),
+        // Revocation is optional: if attempted, a 307 must not forward credentials.
+        Reply::redirect(format!("{}/unrelated-origin", unrelated.root())),
     ]);
     let catalog = Endpoint::new([Reply::json(
         r#"{"models":[{"slug":"fixture-codex-model","display_name":"Fixture Codex","visibility":"list"}]}"#,
     )]);
-    in_isolation(root.path(), |command| {
-        command
-            .env("PATH", &shims)
-            .env(AUTH_URL_VARIABLE, auth.root())
-            .env(base_url_variable(HttpProvider::Codex), catalog.root());
-    });
-    assert!(!shims.join("agent-invoked").try_exists().unwrap());
+    for phase in ["save", "use", "removed"] {
+        in_isolation(root.path(), |command| {
+            command
+                .env(PHASE, phase)
+                .env(AUTH_URL_VARIABLE, auth.root())
+                .env(base_url_variable(HttpProvider::Codex), catalog.root());
+        });
+    }
     let outbound = auth.finish();
-    let [exchange, revoke] = outbound.as_slice() else {
-        panic!("unexpected authentication requests: {outbound:?}")
-    };
-    assert_eq!(exchange.line, "POST /oauth/token HTTP/1.1");
+    let exchange = outbound
+        .iter()
+        .find(|request| request.line == "POST /oauth/token HTTP/1.1")
+        .expect("authorization code exchange");
     assert!(
         exchange
             .body
             .split('&')
             .any(|pair| pair == format!("code={OAUTH_CODE}"))
     );
-    assert_eq!(revoke.line, "POST /oauth/revoke HTTP/1.1");
-    assert!(revoke.body.contains(REFRESH_TOKEN));
     assert!(
         outbound
             .iter()
             .all(|request| !request.contains(ACCESS_TOKEN))
     );
+    assert!(unrelated.finish().iter().all(|request| {
+        ![ACCESS_TOKEN, REFRESH_TOKEN, OAUTH_CODE]
+            .iter()
+            .any(|value| request.contains(value))
+    }));
     let outbound = catalog.finish();
     let [listing] = outbound.as_slice() else {
         panic!("unexpected model catalog requests: {outbound:?}")
@@ -283,12 +298,191 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
 }
 
 fn submit_oauth_callback(prompt: &str) {
-    let oauth = env::var(AUTH_URL_VARIABLE).unwrap();
-    assert!(prompt.starts_with(&format!("{oauth}/oauth/authorize?")));
-    let prompt_url = codex::auth_root().unwrap().join(prompt).unwrap();
+    let oauth = url::Url::parse(&env::var(AUTH_URL_VARIABLE).unwrap()).unwrap();
+    let prompt_url = url::Url::parse(prompt).unwrap();
+    assert_eq!(prompt_url.origin(), oauth.origin());
+    assert_eq!(prompt_url.path(), "/oauth/authorize");
     let query: std::collections::BTreeMap<_, _> = prompt_url.query_pairs().collect();
     let callback = prompt_url.join(&query["redirect_uri"]).unwrap();
     let port = callback.port().unwrap();
     let mut browser = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     write!(browser, "GET {}?code={OAUTH_CODE}&state={} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n", callback.path(), query["state"]).unwrap();
+}
+
+#[test]
+fn prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart() {
+    const PHASE: &str = "BASE_CONTRACT_API_KEY_PHASE";
+    if let Some(root) = child_root() {
+        let location = location(&root);
+        run(async {
+            match env::var(PHASE).unwrap().as_str() {
+                "save" => providers::save_key(
+                    &location,
+                    HttpProvider::Openai,
+                    OPENAI_KEY.parse().unwrap(),
+                )
+                .await
+                .unwrap(),
+                "use" => {
+                    let route = builtin(HttpProvider::Openai, &location);
+                    let catalog = models::list(&route, Ok(&location)).await.unwrap();
+                    assert!(
+                        catalog
+                            .iter()
+                            .any(|model| model.slug.as_str() == "persisted-model")
+                    );
+                    providers::remove_key(&location, HttpProvider::Openai)
+                        .await
+                        .unwrap();
+                }
+                "removed" => assert!(
+                    providers::list(&location)
+                        .unwrap()
+                        .keys
+                        .iter()
+                        .any(|key| key.provider() == HttpProvider::Openai
+                            && key.source() == KeySource::Absent)
+                ),
+                _ => panic!("unknown fixture phase"),
+            }
+        });
+        return;
+    }
+    let root = temp_in(&env::temp_dir());
+    let catalog = Endpoint::new([Reply::json(r#"{"data":[{"id":"persisted-model"}]}"#)]);
+    for phase in ["save", "use", "removed"] {
+        in_isolation(root.path(), |command| {
+            command
+                .env(PHASE, phase)
+                .env(base_url_variable(HttpProvider::Openai), catalog.root());
+        });
+    }
+    assert!(
+        catalog
+            .finish()
+            .iter()
+            .any(|request| request.header("authorization")
+                == Some(format!("Bearer {OPENAI_KEY}").as_str()))
+    );
+}
+
+#[test]
+fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin() {
+    if let Some(root) = child_root() {
+        run(async {
+            let _ = codex::login_with(
+                &location(&root),
+                None,
+                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                CallbackPort::Ephemeral,
+                |prompt| submit_oauth_callback(&prompt.url),
+            )
+            .await;
+        });
+        return;
+    }
+    let root = temp_in(&env::temp_dir());
+    let unrelated = Endpoint::new([]);
+    let auth = Endpoint::new([Reply::redirect(format!(
+        "{}/unrelated-origin",
+        unrelated.root()
+    ))]);
+    in_isolation(root.path(), |command| {
+        command.env(AUTH_URL_VARIABLE, auth.root());
+    });
+    assert!(auth.finish().iter().any(
+        |request| request.line == "POST /oauth/token HTTP/1.1" && request.contains(OAUTH_CODE)
+    ));
+    assert!(
+        unrelated
+            .finish()
+            .iter()
+            .all(|request| !request.contains(OAUTH_CODE))
+    );
+}
+
+#[test]
+fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation() {
+    const ROTATED: &str = "fixture-rotated-refresh-token-17f";
+    const MODEL: &str = "fixture-codex-model";
+    if let Some(root) = child_root() {
+        run(async {
+            use artifactize_provider::llm::{Client, Turn, driver};
+
+            let location = location(&root);
+            codex::login_with(
+                &location,
+                None,
+                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                CallbackPort::Ephemeral,
+                |prompt| submit_oauth_callback(&prompt.url),
+            )
+            .await
+            .unwrap();
+            let model = MODEL.parse().unwrap();
+            let client = Client::at(
+                builtin(HttpProvider::Codex, &location),
+                &model,
+                Ok(location),
+            )
+            .unwrap();
+            let mut deliveries = String::new();
+            let answer = client
+                .turn_observed(
+                    &driver::CompletionRequest::new("fixture question"),
+                    Turn {
+                        number: 1,
+                        model: &model,
+                        deadline: (std::time::Instant::now() + std::time::Duration::from_secs(10))
+                            .into(),
+                        cancellation: &Default::default(),
+                        max_tokens: None,
+                        tokens_used: &mut 0,
+                    },
+                    &mut Vec::new(),
+                    &mut |event| deliveries.push_str(&event.text),
+                )
+                .await
+                .unwrap();
+            let text = driver::text(&answer);
+            assert!(text.starts_with("before ") && text.ends_with(" after"));
+            assert!(!text.contains(ROTATED) && !deliveries.contains(ROTATED));
+        });
+        return;
+    }
+    let root = temp_in(&env::temp_dir());
+    let auth = Endpoint::new([
+        // Always due for refresh: this grant is shorter than the provider's refresh margin.
+        Reply::json(format!(
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":1}}"#
+        )),
+        Reply::json(format!(
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#
+        )),
+    ]);
+    let answer = serde_json::json!({
+        "type":"response.completed", "sequence_number":0, "response":{
+            "id":"resp_fixture", "object":"response", "created_at":1, "model":MODEL, "status":"completed",
+            "output":[{"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":format!("before {ROTATED} after"),"annotations":[]}] }],
+        },
+    });
+    let model = Endpoint::new([Reply::sse(format!("data: {answer}\n\n"))]);
+    in_isolation(root.path(), |command| {
+        command
+            .env(AUTH_URL_VARIABLE, auth.root())
+            .env(base_url_variable(HttpProvider::Codex), model.root());
+    });
+    assert!(
+        auth.finish()
+            .iter()
+            .any(|request| request.body.contains("grant_type=refresh_token")
+                && request.contains(REFRESH_TOKEN))
+    );
+    assert!(
+        model
+            .finish()
+            .iter()
+            .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(ROTATED))
+    );
 }

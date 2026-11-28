@@ -100,3 +100,37 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     drop(lease);
     std::fs::remove_file(&path).unwrap();
 }
+
+// Windows may append .exe to a supplied application path. The verified native image
+// must still run under an extensionless name rather than opening its .exe neighbor.
+#[cfg(windows)]
+#[tokio::test]
+async fn extensionless_launch_uses_only_the_verified_image() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = canonicalize(work.path()).unwrap();
+    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
+    let path = cwd.join("verified");
+    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+    std::fs::write(path.with_extension("exe"), b"not the program").unwrap();
+    let mut file = open_verified_executable(&path).unwrap();
+    let digest = hash(&mut file).unwrap();
+    let (child, _stage) = Launch {
+        path: &path,
+        file,
+        sha256: &digest,
+        cwd: &cwd,
+        directory: open_verified_directory(&cwd).unwrap(),
+        args: &[
+            "--exact".into(),
+            "platform::executable::tests::payload".into(),
+            "--nocapture".into(),
+        ],
+        environment: &BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]),
+    }
+    .spawn_with(async |mut command| command.spawn())
+    .await
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+}

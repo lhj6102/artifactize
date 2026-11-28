@@ -100,7 +100,8 @@ struct Buffer {
     scrubbers: BTreeMap<(DeliveryKind, Block), StreamRedactor>,
     pending: BTreeMap<(DeliveryKind, Block), Pending>,
     summaries: BTreeMap<Block, Summary>,
-    ended: BTreeSet<(DeliveryKind, usize)>,
+    ended_summaries: BTreeSet<usize>,
+    live_text: Option<Block>,
     dropped: bool,
     ordinal: usize,
 }
@@ -108,7 +109,7 @@ struct Buffer {
 pub struct Sink(Arc<Mutex<Buffer>>);
 tokio::task_local! { static ACTIVE: Sink; }
 pub(super) fn register(inventory: Inventory) {
-    let _ = ACTIVE.try_with(|sink| sink.0.lock().unwrap().inventory = inventory);
+    let _ = ACTIVE.try_with(|sink| sink.0.lock().unwrap().inventory.merge(inventory));
 }
 
 impl Sink {
@@ -127,28 +128,15 @@ impl Sink {
             return;
         }
         let mut buffer = self.0.lock().unwrap();
-        let scrubbed;
-        let text = if buffer.inventory.is_empty() {
-            text
-        } else {
-            let key = (kind, block.clone());
-            if !buffer.scrubbers.contains_key(&key) {
-                if buffer.scrubbers.len() >= SUMMARY_PARTS {
-                    return;
-                }
-                let scrubber = buffer.inventory.stream();
-                buffer.scrubbers.insert(key.clone(), scrubber);
-            }
-            scrubbed = buffer
-                .scrubbers
-                .get_mut(&key)
-                .expect("registered stream")
-                .push(text);
-            if scrubbed.is_empty() {
-                return;
-            }
-            &scrubbed
-        };
+        // The first answer block can stream as usual. Other blocks wait for the
+        // joined final scrub: emitting the head of a new block independently could
+        // disclose the continuation of a credential started in a previous block.
+        if kind == DeliveryKind::Text
+            && !buffer.inventory.is_empty()
+            && buffer.live_text.get_or_insert_with(|| block.clone()) != &block
+        {
+            return;
+        }
         if buffer
             .pending
             .values()
@@ -177,8 +165,6 @@ impl Sink {
     }
     fn complete(&self, kind: DeliveryKind, block: Block, text: String) {
         let mut buffer = self.0.lock().unwrap();
-        buffer.scrubbers.remove(&(kind, block.clone()));
-        let text = buffer.inventory.scrub(&text);
         let order = buffer
             .pending
             .get(&(kind, block.clone()))
@@ -212,18 +198,80 @@ impl Sink {
         self.complete(kind, block, text);
     }
     pub fn take(&self, turn: usize, attempt: usize) -> Vec<Delivery> {
-        let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
-        let mut pending = pending.into_iter().collect::<Vec<_>>();
-        pending.sort_by_key(|(_, entry)| entry.order);
-        pending
+        self.take_using(turn, attempt, Inventory::default)
+    }
+
+    pub(super) fn take_using(
+        &self,
+        turn: usize,
+        attempt: usize,
+        current: impl FnOnce() -> Inventory,
+    ) -> Vec<Delivery> {
+        let mut buffer = self.0.lock().unwrap();
+        if buffer.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut inventory = buffer.inventory.clone();
+        inventory.merge(current());
+        if inventory != buffer.inventory {
+            let pattern = inventory.stream();
+            for stream in buffer.scrubbers.values_mut() {
+                stream.update(&pattern);
+            }
+            buffer.inventory = inventory;
+        }
+        let pending = std::mem::take(&mut buffer.pending);
+        let mut ordered = pending.into_iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(_, entry)| entry.order);
+        ordered
             .into_iter()
-            .map(|((kind, block), entry)| Delivery {
-                turn,
-                attempt,
-                block,
-                kind,
-                text: entry.text,
-                state: entry.state,
+            .filter_map(|((kind, block), entry)| {
+                let text = match entry.state {
+                    DeliveryState::Delta if !buffer.inventory.is_empty() => {
+                        if kind == DeliveryKind::Text
+                            && buffer.live_text.get_or_insert_with(|| block.clone()) != &block
+                        {
+                            return None;
+                        }
+                        let key = (kind, block.clone());
+                        if !buffer.scrubbers.contains_key(&key) {
+                            if buffer.scrubbers.len() >= SUMMARY_PARTS {
+                                return None;
+                            }
+                            let pattern = buffer.inventory.stream();
+                            buffer.scrubbers.insert(key.clone(), pattern);
+                        }
+                        let text = buffer
+                            .scrubbers
+                            .get_mut(&key)
+                            .expect("registered stream")
+                            .push(&entry.text);
+                        if text.is_empty() {
+                            return None;
+                        }
+                        text
+                    }
+                    DeliveryState::Complete => {
+                        buffer.scrubbers.remove(&(kind, block.clone()));
+                        buffer.inventory.scrub(&entry.text)
+                    }
+                    _ => entry.text,
+                };
+                let block = match block {
+                    Block::Opaque(name) => Block::Opaque(buffer.inventory.scrub(&name)),
+                    Block::Summary { item, index } => {
+                        Block::summary(&buffer.inventory.scrub(&item), index)
+                    }
+                    block => block,
+                };
+                Some(Delivery {
+                    turn,
+                    attempt,
+                    block,
+                    kind,
+                    text,
+                    state: entry.state,
+                })
             })
             .collect()
     }
@@ -314,48 +362,41 @@ impl Sink {
                 #[cfg(test)]
                 super::tests::delivery::text_buffered(text);
             }
-            Item::Event(StreamEvent::End { part, content }) => match content {
-                AssistantContent::Text(text) => {
-                    self.complete(
-                        DeliveryKind::Text,
-                        Block::text(part.index()),
-                        text.text.clone(),
-                    );
-                    self.0
-                        .lock()
-                        .unwrap()
-                        .ended
-                        .insert((DeliveryKind::Text, part.index()));
-                }
-                AssistantContent::Reasoning(_) => {
-                    self.final_summary(part.index(), content);
-                    self.0
-                        .lock()
-                        .unwrap()
-                        .ended
-                        .insert((DeliveryKind::Summary, part.index()));
-                }
-                _ => {}
-            },
+            Item::Event(StreamEvent::End { part, content })
+                if matches!(content, AssistantContent::Reasoning(_)) =>
+            {
+                self.final_summary(part.index(), content);
+                self.0.lock().unwrap().ended_summaries.insert(part.index());
+            }
             // Reasoning deltas conflate raw thought and public summaries in rig 0.43.
             // Only the wire allowlist and typed Summary finalization are displayable.
             _ => {}
         }
     }
-    /// Release the mutex before any completion branch reacquires it.
-    fn ended(&self, kind: DeliveryKind, index: usize) -> bool {
-        self.0.lock().unwrap().ended.contains(&(kind, index))
-    }
-    pub fn final_response(&self, choice: &[AssistantContent]) {
-        for (index, content) in choice.iter().enumerate() {
-            match content {
-                AssistantContent::Text(text) => {
-                    if !self.ended(DeliveryKind::Text, index) {
-                        self.complete(DeliveryKind::Text, Block::text(index), text.text.clone());
-                    }
+    pub(super) fn final_response(&self, choice: &[AssistantContent], inventory: &Inventory) {
+        let mut text = choice
+            .iter()
+            .map(|content| match content {
+                AssistantContent::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        inventory.scrub_joined(
+            &mut text
+                .iter_mut()
+                .filter_map(Option::as_mut)
+                .collect::<Vec<_>>(),
+        );
+        for (index, (content, text)) in choice.iter().zip(text).enumerate() {
+            match (content, text) {
+                (AssistantContent::Text(_), Some(text)) => {
+                    self.complete(DeliveryKind::Text, Block::text(index), text);
                 }
-                AssistantContent::Reasoning(_) if !self.ended(DeliveryKind::Summary, index) => {
-                    self.final_summary(index, content);
+                (AssistantContent::Reasoning(_), _) => {
+                    let ended = self.0.lock().unwrap().ended_summaries.contains(&index);
+                    if !ended {
+                        self.final_summary(index, content);
+                    }
                 }
                 _ => {}
             }

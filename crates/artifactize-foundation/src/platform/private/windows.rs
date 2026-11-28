@@ -16,8 +16,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -31,10 +31,11 @@ use windows_sys::Win32::{
         TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-        READ_CONTROL, ReOpenFile, WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, READ_CONTROL, ReOpenFile,
+        WRITE_DAC,
     },
     System::{
         SystemServices::{
@@ -138,7 +139,7 @@ impl PrivateTempDir {
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
-            let _ = std::fs::remove_dir_all(path);
+            let _ = remove_tree(path);
         }
     }
 }
@@ -151,7 +152,7 @@ pub fn is_private_dir(path: &Path) -> io::Result<bool> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
         path,
     )?;
-    owner_only_handle(directory.as_raw_handle())
+    Ok(directory.metadata()?.is_dir() && owner_only_handle(directory.as_raw_handle())?)
 }
 
 /// Whether an open file is a regular, single-link disk file that only the current user can
@@ -179,6 +180,34 @@ pub fn is_private_file(file: &File) -> io::Result<bool> {
 /// DACL of its private directory, and `is_private_file` verifies the result.
 pub fn private_options() -> OpenOptions {
     OpenOptions::new()
+}
+
+/// Create a new owner-only read/write file, including in a shared directory.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    let descriptor = owner_only(false)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let path = wide(path)?;
+    // SAFETY: the path is NUL-terminated and attributes borrow the live descriptor.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a new, owned file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Replace an open file's DACL with a protected owner-only one.

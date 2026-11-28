@@ -16,6 +16,7 @@ fn lookup_uses_path_order_relative_to_child_cwd_and_never_implicit_local_search(
         .unwrap(),
         root.path().join("second").join(&program)
     );
+    lookup_program(root.path(), "shim", None);
     assert!(resolve_with(Path::new(&program), root.path(), |_| None).is_err());
 }
 
@@ -24,7 +25,8 @@ fn lookup_uses_path_order_relative_to_child_cwd_and_never_implicit_local_search(
 #[test]
 fn pathext_candidates_keep_the_variable_order_and_skip_unsafe_suffixes() {
     assert_eq!(
-        candidates(Path::new("dir/shim"), |_| Some(".CMD;bad;.a/b;.EXE".into())),
+        candidates(Path::new("dir/shim"), |key| (key == "PathExt")
+            .then(|| ".CMD;bad;.a/b;.EXE".into())),
         [PathBuf::from("dir/shim.CMD"), PathBuf::from("dir/shim.EXE")]
     );
     assert_eq!(
@@ -43,18 +45,19 @@ fn extensionless_names_follow_pathext_order_not_exe_preference() {
     }
     let path = std::env::join_paths([root.path()]).unwrap();
     assert_eq!(
-        resolve_with(Path::new("shim"), root.path(), |name| match name {
-            SEARCH_PATH => Some(path.clone()),
-            EXTENSIONS => Some(".CMD;.EXE".into()),
+        resolve_with(Path::new("shim"), root.path(), |key| match key {
+            "Path" => Some(path.clone()),
+            "PathExt" => Some(".CMD;.EXE".into()),
             _ => None,
         })
         .unwrap(),
         root.path().join("shim.CMD")
     );
     assert_eq!(
-        resolve_with(Path::new("shim"), root.path(), |name| match name {
-            SEARCH_PATH => Some(path.clone()),
-            EXTENSIONS => Some(".BAT;.CMD".into()),
+        resolve_with(Path::new("shim"), root.path(), |key| match key {
+            "pAtH" => Some(path.clone()),
+            "PATHEXT" => Some(".EXE".into()),
+            "Pathext" => Some(".BAT;.CMD".into()),
             _ => None,
         })
         .unwrap(),
@@ -83,4 +86,25 @@ fn lookup_program(directory: &Path, name: &str, extension: Option<&str>) {
 
 fn executable_name() -> String {
     format!("shim{}", std::env::consts::EXE_SUFFIX)
+}
+
+// Windows alone has drive-relative path spellings.
+#[cfg(windows)]
+#[test]
+fn drive_relative_paths_are_anchored_only_to_the_matching_child_drive() {
+    let cwd = Path::new(r"C:\child");
+    assert_eq!(
+        lookup_paths(Path::new(r"c:tool.exe"), cwd, None, None),
+        [cwd.join("tool.exe")]
+    );
+    assert_eq!(
+        lookup_paths(
+            Path::new("tool.exe"),
+            cwd,
+            Some(OsStr::new(r"c:bin;D:bin")),
+            None
+        ),
+        [cwd.join(r"bin\tool.exe")]
+    );
+    assert!(lookup_paths(Path::new(r"D:tool.exe"), cwd, None, None).is_empty());
 }

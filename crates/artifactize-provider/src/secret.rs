@@ -17,7 +17,8 @@ pub const WITHHELD: &str = "[withheld: it contained part of the credential sent]
 pub fn server_text(text: &str, secrets: &[&str], max_chars: usize) -> String {
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if secrets.iter().any(|secret| holds_piece(&text, secret)) {
-        return WITHHELD.to_owned();
+        return StreamRedactor::new(secrets.iter().map(|value| (*value).to_owned()))
+            .redact_all(WITHHELD);
     }
     text.chars().take(max_chars).collect()
 }
@@ -41,7 +42,7 @@ mod stream;
 pub use stream::{REDACTED, StreamRedactor};
 
 /// Managed credentials. A consumer can scrub text and payloads without exposing their values.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Inventory(Vec<String>);
 
 impl Inventory {
@@ -65,9 +66,19 @@ impl Inventory {
     }
 
     pub fn include(&mut self, value: String) {
-        if !value.is_empty() && !self.0.contains(&value) {
-            self.0.push(value);
+        if value.is_empty() || self.0.contains(&value) {
+            return;
         }
+        // The same credential may reach an error via Rust Debug or a structured JSON
+        // string. Match both spellings without the surrounding quotation marks.
+        let debug = format!("{value:?}");
+        let json = serde_json::to_string(&value).expect("string is serializable");
+        for encoded in [&debug[1..debug.len() - 1], &json[1..json.len() - 1]] {
+            if encoded != value && !self.0.iter().any(|known| known == encoded) {
+                self.0.push(encoded.to_owned());
+            }
+        }
+        self.0.push(value);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -76,7 +87,9 @@ impl Inventory {
 
     pub fn merge(&mut self, other: Self) {
         for value in other.0 {
-            self.include(value);
+            if !self.0.contains(&value) {
+                self.0.push(value);
+            }
         }
     }
 
@@ -100,6 +113,25 @@ impl Inventory {
         self.stream().redact_all(text)
     }
 
+    /// Scrub text items as one display stream, retaining their order and item count.
+    pub(crate) fn scrub_joined(&self, parts: &mut [&mut String]) {
+        if parts.is_empty() || self.is_empty() {
+            return;
+        }
+        let joined: String = parts.iter().map(|part| part.as_str()).collect();
+        if !self.contains(&joined) {
+            return;
+        }
+        let mut stream = self.stream();
+        for part in parts.iter_mut() {
+            **part = stream.push(part);
+        }
+        parts
+            .last_mut()
+            .expect("checked nonempty")
+            .push_str(&stream.flush());
+    }
+
     pub fn diagnostic(&self, text: &str, max_chars: usize) -> String {
         server_text(
             text,
@@ -114,6 +146,10 @@ impl Inventory {
         match value {
             Value::String(text) if self.contains(text) => {
                 *text = self.scrub(text);
+                true
+            }
+            Value::Number(number) if self.contains(&number.to_string()) => {
+                *value = Value::Null;
                 true
             }
             Value::Array(items) => {

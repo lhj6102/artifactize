@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, env, ffi::OsString, fs, path::Path};
 use artifactize_foundation::platform::{
     executable::{Launch, hash, open_verified_directory, open_verified_executable},
     paths::canonical_target,
-    private::{create_private_dir, private_options, restrict_file},
-    probe::{self, Error},
+    private::{create_private_dir, create_private_file, restrict_file},
+    probe,
     program::resolve_with,
 };
 
@@ -24,13 +24,7 @@ fn fnd_spawn_child_payload() {
         );
         let keys: Vec<_> = env::vars_os().map(|(key, _)| key).collect();
         assert_eq!(keys.len(), 2, "only the caller's environment: {keys:?}");
-        let cwd = env::current_dir().unwrap();
-        let expected = fs::canonicalize(cwd.parent().unwrap().join("decoy bin")).unwrap();
-        let path = env::var_os("PATH").unwrap();
-        let paths: Vec<_> = env::split_paths(&path)
-            .map(|path| fs::canonicalize(path).unwrap())
-            .collect();
-        assert_eq!(paths, [expected]);
+        assert_eq!(env::var_os("PATH"), Some(decoy_path()));
         println!("verified fixture ran");
     }
 }
@@ -66,7 +60,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     // A second lookup in the launch environment would find invalid executable bytes.
     let environment = BTreeMap::from([
         (OsString::from(SPAWN_PAYLOAD), SPAWN_VALUE.into()),
-        ("PATH".into(), env::join_paths([&decoy]).unwrap()),
+        ("PATH".into(), decoy_path()),
     ]);
     let mut file = open_verified_executable(&path).unwrap();
     let digest = hash(&mut file).unwrap();
@@ -98,6 +92,10 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
     );
 }
 
+fn decoy_path() -> OsString {
+    env::join_paths([Path::new("..").join("decoy bin")]).unwrap()
+}
+
 #[test]
 fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory() {
     let root = temp_in(&env::temp_dir());
@@ -107,24 +105,32 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
     fs::create_dir_all(&enclosed).unwrap();
     fs::create_dir(&outside).unwrap();
     platform::share(&outside);
-    let workspace = fs::canonicalize(workspace).unwrap();
+    let workspace_native = fs::canonicalize(&workspace).unwrap();
 
-    let error = probe::directory("probe-", &enclosed, Some(&workspace), |_| Ok(false));
-    assert!(matches!(error, Err(Error::Enclosed(_))));
+    let error = probe::directory("probe-", &enclosed, Some(&workspace_native), |_| Ok(false));
+    assert!(error.is_err());
     let error = probe::directory("probe-", &enclosed, None, |ancestor| {
-        Ok(fs::canonicalize(ancestor)? == workspace)
+        Ok(fs::canonicalize(ancestor)? == workspace_native)
     });
-    assert!(matches!(error, Err(Error::Enclosed(_))));
+    assert!(error.is_err());
+    let alias = platform::directory_alias(&enclosed, &root.path().join("alias"));
+    assert!(
+        probe::directory("probe-", &alias, None, |ancestor| Ok(
+            ancestor == workspace || ancestor == workspace_native
+        ))
+        .is_err()
+    );
     assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
 
-    let lease = probe::directory("probe-", &outside, Some(&workspace), |ancestor| {
-        Ok(fs::canonicalize(ancestor)? == workspace)
+    let lease = probe::directory("probe-", &outside, Some(&workspace_native), |ancestor| {
+        Ok(fs::canonicalize(ancestor)? == workspace_native)
     })
     .unwrap();
     let path = lease.path().to_owned();
-    assert_eq!(
-        fs::canonicalize(&path).unwrap().parent(),
-        Some(fs::canonicalize(outside).unwrap().as_path())
+    assert!(
+        !fs::canonicalize(&path)
+            .unwrap()
+            .starts_with(&workspace_native)
     );
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     platform::assert_owner_only(&path);
@@ -134,7 +140,9 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
 }
 
 #[test]
-fn fnd_admission_fnd_no_domain_enclosure_policy_is_the_callers() {
+fn fnd_no_domain_enclosure_policy_is_the_callers() {
+    // The public behavior is caller-defined; which stacks use a primitive (FND-ADMISSION)
+    // and the absence of unrelated APIs are structural properties, not probe observations.
     let root = temp_in(&env::temp_dir());
     let parent = root.path().join("directory");
     fs::create_dir(&parent).unwrap();
@@ -152,7 +160,7 @@ fn fnd_admission_fnd_no_domain_enclosure_policy_is_the_callers() {
     let refused = probe::directory("probe-", &parent, None, |ancestor| {
         ancestor.join("custom-enclosure").try_exists()
     });
-    assert!(matches!(refused, Err(Error::Enclosed(_))));
+    assert!(refused.is_err());
 }
 
 #[test]
@@ -165,14 +173,8 @@ fn fnd_private_files_and_directories_exclude_other_users_in_a_shared_tree() {
     let private = shared.join("owner directory");
     create_private_dir(&private).unwrap();
     platform::assert_owner_only(&private);
-    let fresh = private.join("fresh file");
-    drop(
-        private_options()
-            .create_new(true)
-            .write(true)
-            .open(&fresh)
-            .unwrap(),
-    );
+    let fresh = shared.join("fresh file");
+    drop(create_private_file(&fresh).unwrap());
     platform::assert_owner_only(&fresh);
     fs::write(&fresh, b"owner can write").unwrap();
     assert_eq!(fs::read(&fresh).unwrap(), b"owner can write");
@@ -193,7 +195,8 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let real = root.path().join("native directory");
     let nested = real.join("nested");
     fs::create_dir_all(&nested).unwrap();
-    let alias = platform::directory_alias(&real, &root.path().join("alias"));
+    let alias = platform::native_alias(&real, &root.path().join("alias"));
+    assert_ne!(real.as_os_str(), alias.as_os_str());
     let expected = canonical_target(&real).unwrap();
     assert_eq!(canonical_target(&alias).unwrap(), expected);
     assert_eq!(

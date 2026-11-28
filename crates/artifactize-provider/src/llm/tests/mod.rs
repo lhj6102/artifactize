@@ -203,6 +203,7 @@ fn codex_errors_classify_usage_and_overload_with_the_same_diagnostic() {
 
     let root = tempfile::tempdir().unwrap();
     let client = Client {
+        sources: super::Sources::default(),
         transport: super::Transport::Codex(Box::new(
             codex::Codex::new(
                 &"test-model".parse().unwrap(),

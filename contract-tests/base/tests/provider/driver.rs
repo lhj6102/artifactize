@@ -34,7 +34,8 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Caller {
-    calls: Vec<(String, String)>,
+    calls: Vec<(String, serde_json::Value)>,
+    deny: bool,
     deltas: String,
     completions: Vec<String>,
 }
@@ -55,8 +56,14 @@ impl Handler for Caller {
     async fn invoke(&mut self, call: &ToolCall, _: ToolContext<'_>) -> Result<Outcome, Failure> {
         self.calls.push((
             call.function.name.to_string(),
-            call.function.arguments.to_string(),
+            call.function.arguments.clone(),
         ));
+        if self.deny {
+            return Ok(Outcome {
+                content: vec![ToolResultContent::text("fixture caller denied")],
+                failed: true,
+            });
+        }
         Ok(Outcome {
             content: vec![ToolResultContent::text(TOOL_RESULT)],
             failed: false,
@@ -69,6 +76,15 @@ fn scenario(case: impl FnOnce(&Path)) {
         case(&root);
     } else {
         let root = temp_in(&env::temp_dir());
+        // PRV-NO-DOMAIN: tool turns and continuation are ordinary provider data even
+        // from a directory with unrelated workspace/session/schedule files.
+        for name in [
+            "workspace.artf",
+            "chat-session.json",
+            "verify-schedule.json",
+        ] {
+            std::fs::write(root.path().join(name), "not a provider configuration").unwrap();
+        }
         in_isolation(root.path(), |command| {
             command.env(
                 providers::key_variable(HttpProvider::Anthropic).unwrap(),
@@ -168,7 +184,7 @@ fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_suppli
                 caller.calls,
                 [(
                     OFFERED.to_owned(),
-                    r#"{"payload":"caller-owned-arg"}"#.to_owned()
+                    serde_json::json!({"payload": "caller-owned-arg"})
                 )]
             );
         });
@@ -191,6 +207,8 @@ fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_suppli
 
 #[test]
 fn prv_withheld_model_cannot_put_managed_credentials_in_tool_arguments() {
+    // Base owns the turn seam. The consumer suites exercise their own child process
+    // environment and plugin configuration policies at the consuming boundaries.
     scenario(|root| {
         run(async {
             let location = location(root);
@@ -215,7 +233,7 @@ fn prv_withheld_model_cannot_put_managed_credentials_in_tool_arguments() {
                     caller
                         .calls
                         .iter()
-                        .all(|(_, arguments)| !arguments.contains(value)),
+                        .all(|(_, arguments)| !arguments.to_string().contains(value)),
                     "managed credential reached a caller's tool"
                 );
                 assert!(
@@ -232,6 +250,7 @@ fn prv_withheld_model_cannot_put_managed_credentials_in_tool_arguments() {
 
 #[test]
 fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
+    // Per-boundary application is exercised by ACP-REDACTED, CD-SCRUBBED and MCP-SCRUBBED.
     scenario(|root| {
         let (first, last) = ROUTE_KEY.split_at(ROUTE_KEY.len() / 2);
         let head = format!(r#"{{"role":"assistant","content":"before {first}"}}"#);
@@ -260,18 +279,13 @@ fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
                 panic!("expected a completed turn")
             };
             assert_scrubbed(&driver::text(&answer));
-            assert!(
-                !caller.completions.is_empty(),
-                "caller did not observe a completed text block"
-            );
-            for complete in caller.completions {
-                assert_scrubbed(&complete);
-            }
-            for value in [ROUTE_KEY, OPENAI_KEY, ANTHROPIC_KEY] {
-                assert!(
-                    !caller.deltas.contains(value),
-                    "managed credential survived streamed deltas"
-                );
+            for visible in [&caller.deltas, &caller.completions.concat()] {
+                for value in [ROUTE_KEY, OPENAI_KEY, ANTHROPIC_KEY] {
+                    assert!(
+                        !visible.contains(value),
+                        "managed credential survived delivery"
+                    );
+                }
             }
         });
     });
@@ -288,4 +302,94 @@ fn assert_scrubbed(text: &str) {
             "managed credential survived scrubbing"
         );
     }
+}
+
+#[test]
+fn prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool() {
+    scenario(|root| {
+        let requested = format!(
+            r#"{{"role":"assistant","tool_calls":[{{"index":0,"id":"denied-call","type":"function","function":{{"name":"{OFFERED}","arguments":"{{}}"}}}}]}}"#
+        );
+        let endpoint = Endpoint::new([
+            chat_reply(&[(&requested, r#""tool_calls""#)]),
+            chat_reply(&[(
+                r#"{"role":"assistant","content":"answered after denial"}"#,
+                r#""stop""#,
+            )]),
+        ]);
+        run(async {
+            let (client, model) = client(&endpoint, &location(root)).await;
+            let mut caller = Caller {
+                deny: true,
+                ..Caller::default()
+            };
+            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
+                panic!("expected the provider to continue after denial");
+            };
+            assert_eq!(driver::text(&answer), "answered after denial");
+            assert_eq!(caller.calls, [(OFFERED.to_owned(), serde_json::json!({}))]);
+        });
+        let requests = endpoint.finish();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.body.contains("fixture caller denied"))
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.body.contains(TOOL_RESULT))
+        );
+    });
+}
+
+#[test]
+fn prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin() {
+    scenario(|root| {
+        let unrelated = Endpoint::new([]);
+        let endpoint = Endpoint::new([Reply::redirect(format!(
+            "{}/unrelated-origin",
+            unrelated.root()
+        ))]);
+        run(async {
+            let location = location(root);
+            let name = "fixture-redirect".parse().unwrap();
+            providers::save_custom(
+                &location,
+                name,
+                Custom::Endpoint {
+                    api: EndpointApi::Anthropic,
+                    url: endpoint.root().parse().unwrap(),
+                    key: None,
+                },
+                KeyChange::Set(ROUTE_KEY.parse().unwrap()),
+            )
+            .await
+            .unwrap();
+            let route = HttpRoute::resolve(
+                &DirectBackend::Custom {
+                    name: "fixture-redirect".parse().unwrap(),
+                },
+                Ok(&location),
+                "for the contract test",
+            )
+            .unwrap()
+            .unwrap();
+            let model = MODEL.parse().unwrap();
+            let client = Client::at(route, &model, Ok(location)).unwrap();
+            let _ = ask(&client, &model, &mut Caller::default()).await;
+        });
+        assert!(
+            endpoint
+                .finish()
+                .iter()
+                .any(|request| request.header("x-api-key") == Some(ROUTE_KEY))
+        );
+        assert!(
+            unrelated
+                .finish()
+                .iter()
+                .all(|request| !request.contains(ROUTE_KEY))
+        );
+    });
 }

@@ -12,6 +12,7 @@ struct AuthFile {
 #[derive(Default)]
 struct AuthFileTokens {
     access_token: crate::json::Optional<String>,
+    refresh_token: crate::json::Optional<String>,
     account_id: crate::json::Optional<String>,
 }
 impl<'de> Deserialize<'de> for AuthFile {
@@ -56,6 +57,7 @@ impl<'de> Deserialize<'de> for AuthFileTokens {
                 while let Some(field) = map.next_key::<String>()? {
                     match field.as_str() {
                         "access_token" => tokens.access_token = map.next_value()?,
+                        "refresh_token" => tokens.refresh_token = map.next_value()?,
                         "account_id" => tokens.account_id = map.next_value()?,
                         _ => {
                             map.next_value::<crate::json::Ignored>()?;
@@ -134,8 +136,9 @@ fn read_file(
 pub(super) fn secret_values(path: &Path) -> Result<Vec<String>, AuthFileError> {
     let tokens = read_file(path, |reason| AuthFileError::Unreadable(reason.to_owned()))?;
     Ok(tokens
-        .and_then(|tokens| tokens.access_token.0)
         .into_iter()
+        .flat_map(|tokens| [tokens.access_token.0, tokens.refresh_token.0])
+        .flatten()
         .collect())
 }
 
@@ -169,6 +172,7 @@ pub(super) fn read_auth_file_at(path: &Path, now: Timestamp) -> Result<FileToken
     Ok(FileToken {
         token: Token {
             access_token: access_token.to_owned(),
+            refresh_token: tokens.and_then(|tokens| tokens.refresh_token.0),
             account_id,
         },
         expires_at,

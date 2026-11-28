@@ -58,10 +58,7 @@ pub async fn list(
     route: &HttpRoute,
     location: Result<&Location, &str>,
 ) -> Result<Vec<ListedModel>, String> {
-    let mut managed = route.managed.clone();
-    managed.merge(Inventory::new(crate::auth::codex::secret_values(
-        location.ok(),
-    )));
+    let mut managed = Inventory::read(route.location.as_ref(), location.ok());
     if route.api == Api::Codex {
         return super::codex::models(&route.base, location, managed).await;
     }

@@ -10,8 +10,9 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::{
     PRIVATE_DIRECTORY, PRIVATE_FILE, PrivateTempDir, create_private_dir, create_private_dir_all,
-    file_identity, is_owner_only, is_private_dir, is_private_file, private_named_dir,
-    private_options, private_tempdir_in, remove_tree, restrict_file, sync_dir, user_identity,
+    create_private_file, file_identity, is_owner_only, is_private_dir, is_private_file,
+    private_named_dir, private_options, private_tempdir_in, remove_tree, restrict_file, sync_dir,
+    user_identity,
 };
 
 #[cfg(windows)]
