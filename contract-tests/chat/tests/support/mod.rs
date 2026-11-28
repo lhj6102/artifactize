@@ -214,8 +214,9 @@ impl Fixture {
     ) {
         // The daemon retains its leased directory. An ordinary open by a client at
         // the same path sees a different, valid catalog and transcript instead.
-        let _displaced = DisplacedState::swap(&self.state);
         let database = self.state.join("sessions.sqlite3");
+        let catalog_with_session = std::fs::read(&database).unwrap();
+        let _displaced = DisplacedState::swap(&self.state);
         let transcripts = self.state.join("chat-sessions");
         let transcript = transcripts.join(format!("{id}.jsonl"));
         seed_private_folder(&transcripts);
@@ -271,8 +272,71 @@ impl Fixture {
         for watch in access {
             watch.assert_unread();
         }
-        assert_eq!(std::fs::read(database).unwrap(), decoy_db);
-        assert_eq!(std::fs::read(transcript).unwrap(), decoy_turn);
+        assert_eq!(std::fs::read(&database).unwrap(), decoy_db);
+        assert_eq!(std::fs::read(&transcript).unwrap(), decoy_turn);
+
+        // For the write audit, the decoy catalog must contain the actual session ID so
+        // a direct Move could change its row rather than finding nothing to update.
+        std::fs::write(&database, catalog_with_session).unwrap();
+        let saved = snapshot(&self.state);
+        #[cfg(target_os = "linux")] // inotify can also detect transient writes on Linux.
+        let mutations = [observe_writes(&self.state), observe_writes(&transcripts)];
+        let created = self.session(None).await;
+        let workspace = self.root.path().join("audited-workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let moved = self
+            .client
+            .call(Request::Move {
+                id: id.clone(),
+                workspace: workspace.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(moved, Reply::Session(session) if session.id == *id));
+        // The CLI must append through the daemon, even though its path names a decoy
+        // store with this conversation. Use the direct target so this turn has no
+        // dependency on ACP launch configuration after displacing the state path.
+        let sent = "store audit second turn";
+        cli_stdout(
+            self.cli()
+                .args(["send", id.as_str(), sent])
+                .output()
+                .await
+                .unwrap(),
+        );
+        observed(&mut attachment, |event| {
+            matches!(
+                event,
+                Follow::Change {
+                    item: artifactize_chat_client::Item::TurnEnded { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        let view = self.settled(id).await;
+        assert_eq!(view.turns[1].user, sent);
+        assert_eq!(
+            view.turns[1].state,
+            artifactize_chat_client::TurnState::Completed
+        );
+        assert!(
+            matches!(self.client.call(Request::Sessions { worktree: None, query: None }).await.unwrap(),
+                Reply::Sessions(sessions)
+                    if sessions.iter().any(|session| session.id == created.id)
+                    && sessions.iter().any(|session| &session.id == id && session.worktree.canonicalize().unwrap() == workspace.canonicalize().unwrap())
+            ),
+            "CD-OWN-STORE: the daemon serves the new and moved records"
+        );
+        #[cfg(target_os = "linux")] // Same persistent-write check below on all platforms.
+        for watch in mutations {
+            watch.assert_unchanged();
+        }
+        assert_eq!(
+            saved,
+            snapshot(&self.state),
+            "CD-OWN-STORE: Create, Move and Send did not change the decoy store"
+        );
     }
 
     pub async fn assert_offline_clients_refuse(mut self, id: &SessionId) {
@@ -318,6 +382,24 @@ impl Fixture {
     }
     pub fn observations(&self) -> Vec<Value> {
         Observations::read(&self.observations)
+    }
+    pub fn assert_plugin_workspace(&self, since: usize, workspace: &Path) {
+        let expected = workspace.canonicalize().unwrap();
+        let observed = self
+            .observations()
+            .into_iter()
+            .skip(since)
+            .filter(|row| row["role"] == "plugin-call")
+            .map(|row| {
+                Path::new(row["cwd"].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !observed.is_empty() && observed.iter().all(|cwd| cwd == &expected),
+            "CD-SESSION-WORKSPACE: every plugin call for this turn runs in {expected:?}; observed {observed:?}"
+        );
     }
     pub async fn configure_agent(&self) -> Target {
         configure_agent_for(

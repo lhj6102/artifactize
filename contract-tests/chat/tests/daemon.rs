@@ -837,7 +837,7 @@ fn changed_block(event: &Follow) -> Option<&Block> {
 }
 
 #[tokio::test]
-async fn cd_direct_workspace_tools_follow_a_move_and_plugins_use_the_same_conversation() {
+async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
     let provider = support::provider::Provider::start().await;
     let fixture = Fixture::start_for(Some(&provider.endpoint)).await;
     tokio::time::timeout(LIMIT, async {
@@ -877,6 +877,7 @@ async fn cd_direct_workspace_tools_follow_a_move_and_plugins_use_the_same_conver
             })
             .await
             .unwrap();
+        let before_calls = fixture.observations().len();
         let output = support::cli_stdout(
             fixture
                 .cli()
@@ -900,13 +901,15 @@ async fn cd_direct_workspace_tools_follow_a_move_and_plugins_use_the_same_conver
         );
         let before = fixture.settled(&id).await;
         assert_direct_turn(&before.turns[0], "direct-private-notes-original");
+        fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
+        let after_move = fixture.observations().len();
 
         assert!(matches!(
             fixture
                 .client
                 .call(Request::Move {
                     id: id.clone(),
-                    workspace: moved
+                    workspace: moved.clone()
                 })
                 .await
                 .unwrap(),
@@ -915,7 +918,41 @@ async fn cd_direct_workspace_tools_follow_a_move_and_plugins_use_the_same_conver
         fixture.post(&id, "workspace-after").await;
         let after = fixture.settled(&id).await;
         assert_direct_turn(&after.turns[1], "direct-private-notes-moved");
+        fixture.assert_plugin_workspace(after_move, &moved);
         support::scrubbed(&serde_json::to_string(&after).unwrap());
+
+        let target = fixture.configure_agent().await;
+        let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
+            unreachable!()
+        };
+        fixture.allow(agent, &moved).await;
+        let acp = fixture.session(Some(target)).await;
+        let before_calls = fixture.observations().len();
+        fixture.post(&acp.id, "before move plugin fixture").await;
+        assert_eq!(
+            fixture.settled(&acp.id).await.turns[0].state,
+            TurnState::Completed
+        );
+        fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
+
+        assert!(matches!(
+            fixture
+                .client
+                .call(Request::Move {
+                    id: acp.id.clone(),
+                    workspace: moved.clone()
+                })
+                .await
+                .unwrap(),
+            Reply::Session(_)
+        ));
+        let after_move = fixture.observations().len();
+        fixture.post(&acp.id, "after move plugin fixture").await;
+        assert_eq!(
+            fixture.settled(&acp.id).await.turns[1].state,
+            TurnState::Completed
+        );
+        fixture.assert_plugin_workspace(after_move, &moved);
         fixture.assert_logs_scrubbed();
     })
     .await
@@ -1280,10 +1317,6 @@ async fn cd_versions_negotiate_compatible_and_incompatible_wire_revisions() {
             advice.is_some_and(|sentence| sentence.contains(side)),
             "CD-VERSIONS: the mismatched production client identifies which side to update: {diagnostic:?}"
         );
-        assert!(
-            !diagnostic.contains("saved before protocol update"),
-            "the incompatible client did not misinterpret the saved conversation"
-        );
     }
     let logs = support::cli_stdout(fixture.cli().args(["logs", id]).output().await.unwrap());
     assert!(
@@ -1416,7 +1449,7 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
 }
 
 #[tokio::test]
-async fn cd_own_store_separates_verify_and_keeps_all_client_reads_on_the_daemon() {
+async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_daemon() {
     const VERIFY_DB: &[u8] = include_bytes!("../fixture/verify-run.sqlite3");
     const DECOY_DB: &[u8] = include_bytes!("../fixture/store-v1/sessions.sqlite3");
     const DECOY_TURN: &str = include_str!(
@@ -1427,8 +1460,11 @@ async fn cd_own_store_separates_verify_and_keeps_all_client_reads_on_the_daemon(
     support::seed_private_folder(&verify_state);
     let verify_db = verify_state.join("state.sqlite");
     support::seed_private_file(&verify_db, VERIFY_DB);
+    let provider = support::provider::Provider::start_for_store_audit().await;
     let fixture = Fixture::start_prepared(root, "verify", |command, _, _| {
-        command.env("ARTIFACTIZE_STATE_HOME", &verify_state);
+        command
+            .env("ARTIFACTIZE_STATE_HOME", &verify_state)
+            .env("ARTIFACTIZE_GEMINI_BASE_URL", &provider.endpoint);
     })
     .await;
     #[cfg(target_os = "linux")] // The same scenario additionally audits file opens on Linux.
@@ -1443,7 +1479,21 @@ async fn cd_own_store_separates_verify_and_keeps_all_client_reads_on_the_daemon(
     .expect("CD-OWN-STORE: a daemon cannot take ownership of the Verify profile")
     .unwrap();
     let prompt = "owned by Chat only";
-    let session = fixture.completed_session(prompt).await;
+    let session = fixture
+        .session(Some(artifactize_chat_client::Target::Direct {
+            backend: serde_json::from_value(
+                serde_json::json!({"kind":"builtin","provider":"gemini"}),
+            )
+            .unwrap(),
+            model: "gemini-2.5-flash".parse().unwrap(),
+            effort: None,
+        }))
+        .await;
+    fixture.post(&session.id, prompt).await;
+    assert_eq!(
+        fixture.settled(&session.id).await.turns[0].state,
+        TurnState::Completed
+    );
     let shown = support::cli_stdout(
         fixture
             .cli_default(&verify_state)

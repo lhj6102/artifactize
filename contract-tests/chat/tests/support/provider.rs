@@ -14,13 +14,21 @@ pub struct Provider {
 }
 impl Provider {
     pub async fn start() -> Self {
+        Self::serve(workspace_reply).await
+    }
+
+    pub async fn start_for_store_audit() -> Self {
+        Self::serve(|_| json!({"text":"Chat fixture reply"})).await
+    }
+
+    async fn serve(reply: fn(&Value) -> Value) -> Self {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                respond(stream).await;
+                respond(stream, reply).await;
             }
         });
         Self { endpoint, task }
@@ -32,7 +40,7 @@ impl Drop for Provider {
     }
 }
 
-async fn respond(mut stream: TcpStream) {
+async fn respond(mut stream: TcpStream, reply: fn(&Value) -> Value) {
     let mut input = BufReader::new(&mut stream);
     let mut line = String::new();
     input.read_line(&mut line).await.unwrap();
@@ -57,72 +65,7 @@ async fn respond(mut stream: TcpStream) {
     } else {
         let input: Value = serde_json::from_slice(&body).unwrap();
         super::scrubbed(&input.to_string());
-        let system = input
-            .get("systemInstruction")
-            .or_else(|| input.get("system_instruction"))
-            .map(Value::to_string)
-            .unwrap_or_default();
-        let tools: Vec<_> = input["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|group| {
-                group["functionDeclarations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-            })
-            .collect();
-        // Use only this turn's workspace result. The moved turn's request also carries
-        // history from the original workspace and must not pass by reusing it.
-        let messages = input["contents"].as_array().expect("provider contents");
-        let (start, notes) = messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, message)| {
-                let prompt = message["parts"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .find(|text| {
-                        text.ends_with("workspace-before") || text.ends_with("workspace-after")
-                    })?;
-                let notes = if prompt.ends_with("workspace-after") {
-                    "direct-private-notes-moved"
-                } else {
-                    "direct-private-notes-original"
-                };
-                Some((index, notes))
-            })
-            .expect("expected this turn's user prompt");
-        let turn = serde_json::to_string(&messages[start..]).unwrap();
-        let part = if turn.contains("durable tool result") {
-            assert!(
-                turn.contains(notes) && (system.contains(SKILL_BODY) || turn.contains(SKILL_BODY)),
-                "CD-PLUGINS / CD-SESSION-WORKSPACE"
-            );
-            json!({"text": format!("both workspace and plugin tool results reached the direct model: {notes} {}", super::GEMINI_SECRET)})
-        } else if !turn.contains(notes) {
-            json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
-        } else if system.contains(SKILL_BODY) || turn.contains(SKILL_BODY) {
-            let plugin_tool = tools
-                .iter()
-                .find(|tool| tool["description"] == "Fixture Task")
-                .and_then(|tool| tool["name"].as_str())
-                .expect("configured MCP tool");
-            json!({"functionCall":{"name":plugin_tool,"args":{}}})
-        } else {
-            let skill_reader = tools
-                .iter()
-                .find(|tool| {
-                    let properties = &tool["parameters"]["properties"];
-                    properties["plugin"].is_object() && properties["skill"].is_object()
-                })
-                .and_then(|tool| tool["name"].as_str())
-                .expect("CD-PLUGINS: instructions or an advertised skill reader");
-            json!({"functionCall":{"name":skill_reader,"args":{"plugin":"fixture__server","skill":"fixture-skill"}}})
-        };
+        let part = reply(&input);
         let response = json!({
             "candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP","index":0}],
             "usageMetadata":{"promptTokenCount":6,"candidatesTokenCount":4,"totalTokenCount":10},
@@ -137,4 +80,73 @@ async fn respond(mut stream: TcpStream) {
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(reply.as_bytes()).await.unwrap();
     stream.shutdown().await.unwrap();
+}
+
+fn workspace_reply(input: &Value) -> Value {
+    let system = input
+        .get("systemInstruction")
+        .or_else(|| input.get("system_instruction"))
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let tools: Vec<_> = input["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| {
+            group["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    // Use only this turn's workspace result. The moved turn's request also carries
+    // history from the original workspace and must not pass by reusing it.
+    let messages = input["contents"].as_array().expect("provider contents");
+    let (start, notes) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            let prompt = message["parts"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .find(|text| {
+                    text.ends_with("workspace-before") || text.ends_with("workspace-after")
+                })?;
+            let notes = if prompt.ends_with("workspace-after") {
+                "direct-private-notes-moved"
+            } else {
+                "direct-private-notes-original"
+            };
+            Some((index, notes))
+        })
+        .expect("expected this turn's user prompt");
+    let turn = serde_json::to_string(&messages[start..]).unwrap();
+    if turn.contains("durable tool result") {
+        assert!(
+            turn.contains(notes) && (system.contains(SKILL_BODY) || turn.contains(SKILL_BODY)),
+            "CD-PLUGINS / CD-SESSION-WORKSPACE"
+        );
+        json!({"text": format!("both workspace and plugin tool results reached the direct model: {notes} {}", super::GEMINI_SECRET)})
+    } else if !turn.contains(notes) {
+        json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
+    } else if system.contains(SKILL_BODY) || turn.contains(SKILL_BODY) {
+        let plugin_tool = tools
+            .iter()
+            .find(|tool| tool["description"] == "Fixture Task")
+            .and_then(|tool| tool["name"].as_str())
+            .expect("configured MCP tool");
+        json!({"functionCall":{"name":plugin_tool,"args":{}}})
+    } else {
+        let skill_reader = tools
+            .iter()
+            .find(|tool| {
+                let properties = &tool["parameters"]["properties"];
+                properties["plugin"].is_object() && properties["skill"].is_object()
+            })
+            .and_then(|tool| tool["name"].as_str())
+            .expect("CD-PLUGINS: instructions or an advertised skill reader");
+        json!({"functionCall":{"name":skill_reader,"args":{"plugin":"fixture__server","skill":"fixture-skill"}}})
+    }
 }
