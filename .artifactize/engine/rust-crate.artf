@@ -11,10 +11,13 @@ artf! rust-crate(
     eval review-invariants : strict = {
       title = "The crate upholds the Verify stack's review invariant"
       instruction = """
-        Read the Review invariants of @{artf spec-verify-engine}. Review only production
-        code of @{artf self} for VE-NO-CHAT-KNOWLEDGE. Cite concrete knowledge of a Chat
-        session or store, an ACP catalog or Workspace Trust. Boundary and Guarantee
-        clauses have their own checks.
+        Read the Review invariants of @{artf spec-verify-engine} and @{artf spec-verify-library}.
+        Review only production code of @{artf self} against each of them that concerns this
+        crate: VE-NO-CHAT-KNOWLEDGE (cite concrete knowledge of a Chat session or store, an
+        ACP catalog or Workspace Trust), VE-ENGINE-OWNS and VE-HARNESS-OWNS (a capability
+        implemented in a crate other than its owner), and LIB-SURFACES-CALL for a surface
+        crate (a flow implemented again, or Verify state read or written outside the
+        library). Boundary and Guarantee clauses have their own checks.
       """
     }
   },
