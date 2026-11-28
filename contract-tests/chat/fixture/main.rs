@@ -543,17 +543,22 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
     Ok(())
 }
 fn ssh(arguments: &[std::ffi::OsString]) -> Result<()> {
-    let destination = arguments
+    let (destination, account) = arguments
         .iter()
-        .position(|argument| argument == "fixture-user@fixture-host")
-        .ok_or("SSH did not select the fixture account")?;
+        .enumerate()
+        .find_map(|(index, argument)| match argument.to_str()? {
+            "fixture-user@fixture-host" => Some((index, platform::SshAccount::Primary)),
+            "fixture-other@fixture-host" => Some((index, platform::SshAccount::Alternate)),
+            _ => None,
+        })
+        .ok_or("SSH did not select an authenticated fixture account")?;
     let remote = arguments[destination + 1..].join(std::ffi::OsStr::new(" "));
     if remote != "artifactize-chat-daemon __relay" {
         return Err("Expected a relay without any Chat account or caller-selected state".into());
     }
-    // The stand-in authenticates only the requested fixture account, then runs its
-    // installed command. It does not inspect or alter application data on either stream.
-    platform::ssh_relay(&arguments[destination + 1..])
+    // The stand-in selects the authenticated OS profile, then runs its installed command.
+    // It does not inspect or alter application data on either stream.
+    platform::ssh_relay(account, &arguments[destination + 1..])
 }
 
 /// Own the actual daemon started automatically by a test client. Removing the fixture lease,

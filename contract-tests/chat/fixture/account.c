@@ -8,13 +8,14 @@
 static int fixture_getpwuid(uid_t uid, struct passwd *entry, char *buffer,
                             size_t size, struct passwd **result) {
     const char *home = getenv("CHAT_FIXTURE_ACCOUNT_HOME");
-    const char account[] = "fixture-user";
+    const char *account = getenv("CHAT_FIXTURE_ACCOUNT_NAME");
     *result = NULL;
-    if (home == NULL) return ENOENT;
+    if (home == NULL || account == NULL) return ENOENT;
     size_t length = strlen(home) + 1;
-    if (length + sizeof account > size) return ERANGE;
+    size_t account_length = strlen(account) + 1;
+    if (length + account_length > size) return ERANGE;
     memcpy(buffer, home, length);
-    memcpy(buffer + length, account, sizeof account);
+    memcpy(buffer + length, account, account_length);
     memset(entry, 0, sizeof *entry);
     entry->pw_uid = uid;
     entry->pw_dir = buffer;

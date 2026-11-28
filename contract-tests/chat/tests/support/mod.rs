@@ -623,6 +623,7 @@ pub async fn observed(
 
 pub const SSH_CASE: &str = "CHAT_CONTRACT_SSH_CASE";
 pub const SSH_HOST: &str = "ssh://fixture-user@fixture-host";
+pub const SSH_ALT_HOST: &str = "ssh://fixture-other@fixture-host";
 
 pub async fn in_ssh_environment(test: &str) {
     let transport = tempfile::tempdir().unwrap();
@@ -633,10 +634,19 @@ pub async fn in_ssh_environment(test: &str) {
     let listeners = ListenerAudit::start(root);
     let remote = Fixture::start_at(
         tempfile::tempdir().unwrap(),
-        ssh_account_state(root),
+        ssh_account_state(&root.join("fixture-user")),
         |command, _, _| listeners.observe(command),
     )
     .await;
+    let alternate = Fixture::start_at(
+        tempfile::tempdir().unwrap(),
+        ssh_account_state(&root.join("fixture-other")),
+        |command, _, _| listeners.observe(command),
+    )
+    .await;
+    let other = alternate
+        .completed_session("alternate SSH account only")
+        .await;
     let decoy = local.completed_session("caller account only").await;
     let session = remote.completed_session("authenticated account only").await;
     let moved = remote.root.path().join("moved");
@@ -651,6 +661,8 @@ pub async fn in_ssh_environment(test: &str) {
         .env("CHAT_FIXTURE_SSH_CLI", &binaries().cli)
         .env("CHAT_FIXTURE_SSH_ROOT", root)
         .env("CHAT_FIXTURE_SSH_PIPE", &remote.endpoint)
+        .env("CHAT_FIXTURE_SSH_ALT_PIPE", &alternate.endpoint)
+        .env("CHAT_FIXTURE_SSH_ALT_SESSION", other.id.as_str())
         .env("CHAT_FIXTURE_SSH_STATE", &remote.state)
         .env("CHAT_FIXTURE_SSH_SESSION", session.id.as_str())
         .env("CHAT_FIXTURE_LOCAL_SESSION", decoy.id.as_str())
@@ -682,17 +694,19 @@ pub fn ssh_cli() -> Command {
     command
 }
 
-pub fn automatic_cli(root: &Path, lease: &Path) -> Command {
+pub fn automatic_cli<'a>(root: &Path, lease: &'a Path) -> impl Fn() -> Command + use<'a> {
     let named = |name| root.join(executable_name(name));
     let cli = named("artifactize-chat");
     std::fs::copy(&binaries().cli, &cli).unwrap();
     std::fs::copy(native_fixture(), named("artifactize-chat-daemon")).unwrap();
-    let mut command = Command::new(cli);
-    command
-        .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
-        .env("CHAT_FIXTURE_LEASE", lease)
-        .kill_on_drop(true);
-    command
+    move || {
+        let mut command = Command::new(&cli);
+        command
+            .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
+            .env("CHAT_FIXTURE_LEASE", lease)
+            .kill_on_drop(true);
+        command
+    }
 }
 
 /// A link points at an owned loopback listener, so dereferencing it has an observable effect.

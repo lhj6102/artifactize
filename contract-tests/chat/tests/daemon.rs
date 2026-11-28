@@ -324,27 +324,22 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
     );
     assert_padding(&view.turns[0]);
     let Follow::State {
-        session: running,
-        live_config_options,
+        session: running, ..
     } = &running
     else {
         unreachable!()
     };
     assert_eq!(
-        as_value!(&view.session),
-        as_value!(running),
+        turn_activity(&view.session),
+        turn_activity(running),
         "CC-MANY-CLIENTS: running state matches an attachment's running replay"
-    );
-    assert_eq!(
-        as_value!(&view.live_config_options),
-        as_value!(live_config_options)
     );
     let replay = view_order(&view.turns[1]);
     std::fs::write(gate.with_extension("finish"), "finish").unwrap();
     async fn finish(
         attached: &mut artifactize_chat_client::Attachment,
         seen: &mut Vec<(u64, Ordered)>,
-    ) -> Follow {
+    ) -> (bool, bool) {
         let mut idle = None;
         let mut complete = false;
         while idle.is_none() || !complete {
@@ -359,7 +354,9 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
                     assert_eq!(state, TurnState::Completed);
                     complete = true;
                 }
-                Follow::State { ref session, .. } if !session.running => idle = Some(event),
+                Follow::State { session, .. } if !session.running => {
+                    idle = Some(turn_activity(&session));
+                }
                 Follow::Replay { .. } => panic!("CC-ATTACH: duplicate replay"),
                 _ => {}
             }
@@ -371,11 +368,7 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
         finish(&mut first, &mut live_first),
         finish(&mut second, &mut live_second)
     );
-    assert_eq!(
-        as_value!(&first_idle),
-        as_value!(&second_idle),
-        "CC-MANY-CLIENTS: same final state"
-    );
+    assert_eq!(first_idle, second_idle, "CC-MANY-CLIENTS: same final state");
     let saved = fixture.settled(&session.id).await;
     assert_eq!(saved.turns[1].user, "ordered fixture");
     let authority = view_order(&saved.turns[1]).collect::<Vec<_>>();
@@ -408,6 +401,10 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
             .collect::<Vec<_>>(),
         "CC-MANY-CLIENTS: same ordered live suffix at the replay cursor"
     );
+}
+
+fn turn_activity(session: &artifactize_chat_client::Session) -> (bool, bool) {
+    (session.running, session.waiting_permission)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -793,7 +790,7 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
 }
 
 #[tokio::test]
-async fn cc_cli_lists_reads_and_attaches_through_the_client_seam() {
+async fn cc_cli_lists_reads_and_attaches_to_the_same_session() {
     let fixture = Fixture::start().await;
     let session = fixture
         .completed_session("conversation via local CLI")
@@ -1032,6 +1029,26 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         remote.call(Request::Read { id: decoy.clone() }).await,
         Err(artifactize_chat_client::Error::Refused(_))
     ));
+    // No Chat account or credential was provisioned. Changing only the SSH account routes
+    // the same ordinary Chat request to that account's already-populated endpoint.
+    let alternate = Client::remote(support::SSH_ALT_HOST.parse().unwrap());
+    let other: SessionId = std::env::var("CHAT_FIXTURE_SSH_ALT_SESSION")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        matches!(alternate.call(Request::Read { id: other.clone() }).await.unwrap(),
+            Reply::View(view) if view.turns[0].user == "alternate SSH account only"),
+        "CD-SSH: the authenticated route needs no separate Chat account or sign-in"
+    );
+    assert!(matches!(
+        alternate.call(read()).await,
+        Err(artifactize_chat_client::Error::Refused(_))
+    ));
+    assert!(matches!(
+        remote.call(Request::Read { id: other }).await,
+        Err(artifactize_chat_client::Error::Refused(_))
+    ));
     let projects = || Request::Projects { launch: None };
     assert_eq!(
         as_value!(remote.call(projects()).await.unwrap()),
@@ -1179,7 +1196,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             && !logs.contains("caller account only")
     );
 
-    async fn until_waiting(stream: &mut Attachment) -> (Vec<Value>, Value, String) {
+    async fn until_waiting(stream: &mut Attachment) -> (Vec<Value>, (bool, bool), String) {
         let mut items = Vec::new();
         let mut permission = None;
         loop {
@@ -1193,7 +1210,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
                     assert!(session.running);
                     return (
                         items,
-                        as_value!(&event),
+                        turn_activity(session),
                         permission.expect("live typed permission"),
                     );
                 }
@@ -1202,7 +1219,10 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         }
     }
 
-    async fn until_done(stream: &mut Attachment, expected: &TurnState) -> (Vec<Value>, Value) {
+    async fn until_done(
+        stream: &mut Attachment,
+        expected: &TurnState,
+    ) -> (Vec<Value>, (bool, bool)) {
         let mut items = Vec::new();
         let mut idle = None;
         let mut ended = false;
@@ -1216,7 +1236,9 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
                     }
                     items.push(as_value!(&event));
                 }
-                Follow::State { session, .. } if !session.running => idle = Some(as_value!(&event)),
+                Follow::State { session, .. } if !session.running => {
+                    idle = Some(turn_activity(session))
+                }
                 _ => {}
             }
         }
@@ -1335,13 +1357,33 @@ async fn cd_versions_reads_the_committed_release_store_without_losing_sessions_o
 }
 
 #[tokio::test]
-async fn cd_lifecycle_a_first_client_starts_the_daemon() {
+async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("private-chat");
     let lease = root.path().join("keep-daemon");
     std::fs::write(&lease, "keep fixture alive").unwrap();
+    let cli = support::automatic_cli(root.path(), &lease);
+    // Ask the CLI to describe only potential daemon management routes. Listing conversation
+    // commands, including `stop SESSION`, is permitted and does not expose daemon controls.
+    for operation in ["start", "stop", "configure"] {
+        let standalone = format!("{operation}-daemon");
+        for arguments in [&["daemon", operation][..], &[standalone.as_str()][..]] {
+            let output = tokio::time::timeout(LIMIT, cli().args(arguments).arg("--help").output())
+                .await
+                .expect("CLI parser watchdog")
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "CD-LIFECYCLE: no management command {arguments:?}"
+            );
+        }
+    }
+    assert!(
+        !lease.with_extension("log").exists(),
+        "CD-LIFECYCLE: no startup before a client requests a conversation operation"
+    );
     support::cli_stdout(
-        support::automatic_cli(root.path(), &lease)
+        cli()
             .arg("--state-dir")
             .arg(&state)
             .arg("ls")

@@ -13,17 +13,27 @@ pub fn launch_environment(command: &mut Command) {
     }
 }
 
+pub enum SshAccount {
+    Primary,
+    Alternate,
+}
+
 #[cfg(unix)]
-pub fn ssh_relay(arguments: &[std::ffi::OsString]) -> super::Result<()> {
+pub fn ssh_relay(account: SshAccount, arguments: &[std::ffi::OsString]) -> super::Result<()> {
     use std::os::unix::process::CommandExt;
     let root = std::path::PathBuf::from(
         std::env::var_os("CHAT_FIXTURE_SSH_ROOT").ok_or("Missing SSH fixture")?,
     );
     let library = root.join("account.so");
+    let name = match account {
+        SshAccount::Primary => "fixture-user",
+        SshAccount::Alternate => "fixture-other",
+    };
     let mut relay = Command::new(root.join(&arguments[0]));
     relay
         .args(&arguments[1..])
-        .env("CHAT_FIXTURE_ACCOUNT_HOME", root.join("remote-home"));
+        .env("CHAT_FIXTURE_ACCOUNT_NAME", name)
+        .env("CHAT_FIXTURE_ACCOUNT_HOME", root.join(name));
     // Model the native account database supplied by the remote host, not client profile
     // variables. The real relay derives the profile, state and IPC endpoint on its own.
     #[cfg(target_os = "macos")]
@@ -34,11 +44,15 @@ pub fn ssh_relay(arguments: &[std::ffi::OsString]) -> super::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn ssh_relay(_arguments: &[std::ffi::OsString]) -> super::Result<()> {
+pub fn ssh_relay(account: SshAccount, _arguments: &[std::ffi::OsString]) -> super::Result<()> {
     use tokio::{io, net::windows::named_pipe::ClientOptions};
     // The Windows runner has no disposable account token/profile database. The remote
     // behavior contract still goes through the SSH command and the real daemon's pipe.
-    let endpoint = std::env::var_os("CHAT_FIXTURE_SSH_PIPE").ok_or("Missing remote pipe")?;
+    let key = match account {
+        SshAccount::Primary => "CHAT_FIXTURE_SSH_PIPE",
+        SshAccount::Alternate => "CHAT_FIXTURE_SSH_ALT_PIPE",
+    };
+    let endpoint = std::env::var_os(key).ok_or("Missing remote pipe")?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?
