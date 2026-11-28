@@ -67,9 +67,6 @@ pub fn library_worker() -> OwnedExecutable {
         .expect("own the fixture worker executable")
 }
 
-#[cfg(unix)]
-pub type BeforeIdentity = checkpoints::BeforeIdentity;
-
 #[cfg(windows)]
 pub fn process_in_job(
     child: &tokio::process::Child,
