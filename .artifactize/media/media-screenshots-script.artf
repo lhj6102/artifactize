@@ -6,7 +6,7 @@ artf media-screenshots-script : files = {
     title = "The script captures scenes A, B and C from the real app"
     red_at = "P1"
     instruction = """
-      Read @{artf media-screenshots-script}, its shared capture lifecycle in @{artf media-capture-lifecycle}, the app's feature journeys in @{artf desktop-ux-features}, and the app in @{artf desktop-backend}, @{artf desktop-ui} and @{artf desktop-e2e} as far as the scenes need. Judge whether running the script captures each scene below from the real desktop app at 1920×1080, with real data made through the real CLI and nothing mocked:
+      Read @{artf media-screenshots-script}, its shared capture lifecycle in @{artf media-capture-lifecycle}, the app's feature journeys in @{artf desktop-ux-features}, and the app in @{artf desktop-backend}, @{artf desktop-ui} and @{artf desktop-e2e} as far as the scenes need, and the CLI it drives in @{artf spec-verify-cli} with concrete behaviour in @{artf verify-contract-tests}. Judge whether running the script captures each scene below from the real desktop app at 1920×1080, with real data made through the real CLI and nothing mocked:
 
       A. Verify (J-BAR, J-PANE, J-BRANCH-RUNS, J-MAIN-RUN, J-GRAPH-COLOURS): the Pane with the example's branch and its Run timeline, the Run's graph with mixed verdicts (GREEN, RED, blocked and waiting for a person), and the Review button's waiting count in the bottom bar.
       B. An Artifact's Detail (J-DETAIL, J-DETAIL-NEIGHBOURS) docked over the Run's graph on its Artifact tab: the Artifact between its neighbours, and its evals with their verdicts.
