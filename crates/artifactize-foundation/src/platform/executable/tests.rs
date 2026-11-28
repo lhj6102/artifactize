@@ -43,6 +43,13 @@ impl Fixture {
         canonicalize(&std::env::current_exe().unwrap()).unwrap()
     }
 
+    fn native_image(&self) -> std::path::PathBuf {
+        let source = self.test_binary();
+        let path = self.cwd.join(source.file_name().unwrap());
+        std::fs::copy(source, &path).unwrap();
+        path
+    }
+
     fn copy_program(&self, name: &str) -> std::path::PathBuf {
         let path = self.cwd.join(name);
         std::fs::copy(self.test_binary(), &path).unwrap();
@@ -84,7 +91,7 @@ fn fixture_digest(path: &Path) -> String {
 #[tokio::test]
 async fn launch_uses_the_verified_bytes_cwd_and_environment() {
     let fixture = Fixture::new();
-    let path = fixture.test_binary();
+    let path = fixture.native_image();
     let (child, _stage) = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
         .spawn_with(async |mut command| command.spawn())
@@ -96,7 +103,7 @@ async fn launch_uses_the_verified_bytes_cwd_and_environment() {
 #[tokio::test]
 async fn mismatched_digest_never_reaches_spawn() {
     let fixture = Fixture::new();
-    let path = fixture.test_binary();
+    let path = fixture.native_image();
     let result = fixture
         .launch(&path, &"0".repeat(64), &[])
         .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
@@ -109,7 +116,8 @@ async fn mismatched_digest_never_reaches_spawn() {
 #[tokio::test]
 async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     let fixture = Fixture::new();
-    let path = fixture.script("verified.cmd", "@echo verified script\r\n");
+    fixture.script("sibling.txt", "verified script\r\n");
+    let path = fixture.script("verified.cmd", "@type \"%~dp0sibling.txt\"\r\n");
     let (child, lease) = fixture
         .launch(&path, &fixture_digest(&path), &[])
         .spawn_with(async |mut command| command.spawn())
@@ -132,6 +140,30 @@ async fn extensionless_launch_uses_only_the_verified_image() {
     let (child, _stage) = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
         .spawn_with(async |mut command| command.spawn())
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
+}
+
+// Windows uses an image section that keeps the original name without allowing writes.
+#[cfg(windows)]
+#[tokio::test]
+async fn verified_windows_image_excludes_writers_and_keeps_its_application_directory() {
+    let fixture = Fixture::new();
+    let path = fixture.copy_program("verified.exe");
+    let digest = fixture_digest(&path);
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(open_verified_executable(&path).is_err());
+    drop(writer);
+
+    let (child, _lease) = fixture
+        .launch(&path, &digest, &fixture.args)
+        .spawn_with(async |mut command| {
+            let program = Path::new(command.as_std().get_program());
+            assert_eq!(canonicalize(program)?, canonicalize(&path)?);
+            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+            command.spawn()
+        })
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;

@@ -141,6 +141,8 @@ struct Prepared {
     command: Command,
     lease: Lease,
     until_spawn: Vec<File>,
+    #[cfg(windows)]
+    image: Option<os::ImageView>,
 }
 
 impl Launch<'_> {
@@ -162,9 +164,13 @@ impl Launch<'_> {
             command,
             lease,
             until_spawn,
+            #[cfg(windows)]
+            image,
         } = os::prepare(self, digest)?;
         let child = spawn(command).await;
         drop(until_spawn);
+        #[cfg(windows)]
+        drop(image);
         Ok((child?, lease))
     }
 }
