@@ -89,6 +89,7 @@ pub fn daemon(state: &Path) -> Command {
     command
         .arg("__serve")
         .arg(state)
+        .env("ARTIFACTIZE_STATE_HOME", fixture_profile(state))
         .env("OPENAI_API_KEY", AMBIENT_SECRET)
         .env("ANTHROPIC_API_KEY", PLUGIN_SECRET)
         .env("GEMINI_API_KEY", GEMINI_SECRET)
@@ -97,6 +98,12 @@ pub fn daemon(state: &Path) -> Command {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+// A runtime eval places its temporary directory inside the runner's Verify profile.
+// Each test's Chat state must instead be disjoint from the profile its daemon sees.
+fn fixture_profile(state: &Path) -> PathBuf {
+    state.with_extension("fixture-verify-profile")
 }
 
 pub struct Fixture {
@@ -185,6 +192,7 @@ impl Fixture {
         command
             .arg("--state-dir")
             .arg(&self.state)
+            .env("ARTIFACTIZE_STATE_HOME", fixture_profile(&self.state))
             .kill_on_drop(true);
         command
     }
@@ -607,6 +615,7 @@ fn offline_cli(root: &Path, state: &Path) -> Command {
     command
         .env_remove("CHAT_FIXTURE_DAEMON")
         .env_remove("CHAT_FIXTURE_LEASE")
+        .env("ARTIFACTIZE_STATE_HOME", fixture_profile(state))
         .arg("--state-dir")
         .arg(state)
         .kill_on_drop(true);
@@ -781,9 +790,11 @@ pub fn automatic_cli<'a>(root: &Path, lease: &'a Path) -> impl Fn() -> Command +
     let cli = named("artifactize-chat");
     std::fs::copy(&binaries().cli, &cli).unwrap();
     std::fs::copy(native_fixture(), named("artifactize-chat-daemon")).unwrap();
+    let profile = fixture_profile(lease);
     move || {
         let mut command = Command::new(&cli);
         command
+            .env("ARTIFACTIZE_STATE_HOME", &profile)
             .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
             .env("CHAT_FIXTURE_LEASE", lease)
             .kill_on_drop(true);
