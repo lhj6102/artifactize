@@ -14,13 +14,16 @@ unsafe extern "C" {
 fn apply_inheritable_grant(directory: &File) {
     // Darwin's well-known Everyone UUID. Deliberately grant access through an ACL while
     // leaving the POSIX mode unchanged; an ordinary child will inherit the grant.
-    let text = c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow,file_inherit,directory_inherit:read,execute\n";
+    apply_acl(directory, c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow,file_inherit,directory_inherit:read,execute\n");
+}
+
+fn apply_acl(file: &File, text: &CStr) {
     // SAFETY: text is terminated; check for NULL before owning the allocation.
     let acl = unsafe { acl_from_text(text.as_ptr()) };
     assert!(!acl.is_null(), "{}", io::Error::last_os_error());
     let acl = Acl(acl);
     // SAFETY: the directory and the parsed ACL are both live.
-    status(unsafe { acl_set_fd_np(directory.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED) }).unwrap();
+    status(unsafe { acl_set_fd_np(file.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED) }).unwrap();
 }
 
 #[test]
@@ -32,6 +35,7 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
     let path = parent.path();
     apply_inheritable_grant(&File::open(path).unwrap());
     assert!(!is_private_dir(path).unwrap());
+    assert!(!path_has_no_grants(&native_path(path).unwrap()).unwrap());
 
     let shared = path.join("ordinary child");
     let file = OpenOptions::new()
@@ -43,8 +47,10 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
         .unwrap();
     assert!(!is_private_file(&file).unwrap());
     assert!(!is_owner_only(&file).unwrap());
+    assert!(!path_has_no_grants(&native_path(&shared).unwrap()).unwrap());
     restrict_file(&file).unwrap();
     assert!(is_private_file(&file).unwrap());
+    assert!(path_has_no_grants(&native_path(&shared).unwrap()).unwrap());
 
     let file = create_private_file(&path.join("protected child")).unwrap();
     assert!(is_private_file(&file).unwrap());
@@ -54,4 +60,30 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
     assert!(is_private_dir(&nested).unwrap());
     let temporary = private_tempdir_in("acl-", path).unwrap();
     assert!(is_private_dir(temporary.path()).unwrap());
+}
+
+#[tokio::test]
+async fn native_spawn_refuses_an_ancestor_that_gained_an_acl_grant_while_held() {
+    use crate::platform::process::{resolved_command, spawn_resolved_gated};
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("programs");
+    create_private_dir_all(&dir).unwrap();
+    let path = dir.join("fixture");
+    fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    const OWNER_EXECUTABLE: u32 = 0o700;
+    fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_EXECUTABLE)).unwrap();
+    let command = resolved_command(&path, std::iter::empty::<&str>()).unwrap();
+    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let gate = gate.identify().await.unwrap();
+    apply_acl(
+        &File::open(dir).unwrap(),
+        c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow:add_file\n",
+    );
+    gate.admit().unwrap();
+    assert_eq!(
+        spawning.await.unwrap().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }

@@ -46,9 +46,10 @@ impl Program {
     }
 
     /// Prepare the selected image without searching for it again.
-    /// The protected path guards against replacement by other unprivileged OS users, and the
-    /// pre-exec check rejects changes to the verified file's content up to that check. It does
-    /// not guard against a process of the same user replacing the path before exec.
+    /// Recheck ownership, permissions, and file metadata just before native exec, retaining
+    /// the selected location for programs that use it to find their resources. These checks
+    /// cannot revoke a writable descriptor opened while the file was writable to another user.
+    /// Use [`crate::platform::executable::Launch`] to execute pinned bytes instead.
     pub fn command(
         self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -71,8 +72,8 @@ impl Program {
             stat: self.stat,
         });
         let immediate = check.clone();
-        // SAFETY: the child check uses lstat on preallocated C strings, geteuid,
-        // and integer comparisons. The open image pins the inode.
+        // SAFETY: the child check uses native stat/ACL syscalls, preallocated paths,
+        // stack data and integer comparisons. The open image pins the inode.
         unsafe { command.pre_exec(move || immediate.verify()) };
         Ok(ResolvedCommand { command, check })
     }
@@ -92,15 +93,17 @@ impl Check {
         for parent in &self.parents {
             let stat = lstat(parent.as_c_str())?;
             if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-                || !protected_mode(stat.st_uid, stat.st_mode, true)
+                || !protected(parent, &stat, true)?
             {
                 return Err(io::Error::from_raw_os_error(libc::EACCES));
             }
         }
         let actual = lstat(self.path.as_c_str())?;
         let expected = &self.stat;
-        if actual.st_dev == expected.st_dev
+        if protected(&self.path, &actual, false)?
+            && actual.st_dev == expected.st_dev
             && actual.st_ino == expected.st_ino
+            && actual.st_uid == expected.st_uid
             && actual.st_mode == expected.st_mode
             && actual.st_size == expected.st_size
             && actual.st_mtime == expected.st_mtime
@@ -113,6 +116,27 @@ impl Check {
             Err(io::Error::from_raw_os_error(libc::EACCES))
         }
     }
+}
+
+fn protected(
+    #[cfg_attr(
+        target_os = "linux",
+        expect(unused_variables, reason = "POSIX ACLs are reflected in mode bits")
+    )]
+    path: &std::ffi::CStr,
+    stat: &Stat,
+    allow_sticky: bool,
+) -> io::Result<bool> {
+    // Linux POSIX ACLs use the group mode bits as the effective mask for named
+    // users and groups, so effective write access appears in the mode check.
+    if !protected_mode(stat.st_uid, stat.st_mode, allow_sticky) {
+        return Ok(false);
+    }
+    // Darwin extended ACL grants are independent of the POSIX mode.
+    #[cfg(target_os = "macos")]
+    return crate::platform::private::macos::path_has_no_grants(path);
+    #[cfg(target_os = "linux")]
+    Ok(true)
 }
 
 /// A command whose native exec checks the admitted image even if it is spawned directly.
