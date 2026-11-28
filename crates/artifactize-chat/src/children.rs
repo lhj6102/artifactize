@@ -63,10 +63,9 @@ pub(crate) async fn spawn(state: &Path, launch: executable::Launch<'_>) -> io::R
     let (owned, image) = launch
         .spawn_with(|command| async move {
             let (gate, spawning) = process::spawn_gated(command)?;
-            let registration =
-                Registration::new(state, process::child_identity(gate.pid().await?)?)?;
+            let gate = gate.identify().await?;
+            let registration = Registration::new(state, process::child_identity(gate.pid())?)?;
             gate.admit()?;
-            drop(gate);
             let child = spawning.await.map_err(io::Error::other)??;
             Ok((child, registration))
         })

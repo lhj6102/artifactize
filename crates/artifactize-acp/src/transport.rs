@@ -257,9 +257,9 @@ impl VerifiedAcpLaunch {
         let ((mut child, registration), image) = launch
             .spawn_with(|command| async move {
                 let (gate, spawning) = process::spawn_gated(command)?;
-                let registration = register(process::child_identity(gate.pid().await?)?)?;
+                let gate = gate.identify().await?;
+                let registration = register(process::child_identity(gate.pid())?)?;
                 gate.admit()?;
-                drop(gate);
                 let child = spawning.await.map_err(std::io::Error::other)??;
                 Ok((child, registration))
             })
