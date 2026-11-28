@@ -1536,21 +1536,26 @@ fn a_publication_failure_after_local_settlement_is_saved_locally() {
         return;
     }
     let fixture = fixture();
-    // No real credentials: a loopback store rejects a fake token after local settlement.
-    let server = FakeProvider::start(|_| Reply::Json(403, json!({"error": "forbidden"})));
+    // No real credentials: a loopback store signs the fake token in, then rejects what it is
+    // sent after local settlement.
+    let server = FakeProvider::start(|request| {
+        if request.method == "GET" && request.path == "/v1/whoami" {
+            Reply::Json(
+                200,
+                json!({"principal": "fixture", "scopes": ["read", "publish", "human"]}),
+            )
+        } else {
+            Reply::Json(403, json!({"error": "forbidden"}))
+        }
+    });
     let url = format!("{}/", server.url);
-    fs::write(
-        support::declaration::source_path(fixture.state.join("remote.json")),
-        json!({"url": url, "share": "summary"}).to_string(),
+    let window = window(&fixture, Mode::Review);
+    invoke(
+        &window,
+        "remote_login",
+        json!({"url": url, "share": "summary", "token": "azt_fixturetokenneverreal0123456789"}),
     )
     .unwrap();
-    let credentials = fixture.state.join("auth");
-    os::create_private_dir_all(&credentials);
-    os::write_private_file(
-        &credentials.join("remote-token.json"),
-        json!({"url": url, "token": "fixture-token-never-real"}).to_string(),
-    );
-    let window = window(&fixture, Mode::Review);
     let id = saved(&fixture, "release/signoff").request.id.to_string();
     invoke(&window, "human_open", json!({"id": id, "reload": true})).unwrap();
     invoke(&window, "human_claim", json!({"id": id, "job": 1})).unwrap();
@@ -1577,31 +1582,50 @@ fn a_publication_failure_after_local_settlement_is_saved_locally() {
     );
 }
 
-/// Copy the state's database files (`state.sqlite` and its sidecars) into `backup`.
-fn back_up(state: &Path, backup: &Path) {
-    fs::create_dir_all(backup).unwrap();
-    for suffix in ["", "-wal"] {
-        let name = format!("{}{suffix}", artifactize_core::store::DATABASE);
-        if state.join(&name).exists() {
-            fs::copy(state.join(&name), backup.join(&name)).unwrap();
+/// Every file under `root`, relative to it.
+fn files_under(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                found.push(entry.path().strip_prefix(root).unwrap().to_path_buf());
+            }
         }
+    }
+    found
+}
+
+/// Back up the state folder as a person does: a copy of the whole folder, whatever it holds.
+fn back_up(state: &Path, backup: &Path) {
+    for file in files_under(state) {
+        let target = backup.join(&file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(state.join(&file), target).unwrap();
     }
 }
 
-/// Restore `backup` over the state's database files the way a backup tool does: a new file
-/// renamed into place, so the database keeps its state identity but is another file.
+/// Restore `backup` over the state folder the way a sync tool does: each file a new copy
+/// renamed into place, and what the backup lacks removed (a file still open may stay).
 fn restore(backup: &Path, state: &Path) {
-    let database = artifactize_core::store::DATABASE;
-    for suffix in ["-shm", "-wal"] {
-        let _ = support::declaration::remove_file(state.join(format!("{database}{suffix}")));
-    }
-    for suffix in ["", "-wal"] {
-        let name = format!("{database}{suffix}");
-        if backup.join(&name).exists() {
-            let staged = state.join(format!("{name}.restoring"));
-            fs::copy(backup.join(&name), &staged).unwrap();
-            fs::rename(&staged, state.join(&name)).unwrap();
+    let kept = files_under(backup);
+    for file in files_under(state) {
+        if !kept.contains(&file) {
+            let _ = support::declaration::remove_file(state.join(&file));
         }
+    }
+    for file in kept {
+        let target = state.join(&file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let staged = target.with_file_name(format!(
+            "{}.restoring",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(backup.join(&file), &staged).unwrap();
+        fs::rename(&staged, &target).unwrap();
     }
 }
 
@@ -2545,12 +2569,10 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     assert_eq!(detail["card"]["result"], Value::Null, "nothing to reuse");
     assert_eq!(detail["profile"], "human");
     // Nothing was verified or recorded.
-    assert!(
-        !fixture
-            .state
-            .join(artifactize_core::store::DATABASE)
-            .exists()
-    );
+    let recorded =
+        tauri::async_runtime::block_on(artifactize_core::store::read_catalog(&fixture.state))
+            .unwrap_or_default();
+    assert!(recorded.is_empty(), "{} Runs were recorded", recorded.len());
 
     // Scanning again reads the changed declaration.
     support::declaration::write(
