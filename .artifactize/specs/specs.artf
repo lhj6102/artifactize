@@ -1,0 +1,39 @@
+// The workspace's specs under project-specs/ (#510). Each spec file states what a consumer
+// outside its domain can rely on and what the domain may depend on, and the owner approves it
+// (project-specs/eval-graph.md EG-SPEC-SIGNOFF).
+
+// A spec file project-specs/FILE.
+artf! spec(file, extra_evals = {}) : markdown = {
+  path = "project-specs/@{param file}"
+
+  eval approved : human = {
+    title = "The owner approves the spec"
+    instruction = """
+      Open @{artf self}. Submit GREEN when every clause is something this project should \
+      guarantee and prove the way its section says; otherwise submit RED with an issue for each \
+      clause to change.
+    """
+  }
+
+  ...extra_evals
+}
+
+artf spec-eval-graph = spec!(file = "eval-graph.md")
+
+artf spec-foundation-provider = spec!(file = "foundation-provider.md")
+
+artf spec-verify-engine = spec!(file = "verify-engine/engine.md")
+
+artf spec-verify-library = spec!(file = "verify-engine/library.md")
+
+artf spec-verify-mcp = spec!(file = "verify-engine/mcp.md")
+
+artf spec-verify-cli = spec!(file = "verify-engine/cli.md")
+
+artf spec-acp-adapter = spec!(file = "acp-adapter.md")
+
+artf spec-chat-daemon = spec!(file = "chat-daemon/daemon.md")
+
+artf spec-chat-client = spec!(file = "chat-daemon/client.md")
+
+artf spec-desktop-shell = spec!(file = "desktop-shell.md")

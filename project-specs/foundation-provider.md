@@ -1,0 +1,33 @@
+# Spec: foundation and provider
+
+The base both stacks build on. Everything depends on it, so it holds only what both stacks
+need. Shape of its evals: [eval-graph.md](eval-graph.md).
+
+## Boundary
+
+- **FND-DEPENDS**: `foundation` depends on no other workspace crate.
+- **PRV-DEPENDS**: `provider` depends only on `foundation`.
+
+## Guarantees: foundation
+
+- **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
+- **FND-NO-DOMAIN**: `foundation` knows no LLM, ACP, `.artf`, Chat or Verify concept.
+- **FND-SPAWN**: a spawn runs the executable the caller resolved, in the working directory and with the environment the caller gave, and nothing else.
+- **FND-PROBE**: the isolation probe gives a working directory that is empty, private to the current user and outside every workspace, and removes it afterwards.
+- **FND-PRIVATE**: a private file or directory is readable and writable only by the current operating-system user, on every supported system.
+- **FND-PATHS**: one path names one place: two spellings of the same location normalize to the same value on every supported system.
+
+## Guarantees: provider
+
+- **PRV-OWNS**: `provider` owns credentials (API keys and OAuth sign-ins) and their storage, the direct HTTP clients for LLM providers, the model catalog, the inventory of managed secrets with scrubbing, and one tool-calling turn driver.
+- **PRV-NO-PROCESS**: `provider` never starts an agent CLI. Its model catalog comes from the providers' own endpoints or from static data.
+- **PRV-NO-DOMAIN**: `provider` knows no ACP, Chat session, `.artf` or Verify scheduling concept.
+- **PRV-TOOLS-INJECTED**: the turn driver runs only the tools its caller supplies. Which tools exist, who may run them and what they may touch is the caller's policy.
+- **PRV-CREDENTIAL-USE**: a managed credential is sent only to the provider endpoint it belongs to.
+- **PRV-WITHHELD**: a managed credential is never placed in a tool's arguments, a child process's environment or a plugin's configuration unless the user configured exactly that.
+- **PRV-SCRUB**: scrubbing a text removes every managed secret value from it. Each boundary that emits or stores text applies it: ACP, the Chat daemon and the Verify MCP server.
+
+## Review invariants
+
+- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it there is no moment at which a different file can be run in its place.
+- **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.

@@ -1,0 +1,14 @@
+# Spec: Chat client seam
+
+What a client of the Chat daemon relies on. Consumed by `chat-cli` and the desktop app. Part
+of [the Chat daemon spec](daemon.md).
+
+## Guarantees
+
+- **CC-ONE-SEAM**: `chat-cli` and the desktop app use the same client seam. Whatever one can do with a session, the other can.
+- **CC-OPERATIONS**: a client lists projects and sessions, creates, moves and removes a session, chooses its target, sends a message, stops a turn, answers a permission request and reads a conversation.
+- **CC-ATTACH**: a client that attaches to a session at any time receives the whole conversation so far, then every change as it happens, in order.
+- **CC-MANY-CLIENTS**: several clients attached to one session see the same conversation and the same turn state.
+- **CC-TYPED**: a conversation is typed items: messages, tool calls, plans, permission requests, Tasks with their links, and how each turn ended (completed, stopped, interrupted or failed).
+- **CC-REMOTE-SAME**: a client behaves the same against a local daemon and one reached over SSH.
+- **CC-CLI**: `chat-cli` offers `ls`, `run`, `attach`, `send` and `logs`, each against the local daemon or `--host ssh://…`.

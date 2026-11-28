@@ -1,0 +1,40 @@
+# Spec: Chat daemon
+
+One long-lived process per user that owns every Chat session. Clients come and go; the daemon
+keeps the work running. Its client seam is [client.md](client.md). Shape of its evals:
+[../eval-graph.md](../eval-graph.md).
+
+## Boundary
+
+- **CD-DEPENDS**: `chat-daemon` depends only on `foundation`, `provider` and `acp`. `chat-cli` depends only on the Base and the client seam.
+- **CD-NO-VERIFY**: no Chat crate depends on a Verify crate or on the desktop app.
+
+## Guarantees: ownership
+
+- **CD-SINGLE-OWNER**: one daemon owns a Chat state directory: its sessions, conversations, permissions and warm agent processes. A second daemon on the same directory does not start.
+- **CD-OWN-STORE**: Chat state is separate from the Verify state directory, and only the daemon reads or writes it.
+- **CD-SURVIVES-CLIENTS**: a session and its running turn continue when every client disconnects.
+- **CD-LIFECYCLE**: the user never starts, stops or configures the daemon. It starts when a client needs it and never stops while a turn runs.
+- **CD-VERSIONS**: a client and a daemon of different versions either work together or the client says which side must be updated. An update loses no session and no conversation.
+- **CD-RECOVERY**: after the daemon ends unexpectedly and starts again, a turn that was running is marked interrupted with what it did so far kept, and is never resumed or sent again by itself. No agent process from before keeps running.
+- **CD-PERMISSION-ONCE**: a permission request is answered at most once, by whichever client answers first. Stopping a turn cancels its open requests, and an answer to a request from before a restart is refused.
+
+## Guarantees: access
+
+- **CD-LOCAL-ONLY-USER**: the daemon's local endpoint is reachable only by the operating-system user that owns it.
+- **CD-SSH**: a remote daemon is reached through SSH as the account SSH authenticated, at that account's own local endpoint. The daemon has no accounts of its own and listens on no network port.
+- **CD-SESSION-WORKSPACE**: a session is bound to one workspace. Its agent and its tools act in that workspace, and moving the session takes effect from its next turn.
+
+## Guarantees: agents and plugins
+
+- **CD-TARGETS**: a session runs on an ACP agent through `acp`, or on a direct provider model through the provider's turn driver with the daemon's own workspace tools. Both produce one conversation model.
+- **CD-PLUGINS**: plugins (MCP servers and skills) are configured in one way, the same for Artifactize's and for anyone else's, and a configured plugin is available to every session whichever target runs it.
+- **CD-NO-ARTIFACTIZE**: the daemon knows no `.artf`, Run or Verify state, and has no code path for one particular MCP server.
+- **CD-TASKS**: a tool call that a server turns into an MCP Task shows in the conversation with its status as it changes and the links the server gave. The Task is followed to its end across client disconnects and daemon restarts, and its result reaches the agent.
+- **CD-LINKS-OPAQUE**: the daemon stores and relays links a tool returns without interpreting them.
+- **CD-SCRUBBED**: no managed secret appears in a conversation, an event or a log, and none is handed to an agent or a plugin unless the user configured exactly that.
+
+## Review invariants
+
+- **CD-OWNERSHIP-EXCLUSIVE**: taking and releasing ownership of the state directory leaves no moment with two owners or with a stale owner that still writes.
+- **CD-CALLER-BOUND**: every request on a session, including a permission answer, is checked against the caller the transport authenticated.
