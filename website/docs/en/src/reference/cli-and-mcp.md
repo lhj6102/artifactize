@@ -93,12 +93,9 @@ Every MCP tool accepts an optional `project` argument (absolute project path); i
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `verify_start` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), optional `request_key`, `comment`, `jobs`, `speculate` | Submits a Run and returns its Run ID and initial state. |
-| `verify_status` | **`run`** | Returns saved Run state, counts, elapsed seconds, and `next_check`. |
-| `verify_wait` | **`run`**, optional `seconds` (0–40, default 30) | Waits for Run settlement or the timeout bound. |
-| `verify_watch` | **`run`** | Follows Run changes for up to 30s; sends `notifications/progress` (`update`, `eval_result`, `outcome`) when the host supplies `_meta.progressToken` in request metadata (use `verify_wait` when the host does not display progress). |
-| `verify_result` | **`run`**, optional `cursor` | Returns final verdict and paged `findings`, one per failing request, each summarizing its issues (`ready: false` while running). |
-| `verify_cancel` | **`run`** | Requests cancellation of an open Run. |
+| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), optional `request_key`, `comment`, `jobs`, `speculate` | Submits a Run and returns its Run ID immediately, in a result or a Task. |
+| `run_show` | **`run`**, optional `seconds` (0–40, default 0) | Reads saved Run JSON, including requests and evidence. A positive `seconds` waits for a change or settlement, up to that bound, before reading. |
+| `run_cancel` | **`run`** | Requests cancellation of an open Run. |
 | `status` | optional `scope` (Selection object, default `{"kind":"all"}`) | Predicts current states and `execute`/`reuse`/`wait`/`blocked` actions. |
 | `config_check` | none | Static validation of `.artifactize/` definitions. |
 | `config_expand` | optional `artifact` | What each Artifact's binding (or one Artifact's) expands to, with where it is bound, as `config expand --json` prints it. |
@@ -109,7 +106,6 @@ Every MCP tool accepts an optional `project` argument (absolute project path); i
 | `config_graph` | optional `scope` (Selection object), `impact` (boolean, default `false`) | Static graph of Artifacts, evals, cycles, and relations (`impact: true` includes downstream consumers). |
 | `request_logs` | **`id`**, optional `stream` (`"stdout"\|"stderr"\|"both"`), `tail`, `start`, `end`, `search` | Reads bounded runtime output lines for request `id`. |
 | `run_list` | optional `limit` (default 20), `offset` (default 0) | Lists saved Runs for this project, newest first. |
-| `run_show` | **`run`** | Full saved Run JSON, including the Run origin. |
 | `request_list` | optional `run` | Lists saved requests for this project (or for `run`). |
 | `request_show` | **`id`** | Full saved request JSON. |
 | `session_show` | **`reference`**, optional `summary` (boolean, default `false`) | Reads a saved Agent review conversation (or summary). |
@@ -119,6 +115,12 @@ Every MCP tool accepts an optional `project` argument (absolute project path); i
 | `remote_status` | none | Checks remote review store configuration and reachability. |
 | `cache_show` | **`key`**, optional `history` (boolean, default `false`) | Reads cached record(s) for a 64-hex reuse key. |
 
-Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify_start`, `verify_wait`, `verify_result`, `request_show`, and `request_logs` across a verification loop.
+To verify a project, call `verify` with `{"scope":{"kind":"all"}}`. Keep the returned `run` ID: submission is not a verdict, and the Run continues if the host disconnects. Retrying with the same `request_key` and arguments in the same project returns the same Run; the same key with different arguments is refused. Read the Run with `run_show` (for example `{"run":"RUN_ID","seconds":30}` while machine work can still run). Use `request_show` for a saved request's result or `request_logs` for runtime output. Only `run_cancel` cancels the Run.
+
+Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`, with the Run ID in `_meta["dev.artifactize/run"]`. The Task becomes `completed` when the Run settles, whether the outcome is `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, or `ERROR`. The completed result carries `run` and `outcome` (explicit Run cancellation reports `CANCELLED`). `failed` means a JSON-RPC error; `cancelled` means the Task itself was cancelled. Cancelling the Task does not cancel the Run.
+
+MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed Task previews waiting sign-offs in `waiting_signoffs`. To see all of them, or to check without a Task, find the `DEFERRED` or `WAITING_HUMAN` requests with `run_show` or `request_list`.
+
+Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
 MCP deliberately omits credential login/logout, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.

@@ -100,12 +100,9 @@ codex mcp add artifactize -- artifactize mcp                                    
 
 | 도구 | 인자 | 용도 |
 |---|---|---|
-| `verify_start` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate` | Run을 시작하고 Run ID와 초기 상태를 반환합니다. |
-| `verify_status` | **`run`** | 저장된 Run 상태, 개수, 경과 시간(초), `next_check`를 돌려줍니다. |
-| `verify_wait` | **`run`**, 선택적 `seconds` (0–40, 기본 30) | Run이 끝나거나 제한 시간이 지나면 대기를 멈춥니다. |
-| `verify_watch` | **`run`** | 최대 30초 동안 Run의 진행 상황을 실시간으로 확인합니다. 호스트가 요청 메타데이터에 `_meta.progressToken`을 넣어 호출하면 서버가 `notifications/progress`(`update`, `eval_result`, `outcome`) 알림을 보냅니다. 진행 알림을 표시하지 않는 호스트에서는 `verify_wait`를 쓰세요. |
-| `verify_result` | **`run`**, 선택적 `cursor` | 최종 판정을 반환하고, 실패한 요청마다 issue를 요약한 `findings`를 페이지별로 나눠 제공합니다(실행 중에는 `ready: false`). |
-| `verify_cancel` | **`run`** | 아직 끝나지 않은 Run의 취소를 요청합니다. |
+| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
+| `run_show` | **`run`**, 선택적 `seconds` (0–40, 기본 0) | 요청과 검증 근거를 포함해 저장된 Run을 JSON으로 조회합니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기한 뒤 조회합니다. |
+| `run_cancel` | **`run`** | 아직 끝나지 않은 Run의 취소를 요청합니다. |
 | `status` | 선택적 `scope` (Selection 객체, 기본 `{"kind":"all"}`) | 현재 상태를 보여 주고, `verify`를 실행했을 때 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 알려 줍니다. |
 | `config_check` | 없음 | `.artifactize/` 선언을 정적으로 검증합니다. |
 | `config_expand` | 선택적 `artifact` | 각 Artifact(또는 하나)의 바인딩을 펼친 결과를 바인딩한 위치와 함께 반환합니다. 형식은 `config expand --json`과 같습니다. |
@@ -116,7 +113,6 @@ codex mcp add artifactize -- artifactize mcp                                    
 | `config_graph` | 선택적 `scope` (Selection 객체), `impact` (불리언, 기본 `false`) | Artifact, eval, 순환 참조로 묶인 항목, 각 입력을 사용하는 eval을 조회합니다(`impact: true`를 지정하면 해당 Artifact에 의존하는 하위 항목도 표시). |
 | `request_logs` | **`id`**, 선택적 `stream` (`"stdout"\|"stderr"\|"both"`), `tail`, `start`, `end`, `search` | 요청 `id`의 Runtime 출력 줄을 조회합니다. |
 | `run_list` | 선택적 `limit` (기본 20), `offset` (기본 0) | 이 프로젝트에서 실행한 Run의 기록을 최신순으로 보여 줍니다. |
-| `run_show` | **`run`** | Run을 시작한 곳을 포함해 저장된 Run의 전체 JSON을 조회합니다. |
 | `request_list` | 선택적 `run` | 이 프로젝트의 요청 목록을 조회하며, `run`을 지정하면 해당 Run의 요청만 보여 줍니다. |
 | `request_show` | **`id`** | 저장된 요청의 전체 JSON을 조회합니다. |
 | `session_show` | **`reference`**, 선택적 `summary` (불리언, 기본 `false`) | 저장된 Agent 리뷰 대화(또는 요약)를 조회합니다. |
@@ -126,6 +122,12 @@ codex mcp add artifactize -- artifactize mcp                                    
 | `remote_status` | 없음 | 팀 리뷰 저장소 설정과 연결 가능 여부를 확인합니다. |
 | `cache_show` | **`key`**, 선택적 `history` (불리언, 기본 `false`) | 64자리 16진수 재사용 키의 캐시 기록을 조회합니다. |
 
-조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify_start`, `verify_wait`, `verify_result`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
+프로젝트를 검증하려면 `verify`에 `{"scope":{"kind":"all"}}`을 넘기세요. 호출 결과로 받은 `run` ID는 따로 보관하세요. 제출이 곧 검증 판정은 아니며, 호스트 연결을 끊어도 Run은 계속 실행됩니다. 같은 프로젝트에서 `request_key`와 나머지 인자를 그대로 넘겨 다시 호출하면 같은 Run을 돌려줍니다. 같은 키에 다른 인자를 넘기면 호출이 거부됩니다. Run은 `run_show`로 확인합니다. 실행할 자동 평가가 남아 있다면 예를 들어 `{"run":"RUN_ID","seconds":30}`을 넘기세요. 저장된 요청의 결과는 `request_show`, runtime 출력은 `request_logs`로 확인합니다. Run을 취소하려면 `run_cancel`을 호출하세요.
+
+호스트가 MCP Tasks 확장(2026-07-28)을 지원한다고 알리면 `verify`는 Task를 반환합니다. Run ID는 `_meta["dev.artifactize/run"]`에 들어 있습니다. Run이 끝나면 결과가 `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, `ERROR` 중 무엇이든 Task 상태는 `completed`가 됩니다. 완료 결과에는 `run`과 `outcome`이 담깁니다. Run을 직접 취소한 경우 `outcome`은 `CANCELLED`입니다. `failed`는 JSON-RPC 오류, `cancelled`는 Task 자체를 취소했다는 뜻입니다. Task를 취소해도 Run은 취소되지 않습니다.
+
+MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 Task의 `waiting_signoffs`에서는 대기 중인 승인 요청 일부를 확인할 수 있습니다. 전체 요청을 확인하거나 Task 없이 조회하려면 `run_show`나 `request_list`에서 `DEFERRED` 또는 `WAITING_HUMAN` 요청을 찾으세요.
+
+조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
 백엔드 로그인이나 로그아웃, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
