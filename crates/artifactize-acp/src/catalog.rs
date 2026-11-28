@@ -1856,20 +1856,31 @@ fn resolve_registry_spec(
     None
 }
 
-/// Helper to read the executable's launcher fingerprint for an agent spec.
+/// Read the executable's launcher fingerprint using the current profile's inventory.
 pub fn compute_launcher_fingerprint(
     spec: &AgentSpec,
     worktree: &Path,
 ) -> Result<LauncherFingerprint, String> {
-    Ok(crate::launcher::Launcher::plan(
+    compute_launcher_fingerprint_in(spec, worktree, State::Path(None))
+}
+
+/// Read the executable's launcher fingerprint with the chosen state's inventory.
+pub fn compute_launcher_fingerprint_in(
+    spec: &AgentSpec,
+    worktree: &Path,
+    state: State<'_>,
+) -> Result<LauncherFingerprint, String> {
+    let redactor = inventory(state.path()).stream_with(spec.known_secrets());
+    crate::launcher::Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),
         worktree,
         Some(worktree),
         &spec.build_env(true),
         false,
-    )?
-    .fingerprint)
+    )
+    .map(|launcher| launcher.fingerprint)
+    .map_err(|message| redactor.redact_all(&message))
 }
 
 #[cfg(test)]

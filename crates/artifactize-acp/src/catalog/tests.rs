@@ -63,3 +63,51 @@ async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shad
     );
     assert!(!is_chat_agent("my-acp", Some(&state), Some(&worktree)));
 }
+
+#[tokio::test]
+async fn launch_plan_errors_are_scrubbed_with_the_explicit_profile() {
+    use artifactize_provider::{auth::providers::save_key, names::HttpProvider};
+
+    const MANAGED: &str = "managed-provider-test-value";
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("profile.chat");
+    let worktree = root.path().join("work");
+    std::fs::create_dir(&worktree).unwrap();
+    let location = platform::credentials(Some(&root.path().join("profile"))).unwrap();
+    save_key(&location, HttpProvider::Anthropic, MANAGED.parse().unwrap())
+        .await
+        .unwrap();
+    let id: AgentId = "test-agent".parse().unwrap();
+    save_custom_agent(
+        Some(&state),
+        Some(&worktree),
+        CustomAgent {
+            id: id.clone(),
+            name: "Test agent".into(),
+            command: platform::path_text(&worktree.join(MANAGED).join("missing-program")),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env_keys: Vec::new(),
+            registry: None,
+            entrypoint_sha256: None,
+        },
+        BTreeMap::new(),
+        &[],
+    )
+    .await
+    .unwrap();
+    let state = State::Path(Some(&state));
+    let spec = resolve_spec_in(&id, state, Some(&worktree)).unwrap();
+    for error in [
+        compute_launcher_fingerprint_in(&spec, &worktree, state).unwrap_err(),
+        crate::transport::verify_launch_in(state, &worktree, &id)
+            .err()
+            .expect("the configured program does not exist"),
+    ] {
+        assert!(error.contains("missing-program"), "{error}");
+        assert!(
+            !error.contains(MANAGED),
+            "a provider key escaped the ACP edge"
+        );
+    }
+}
