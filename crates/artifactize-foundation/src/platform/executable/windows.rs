@@ -1,10 +1,11 @@
 use super::super::private::{create_private_file, file_identity, private_tempdir_in};
 use super::{DigestBytes, Launch, Lease, Prepared, file_digest};
 use std::{
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom},
     os::windows::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::process::Command;
@@ -71,30 +72,98 @@ fn is_batch(path: &Path) -> bool {
     extension_is(path, "cmd") || extension_is(path, "bat")
 }
 
-/// A native `.exe` is already exact. For other names, don't let Rust's appended `.exe`
-/// search select a neighbor: explicitly dispatch a batch file, or give an opened native
-/// image a private, pinned `.exe` name.
-pub(in crate::platform) fn resolved_command(
-    path: &Path,
-    args: &[std::ffi::OsString],
-) -> io::Result<(Command, Lease, bool)> {
-    if extension_is(path, "exe") {
-        let mut command = Command::new(path);
-        command.args(args);
-        return Ok((command, Lease::default(), false));
+/// An image opened without sharing writes or deletes, under pinned ancestors.
+pub struct Program {
+    path: PathBuf,
+    canonical: PathBuf,
+    image: File,
+    ancestors: Vec<File>,
+}
+
+impl Program {
+    pub(in crate::platform) fn open(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch requires a resolved absolute program",
+            ));
+        }
+        // Bind the caller's spelling first; canonicalization must not change which
+        // file is selected if an alias or ancestor is replaced before it is pinned.
+        let selected = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        let canonical = std::fs::canonicalize(path)?;
+        let ancestors = pin_ancestors(&canonical)?;
+        let image = open_verified_executable(&canonical)?;
+        if file_identity(&selected)? != file_identity(&image)? {
+            return Err(changed());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            canonical,
+            image,
+            ancestors,
+        })
     }
-    let path = std::fs::canonicalize(path)?;
-    let mut guards = pin_ancestors(&path)?;
-    let file = open_verified_executable(&path)?;
-    if is_batch(&path) {
-        guards.push(file);
-        let (command, interpreter_guards) = batch::command(&path, args)?;
-        guards.extend(interpreter_guards);
-        return Ok((command, Lease::pinned(guards), true));
+
+    /// The selected spelling, before reparse point expansion.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
-    let (command, stage, staged_guards) = stage_native(file, args, None)?;
-    // The private stage, not the original name, is used after preparation.
-    Ok((command, Lease::staged(stage, staged_guards), false))
+
+    /// The pinned name of the selected image.
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical
+    }
+
+    /// Execute an exact `.exe` name, dispatch a pinned script, or stage an extensionless
+    /// native image so Rust's appended `.exe` search never selects a different file.
+    pub fn command(
+        self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> io::Result<super::super::process::ResolvedCommand> {
+        use super::super::process::ResolvedCommand;
+        let Self {
+            canonical,
+            image,
+            mut ancestors,
+            ..
+        } = self;
+        if extension_is(&canonical, "exe") {
+            ancestors.push(image);
+            let mut command = Command::new(canonical);
+            command.args(args);
+            return Ok(ResolvedCommand::native(
+                command,
+                Lease::default(),
+                false,
+                ancestors,
+            ));
+        }
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        if is_batch(&canonical) {
+            ancestors.push(image);
+            let (command, interpreter_guards) = batch::command(&canonical, &args)?;
+            return Ok(ResolvedCommand::native(
+                command,
+                Lease::pinned(ancestors),
+                true,
+                interpreter_guards,
+            ));
+        }
+        let (command, stage, staged_guards) = stage_native(image, &args, None)?;
+        Ok(ResolvedCommand::native(
+            command,
+            Lease::staged(stage, staged_guards),
+            false,
+            Vec::new(),
+        ))
+    }
 }
 
 pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Prepared> {

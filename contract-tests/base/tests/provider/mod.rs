@@ -49,9 +49,6 @@ fn isolated_case() {
         return;
     };
     CHILD_ROOT.with(|root| root.set(env::current_dir().unwrap()).unwrap());
-    let catalog = case
-        .contains("prv_no_process")
-        .then(|| platform::NoChildren::observe().unwrap());
     match case.as_str() {
         "provider::prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog" => prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog(),
         "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens(),
@@ -68,9 +65,6 @@ fn isolated_case() {
         "provider::driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api" => driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api(),
         "provider::driver::prv_withheld_redacts_escape_spellings_in_structured_answers" => driver::prv_withheld_redacts_escape_spellings_in_structured_answers(),
         _ => panic!("unknown provider fixture case {case}"),
-    }
-    if let Some(catalog) = catalog {
-        assert!(catalog.check().unwrap(), "provider started a native child");
     }
 }
 

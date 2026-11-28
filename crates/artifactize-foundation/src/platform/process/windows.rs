@@ -45,19 +45,28 @@ use windows_sys::Win32::{
     },
 };
 
+pub use crate::platform::executable::windows::Program;
+
 /// A command whose image name has already been made exact by the platform layer.
 pub struct ResolvedCommand {
     command: tokio::process::Command,
     image: Lease,
     batch: bool,
+    until_spawn: Vec<std::fs::File>,
 }
 
 impl ResolvedCommand {
-    pub(in crate::platform) fn native(command: Command, image: Lease, batch: bool) -> Self {
+    pub(in crate::platform) fn native(
+        command: Command,
+        image: Lease,
+        batch: bool,
+        until_spawn: Vec<std::fs::File>,
+    ) -> Self {
         Self {
             command,
             image,
             batch,
+            until_spawn,
         }
     }
 
@@ -340,6 +349,10 @@ impl IdentifiedGate {
 /// Spawn a prepared command suspended in an owned Job. Verified launch hands this
 /// function an exact native application; ordinary user commands use `spawn_resolved_gated`.
 pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    spawn_resolved_gated(prepared(command)?)
+}
+
+fn prepared(command: Command) -> io::Result<ResolvedCommand> {
     let program = std::path::Path::new(command.as_std().get_program());
     if !program.is_absolute() || !crate::platform::executable::windows::extension_is(program, "exe")
     {
@@ -348,7 +361,12 @@ pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<
             "expected an exact prepared Windows application",
         ));
     }
-    spawn_resolved_gated(ResolvedCommand::native(command, Lease::default(), false))
+    Ok(ResolvedCommand::native(
+        command,
+        Lease::default(),
+        false,
+        Vec::new(),
+    ))
 }
 
 /// Spawn a resolved ordinary command suspended; keep its image lease for the Job's child.
@@ -372,6 +390,7 @@ fn spawn_gated_with(
         let _guard = SPAWN.lock().unwrap();
         command.spawn()
     };
+    drop(std::mem::take(&mut command.until_spawn));
     let child = spawned.and_then(|mut child| match job.assign(&child) {
         Ok(()) => Ok(child),
         Err(error) => {
@@ -451,6 +470,11 @@ async fn admitted((gate, spawning): (Gate, JoinHandle<io::Result<Child>>)) -> io
 /// Its job keeps it and everything it starts from outliving its owner.
 pub async fn spawn_windowless(command: ResolvedCommand) -> io::Result<Child> {
     admitted(spawn_gated_with(command, CREATE_NO_WINDOW)?).await
+}
+
+/// Launch a windowless command whose image is already held by `Launch::spawn_with`.
+pub async fn spawn_prepared_windowless(command: Command) -> io::Result<Child> {
+    spawn_windowless(prepared(command)?).await
 }
 
 /// Resume every thread of a process created suspended; it has exactly one. Its handle is

@@ -256,32 +256,6 @@ impl Inventory {
         )
     }
 
-    /// Whether scalar values read in order reconstruct a managed credential. Separators
-    /// from the JSON encoding are not part of what a consumer receives as argument values.
-    pub(crate) fn contains_joined_values<'a>(
-        &self,
-        values: impl IntoIterator<Item = &'a serde_json::Value>,
-    ) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        fn append(value: &serde_json::Value, joined: &mut String) {
-            use serde_json::Value;
-            match value {
-                Value::String(text) => joined.push_str(text),
-                Value::Array(items) => items.iter().for_each(|item| append(item, joined)),
-                Value::Object(fields) => fields.values().for_each(|value| append(value, joined)),
-                Value::Number(_) | Value::Bool(_) => joined.push_str(&value.to_string()),
-                Value::Null => {}
-            }
-        }
-        let mut joined = String::new();
-        for value in values {
-            append(value, &mut joined);
-        }
-        self.contains(&joined)
-    }
-
     /// Scrub string values and object keys before an external JSON payload crosses a boundary.
     pub fn scrub_json(&self, value: &mut serde_json::Value) -> bool {
         use serde_json::Value;
@@ -339,5 +313,21 @@ impl Inventory {
         } else {
             Ok(false)
         }
+    }
+}
+
+/// Flatten decoded JSON argument values in their delivered order, not their wire syntax.
+pub(crate) fn append_scalar_values(value: &serde_json::Value, joined: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => joined.push_str(text),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| append_scalar_values(item, joined)),
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|value| append_scalar_values(value, joined)),
+        Value::Number(_) | Value::Bool(_) => joined.push_str(&value.to_string()),
+        Value::Null => {}
     }
 }

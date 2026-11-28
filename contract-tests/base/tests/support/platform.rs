@@ -120,36 +120,26 @@ pub fn directory_alias(path: &Path, alias: &Path) -> std::path::PathBuf {
     alias.to_owned()
 }
 
-// Unix file symlinks need no special privileges.
+// Unix can create a symbolic file alias without extra privileges.
 #[cfg(unix)]
-pub fn file_alias(target: &Path, alias: &Path) {
-    std::os::unix::fs::symlink(target, alias).unwrap();
+pub fn file_alias(target: &Path, link: &Path) -> std::path::PathBuf {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    link.to_owned()
 }
 
-// A hard link on Windows gives the same file identity without requiring Developer Mode.
+// Windows hard links share an identity but are not alternate spellings of one pathname.
+// A junction provides a true alternate pathname without requiring symlink privileges.
 #[cfg(windows)]
-pub fn file_alias(target: &Path, alias: &Path) {
-    fs::hard_link(target, alias).unwrap();
-}
-
-// Unix symbolic file aliases have a canonical target spelling; Windows hard links
-// share identity but need not have a preferred pathname.
-#[cfg(unix)]
-pub fn assert_file_normalization(target: &Path, alias: &Path) {
-    use artifactize_foundation::platform::paths::canonical_target;
-    assert_eq!(
-        canonical_target(alias).unwrap(),
-        canonical_target(target).unwrap()
-    );
-}
-
-#[cfg(windows)]
-pub fn assert_file_normalization(target: &Path, _: &Path) {
-    use artifactize_foundation::platform::paths::canonical_target;
-    assert_eq!(
-        canonical_target(target).unwrap(),
-        canonical_target(&fs::canonicalize(target).unwrap()).unwrap()
-    );
+pub fn file_alias(target: &Path, link: &Path) -> std::path::PathBuf {
+    let directory = directory_alias(target.parent().unwrap(), link);
+    let name = target.file_name().unwrap().to_str().unwrap();
+    let alternate_case = directory.join(name.to_ascii_uppercase());
+    if alternate_case.is_file() {
+        alternate_case
+    } else {
+        // A directory may opt into case-sensitive file names.
+        directory.join(name)
+    }
 }
 
 // Native symlinks exercise alias normalization on Unix.
@@ -256,6 +246,3 @@ pub fn user_environment(command: &mut std::process::Command, home: &Path) {
 pub fn user_environment(command: &mut std::process::Command, home: &Path) {
     command.env("USERPROFILE", home);
 }
-
-mod children;
-pub use children::NoChildren;

@@ -944,12 +944,10 @@ dependencies = [
  "artifactize-foundation",
  "artifactize-provider",
  "base64 0.22.1",
- "libc",
  "rig-core",
  "serde_json",
  "tokio",
  "url",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

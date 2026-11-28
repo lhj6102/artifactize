@@ -51,7 +51,7 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
 }
 
 mod image;
-mod interpreter;
+pub(in crate::platform) mod interpreter;
 
 /// Bind the working directory by descriptor and every image in the interpreter chain
 /// to bytes protected from replacement. The kernel never opens the source script or

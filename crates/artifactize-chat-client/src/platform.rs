@@ -346,7 +346,7 @@ fn spawn_daemon(executable: &Path, state: &Path, profile: Option<&Path>) -> io::
 
 pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
     let cwd = files::current_directory().map_err(|error| error.to_string())?;
-    let ssh = program::resolve_with(Path::new("ssh"), &cwd, |key| std::env::var_os(key))
+    let ssh = process::resolve_with(Path::new("ssh"), &cwd, |key| std::env::var_os(key))
         .map_err(|error| format!("Cannot locate OpenSSH: {error}"))?;
     // SSH's remote command is one fixed program invocation. Untrusted URL fields are never
     // interpolated into the remote shell, and option parsing stops before the destination.
@@ -362,7 +362,7 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
         "artifactize-chat-daemon".into(),
         "__relay".into(),
     ]);
-    let mut daemon = process::resolved_command(&ssh, args).map_err(|err| err.to_string())?;
+    let mut daemon = ssh.command(args).map_err(|err| err.to_string())?;
     let inventory = artifactize_provider::secret::Inventory::read(None, None);
     daemon.env_clear().envs(
         std::env::vars_os().filter(|(_, value)| !inventory.contains(&value.to_string_lossy())),

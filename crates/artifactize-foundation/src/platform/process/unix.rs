@@ -19,6 +19,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod program;
+pub use program::{Program, ResolvedCommand};
+
 /// The child's process scope, killed when dropped.
 pub struct Child {
     child: Option<tokio::process::Child>,
@@ -342,25 +345,35 @@ impl Drop for Child {
 
 /// Spawn `command` in a new process session, held before exec until admitted.
 pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
-    spawn(configure_scope(command, Scope::Session)?)
+    spawn(configure_scope(command, Scope::Session)?, None)
+}
+
+/// Spawn a resolved command and verify its identity again after the gate admits it.
+pub fn spawn_resolved_gated(
+    command: ResolvedCommand,
+) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    let (command, check) = command.into_parts();
+    spawn(configure_scope(command, Scope::Session)?, Some(check))
 }
 
 /// Spawn the verified file with the stack's process-group/admission lifecycle.
 pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
-    let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
+    let (mut spawned, lease) = launch
+        .spawn_with(|command| spawn_immediate(command, Scope::Session))
+        .await?;
     spawned.verified = Some(lease);
     Ok(spawned)
 }
 
 /// Spawn a supervised command in its own session, running at once.
-pub async fn spawn_now(command: Command) -> io::Result<Child> {
-    spawn_immediate(command, Scope::Session).await
+pub async fn spawn_now(command: ResolvedCommand) -> io::Result<Child> {
+    spawn_immediate(command.into_parts().0, Scope::Session).await
 }
 
 /// Start work whose owner recovers the entire current session on restart. Such
 /// a child still has a private process group for ordinary supervision.
-pub async fn spawn_in_owner_session(command: Command) -> io::Result<Child> {
-    spawn_immediate(command, Scope::Group).await
+pub async fn spawn_in_owner_session(command: ResolvedCommand) -> io::Result<Child> {
+    spawn_immediate(command.into_parts().0, Scope::Group).await
 }
 
 async fn spawn_immediate(command: Command, scope: Scope) -> io::Result<Child> {
@@ -407,25 +420,32 @@ fn start_session(command: &mut Command) {
 }
 
 /// Spawn in a session of its own, for a desktop handoff that outlives artifactize.
-pub fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_detached(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+    let (mut command, _) = command.into_parts();
     start_session(&mut command);
     command.spawn()
 }
 
-pub fn spawn_run(command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }
 
 /// Spawn a program that hands part of its work to the desktop, such as a sign-in that opens
 /// the browser, as [`spawn_now`] does: Unix programs open no console window.
-pub async fn spawn_windowless(command: Command) -> io::Result<Child> {
+pub async fn spawn_windowless(command: ResolvedCommand) -> io::Result<Child> {
     spawn_now(command).await
+}
+
+/// Launch a windowless command whose image is already held by `Launch::spawn_with`.
+pub async fn spawn_prepared_windowless(command: Command) -> io::Result<Child> {
+    spawn_immediate(command, Scope::Session).await
 }
 
 /// A desktop handoff whose output pipes a Tool log drains. Like [`spawn_detached`] it gets
 /// its own session; it also ignores SIGPIPE, so that once nobody reads the pipes any more (the
 /// review's process exited) a write fails with EPIPE instead of killing the program.
-pub fn spawn_watched(mut command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_watched(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+    let (mut command, _) = command.into_parts();
     // SAFETY: the forked child calls only setsid and signal, which are async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -654,7 +674,10 @@ impl Drop for Gate {
     }
 }
 
-fn spawn(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+fn spawn(
+    mut command: Command,
+    check: Option<Arc<program::Check>>,
+) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     let (parent, child) = UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let (admitted, admission) = mpsc::channel();
@@ -693,7 +716,9 @@ fn spawn(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>
             let mut admission = 0_u8;
             loop {
                 match libc::read(fd, (&mut admission as *mut u8).cast(), 1) {
-                    1 if admission == GATE_ADMIT => return Ok(()),
+                    1 if admission == GATE_ADMIT => {
+                        return check.as_ref().map_or(Ok(()), |check| check.verify());
+                    }
                     -1 => {
                         let error = io::Error::last_os_error();
                         if error.raw_os_error() != Some(libc::EINTR) {

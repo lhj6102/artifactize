@@ -281,14 +281,12 @@ fn protect_response(
             "Provider response contained a protected credential in a tool call.",
         )
     };
-    let crossed = delivery::crosses_kinds(&response.choice, inventory);
-    let arguments = response.choice.iter().filter_map(|item| match item {
-        AssistantContent::ToolCall(call) => Some(&call.function.arguments),
-        _ => None,
-    });
-    if inventory.contains_joined_values(arguments) {
+    use delivery::Protection;
+    let protection = delivery::protection(&response.choice, inventory);
+    if protection == Protection::RejectCall {
         return Err(invalid());
     }
+    let crossed = protection == Protection::WithholdDisplay;
     inventory.scrub_joined(
         &mut response
             .choice
@@ -314,7 +312,8 @@ fn protect_response(
             _ => None,
         })
         .collect();
-    let protected_reasoning = crossed || inventory.contains(&summaries);
+    let protected_reasoning =
+        crossed || protection == Protection::WithholdReasoning || inventory.contains(&summaries);
     for item in &mut response.choice {
         match item {
             AssistantContent::ToolCall(call) => {

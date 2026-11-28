@@ -5,7 +5,7 @@ use artifactize_foundation::platform::{
     paths::{canonical_target, paths_equal},
     private::{create_private_dir, create_private_file, restrict_file},
     probe,
-    process::{resolved_command, spawn_now},
+    process::{self, spawn_now},
     program::resolve_with,
 };
 
@@ -71,7 +71,11 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
 
     // The ordinary process seam must likewise avoid the adjacent native decoy.
     run(async {
-        let mut command = resolved_command(&path, [&receipts]).unwrap();
+        let program = process::resolve_with(Path::new(&program), &cwd, |key| {
+            (key == "PATH").then(|| env::join_paths([&bin]).unwrap())
+        })
+        .unwrap();
+        let mut command = program.command([&receipts]).unwrap();
         command
             .current_dir(&cwd)
             .env_clear()
@@ -281,9 +285,11 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     );
     let record = real.join("record");
     fs::write(&record, b"identity").unwrap();
-    let record_alias = separate.join("record alias");
-    platform::file_alias(&record, &record_alias);
+    let record_alias = platform::file_alias(&record, &separate.join("record alias"));
     assert!(paths_equal(&record, &record_alias));
-    platform::assert_file_normalization(&record, &record_alias);
+    assert_eq!(
+        canonical_target(&record_alias).unwrap(),
+        canonical_target(&record).unwrap()
+    );
     assert_ne!(canonical_target(&nested).unwrap(), expected);
 }

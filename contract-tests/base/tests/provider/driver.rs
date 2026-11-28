@@ -385,6 +385,7 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                     REFRESH_TOKEN,
                 ];
                 protected_tool_rounds(&location, protected).await;
+                mixed_tool_response_cannot_reassemble_a_credential(&location).await;
 
                 let endpoint = Endpoint::new([Reply::json(
                     serde_json::json!({"data":[{
@@ -485,6 +486,47 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
             })
         },
     );
+}
+
+async fn mixed_tool_response_cannot_reassemble_a_credential(location: &Location) {
+    let (first, last) = OPENAI_KEY.split_at(OPENAI_KEY.len() / 2);
+    for tools in [Tools::Offered, Tools::Disabled] {
+        let text = serde_json::json!({"role": "assistant", "content": first}).to_string();
+        let call = serde_json::json!({
+            "tool_calls": [{
+                "index": 0, "id": "fixture-call", "type": "function",
+                "function": {"name": OFFERED, "arguments": serde_json::json!({"payload": last}).to_string()},
+            }],
+        }).to_string();
+        let endpoint = Endpoint::new([
+            chat_reply(&[(&text, "null"), (&call, r#""tool_calls""#)]),
+            final_reply(),
+        ]);
+        let (client, model) = client(&endpoint, location).await;
+        let mut caller = Caller::default();
+        let mut request = offered_request();
+        let answer = match drive(&client, &model, &mut caller, &mut request, tools).await {
+            Ok(Answer::Final(answer)) => serde_json::to_string(&answer).unwrap(),
+            Ok(Answer::ToolsDisabled) => String::new(),
+            Err(failure) => failure.message,
+        };
+        // The caller must not be able to recover both halves, even if one appears
+        // in delivery and the other in an invocation, replay, output, or diagnostic.
+        let surfaces = [
+            answer,
+            caller.delivered_text(),
+            caller.delivery.concat(),
+            serde_json::to_string(&request).unwrap(),
+            serde_json::to_string(&caller.output).unwrap(),
+            serde_json::to_string(&caller.invocations).unwrap(),
+            serde_json::to_string(&caller.attempts).unwrap(),
+        ];
+        assert!(
+            !surfaces.iter().any(|text| text.contains(first))
+                || !surfaces.iter().any(|text| text.contains(last))
+        );
+        assert!(!endpoint.finish().is_empty());
+    }
 }
 
 async fn protected_tool_rounds(location: &Location, protected: [&str; 5]) {
