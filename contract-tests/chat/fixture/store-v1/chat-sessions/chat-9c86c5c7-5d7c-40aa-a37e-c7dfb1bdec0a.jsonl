@@ -1,0 +1,6 @@
+{"at":"2026-11-28T14:11:34.900875412Z","send":1,"kind":"send","text":"Golden conversation from Chat store schema 1","engine":"ACP (fixture-agent)"}
+{"at":"2026-11-28T14:11:34.900943906Z","send":1,"kind":"message","turn":1,"message":{"role":"user","content":[{"type":"text","text":"Golden conversation from Chat store schema 1"}]}}
+{"at":"2026-11-28T14:11:35.065093559Z","send":1,"kind":"delivery","turn":1,"attempt":1,"block":"text-0","contentKind":"text","text":"begin. ","state":"delta"}
+{"at":"2026-11-28T14:11:35.065134193Z","send":1,"kind":"delivery","turn":1,"attempt":1,"block":"text-0","contentKind":"text","text":"finish.","state":"delta"}
+{"at":"2026-11-28T14:11:35.065154368Z","send":1,"kind":"message","turn":1,"message":{"role":"assistant","id":null,"content":[{"type":"text","text":"begin. finish."}]}}
+{"at":"2026-11-28T14:11:35.065241656Z","send":1,"kind":"answer","outcome":"completed","value":"begin. finish."}

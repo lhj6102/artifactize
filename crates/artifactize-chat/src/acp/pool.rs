@@ -45,11 +45,11 @@ impl WarmChild {
         launch: &VerifiedAcpLaunch,
         generation: u64,
         worktree: &Path,
-        (managed, state): (&Inventory, &Path),
+        (managed, owner): (&Inventory, &artifactize_chat_client::platform::Owner),
     ) -> Result<Self, Problem> {
         let (connection, child) = launch
             .spawn_registered(worktree, managed, |identity| {
-                Registration::new(state, identity)
+                Registration::new(owner, identity)
             })
             .await?;
         let executable_sha256 = launch.fingerprint().executable_sha256.clone();

@@ -254,8 +254,6 @@ pub fn assert_no_network(pid: u32) {
 
 #[cfg(target_os = "linux")]
 pub struct ReadWatch(std::fs::File);
-#[cfg(not(target_os = "linux"))]
-pub struct ReadWatch;
 
 #[cfg(target_os = "linux")]
 pub fn observe_reads(path: &Path) -> ReadWatch {
@@ -287,24 +285,74 @@ pub fn observe_reads(path: &Path) -> ReadWatch {
     );
     ReadWatch(watch)
 }
-#[cfg(not(target_os = "linux"))]
-pub fn observe_reads(_path: &Path) -> ReadWatch {
-    // inotify is Linux-only. All platforms still exercise refusal and file snapshots.
-    ReadWatch
-}
+#[cfg(target_os = "linux")]
 impl ReadWatch {
     pub fn assert_unread(self) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::{self, Read};
-            let mut watch = self.0;
-            let mut event = [0u8; 1024];
-            assert!(
-                matches!(watch.read(&mut event), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-                "CD-OWN-STORE / CD-NO-ARTIFACTIZE: an out-of-domain process opened the watched file"
-            );
-        }
+        use std::io::{self, Read};
+        let mut watch = self.0;
+        let mut event = [0u8; 1024];
+        assert!(
+            matches!(watch.read(&mut event), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "CD-OWN-STORE / CD-NO-ARTIFACTIZE: an out-of-domain process opened the watched file"
+        );
     }
+}
+
+pub async fn shutdown(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().expect("fixture daemon is live");
+        // SAFETY: pid is the owned, unreaped fixture child.
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+        let exit = tokio::time::timeout(super::LIMIT, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success(), "Chat did not exit gracefully: {exit}");
+    }
+    #[cfg(windows)]
+    child.kill().await.unwrap(); // The kernel closes all named pipe instances on exit.
+}
+
+#[cfg(unix)]
+pub fn assert_endpoint_retired(address: &Path) {
+    assert!(
+        !address.parent().unwrap().exists(),
+        "CD-LIFECYCLE: graceful exit removes the whole runtime directory"
+    );
+}
+#[cfg(windows)]
+pub fn assert_endpoint_retired(address: &Path) {
+    assert!(
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(address)
+            .is_err(),
+        "CD-LIFECYCLE: daemon exit closes the named pipe"
+    );
+}
+
+pub fn seed_private_file(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap().write_all(bytes).unwrap();
+}
+
+pub fn seed_private_folder(path: &Path) {
+    let mut options = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options.create(path).unwrap();
 }
 
 pub struct RuntimeAlias(Option<(PathBuf, PathBuf)>);
@@ -339,3 +387,44 @@ pub fn different_temp_root(command: &mut tokio::process::Command, scratch: &Path
     std::fs::create_dir(&temp).unwrap();
     command.env("TEMP", &temp).env("TMP", &temp);
 }
+
+pub fn poison_relay_environment(command: &mut tokio::process::Command, root: &Path) {
+    command.env("ARTIFACTIZE_STATE_HOME", root.join("verify"));
+    for name in ["XDG_STATE_HOME", "HOME", "LOCALAPPDATA", "USERPROFILE"] {
+        command.env(name, root);
+    }
+}
+
+pub fn install_preset_shim(root: &Path) -> PathBuf {
+    let bin = root.join("preset-bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("agent.cjs"),
+        include_bytes!("../../fixture/antigravity.cjs"),
+    )
+    .unwrap();
+    let (shim, text) = preset_shim();
+    let path = bin.join(shim);
+    std::fs::write(&path, text).unwrap();
+    make_executable(&path);
+    bin
+}
+
+#[cfg(unix)]
+fn preset_shim() -> (&'static str, &'static str) {
+    (
+        "agy",
+        "#!/bin/sh\nexec node \"$basedir/agent.cjs\" \"$@\"\n",
+    )
+}
+#[cfg(windows)]
+fn preset_shim() -> (&'static str, &'static str) {
+    ("agy.cmd", "@\"node\" \"%~dp0\\agent.cjs\" %*\r\n")
+}
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+#[cfg(windows)]
+fn make_executable(_path: &Path) {}

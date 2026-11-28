@@ -109,79 +109,300 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
 
 #[tokio::test]
 async fn cd_survives_clients_and_stays_alive_until_a_detached_turn_finishes() {
-    let fixture = Fixture::start().await;
+    let mut fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
     let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut attached).await, Follow::Replay { .. }));
     fixture.post(&session.id, "disconnected fixture").await;
+    observed(&mut attached, |event| matches!(event, Follow::Change { item: Item::User { text }, .. } if text == "disconnected fixture")).await;
     support::wait_for(|| {
         fixture
             .observations()
-            .iter()
-            .any(|row| row["role"] == "waiting-for-gate")
-            .then_some(())
+            .into_iter()
+            .find(|row| row["role"] == "waiting-for-gate")
     })
     .await;
-    // From Send acknowledgement to this durable observation there is no live Chat client.
+    drop(attached);
+    // Both the one-shot Send and the last live attachment are closed before the fixture
+    // may continue. Wait for its work before making any new Chat request.
     std::fs::write(fixture.root.path().join("release-agent"), "release turn").unwrap();
-    support::wait_for(|| fixture.saved_text("progress after every client disconnected")).await;
+    support::wait_for(|| {
+        fixture
+            .observations()
+            .into_iter()
+            .find(|row| row["role"] == "finished-detached")
+    })
+    .await;
+    assert!(
+        fixture.daemon.try_wait().unwrap().is_none(),
+        "CD-SURVIVES-CLIENTS: original daemon stayed alive"
+    );
+    let saved = fixture.settled(&session.id).await;
+    assert_eq!(saved.turns[0].state, TurnState::Completed);
+    assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("progress after every client disconnected"))));
+}
+
+#[tokio::test]
+async fn cd_permission_once_the_first_answer_wins_and_only_it_reaches_the_agent() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    fixture.post(&session.id, "permission fixture").await;
+    let mut prefix = Vec::new();
+    let permission = loop {
+        let event = next(&mut attached).await;
+        match &event {
+            Follow::Change {
+                item: Item::User { text },
+                ..
+            } if text == "permission fixture" => prefix.push("user"),
+            Follow::Change {
+                item: Item::TextDelta { text, .. },
+                ..
+            } if text.contains("begin.") => prefix.push("answer"),
+            _ => match changed_block(&event) {
+                Some(Block::Plan { .. }) => prefix.push("plan"),
+                Some(Block::Permission { permission_id, .. }) => break permission_id.clone(),
+                _ => {}
+            },
+        }
+    };
+    assert_eq!(
+        prefix,
+        ["user", "answer", "plan"],
+        "CC-TYPED: separate plans and permission cards follow the user message"
+    );
+    let other = artifactize_chat_client::Client::local(fixture.state.clone());
+    observed(&mut attached, |event| matches!(event, Follow::State { session, .. } if session.running && session.waiting_permission)).await;
+    let mut other_view = other.attach(session.id.clone()).await.unwrap();
+    assert!(
+        matches!(next(&mut other_view).await, Follow::Replay { view, .. } if view.session.running && view.session.waiting_permission)
+    );
+    let response = |choice: &str| Request::Permission {
+        id: session.id.clone(),
+        request: permission.clone(),
+        choice: choice.into(),
+    };
+    assert!(
+        matches!(
+            fixture.client.call(response("yes")).await,
+            Ok(Reply::Flag(true))
+        ),
+        "CD-PERMISSION-ONCE: the first answer was recorded"
+    );
+    assert!(
+        refused_permission(&other.call(response("no")).await),
+        "CD-PERMISSION-ONCE: a later different answer is refused"
+    );
     assert_eq!(
         fixture.settled(&session.id).await.turns[0].state,
         TurnState::Completed
     );
+    for stream in [&mut attached, &mut other_view] {
+        observed(stream, |event| matches!(event, Follow::State { session, .. } if !session.running && !session.waiting_permission)).await;
+    }
+    // A second prompt on the same peer proves that it drained the input after the first
+    // answer. Its outer read loop also records any unsolicited/duplicate consent reply.
+    fixture.post(&session.id, "fail fixture").await;
+    let view = fixture.settled(&session.id).await;
+    assert!(
+        matches!(view.turns[1].state, TurnState::Failed { .. }),
+        "CC-TYPED: failure is distinct from completion, Stop or interruption"
+    );
+    let rows = fixture.observations();
+    assert_eq!(
+        rows.iter().filter(|row| row["role"] == "agent").count(),
+        1,
+        "the post-permission barrier used the same warm peer"
+    );
+    let outcomes: Vec<_> = rows
+        .iter()
+        .filter(|row| row["role"] == "permission-response")
+        .map(|row| row["outcome"]["optionId"].as_str())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [Some("yes")],
+        "CD-PERMISSION-ONCE: no duplicate, losing, or cancelled answer reached the agent"
+    );
 }
 
 #[tokio::test]
-async fn cd_permission_once_and_cc_clients_get_the_same_ordered_replay_and_live_delta() {
+async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_client() {
     let fixture = Fixture::start().await;
-    tokio::time::timeout(LIMIT, async {
-        let target = fixture.configure_agent().await;
-        let session = fixture.session(Some(target)).await;
-        let mut first = fixture.client.attach(session.id.clone()).await.unwrap();
-        assert!(matches!(next(&mut first).await, Follow::Replay { view, .. } if view.turns.is_empty()));
-        fixture.post(&session.id, "permission fixture").await;
-        let mut prefix = Vec::new();
-        let permission = loop {
-            let event = next(&mut first).await;
-            match &event {
-                Follow::Change { item: Item::User { text }, .. } if text == "permission fixture" => prefix.push("user"),
-                Follow::Change { item: Item::TextDelta { text, .. }, .. } if text.contains("begin.") => prefix.push("answer"),
-                _ => match changed_block(&event) {
-                    Some(Block::Plan { .. }) => prefix.push("plan"),
-                    Some(Block::Permission { permission_id, .. }) => break permission_id.clone(),
-                    _ => {}
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    fixture.post(&session.id, "backpressure fixture").await;
+    let baseline = fixture.settled(&session.id).await;
+    assert_eq!(baseline.turns[0].state, TurnState::Completed);
+    let mut first = fixture.client.attach(session.id.clone()).await.unwrap();
+    let Follow::Replay { view, .. } = next(&mut first).await else {
+        panic!("first replay")
+    };
+    assert_eq!(
+        serde_json::to_value(&view.turns).unwrap(),
+        serde_json::to_value(&baseline.turns).unwrap()
+    );
+    fixture.post(&session.id, "ordered fixture").await;
+    let mut live_first = Vec::new();
+    loop {
+        let event = next(&mut first).await;
+        record_change(&mut live_first, &event);
+        if marker(&event) == Some("order-0") {
+            break;
+        }
+    }
+    let other = artifactize_chat_client::Client::local(fixture.state.clone());
+    let mut second = other.attach(session.id.clone()).await.unwrap();
+    let gate = fixture.root.path().join("release-agent");
+    std::fs::write(&gate, "burst").unwrap();
+    loop {
+        let event = next(&mut first).await;
+        record_change(&mut live_first, &event);
+        if marker(&event) == Some("order-31") {
+            break;
+        }
+    }
+    // The second client's deliberately unread replay overlaps this burst. The agent cannot
+    // finish until that replay has been received, so the second client must also see live data.
+    let Follow::Replay { view, cursor } = next(&mut second).await else {
+        panic!("second replay")
+    };
+    assert!(view.session.running);
+    assert_eq!(
+        serde_json::to_value(&view.turns[0]).unwrap(),
+        serde_json::to_value(&baseline.turns[0]).unwrap()
+    );
+    let replay = view_order(&view.turns[1]);
+    std::fs::write(gate.with_extension("finish"), "finish").unwrap();
+    async fn finish(
+        attached: &mut artifactize_chat_client::Attachment,
+        seen: &mut Vec<(u64, Ordered)>,
+    ) {
+        let mut idle = false;
+        let mut complete = false;
+        while !idle || !complete {
+            let event = next(attached).await;
+            record_change(seen, &event);
+            match event {
+                Follow::Change {
+                    item: Item::TurnEnded { state },
+                    ..
+                } => {
+                    assert!(!complete, "CC-ATTACH: turn ended once");
+                    assert_eq!(state, TurnState::Completed);
+                    complete = true;
                 }
+                Follow::State { session, .. } if !session.running => idle = true,
+                Follow::Replay { .. } => panic!("CC-ATTACH: duplicate replay"),
+                _ => {}
             }
-        };
-        assert_eq!(prefix, ["user", "answer", "plan"], "CC-ATTACH / CC-TYPED: preceding items live in recorder order, exactly once");
-        let other_client = artifactize_chat_client::Client::local(fixture.state.clone());
-        let mut second = other_client.attach(session.id.clone()).await.unwrap();
-        let Follow::Replay { view, .. } = next(&mut second).await else { panic!("CC-ATTACH: replay before changes") };
-        let turn = &view.turns[0];
-        assert_eq!(turn.user, "permission fixture");
-        assert!(view.session.running && view.session.waiting_permission);
-        assert!(turn.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("begin."))));
-        assert!(turn.blocks.iter().any(|block| matches!(block, Block::Plan { .. })));
-        assert!(turn.blocks.iter().any(|block| matches!(block, Block::Permission { permission_id, .. } if permission_id == &permission)));
-        let response = |choice: &str| Request::Permission { id: session.id.clone(), request: permission.clone(), choice: choice.into() };
-        let (left, right) = tokio::join!(fixture.client.call(response("yes")), other_client.call(response("no")));
-        let chosen = match (left, right) {
-            (Ok(Reply::Flag(true)), refused) if refused_permission(&refused) => "yes",
-            (refused, Ok(Reply::Flag(true))) if refused_permission(&refused) => "no",
-            _ => panic!("CD-PERMISSION-ONCE: exactly one competing answer succeeds"),
-        };
-        let left = support::live_turn(&mut first, TurnState::Completed).await;
-        let right = support::live_turn(&mut second, TurnState::Completed).await;
-        assert_eq!(left, right, "CC-MANY-CLIENTS / CC-ATTACH: replay/live handoff neither loses nor repeats changes");
-        assert!(!left.iter().any(|item| item["kind"] == "user" || item["block"]["kind"] == "plan"));
-        let replies: Vec<_> = fixture.observations().into_iter().filter(|row| row["role"] == "permission-response").collect();
-        assert_eq!(replies.len(), 1, "CD-PERMISSION-ONCE: exactly one answer reaches the agent");
-        assert_eq!(replies[0]["outcome"]["optionId"], chosen, "CD-PERMISSION-ONCE: agent sees the winning choice");
-        let saved = fixture.settled(&session.id).await;
-        assert_eq!(saved.turns[0].state, TurnState::Completed);
-        fixture.post(&session.id, "fail fixture").await;
-        let failed = fixture.settled(&session.id).await;
-        assert!(matches!(failed.turns[1].state, TurnState::Failed { .. }), "CC-TYPED: failure is not completion, Stop or interruption");
-    }).await.unwrap();
+        }
+    }
+    let mut live_second = Vec::new();
+    tokio::join!(
+        finish(&mut first, &mut live_first),
+        finish(&mut second, &mut live_second)
+    );
+    let saved = fixture.settled(&session.id).await;
+    assert_eq!(saved.turns[1].user, "ordered fixture");
+    let authority = view_order(&saved.turns[1]).collect::<Vec<_>>();
+    assert_eq!(
+        authority
+            .iter()
+            .filter_map(|item| match item {
+                Ordered::Tool(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        (0..=32).map(|i| format!("order-{i}")).collect::<Vec<_>>(),
+        "the fixture's full ordered burst reached the daemon"
+    );
+    assert_eq!(
+        fold_text(live_first.iter().map(|(_, item)| item.clone())),
+        authority,
+        "CC-ATTACH: first client's entire live turn matches the daemon's read"
+    );
+    assert_eq!(
+        fold_text(replay.chain(live_second.iter().map(|(_, item)| item.clone()))),
+        authority,
+        "CC-ATTACH: second client's replay and live changes reconstruct the same turn"
+    );
+    assert_eq!(
+        live_second,
+        live_first
+            .into_iter()
+            .filter(|(sequence, _)| *sequence > cursor)
+            .collect::<Vec<_>>(),
+        "CC-MANY-CLIENTS: same ordered live suffix at the replay cursor"
+    );
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Ordered {
+    User(String),
+    Text(String),
+    Tool(String),
+    End(TurnState),
+}
+
+fn view_order(turn: &artifactize_chat_client::Turn) -> impl Iterator<Item = Ordered> + use<> {
+    let mut items = vec![Ordered::User(turn.user.clone())];
+    items.extend(turn.blocks.iter().map(|block| match block {
+        Block::Text { text } => Ordered::Text(text.clone()),
+        Block::Tool {
+            call_id: Some(id), ..
+        } => Ordered::Tool(id.clone()),
+        other => panic!("unexpected ordered fixture block: {other:?}"),
+    }));
+    if !matches!(
+        turn.state,
+        TurnState::Running | TurnState::WaitingPermission
+    ) {
+        items.push(Ordered::End(turn.state.clone()));
+    }
+    fold_text(items).into_iter()
+}
+
+fn fold_text(items: impl IntoIterator<Item = Ordered>) -> Vec<Ordered> {
+    let mut combined = Vec::new();
+    for item in items {
+        match (&item, combined.last_mut()) {
+            (Ordered::Text(text), Some(Ordered::Text(previous))) => previous.push_str(text),
+            _ => combined.push(item),
+        }
+    }
+    combined
+}
+
+fn marker(event: &Follow) -> Option<&str> {
+    match changed_block(event) {
+        Some(Block::Tool {
+            call_id: Some(id), ..
+        }) => Some(id),
+        _ => None,
+    }
+}
+
+fn record_change(seen: &mut Vec<(u64, Ordered)>, event: &Follow) {
+    let Follow::Change { sequence, item, .. } = event else {
+        return;
+    };
+    let item = match item {
+        Item::User { text } => Ordered::User(text.clone()),
+        Item::TextDelta {
+            text,
+            thought: false,
+        } => Ordered::Text(text.clone()),
+        Item::Block { .. } => Ordered::Tool(marker(event).expect("fixture tool call").to_owned()),
+        Item::TurnEnded { state } => Ordered::End(state.clone()),
+        other => panic!("unexpected ordered fixture change: {other:?}"),
+    };
+    assert!(seen.last().is_none_or(|(previous, _)| previous < sequence));
+    seen.push((*sequence, item));
 }
 
 #[tokio::test]
@@ -218,7 +439,7 @@ async fn cd_plugins_and_task_completion_survive_daemon_restart_with_opaque_links
         let plugin = Plugin {
             name: "fixture".into(), command: support::native_fixture(),
             args: vec!["mcp".into(), gate.to_str().unwrap().into(), fixture.observations.to_str().unwrap().into(), "unauthorized".into()],
-            env: Default::default(), skills: vec![Skill { name: "fixture-skill".into(), instructions: "Contract instruction available to the agent".into() }],
+            env: Default::default(), skills: vec![Skill { name: "fixture-skill".into(), instructions: "---\nname: fixture-skill\ndescription: ACP fixture skill description\n---\nContract instruction available to the agent".into() }],
         };
         fixture.client.call(Request::ConfigurePlugins { plugins: vec![plugin] }).await.unwrap();
         let session = fixture.session(Some(target)).await;
@@ -229,11 +450,21 @@ async fn cd_plugins_and_task_completion_survive_daemon_restart_with_opaque_links
         assert!(matches!(changed_block(&working), Some(Block::Task { task }) if task.links[0].uri == "opaque:original/%2F?case=Yes#Here"), "CD-LINKS-OPAQUE / CD-TASKS");
         let initial = fixture.observations();
         assert!(initial.iter().any(|row| row["role"] == "extension" && row["tasks"] == true), "CD-TASKS: standard extension negotiated");
-        assert!(initial.iter().any(|row| row["role"] == "prompt" && row["text"].as_str().unwrap().contains("Contract instruction available to the agent")), "CD-PLUGINS: configured skill is available to ACP target");
+        assert!(initial.iter().any(|row| row["role"] == "prompt" && row["text"].as_str().is_some_and(|text| text.contains("ACP fixture skill description") && !text.contains("Contract instruction available to the agent"))));
+        assert!(initial.iter().any(|row| row["role"] == "skill-result" && row["body"] == "Contract instruction available to the agent"), "CD-PLUGINS: ACP target loads the skill body from the daemon on demand");
         drop(attached);
         fixture.restart().await;
         std::fs::write(gate, "complete").unwrap();
-        support::wait_for(|| fixture.saved_text("uninterpreted:final/%2f")).await;
+        support::wait_for(|| fixture.observations().into_iter().find(|row| row["role"] == "task-polled-to-end")).await;
+        // A separate read through the daemon waits for the saved completion, not merely
+        // the plugin replying to its last poll.
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let view = fixture.settled(&session.id).await;
+                if view.turns[0].blocks.iter().any(|b| matches!(b, Block::Task { task } if task.status == TaskStatus::Completed)) { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
         let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
         let Follow::Replay { view, .. } = next(&mut attached).await else { panic!("CC-ATTACH"); };
         assert!(view.turns[0].blocks.iter().any(|block| matches!(block, Block::Task { task }
@@ -272,7 +503,9 @@ async fn cd_scrubbed_checks_every_live_change_log_and_plugin_launch() {
         env,
         skills: vec![Skill {
             name: format!("{name}-skill"),
-            instructions: format!("Instruction for {name}."),
+            instructions: format!(
+                "---\ndescription: Use the {name} skill\n---\nInstruction for {name}."
+            ),
         }],
     };
     let plugins = vec![
@@ -317,6 +550,20 @@ async fn cd_scrubbed_checks_every_live_change_log_and_plugin_launch() {
         );
         let saved = fixture.settled(&session.id).await;
         support::scrubbed(&serde_json::to_string(&saved).unwrap());
+        let typed_plugin_call = |block: &Block| {
+            matches!(block, Block::Tool { name, plugin_name: Some(plugin), tool_name: Some(tool), .. }
+            if name == "artifactize__fixture_tool" && plugin == "artifactize" && tool == "fixture_tool")
+        };
+        assert!(
+            saved.turns[0].blocks.iter().any(typed_plugin_call),
+            "CC-TYPED: ACP replay preserves the separate names"
+        );
+        assert!(
+            live.iter()
+                .filter_map(|item| serde_json::from_value::<Block>(item["block"].clone()).ok())
+                .any(|block| typed_plugin_call(&block)),
+            "CC-TYPED: ACP live changes also provide the names"
+        );
         assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Links { links }
             if links.iter().any(|link| link.uri == "opaque:ordinary/%2f?Label=YES#Here" && link.label.as_deref() == Some("Ordinary link")))),
             "CD-LINKS-OPAQUE: ordinary tool links also replay with exact URI and label");
@@ -343,6 +590,8 @@ async fn cd_scrubbed_checks_every_live_change_log_and_plugin_launch() {
     assert!(
         launches.iter().all(|row| row["ambient"] == false
             && row["agent_only"] == false
+            && row["direct_only"] == false
+            && row["grantsMatch"] == true
             && row["authorized"] == (row["label"] == "authorized")),
         "CD-SCRUBBED: every plugin gets only its own grant, never the agent's or ambient credentials"
     );
@@ -351,6 +600,8 @@ async fn cd_scrubbed_checks_every_live_change_log_and_plugin_launch() {
         !agents.is_empty()
             && agents.iter().all(|row| row["authorized"] == true
                 && row["ambient"] == false
+                && row["direct_only"] == false
+                && row["grantsMatch"] == true
                 && row["plugin_only"] == false),
         "CD-SCRUBBED: each agent gets only its own grant"
     );
@@ -359,8 +610,9 @@ async fn cd_scrubbed_checks_every_live_change_log_and_plugin_launch() {
             .filter(|row| row["role"] == "prompt")
             .all(|row| {
                 let prompt = row["text"].as_str().unwrap();
-                prompt.contains("Instruction for unrelated.")
-                    && prompt.contains("Instruction for artifactize.")
+                prompt.contains("Use the unrelated skill")
+                    && prompt.contains("Use the artifactize skill")
+                    && !prompt.contains("Instruction for")
             })
     );
     assert!(
@@ -392,7 +644,7 @@ async fn cc_cli_lists_reads_and_attaches_through_the_client_seam() {
         .unwrap();
     assert!(logs.status.success(), "CC-CLI: logs");
     let json: Value = serde_json::from_slice(&logs.stdout).unwrap();
-    assert_eq!(json["session"]["id"], id, "CC-ONE-SEAM / CC-CLI");
+    assert_eq!(json["session"]["id"], id, "CC-CLI");
     assert_eq!(json["turns"][0]["user"], "conversation via local CLI");
     use tokio::io::AsyncBufReadExt;
     let mut attached = fixture
@@ -443,9 +695,9 @@ async fn cd_targets_and_cd_plugins_use_the_same_conversation_for_direct_provider
         std::fs::write(&gate, "already complete").unwrap();
         std::fs::write(fixture.worktree.join("notes.txt"), "direct-private-notes").unwrap();
         let plugin = Plugin {
-            name: "fixture".into(), command: support::native_fixture(),
+            name: "fixture__server".into(), command: support::native_fixture(),
             args: vec!["mcp".into(), gate.to_str().unwrap().into(), fixture.observations.to_str().unwrap().into(), "unauthorized".into()],
-            env: Default::default(), skills: vec![Skill { name: "fixture-skill".into(), instructions: "Contract instruction available to the direct model".into() }],
+            env: Default::default(), skills: vec![Skill { name: "fixture-skill".into(), instructions: format!("---\nname: fixture-skill\ndescription: {}\n---\n{}", support::provider::SKILL_DESCRIPTION, support::provider::SKILL_BODY) }],
         };
         fixture.client.call(Request::ConfigurePlugins { plugins: vec![plugin] }).await.unwrap();
         for _ in 0..2 {
@@ -459,10 +711,12 @@ async fn cd_targets_and_cd_plugins_use_the_same_conversation_for_direct_provider
             assert_eq!(view.turns[0].state, TurnState::Completed, "CC-TYPED: same final turn state as ACP");
             assert!(view.turns[0].blocks.iter().any(|block| matches!(block, Block::Tool { name, result: Some(_), .. } if name == "read")),
                 "CC-TYPED: ordinary workspace tool calls and results are not flattened to text");
+            assert!(view.turns[0].blocks.iter().any(|block| matches!(block, Block::Tool { name, plugin_name: Some(plugin), tool_name: Some(tool), result: Some(_), .. }
+                if name == "fixture__server__fixture_tool" && plugin == "fixture__server" && tool == "fixture_tool")), "CC-TYPED: direct provider tool identity is separate and survives replay");
             support::scrubbed(&serde_json::to_string(&view).unwrap());
         }
         let launches: Vec<_> = fixture.observations().into_iter().filter(|row| row["role"] == "plugin").collect();
-        assert!(launches.len() >= 2 && launches.iter().all(|row| row["authorized"] == false && row["agent_only"] == false && row["ambient"] == false));
+        assert!(launches.len() >= 2 && launches.iter().all(|row| row["authorized"] == false && row["agent_only"] == false && row["ambient"] == false && row["direct_only"] == false && row["grantsMatch"] == true));
         fixture.assert_logs_scrubbed();
     }).await.unwrap();
 }
@@ -496,7 +750,7 @@ async fn remote_fixture() -> (Fixture, Fixture) {
 }
 
 #[tokio::test]
-async fn cd_ssh_and_cc_cli_use_the_ssh_accounts_populated_daemon() {
+async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     let (local, remote) = remote_fixture().await;
     tokio::time::timeout(LIMIT, async {
         let local_id = local.session(None).await.id;
@@ -504,8 +758,7 @@ async fn cd_ssh_and_cc_cli_use_the_ssh_accounts_populated_daemon() {
         remote.configure_agent().await;
         support::assert_no_network(local.daemon.id().unwrap());
         support::assert_no_network(remote.daemon.id().unwrap());
-        let profile = remote.root.path().join("verify");
-        let cli = || local.cli_remote(&profile);
+        let cli = || local.cli_remote(&remote.endpoint);
         let output = cli().args(["--json", "ls"]).output().await.unwrap();
         let listed = support::cli_json(output);
         assert_eq!(
@@ -584,15 +837,14 @@ async fn cd_ssh_and_cc_cli_use_the_ssh_accounts_populated_daemon() {
 }
 
 #[tokio::test]
-async fn cd_versions_negotiate_update_direction_and_keep_a_completed_conversation() {
-    let (local, mut remote) = remote_fixture().await;
+async fn cd_versions_negotiate_compatible_and_incompatible_wire_revisions() {
+    let (local, remote) = remote_fixture().await;
     let session = remote
         .completed_session("saved before protocol update")
         .await;
     let id = session.id.as_str();
-    let profile = remote.root.path().join("verify");
     let cli = |release| {
-        let mut command = local.cli_remote(&profile);
+        let mut command = local.cli_remote(&remote.endpoint);
         command
             .args(["--json", "logs", id])
             .env("CHAT_FIXTURE_VERSION", release);
@@ -600,7 +852,7 @@ async fn cd_versions_negotiate_update_direction_and_keep_a_completed_conversatio
     };
     let before = support::cli_json(
         local
-            .cli_remote(&profile)
+            .cli_remote(&remote.endpoint)
             .args(["--json", "logs", id])
             .output()
             .await
@@ -616,12 +868,151 @@ async fn cd_versions_negotiate_update_direction_and_keep_a_completed_conversatio
             "CD-VERSIONS: mismatch names the side the user must update"
         );
     }
-    remote.restart().await;
     let after = support::cli_json(cli("compatible").output().await.unwrap());
     assert_eq!(
         before, after,
-        "CD-VERSIONS: a working daemon replacing the incompatible release keeps the whole conversation"
+        "CD-VERSIONS: a compatible wire range returns the same conversation"
     );
+}
+
+#[tokio::test]
+async fn cd_versions_reads_the_committed_release_store_without_losing_sessions_or_turns() {
+    // Immutable store produced by the original writer through its public Create/Send calls.
+    const GOLDEN_DB: &[u8] = include_bytes!("../fixture/store-v1/sessions.sqlite3");
+    const GOLDEN_ID: &str = "chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a";
+    const GOLDEN_TURN: &[u8] = include_bytes!(
+        "../fixture/store-v1/chat-sessions/chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a.jsonl"
+    );
+    let expected: Value =
+        serde_json::from_str(include_str!("../fixture/store-v1/expected.json")).unwrap();
+    let mut fixture = Fixture::start().await;
+    support::shutdown(&mut fixture.daemon).await;
+    // The stopped fixture daemon supplied an owner-only directory, including the native
+    // inherited DACL on Windows. No application storage implementation writes the fixture.
+    let db = fixture.state.join("sessions.sqlite3");
+    std::fs::remove_file(&db).unwrap();
+    support::seed_private_file(&db, GOLDEN_DB);
+    let transcripts = fixture.state.join("chat-sessions");
+    support::seed_private_folder(&transcripts);
+    support::seed_private_file(&transcripts.join(format!("{GOLDEN_ID}.jsonl")), GOLDEN_TURN);
+    fixture.start_again().await;
+    let Reply::Sessions(listed) = fixture
+        .client
+        .call(Request::Sessions {
+            worktree: None,
+            query: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("Chat catalog")
+    };
+    let mut actual = listed.iter().map(|s| s.id.to_string()).collect::<Vec<_>>();
+    let mut ids: Vec<String> = serde_json::from_value(expected["sessions"].clone()).unwrap();
+    actual.sort();
+    ids.sort();
+    assert_eq!(
+        actual, ids,
+        "CD-VERSIONS: every session from the original store remains visible"
+    );
+    let mut attachment = fixture
+        .client
+        .attach(GOLDEN_ID.parse().unwrap())
+        .await
+        .unwrap();
+    let Follow::Replay { view, .. } = next(&mut attachment).await else {
+        panic!("golden replay")
+    };
+    let mut actual = serde_json::to_value(view).unwrap();
+    let mut expected = expected["view"].clone();
+    // The old workspace path was intentionally not copied. Its live availability depends on
+    // the current host; all saved session fields and the full conversation still match.
+    for view in [&mut actual, &mut expected] {
+        view["session"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unavailable");
+    }
+    assert_eq!(
+        actual, expected,
+        "CD-VERSIONS: the saved session and every conversation item survive"
+    );
+}
+
+#[tokio::test]
+async fn cd_ssh_real_relay_ignores_caller_profile_and_home_overrides() {
+    let fixture = Fixture::start().await;
+    let session = fixture
+        .completed_session("caller-chosen profile must not be reachable through SSH")
+        .await;
+    let root = fixture.root.path();
+    let bootstrap = root.join("relay-bootstrap.json");
+    let mut relay = support::real_ssh_relay(root, &bootstrap);
+    support::poison_relay_environment(&mut relay, root);
+    relay
+        .arg("__relay")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut relay = relay.spawn().unwrap();
+    use tokio::io::AsyncWriteExt;
+    let mut input = relay.stdin.take().unwrap();
+    for frame in [
+        serde_json::json!({"minimum":1,"maximum":1}),
+        serde_json::json!({"operation":"read","id":session.id}),
+    ] {
+        let bytes = serde_json::to_vec(&frame).unwrap();
+        input.write_u32(bytes.len() as u32).await.unwrap();
+        input.write_all(&bytes).await.unwrap();
+    }
+    drop(input);
+    let output = tokio::time::timeout(LIMIT, relay.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(session.id.as_str()),
+        "CD-SSH: the real relay may not read the account or endpoint supplied by a caller"
+    );
+    if let Ok(record) = std::fs::read_to_string(bootstrap) {
+        let record: Value = serde_json::from_str(&record).unwrap();
+        for key in ["state", "profile"] {
+            let path = std::path::Path::new(record[key].as_str().unwrap());
+            assert!(
+                path.is_absolute() && !path.starts_with(root),
+                "CD-SSH: {key} comes from the SSH process's OS account"
+            );
+        }
+    } else {
+        // An already-serving user account can answer the harmless request, but must refuse
+        // the fixture's ID. The test never changes that account or starts its real daemon.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("No Chat session"));
+    }
+    let refused = support::real_ssh_relay(root, &root.join("relay-bootstrap-rejected.json"))
+        .args(["__relay", "--state-dir"])
+        .arg(&fixture.state)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "CD-SSH: fixed remote command has no caller parameters"
+    );
+}
+
+#[tokio::test]
+async fn cd_lifecycle_reclaims_a_crashed_endpoint_and_retires_it_on_exit() {
+    let mut fixture = Fixture::start().await;
+    let endpoint = fixture.endpoint.clone();
+    let session = fixture.session(None).await;
+    fixture.restart().await;
+    assert_eq!(fixture.endpoint, endpoint);
+    assert!(matches!(
+        fixture.client.call(Request::Read { id: session.id }).await,
+        Ok(Reply::View(_))
+    ));
+    support::shutdown(&mut fixture.daemon).await;
+    support::assert_endpoint_retired(&endpoint);
 }
 
 #[tokio::test]
@@ -642,7 +1033,28 @@ async fn cd_lifecycle_a_first_client_starts_the_daemon() {
         "sessions",
         "CD-LIFECYCLE: no prior launch or configuration"
     );
-    std::fs::remove_file(lease).unwrap();
+    support::wait_for(|| {
+        std::fs::read_to_string(lease.with_extension("log"))
+            .ok()
+            .filter(|log| log.contains("Chat listening on "))
+    })
+    .await;
+    let live = artifactize_chat_client::Client::local_with_daemon(
+        state.clone(),
+        root.path().join("cannot-start-another"),
+    );
+    let created = live.call(Request::Create {
+        workspace: root.path().join("workspace"),
+        branch: None,
+        target: None,
+    });
+    std::fs::create_dir(root.path().join("workspace")).unwrap();
+    assert!(
+        matches!(created.await, Ok(Reply::Session(_))),
+        "CD-LIFECYCLE: the daemon autostarted by the first client can accept and save sessions"
+    );
+    std::fs::remove_file(&lease).unwrap();
+    support::wait_for(|| lease.with_extension("retired").is_file().then_some(())).await;
 }
 
 #[tokio::test]
@@ -653,6 +1065,7 @@ async fn cd_own_store_keeps_verify_separate_and_clients_do_not_fall_back_to_disk
     // Invalid as Verify state, on purpose: Chat must not read or update Verify's database.
     let verify_db = verify_state.join("state.sqlite");
     std::fs::write(&verify_db, "opaque Verify-only fixture").unwrap();
+    #[cfg(target_os = "linux")] // inotify also detects a read that the caller discards.
     let verify_access = support::observe_reads(&verify_db);
     let fixture = Fixture::start_as(root, "verify", None).await;
     let refused = tokio::time::timeout(
@@ -670,6 +1083,7 @@ async fn cd_own_store_keeps_verify_separate_and_clients_do_not_fall_back_to_disk
     );
     let declaration = fixture.worktree.join("canary.artf");
     std::fs::write(&declaration, "intentionally not an Artifactize project").unwrap();
+    #[cfg(target_os = "linux")] // Other platforms exercise Chat with the invalid declaration.
     let declaration_access = support::observe_reads(&declaration);
     let session = fixture.completed_session("owned by Chat only").await;
     let id = session.id.as_str();
@@ -682,8 +1096,11 @@ async fn cd_own_store_keeps_verify_separate_and_clients_do_not_fall_back_to_disk
             .unwrap(),
     );
     assert_eq!(listed["turns"][0]["user"], "owned by Chat only");
-    declaration_access.assert_unread();
-    verify_access.assert_unread();
+    #[cfg(target_os = "linux")] // Linux observes discarded reads in addition to RPC behavior.
+    {
+        declaration_access.assert_unread();
+        verify_access.assert_unread();
+    }
     assert_eq!(
         std::fs::read_to_string(&verify_db).unwrap(),
         "opaque Verify-only fixture"
@@ -693,6 +1110,12 @@ async fn cd_own_store_keeps_verify_separate_and_clients_do_not_fall_back_to_disk
         1,
         "CD-OWN-STORE: no Chat files in Verify state"
     );
+    fixture
+        .assert_live_clients_use_daemon(
+            &session.id,
+            include_bytes!("../fixture/store-v1/sessions.sqlite3"),
+        )
+        .await;
     fixture.assert_offline_clients_refuse(&session.id).await;
 }
 
@@ -894,4 +1317,35 @@ async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cd_targets_grants_trust_to_the_preset_shim_that_runs_the_turn() {
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "verify",
+        |command, root, _| {
+            let bin = support::install_preset_shim(root);
+            command.env("PATH", support::prepend_to_path(&bin));
+        },
+    )
+    .await;
+    let agent = "antigravity".parse().unwrap();
+    fixture.allow(&agent, &fixture.worktree).await;
+    let session = fixture
+        .session(Some(artifactize_chat_client::Target::Acp {
+            agent,
+            config: Vec::new(),
+        }))
+        .await;
+    fixture
+        .post(&session.id, "Launch the consented preset")
+        .await;
+    let view = fixture.settled(&session.id).await;
+    assert_eq!(view.turns[0].state, TurnState::Completed);
+    assert!(
+        view.turns[0].blocks.iter().any(
+            |block| matches!(block, Block::Text { text } if text == "trusted preset shim ran")
+        )
+    );
 }

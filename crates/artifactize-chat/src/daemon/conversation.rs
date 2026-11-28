@@ -24,7 +24,7 @@ pub(super) async fn follow(
     let replay = view(saved).map_err(io::Error::other)?;
     let mut previous = state_key(&replay.session, &replay.live_config_options)?;
     write_pages(daemon, output, replay, cursor).await?;
-    let path = crate::chat::path(daemon.chat.state(), id);
+    let owner = daemon.chat.owner();
     loop {
         (&mut changed).await;
         changed.set(daemon.chat.changed.notified());
@@ -38,7 +38,7 @@ pub(super) async fn follow(
             }
             Err(error) => return daemon.write(output, Reply::Failed(error)).await,
         };
-        let changes = session::after(&path, cursor).map_err(io::Error::other)?;
+        let changes = session::after(owner, id, cursor).map_err(io::Error::other)?;
         for (offset, event) in changes {
             let turn = event.send.unwrap_or(0);
             for item in items(event.kind).map_err(io::Error::other)? {
@@ -145,6 +145,8 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
         Kind::AcpToolCall(call) => vec![block(Block::Tool {
             call_id: Some(call.call_id),
             name: call.name,
+            plugin_name: call.plugin_name,
+            tool_name: call.tool_name,
             title: Some(call.title),
             arguments: call.arguments,
             tool_kind: cast(call.tool_kind)?,
@@ -163,6 +165,8 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
         Kind::AcpToolUpdate(call) => vec![block(Block::Tool {
             call_id: Some(call.call_id),
             name: String::new(),
+            plugin_name: None,
+            tool_name: None,
             title: call.title,
             arguments: String::new(),
             tool_kind: cast::<_, Option<client::ToolKind>>(call.tool_kind)?
@@ -190,19 +194,26 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
         Kind::Message(message) | Kind::ToolOutcome(message) => match message.message() {
             Message::Assistant { content, .. } => content
                 .iter()
-                .filter_map(|item| match item {
-                    AssistantContent::ToolCall(call) => Some(block(Block::Tool {
-                        call_id: Some(call.id.to_string()),
-                        name: call.function.name.to_string(),
-                        title: None,
-                        arguments: String::new(),
-                        result: None,
-                        tool_kind: client::ToolKind::Other,
-                        status: ToolStatus::Running,
-                        summary: call.function.name.to_string(),
-                        locations: Vec::new(),
-                        diff: None,
-                    })),
+                .enumerate()
+                .filter_map(|(index, item)| match item {
+                    AssistantContent::ToolCall(call) => {
+                        let (plugin_name, tool_name) =
+                            message.tool_identity(index, &call.function.name);
+                        Some(block(Block::Tool {
+                            call_id: Some(call.id.to_string()),
+                            name: call.function.name.to_string(),
+                            plugin_name,
+                            tool_name,
+                            title: None,
+                            arguments: String::new(),
+                            result: None,
+                            tool_kind: client::ToolKind::Other,
+                            status: ToolStatus::Running,
+                            summary: call.function.name.to_string(),
+                            locations: Vec::new(),
+                            diff: None,
+                        }))
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -231,6 +242,8 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
                     block(Block::Tool {
                         call_id: Some(result.call.wire().to_string()),
                         name: String::new(),
+                        plugin_name: None,
+                        tool_name: None,
                         title: None,
                         arguments: String::new(),
                         result: Some(client::ToolResult {

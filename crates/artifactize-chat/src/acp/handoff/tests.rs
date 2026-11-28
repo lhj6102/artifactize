@@ -15,6 +15,8 @@ fn handoff_includes_prose_and_completed_tool_summaries_but_excludes_thoughts_dif
             },
             Block::Tool {
                 call_id: Some("c1".into()),
+                plugin_name: None,
+                tool_name: None,
                 name: "edit".into(),
                 title: Some("Edit total.ts".into()),
                 arguments: "{\"raw\":\"huge\"}".into(),

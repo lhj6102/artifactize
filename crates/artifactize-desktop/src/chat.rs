@@ -635,6 +635,7 @@ impl From<client::Block> for ChatBlock {
                 summary,
                 locations,
                 diff,
+                ..
             } => {
                 let (output, failed, exit_code, omitted_lines, output_truncated) = result
                     .map(|result| {

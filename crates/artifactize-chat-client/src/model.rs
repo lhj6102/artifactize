@@ -352,6 +352,10 @@ pub enum Block {
         call_id: Option<String>,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         arguments: String,
         result: Option<ToolResult>,

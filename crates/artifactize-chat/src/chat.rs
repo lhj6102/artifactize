@@ -28,7 +28,7 @@ use crate::{
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
         pool::{IDLE_TTL, Pool},
-        transport::{VerifiedAcpLaunch, verify_launch},
+        transport::{VerifiedAcpLaunch, verify_launch_in},
         trust::{TrustRecord, TrustRequirement, TrustScope},
     },
     agent::{
@@ -47,8 +47,8 @@ pub use transcript::{Block, Turn};
 #[cfg(test)]
 pub(crate) use transcript::{ToolResult, TurnState};
 
-pub(crate) fn recorded_outcome(state: &Path, id: &SessionId) -> Option<Outcome> {
-    Conversation::load(&path(state, id))
+pub(crate) fn recorded_outcome(owner: &StateOwner, id: &SessionId) -> Option<Outcome> {
+    Conversation::load(owner, id)
         .ok()
         .flatten()
         .as_ref()
@@ -606,7 +606,8 @@ pub struct View {
 #[derive(Clone)]
 pub struct Chat {
     state: PathBuf,
-    owner: Result<StateOwner, String>,
+    receipts: Receipts,
+    acp_state: acp::PinnedState,
     active: Arc<ActiveTurns>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
@@ -632,7 +633,6 @@ struct Turns {
 struct ActiveEntry {
     cancel: CancellationToken,
     owner_token: Option<String>,
-    worktree: Option<PathBuf>,
     /// A Stop came before the turn published its ownership: the turn commits the durable Stop
     /// itself once it does (`record_owner`).
     stopped: bool,
@@ -670,24 +670,23 @@ impl Chat {
         StateOwner::take(&state).map_err(|e| e.to_string())
     }
 
-    pub(crate) fn owner(&self) -> Result<&StateOwner, String> {
-        self.owner.as_ref().map_err(Clone::clone)
+    pub(crate) fn owner(&self) -> &StateOwner {
+        &self.receipts.owner
+    }
+
+    pub(crate) fn acp_state(&self) -> &acp::PinnedState {
+        &self.acp_state
     }
 
     pub(crate) fn authorize(&self, caller: &Caller) -> std::io::Result<()> {
-        self.owner()
-            .map_err(std::io::Error::other)?
-            .authorize(caller)
+        self.owner().authorize(caller)
     }
 
     pub(crate) fn at(owner: StateOwner) -> Self {
-        Self::build(owner.state().to_owned(), Ok(owner))
-    }
-
-    fn build(state: PathBuf, owner: Result<StateOwner, String>) -> Self {
         Self {
-            state,
-            owner,
+            state: owner.state().to_owned(),
+            acp_state: acp::PinnedState::new(owner.state(), owner.directory()),
+            receipts: Receipts::new(owner),
             active: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
@@ -713,23 +712,19 @@ impl Chat {
                 })
                 .collect()
         };
-        let owner = self.owner.clone();
+        let receipts = self.receipts.clone();
         let active = self.active.clone();
         let reapers = self.reapers.clone();
         let shutdown = self.shutdown.clone();
         let pool = self.pool.clone();
         let permission_notify = self.permission_notify.clone();
         async move {
-            let Ok(owner) = owner else { return };
             shutdown.cancel();
             for (id, entry) in &entries {
                 // Prefer the durable Stop before cancellation. On an I/O failure we still
                 // cancel and join: the closing owner must not strand a live writer.
-                if let (Some(token), Some(worktree)) = (&entry.owner_token, &entry.worktree)
-                    && let Ok(receipts) = Receipts::open(&owner, worktree).await
-                {
+                if let Some(token) = &entry.owner_token {
                     let _ = receipts.stop_chat_by_token(id, token).await;
-                    let _ = receipts.close().await;
                 }
                 entry.cancel.cancel();
             }
@@ -759,10 +754,7 @@ impl Chat {
                 let generation = child.generation;
                 let stayed_quiescent = child.connection.is_quiescent();
                 let _ = child.terminate().await;
-                if let Some(warm_owner) = current_owner
-                    && let Ok(session) = store::chat::load(owner.state(), &session_id).await
-                    && let Ok(receipts) = Receipts::open(&owner, &session.worktree).await
-                {
+                if let Some(warm_owner) = current_owner {
                     if stayed_quiescent {
                         let _ = receipts
                             .clear_acp_warm_owner(&session_id, generation, warm_owner)
@@ -772,7 +764,6 @@ impl Chat {
                             .invalidate_acp_generation(&session_id, generation, warm_owner)
                             .await;
                     }
-                    let _ = receipts.close().await;
                 }
             }
         }
@@ -781,24 +772,21 @@ impl Chat {
     /// Reconcile exact turn ownership after a process dies without a final change hint.
     /// Returns only sessions this observer actually reconciled.
     pub async fn reconcile_interrupted(&self) -> Result<Vec<SessionId>, String> {
-        self.owner()?;
         let mut changed = Vec::new();
-        for (session, owner) in store::chat::active_turns(&self.state, false).await? {
-            let file = path(&self.state, &session.id);
-            if let Some(saved) = Conversation::load(&file)?
+        for (session, owner) in store::chat::active_turns(&self.receipts, false).await? {
+            if let Some(saved) = Conversation::load(self.owner(), &session.id)?
                 && saved.sends() > 0
                 && transcript::last_outcome(&saved) == Some(Outcome::Interrupted)
             {
-                let mut recorder = Recorder::chat(&self.state, &file, &session.id, saved.sends())?;
+                let mut recorder = Recorder::chat(self.owner(), &session.id, saved.sends())?;
                 recorder.event(Kind::Answer(Answer::Empty));
                 recorder.check_saved()?;
             }
-            let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
+            let receipts = self.receipts.clone();
             let settled = receipts
                 .finish_chat(&session.id, &owner, Some(&session), None)
                 .await;
-            let closed = receipts.close().await;
-            if settled.and_then(|settled| closed.map(|()| settled))? {
+            if settled? {
                 changed.push(session.id);
             }
         }
@@ -811,7 +799,6 @@ impl Chat {
         worktree: &Path,
         branch: Option<&Place>,
     ) -> Result<Option<ChatTarget>, String> {
-        self.owner()?;
         let (worktree, identity) = checkout_for(worktree, branch).await?;
         self.starting_target(&worktree, &identity).await
     }
@@ -829,9 +816,16 @@ impl Chat {
         }
 
         // Prefer ready ACP Chat agents in catalog order.
-        if let Ok(entries) = catalog::list_catalog(Some(&self.state), Some(worktree)) {
+        if let Ok(entries) =
+            catalog::list_catalog_in(acp::State::Pinned(self.acp_state()), Some(worktree))
+        {
             let probes = futures_util::future::join_all(entries.iter().map(|entry| {
-                catalog::probe_agent(&entry.id, Some(&self.state), Some(worktree), false)
+                catalog::probe_agent_in(
+                    &entry.id,
+                    acp::State::Pinned(self.acp_state()),
+                    Some(worktree),
+                    false,
+                )
             }))
             .await;
             for (entry, availability) in entries.into_iter().zip(probes) {
@@ -882,7 +876,7 @@ impl Chat {
         checkout: &repository::Identity,
     ) -> Result<Option<ChatTarget>, String> {
         let branch = Place::for_checkout(workspace, checkout);
-        Ok(store::chat::for_branch(&self.state, &branch)
+        Ok(store::chat::for_branch(&self.receipts, &branch)
             .await?
             .into_iter()
             .find_map(|session| {
@@ -899,7 +893,6 @@ impl Chat {
         branch: Option<&Place>,
         selection: Option<ChatTarget>,
     ) -> Result<Session, String> {
-        self.owner()?;
         let (workspace, repository) = checkout_for(workspace, branch).await?;
         let worktree = workspace.as_path();
         let target = if let Some(selection) = selection {
@@ -939,10 +932,8 @@ impl Chat {
         if let Some(reason) = &session.unavailable {
             return Err(reason.clone());
         }
-        let receipts = Receipts::open(self.owner()?, worktree).await?;
-        let result = receipts.create_chat(&session).await;
-        let closed = receipts.close().await;
-        result.and(closed)?;
+        crate::workspace::check_state(&self.state, worktree)?;
+        self.receipts.create_chat(&session).await?;
         Ok(session)
     }
 
@@ -1016,15 +1007,11 @@ impl Chat {
         let (workspace, repository) = checkout_for(&branch.workspace, Some(&branch.place))
             .await
             .map_err(|_| invalid())?;
-        let receipts = Receipts::open(self.owner().map_err(MoveError::Failed)?, &workspace)
+        crate::workspace::check_state(&self.state, &workspace).map_err(MoveError::Failed)?;
+        let receipts = self.receipts.clone();
+        let (saved, changed) = receipts
+            .set_chat_worktree(id, workspace, repository)
             .await
-            .map_err(MoveError::Failed)?;
-        let result = receipts
-            .set_chat_worktree(&self.state, id, workspace, repository)
-            .await;
-        let closed = receipts.close().await;
-        let (saved, changed) = result
-            .and_then(|saved| closed.map(|()| saved))
             .map_err(MoveError::Failed)?;
         if changed && let Some(child) = self.pool.take_any(id) {
             let _ = child.terminate().await;
@@ -1040,13 +1027,12 @@ impl Chat {
         worktree: Option<&Path>,
         query: Option<&str>,
     ) -> Result<Vec<Session>, String> {
-        self.owner()?;
         let words = query
             .unwrap_or_default()
             .split_whitespace()
             .map(str::to_lowercase)
             .collect::<Vec<_>>();
-        let sessions = store::chat::list(&self.state, worktree).await?;
+        let sessions = store::chat::list(&self.receipts, worktree).await?;
         crate::task::blocking(move || {
             let mut identities = BTreeMap::new();
             sessions
@@ -1081,7 +1067,6 @@ impl Chat {
         &self,
         workspace: &Path,
     ) -> Result<Option<Session>, String> {
-        self.owner()?;
         let workspace = workspace.to_path_buf();
         let workspace = crate::task::blocking(move || {
             let workspace = crate::workspace::canonical_target(&workspace)
@@ -1097,7 +1082,7 @@ impl Chat {
         let Some(workspace) = workspace else {
             return Ok(None);
         };
-        let sessions = store::chat::list(&self.state, None).await?;
+        let sessions = store::chat::list(&self.receipts, None).await?;
         crate::task::blocking(move || {
             sessions
                 .into_iter()
@@ -1119,8 +1104,7 @@ impl Chat {
     /// Prefer the newest usable session for branch navigation. If the checkout moved and none
     /// can work on it, keep the newest saved conversation reachable with its diagnostic.
     pub async fn latest_for_navigation(&self, branch: &Place) -> Result<Option<Session>, String> {
-        self.owner()?;
-        let sessions = store::chat::for_branch(&self.state, branch).await?;
+        let sessions = store::chat::for_branch(&self.receipts, branch).await?;
         crate::task::blocking(move || {
             let mut fallback = None;
             for session in sessions {
@@ -1140,8 +1124,7 @@ impl Chat {
     /// The oldest usable checkout anchors Current when there is no recorded branch projection.
     /// Activity in a newer session must not redirect scans, edits or tools.
     pub async fn current_worktree(&self, branch: &Place) -> Result<Option<PathBuf>, String> {
-        self.owner()?;
-        let sessions = store::chat::for_branch(&self.state, branch).await?;
+        let sessions = store::chat::for_branch(&self.receipts, branch).await?;
         crate::task::blocking(move || {
             sessions
                 .into_iter()
@@ -1154,32 +1137,23 @@ impl Chat {
 
     /// Save a view without changing the session's activity order or requiring a live checkout.
     pub async fn set_view(&self, id: &SessionId, view: SessionView) -> Result<Session, String> {
-        self.owner()?;
-        let session = store::chat::load(&self.state, id).await?;
-        let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
-        let result = receipts.set_chat_view(&self.state, id, view).await;
-        let closed = receipts.close().await;
-        let (saved, _) = result.and_then(|saved| closed.map(|()| saved))?;
+        let (saved, _) = self.receipts.set_chat_view(id, view).await?;
         crate::task::blocking(move || saved.with_checkout()).await
     }
 
     /// Acknowledge the latest settled outcome without changing the session's activity order.
     /// A turn still running will become unseen when it settles, even if this is called now.
     pub async fn mark_seen(&self, id: &SessionId) -> Result<(), String> {
-        self.owner()?;
-        let session = store::chat::load(&self.state, id).await?;
+        let session = store::chat::load(&self.receipts, id).await?;
         if !session.unseen() {
             return Ok(());
         }
-        let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
-        let result = receipts.mark_chat_seen(&self.state, id).await;
-        let closed = receipts.close().await;
-        result.and_then(|changed| closed.map(|()| changed))?;
+        let receipts = self.receipts.clone();
+        receipts.mark_chat_seen(id).await?;
         Ok(())
     }
 
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
-        self.owner()?;
         if self
             .active
             .state
@@ -1190,30 +1164,24 @@ impl Chat {
         {
             return Err("Cannot remove a Chat session during its turn.".into());
         }
-        let saved = store::chat::load(&self.state, id).await?;
-        let receipts = Receipts::open(self.owner()?, &saved.worktree).await?;
-        let removed = receipts.remove_chat(id).await;
-        let closed = receipts.close().await;
-        if !removed.and_then(|removed| closed.map(|()| removed))? {
+        if !self.receipts.remove_chat(id).await? {
             return Ok(false);
         }
         if let Some(child) = self.pool.take_any(id) {
             let _ = child.terminate().await;
         }
-        crate::platform::paths::remove_regular(&path(&self.state, id))
-            .map_err(|error| error.to_string())?;
+        crate::agent::session::remove(self.owner(), id)?;
         self.changed.notify_waiters();
         Ok(true)
     }
 
     pub(crate) async fn open_snapshot(&self, id: &SessionId) -> Result<(View, u64), String> {
-        self.owner()?;
-        let session = store::chat::load(&self.state, id).await?;
+        let session = store::chat::load(&self.receipts, id).await?;
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         let running = session.running;
         let live_config_options = session.live_config_options.clone();
-        let live_permissions = store::chat::list_permissions(&self.state, id).await?;
-        let conversation = Conversation::load(&path(&self.state, id))?;
+        let live_permissions = store::chat::list_permissions(&self.receipts, id).await?;
+        let conversation = Conversation::load(self.owner(), id)?;
         let handoff_from = session.target.as_ref().and_then(|target| {
             let next = configured_engine_label(target, &self.state);
             handoff_from(conversation.as_ref(), &next, || {
@@ -1248,10 +1216,8 @@ impl Chat {
         let selection = self
             .resolve_target(&session.worktree, selection, session.target.as_ref())
             .await?;
-        let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
-        let saved = receipts.set_chat_target(&self.state, id, selection).await;
-        let closed = receipts.close().await;
-        let (saved, agent_changed) = saved.and_then(|result| closed.map(|()| result))?;
+        let receipts = self.receipts.clone();
+        let (saved, agent_changed) = receipts.set_chat_target(id, selection).await?;
         if agent_changed && let Some(child) = self.pool.take_any(id) {
             let _ = child.terminate().await;
         }
@@ -1267,14 +1233,10 @@ impl Chat {
         permission_id: &str,
         option_id: &str,
     ) -> Result<bool, String> {
-        self.owner()?;
-        let session = store::chat::load(&self.state, id).await?;
-        let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
-        let updated = receipts
+        let updated = self
+            .receipts
             .respond_chat_permission(id, permission_id, option_id)
-            .await;
-        let closed = receipts.close().await;
-        let updated = updated.and_then(|changed| closed.map(|()| changed))?;
+            .await?;
         if updated {
             self.permission_notify.notify_waiters();
         }
@@ -1291,43 +1253,49 @@ impl Chat {
         shown_scope: &TrustScope,
         shown: &acp::trust::LauncherFingerprint,
     ) -> Result<TrustRecord, String> {
-        self.owner()?;
         let worktree =
             crate::workspace::canonical_target(worktree).map_err(|error| error.to_string())?;
-        let state = self.state.clone();
+        let state = self.acp_state.clone();
         let agent_id = agent_id.clone();
-        let (spec, scope, fingerprint) = crate::task::blocking(move || {
-            let identity = repository::identify(&worktree);
-            let spec = catalog::resolve_spec(&agent_id, Some(&state), Some(&worktree))?;
-            let resolved = acp::trust::resolve_executable(
-                &spec.program,
-                Some(&worktree),
-                spec.reject_worktree_executable,
-            )?;
-            let fingerprint = acp::trust::LauncherFingerprint::compute(&resolved, &spec.args)?;
-            let scope = TrustScope::for_worktree(&worktree, &identity)?;
-            Ok::<_, String>((spec, scope, fingerprint))
+        let requested_agent = agent_id.clone();
+        let (name, scope, fingerprint) = crate::task::blocking(move || {
+            let verified =
+                verify_launch_in(acp::State::Pinned(&state), &worktree, &requested_agent)?;
+            Ok::<_, String>(match verified {
+                Ok(launch) => (
+                    launch.name().to_owned(),
+                    launch.scope().clone(),
+                    launch.fingerprint().clone(),
+                ),
+                Err(required) => (required.agent_name, required.scope, required.fingerprint),
+            })
         })
         .await??;
         if scope != *shown_scope {
             return Err(format!(
                 "The workspace checkout changed after you were asked to trust {}; send the message again to review the new scope.",
-                spec.name
+                name
             ));
         }
         if fingerprint != *shown {
             return Err(format!(
                 "{}'s launcher changed after you were asked to trust it; send the message again to review the new one.",
-                spec.name
+                name
             ));
         }
-        acp::trust::grant_trust(Some(&self.state), None, spec.id, scope, fingerprint).await
+        acp::trust::grant_trust_in(
+            acp::State::Pinned(self.acp_state()),
+            None,
+            agent_id,
+            scope,
+            fingerprint,
+        )
+        .await
     }
 
     /// List all saved machine-local ACP Workspace Trust records.
     pub fn list_trust(&self) -> Result<Vec<TrustRecord>, String> {
-        self.owner()?;
-        acp::trust::list_trust(Some(&self.state), None)
+        acp::trust::list_trust_in(acp::State::Pinned(self.acp_state()), None)
     }
 
     /// Revoke a saved Workspace Trust record and terminate any matching warm ACP children.
@@ -1336,8 +1304,13 @@ impl Chat {
         agent_id: &AgentId,
         scope: &TrustScope,
     ) -> Result<bool, String> {
-        self.owner()?;
-        let removed = acp::trust::revoke_trust(Some(&self.state), None, agent_id, scope).await?;
+        let removed = acp::trust::revoke_trust_in(
+            acp::State::Pinned(self.acp_state()),
+            None,
+            agent_id,
+            scope,
+        )
+        .await?;
         if removed {
             let drained = self.pool.drain_all();
             let current_owner = WarmOwner::current().ok();
@@ -1347,20 +1320,18 @@ impl Chat {
                     let generation = child.generation;
                     let stayed_quiescent = child.connection.is_quiescent();
                     let _ = child.terminate().await;
-                    if let Some(warm_owner) = current_owner
-                        && let Ok(session) = store::chat::load(&self.state, &session_id).await
-                        && let Ok(receipts) = Receipts::open(self.owner()?, &session.worktree).await
-                    {
+                    if let Some(warm_owner) = current_owner {
                         if stayed_quiescent {
-                            let _ = receipts
+                            let _ = self
+                                .receipts
                                 .clear_acp_warm_owner(&session_id, generation, warm_owner)
                                 .await;
                         } else {
-                            let _ = receipts
+                            let _ = self
+                                .receipts
                                 .invalidate_acp_generation(&session_id, generation, warm_owner)
                                 .await;
                         }
-                        let _ = receipts.close().await;
                     }
                 } else {
                     self.pool.park(child);
@@ -1371,7 +1342,7 @@ impl Chat {
     }
 
     async fn available(&self, id: &SessionId) -> Result<Session, String> {
-        let session = store::chat::load(&self.state, id).await?;
+        let session = store::chat::load(&self.receipts, id).await?;
         let mut session = crate::task::blocking(move || session.with_checkout()).await?;
         match session.unavailable.take() {
             Some(reason) => Err(reason),
@@ -1387,7 +1358,6 @@ impl Chat {
         text: String,
         selection: Option<ChatTarget>,
     ) -> Result<(), SendError> {
-        self.owner()?;
         if text.trim().is_empty() || text.len() > PROMPT_BYTES {
             return Err(SendError::Failed(format!(
                 "Chat messages must have text and be at most {PROMPT_BYTES} bytes."
@@ -1423,15 +1393,13 @@ impl Chat {
         selection: Option<ChatTarget>,
         cancel: &CancellationToken,
     ) -> Result<Prepared, SendError> {
-        let saved = store::chat::load(&self.state, id).await?;
-        let file = path(&self.state, id);
         let owner = store::chat::Owner::current()?;
-        let receipts = Receipts::open(self.owner()?, &saved.worktree).await?;
+        let receipts = self.receipts.clone();
         let prepared = async {
             // Claim and read the checkout in one transaction. If a move won the race, this
             // turn starts on the newly saved workspace, never the stale path read above.
-            let session = receipts.claim_chat(&self.state, id, &owner).await?;
-            if self.record_owner(id, owner.token.clone(), session.worktree.clone()) {
+            let session = receipts.claim_chat(id, &owner).await?;
+            if self.record_owner(id, owner.token.clone()) {
                 receipts
                     .stop_chat_by_token(id, &owner.token)
                     .await
@@ -1457,7 +1425,7 @@ impl Chat {
                     .ok_or(SendError::NoModel)?;
 
                 // Validate target and enforce Workspace Trust BEFORE recording Kind::Send into JSONL.
-                let conversation = Conversation::load(&file)?;
+                let conversation = Conversation::load(self.owner(), id)?;
                 let send = conversation.as_ref().map(Conversation::sends).unwrap_or(0) + 1;
                 let mut history = conversation
                     .as_ref()
@@ -1519,11 +1487,11 @@ impl Chat {
                         }
                     }
                     ChatTarget::Acp { agent, config } => {
-                        let state = self.state.clone();
+                        let state = self.acp_state.clone();
                         let worktree = session.worktree.clone();
                         let agent_id = agent.clone();
                         let trust_result = crate::task::blocking(move || {
-                            verify_launch(&state, &worktree, &agent_id)
+                            verify_launch_in(acp::State::Pinned(&state), &worktree, &agent_id)
                         })
                         .await
                         .map_err(SendError::Failed)?
@@ -1582,7 +1550,7 @@ impl Chat {
                         })
                         .expect("nonblank prompt contains a title");
                 }
-                let mut recorder = Recorder::chat(&self.state, &file, id, send)?;
+                let mut recorder = Recorder::chat(self.owner(), id, send)?;
                 recorder.observe(self.changed.clone());
                 recorder.event(Kind::Send(Send {
                     text: Some(text.to_owned()),
@@ -1598,7 +1566,7 @@ impl Chat {
                     unseen: false,
                 });
                 let (_target, acp_binding) = receipts
-                    .accept_chat(&self.state, &session, Some(effective_target))
+                    .accept_chat(&session, Some(effective_target))
                     .await?;
                 Ok::<_, SendError>((session, recorder, send, history, engine, acp_binding))
             }
@@ -1612,7 +1580,6 @@ impl Chat {
         let (session, recorder, send, history, engine, acp_binding) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                let _ = receipts.close().await;
                 return Err(error);
             }
         };
@@ -1640,10 +1607,7 @@ impl Chat {
             history,
         } = prepared;
         let plugin_turn = crate::plugins::Turn {
-            owner: self
-                .owner()
-                .expect("only an owned turn runs plugins")
-                .clone(),
+            owner: self.owner().clone(),
             state: self.state.clone(),
             workspace: session.worktree.clone(),
             session: session.id.clone(),
@@ -1653,13 +1617,14 @@ impl Chat {
             shutdown: self.shutdown.clone(),
         };
         let plugin_definitions =
-            crate::plugins::load(&self.state).map_err(agent::error::Failure::from);
+            crate::plugins::load(&plugin_turn.owner).map_err(agent::error::Failure::from);
         let mut settled_acp: Option<(u64, Option<usize>, Option<WarmOwner>)> = None;
         let mut park_reaper = false;
         let result = match plugin_definitions {
             Ok(plugin_definitions) => {
                 let inventory = crate::inventory(&self.state);
-                let tools = tools::Tools::new(&session.worktree, &self.state, &inventory)
+                let skills = crate::plugins::Skills::new(&plugin_definitions);
+                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
                     .guard_checkout(session.repository.as_ref());
                 match engine {
                     ChatEngine::Direct {
@@ -1682,18 +1647,18 @@ impl Chat {
                         let plugins =
                             crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions)
                                 .await;
-                        let skills = crate::plugins::instructions(&plugin_definitions, &inventory);
+                        let skill_index = skills.index(&inventory);
                         let turn = agent::chat_turn(
                             &selection,
                             &self.state,
                             &tools,
-                            (&plugins, &plugin_turn),
+                            (&plugins, &plugin_turn, &skills),
                             agent::ChatPrompt::new(
                                 history,
                                 text,
                                 session.moved_from.as_deref(),
                                 &session.worktree,
-                                &skills,
+                                &skill_index,
                             ),
                             &mut recorder,
                             &active.cancel,
@@ -1742,6 +1707,7 @@ impl Chat {
                                 state: &self.state,
                                 plugin_turn: &plugin_turn,
                                 plugins: &plugin_definitions,
+                                skills: &skills,
                                 receipts: &receipts,
                                 owner: &owner,
                                 pool: &self.pool,
@@ -1788,7 +1754,6 @@ impl Chat {
         let _ = receipts
             .finish_chat(&session.id, &owner, Some(&session), settled_acp)
             .await;
-        let _ = receipts.close().await;
         if park_reaper {
             self.schedule_idle_reaper();
         }
@@ -1798,10 +1763,7 @@ impl Chat {
 
     fn schedule_idle_reaper(&self) {
         let pool = self.pool.clone();
-        let owner = self
-            .owner()
-            .expect("only a running owner parks agents")
-            .clone();
+        let receipts = self.receipts.clone();
         let shutdown = self.shutdown.clone();
         self.reapers.spawn(async move {
             tokio::select! {
@@ -1815,10 +1777,7 @@ impl Chat {
                 let generation = child.generation;
                 let stayed_quiescent = child.connection.is_quiescent();
                 let _ = child.terminate().await;
-                if let Some(warm_owner) = current_owner
-                    && let Ok(session) = store::chat::load(owner.state(), &session_id).await
-                    && let Ok(receipts) = Receipts::open(&owner, &session.worktree).await
-                {
+                if let Some(warm_owner) = current_owner {
                     if stayed_quiescent {
                         let _ = receipts
                             .clear_acp_warm_owner(&session_id, generation, warm_owner)
@@ -1830,7 +1789,6 @@ impl Chat {
                             .invalidate_acp_generation(&session_id, generation, warm_owner)
                             .await;
                     }
-                    let _ = receipts.close().await;
                 }
             }
         });
@@ -1840,7 +1798,6 @@ impl Chat {
     /// Always commits the SQLite Stop transaction (`stop_requested = true` + permission
     /// cancellation) BEFORE firing the in-memory CancellationToken.
     pub async fn stop(&self, id: &SessionId) -> Result<bool, String> {
-        self.owner()?;
         // Under the lock that publishes ownership: a turn not yet owned in SQLite is marked, and
         // commits this Stop itself as it takes ownership.
         let local = self
@@ -1855,16 +1812,14 @@ impl Chat {
                 entry.clone()
             });
         if let Some(entry) = local {
-            if let (Some(token), Some(worktree)) = (&entry.owner_token, &entry.worktree) {
-                let receipts = Receipts::open(self.owner()?, worktree).await?;
-                let stopped = receipts.stop_chat_by_token(id, token).await;
-                let closed = receipts.close().await;
-                let _ = stopped.and_then(|value| closed.map(|()| value))?;
-            } else if let Some(owner) = store::chat::turn_owner(&self.state, id).await? {
+            if let Some(token) = &entry.owner_token {
+                let receipts = self.receipts.clone();
+                receipts.stop_chat_by_token(id, token).await?;
+            } else if let Some(owner) = store::chat::turn_owner(&self.receipts, id).await? {
                 // Another process may currently hold SQLite ownership while this local send is
                 // still preparing: commit SQLite Stop and cancel its permissions too
                 // (`C-ONE-TURN-OWNERSHIP`).
-                let session = store::chat::load(&self.state, id).await?;
+                let session = store::chat::load(&self.receipts, id).await?;
                 let _ = self.stop_exact(&session, owner).await?;
             }
             self.permission_notify.notify_waiters();
@@ -1872,17 +1827,16 @@ impl Chat {
 
             return Ok(true);
         }
-        let Some(owner) = store::chat::turn_owner(&self.state, id).await? else {
+        let Some(owner) = store::chat::turn_owner(&self.receipts, id).await? else {
             return Ok(false);
         };
-        let session = store::chat::load(&self.state, id).await?;
+        let session = store::chat::load(&self.receipts, id).await?;
         self.stop_exact(&session, owner).await
     }
 
     /// The desktop's quit prompt names every running Chat. Deliver the same Stop to those
     /// turns even when another process owns them, before the desktop window closes.
     pub async fn stop_running(&self) -> Result<(), StopRunningError> {
-        let owner = self.owner().map_err(StopRunningError::Unreadable)?;
         // Under the lock that publishes ownership: a turn not yet owned in SQLite is marked, and
         // commits this Stop itself as it takes ownership (`record_owner`).
         let local: Vec<(SessionId, ActiveEntry)> = {
@@ -1902,19 +1856,12 @@ impl Chat {
         // row (e.g. replaced by a newer turn in the same process) is still caught by the sweep.
         let mut stopped_tokens = std::collections::BTreeSet::new();
         for (id, entry) in local {
-            if let (Some(token), Some(worktree)) = (&entry.owner_token, &entry.worktree) {
-                match Receipts::open(owner, worktree).await {
-                    Ok(receipts) => {
-                        let stopped = receipts.stop_chat_by_token(&id, token).await;
-                        let closed = receipts.close().await;
-                        match stopped.and_then(|matched| closed.map(|()| matched)) {
-                            Ok(matched) => {
-                                entry.cancel.cancel();
-                                if matched {
-                                    stopped_tokens.insert((id.clone(), token.clone()));
-                                }
-                            }
-                            Err(error) => failed.push(format!("{id}: {error}")),
+            if let Some(token) = &entry.owner_token {
+                match self.receipts.stop_chat_by_token(&id, token).await {
+                    Ok(matched) => {
+                        entry.cancel.cancel();
+                        if matched {
+                            stopped_tokens.insert((id.clone(), token.clone()));
                         }
                     }
                     Err(error) => failed.push(format!("{id}: {error}")),
@@ -1924,7 +1871,7 @@ impl Chat {
             }
         }
         self.permission_notify.notify_waiters();
-        let turns = store::chat::active_turns(&self.state, true)
+        let turns = store::chat::active_turns(&self.receipts, true)
             .await
             .map_err(StopRunningError::Unreadable)?;
         for (session, owner) in turns {
@@ -1949,10 +1896,7 @@ impl Chat {
         session: &Session,
         owner: store::chat::Owner,
     ) -> Result<bool, String> {
-        let receipts = Receipts::open(self.owner()?, &session.worktree).await?;
-        let stopped = receipts.stop_chat(&session.id, owner).await;
-        let closed = receipts.close().await;
-        stopped.and_then(|stopped| closed.map(|()| stopped))
+        self.receipts.stop_chat(&session.id, owner).await
     }
 
     async fn resolve_target(
@@ -1997,7 +1941,7 @@ impl Chat {
                 Ok(ChatTarget::direct(resolved))
             }
             ChatTarget::Acp { agent, mut config } => {
-                let spec = catalog::resolve_spec(&agent, Some(&self.state), Some(worktree))?;
+                let spec = catalog::resolve_spec_in(&agent, acp::State::Pinned(self.acp_state()), Some(worktree))?;
                 // Preserve each ACP option's category when saved so an agent later re-advertising
                 // a former mode option ID as non-mode can never silently downgrade it
                 // (`C-NO-SILENT-REGRESSION`). Never fill a missing category from a live probe.
@@ -2092,7 +2036,6 @@ impl Chat {
                 entry.insert(ActiveEntry {
                     cancel: cancel.clone(),
                     owner_token: None,
-                    worktree: None,
                     stopped: false,
                 });
                 Ok(Active {
@@ -2106,7 +2049,7 @@ impl Chat {
 
     /// Publish the turn's SQLite ownership; true when a Stop came before it, which the turn then
     /// commits durably itself.
-    fn record_owner(&self, id: &SessionId, token: String, worktree: PathBuf) -> bool {
+    fn record_owner(&self, id: &SessionId, token: String) -> bool {
         self.active
             .state
             .lock()
@@ -2115,7 +2058,6 @@ impl Chat {
             .get_mut(id)
             .is_some_and(|entry| {
                 entry.owner_token = Some(token);
-                entry.worktree = Some(worktree);
                 entry.stopped
             })
     }
@@ -2235,8 +2177,4 @@ impl Drop for Active {
             .remove(&self.id);
         self.chat.active.settled.notify_waiters();
     }
-}
-
-pub(crate) fn path(state: &Path, id: &SessionId) -> PathBuf {
-    state.join("chat-sessions").join(format!("{id}.jsonl"))
 }

@@ -5,6 +5,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+pub const SKILL_DESCRIPTION: &str = "Direct fixture skill index entry";
+pub const SKILL_BODY: &str = "Contract instruction available to the direct model";
+
 pub struct Provider {
     pub endpoint: String,
     task: tokio::task::JoinHandle<()>,
@@ -54,29 +57,42 @@ async fn respond(mut stream: TcpStream) {
     } else {
         let input: Value = serde_json::from_slice(&body).unwrap();
         let serialized = input.to_string();
-        let part = if serialized.contains("direct-private-notes")
-            && serialized.contains("durable tool result")
-        {
-            json!({"text": "both workspace and plugin tool results reached the direct model"})
-        } else if serialized.contains("direct-private-notes") {
-            let plugin_tool = input["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|group| {
-                    group["functionDeclarations"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                })
+        let system = input
+            .get("systemInstruction")
+            .or_else(|| input.get("system_instruction"))
+            .expect("system instructions")
+            .to_string();
+        assert!(
+            system.contains("fixture-skill")
+                && system.contains(SKILL_DESCRIPTION)
+                && !system.contains(SKILL_BODY),
+            "CD-PLUGINS: every direct model request lists the skill without adding its instructions to the system prompt"
+        );
+        super::scrubbed(&serialized);
+        let tools: Vec<_> = input["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                group["functionDeclarations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .collect();
+        let part = if serialized.contains("durable tool result") {
+            assert!(serialized.contains("direct-private-notes") && serialized.contains(SKILL_BODY));
+            json!({"text": format!("both workspace and plugin tool results reached the direct model {}", super::GEMINI_SECRET)})
+        } else if serialized.contains(SKILL_BODY) {
+            let plugin_tool = tools
+                .iter()
                 .find(|tool| tool["description"] == "Fixture Task")
                 .and_then(|tool| tool["name"].as_str())
-                .expect("CD-PLUGINS: configured MCP tool available to the direct model");
-            assert!(
-                serialized.contains("Contract instruction available to the direct model"),
-                "CD-PLUGINS: configured skill injected into the model turn"
-            );
+                .expect("configured MCP tool");
             json!({"functionCall":{"name":plugin_tool,"args":{}}})
+        } else if serialized.contains("direct-private-notes") {
+            assert!(tools.iter().any(|tool| tool["name"] == "load_skill"));
+            json!({"functionCall":{"name":"load_skill","args":{"plugin":"fixture__server","skill":"fixture-skill"}}})
         } else {
             json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
         };
