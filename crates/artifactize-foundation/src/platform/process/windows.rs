@@ -84,6 +84,8 @@ static SPAWN: Mutex<()> = Mutex::new(());
 pub struct Child {
     child: tokio::process::Child,
     job: Job,
+    group: super::ProcessId,
+    _leader: OwnedHandle,
     released: bool,
     _verified: Option<Lease>,
     _image: Lease,
@@ -122,19 +124,21 @@ impl Child {
     /// This fails when the child shares no console with artifactize; the job is killed after
     /// the grace period either way.
     pub fn interrupt(&self) -> io::Result<()> {
-        // Group 0 would mean every process on this console, artifactize included.
-        let Some(group) = self.child.id().filter(|&pid| pid != 0) else {
+        // Keep the original group after waiting for the leader; a surviving
+        // console member can still receive Ctrl-Break. Do not signal an empty Job.
+        if self.job.active_processes()? == 0 {
             return Ok(());
-        };
-        // SAFETY: a nonzero group id reaches only the child's own process group.
-        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) } == 0 {
+        }
+        // SAFETY: a nonzero group id reaches only that console process group.
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.group.get()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    /// Terminate and await the whole Job, not just its leader. Descendants may
-    /// still hold non-delete-shared files after TerminateJobObject returns.
+    /// Stop the leader and every descendant in the Job (breakaway is disallowed),
+    /// and wait for termination. Unix's equivalent covers the original process
+    /// group; Unix descendants can deliberately detach via job control.
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
         let status = self.child.wait().await?;
@@ -223,6 +227,25 @@ impl Job {
         Ok(())
     }
 
+    fn active_processes(&self) -> io::Result<u32> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the open Job handle and information-class-matching writable
+        // buffer remain valid for the exact supplied buffer size.
+        if unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                mem::size_of_val(&info) as u32,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses)
+    }
+
     fn wait_empty(&self) -> io::Result<()> {
         // The kernel's termination is asynchronous; cap even cleanup failures.
         const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -230,22 +253,7 @@ impl Job {
         const ACCOUNTING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
         let deadline = std::time::Instant::now() + CLEANUP_TIMEOUT;
         loop {
-            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            // SAFETY: the open Job handle and information-class-matching writable
-            // buffer remain valid for the exact supplied buffer size.
-            if unsafe {
-                QueryInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut info).cast(),
-                    mem::size_of_val(&info) as u32,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if info.ActiveProcesses == 0 {
+            if self.active_processes()? == 0 {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
@@ -325,7 +333,9 @@ fn spawn_gated_with(
     flags: u32,
 ) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     let job = Job::new()?;
-    command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags);
+    command
+        .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags)
+        .kill_on_drop(false);
     // The application passed to std has already been made exact, including batch shims.
     let spawned = {
         let _guard = SPAWN.lock().unwrap();
@@ -339,9 +349,16 @@ fn spawn_gated_with(
             Err(error)
         }
     })?;
+    let process = child
+        .raw_handle()
+        .expect("a suspended process has a handle");
+    // SAFETY: the live, owned child contains this handle until it is waited or
+    // dropped. Duplicate it to reserve the console group ID after leader exit.
+    let leader = unsafe { BorrowedHandle::borrow_raw(process) }.try_clone_to_owned()?;
     let (outcome, admission) = oneshot::channel();
+    let group = super::ProcessId::new(child.id().expect("a newly spawned child has a PID"));
     let gate = Gate {
-        pid: child.id().expect("a newly spawned child has a PID"),
+        pid: group.get(),
         admission: outcome,
     };
     let spawning = tokio::spawn(async move {
@@ -354,6 +371,8 @@ fn spawn_gated_with(
         Ok(Child {
             child,
             job,
+            group,
+            _leader: leader,
             released: false,
             _verified: None,
             _image: command.image,

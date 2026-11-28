@@ -35,7 +35,13 @@ impl Request {
         self.line.contains(value)
             || self.body.contains(value)
             || self.headers.iter().any(|(name, values)| {
-                name.contains(value) || values.iter().any(|text| text.contains(value))
+                name.contains(value)
+                    || values.iter().any(|text| {
+                        text.contains(value)
+                            || matches!(name.as_str(), "authorization" | "proxy-authorization")
+                                && basic_credentials(text)
+                                    .is_some_and(|decoded| decoded.contains(value))
+                    })
             })
     }
 
@@ -112,6 +118,15 @@ impl Request {
             body: String::from_utf8(body).map_err(io::Error::other)?,
         })
     }
+}
+
+fn basic_credentials(header: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (scheme, credentials) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    String::from_utf8(STANDARD.decode(credentials.trim()).ok()?).ok()
 }
 
 fn append_body(reader: &mut impl Read, body: &mut Vec<u8>, length: usize) -> io::Result<()> {

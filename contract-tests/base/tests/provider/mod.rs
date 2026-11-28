@@ -62,6 +62,8 @@ fn isolated_case() {
         "provider::driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values" => driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values(),
         "provider::driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool" => driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool(),
         "provider::driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin" => driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin(),
+        "provider::driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api" => driver::prv_credential_use_distinguishes_custom_endpoints_with_the_same_api(),
+        "provider::driver::prv_withheld_redacts_escape_spellings_in_structured_answers" => driver::prv_withheld_redacts_escape_spellings_in_structured_answers(),
         _ => panic!("unknown provider fixture case {case}"),
     }
 }

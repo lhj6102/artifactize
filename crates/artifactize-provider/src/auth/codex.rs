@@ -24,6 +24,7 @@ use serde_json::json;
 mod auth_file;
 mod callback;
 mod interactive;
+pub(crate) use auth_file::import_stamp;
 use auth_file::{AuthFileError, FileToken, read_auth_file_at};
 #[cfg(test)]
 use interactive::*;
@@ -579,14 +580,28 @@ async fn revoke(root: &Url, refresh_token: &str) -> bool {
 mod tests;
 
 /// Inventory stored values without refreshing, revoking or sending anything.
-pub(crate) fn secret_values(location: Option<&Location>) -> Vec<String> {
-    let mut known = location
-        .and_then(|location| Storage::inspect(location).ok())
-        .and_then(|storage| read_stored(&storage).ok().flatten())
-        .map(|saved| vec![saved.access_token, saved.refresh_token])
-        .unwrap_or_default();
-    if let Some(path) = auth_file() {
-        known.extend(auth_file::secret_values(&path).unwrap_or_default());
+pub(crate) fn secret_values(location: Option<&Location>) -> Result<Vec<String>, String> {
+    // Inventory extraction is independent of timestamps, account identifiers and
+    // expiry rules needed to use the credentials for sign-in.
+    #[derive(Deserialize)]
+    struct StoredTokens {
+        #[serde(default)]
+        access_token: crate::json::Optional<String>,
+        #[serde(default)]
+        refresh_token: crate::json::Optional<String>,
     }
-    known
+    let saved = location
+        .filter(|location| !location.is_refused())
+        .map(|location| Storage::inspect(location)?.read::<StoredTokens>(CREDENTIALS))
+        .transpose()?
+        .flatten();
+    let mut known = saved
+        .into_iter()
+        .flat_map(|tokens| [tokens.access_token.0, tokens.refresh_token.0])
+        .flatten()
+        .collect::<Vec<_>>();
+    if let Some(path) = auth_file() {
+        known.extend(auth_file::secret_values(&path)?);
+    }
+    Ok(known)
 }

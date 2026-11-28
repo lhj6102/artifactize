@@ -188,3 +188,60 @@ async fn a_verified_script_cannot_delegate_to_a_shared_interpreter_directory() {
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
+
+// Darwin stages to a private native pathname instead of Linux's sealed file descriptor.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn launch_rejects_a_changed_staged_path() {
+    let fixture = Fixture::new();
+    let path = fixture.test_binary();
+    let result = fixture
+        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .spawn_with(async |mut command| {
+            let staged = Path::new(command.as_std().get_program());
+            std::fs::remove_file(staged).unwrap();
+            std::fs::copy(&path, staged).unwrap();
+            command.spawn()
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}
+
+// Linux accepts some class-mismatched ELF headers via its native loader; the
+// launch contract must reject ambiguity before handing the image to that loader.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn launch_rejects_an_elf_with_a_non_native_class() {
+    use std::os::unix::fs::FileExt;
+    let fixture = Fixture::new();
+    let path = fixture.copy_program("wrong-abi");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&[1], 4) // EI_CLASS is byte 4; 1 denotes ELF32.
+        .unwrap();
+    let result = fixture
+        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .spawn_with::<(), _>(async |_| panic!("a non-native ELF class reached spawn"))
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+}
+
+// Linux procfs descriptors are process-relative, even in an absolute pathname.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_script_cannot_delegate_its_interpreter_to_a_procfs_descriptor() {
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    let interpreter = open_verified_executable(&fixture.test_binary()).unwrap();
+    let script = fixture.script(
+        "script",
+        &format!("#!/proc/self/fd/{}\n", interpreter.as_raw_fd()),
+    );
+    let result = fixture
+        .launch(&script, &fixture_digest(&script), &[])
+        .spawn_with::<(), _>(async |_| panic!("an interpreter from procfs reached spawn"))
+        .await;
+    assert!(result.is_err());
+}

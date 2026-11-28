@@ -18,6 +18,10 @@ pub(crate) use artifactize_foundation::platform::{
     },
 };
 
+pub(crate) fn absolute(path: &Path) -> io::Result<std::path::PathBuf> {
+    std::path::absolute(path)
+}
+
 pub(crate) fn var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }

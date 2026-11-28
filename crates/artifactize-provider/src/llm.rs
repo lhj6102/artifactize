@@ -429,6 +429,9 @@ impl Client {
         mut request: CompletionRequest,
         observed: AdapterContext,
     ) -> Result<CompletionStream, Classified> {
+        // The transport sees unsanitized output. Only the delivery and response
+        // boundaries below it can publish content, even if the caller opted in.
+        request.record_telemetry_content = false;
         match &self.transport {
             Transport::Openai(model) => model.stream_observed(request, observed),
             Transport::Chat(model) => model.stream_observed(request, observed),

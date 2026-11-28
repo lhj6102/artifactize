@@ -21,7 +21,7 @@ use tokio::{
 
 /// The child's process group, killed when dropped.
 pub struct Child {
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
     group: Group,
     _verified: Option<Lease>,
 }
@@ -35,16 +35,22 @@ enum Group {
 use super::ProcessOutcome;
 
 impl Child {
+    fn child(&mut self) -> &mut tokio::process::Child {
+        self.child
+            .as_mut()
+            .expect("native child only taken in Drop")
+    }
+
     pub fn stdin(&mut self) -> &mut Option<ChildStdin> {
-        &mut self.child.stdin
+        &mut self.child().stdin
     }
 
     pub fn stdout(&mut self) -> &mut Option<ChildStdout> {
-        &mut self.child.stdout
+        &mut self.child().stdout
     }
 
     pub fn stderr(&mut self) -> &mut Option<ChildStderr> {
-        &mut self.child.stderr
+        &mut self.child().stderr
     }
 
     /// Observe the leader's exit without reaping it. The zombie reserves its process
@@ -55,7 +61,7 @@ impl Child {
 
     pub async fn wait_leader(&mut self) -> io::Result<ProcessOutcome> {
         // Repeated checks register for SIGCHLD first, so a fast exit cannot lose its wakeup.
-        drop(self.child.stdin.take());
+        drop(self.child().stdin.take());
         let mut exited = signal(SignalKind::child())?;
         loop {
             if let Some(status) = self.try_wait_leader()? {
@@ -68,9 +74,9 @@ impl Child {
     pub fn try_wait_leader(&mut self) -> io::Result<Option<ProcessOutcome>> {
         use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
-        let Some(pid) = self.child.id() else {
+        let Some(pid) = self.child().id() else {
             return self
-                .child
+                .child()
                 .try_wait()
                 .map(|status| status.map(ProcessOutcome::from_native));
         };
@@ -104,7 +110,7 @@ impl Child {
     /// Ask the group to stop with SIGTERM.
     pub fn interrupt(&self) -> io::Result<()> {
         if let Group::Owned(group) = self.group {
-            signal_owned_group(group.pid, Signal::TERM)
+            signal_leader_and_group(group.pid, Signal::TERM)
         } else {
             Ok(())
         }
@@ -113,23 +119,27 @@ impl Child {
     /// SIGKILL the group; a group that is already gone is not an error.
     pub fn kill(&mut self) -> io::Result<()> {
         if let Group::Owned(group) = self.group {
-            signal_owned_group(group.pid, Signal::KILL)?;
+            signal_leader_and_group(group.pid, Signal::KILL)?;
             // No later wait, cleanup or Drop may signal this numeric PGID again.
             self.group = Group::Signalled(group);
         }
         Ok(())
     }
 
+    /// Stop the leader and every descendant that stays in its original process
+    /// group, and wait for termination. Deliberate Unix job-control detachment
+    /// (`setsid` or `setpgid`) is outside this contract: in particular macOS has
+    /// no unprivileged Job or subreaper to contain a process that leaves its group.
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
         self.wait_leader().await?;
         if let Group::Signalled(group) = self.group {
-            tokio::task::spawn_blocking(move || wait_empty(group))
+            tokio::task::spawn_blocking(move || finish_group(group))
                 .await
                 .map_err(io::Error::other)??;
             self.group = Group::Released;
         }
-        self.child.wait().await.map(ProcessOutcome::from_native)
+        self.child().wait().await.map(ProcessOutcome::from_native)
     }
 
     /// Let what the child left running in its group, such as a browser it opened, go on:
@@ -289,14 +299,40 @@ fn process_group_exited(pgid: u32) -> io::Result<bool> {
     Ok(true)
 }
 
+fn finish_group(group: super::ChildIdentity) -> io::Result<()> {
+    wait_empty(group)?;
+    #[cfg(target_os = "linux")]
+    subreaper::reap_adopted(group.pid)?;
+    Ok(())
+}
+
 impl Drop for Child {
     fn drop(&mut self) {
-        let _ = self.kill();
+        let signalled = self.kill().is_ok();
+        #[cfg(target_os = "macos")]
+        let _ = signalled;
+        #[cfg(target_os = "linux")]
+        if signalled
+            && let Group::Signalled(group) = self.group
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // Keep the leader's numeric ID reserved while the owned group drains.
+            // A dropped or cancelled owner still has adopted zombies to reap.
+            let mut child = self.child.take().expect("drop owns the native child");
+            let lease = self._verified.take();
+            runtime.spawn_blocking(move || {
+                let _lease = lease;
+                let _ = finish_group(group);
+                let _ = child.try_wait();
+            });
+        }
     }
 }
 
 /// Spawn `command` as the leader of a new process group, held before exec until admitted.
 pub fn spawn_gated(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    #[cfg(target_os = "linux")]
+    subreaper::enable()?;
     command.process_group(0).kill_on_drop(false);
     spawn(command)
 }
@@ -312,13 +348,15 @@ pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
 /// `pre_exec` std starts it with `posix_spawn`, whose cost does not grow with this process's
 /// memory as `fork`'s copy of its page tables does.
 pub async fn spawn_now(mut command: Command) -> io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    subreaper::enable()?;
     command.process_group(0).kill_on_drop(false);
     let mut child = command.spawn()?;
     let pid = child.id().expect("a newly spawned child has a PID");
     match super::child_identity(pid) {
         Ok(identity) => Ok(Child {
             group: Group::Owned(identity),
-            child,
+            child: Some(child),
             _verified: None,
         }),
         Err(error) => {
@@ -647,7 +685,7 @@ fn spawn(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>
         let mut child = spawned?;
         match admission.recv() {
             Ok(group) => Ok(Child {
-                child,
+                child: Some(child),
                 group: Group::Owned(group),
                 _verified: None,
             }),
@@ -778,6 +816,18 @@ fn process_ids() -> io::Result<Vec<i32>> {
     Ok(pids)
 }
 
+fn signal_leader_and_group(leader: super::ProcessId, signal: Signal) -> io::Result<()> {
+    let pid = native_pid(leader.get())?;
+    // The original group may no longer contain the leader itself. It is still
+    // our native child, whose unreaped PID cannot have been reused.
+    let leader_result = if signal != Signal::KILL && native_group(pid)? == Some(pid) {
+        Ok(())
+    } else {
+        vanished(rustix::process::kill_process(pid, signal).map_err(io::Error::from)).map(|_| ())
+    };
+    signal_owned_group(leader, signal).and(leader_result)
+}
+
 // For live ownership the leader is not reaped, including when we have observed its exit.
 fn signal_owned_group(group: super::ProcessId, signal: Signal) -> io::Result<()> {
     match signal_group(native_pid(group.get())?, signal) {
@@ -789,6 +839,8 @@ fn signal_owned_group(group: super::ProcessId, signal: Signal) -> io::Result<()>
 }
 
 mod descriptors;
+#[cfg(target_os = "linux")]
+mod subreaper;
 
 // Observe actual OS-boundary signal attempts, not private Child fields.
 fn signal_group(pgid: Pid, signal: Signal) -> Result<(), Errno> {

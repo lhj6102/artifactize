@@ -76,7 +76,10 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
     let mut original = path.to_owned();
     let mut args = args.to_vec();
 
-    // Bound recursive script interpretation just as the kernel does.
+    // Darwin forbids recursive shebang redirection; Linux permits a bounded chain.
+    #[cfg(target_os = "macos")]
+    const MAX_SCRIPT_DEPTH: usize = 1;
+    #[cfg(target_os = "linux")]
     const MAX_SCRIPT_DEPTH: usize = 4;
     for depth in 0..=MAX_SCRIPT_DEPTH {
         let Some(script) = image::shebang(&staged.file)? else {
@@ -88,11 +91,11 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
                 "too many script interpreters",
             ));
         }
-        let (interpreter, mut interpreter_file, option) = script.resolve(cwd, environment)?;
+        let (interpreter, mut interpreter_file, options) = script.resolve(cwd, environment)?;
         // Prepend the same arguments the kernel would inject for this interpreter.
         args.splice(
             ..0,
-            option
+            options
                 .into_iter()
                 .chain([staged.path.clone().into_os_string()]),
         );
@@ -101,7 +104,27 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
         original = interpreter;
     }
 
-    interpreter::validate_native(&staged.file)?;
+    #[cfg(target_os = "linux")]
+    let loader = if let Some(loader) = interpreter::elf::loader(&staged.file)? {
+        let (_, mut source) = interpreter::trusted(&loader.path)?;
+        let image = images.stage(&mut source)?;
+        if interpreter::elf::loader(&image.file)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported nested ELF loader",
+            ));
+        }
+        let expected = super::digest(&mut loader.bound_image(&staged.file, &image.path)?)?;
+        let mut rewritten =
+            images.stage_from(&mut loader.bound_image(&staged.file, &image.path)?)?;
+        super::verify_image(&mut rewritten.file, expected)?;
+        staged = rewritten;
+        Some(image.file)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let loader = interpreter::macho::loader(&staged.file)?;
 
     let mut command = std::process::Command::new(&staged.path);
     command.arg0(original);
@@ -113,13 +136,18 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let script_fds = images.script_fds();
-    // SAFETY: fchdir and fcntl are async-signal-safe. Prepared owns the descriptors
-    // until exec succeeds, including the cwd and all path-addressed script copies.
+    #[cfg(target_os = "macos")]
+    let staged_path = image::StagedPath::new(&staged)?;
+    // SAFETY: fchdir, fcntl and Darwin's identity check use only async-signal-safe
+    // syscalls. Prepared owns the cwd and path-addressed image descriptors
+    // until exec succeeds.
     unsafe {
         command.pre_exec(move || {
             if libc::fchdir(cwd_fd) == -1 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "macos")]
+            staged_path.check()?;
             for &fd in &script_fds {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
@@ -137,6 +165,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
         until_spawn: vec![directory, staged.file]
             .into_iter()
             .chain(scripts)
+            .chain(loader)
             .collect(),
     })
 }

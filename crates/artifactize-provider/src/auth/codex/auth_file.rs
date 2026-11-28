@@ -108,6 +108,43 @@ pub(super) struct FileToken {
     pub(super) expires_at: Option<Timestamp>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ImportStamp {
+    path: PathBuf,
+    file: artifactize_foundation::platform::private::FileIdentity,
+    parent_modified: std::time::SystemTime,
+    modified: std::time::SystemTime,
+    content: sha2::digest::Output<sha2::Sha256>,
+}
+
+/// Unlike provider-owned rotations, external writes have no redaction history.
+/// Compare snapshots across the tool batch, including file replacement and edits.
+pub(crate) fn import_stamp() -> std::io::Result<Option<ImportStamp>> {
+    use sha2::{Digest, Sha256};
+    let Some(path) = auth_file() else {
+        return Ok(None);
+    };
+    let absolute = crate::platform::absolute(&path)?;
+    let parent = absolute.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let file = crate::platform::open_regular(&absolute)?;
+    let identity = artifactize_foundation::platform::private::file_identity(&file)?;
+    let modified = file.metadata()?.modified()?;
+    let parent_modified = parent.metadata()?.modified()?;
+    let mut data = Vec::new();
+    file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_CREDENTIAL_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(ImportStamp {
+        path: absolute,
+        file: identity,
+        parent_modified,
+        modified,
+        content: Sha256::digest(data),
+    }))
+}
+
 fn read_file(
     path: &Path,
     unreadable: impl Fn(&str) -> AuthFileError,

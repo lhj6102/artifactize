@@ -102,6 +102,9 @@ struct Buffer {
     summaries: BTreeMap<Block, Summary>,
     live_text: Option<Block>,
     live_summary: Option<Block>,
+    live_kind: Option<DeliveryKind>,
+    finished_kind: Option<DeliveryKind>,
+    deferred: bool,
     dropped: bool,
     ordinal: usize,
 }
@@ -142,15 +145,6 @@ impl Sink {
             return;
         }
         let mut buffer = self.0.lock().unwrap();
-        // The first answer block can stream as usual. Other blocks wait for the
-        // joined final scrub: emitting the head of a new block independently could
-        // disclose the continuation of a credential started in a previous block.
-        if kind == DeliveryKind::Text
-            && !buffer.inventory.is_empty()
-            && buffer.live_text.get_or_insert_with(|| block.clone()) != &block
-        {
-            return;
-        }
         if buffer
             .pending
             .values()
@@ -235,6 +229,12 @@ impl Sink {
             .filter_map(|((kind, block), entry)| {
                 let text = match entry.state {
                     DeliveryState::Delta if !buffer.inventory.is_empty() => {
+                        // Stream the first block of each kind. At the first channel
+                        // transition discard the old redactor's undecided suffix;
+                        // do not resume streaming it alongside the new channel.
+                        if buffer.finished_kind == Some(kind) {
+                            return None;
+                        }
                         let live = match kind {
                             DeliveryKind::Text => &mut buffer.live_text,
                             DeliveryKind::Summary => &mut buffer.live_summary,
@@ -242,11 +242,22 @@ impl Sink {
                         if live.get_or_insert_with(|| block.clone()) != &block {
                             return None;
                         }
+                        if buffer.live_kind != Some(kind) {
+                            buffer.finished_kind = buffer.live_kind.replace(kind);
+                            buffer.scrubbers.clear();
+                            buffer.deferred = false;
+                        }
+                        if buffer.deferred {
+                            return None;
+                        }
                         let key = (kind, block.clone());
+                        let text = if let Some((prefix, _)) = entry.text.split_once('\\') {
+                            buffer.deferred = true;
+                            prefix
+                        } else {
+                            &entry.text
+                        };
                         if !buffer.scrubbers.contains_key(&key) {
-                            if buffer.scrubbers.len() >= SUMMARY_PARTS {
-                                return None;
-                            }
                             let pattern = buffer.inventory.stream();
                             buffer.scrubbers.insert(key.clone(), pattern);
                         }
@@ -254,7 +265,7 @@ impl Sink {
                             .scrubbers
                             .get_mut(&key)
                             .expect("registered stream")
-                            .push(&entry.text);
+                            .push(text);
                         if text.is_empty() {
                             return None;
                         }
@@ -326,7 +337,7 @@ impl Sink {
         }
         self.push(DeliveryKind::Summary, block, &text);
     }
-    fn final_summaries(&self, choice: &[AssistantContent], inventory: &Inventory) {
+    fn final_summaries(&self, choice: &[AssistantContent], inventory: &Inventory, crossed: bool) {
         let mut entries = Vec::new();
         for (part, content) in choice.iter().enumerate() {
             let AssistantContent::Reasoning(sealed) = content else {
@@ -366,7 +377,11 @@ impl Sink {
         // Complete the logical summary stream only after all items are available together.
         inventory.scrub_joined(&mut entries.iter_mut().map(|(_, text)| text).collect::<Vec<_>>());
         for (block, text) in entries {
-            self.complete(DeliveryKind::Summary, block, text);
+            self.complete(
+                DeliveryKind::Summary,
+                block,
+                if crossed { String::new() } else { text },
+            );
         }
     }
 
@@ -381,6 +396,7 @@ impl Sink {
     }
 
     pub(super) fn final_response(&self, choice: &[AssistantContent], inventory: &Inventory) {
+        let crossed = crosses_kinds(choice, inventory);
         let mut text = choice
             .iter()
             .map(|content| match content {
@@ -396,11 +412,52 @@ impl Sink {
         );
         for (index, text) in text.into_iter().enumerate() {
             if let Some(text) = text {
-                self.complete(DeliveryKind::Text, Block::text(index), text);
+                self.complete(
+                    DeliveryKind::Text,
+                    Block::text(index),
+                    if crossed { String::new() } else { text },
+                );
             }
         }
-        self.final_summaries(choice, inventory);
+        self.final_summaries(choice, inventory, crossed);
     }
+}
+
+/// Redacting each channel alone is insufficient when one credential spans them.
+pub(super) fn crosses_kinds(choice: &[AssistantContent], inventory: &Inventory) -> bool {
+    if inventory.is_empty() {
+        return false;
+    }
+    let mut answer = String::new();
+    let mut summaries = String::new();
+    let mut ordered = String::new();
+    for item in choice {
+        match item {
+            AssistantContent::Text(text) => {
+                answer.push_str(&text.text);
+                ordered.push_str(&text.text);
+            }
+            AssistantContent::Reasoning(sealed) => {
+                if let Some(reasoning) = sealed.open(sealed.issuer()) {
+                    for part in &reasoning.content {
+                        if let ReasoningContent::Summary(text) = part {
+                            summaries.push_str(text);
+                            ordered.push_str(text);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if answer.is_empty() || summaries.is_empty() {
+        return false;
+    }
+    // Treat any protected combination as one unit. Withholding both channels
+    // keeps a previously displayed prefix from being completed by the other one.
+    inventory.contains(&ordered)
+        || inventory.contains(&format!("{answer}{summaries}"))
+        || inventory.contains(&format!("{summaries}{answer}"))
 }
 
 #[derive(Clone)]

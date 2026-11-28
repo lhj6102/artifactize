@@ -940,6 +940,7 @@ version = "0.0.0-dev"
 dependencies = [
  "artifactize-foundation",
  "artifactize-provider",
+ "base64 0.22.1",
  "serde_json",
  "url",
 ]
