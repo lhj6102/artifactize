@@ -424,11 +424,13 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                     .unwrap_err();
                 assert!(!error.contains(OPENAI_KEY));
 
-                use base64::{Engine, engine::general_purpose::STANDARD};
-                let encoded = STANDARD.encode(ROUTE_KEY);
+                let escaped = ROUTE_KEY
+                    .bytes()
+                    .map(|byte| format!("%{byte:02X}"))
+                    .collect::<String>();
                 let echo_error = Endpoint::new([Reply::bad_request(
                     serde_json::json!({
-                        "error":{"message": format!("Credential echo: {encoded}")}
+                        "error":{"message": format!("Credential echo: {escaped}")}
                     })
                     .to_string(),
                 )]);
@@ -443,7 +445,7 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                 .unwrap()
                 .unwrap();
                 let error = models::list(&route, Ok(&location)).await.unwrap_err();
-                assert!(!error.contains(&encoded) && !error.contains(ROUTE_KEY));
+                assert!(!error.contains(&escaped) && !error.contains(ROUTE_KEY));
                 assert!(!echo_error.finish().is_empty());
 
                 // Explicitly asking for a named API key is distinct from listing credentials
