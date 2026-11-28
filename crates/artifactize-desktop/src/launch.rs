@@ -120,12 +120,14 @@ pub struct LaunchView {
 pub async fn launch(app: tauri::State<'_, App>) -> Result<LaunchView, Failure> {
     let launch = &app.launch;
     let graph_branch = match (launch.mode, launch.repo.as_deref()) {
-        (Mode::Graph, Some(path)) => app
-            .chat
-            .latest_for_unavailable_checkout(path)
-            .await
-            .map_err(Failure::Read)?
-            .map(|session| crate::chat::branch_key(&session.branch())),
+        (Mode::Graph, Some(path)) => crate::chat::latest(
+            app.inner(),
+            artifactize_chat_client::Request::UnavailableCheckout {
+                workspace: path.to_owned(),
+            },
+        )
+        .await?
+        .map(|session| session.branch_key),
         _ => None,
     };
     Ok(LaunchView {

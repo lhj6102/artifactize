@@ -1,13 +1,15 @@
 #!/bin/sh
-# Bundle the desktop app with both commands beside it, the way binaries.yml publishes it:
+# Bundle the desktop app with both commands and the Chat daemon beside it, the way
+# binaries.yml publishes it:
 #
 #   .github/scripts/build-desktop.sh TARGET VERSION [OUTPUT]
 #
 # Expects crates/artifactize-desktop/ui installed and built (dist) and both release commands in
 # CARGO_TARGET_DIR (default target)/TARGET/release/; for universal-apple-darwin, in both the
-# aarch64-apple-darwin and x86_64-apple-darwin directories. tauri.bundle.json adds the
-# release-only bundle settings: the commands become sidecars next to the app's own
-# executable, so every install of the app can also start the Runs it shows. Writes to OUTPUT (default dist/),
+# aarch64-apple-darwin and x86_64-apple-darwin directories. It builds the Chat daemon there
+# itself. tauri.bundle.json adds the release-only bundle settings: the commands and the daemon
+# become sidecars next to the app's own executable, so every install of the app can also start
+# the Runs it shows and runs Chat without installing anything else. Writes to OUTPUT (default dist/),
 # each with a .sha256 line as package.sh writes it:
 # - macOS: artifactize-desktop-vVERSION-universal-apple-darwin.dmg, one app for both CPUs;
 # - Linux: artifactize-desktop-vVERSION-TARGET.AppImage and .deb.
@@ -28,9 +30,18 @@ case $target in
     *) echo "build-desktop.sh: no bundle for $target" >&2; exit 1 ;;
 esac
 
+# The app's Chat runtime; Cargo reuses a daemon that is already built.
+case $target in
+    universal-apple-darwin) cpus="aarch64-apple-darwin x86_64-apple-darwin" ;;
+    *) cpus=$target ;;
+esac
+for cpu in $cpus; do
+    cargo build --release --locked -p artifactize-chat --bin artifactize-chat-daemon --target "$cpu"
+done
+
 rm -rf "$crate/binaries"
 mkdir -p "$crate/binaries" "$output"
-for bin in artifactize artifactize-tools; do
+for bin in artifactize artifactize-tools artifactize-chat-daemon; do
     case $target in
         universal-apple-darwin)
             # Tauri builds and checks each CPU's app on its own, then joins them.

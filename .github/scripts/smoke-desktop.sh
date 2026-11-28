@@ -38,9 +38,9 @@ fail() {
     exit 1
 }
 
-# The commands beside the app's executable, as the installed layout puts them.
+# The commands and the Chat daemon beside the app's executable, as the installed layout puts them.
 check_commands() {
-    for command in artifactize-desktop artifactize artifactize-tools; do
+    for command in artifactize-desktop artifactize artifactize-tools artifactize-chat-daemon; do
         [ -x "$1/$command" ] || fail "$format: $1/$command is missing"
     done
     for command in artifactize artifactize-tools; do

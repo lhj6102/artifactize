@@ -59,7 +59,7 @@ try {
     $applications = @($manifest.Package.Applications.Application)
     if ((@($applications | ForEach-Object Id) -join ',') -ne 'Artifactize,ArtifactizeDesktop') { throw 'MSIX must have the CLI facade and the desktop app' }
     # The desktop app shows the Runs that the artifactize.exe beside it starts.
-    foreach ($exe in @('artifactize.exe', 'artifactize-desktop.exe')) {
+    foreach ($exe in @('artifactize.exe', 'artifactize-desktop.exe', 'artifactize-chat-daemon.exe')) {
         if (-not (Test-Path (Join-Path $installed.InstallLocation $exe))) { throw "MSIX is missing $exe" }
     }
     if (Test-Path (Join-Path $installed.InstallLocation 'artifactize-tools.exe')) { throw 'MSIX must use the facade, not a standalone tools executable' }

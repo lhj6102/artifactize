@@ -93,7 +93,6 @@ function chatViewOf(s: ChatSession, running: boolean, turns: ChatTurn[], handoff
     activity: !running ? "idle" : s.activity === "waitingPermission" ? "waitingPermission" : "running",
     turns,
     liveConfigOptions: [],
-    verifyBridgeState: "notConnected",
     handoffFrom,
   };
 }

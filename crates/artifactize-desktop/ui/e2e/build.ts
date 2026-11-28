@@ -1,15 +1,20 @@
-// The builds the suite and the desktop's own tools run: the E2E test app with the CLI (a
-// candidate), the production app for a person's launch, and the Rust gates. Each build has
+// The builds the suite and the desktop's own tools run: the E2E test app with the runtimes it
+// brings beside it, the CLI and the Chat daemon (a candidate), the production app for a
+// person's launch, and the Rust gates. Each build has
 // its own folder, Cargo output included, removed when its owner is done with it.
 import { readdirSync } from "node:fs";
-import { executableName, packageCommand, pathNotUrl, setVariable, startTree, stopTree, tempEnvironment, testWindowOptions, variable, withVariable, type Environment } from "./platform.ts";
-import { absolutePath, asNativePath, copyFile, exists, makeDirectory, nativePath, newDirectory, readJson, removeTree, runProgram, scratchDirectory, suitePath, writeJson, type NativePath } from "./portable.ts";
+import { executableName, packageCommand, pathNotUrl, samePath, setVariable, startTree, stopTree, tempEnvironment, testWindowOptions, variable, withVariable, type Environment } from "./platform.ts";
+import { absolutePath, asNativePath, copyFile, exists, makeDirectory, nativePath, newDirectory, parentOf, readJson, removeTree, runProgram, scratchDirectory, suitePath, writeJson, type NativePath } from "./portable.ts";
 
 export const workspace = absolutePath(suitePath(), "../../../..");
 const ui = absolutePath(suitePath(), "..");
 
-/** A built E2E app and CLI, described by the manifest file in their folder. */
-export type Candidate = { root: NativePath; cli: NativePath; app: NativePath; manifest: NativePath };
+/** A built E2E app, the CLI and the Chat daemon beside it as an install has them, described by
+ * the manifest file in their folder. */
+export type Candidate = { root: NativePath; cli: NativePath; app: NativePath; daemon: NativePath; manifest: NativePath };
+
+/** The Chat daemon's executable name; the app starts it from beside its own executable. */
+const DAEMON = "artifactize-chat-daemon";
 
 /** Run a build step with its progress on standard error; with `capture`, its standard output
  * is returned. An interrupt of this process ends its whole process tree. */
@@ -81,23 +86,25 @@ async function building<T>(parent: NativePath | undefined, build: (root: NativeP
 }
 
 const verifiedCandidates = new Map<string, Candidate>();
-function save(root: NativePath, cli: NativePath, app: NativePath): Candidate {
-  const candidate = { root, cli, app, manifest: nativePath(root, "candidate.json") };
+function save(root: NativePath, cli: NativePath, app: NativePath, daemon: NativePath): Candidate {
+  const candidate = { root, cli, app, daemon, manifest: nativePath(root, "candidate.json") };
   writeJson(candidate.manifest, candidate);
   return candidate;
 }
 
 /** Copy built executables into `root` so the candidate is self-contained and `cleanup(root)`
  * never touches a shared target directory. */
-export function stageCandidateBinaries(root: NativePath, builtCli: NativePath, builtApp: NativePath): Candidate {
+export function stageCandidateBinaries(root: NativePath, builtCli: NativePath, builtApp: NativePath, builtDaemon: NativePath): Candidate {
   const cli = nativePath(root, executableName("artifactize"));
   const app = nativePath(root, executableName("artifactize-desktop"));
+  const daemon = nativePath(root, executableName(DAEMON));
   copyFile(builtCli, cli);
   copyFile(builtApp, app);
-  return save(root, cli, app);
+  copyFile(builtDaemon, daemon);
+  return save(root, cli, app, daemon);
 }
 
-/** Build the E2E test app and the CLI into a new folder under `parent`. */
+/** Build the E2E test app, the CLI and the Chat daemon into a new folder under `parent`. */
 export function prepare(parent?: NativePath): Promise<Candidate> {
   const sharedTarget = variable("DESKTOP_E2E_SHARED_TARGET_DIR") === "1";
   return building(parent, async (root, base) => {
@@ -105,7 +112,7 @@ export function prepare(parent?: NativePath): Promise<Candidate> {
     // `json-render-diagnostics` keeps only Cargo's own reports on the captured standard output:
     // Cargo renders every compiler diagnostic as text on standard error, which runStep leaves
     // on this process's standard error, so a failed build prints why it failed before it throws.
-    const output = await runStep("cargo", ["build", "--locked", "-p", "artifactize", "-p", "artifactize-desktop",
+    const output = await runStep("cargo", ["build", "--locked", "-p", "artifactize", "-p", "artifactize-chat", "-p", "artifactize-desktop",
       "--features", "artifactize-desktop/e2e", "--bins", "--message-format=json-render-diagnostics"], { env, cwd: workspace, capture: true });
     // Cargo's own report names the executables it built.
     const built = new Map<string, NativePath>();
@@ -117,8 +124,10 @@ export function prepare(parent?: NativePath): Promise<Candidate> {
     }
     const cli = built.get("artifactize");
     const app = built.get("artifactize-desktop");
-    if (!cli || !app) throw new Error("Cargo did not build the CLI and the desktop app");
-    return sharedTarget ? stageCandidateBinaries(root, cli, app) : save(root, cli, app);
+    const daemon = built.get(DAEMON);
+    if (!cli || !app || !daemon) throw new Error("Cargo did not build the CLI, the Chat daemon and the desktop app");
+    if (!samePath(parentOf(daemon), parentOf(app)) || !samePath(parentOf(cli), parentOf(app))) throw new Error("Cargo put the app's runtimes in another folder than the app");
+    return sharedTarget ? stageCandidateBinaries(root, cli, app, daemon) : save(root, cli, app, daemon);
   }, { sharedTarget });
 }
 
@@ -128,7 +137,7 @@ export function readCandidate(manifest = variable("DESKTOP_TEST_CANDIDATE")): Ca
   const cached = verifiedCandidates.get(manifest);
   if (cached) return cached;
   const candidate = readJson(asNativePath(manifest)) as Candidate;
-  for (const path of [candidate.cli, candidate.app]) {
+  for (const path of [candidate.cli, candidate.app, candidate.daemon]) {
     if (typeof path !== "string" || !exists(asNativePath(path))) throw new Error(`the candidate's ${path} is missing`);
   }
   checkE2eApp(candidate.app, candidate.root);
@@ -161,9 +170,11 @@ export function snapshotCandidate(parent: NativePath): Promise<Candidate> {
   return building(parent, async (root) => {
     const cli = nativePath(root, executableName("artifactize"));
     const app = nativePath(root, executableName("artifactize-desktop"));
+    const daemon = nativePath(root, executableName(DAEMON));
     copyFile(source.cli, cli);
     copyFile(source.app, app);
-    return adopt(save(root, cli, app));
+    copyFile(source.daemon, daemon);
+    return adopt(save(root, cli, app, daemon));
   });
 }
 
@@ -177,13 +188,13 @@ export function cleanup(root: NativePath): void {
   removeTree(root);
 }
 
-/** The production app with the CLI and tools beside it, as an install has them, in a new
+/** The production app with the CLI, tools and Chat daemon beside it, as an install has them, in a new
  * folder the caller removes once the app has exited. */
 export function prepareApp(): Promise<{ root: NativePath; app: NativePath }> {
   return building(undefined, async (root, base) => {
     console.log(`Building the production desktop app in ${root}`);
     const env = await frontend(root, base, "production");
-    await runStep("cargo", ["build", "--locked", "-p", "artifactize-desktop", "-p", "artifactize", "-p", "artifactize-tools", "--bins"], { env, cwd: workspace });
+    await runStep("cargo", ["build", "--locked", "-p", "artifactize-desktop", "-p", "artifactize", "-p", "artifactize-tools", "-p", "artifactize-chat", "--bins"], { env, cwd: workspace });
     return { root, app: nativePath(root, "target", "debug", executableName("artifactize-desktop")) };
   });
 }

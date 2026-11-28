@@ -9,7 +9,7 @@ import { buildFolder, checkE2eApp, cleanup, runStep, stageCandidateBinaries, wor
 import { own } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
 import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, xwdPng } from "./platform.ts";
-import { exists, nativePath, newDirectory, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
+import { exists, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
 import { batches } from "./run.ts";
 
 it("batches scenarios in order, at most `size` apps at once, one that runs alone or is started again by itself", () => {
@@ -250,18 +250,22 @@ it("keeps isolated build targets by default and copies binaries without removing
   const fakeTarget = newDirectory(parent, "fake-target-");
   const builtCli = nativePath(fakeTarget, "cli-bin");
   const builtApp = nativePath(fakeTarget, "app-bin");
+  const builtDaemon = nativePath(fakeTarget, "daemon-bin");
   writeText(builtCli, "cli");
   writeText(builtApp, "app");
+  writeText(builtDaemon, "daemon");
 
-  const candidate = stageCandidateBinaries(shared.root, builtCli, builtApp);
+  const candidate = stageCandidateBinaries(shared.root, builtCli, builtApp, builtDaemon);
   assert.equal(samePath(candidate.cli, builtCli), false);
   assert.equal(samePath(candidate.app, builtApp), false);
+  assert.equal(samePath(parentOf(candidate.daemon), parentOf(candidate.app)), true, "the app finds its daemon beside it");
   assert.equal(samePath(candidate.app, nativePath(shared.root, ".", candidate.app.slice(shared.root.length + 1))), true);
 
   cleanup(candidate.root);
   assert.equal(exists(candidate.root), false);
   assert.equal(exists(builtCli), true);
   assert.equal(exists(builtApp), true);
+  assert.equal(exists(builtDaemon), true);
 });
 
 it("reuses prepared process-tree resources across repeated steps and cleans them up", async () => {

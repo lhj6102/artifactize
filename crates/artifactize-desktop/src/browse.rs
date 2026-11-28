@@ -4,7 +4,7 @@
 mod view;
 
 pub use view::{Attention, BranchKey, BrowseView, Completion, PathKey};
-pub(crate) use view::{NodeKind, Segment, TreeNode, row};
+pub(crate) use view::{NodeKind, RunOrigin, Segment, ShownRun, TreeNode, row};
 
 use crate::{App, Failure};
 use artifactize_core::{
@@ -624,14 +624,29 @@ pub async fn browse(app: tauri::State<'_, App>, navigate: Navigate) -> Result<Br
             app.human.remember(generation, number, views);
         });
     }
-    Ok(app.browse.view(OffsetDateTime::now_utc()))
+    let mut view = app.browse.view(OffsetDateTime::now_utc());
+    if let ShownRun::Read(run) = &mut view.run
+        && !matches!(run.origin, Some(RunOrigin::Cli))
+    {
+        let id = run.id.clone().into_inner();
+        if let Some(origin) = app.chat.run_origin(&id, &run.chat_branch).await {
+            run.origin = Some(origin);
+        }
+    }
+    Ok(view)
 }
 
 /// Redraw ages and running times from the shown snapshot, without reading the state.
 #[tauri::command]
 #[specta::specta]
 pub fn redraw(app: tauri::State<'_, App>) -> BrowseView {
-    app.browse.view(OffsetDateTime::now_utc())
+    let mut view = app.browse.view(OffsetDateTime::now_utc());
+    if let ShownRun::Read(run) = &mut view.run
+        && let Some(origin) = app.chat.known_origin(&run.id.clone().into_inner())
+    {
+        run.origin = Some(origin);
+    }
+    view
 }
 
 /// Completion candidates for the pane search's last term.

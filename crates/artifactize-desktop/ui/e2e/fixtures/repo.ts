@@ -1,7 +1,7 @@
 // Repositories and state for the scenarios, made only through the real `artifactize` CLI and
 // Git, each in its scenario's own folder with an environment that never reaches the person's.
 import { readCandidate } from "../build.ts";
-import { isolatedEnvironment, portablePath, type Environment } from "../platform.ts";
+import { isolatedEnvironment, portablePath, stopChatDaemons, type Environment } from "../platform.ts";
 import { makeDirectory, nativePath, readTextIfExists, removeTree, runProgram, runProgramAsync, runProgramOk, serveLoopbackHttp, updateDatabase, writeText, type NativePath } from "../portable.ts";
 import { check, commandFields, declareArtifact, evalBlock, humanEval, indent, runtimeProfile, type Definition, type Operation, writeProfiles } from "./declarations.ts";
 import type { Owned } from "./owned.ts";
@@ -46,10 +46,12 @@ export function initRepo(fixture: Fixture, repo = fixture.repo): void {
   git(fixture, repo, "init", "-q", "--initial-branch=master", repo);
 }
 
-/** The scenario's fixture: its repository `repo` and its state, whose Runs teardown cancels. */
+/** The scenario's fixture: its repository `repo` and its state, whose Runs teardown cancels
+ * once the Chat daemon the app started beside that state has stopped. */
 export function newFixture(own: Owned): Fixture {
   const fixture = { root: own.root, repo: nativePath(own.root, "repo"), state: nativePath(own.root, "state") };
   own.defer(() => cancelRuns(fixture));
+  own.defer(() => stopChatDaemons(fixture.root));
   return fixture;
 }
 

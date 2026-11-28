@@ -245,10 +245,7 @@ pub struct Attention {
 pub enum RunOrigin {
     Cli,
     Mcp,
-    #[expect(
-        dead_code,
-        reason = "The transitional frontend contract still recognizes historical origins"
-    )]
+    /// A Chat session whose conversation refers to the Run, found through Chat.
     Chat {
         session_id: crate::ids::SessionKey,
         title: String,
