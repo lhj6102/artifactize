@@ -1,10 +1,17 @@
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    fs::{self, File, OpenOptions, Permissions},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
+#[cfg(not(target_os = "macos"))]
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+
+#[cfg(target_os = "macos")]
+use super::macos;
+
+#[cfg(not(target_os = "macos"))]
 pub use tempfile::TempDir as PrivateTempDir;
 
 /// Owner-only directory mode (rwx------): only their owner may list or enter them.
@@ -22,6 +29,7 @@ pub const PRIVATE_FILE: &str = "readable by their owner only (mode 0600)";
 const PERMISSION_BITS: u32 = 0o777;
 
 /// Create a directory and its missing parents as 0700; existing ones keep their mode.
+#[cfg(not(target_os = "macos"))]
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     DirBuilder::new()
         .recursive(true)
@@ -29,13 +37,45 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         .create(path)
 }
 
+/// Create each missing component without inheriting grants; existing parents are untouched.
+#[cfg(target_os = "macos")]
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    match create_private_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
+            return Ok(());
+        }
+        result => return result,
+    }
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+    create_private_dir_all(parent.ok_or(io::ErrorKind::NotFound)?)?;
+    match create_private_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
 /// Create one directory as exactly 0700, whatever the umask.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path)?;
-    fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
+    #[cfg(target_os = "macos")]
+    {
+        macos::create_dir(path, PRIVATE_DIR_MODE as libc::mode_t)?;
+        let directory = macos::open_directory_for_acl(path)?;
+        if directory.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        directory.set_permissions(Permissions::from_mode(PRIVATE_DIR_MODE))?;
+        macos::require_no_grants(&directory)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path)?;
+        fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
+    }
 }
 
 /// A new 0700 temporary directory below `parent`.
+#[cfg(not(target_os = "macos"))]
 pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTempDir> {
     let directory = tempfile::Builder::new()
         .prefix(prefix)
@@ -46,7 +86,11 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
 }
 
 /// A private scratch directory that shares its exact basename with an existing lease.
+#[cfg(not(target_os = "macos"))]
 pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir> {
+    if !super::is_basename(name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let directory = tempfile::Builder::new()
         .prefix(name)
         .rand_bytes(0)
@@ -58,22 +102,31 @@ pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir
 
 /// Whether a directory grants nothing to its group or others.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
+    let (path, _) = super::super::files::terminal_component(path);
     let metadata = fs::symlink_metadata(path)?;
-    Ok(metadata.is_dir()
-        && metadata.uid() == current_user()
-        && metadata.mode() & GROUP_OTHER_BITS == 0)
+    if !metadata.is_dir() || !owner_only_mode(&metadata) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    return is_owner_only(&macos::open_directory_for_acl(path)?);
+    #[cfg(not(target_os = "macos"))]
+    Ok(true)
 }
 
 /// Whether an open file is a regular, single-link 0600 file.
 pub fn is_private_file(file: &File) -> io::Result<bool> {
     let metadata = file.metadata()?;
-    Ok(metadata.is_file()
-        && metadata.mode() & PERMISSION_BITS == PRIVATE_FILE_MODE
-        && metadata.uid() == current_user()
-        && metadata.nlink() == 1)
+    if !metadata.is_file()
+        || metadata.mode() & PERMISSION_BITS != PRIVATE_FILE_MODE
+        || metadata.nlink() != 1
+    {
+        return Ok(false);
+    }
+    owner_only(file, &metadata)
 }
 
-/// Options that create files as 0600.
+/// Options for a file already protected by its directory. New files can inherit an ACL
+/// on macOS; use `create_private_file` for an explicit owner-only create in a shared path.
 pub fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.mode(PRIVATE_FILE_MODE);
@@ -82,6 +135,13 @@ pub fn private_options() -> OpenOptions {
 
 /// Create a new owner-only read/write file, including in a shared directory.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    {
+        let file = macos::create_file(path, PRIVATE_FILE_MODE as libc::mode_t)?;
+        restrict_file(&file)?;
+        Ok(file)
+    }
+    #[cfg(not(target_os = "macos"))]
     private_options()
         .read(true)
         .write(true)
@@ -89,8 +149,10 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Make an open file 0600.
+/// Make an open file 0600 and remove access independently granted by ACLs.
 pub fn restrict_file(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    macos::clear_acl(file)?;
     file.set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
 }
 
@@ -110,17 +172,24 @@ pub fn file_identity(file: &File) -> io::Result<super::FileIdentity> {
     })
 }
 
-/// The effective user, the owner that private paths must have.
-fn current_user() -> u32 {
-    // SAFETY: geteuid has no preconditions and does not mutate process identity.
-    unsafe { libc::geteuid() }
+fn owner_only_mode(metadata: &fs::Metadata) -> bool {
+    metadata.mode() & GROUP_OTHER_BITS == 0 && metadata.uid() == rustix::process::geteuid().as_raw()
+}
+
+fn owner_only(_file: &File, metadata: &fs::Metadata) -> io::Result<bool> {
+    if !owner_only_mode(metadata) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    return macos::has_no_grants(_file);
+    #[cfg(not(target_os = "macos"))]
+    Ok(true)
 }
 
 /// Whether an open file or directory belongs to the current user and grants nothing to its
 /// group or others.
 pub fn is_owner_only(file: &File) -> io::Result<bool> {
-    let metadata = file.metadata()?;
-    Ok(metadata.mode() & GROUP_OTHER_BITS == 0 && metadata.uid() == current_user())
+    owner_only(file, &file.metadata()?)
 }
 
 /// No Windows-style pending sharing disposition survives group cleanup.

@@ -1,34 +1,4 @@
-use super::super::open_directory;
 use super::*;
-
-#[test]
-fn native_directory_iteration_continues_after_a_full_record_page() {
-    // Six hundred real names exceed the native 64 KiB query buffer, so collecting
-    // all of them without a duplicate proves continuation instead of a restart.
-    const ENTRIES: usize = 600;
-    let directory = tempfile::tempdir().unwrap();
-    let expected: std::collections::BTreeSet<_> = (0..ENTRIES)
-        .map(|index| format!("entry-{index:04}.txt"))
-        .collect();
-    for name in &expected {
-        std::fs::write(directory.path().join(name), "").unwrap();
-    }
-    let handle = open_directory(directory.path()).unwrap();
-    let mut entries = read_dir(&handle).unwrap();
-    let observed: Vec<_> = entries
-        .by_ref()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(observed.len(), ENTRIES);
-    assert_eq!(
-        observed
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
-        expected
-    );
-    assert!(entries.next().is_none());
-    assert!(entries.next().is_none());
-}
 
 /// Encode supplied native records, not iterator cursor/state, into a query response.
 fn page(names: &[&str]) -> Page {

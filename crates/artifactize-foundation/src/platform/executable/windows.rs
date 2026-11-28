@@ -76,7 +76,7 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         environment,
     } = launch;
     let path = std::fs::canonicalize(path)?;
-    let cwd = std::fs::canonicalize(cwd)?;
+    let cwd = super::super::files::canonicalize(cwd)?;
     let mut executable_guards = pin_ancestors(&path)?;
     let mut until_spawn = pin_ancestors(&cwd)?;
     let mut pinned_file = open_verified_executable(&path)?;

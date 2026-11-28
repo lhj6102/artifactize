@@ -27,9 +27,32 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 
 /// Open without following a link in the last component or blocking on a FIFO.
 pub fn open_no_follow(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    options
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
+    let (path, directory) = terminal_component(path);
+    let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    options.custom_flags(flags.bits() as i32).open(path)
+}
+
+/// Preserve the directory requirement of trailing separators and `/.`, but don't let
+/// them hide a final symlink from `O_NOFOLLOW` or `symlink_metadata`.
+pub(in crate::platform) fn terminal_component(path: &Path) -> (&Path, bool) {
+    let original = path.as_os_str().as_bytes();
+    let mut bytes = original;
+    while bytes.len() > 1 {
+        if let Some(prefix) = bytes.strip_suffix(b"/") {
+            bytes = prefix;
+        } else if let Some(prefix) = bytes.strip_suffix(b"/.") {
+            bytes = if prefix.is_empty() { b"/" } else { prefix };
+        } else {
+            break;
+        }
+    }
+    (
+        Path::new(OsStr::from_bytes(bytes)),
+        bytes.len() != original.len(),
+    )
 }
 
 /// Open for reading without blocking on a FIFO, so its type can be checked first.
@@ -204,13 +227,10 @@ pub fn case_sensitive(directory: &File) -> io::Result<bool> {
             const CASEFOLD: u32 = 0x4000_0000;
             rustix::fs::ioctl_getflags(directory).is_ok_and(|flags| flags.bits() & CASEFOLD == 0)
         }
-        kind => [
-            libc::TMPFS_MAGIC,
-            libc::BTRFS_SUPER_MAGIC,
-            libc::XFS_SUPER_MAGIC,
-        ]
-        .iter()
-        .any(|magic| kind == *magic as u64),
+        // XFS may be formatted for ASCII-insensitive lookup; its magic alone is not proof.
+        kind => [libc::TMPFS_MAGIC, libc::BTRFS_SUPER_MAGIC]
+            .iter()
+            .any(|magic| kind == *magic as u64),
     })
 }
 

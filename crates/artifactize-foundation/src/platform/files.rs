@@ -8,6 +8,8 @@ pub use text::path_from_text;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+pub(in crate::platform) use unix::terminal_component;
 #[cfg(windows)]
 mod windows;
 
@@ -86,3 +88,6 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     }
     Ok(file)
 }
+
+#[cfg(test)]
+mod tests;

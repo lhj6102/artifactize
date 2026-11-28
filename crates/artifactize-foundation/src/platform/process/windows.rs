@@ -4,9 +4,8 @@
 use std::{
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    process::Stdio,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
 };
 
 use crate::platform::executable::{Launch, Lease};
@@ -18,7 +17,8 @@ use tokio::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, FILETIME,
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_TIMEOUT,
     },
     System::{
         Console::{
@@ -47,6 +47,10 @@ use windows_sys::Win32::{
 /// Forced job termination uses a nonzero exit code so killed children cannot appear to
 /// have completed successfully; keep the existing generic failure code of one.
 const FORCED_TERMINATION_EXIT_CODE: u32 = 1;
+
+/// Every spawn in this module uses this lock while CreateProcess observes inheritable
+/// handles. In particular, it must not overlap detached stdio suppression and restoration.
+static SPAWN: Mutex<()> = Mutex::new(());
 
 /// The child and its job; every process in the job is killed when this drops, unless the
 /// child was released.
@@ -109,7 +113,7 @@ impl Child {
         let job = Job(self.job.0.try_clone()?);
         tokio::task::spawn_blocking(move || job.wait_empty())
             .await
-            .map_err(io::Error::other)??;
+            .map_err(join_error)??;
         Ok(ProcessOutcome::from_native(status))
     }
 
@@ -183,7 +187,7 @@ impl Job {
     fn assign(&self, child: &tokio::process::Child) -> io::Result<()> {
         let process = child
             .raw_handle()
-            .ok_or_else(|| io::Error::other("the child was reaped before joining its job"))?;
+            .expect("a newly spawned child has a process handle");
         // SAFETY: both handles are open.
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
             return Err(io::Error::last_os_error());
@@ -239,29 +243,31 @@ impl Job {
 /// Holds a suspended child until admitted. Dropping it unadmitted kills the child before it
 /// runs any code.
 pub struct Gate {
-    pid: Option<u32>,
-    admitted: AtomicBool,
-    outcome: Option<oneshot::Sender<bool>>,
+    pid: u32,
+    admission: oneshot::Sender<()>,
 }
 
+/// The suspended child after its PID has been made available to the caller.
+pub struct IdentifiedGate(Gate);
+
 impl Gate {
-    pub async fn pid(&self) -> io::Result<u32> {
-        self.pid.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    pub async fn identify(self) -> io::Result<IdentifiedGate> {
+        Ok(IdentifiedGate(self))
+    }
+}
+
+impl IdentifiedGate {
+    pub fn pid(&self) -> u32 {
+        self.0.pid
     }
 
     /// Resume the child's primary thread: only now does it start to run.
-    pub fn admit(&self) -> io::Result<()> {
-        resume(self.pid.ok_or(io::ErrorKind::UnexpectedEof)?)?;
-        self.admitted.store(true, Ordering::Release);
-        Ok(())
-    }
-}
-
-impl Drop for Gate {
-    fn drop(&mut self) {
-        if let Some(outcome) = self.outcome.take() {
-            let _ = outcome.send(*self.admitted.get_mut());
-        }
+    pub fn admit(self) -> io::Result<()> {
+        resume(self.0.pid)?;
+        self.0
+            .admission
+            .send(())
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
 
@@ -280,25 +286,26 @@ fn spawn_gated_with(
     command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags);
     // Pass the argument vector to std. For PATHEXT batch shims it constructs and
     // validates the native invocation; artifactize supplies no shell string or raw args.
-    let child = command
-        .spawn()
-        .and_then(|mut child| match job.assign(&child) {
-            Ok(()) => Ok(child),
-            Err(error) => {
-                // Still suspended, so nothing ran; kill it whatever its kill_on_drop says.
-                let _ = child.start_kill();
-                Err(error)
-            }
-        })?;
+    let spawned = {
+        let _guard = SPAWN.lock().unwrap();
+        command.spawn()
+    };
+    let child = spawned.and_then(|mut child| match job.assign(&child) {
+        Ok(()) => Ok(child),
+        Err(error) => {
+            // Still suspended, so nothing ran; kill it whatever its kill_on_drop says.
+            let _ = child.start_kill();
+            Err(error)
+        }
+    })?;
     let (outcome, admission) = oneshot::channel();
     let gate = Gate {
-        pid: child.id(),
-        admitted: AtomicBool::new(false),
-        outcome: Some(outcome),
+        pid: child.id().expect("a newly spawned child has a PID"),
+        admission: outcome,
     };
     let spawning = tokio::spawn(async move {
         let mut child = child;
-        if !matches!(admission.await, Ok(true)) {
+        if admission.await.is_err() {
             let _ = job.terminate();
             let _ = child.wait().await;
             return Err(io::Error::from_raw_os_error(ERROR_CANCELLED as i32));
@@ -326,11 +333,17 @@ pub async fn spawn_now(command: Command) -> io::Result<Child> {
     admitted(spawn_gated(command)?).await
 }
 
+fn join_error(error: tokio::task::JoinError) -> io::Error {
+    if error.is_panic() {
+        std::panic::resume_unwind(error.into_panic());
+    }
+    io::Error::new(io::ErrorKind::Interrupted, error)
+}
+
 /// Admit a gated child at once.
 async fn admitted((gate, spawning): (Gate, JoinHandle<io::Result<Child>>)) -> io::Result<Child> {
-    gate.admit()?;
-    drop(gate);
-    spawning.await.map_err(io::Error::other)?
+    gate.identify().await?.admit()?;
+    spawning.await.map_err(join_error)?
 }
 
 /// Spawn a program that hands part of its work to the desktop, such as a sign-in that opens
@@ -391,20 +404,8 @@ fn resume(pid: u32) -> io::Result<()> {
 /// job that forbids breakaway refuses that spawn with access denied; the handoff then starts
 /// inside the job, as it did before.
 pub fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
-    // A new process inherits every inheritable handle, not only the standard handles it is
-    // given. artifactize's own stdout, when a caller reads it through a pipe, would then stay
-    // open until the handoff exits and keep that caller waiting. std gives each child its own
-    // duplicates, so artifactize's standard handles need not be inheritable.
-    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: GetStdHandle only reads the handle table; SetHandleInformation changes only
-        // the inherit flag of a handle this process owns, and fails harmlessly for others.
-        unsafe {
-            let handle = GetStdHandle(id);
-            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
+    let _guard = SPAWN.lock().unwrap();
+    let _suppressed = SuppressedStdio::new();
     let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     command.creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB);
     match command.spawn() {
@@ -413,6 +414,40 @@ pub fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child>
             command.spawn()
         }
         spawned => spawned,
+    }
+}
+
+/// Detached children must not keep the launcher's pipes alive by inheriting its handles
+/// in addition to the child-specific stdio that `Command` supplies. Restore only flags this
+/// spawn actually changed, including on failure or the breakaway retry.
+struct SuppressedStdio([Option<HANDLE>; 3]);
+
+impl SuppressedStdio {
+    fn new() -> Self {
+        Self(
+            [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+                let mut flags = 0;
+                // SAFETY: the handle query takes a standard stream identifier; the flag query
+                // and update validate their handles, and `flags` is a live out parameter.
+                unsafe {
+                    let handle = GetStdHandle(id);
+                    (GetHandleInformation(handle, &mut flags) != 0
+                        && flags & HANDLE_FLAG_INHERIT != 0
+                        && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0)
+                        .then_some(handle)
+                }
+            }),
+        )
+    }
+}
+
+impl Drop for SuppressedStdio {
+    fn drop(&mut self) {
+        for handle in self.0.into_iter().flatten() {
+            // SAFETY: these are process-owned standard handles whose flags we changed under
+            // the spawn lock; SetHandleInformation validates the handle again on restore.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
     }
 }
 

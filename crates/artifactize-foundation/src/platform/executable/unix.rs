@@ -1,6 +1,6 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
-use super::super::private::private_tempdir_in;
+use super::super::private::{create_private_file, private_tempdir_in};
 use super::{Launch, Lease, Prepared};
 use std::{
     fs::File,
@@ -17,16 +17,15 @@ pub fn open_verified_executable(path: &Path) -> io::Result<File> {
     super::super::files::open_regular(path)
 }
 
-/// Open a verified working directory directory without following a link in its final component so the
-/// subsequent child binds directly to the verified directory inode via `fchdir`
-///.
+/// Open a verified working directory without following a final link, so the child can bind to
+/// that exact directory via `fchdir`.
 pub fn open_verified_directory(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(super::super::files::terminal_component(path).0)?;
     if file.metadata()?.is_dir() {
         Ok(file)
     } else {
@@ -79,33 +78,20 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         Option<File>,
         Option<super::PrivateTempDir>,
     ) = {
-        use std::os::fd::FromRawFd;
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 
-        // SAFETY: `memfd_create` with a NUL-terminated static name and valid flags returns a new
-        // owned descriptor on success or -1 on error.
-        let memfd_raw = unsafe {
-            libc::memfd_create(
-                c"artifactize-verified".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            )
-        };
-        if memfd_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `memfd_raw` is a newly created, valid owned file descriptor.
-        let mut memfd = unsafe { File::from_raw_fd(memfd_raw) };
-
+        let mut memfd = File::from(memfd_create(
+            c"artifactize-verified",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?);
         verified_file.seek(SeekFrom::Start(0))?;
         io::copy(&mut verified_file, &mut memfd)?;
 
-        // Permanently seal the memfd against any write, shrink, grow, or further seal changes so
-        // the exact hashed bytes cannot be mutated in-place before or during `execve`.
-        let seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        // SAFETY: `memfd` is a valid owned memfd created with `MFD_ALLOW_SEALING`.
-        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        // Permanently seal the memfd against writes, resizing and further seal changes.
+        fcntl_add_seals(
+            &memfd,
+            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+        )?;
 
         // Verify the actual image after sealing, including anything written to the memfd
         // by another process that had access to it before the seals took effect.
@@ -137,18 +123,18 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
         Option<File>,
         Option<super::PrivateTempDir>,
     ) = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
+        // Other OS users cannot replace the stage: its ancestors are protected, and the
+        // fresh stage and image are owner-only. Hash the copy so a changed source cannot run.
+        // A process running as this same user is not a separate trust boundary.
         let staged_dir = private_tempdir_in("artifactize-verified-", &staging_parent()?)?;
         let staged_path = staged_dir.path().join("exec");
-        let mut staged = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&staged_path)?;
+        let mut staged = create_private_file(&staged_path)?;
         verified_file.seek(SeekFrom::Start(0))?;
         io::copy(&mut verified_file, &mut staged)?;
-        staged.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+        const OWNER_READ_EXECUTE: u32 = 0o500;
+        staged.set_permissions(std::fs::Permissions::from_mode(OWNER_READ_EXECUTE))?;
         drop(staged);
         verify_image(
             &mut open_verified_executable(&staged_path)?,
@@ -211,8 +197,7 @@ fn staging_parent() -> io::Result<std::path::PathBuf> {
         .ok_or(io::ErrorKind::NotFound)?
         .canonicalize()?;
     let components = home.ancestors().collect::<Vec<_>>();
-    // SAFETY: geteuid has no preconditions and does not mutate process identity.
-    let user = unsafe { libc::geteuid() };
+    let user = rustix::process::geteuid().as_raw();
     // No group/other write bit; the superuser (including system-owned roots) is trusted.
     const SHARED_WRITE: u32 = 0o022;
     const ROOT_USER: u32 = 0;
@@ -228,10 +213,12 @@ fn staging_parent() -> io::Result<std::path::PathBuf> {
             ));
         }
         #[cfg(target_os = "macos")]
-        macos::reject_writable_acl(&directory)?;
+        if !super::super::private::macos::has_no_grants(&directory)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "executable staging requires protected home directory ACLs",
+            ));
+        }
     }
     Ok(home)
 }
-
-#[cfg(target_os = "macos")]
-mod macos;

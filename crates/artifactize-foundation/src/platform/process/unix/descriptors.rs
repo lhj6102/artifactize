@@ -103,78 +103,46 @@ fn open_descriptors() -> io::Result<usize> {
     Ok(std::fs::read_dir("/proc/self/fd")?.count())
 }
 
-/// Linux `struct linux_dirent64`: `d_reclen` is a u16 at offset 16, and `d_name` starts at 19.
-#[cfg(not(target_os = "macos"))]
-const RECORD_LENGTH_OFFSET: usize = 16;
-#[cfg(not(target_os = "macos"))]
-const NAME_OFFSET: usize = 19;
-
 /// One `getdents64` batch of directory records, on the forked child's stack.
 #[cfg(not(target_os = "macos"))]
 const DIRECTORY_BUFFER_BYTES: usize = 4096;
 
 #[cfg(not(target_os = "macos"))]
 impl Inherited {
-    /// List `/proc/self/fd` with raw `getdents64`, which, unlike `readdir`, does not allocate.
+    /// RawDir uses getdents64 rather than readdir: it never allocates in the child.
     fn collect(&mut self, keep: RawFd) {
-        // SAFETY: open with a constant NUL-terminated path; the result is checked.
-        let directory = unsafe {
-            libc::open(
-                c"/proc/self/fd".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if directory < 0 {
+        use rustix::fs::{Mode, OFlags, RawDir, open};
+        use std::{mem::MaybeUninit, os::fd::AsRawFd};
+
+        let Ok(directory) = open(
+            c"/proc/self/fd",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             return;
-        }
-        let mut buffer = [0_u8; DIRECTORY_BUFFER_BYTES];
-        loop {
-            // SAFETY: the kernel writes at most `buffer.len()` bytes of records into it.
-            let read = unsafe {
-                libc::syscall(
-                    libc::SYS_getdents64,
-                    directory,
-                    buffer.as_mut_ptr(),
-                    buffer.len(),
-                )
-            };
-            let Ok(read) = usize::try_from(read) else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            let mut records = buffer.get(..read).unwrap_or_default();
-            while let Some(&[low, high]) = records.get(RECORD_LENGTH_OFFSET..NAME_OFFSET - 1) {
-                let length = usize::from(u16::from_ne_bytes([low, high]));
-                let (Some(name), Some(rest)) =
-                    (records.get(NAME_OFFSET..length), records.get(length..))
-                else {
-                    break;
-                };
-                if let Some(fd) = descriptor(name)
-                    && fd != directory
-                    && inherited(fd, keep)
-                    && let Some(end) = pipe_end(fd)
-                {
-                    push(&mut self.ends, end);
-                }
-                records = rest;
+        };
+        let directory_fd = directory.as_raw_fd();
+        let mut buffer = [MaybeUninit::uninit(); DIRECTORY_BUFFER_BYTES];
+        let mut entries = RawDir::new(directory, &mut buffer);
+        while let Some(Ok(entry)) = entries.next() {
+            if let Some(fd) = descriptor(entry.file_name().to_bytes())
+                && fd != directory_fd
+                && inherited(fd, keep)
+                && let Some(end) = pipe_end(fd)
+            {
+                push(&mut self.ends, end);
             }
         }
-        // SAFETY: closes the directory descriptor opened above.
-        unsafe { libc::close(directory) };
     }
 }
 
-/// The descriptor a `/proc/self/fd` entry names: its NUL-terminated decimal digits.
+/// The descriptor a `/proc/self/fd` entry names: its decimal digits.
 #[cfg(not(target_os = "macos"))]
 fn descriptor(name: &[u8]) -> Option<RawFd> {
-    let digits = name.split(|&byte| byte == 0).next()?;
-    if digits.is_empty() {
+    if name.is_empty() {
         return None;
     }
-    digits.iter().try_fold(0 as RawFd, |fd, &byte| {
+    name.iter().try_fold(0 as RawFd, |fd, &byte| {
         let digit = RawFd::from(byte.checked_sub(b'0').filter(|digit| *digit <= 9)?);
         fd.checked_mul(10)?.checked_add(digit)
     })

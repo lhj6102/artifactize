@@ -412,14 +412,14 @@ where
         _ = cancellation.cancelled() => Err(Error::Cancelled),
         _ = sleep_until(deadline) => Err(Error::Timeout),
         result = async {
-            let pid = gate.pid().await?;
-            let child = child_identity(pid).map_err(Error::Registration)?;
+            let gate = gate.identify().await?;
+            let child = child_identity(gate.pid()).map_err(Error::Registration)?;
             register(child).await.map_err(Error::Registration)?;
-            Ok::<_, Error>(())
+            Ok::<_, Error>(gate)
         } => result,
     };
     // Cancellation may have arrived during the callback's final poll.
-    let admission = admission.and_then(|()| {
+    let admission = admission.and_then(|gate| {
         if cancellation.is_cancelled() {
             Err(Error::Cancelled)
         } else if Instant::now() >= deadline {
@@ -428,7 +428,6 @@ where
             gate.admit().map_err(Error::Io)
         }
     });
-    drop(gate);
     let spawned = crate::task::joined((&mut spawning).await)?;
     let mut child = match spawned {
         Ok(child) => child,

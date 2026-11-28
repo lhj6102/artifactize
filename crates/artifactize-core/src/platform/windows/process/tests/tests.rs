@@ -8,9 +8,10 @@ use std::io;
 async fn an_unadmitted_gate_never_runs_the_child_and_kills_it() {
     let directory = crate::test_os::tempdir();
     let (gate, spawning) = spawn_gated(crate::test_os::windows_marker(directory.path())).unwrap();
-    let pid = gate.pid().await.unwrap();
+    let gate = gate.identify().await.unwrap();
+    let pid = gate.pid();
     assert!(process_start_time(pid).is_ok(), "the held child exists");
-    // pid() acknowledges the suspended gate: the child cannot run until admitted.
+    // identify() acknowledges the suspended gate: the child cannot run until admitted.
     assert!(!directory.path().join("marker").exists());
     drop(gate);
     let error = tokio::time::timeout(Duration::from_secs(5), spawning)
@@ -28,8 +29,7 @@ async fn an_unadmitted_gate_never_runs_the_child_and_kills_it() {
 
     // Admitted, the same child runs: the marker would have shown an early start.
     let (gate, spawning) = spawn_gated(crate::test_os::windows_marker(directory.path())).unwrap();
-    gate.admit().unwrap();
-    drop(gate);
+    gate.identify().await.unwrap().admit().unwrap();
     let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait().await.unwrap().success());
     assert!(directory.path().join("marker").exists());

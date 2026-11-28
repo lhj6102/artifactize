@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     net::Shutdown,
     os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, mpsc},
 };
 
 use crate::platform::executable::{Launch, Lease};
@@ -176,9 +176,7 @@ pub async fn spawn_now(command: Command) -> io::Result<Child> {
     command.wrap(ProcessGroup::leader());
     let child = command.spawn()?;
     // Unreaped until waited for, the leader keeps its /proc entry even if it already exited.
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("the child was reaped before its identity was read"))?;
+    let pid = child.id().expect("a newly spawned child has a PID");
     Ok(Child {
         group: Some(super::child_identity(pid)?),
         child,
@@ -245,29 +243,55 @@ pub fn process_start_time(pid: u32) -> io::Result<u64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn process_stat(pid: u32) -> io::Result<(char, u64)> {
+fn process_stat(pid: u32) -> io::Result<(ProcessState, u64)> {
     // A process that exits between opening its stat file and reading it answers ESRCH:
     // it is gone, as when the file no longer exists.
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).map_err(|error| {
         if error.raw_os_error() == Some(libc::ESRCH) {
             io::Error::new(io::ErrorKind::NotFound, error)
         } else {
             error
         }
     })?;
-    let mut fields = stat
-        .rsplit_once(')')
-        .ok_or_else(|| io::Error::other("invalid process stat"))?
-        .1
-        .split_whitespace();
-    let state = fields
-        .next()
-        .and_then(|field| field.chars().next())
-        .ok_or_else(|| io::Error::other("invalid process state"))?;
+    parse_process_stat(&stat)
+}
+
+#[cfg(not(target_os = "macos"))]
+enum ProcessState {
+    Live,
+    Exited,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_process_stat(stat: &[u8]) -> io::Result<(ProcessState, u64)> {
+    // comm is arbitrary bytes, possibly containing parentheses. Only the fields after
+    // its final ')' have an ASCII grammar; never decode the name as UTF-8.
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))?;
+    let mut fields = stat[end + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = match fields.next() {
+        Some(b"Z" | b"X" | b"x") => ProcessState::Exited,
+        Some(b"R" | b"S" | b"D" | b"T" | b"t" | b"W" | b"K" | b"P" | b"I") => ProcessState::Live,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid process state",
+            ));
+        }
+    };
     let start = fields
         .nth(START_TIME_AFTER_NAME - 1)
-        .and_then(|field| field.parse().ok())
-        .ok_or_else(|| io::Error::other("invalid child process start time"))?;
+        .and_then(|field| std::str::from_utf8(field).ok()?.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid child process start time",
+            )
+        })?;
     Ok((state, start))
 }
 
@@ -275,7 +299,7 @@ fn process_stat(pid: u32) -> io::Result<(char, u64)> {
 #[cfg(not(target_os = "macos"))]
 pub fn running_process_start_time(pid: u32) -> io::Result<u64> {
     let (state, start) = process_stat(pid)?;
-    if matches!(state, 'Z' | 'X' | 'x') {
+    if matches!(state, ProcessState::Exited) {
         Err(io::ErrorKind::NotFound.into())
     } else {
         Ok(start)
@@ -359,12 +383,17 @@ const GATE_ADMIT: u8 = 1;
 
 pub struct Gate {
     socket: Arc<AsyncFd<UnixStream>>,
-    identity: OnceLock<super::ChildIdentity>,
     admitted: mpsc::Sender<super::ChildIdentity>,
 }
 
+/// The held child after reading its one-time PID message and capturing its identity.
+pub struct IdentifiedGate {
+    gate: Gate,
+    identity: super::ChildIdentity,
+}
+
 impl Gate {
-    pub async fn pid(&self) -> io::Result<u32> {
+    pub async fn identify(self) -> io::Result<IdentifiedGate> {
         // The child writes its PID as a native-endian u32.
         let mut bytes = [0; size_of::<u32>()];
         let mut offset = 0;
@@ -379,19 +408,27 @@ impl Gate {
         }
         let pid = u32::from_ne_bytes(bytes);
         let identity = super::child_identity(pid)?;
-        let _ = self.identity.set(identity);
-        Ok(pid)
+        Ok(IdentifiedGate {
+            gate: self,
+            identity,
+        })
+    }
+}
+
+impl IdentifiedGate {
+    pub fn pid(&self) -> u32 {
+        self.identity.pid.get()
     }
 
-    pub fn admit(&self) -> io::Result<()> {
-        let identity = self.identity.get().ok_or(io::ErrorKind::InvalidInput)?;
-        self.socket.get_ref().write_all(&[GATE_ADMIT])?;
+    pub fn admit(self) -> io::Result<()> {
+        self.gate.socket.get_ref().write_all(&[GATE_ADMIT])?;
         // A native spawn is not proof of admission: a pre_exec child killed by
         // SIGPIPE also closes std's exec-error pipe without reporting an errno.
         // Publish the saved, inert identity only after opening the gate; the
         // spawning thread waits for this handoff or for Gate drop to cancel it.
-        self.admitted
-            .send(*identity)
+        self.gate
+            .admitted
+            .send(self.identity)
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
@@ -409,7 +446,6 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
     let (admitted, admission) = mpsc::channel();
     let gate = Gate {
         socket: Arc::new(AsyncFd::new(parent)?),
-        identity: OnceLock::new(),
         admitted,
     };
     let parent = gate.socket.clone();
@@ -508,9 +544,9 @@ pub fn kill_saved_session(leader: super::ChildIdentity) -> io::Result<()> {
             continue;
         }
         let start = match process_start_time(group as u32) {
-            Ok(start) => start,
+            Ok(start) => Some(start),
             // An orphaned group has no leader, but its members still reserve its ID.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         if process_start_time(pid as u32).ok() == Some(member_start) {
@@ -522,10 +558,11 @@ pub fn kill_saved_session(leader: super::ChildIdentity) -> io::Result<()> {
             return Ok(());
         }
         // Reuse identity checks and Darwin's zombie-only group handling too.
-        kill_saved_group(super::ChildIdentity {
-            pid: super::ProcessId::new(group as u32),
+        signal_saved_group_at(
+            super::ProcessId::new(group as u32),
             start_time,
-        })?;
+            libc::SIGKILL,
+        )?;
     }
     Ok(())
 }
@@ -571,13 +608,21 @@ pub fn kill_saved_group(leader: super::ChildIdentity) -> io::Result<()> {
 }
 
 fn signal_saved_group(leader: super::ChildIdentity, signal: i32) -> io::Result<()> {
-    match process_start_time(leader.pid.get()) {
-        Ok(start) if start != leader.start_time => return Ok(()),
+    signal_saved_group_at(leader.pid, Some(leader.start_time), signal)
+}
+
+fn signal_saved_group_at(
+    group: super::ProcessId,
+    observed_start: Option<u64>,
+    signal: i32,
+) -> io::Result<()> {
+    match process_start_time(group.get()) {
+        Ok(start) if Some(start) != observed_start => return Ok(()),
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let pgid = i32::try_from(leader.pid.get()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let pgid = i32::try_from(group.get()).map_err(|_| io::ErrorKind::InvalidInput)?;
     // SAFETY: the nonzero saved PID names a group owned by the dead artifactize owner;
     // the preceding identity check excludes a known reused leader.
     if signal_group(pgid, signal) == 0 {
@@ -588,7 +633,7 @@ fn signal_saved_group(leader: super::ChildIdentity, signal: i32) -> io::Result<(
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(libc::EPERM) && process_group_exited(leader.pid.get())? {
+    if error.raw_os_error() == Some(libc::EPERM) && process_group_exited(group.get())? {
         return Ok(());
     }
     Err(error)
