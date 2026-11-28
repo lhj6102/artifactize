@@ -1,24 +1,24 @@
-// The engine's definitions, judged as a whole: how its crates' checks name their inputs.
+// Prove the eval-graph spec against the whole declaration program, including inputs
+// of surrounding Artifacts that leave the engine's declaration folder.
 artf graph-engine : files & definitions = {
-  path = ".artifactize/engine/"
+  path = ".artifactize/"
 
-  eval connects : reviewer = {
-    title = "The engine definitions name inputs in one direction and judge each crate's own code"
-    red_at = "P1"
+  eval connects : strict = {
+    title = "The declarations implement the workspace's evaluation graph spec"
     instruction = """
-      Read every definition in @{artf self}; use its graph tool for the
-      relations that leave the folder. The graph's relations run from an input to the Artifact
-      whose eval names it: in `a -> b [input eval=b/x name=a]`, eval b/x names a, and a does not
-      name b. The folder defines the workspace crates (engine-core, engine-tools, engine-cli,
-      engine-mcp), each made by the rust-crate! macro, which gives every crate the same checks,
-      and the workspace manifest and lockfile. Check that:
-      - Inputs: every eval that builds or tests names the manifest and the lockfile and the
-        crates it builds with; taken together these names run one way, so no two crates' evals
-        name each other.
-      - Own code only: a crate's eval asks for a judgment of that crate, not of another
-        crate's code.
-      - Checklists are named (rules-code-style, rules-platform), not copied into instructions.
-      - Composition: no crate is a part of another.
+      Read @{artf spec-eval-graph} and the definitions in @{artf self}. Use the graph tool
+      for the expanded relations: `a -> b [input eval=b/x name=a]` means b/x reads a.
+      Check the declared graph against the EG- clauses that govern declarations: the spec
+      sign-offs and seam files; sibling layers and disjoint fingerprints; what each kind
+      of eval reads and proves; the boundary runtime; downstream dependencies; reviewer
+      roles; and what the fingerprints and relations make fresh or stale. Cargo has one
+      workspace: its manifest and lockfile are shared build inputs. The desktop's journeys,
+      design and composition also have their own graph review.
+
+      Check what the declarations can express: file tools do not narrow with a fingerprint
+      filter, and edges name Artifacts, not individual eval verdicts. Distinguish those
+      language limits from incorrect inputs, criteria, roles or fingerprints. Each issue
+      names the EG- clause and the declaration or relation that violates it.
     """
   }
 }

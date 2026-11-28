@@ -2,7 +2,7 @@ artf desktop-e2e : files = {
   parts = [desktop-e2e-input, desktop-e2e-integrity, desktop-e2e-infra, desktop-e2e-cases]
   path = "crates/artifactize-desktop/ui/e2e/"
 
-  eval covers-journeys : reviewer = {
+  eval covers-journeys : strict = {
     title = "The scenarios cover every journey of the UX"
     red_at = "P1"
     instruction = "Read the journeys @{artf desktop-ux-features} and E2E-COVERAGE of the end-to-end rules @{artf desktop-e2e-rules}. Review the scenarios of @{artf desktop-e2e} (cases/, read through the views they call) for coverage only, as E2E-COVERAGE defines it. A gap is a journey no scenario covers, or one whose check would still pass with the journey's key outcome broken: say which breakage would pass unnoticed. What E2E-COVERAGE makes optional is not a gap, and code style and the other rules have their own reviews."
