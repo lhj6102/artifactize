@@ -7,18 +7,19 @@ artf agent-hey-arti : files = {
     instruction = "Open SKILL.md of @{artf agent-hey-arti} with the view tool and read it as a developer meeting it for the first time. Submit GREEN when it reads like a Forward Deployed Engineer consulting on your project rather than a technical manual of artifactize; otherwise submit RED with an issue for each thing to change."
   }
 
-  eval correct : reviewer = {
+  eval correct : strict = {
     title = "What the skill recommends exists in today's artifactize"
     red_at = "P1"
     instruction = """
-      Read the skill @{artf agent-hey-arti}. Check that every declaration form,
-      command, tool, status and behaviour it mentions or recommends matches @{artf engine-core}, @{artf engine-cli},
-      @{artf engine-mcp} and @{artf docs-en}. Judge accuracy only: the skill need not cover every feature, and
+      Read the skill @{artf self}. Check its commands, tools, statuses and behaviour against
+      @{artf spec-verify-cli} and @{artf spec-verify-mcp}; use @{artf verify-contract-tests} for
+      concrete behavior and @{artf docs-en} for the declaration language and details the
+      seams do not state. Judge accuracy only: the skill need not cover every feature, and
       an omission is not an issue. Each statement that is wrong or outdated is an issue.
     """
   }
 
-  eval waiter : reviewer = {
+  eval waiter : strict = {
     title = "The skill helps the user like a restaurant's waiter"
     red_at = "P1"
     instruction = """

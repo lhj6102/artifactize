@@ -1,7 +1,7 @@
 artf docs-readme : markdown = {
   path = "README.md"
 
-  eval follows-rules : reviewer = {
+  eval follows-rules : standard = {
     title = "The README introduces the project in the owner's flow"
     red_at = "P1"
     instruction = """
@@ -10,7 +10,7 @@ artf docs-readme : markdown = {
     """
   }
 
-  eval matches-landing-install : reviewer = {
+  eval matches-landing-install : standard = {
     title = "The README's installation matches the landing page's install section"
     red_at = "P1"
     instruction = """

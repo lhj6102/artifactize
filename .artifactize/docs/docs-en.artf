@@ -2,7 +2,7 @@ artf docs-en : files = {
   fingerprint = { files = ["src"] }
   path = "website/docs/en/"
 
-  eval follows-rules : reviewer = {
+  eval follows-rules : standard = {
     title = "The documentation is structured for developers, concise, non-repetitive, and within budget"
     red_at = "P1"
     instruction = """
@@ -18,13 +18,13 @@ artf docs-en : files = {
     """
   }
 
-  eval matches-agent-workflow : reviewer = {
+  eval matches-agent-workflow : standard = {
     title = "The documentation accurately covers the agent plugin, skills, and MCP server"
     red_at = "P1"
     instruction = """
-      Review @{artf docs-en} against @{artf agent-plugin}, @{artf agent-onramp}, @{artf agent-claude-marketplace}, @{artf agent-codex-marketplace}, @{artf agent-hey-arti}, @{artf agent-focus-then-sweep} and @{artf engine-mcp}, starting from src/SUMMARY.md.
+      Review @{artf docs-en} against @{artf agent-plugin}, @{artf agent-onramp}, @{artf agent-claude-marketplace}, @{artf agent-codex-marketplace}, @{artf agent-hey-arti}, @{artf agent-focus-then-sweep}, @{artf spec-verify-mcp} and @{artf verify-contract-tests}, starting from src/SUMMARY.md.
       Check two things:
-      1. No contradiction: every plugin installation command (including `claude plugin install` and `codex plugin add` as verified by @{artf agent-onramp}, and `/plugin marketplace update artifactize` / `codex plugin marketplace upgrade artifactize`), skill invocation, workflow plan, and MCP server registration or tool name/argument stated in @{artf docs-en} agrees with the implementation and skills.
+      1. No contradiction: each plugin installation or update command agrees with the marketplaces and onramp, and each skill invocation and workflow plan agrees with the skills. Each MCP registration instruction, tool name, argument and result agrees with the MCP seam; use the contract tests for concrete behavior.
       2. Core user tasks are covered: installing the plugin in Claude Code and Codex, working with Hey Arti to shape or audit a project, iterating with Focus then sweep (Plans A, B, C and working toward YELLOW), and registering and calling the MCP stdio server's verification and inspection tools.
 
       IMPORTANT — What must NOT be required:
@@ -32,17 +32,17 @@ artf docs-en : files = {
       - How artifactize implements MCP or skills internally is not user-facing; documenting it is a mismatch whose fix is to remove it.
 
       Use the file tools for documentation, and the tools exposed by the referenced Artifacts to inspect them. Tool paths are Artifact-relative.
-      Each statement in @{artf docs-en} that contradicts the implementation, and each core user task above that is not covered, is an issue. Fix the docs, not the code.
+      Each statement in @{artf docs-en} that contradicts these inputs, and each core user task above that is not covered, is an issue. Fix the docs, not the code.
     """
   }
 
-  eval matches-engine : reviewer = {
+  eval matches-engine : standard = {
     title = "The documentation accurately covers the core workflow, tools, and CLI without dumping internal bounds"
     red_at = "P1"
     instruction = """
-      Review @{artf docs-en} against @{artf engine-core}, @{artf engine-tools} and @{artf engine-cli}, starting from src/SUMMARY.md.
+      Review @{artf docs-en} starting from src/SUMMARY.md. Use @{artf spec-verify-cli} and @{artf verify-contract-tests} for the CLI contract and its concrete behavior. Read @{artf engine-core}, @{artf engine-tools} and @{artf engine-cli} only for public behavior the seam does not state: the declaration language, tools, and CLI commands or flags outside the spec.
       Check two things:
-      1. No contradiction: every declaration key, command, flag, default, exit code and workflow behavior stated in @{artf docs-en} agrees with the implementation.
+      1. No contradiction: every declaration key, command, flag, default, exit code and workflow behavior stated in @{artf docs-en} agrees with the applicable evidence.
       2. Core user tasks are covered: installing, declaring Artifacts and evals (.artf) with parts and references, running verify and status, fingerprints and reuse, built-in and custom tools (including tool sessions and artifactize-tools), team review store and CI, and the CLI command reference.
 
       IMPORTANT — What must NOT be required:
@@ -50,26 +50,26 @@ artf docs-en : files = {
       - Do NOT require legacy upgrade notes for historical versions (such as 0.5, 0.9, 0.11, or 0.16); only `config migrate` for moving declarations into `.artifactize/` belongs in the docs.
       - How artifactize implements behavior internally (process groups, signals, SQLite journals, transactions, recovery, locking) and the Rust library API are not user-facing. Documentation of them is a mismatch whose fix is to remove it.
 
-      Use the file tools for documentation, and the tools exposed by @{artf engine-core}, @{artf engine-tools} and @{artf engine-cli} to inspect them. Tool paths are Artifact-relative.
+      Use the file tools and keep paths Artifact-relative.
       Each statement in @{artf docs-en} that contradicts the implementation, each core user task above that is not covered, and each internal implementation detail is an issue. Fix the docs, not the code.
     """
   }
 
-  eval matches-interfaces : reviewer = {
+  eval matches-interfaces : standard = {
     title = "The documentation accurately covers the desktop app"
     red_at = "P1"
     instruction = """
-      Review @{artf docs-en} against @{artf desktop}, its parts @{artf desktop-backend} and @{artf desktop-ui}, starting from src/SUMMARY.md.
+      Review @{artf docs-en} against @{artf desktop-ux-features} and @{artf desktop-design}, starting from src/SUMMARY.md.
       Check two things:
-      1. No contradiction: every launch mode, flag, pane, view (Run, Current, Detail, Human review, Settings), search syntax, and keyboard/mouse control stated in @{artf docs-en} agrees with the implementation.
+      1. No contradiction: every launch mode, flag, pane, view (Run, Current, Detail, Human review, Settings), search syntax, and keyboard/mouse control stated in @{artf docs-en} agrees with the declared user-facing behavior.
       2. Core user tasks are covered: opening and navigating the desktop app (branches, Runs, Current, editing definitions and positions, Detail, waiting Human reviews, Settings).
 
       IMPORTANT — What must NOT be required:
       - Do NOT require internal rendering or layout constants, pixel sizes, exact error strings, or every edge-case refusal condition. Omitting minor edge cases or internal bounds is NEVER a mismatch.
       - How artifactize implements behavior internally and the Rust/Svelte internals are not user-facing; documenting them is a mismatch whose fix is to remove it.
 
-      Use the file tools for documentation, and the tools exposed by @{artf desktop}, @{artf desktop-backend} and @{artf desktop-ui} to inspect them. Tool paths are Artifact-relative.
-      Each statement in @{artf docs-en} that contradicts the implementation, and each core user task above that is not covered, is an issue. Fix the docs, not the code.
+      Use the file tools for the documentation, journeys and design. Tool paths are Artifact-relative.
+      Each statement in @{artf docs-en} that contradicts the declared behavior, and each core user task above that is not covered, is an issue. Fix the docs, not the code.
     """
   }
 }
