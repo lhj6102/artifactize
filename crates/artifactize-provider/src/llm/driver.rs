@@ -2,11 +2,14 @@
 
 use std::{collections::HashSet, future::Future};
 
+/// Request and tool types for callers of this driver.
+pub use rig_core::{
+    completion::{CompletionRequest, ToolDefinition},
+    message::{ToolCall, ToolResultContent},
+};
 use rig_core::{
-    completion::{CompletionRequest, CompletionResponse, FinishReason},
-    message::{
-        AssistantContent, CallId, Message, ProviderCallId, ToolCall, ToolResult, ToolResultContent,
-    },
+    completion::{CompletionResponse, FinishReason},
+    message::{AssistantContent, CallId, Message, ProviderCallId, ToolResult},
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;

@@ -1,0 +1,10 @@
+[package]
+name = "contract-tests-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+artifactize-foundation.workspace = true
+artifactize-provider.workspace = true

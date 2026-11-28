@@ -38,6 +38,9 @@ pub use api::{Api, EndpointApi};
 pub use error::{Code, Failure};
 pub use usage::Usage;
 
+/// A runtime builder for synchronous callers driving the asynchronous provider API.
+pub use tokio::runtime::Builder as RuntimeBuilder;
+
 use crate::{
     auth::{
         Location,
