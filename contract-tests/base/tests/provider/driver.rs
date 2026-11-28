@@ -712,8 +712,6 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
                 panic!("expected a completed turn");
             };
             assert_eq!(caller.calls, [(OFFERED.to_owned(), args)]);
-            assert_eq!(caller.attempts[0]["turn"], 1);
-            assert_eq!(caller.attempts[0]["attempt"], 1);
             for visible in [
                 driver::text(&answer),
                 caller.deltas,

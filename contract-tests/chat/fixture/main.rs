@@ -147,6 +147,14 @@ fn agent() -> Result<()> {
                             record(&mut observations, json!({"role":"cancel"}))?;
                         }
                     }
+                    let ordering = ["yes", "no"].into_iter().find(|choice| {
+                        prompt.ends_with(&format!("{choice} first permission fixture"))
+                    });
+                    if let Some(choice) = ordering {
+                        let gate =
+                            PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                        wait_for_file(&gate.with_extension(choice));
+                    }
                 }
                 if prompt.ends_with("plugin fixture") {
                     if servers.is_empty() {
