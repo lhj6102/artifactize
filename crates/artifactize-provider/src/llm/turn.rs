@@ -329,7 +329,11 @@ fn protect_response(
         }
     }
     response.provider = inventory.scrub(&response.provider);
-    inventory.scrub_json(&mut response.raw);
+    // Raw provider envelopes can repeat assistant text in a different item layout. The
+    // normalized, joined-scrubbed choice is the only safe output when managing secrets.
+    if !inventory.is_empty() {
+        response.raw = Value::Null;
+    }
     inventory
         .scrub_typed(&mut response.usage)
         .map_err(|_| invalid())?;
