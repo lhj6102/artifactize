@@ -363,10 +363,10 @@ pub async fn main_close(app: tauri::State<'_, App>) -> Result<(), Failure> {
         // still stopped by close, even if other processes cannot be reached through it.
         match app.chat.stop_running().await {
             Ok(()) => {}
-            Err(artifactize_core::chat::StopRunningError::Unreadable(error)) => {
+            Err(artifactize_chat::chat::StopRunningError::Unreadable(error)) => {
                 eprintln!("Could not inspect Chat turns in other processes: {error}");
             }
-            Err(artifactize_core::chat::StopRunningError::Turns(errors)) => {
+            Err(artifactize_chat::chat::StopRunningError::Turns(errors)) => {
                 return Err(Failure::Action(format!(
                     "Could not stop Chat turns: {}",
                     errors.join("; ")

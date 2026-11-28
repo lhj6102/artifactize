@@ -30,9 +30,7 @@ mod stored_request_key {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<RequestKey>, D::Error> {
-        Option::<String>::deserialize(deserializer)?
-            .map(|raw| RequestKey::from_stored(raw).map_err(serde::de::Error::custom))
-            .transpose()
+        Ok(Option::<String>::deserialize(deserializer)?.and_then(|raw| raw.parse().ok()))
     }
 }
 

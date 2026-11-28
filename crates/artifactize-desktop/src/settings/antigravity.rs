@@ -2,7 +2,7 @@
 use super::sign_in::{Flow, NativeStart};
 use crate::ids::SignInId;
 use crate::{App, Failure};
-use artifactize_core::auth::antigravity;
+use artifactize_chat::acp::antigravity;
 use serde::Serialize;
 use specta::Type;
 

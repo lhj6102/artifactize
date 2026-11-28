@@ -9,7 +9,7 @@ use crate::{
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
-/// One tool's protocol-neutral wire contract, shared by MCP and Chat.
+/// One tool's protocol-neutral wire contract, shared by MCP.
 pub struct Tool {
     pub name: &'static str,
     pub description: Cow<'static, str>,

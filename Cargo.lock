@@ -154,6 +154,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "artifactize-acp"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "jsonschema",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "artifactize-chat"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-acp",
+ "artifactize-foundation",
+ "artifactize-provider",
+ "futures-util",
+ "getrandom 0.4.3",
+ "globset",
+ "rig-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rusqlite",
+ "tokio-util",
+]
+
+[[package]]
 name = "artifactize-core"
 version = "0.0.0-dev"
 dependencies = [
@@ -198,6 +241,7 @@ dependencies = [
 name = "artifactize-desktop"
 version = "0.0.0-dev"
 dependencies = [
+ "artifactize-chat",
  "artifactize-core",
  "artifactize-tools",
  "base64 0.22.1",
@@ -826,6 +870,16 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "contract-tests-acp"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-acp",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "cookie"

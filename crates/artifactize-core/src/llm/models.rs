@@ -49,29 +49,6 @@ pub async fn availability(
     use super::Route;
     use crate::auth::{claude_agent, codex};
     use Availability::*;
-    if backend.as_str() == "antigravity" {
-        let id: crate::acp::AgentId = "antigravity".parse().expect("antigravity agent id");
-        return match crate::acp::catalog::probe_agent(&id, state, repo, false).await {
-            crate::acp::catalog::AgentAvailability::Ready { models, .. } => Models(models),
-            crate::acp::catalog::AgentAvailability::Missing { reason } => CliMissing { reason },
-            crate::acp::catalog::AgentAvailability::NotSetUp { reason, .. } => NotSetUp { reason },
-            crate::acp::catalog::AgentAvailability::TooOld {
-                version,
-                required_version,
-                reason,
-                ..
-            } => CliTooOld {
-                version: version
-                    .parse()
-                    .unwrap_or_else(|_| semver::Version::new(0, 0, 0)),
-                required_version: required_version
-                    .parse()
-                    .unwrap_or(crate::acp::catalog::ANTIGRAVITY_MINIMUM),
-                error: reason,
-            },
-            crate::acp::catalog::AgentAvailability::Failed { error, .. } => Failed { error },
-        };
-    }
     let route = match super::route(&backend, state, repo, "to list models") {
         Ok(route) => route,
         Err(failure) if failure.code == crate::agent::error::Code::Authentication => {
@@ -149,10 +126,6 @@ pub async fn list(
     state: Option<&Path>,
     repo: Option<&Path>,
 ) -> Result<Listing, String> {
-    if backend.as_str() == "antigravity" {
-        let models = crate::auth::antigravity::models(repo).await?;
-        return Ok(Listing { backend, models });
-    }
     let route =
         super::route(&backend, state, repo, "to list models").map_err(|failure| failure.message)?;
     let models = match route {

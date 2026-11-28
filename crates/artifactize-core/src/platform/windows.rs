@@ -6,7 +6,7 @@ pub(crate) mod ipc;
 mod process;
 mod security;
 
-use std::{fs::File, future::Future, io, path::Path, ptr};
+use std::{future::Future, io, ptr};
 
 use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
 use windows_sys::Win32::{
@@ -23,20 +23,9 @@ use windows_sys::Win32::{
 pub(crate) use artifactize_foundation::platform::private::user_identity;
 pub(crate) use artifactize_foundation::platform::process::{
     Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
-    spawn_now, spawn_run, spawn_verified, spawn_watched, spawn_windowless,
+    spawn_run, spawn_watched, spawn_windowless,
 };
 pub(crate) use security::private_pipe;
-
-/// Restrict an installed executable binary to an owner-only protected DACL (Windows grants the
-/// owner generic full access, including execute, via `restrict_file`).
-pub(crate) fn restrict_executable_file(file: &File) -> io::Result<()> {
-    restrict_file(file)
-}
-
-/// Directory holding installed console entrypoints inside a Python virtual environment.
-pub(crate) fn venv_bin_dir(venv: &Path) -> std::path::PathBuf {
-    venv.join("Scripts")
-}
 
 /// The Windows heap returns freed memory by itself.
 pub(crate) fn release_free_memory() {}

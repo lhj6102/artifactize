@@ -4,13 +4,11 @@
 #[cfg(test)]
 extern crate self as artifactize_core;
 
-pub mod acp;
 pub mod agent;
 pub mod auth;
 pub mod broker;
 pub mod cache;
 pub mod changes;
-pub mod chat;
 pub mod config;
 pub mod diagnostics;
 pub mod graph;

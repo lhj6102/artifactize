@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Continuation, FOLLOW_UP, Prompt, Review, StartedFollowUp, Toolset, definitions,
+    Continuation, FOLLOW_UP, Prompt, Review, StartedFollowUp, definitions,
     error::{Code, Failure},
     prompt_text,
     session::{self, Recorder},
@@ -140,7 +140,7 @@ async fn run_review(
     let server = Server::new(registry.list());
     let session = Session {
         server: &server,
-        registry: Toolset::Review(&registry),
+        registry: &registry,
         output,
         model,
         limits,
@@ -271,7 +271,6 @@ pub(super) async fn follow_up(
         text: Some(message.into()),
         framing: Some(framing),
         files_changed: continuation.files_changed,
-        engine: None,
         tools: Some(
             definitions
                 .iter()
@@ -297,7 +296,7 @@ pub(super) async fn follow_up(
     let mut attempts = Vec::new();
     let session = Session {
         server: &server,
-        registry: Toolset::Review(&registry),
+        registry: &registry,
         output: continuation.output,
         model,
         limits: Limits {
@@ -327,7 +326,7 @@ pub(super) async fn follow_up(
 /// What one Claude Code session works with.
 struct Session<'a, 'r> {
     server: &'a Server,
-    registry: Toolset<'a, 'r>,
+    registry: &'a crate::tools::Registry<'r>,
     output: &'a Path,
     model: &'a ModelId,
     limits: Limits,
@@ -344,16 +343,14 @@ impl<'a, 'r> Session<'a, 'r> {
     /// directory outside both the reviewed workspace and any Git checkout so it holds nothing of
     /// the review and reads files only through the offered tools (`C-EVAL-ARTIFACTIZE-DRIVEN`).
     async fn open(self, launch: &Launch<'_>) -> Result<(Started<'a, 'r>, Running), Failure> {
-        let cwd_dir = crate::repository::isolated_probe(
-            "artifactize-claude-",
-            Some(self.registry.workspace_root()),
-        )
-        .map_err(|error| {
-            Failure::new(
-                Code::AgentError,
-                format!("Cannot create isolated directory for claude-agent eval: {error}."),
-            )
-        })?;
+        let cwd_dir =
+            crate::repository::isolated_probe("artifactize-claude-", Some(self.registry.root()))
+                .map_err(|error| {
+                    Failure::new(
+                        Code::AgentError,
+                        format!("Cannot create isolated directory for claude-agent eval: {error}."),
+                    )
+                })?;
         let (channel, running) = channel::start(
             launch,
             cwd_dir.path(),

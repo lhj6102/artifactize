@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools", "crates/artifactize-foundation", "crates/artifactize-provider"]
+members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools", "crates/artifactize-foundation", "crates/artifactize-provider", "crates/artifactize-acp", "crates/artifactize-chat", "contract-tests/acp"]
 exclude = ["crates/artifactize-desktop/vendor/tauri-plugin-wdio-webdriver"]
 # Plain `cargo build/clippy/test` at the root cover the CLI and its tools. The desktop app
 # needs WebKitGTK and a built frontend, so it builds only when named (`-p artifactize-desktop`)
 # and has its own CI job; the CLI's builds, releases and lockfile versions stay as they were.
-default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp", "crates/artifactize-foundation", "crates/artifactize-provider"]
+default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp", "crates/artifactize-foundation", "crates/artifactize-provider", "crates/artifactize-acp", "crates/artifactize-chat"]
 
 [workspace.package]
 version = "0.0.0-dev"
@@ -38,3 +38,9 @@ path = "crates/artifactize-tools"
 # The desktop e2e feature is the only consumer of this test-only input correction.
 [patch.crates-io]
 tauri-plugin-wdio-webdriver = { path = "crates/artifactize-desktop/vendor/tauri-plugin-wdio-webdriver" }
+
+[workspace.dependencies.artifactize-acp]
+path = "crates/artifactize-acp"
+
+[workspace.dependencies.artifactize-chat]
+path = "crates/artifactize-chat"

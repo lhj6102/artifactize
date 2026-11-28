@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -18,21 +18,17 @@ pub(crate) enum Tokens {
     Codex,
     Remote,
     Providers,
-    ChatTrust,
-    ChatAgents,
-    ChatSecrets,
 }
 
 impl Tokens {
     fn folder(self) -> &'static str {
         match self {
             Self::Codex | Self::Remote | Self::Providers => "auth",
-            Self::ChatTrust | Self::ChatAgents | Self::ChatSecrets => "chat",
         }
     }
 }
 
-/// `$STATE/auth` or `$STATE/chat` (canonical) and the repository enclosing it, if any:
+/// `$STATE/auth` (canonical) and the repository enclosing it, if any:
 /// private state is never stored inside a git work tree, an artifactize workspace or `--repo`.
 pub(crate) struct Location {
     pub directory: PathBuf,
@@ -101,9 +97,6 @@ impl Location {
                 Some("ARTIFACTIZE_REMOTE_TOKEN"),
             ),
             Tokens::Providers => ("Provider key storage", "tokens", None),
-            Tokens::ChatTrust => ("Chat workspace trust storage", "private state", None),
-            Tokens::ChatAgents => ("Chat agent configuration storage", "private state", None),
-            Tokens::ChatSecrets => ("Chat agent secret storage", "private state", None),
         };
         Some(format!(
             "{storage} {} is inside the {kind} {}; artifactize keeps {noun} outside repositories. Use a state directory outside it{}.",
@@ -163,30 +156,6 @@ impl Storage {
             ));
         }
         Ok(Self { directory })
-    }
-
-    /// Hold `<name>.lock` until the returned file drops, serializing credential
-    /// refreshes across processes.
-    pub async fn lock(&self, name: &str) -> Result<File, String> {
-        let file = platform::open_no_follow(
-            platform::private_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false),
-            &self.directory.join(format!("{name}.lock")),
-        )
-        .map_err(|e| e.to_string())?;
-        check_private_file(&file)?;
-        loop {
-            match platform::paths::try_lock(&file) {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) => {
-                    tokio::time::sleep(platform::FILE_LOCK_RETRY_INTERVAL).await
-                }
-                Err(TryLockError::Error(error)) => return Err(error.to_string()),
-            }
-        }
     }
 
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {

@@ -80,7 +80,7 @@ impl Receipts {
                     )
                     .optional()?;
                 if let Some((id, saved_hash)) = row {
-                    if key.is_internal_chat() && saved_hash != expected_args_hash {
+                    if expected_args_hash.is_some() && saved_hash != expected_args_hash {
                         return Err(Error::Invalid(
                             "Conflicting verify_start arguments for the same request_key.".into(),
                         ));
@@ -108,7 +108,7 @@ impl Receipts {
                     )
                     .optional()?
             {
-                if key.is_internal_chat() && saved_hash != run.request_args_hash {
+                if run.request_args_hash.is_some() && saved_hash != run.request_args_hash {
                     return Err(Error::Invalid(
                         "Conflicting verify_start arguments for the same request_key.".into(),
                     ));

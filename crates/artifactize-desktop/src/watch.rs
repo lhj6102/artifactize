@@ -71,9 +71,9 @@ pub struct SessionChanged {
 }
 
 type StreamCursor = (
-    artifactize_core::types::SessionId,
+    artifactize_chat::types::SessionId,
     Option<u64>,
-    Option<artifactize_core::chat::ChatWatermark>,
+    Option<artifactize_chat::chat::ChatWatermark>,
 );
 
 /// Only the last opened conversation needs a live transcript + SQLite watermark fallback in this window.
@@ -83,8 +83,8 @@ pub(crate) struct ChatStream(Mutex<Option<StreamCursor>>);
 impl ChatStream {
     pub(crate) async fn opened(
         &self,
-        chat: &artifactize_core::chat::Chat,
-        id: &artifactize_core::types::SessionId,
+        chat: &artifactize_chat::chat::Chat,
+        id: &artifactize_chat::types::SessionId,
     ) {
         let size = chat.transcript_size(id);
         let mark = chat.watermark(id).await.ok().flatten();
@@ -92,7 +92,7 @@ impl ChatStream {
         *shown = Some((id.clone(), size, mark));
     }
 
-    async fn changed(&self, chat: &artifactize_core::chat::Chat) -> Option<crate::ids::SessionKey> {
+    async fn changed(&self, chat: &artifactize_chat::chat::Chat) -> Option<crate::ids::SessionKey> {
         let (id, prev_size, prev_mark) = {
             let shown = self.0.lock().expect("Chat stream lock");
             shown.clone()?
@@ -109,7 +109,7 @@ impl ChatStream {
             *size = current_size;
             *mark = current_mark;
         }
-        Some(id.into())
+        Some(crate::chat::session_key(&id))
     }
 }
 
@@ -117,10 +117,10 @@ impl ChatStream {
 #[derive(Default, Clone)]
 pub(crate) struct ChatWorktrees(Arc<Mutex<BTreeMap<PathBuf, Checkout>>>);
 
-type Checkout = Option<artifactize_core::repository::Identity>;
+type Checkout = Option<artifactize_chat::repository::Identity>;
 
 impl ChatWorktrees {
-    pub(crate) fn watch(&self, sessions: &[artifactize_core::chat::Session]) {
+    pub(crate) fn watch(&self, sessions: &[artifactize_chat::chat::Session]) {
         let mut known = self.0.lock().expect("Chat worktrees lock");
         for session in sessions {
             // Use the observation sent to the frontend, not a second filesystem read.
@@ -140,7 +140,7 @@ impl ChatWorktrees {
             .into_iter()
             .filter_map(|(path, before)| {
                 let current = artifactize_core::platform::is_directory(&path)
-                    .then(|| artifactize_core::repository::identify(&path));
+                    .then(|| artifactize_chat::repository::identify(&path));
                 (before != current).then_some((path, current))
             })
             .collect();
@@ -232,10 +232,7 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
                 Change::DraftInvalidated(id) => {
                     crate::human::draft::HumanDraftChanged { id: id.into() }.emit(&hub)
                 }
-                Change::SessionInvalidated(id) => {
-                    state.chat.evict_warm_if_stale(&id).await;
-                    SessionChanged { session: id.into() }.emit(&hub)
-                }
+                Change::SessionInvalidated(id) => SessionChanged { session: id.into() }.emit(&hub),
             };
             // The app is closing; nobody listens any more.
             if sent.is_err() {

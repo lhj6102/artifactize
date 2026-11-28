@@ -1,5 +1,11 @@
 //! Typed IPC over the library's worktree-bound Chat (Direct HTTP + unified ACP).
-use artifactize_core::{acp, chat, config, runs};
+use artifactize_chat::{
+    acp,
+    branches::{Head, Place},
+    chat,
+    types::SessionId,
+};
+use artifactize_core::{config, runs};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -226,19 +232,13 @@ impl From<chat::ChatTarget> for ChatTarget {
 #[serde(rename_all = "camelCase")]
 pub enum ChatVerifyBridgeState {
     NotConnected,
+    #[expect(
+        dead_code,
+        reason = "The transitional frontend contract still recognizes this historical state"
+    )]
     Connected,
 }
 
-impl From<acp::VerifyBridgeState> for ChatVerifyBridgeState {
-    fn from(state: acp::VerifyBridgeState) -> Self {
-        match state {
-            acp::VerifyBridgeState::NotConnected => Self::NotConnected,
-            acp::VerifyBridgeState::Connected => Self::Connected,
-        }
-    }
-}
-
-/// What a chat's turn is doing now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatActivity {
@@ -291,11 +291,11 @@ pub struct ChatSession {
 impl From<chat::Session> for ChatSession {
     fn from(session: chat::Session) -> Self {
         let label = session.label();
-        let branch_key = BranchKey::new(&session.branch());
+        let branch_key = branch_key(&session.branch());
         let outcome = session.outcome().map(Into::into);
         let unseen = session.unseen();
         Self {
-            id: session.id.into(),
+            id: session_key(&session.id),
             title: session.title,
             worktree: PathKey::new(&session.worktree),
             project: label.project,
@@ -388,6 +388,10 @@ pub enum ChatToolKind {
     Read,
     Edit,
     Command,
+    #[expect(
+        dead_code,
+        reason = "The transitional frontend contract still recognizes this historical tool kind"
+    )]
     Verify,
     Other,
 }
@@ -398,7 +402,6 @@ impl From<chat::ToolKind> for ChatToolKind {
             chat::ToolKind::Read => Self::Read,
             chat::ToolKind::Edit => Self::Edit,
             chat::ToolKind::Command => Self::Command,
-            chat::ToolKind::Verify => Self::Verify,
             chat::ToolKind::Other => Self::Other,
         }
     }
@@ -614,6 +617,10 @@ pub enum ChatBlock {
         to: String,
         summary: String,
     },
+    #[expect(
+        dead_code,
+        reason = "The transitional frontend contract still recognizes historical Run cards"
+    )]
     Run {
         card: ChatRun,
     },
@@ -688,14 +695,6 @@ impl From<chat::Block> for ChatBlock {
             },
             chat::Block::Notice { text } => Self::Notice { text },
             chat::Block::Handoff { from, to, summary } => Self::Handoff { from, to, summary },
-            chat::Block::Run { card } => Self::Run {
-                card: ChatRun {
-                    id: card.id.into(),
-                    state: card.state.map(Into::into),
-                    failed: card.failed.into_iter().map(Into::into).collect(),
-                    waiting: card.waiting.into_iter().map(Into::into).collect(),
-                },
-            },
         }
     }
 }
@@ -896,7 +895,7 @@ pub async fn chat_branches(app: tauri::State<'_, App>) -> Result<Vec<ChatBranch>
         .branches
         .into_iter()
         .map(|branch| ChatBranch {
-            key: BranchKey::new(&branch.place),
+            key: branch_key(&branch.place),
             project: branch.project,
             name: branch.name,
             workspace: PathKey::new(&branch.workspace),
@@ -916,7 +915,7 @@ pub async fn chat_default_target(
     app.chat
         .default_target_for(
             &worktree.to_path(),
-            branch.as_ref().map(BranchKey::to_place).as_ref(),
+            branch.as_ref().map(chat_place).as_ref(),
         )
         .await
         .map(|target| target.map(Into::into))
@@ -935,7 +934,7 @@ pub async fn chat_create(
     app.chat
         .create_for_branch(
             &worktree.to_path(),
-            branch.as_ref().map(BranchKey::to_place).as_ref(),
+            branch.as_ref().map(chat_place).as_ref(),
             selection.map(TryInto::try_into).transpose()?,
         )
         .await
@@ -955,7 +954,7 @@ pub async fn chat_set_worktree(
         .map_err(|_| Failure::Invalid(chat::MoveError::Invalid(worktree).to_string()))?;
     let session = app
         .chat
-        .set_worktree(&id.into_inner(), &path, app.launch.repo.as_deref())
+        .set_worktree(&session_id(id), &path, app.launch.repo.as_deref())
         .await
         .map_err(|error| match error {
             chat::MoveError::Invalid(_) => Failure::Invalid(error.to_string()),
@@ -976,7 +975,7 @@ pub async fn chat_set_target(
     selection: ChatTarget,
 ) -> Result<ChatSession, Failure> {
     app.chat
-        .set_target(&id.into_inner(), selection.try_into()?)
+        .set_target(&session_id(id), selection.try_into()?)
         .await
         .map(Into::into)
         .map_err(Failure::Action)
@@ -1009,7 +1008,7 @@ pub async fn chat_latest_for_branch(
     branch: BranchKey,
 ) -> Result<Option<ChatSession>, Failure> {
     app.chat
-        .latest_for_navigation(&branch.to_place())
+        .latest_for_navigation(&chat_place(&branch))
         .await
         .map(|session| session.map(Into::into))
         .map_err(Failure::Read)
@@ -1028,7 +1027,7 @@ pub async fn chat_set_view(
         ChatSessionView::Graph => chat::SessionView::Graph,
     };
     app.chat
-        .set_view(&id.into_inner(), view)
+        .set_view(&session_id(id), view)
         .await
         .map(Into::into)
         .map_err(Failure::Action)
@@ -1039,7 +1038,7 @@ pub async fn chat_set_view(
 #[specta::specta]
 pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
     app.chat
-        .mark_seen(&id.into_inner())
+        .mark_seen(&session_id(id))
         .await
         .map_err(Failure::Action)
 }
@@ -1048,7 +1047,7 @@ pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Resul
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<ChatView, Failure> {
-    let id = id.into_inner();
+    let id = session_id(id);
     app.chat_stream.opened(&app.chat, &id).await;
     app.chat
         .open(&id)
@@ -1073,7 +1072,7 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
                     .into_iter()
                     .map(Into::into)
                     .collect(),
-                verify_bridge_state: view.verify_bridge_state.into(),
+                verify_bridge_state: ChatVerifyBridgeState::NotConnected,
                 handoff_from: view.handoff_from,
             }
         })
@@ -1093,7 +1092,7 @@ pub async fn chat_send(
     match app
         .chat
         .send(
-            &id.into_inner(),
+            &session_id(id),
             text,
             selection.map(TryInto::try_into).transpose()?,
         )
@@ -1120,7 +1119,7 @@ pub async fn chat_permission_respond(
     option_id: String,
 ) -> Result<bool, Failure> {
     app.chat
-        .respond_permission(&id.into_inner(), &permission_id, &option_id)
+        .respond_permission(&session_id(id), &permission_id, &option_id)
         .await
         .map_err(Failure::Action)
 }
@@ -1179,7 +1178,7 @@ pub async fn chat_trust_revoke(
 #[specta::specta]
 pub async fn chat_stop(app: tauri::State<'_, App>, id: SessionKey) -> Result<bool, Failure> {
     app.chat
-        .stop(&id.into_inner())
+        .stop(&session_id(id))
         .await
         .map_err(Failure::Action)
 }
@@ -1232,5 +1231,59 @@ mod tests {
                 Err(Failure::Invalid(_))
             ));
         }
+    }
+}
+
+fn session_id(key: SessionKey) -> SessionId {
+    key.into_inner()
+        .as_str()
+        .parse()
+        .expect("a desktop session key is a Chat ID")
+}
+pub(crate) fn session_key(id: &SessionId) -> SessionKey {
+    id.as_str()
+        .parse::<artifactize_core::types::SessionId>()
+        .expect("a Chat ID is a desktop session key")
+        .into()
+}
+
+pub(crate) fn chat_place(key: &BranchKey) -> Place {
+    match key {
+        BranchKey::Branch { common, branch } => Place::Git {
+            common: common.to_path(),
+            head: Head::Branch(branch.to_string()),
+        },
+        BranchKey::Detached { common, path } => Place::Git {
+            common: common.to_path(),
+            head: Head::Detached(path.to_path()),
+        },
+        BranchKey::Folder { path } => Place::Folder(path.to_path()),
+    }
+}
+
+pub(crate) fn branch_key(place: &Place) -> BranchKey {
+    match place {
+        Place::Git {
+            common,
+            head: Head::Branch(branch),
+        } => match branch.clone().try_into() {
+            Ok(branch) => BranchKey::Branch {
+                common: PathKey::new(common),
+                branch,
+            },
+            Err(_) => BranchKey::Folder {
+                path: PathKey::new(common),
+            },
+        },
+        Place::Git {
+            common,
+            head: Head::Detached(path),
+        } => BranchKey::Detached {
+            common: PathKey::new(common),
+            path: PathKey::new(path),
+        },
+        Place::Folder(path) => BranchKey::Folder {
+            path: PathKey::new(path),
+        },
     }
 }

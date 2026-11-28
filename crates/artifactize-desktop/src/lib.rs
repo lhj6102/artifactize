@@ -183,7 +183,7 @@ pub fn export(path: &Path) -> Result<(), String> {
 /// The shared state behind every command, one per app.
 pub struct App {
     pub launch: Launch,
-    chat: artifactize_core::chat::Chat,
+    chat: artifactize_chat::chat::Chat,
     chat_stream: watch::ChatStream,
     chat_worktrees: watch::ChatWorktrees,
     browse: browse::Browse,
@@ -201,7 +201,7 @@ impl App {
     pub fn new(launch: Launch) -> Self {
         Self {
             browse: browse::Browse::new(launch.repo.clone()),
-            chat: artifactize_core::chat::Chat::discover(launch.state.clone()),
+            chat: artifactize_chat::chat::Chat::discover(launch.state.clone()),
             chat_stream: watch::ChatStream::default(),
             chat_worktrees: watch::ChatWorktrees::default(),
             launch,
@@ -230,7 +230,7 @@ impl App {
             Err(error) => error,
         };
         self.chat
-            .current_worktree(&place)
+            .current_worktree(&crate::chat::chat_place(branch))
             .await
             .map_err(Failure::Read)?
             .ok_or(listed_error)

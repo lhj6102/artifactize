@@ -33,7 +33,7 @@ impl TryFrom<Provider> for HttpProvider {
 pub use artifactize_provider::names::{CustomBackendName, DirectBackend, HttpProvider};
 
 /// A built-in eval/direct provider: one artifactize reaches with a sign-in, an API key, or
-/// isolated Claude Code (`claude-agent`). Chat-only ACP agents (including Antigravity) live
+/// isolated Claude Code (`claude-agent`).
 /// under `crate::acp` and are never part of `Provider`.
 #[derive(
     Debug,
@@ -99,10 +99,11 @@ impl std::fmt::Display for Provider {
 
 /// Backends that 0.5.0 removed; a declaration naming one fails with its replacements.
 const REMOVED_BACKENDS: [&str; 2] = ["chatgpt", "claude"];
-/// Chat-only Antigravity backend name, statically rejected in `.artf` eval declarations.
+/// This reserved name is not a direct provider.
 pub(crate) const ANTIGRAVITY_BACKEND: &str = "antigravity";
 /// Static refusal message when an eval declaration or override names `antigravity`.
-pub(crate) const ANTIGRAVITY_EVAL_REFUSAL: &str = "Antigravity is available for Chat only: Google's consumer plans don't cover automated evaluation and the CLI can't be confined to an eval's tools; use the `gemini` API-key backend";
+pub(crate) const ANTIGRAVITY_EVAL_REFUSAL: &str =
+    "Antigravity is not an eval backend; use the `gemini` API-key backend";
 
 /// What an Agent profile's `backend` names: a built-in [`Provider`], or a custom provider
 /// set up on the machine that runs the eval. The project only declares the name.
@@ -120,7 +121,7 @@ impl Backend {
         Provider::named(&self.0)
     }
 
-    /// Statically reject Chat-only `antigravity` in `.artf` declarations and profile overrides.
+    /// Reject reserved non-provider names in eval declarations and profiles.
     /// Other ACP preset names are NOT statically rejected here because v11 users may already
     /// have custom HTTP backends with those names in `providers.json`.
     pub(crate) fn validate_eval(&self) -> Result<(), String> {
