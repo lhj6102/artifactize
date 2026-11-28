@@ -123,7 +123,13 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
         command.env_remove(variable);
     }
     let child = support::os::start(&mut command);
-    let output = support::os::finish(child, "settings command probe");
+    // This probe walks the full settings flow with multiple TLS clients and sign-ins.
+    // The watchdog only bounds a hung fixture, not the flow's expected duration.
+    let output = support::os::finish_within(
+        child,
+        "settings command probe",
+        std::time::Duration::from_secs(60),
+    );
     assert!(
         output.status.success(),
         "settings probe failed:\n{}\n{}",

@@ -997,13 +997,6 @@ pub fn is_terminal(stream: &impl std::io::IsTerminal) -> bool {
     stream.is_terminal()
 }
 
-/// Wait for an owned standard child without consuming its caller's cleanup/output owner.
-/// The watchdog bounds failure only; completion is observed from the child itself.
-pub fn wait_child(child: &mut std::process::Child, what: &str) {
-    const EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
-    wait_child_for(child, EXIT_BOUND).unwrap_or_else(|error| panic!("{what}: {error}"));
-}
-
 /// Observe and reap a child within a failure bound; callers can release it on error.
 pub fn wait_child_for(
     child: &mut std::process::Child,
@@ -1029,6 +1022,16 @@ pub fn wait_child_for(
 /// Wait for a spawned `child` to end within the usual patience; a child that does not is killed
 /// and the test fails naming `what`.
 pub fn finish(child: std::process::Child, what: &str) -> std::process::Output {
+    const EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    finish_within(child, what, EXIT_BOUND)
+}
+
+/// Wait for an owned fixture with its own watchdog, then collect its output.
+pub fn finish_within(
+    child: std::process::Child,
+    what: &str,
+    bound: std::time::Duration,
+) -> std::process::Output {
     // Reap even if polling fails or the deadline panics; Child's own Drop does neither.
     struct Reap(Option<std::process::Child>);
     impl Drop for Reap {
@@ -1040,7 +1043,8 @@ pub fn finish(child: std::process::Child, what: &str) -> std::process::Output {
         }
     }
     let mut child = Reap(Some(child));
-    wait_child(child.0.as_mut().unwrap(), what);
+    wait_child_for(child.0.as_mut().unwrap(), bound)
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
     child.0.take().unwrap().wait_with_output().unwrap()
 }
 
