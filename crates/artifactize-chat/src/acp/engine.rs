@@ -258,8 +258,8 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     // Re-verify executable hash, Workspace Trust, and live quiescence right before warm reuse
     // or fresh spawn (`C-TRUST-BEFORE-WORKTREE`, `C-ONE-TURN-OWNERSHIP`).
     let (mut child, is_fresh_child) = match child {
-        Some(warm) => {
-            let verified_cwd = match input.launch.recheck(input.worktree) {
+        Some(mut warm) => {
+            let reusable = match input.launch.recheck_reuse(input.worktree, &mut warm.child) {
                 Ok(verified) => verified,
                 Err(problem) => {
                     let _ = warm.terminate().await;
@@ -271,11 +271,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     };
                 }
             };
-            // Confirm both live quiescence AND that `input.worktree` is still the exact directory
-            // inode the warm child entered at spawn (a replaced directory retires the warm child
-            // so native tools never run in an orphaned/renamed directory: `C-CHAT-ACP-UNIFIED`).
-            let same_cwd = verified_cwd == warm.cwd_identity;
-            if warm.connection.is_quiescent() && same_cwd {
+            if reusable && warm.connection.is_quiescent() {
                 (warm, false)
             } else {
                 // Unsolicited frames arrived while the child was parked: retire it and start fresh.
@@ -999,7 +995,10 @@ async fn admit_permission(
             super::PermissionOption {
                 option_id: shown,
                 name: redactor.redact_all(&option.name),
-                ..option
+                kind: option.kind,
+                // Native agents can persist any choice. The advertised kind is a label,
+                // not proof that a choice will only affect the current operation.
+                persists_in_agent_settings: true,
             }
         })
         .collect();
@@ -1492,17 +1491,20 @@ fn chosen_mode_is(chosen: &[ConfigSelection], mode_id: &str) -> Result<(), Probl
     }
 }
 
-fn redact_locations(locations: Vec<ToolLocation>, redactor: &StreamRedactor) -> Vec<ToolLocation> {
+fn redact_locations(
+    locations: Vec<artifactize_acp::ToolLocation>,
+    redactor: &StreamRedactor,
+) -> Vec<ToolLocation> {
     locations
         .into_iter()
         .map(|location| ToolLocation {
-            path: redactor.redact_all(&location.path),
-            ..location
+            path: redactor.redact_all(&artifactize_acp::platform::path_text(&location.path)),
+            line: location.line,
         })
         .collect()
 }
 
-fn redact_diff(diff: ToolDiff, redactor: &StreamRedactor) -> ToolDiff {
+fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> ToolDiff {
     let half = super::transport::DIFF_BYTES / 2;
     let (old_text, old_trunc) = match diff.old_text.as_deref() {
         Some(t) => {
@@ -1518,7 +1520,7 @@ fn redact_diff(diff: ToolDiff, redactor: &StreamRedactor) -> ToolDiff {
         super::transport::DIFF_BYTES.saturating_sub(half),
     );
     ToolDiff {
-        path: redactor.redact_all(&diff.path),
+        path: redactor.redact_all(&artifactize_acp::platform::path_text(&diff.path)),
         old_text,
         new_text,
         truncated: diff.truncated || old_trunc || new_trunc,

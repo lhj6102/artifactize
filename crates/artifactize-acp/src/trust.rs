@@ -188,6 +188,15 @@ pub fn resolve_executable(
     worktree: Option<&Path>,
     reject_inside_worktree: bool,
 ) -> Result<PathBuf, String> {
+    executable_paths(program, worktree, reject_inside_worktree).map(|(_, canonical)| canonical)
+}
+
+/// Return both native lookup spelling (needed for virtualenv layout) and its canonical target.
+pub(crate) fn executable_paths(
+    program: &str,
+    worktree: Option<&Path>,
+    reject_inside_worktree: bool,
+) -> Result<(PathBuf, PathBuf), String> {
     let probe_dir = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
         .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
     let program_path = platform::program_path(program)
@@ -203,7 +212,7 @@ pub fn resolve_executable(
     if reject_inside_worktree && let Some(worktree) = worktree {
         outside_worktree(&canonical, worktree)?;
     }
-    Ok(canonical)
+    Ok((resolved, canonical))
 }
 
 /// Refuse a built-in preset's resolved executable `canonical` inside `worktree` or its enclosing
@@ -291,7 +300,7 @@ pub fn hash_args(args: &[String]) -> String {
     hex_digest(hasher.finalize().as_slice())
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {

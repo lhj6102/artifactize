@@ -51,6 +51,8 @@ const REGISTRY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum Registry artifact download size (256 MiB) to bound local disk usage.
 const MAX_REGISTRY_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+/// The Registry index is metadata, not a binary download. Reject an unbounded feed.
+const MAX_REGISTRY_FEED_BYTES: usize = 8 * 1024 * 1024;
 /// Antigravity minimum CLI version for ACP model support.
 pub const ANTIGRAVITY_MINIMUM: semver::Version = semver::Version::new(1, 5, 1);
 
@@ -87,7 +89,6 @@ pub struct Preset {
     pub supports_same_child_load: bool,
     pub can_disable_project_config: bool,
     pub native_sandbox_note: &'static str,
-    pub hide_always_options: bool,
     pub install_hint: &'static str,
     pub login_action: &'static str,
 }
@@ -106,7 +107,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: false,
         install_hint: "Install the Antigravity CLI (`agy`), then sign in via `artifactize-chat login antigravity` or Settings → Chat Agents.",
         login_action: "artifactize-chat login antigravity",
     },
@@ -122,7 +122,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Claude Code's native harness via ACP in the worktree; may read repository `.claude/` settings and hooks on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: false,
         install_hint: "Install `claude-agent-acp` (or install from Settings → Chat Agents → Browse Registry) and sign in with `claude auth login`.",
         login_action: "claude auth login",
     },
@@ -138,7 +137,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Codex's native harness via ACP in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: false,
         install_hint: "Install `codex-acp` (or install from Settings → Chat Agents → Browse Registry) and sign in with Codex.",
         login_action: "codex login",
     },
@@ -154,7 +152,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Gemini CLI natively via ACP in the worktree; may read `.gemini/settings.json` on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: false,
         install_hint: "Install Gemini CLI (`gemini`) and complete its login in a terminal.",
         login_action: "gemini",
     },
@@ -170,7 +167,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs OpenCode natively via ACP in the worktree; may read `opencode.json` on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: false,
         install_hint: "Install OpenCode (`opencode`) and configure its credentials.",
         login_action: "opencode auth login",
     },
@@ -186,7 +182,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs GitHub Copilot CLI natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: true,
         install_hint: "Install GitHub Copilot CLI (`copilot`) and sign in with GitHub.",
         login_action: "copilot auth login",
     },
@@ -202,7 +197,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Cursor Agent natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: true,
         install_hint: "Install Cursor Agent (`cursor-agent`) and sign in.",
         login_action: "cursor-agent login",
     },
@@ -218,7 +212,6 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Goose natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        hide_always_options: true,
         install_hint: "Install Goose (`goose`) and run `goose configure`.",
         login_action: "goose configure",
     },
@@ -361,7 +354,6 @@ pub struct AgentSpec {
     pub secret_env: BTreeMap<String, SecretEnvValue>,
     pub supports_same_child_load: bool,
     pub reject_worktree_executable: bool,
-    pub hide_always_options: bool,
     pub native_sandbox_note: String,
     pub can_disable_project_config: bool,
     pub install_hint: String,
@@ -395,7 +387,6 @@ impl AgentSpec {
             secret_env: BTreeMap::new(),
             supports_same_child_load: preset.supports_same_child_load,
             reject_worktree_executable: true,
-            hide_always_options: preset.hide_always_options,
             native_sandbox_note: preset.native_sandbox_note.to_owned(),
             can_disable_project_config: preset.can_disable_project_config,
             install_hint: preset.install_hint.to_owned(),
@@ -423,6 +414,7 @@ impl AgentSpec {
         for (key, secret) in &self.secret_env {
             platform::environment::set(&mut env, key, secret.expose());
         }
+        platform::environment::strip_startup_overrides(&mut env);
         if for_worktree {
             platform::environment::strip_relative_path_entries(&mut env);
         }
@@ -668,12 +660,15 @@ pub fn resolve_spec(
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
         return Ok(AgentSpec::from_preset(preset));
     }
-    let custom = list_custom(state, repo)?
+    let storage = Storage::inspect(state, repo, Tokens::Agents)?;
+    let custom = storage
+        .read::<SavedAgents>(AGENTS_FILE)?
+        .unwrap_or_default()
+        .agents
         .into_iter()
         .find(|agent| &agent.id == agent_id)
         .ok_or_else(|| format!("No ACP Chat agent named {agent_id:?} is configured."))?;
-    let secret_storage = Storage::inspect(state, repo, Tokens::Secrets)?;
-    let secret_env = secret_storage
+    let secret_env = storage
         .read::<SavedSecrets>(SECRETS_FILE)?
         .unwrap_or_default()
         .by_agent
@@ -697,7 +692,6 @@ pub fn resolve_spec(
         secret_env,
         supports_same_child_load: true,
         reject_worktree_executable: false,
-        hide_always_options: false,
         native_sandbox_note: "Custom ACP agent running natively in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).".into(),
         can_disable_project_config: false,
         install_hint: String::new(),
@@ -839,7 +833,7 @@ pub async fn probe_spec(
     probe(spec, worktree, force_refresh, &inventory(None)).await
 }
 
-fn inventory(state: Option<&Path>) -> crate::Inventory {
+pub(crate) fn inventory(state: Option<&Path>) -> crate::Inventory {
     let parent = state.and_then(|state| {
         let name = state.file_name()?.to_str()?.strip_suffix(".chat")?;
         Some(state.with_file_name(name))
@@ -855,6 +849,18 @@ async fn probe(
     inventory: &crate::Inventory,
 ) -> AgentAvailability {
     let redactor = inventory.stream_with(spec.known_secrets());
+    scrub_availability(
+        probe_unredacted(spec, worktree, force_refresh, inventory).await,
+        &redactor,
+    )
+}
+
+async fn probe_unredacted(
+    spec: &AgentSpec,
+    worktree: Option<&Path>,
+    force_refresh: bool,
+    inventory: &crate::Inventory,
+) -> AgentAvailability {
     let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-probe-", worktree) {
         Ok(dir) => dir,
         Err(error) => {
@@ -871,8 +877,7 @@ async fn probe(
             return AgentAvailability::Failed {
                 executable: None,
                 version: None,
-                error: redactor
-                    .redact_all(&format!("Invalid ACP command {:?}: {error}.", spec.program)),
+                error: format!("Invalid ACP command {:?}: {error}.", spec.program),
             };
         }
     };
@@ -919,10 +924,14 @@ async fn probe(
         && let Some(entry) = cache.get(&cache_key)
         && entry.recorded_at.elapsed() < PROBE_CACHE_TTL
     {
-        return scrub_availability(entry.availability.clone(), inventory);
+        return entry.availability.clone();
     }
 
-    let availability = run_live_probe(spec, &resolved, worktree, inventory).await;
+    let redactor = inventory.stream_with(spec.known_secrets());
+    let availability = scrub_availability(
+        run_live_probe(spec, &resolved, worktree, inventory).await,
+        &redactor,
+    );
     drop(probe_dir);
     if let Ok(mut cache) = probe_cache().lock() {
         cache.insert(
@@ -933,17 +942,96 @@ async fn probe(
             },
         );
     }
-    scrub_availability(availability, inventory)
+    availability
 }
 
-fn scrub_availability(value: AgentAvailability, inventory: &crate::Inventory) -> AgentAvailability {
-    let mut value = serde_json::to_value(value).expect("ACP availability serializes");
-    inventory.scrub_json(&mut value);
-    serde_json::from_value(value).unwrap_or_else(|_| AgentAvailability::Failed {
-        executable: None,
-        version: None,
-        error: "The agent status contained unsafe text.".into(),
-    })
+fn scrub_availability(
+    value: AgentAvailability,
+    redactor: &crate::redactor::StreamRedactor,
+) -> AgentAvailability {
+    let text = |input: String| {
+        crate::wire::bound_text(
+            &redactor.redact_all(&input),
+            crate::wire::PERMISSION_DETAIL_BYTES,
+        )
+        .0
+    };
+    let path = |input: PathBuf| {
+        let shown = platform::path_text(&input);
+        (redactor.redact_all(&shown) == shown).then_some(input)
+    };
+    match value {
+        AgentAvailability::Ready {
+            executable,
+            version,
+            models,
+            config_options,
+        } => {
+            let Some(executable) = path(executable) else {
+                return AgentAvailability::Failed {
+                    executable: None,
+                    version: None,
+                    error: "The agent path contained unsafe text.".into(),
+                };
+            };
+            AgentAvailability::Ready {
+                executable,
+                version: version.map(text),
+                models: models
+                    .into_iter()
+                    .filter(|model| redactor.redact_all(model.slug.as_str()) == model.slug.as_str())
+                    .map(|model| ListedModel {
+                        display_name: text(model.display_name),
+                        efforts: model.efforts.into_iter().map(text).collect(),
+                        default_effort: model.default_effort.map(text),
+                        ..model
+                    })
+                    .collect(),
+                config_options: super::transport::redact_options(&config_options, redactor),
+            }
+        }
+        AgentAvailability::NotSetUp {
+            executable,
+            version,
+            reason,
+            login_action,
+        } => AgentAvailability::NotSetUp {
+            executable: executable.and_then(path),
+            version: version.map(text),
+            reason: text(reason),
+            login_action: text(login_action),
+        },
+        AgentAvailability::Missing { reason } => AgentAvailability::Missing {
+            reason: text(reason),
+        },
+        AgentAvailability::TooOld {
+            executable,
+            version,
+            required_version,
+            reason,
+        } => match path(executable) {
+            Some(executable) => AgentAvailability::TooOld {
+                executable,
+                version: text(version),
+                required_version: text(required_version),
+                reason: text(reason),
+            },
+            None => AgentAvailability::Failed {
+                executable: None,
+                version: None,
+                error: text(reason),
+            },
+        },
+        AgentAvailability::Failed {
+            executable,
+            version,
+            error,
+        } => AgentAvailability::Failed {
+            executable: executable.and_then(path),
+            version: version.map(text),
+            error: text(error),
+        },
+    }
 }
 
 /// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
@@ -979,7 +1067,6 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
         &spec.install_hint,
         stdout,
         stdin,
-        false,
         redactor.clone(),
     );
     let result = tokio::time::timeout(PROBE_TIMEOUT, conn.logout())
@@ -993,7 +1080,7 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
     drop(conn);
     let _ = process::terminate(&mut child).await;
     let _ = child.cleanup().await;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.expect("ACP stderr reader task");
     let stderr_text = platform::output_text(&stderr_bytes);
 
     bump_auth_generation();
@@ -1117,7 +1204,6 @@ async fn run_live_probe(
         &spec.install_hint,
         stdout,
         stdin,
-        spec.hide_always_options,
         redactor.clone(),
     );
     let result = tokio::time::timeout(PROBE_TIMEOUT, conn.inspect_models(probe_dir.path()))
@@ -1131,38 +1217,18 @@ async fn run_live_probe(
     drop(conn);
     let _ = process::terminate(&mut child).await;
     let _ = child.cleanup().await;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.expect("ACP stderr reader task");
     let stderr_text = platform::output_text(&stderr_bytes);
 
     let version_str = detected_version.map(|v| v.to_string());
     match result {
         // What the agent advertised reaches Settings and a session's default target: redacted.
-        Ok((models, config_options)) => {
-            AgentAvailability::Ready {
-                executable: executable.to_path_buf(),
-                version: version_str,
-                // A slug is an ID the person picks by: one that carries a known secret is left
-                // out rather than shown.
-                models: models
-                    .into_iter()
-                    .filter(|model| redactor.redact_all(model.slug.as_str()) == model.slug.as_str())
-                    .map(|model| ListedModel {
-                        display_name: redactor.redact_all(&model.display_name),
-                        efforts: model
-                            .efforts
-                            .iter()
-                            .map(|effort| redactor.redact_all(effort))
-                            .collect(),
-                        default_effort: model
-                            .default_effort
-                            .as_deref()
-                            .map(|effort| redactor.redact_all(effort)),
-                        ..model
-                    })
-                    .collect(),
-                config_options: super::transport::redact_options(&config_options, &redactor),
-            }
-        }
+        Ok((models, config_options)) => AgentAvailability::Ready {
+            executable: executable.to_path_buf(),
+            version: version_str,
+            models,
+            config_options,
+        },
         Err(problem) => {
             let classified = if stderr_text.contains(super::wire::AUTH_LINK_MARKER) {
                 Problem::SignedOut {
@@ -1194,8 +1260,13 @@ async fn run_live_probe(
 }
 
 /// Maximum stderr bytes retained from a short-lived ACP probe or logout child (`C-ACP-EDGE-ISOLATION`).
-const PROBE_STDERR_LIMIT: usize = 64 * 1024;
+pub(crate) const PROBE_STDERR_LIMIT: usize = 64 * 1024;
+/// Drain stderr in small chunks so a noisy child cannot add a large transient allocation.
 const PROBE_STDERR_CHUNK: usize = 4 * 1024;
+/// Pinned package downloads and optional native builds may take longer than a probe.
+const PACKAGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Creating the isolated venv is local except when uv needs the selected interpreter.
+const VENV_CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) async fn read_bounded_stderr(stderr: &mut tokio::process::ChildStderr) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
@@ -1252,43 +1323,48 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| format!("Cannot build HTTP client for ACP Registry: {error}."))?;
-    let response = client
+    let mut response = client
         .get(&url)
         .send()
         .await
-        .map_err(|error| format!("Cannot fetch ACP Registry from {url}: {error}."))?;
+        .map_err(|error| format!("Cannot fetch ACP Registry: {}.", error.without_url()))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "ACP Registry returned HTTP {} for {url}.",
-            response.status()
-        ));
+        return Err(format!("ACP Registry returned HTTP {}.", response.status()));
     }
-    let raw: RawRegistryFeed = response
-        .json()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
+        .map_err(|error| format!("Cannot read ACP Registry: {}.", error.without_url()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REGISTRY_FEED_BYTES {
+            return Err("The ACP Registry index is too large.".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw: RawRegistryFeed = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Cannot parse ACP Registry feed: {error}."))?;
     let platform_key = current_platform_key();
-    let mut entries = Vec::new();
-    for item in raw.agents {
-        let Ok(id) = item.id.parse::<AgentId>() else {
-            continue;
-        };
-        if let Some(spec) = resolve_registry_spec(&id, &item, platform_key) {
-            entries.push(RegistryEntry {
+    Ok(raw
+        .agents
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.id.parse::<AgentId>().ok()?;
+            let spec = resolve_registry_spec(&id, &item, platform_key)?;
+            Some(RegistryEntry {
                 id,
                 name: item.name,
                 version: item.version,
                 description: item.description.unwrap_or_default(),
                 spec,
-            });
-        }
-    }
-    Ok(entries)
+            })
+        })
+        .collect())
 }
 
 /// Install a pinned ACP Registry entry into `$STATE/chat/runtimes/<agent>/<exact-version>/`
 /// after explicit full-spec consent. Checks MSIX constraints, verifies SHA-256, rejects
-/// symlinks/reparse points/zip-slip, and defaults to `--ignore-scripts` / `--only-binary=:all:`.
+/// links that escape the installation (apart from a venv's native interpreter), and defaults to `--ignore-scripts` / `--only-binary=:all:`.
 pub async fn install_registry_agent(
     state: Option<&Path>,
     repo: Option<&Path>,
@@ -1334,13 +1410,12 @@ pub async fn install_registry_agent(
                     .into(),
             );
         }
-        DistributionKind::Npx => install_pinned_npm(&spec, &target_dir).await?,
-        DistributionKind::Uvx => install_pinned_uv(&spec, &target_dir).await?,
+        DistributionKind::Npx => install_pinned_npm(&spec, &target_dir, repo).await?,
+        DistributionKind::Uvx => install_pinned_uv(&spec, &target_dir, repo).await?,
     };
 
-    // Verify no symlink/reparse point escape and that final executable stays within target_dir.
-    verify_tree_no_links(&target_dir)?;
     let canonical_target = platform::canonicalize(&target_dir).map_err(|e| e.to_string())?;
+    verify_runtime_tree(&canonical_target, spec.distribution_kind)?;
     let canonical_entry = platform::canonicalize(&entrypoint).map_err(|e| e.to_string())?;
     if !platform::is_within(&canonical_entry, &canonical_target) {
         return Err(
@@ -1417,9 +1492,10 @@ async fn install_pinned_binary(
 async fn install_pinned_npm(
     spec: &RegistryInstallSpec,
     target_dir: &Path,
+    repo: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let empty_cwd = platform::private_tempdir_in("acp-npm-", &platform::temporary_directory())
-        .map_err(|e| e.to_string())?;
+    let empty_cwd =
+        crate::workspace::isolated_probe("acp-npm-", repo).map_err(|e| e.to_string())?;
     let mut args = vec![
         OsString::from("install"),
         OsString::from("--prefix"),
@@ -1439,17 +1515,17 @@ async fn install_pinned_npm(
         program: OsString::from("npm"),
         args,
         cwd: empty_cwd.path().to_path_buf(),
-        env: platform::environment::for_command(),
-        timeout: Duration::from_secs(120),
+        env: platform::environment::installer_env(),
+        timeout: PACKAGE_INSTALL_TIMEOUT,
     };
     let output = process::run(command, CancellationToken::new())
         .await
         .map_err(|error| format!("Pinned npm install failed: {error}."))?;
     if !output.status.success() {
-        return Err(format!(
-            "Pinned npm install failed: {}",
-            platform::output_text(&output.stderr).trim()
-        ));
+        return Err(
+            "Pinned npm install failed; check the package, version, and native npm settings."
+                .into(),
+        );
     }
     let bin_dir = target_dir.join("node_modules").join(".bin");
     if let Ok(resolved) =
@@ -1479,29 +1555,32 @@ async fn install_pinned_npm(
 async fn install_pinned_uv(
     spec: &RegistryInstallSpec,
     target_dir: &Path,
+    repo: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let empty_cwd = platform::private_tempdir_in("acp-uv-", &platform::temporary_directory())
-        .map_err(|e| e.to_string())?;
+    let empty_cwd = crate::workspace::isolated_probe("acp-uv-", repo).map_err(|e| e.to_string())?;
     let venv_dir = target_dir.join("venv");
     let create = process::Command {
         program: OsString::from("uv"),
-        args: vec![OsString::from("venv"), venv_dir.as_os_str().to_owned()],
+        args: vec![
+            OsString::from("--no-config"),
+            OsString::from("venv"),
+            venv_dir.as_os_str().to_owned(),
+        ],
         cwd: empty_cwd.path().to_path_buf(),
-        env: platform::environment::for_command(),
-        timeout: Duration::from_secs(60),
+        env: platform::environment::installer_env(),
+        timeout: VENV_CREATE_TIMEOUT,
     };
     let created = process::run(create, CancellationToken::new())
         .await
         .map_err(|error| format!("Cannot create pinned uv venv: {error}."))?;
     if !created.status.success() {
-        return Err(format!(
-            "uv venv failed: {}",
-            platform::output_text(&created.stderr).trim()
-        ));
+        return Err("Cannot create pinned uv venv; check the native uv installation.".into());
     }
     let mut args = vec![
+        OsString::from("--no-config"),
         OsString::from("pip"),
         OsString::from("install"),
+        OsString::from("--link-mode=copy"),
         OsString::from("--python"),
         venv_dir.as_os_str().to_owned(),
     ];
@@ -1516,17 +1595,17 @@ async fn install_pinned_uv(
         program: OsString::from("uv"),
         args,
         cwd: empty_cwd.path().to_path_buf(),
-        env: platform::environment::for_command(),
-        timeout: Duration::from_secs(120),
+        env: platform::environment::installer_env(),
+        timeout: PACKAGE_INSTALL_TIMEOUT,
     };
     let installed = process::run(install, CancellationToken::new())
         .await
         .map_err(|error| format!("Pinned uv install failed: {error}."))?;
     if !installed.status.success() {
-        return Err(format!(
-            "Pinned uv install failed: {}",
-            platform::output_text(&installed.stderr).trim()
-        ));
+        return Err(
+            "Pinned uv install failed; check the package, version, and native uv installation."
+                .into(),
+        );
     }
     let bin_dir = platform::venv_bin_dir(&venv_dir);
     platform::program::resolve(&bin_dir.join(spec.registry_id.as_str()), &bin_dir).map_err(|_| {
@@ -1534,20 +1613,40 @@ async fn install_pinned_uv(
     })
 }
 
-/// Reject symlinks and reparse points anywhere inside a pinned runtime directory.
-fn verify_tree_no_links(root: &Path) -> Result<(), String> {
+/// Keep package-manager generated internal entry links, but refuse arbitrary links to
+/// external runtimes. A Python venv's generated interpreter is checked and pinned at launch.
+fn verify_runtime_tree(root: &Path, kind: DistributionKind) -> Result<(), String> {
+    let venv_bin = platform::venv_bin_dir(&root.join("venv"));
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let handle = platform::open_directory(&dir).map_err(|e| e.to_string())?;
+        let handle = platform::open_verified_worktree(&dir).map_err(|e| e.to_string())?;
         for entry in platform::read_dir(&handle).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let child = dir.join(entry.file_name());
             match entry.file_type().map_err(|e| e.to_string())? {
                 platform::FileKind::Directory => stack.push(child),
                 platform::FileKind::File => {}
-                platform::FileKind::Symlink | platform::FileKind::Other => {
+                platform::FileKind::Symlink
+                    if matches!(kind, DistributionKind::Npx | DistributionKind::Uvx) =>
+                {
+                    let target = platform::canonicalize(&child).map_err(|e| e.to_string())?;
+                    let venv_interpreter = matches!(kind, DistributionKind::Uvx)
+                        && platform::paths_equal(&dir, &venv_bin)
+                        && crate::launcher::is_python(&child)
+                        && crate::launcher::is_python(&target)
+                        && platform::open_verified_executable(&target)
+                            .and_then(|mut file| platform::image::native(&mut file))
+                            .unwrap_or(false);
+                    if !platform::is_within(&target, root) && !venv_interpreter {
+                        return Err(format!(
+                            "Refusing a link outside the pinned ACP runtime: {}.",
+                            platform::path_text(&child)
+                        ));
+                    }
+                }
+                _ => {
                     return Err(format!(
-                        "Refusing symlink or special file {} inside pinned ACP runtime.",
+                        "Refusing a link or special file inside the pinned ACP runtime: {}.",
                         platform::path_text(&child)
                     ));
                 }
@@ -1684,12 +1783,21 @@ pub fn compute_launcher_fingerprint(
     spec: &AgentSpec,
     worktree: &Path,
 ) -> Result<LauncherFingerprint, String> {
-    let resolved = trust::resolve_executable(
+    let (declared, resolved) = trust::executable_paths(
         &spec.program,
         Some(worktree),
         spec.reject_worktree_executable,
     )?;
-    LauncherFingerprint::compute(&resolved, &spec.args)
+    let excluded = spec.reject_worktree_executable.then_some(worktree);
+    Ok(crate::launcher::Launcher::open(
+        (declared, resolved),
+        &spec.args,
+        worktree,
+        excluded,
+        &spec.build_env(true),
+        false,
+    )?
+    .fingerprint)
 }
 
 #[cfg(test)]

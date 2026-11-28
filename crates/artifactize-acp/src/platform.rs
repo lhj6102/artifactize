@@ -5,6 +5,8 @@ use std::{
 };
 
 pub mod environment;
+pub(crate) mod image;
+pub(crate) mod launch_source;
 pub mod path_serde;
 pub mod paths;
 pub mod program;
@@ -134,7 +136,9 @@ pub(crate) fn normalize_external_path(text: &str) -> String {
 #[cfg(unix)]
 fn restrict_executable_file(file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(std::fs::Permissions::from_mode(0o700))
+    // Installed binaries are executable only by their owner.
+    const OWNER_RWX: u32 = 0o700;
+    file.set_permissions(std::fs::Permissions::from_mode(OWNER_RWX))
 }
 #[cfg(windows)]
 fn restrict_executable_file(file: &std::fs::File) -> io::Result<()> {

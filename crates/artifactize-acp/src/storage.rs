@@ -1,6 +1,7 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
-    io::{Read, Write},
+    ffi::OsStr,
+    fs::{File, TryLockError},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -28,77 +29,107 @@ impl Tokens {
     }
 }
 
-/// `$STATE/auth` or `$STATE/chat` (canonical) and the repository enclosing it, if any:
-/// private state is never stored inside a git work tree, an artifactize workspace or `--repo`.
-pub(crate) struct Location {
+/// Owner-only state. Reads use the exact directory checked for repository ancestry, never
+/// a second pathname lookup. A missing state directory is an empty read-only snapshot.
+pub(crate) struct Storage {
     pub directory: PathBuf,
-    enclosure: Option<(&'static str, PathBuf)>,
+    checked: CheckedDirectory,
 }
 
-impl Location {
-    pub fn find_in(
-        state: Option<&Path>,
-        repo: Option<&Path>,
-        folder: &str,
-    ) -> Result<Self, String> {
-        Self::at(crate::platform::state_dir(state)?.join(folder), repo)
-    }
+struct CheckedDirectory {
+    ancestors: Vec<File>,
+    directory: Option<File>,
+}
 
-    pub fn at(directory: PathBuf, repo: Option<&Path>) -> Result<Self, String> {
-        let directory =
-            platform::paths::canonical_target(&directory).map_err(|error| error.to_string())?;
-        let mut marked = None;
-        for ancestor in directory.ancestors() {
-            let kind =
-                if platform::entry_exists(&ancestor.join(".git")).map_err(|e| e.to_string())? {
-                    Some("git work tree")
-                } else {
-                    None
-                };
-            if let Some(kind) = kind {
-                marked = Some((kind, ancestor.to_owned()));
-                break;
+impl CheckedDirectory {
+    fn open(path: &Path, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
+        use platform::files::{EntryName, open_entry, split_root};
+        let refusal = |enclosure: &Path| {
+            let storage = match tokens {
+                Tokens::Trust => "Workspace Trust storage",
+                Tokens::Agents => "Agent configuration storage",
+                Tokens::Secrets => "Agent secret storage",
+            };
+            format!(
+                "{storage} {} is inside the repository {}; state must be outside repositories.",
+                platform::path_text(path),
+                platform::path_text(enclosure),
+            )
+        };
+        if let Some(repo) = repo {
+            let repo = platform::canonicalize(repo).map_err(|e| e.to_string())?;
+            let repo = match repo.parent() {
+                Some(parent) if repo.is_file() => parent.to_owned(),
+                _ => repo,
+            };
+            if platform::is_within(path, &repo) {
+                return Err(refusal(&repo));
             }
         }
-        let enclosure = match (marked, repo) {
-            (Some(marked), _) => Some(marked),
-            (None, Some(repo)) => {
-                let repo = platform::canonicalize(repo).map_err(|e| e.to_string())?;
-                let repo = match repo.parent() {
-                    Some(parent) if repo.is_file() => parent.to_owned(),
-                    _ => repo,
-                };
-                platform::is_within(&directory, &repo).then_some(("reviewed repository", repo))
+        let (root, names) = split_root(path).ok_or("Invalid ACP state directory.")?;
+        let mut prefix = root.to_owned();
+        let mut directory = platform::open_verified_worktree(root).map_err(|e| e.to_string())?;
+        let mut ancestors = Vec::new();
+        for name in names {
+            check_marker(&directory).map_err(|error| {
+                error.map_or_else(|| refusal(&prefix), |error| error.to_string())
+            })?;
+            let entry = EntryName::new(name).ok_or("Invalid ACP state directory component.")?;
+            match open_entry(&directory, &entry) {
+                Ok(child) if child.metadata().map_err(|e| e.to_string())?.is_dir() => {
+                    ancestors.push(directory);
+                    directory = child;
+                    prefix.push(name);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestors.push(directory);
+                    return Ok(Self {
+                        ancestors,
+                        directory: None,
+                    });
+                }
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => return Err("ACP state must be a directory.".into()),
             }
-            (None, None) => None,
-        };
+        }
+        check_marker(&directory)
+            .map_err(|error| error.map_or_else(|| refusal(&prefix), |error| error.to_string()))?;
+        if !platform::is_owner_only(&directory).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "ACP state directory must be {}.",
+                platform::PRIVATE_DIRECTORY
+            ));
+        }
         Ok(Self {
-            directory,
-            enclosure,
+            ancestors,
+            directory: Some(directory),
         })
     }
 
-    /// Why private state may not be stored here, if it may not.
-    pub fn refusal(&self, tokens: Tokens) -> Option<String> {
-        let (kind, path) = self.enclosure.as_ref()?;
-        let storage = match tokens {
-            Tokens::Trust => "Workspace Trust storage",
-            Tokens::Agents => "Agent configuration storage",
-            Tokens::Secrets => "Agent secret storage",
-        };
-        Some(format!(
-            "{storage} {} is inside the {kind} {}; state must be outside repositories.",
-            crate::platform::path_text(&self.directory),
-            crate::platform::path_text(path),
-        ))
+    /// Detect an enclosing checkout created after the initial open, without reopening any
+    /// ancestor paths. An unrelated replacement tree cannot supply bytes to a reader.
+    fn recheck_markers(&self) -> Result<(), String> {
+        self.ancestors
+            .iter()
+            .chain(&self.directory)
+            .try_for_each(|dir| {
+                check_marker(dir).map_err(|error| {
+                    error.map_or_else(
+                        || "ACP state moved inside a repository.".into(),
+                        |error| error.to_string(),
+                    )
+                })
+            })
     }
 }
 
-/// An owner-only directory under `$STATE/auth/` or `$STATE/chat/` of 0600, single-link,
-/// no-follow files, replaced atomically. On Windows, owner-only means a protected DACL for the
-/// current user.
-pub(crate) struct Storage {
-    pub directory: PathBuf,
+/// A discovered repository is distinct from an uncheckable directory.
+fn check_marker(dir: &File) -> Result<(), Option<io::Error>> {
+    match platform::entry_kind(dir, OsStr::new(".git")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(None),
+        Err(error) => Err(Some(error)),
+    }
 }
 
 impl Storage {
@@ -120,34 +151,39 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let location = Location::find_in(state, repo, tokens.folder())?;
-        if let Some(refusal) = location.refusal(tokens) {
-            return Err(refusal);
-        }
-        let directory = location.directory;
-        if create {
+        let directory = platform::state_dir(state)?.join(tokens.folder());
+        let directory = platform::paths::canonical_target(&directory).map_err(|e| e.to_string())?;
+        let checked = CheckedDirectory::open(&directory, repo, tokens)?;
+        let checked = if create && checked.directory.is_none() {
             platform::create_private_dir_all(&directory).map_err(|e| e.to_string())?;
-        }
-        let private = match platform::is_private_dir(&directory) {
-            Ok(private) => private,
-            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self { directory });
+            let checked = CheckedDirectory::open(&directory, repo, tokens)?;
+            if checked.directory.is_none() {
+                return Err("ACP state directory disappeared while creating it.".into());
             }
-            Err(error) => return Err(error.to_string()),
+            checked
+        } else {
+            checked
         };
-        // This is an application-owned directory, not the user's state root.
-        if !private {
-            return Err(format!(
-                "Auth directory must be {}.",
-                platform::PRIVATE_DIRECTORY
-            ));
+        Ok(Self { directory, checked })
+    }
+
+    fn check_path(&self) -> Result<(), String> {
+        self.checked.recheck_markers()?;
+        let directory = self
+            .checked
+            .directory
+            .as_ref()
+            .ok_or("ACP state directory is missing.")?;
+        if !platform::same_directory(directory, &self.directory).map_err(|e| e.to_string())? {
+            return Err("ACP state directory moved while in use.".into());
         }
-        Ok(Self { directory })
+        Ok(())
     }
 
     /// Hold `<name>.lock` until the returned file drops, serializing credential
     /// refreshes across processes.
     pub async fn lock(&self, name: &str) -> Result<File, String> {
+        self.check_path()?;
         let file = platform::open_no_follow(
             platform::private_options()
                 .read(true)
@@ -158,6 +194,7 @@ impl Storage {
         )
         .map_err(|e| e.to_string())?;
         check_private_file(&file)?;
+        self.check_path()?;
         loop {
             match platform::paths::try_lock(&file) {
                 Ok(()) => return Ok(file),
@@ -170,12 +207,14 @@ impl Storage {
     }
 
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
-        let file = match platform::open_no_follow(
-            OpenOptions::new().read(true),
-            &self.directory.join(name),
-        ) {
+        let Some(directory) = &self.checked.directory else {
+            return Ok(None);
+        };
+        let entry =
+            platform::files::EntryName::new(OsStr::new(name)).expect("fixed ACP state filename");
+        let file = match platform::files::open_entry(directory, &entry) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
         check_private_file(&file)?;
@@ -187,12 +226,14 @@ impl Storage {
         if data.len() > MAX_CREDENTIAL_BYTES {
             return Err("Credential file is too large.".into());
         }
+        self.check_path()?;
         serde_json::from_slice(&data)
             .map(Some)
             .map_err(|_| format!("Invalid credential file {name}; sign in again."))
     }
 
     pub fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
+        self.check_path()?;
         let mut file =
             tempfile::NamedTempFile::new_in(&self.directory).map_err(|e| e.to_string())?;
         platform::restrict_file(file.as_file()).map_err(|e| e.to_string())?;
@@ -200,6 +241,7 @@ impl Storage {
             .map_err(|_| "Cannot encode credentials.".to_owned())?;
         file.flush().map_err(|e| e.to_string())?;
         file.as_file().sync_all().map_err(|e| e.to_string())?;
+        self.check_path()?;
         platform::paths::replace_open_file(file, &self.directory.join(name))
             .map_err(|error| error.to_string())?;
         self.sync()
@@ -219,3 +261,6 @@ fn check_private_file(file: &File) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

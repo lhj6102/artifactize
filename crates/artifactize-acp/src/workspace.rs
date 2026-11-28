@@ -29,7 +29,7 @@ fn git(path: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let args = [OsStr::new("-C"), path.as_os_str()]
         .into_iter()
         .chain(args.iter().map(OsStr::new));
-    crate::platform::program::tool_output("git", args)
+    crate::platform::program::git_output(args, path)
 }
 
 fn git_path(path: &Path, arg: &str) -> Option<PathBuf> {
@@ -75,7 +75,7 @@ pub fn worktrees(common_dir: &Path) -> Vec<Worktree> {
     let args = [OsStr::new("--git-dir"), common_dir.as_os_str()]
         .into_iter()
         .chain(["worktree", "list", "--porcelain", "-z"].map(OsStr::new));
-    crate::platform::program::tool_output("git", args)
+    crate::platform::program::git_output(args, common_dir)
         .map(|output| parse_worktrees(&output))
         .unwrap_or_default()
         .into_iter()

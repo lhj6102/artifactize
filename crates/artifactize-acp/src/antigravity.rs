@@ -146,6 +146,8 @@ pub async fn login_with(
 ) -> Result<(), String> {
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     let spec = antigravity_spec();
+    let inventory = crate::catalog::inventory(None);
+    let redactor = inventory.stream_with(spec.known_secrets());
     let executable = crate::trust::resolve_executable(&spec.program, None, false)?;
     // Verify minimum CLI version in its own isolated empty private tempdir before interactive login.
     let version_dir = crate::workspace::isolated_probe("artifactize-acp-version-", None)
@@ -209,6 +211,13 @@ pub async fn login_with(
             }
         };
         if let Some(url) = url {
+            if redactor.redact_all(url.as_str()) != url.as_str()
+                || url
+                    .query_pairs()
+                    .any(|(_, value)| redactor.redact_all(&value) != value)
+            {
+                return Err("Antigravity sent a sign-in URL containing managed credentials.");
+            }
             show(&Prompt { url });
             let paste = async {
                 let pasted = pasted
