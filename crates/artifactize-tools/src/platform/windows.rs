@@ -3,7 +3,6 @@
 use std::{
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
     ptr,
 };
 

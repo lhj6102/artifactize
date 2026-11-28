@@ -2,6 +2,7 @@
 //! lock directory below the temporary root.
 
 use crate::platform;
+use artifactize_foundation::platform::private::is_owner_only;
 use std::{
     fs::{self, File},
     io,
@@ -100,7 +101,7 @@ pub(crate) async fn connect(address: &Path) -> io::Result<Stream> {
         .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL)
         .custom_flags(FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT)
         .open(address)?;
-    if !super::is_owner_only(&file)? {
+    if !is_owner_only(&file)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // SAFETY: the overlapped pipe handle is transferred exactly once to Tokio.
