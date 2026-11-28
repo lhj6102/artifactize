@@ -26,10 +26,10 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 - **PRV-TOOLS-INJECTED**: the turn driver runs only the tools its caller supplies. Which tools exist, who may run them and what they may touch is the caller's policy.
 - **PRV-CREDENTIAL-USE**: a managed credential is sent only to the provider endpoint it belongs to.
 - **PRV-WITHHELD**: a managed credential leaves `provider` only in a request to the endpoint it belongs to, or when a caller asks for that credential by name. The turn driver never places one in a tool's arguments.
-- **PRV-SCRUB**: scrubbing a text removes every managed secret value from it, including a value replaced while the text was being produced.
+- **PRV-SCRUB**: scrubbing a text removes every managed secret value from it, including a value replaced while the text was being produced. A value shorter than 8 characters cannot be told apart from ordinary text and is not treated as a secret.
 
 ## Review invariants
 
 - **FND-ADMISSION**: `foundation` holds only operating-system primitives that both stacks use: resolving and spawning a verified executable, the isolation probe, private files and directories, and path normalization. A primitive only one stack uses lives in that stack.
-- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file can put a different file in its place.
+- **FND-SPAWN-IDENTITY**: between verifying an executable and spawning it, neither another operating-system user nor a change to the verified file's content can put a different file in its place. A process of the same user that replaces the path is outside this guarantee.
 - **PRV-NO-LEAK**: no code path writes a managed secret to a log, an error, a diagnostic, a transcript or an event.
