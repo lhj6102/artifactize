@@ -13,9 +13,20 @@ fn state_read_cannot_switch_to_a_replacement_directory() {
             .unwrap();
     }
     let storage = Storage::inspect(State::Path(Some(&checked)), None, Tokens::Agents).unwrap();
-    std::fs::rename(&checked, &displaced).unwrap();
-    std::fs::rename(&replacement, &checked).unwrap();
-    // The declared pathname no longer denotes the validated directory. Never return the
-    // replacement JSON, even though its files independently pass the owner-only checks.
-    assert!(storage.read::<String>("agents.json").is_err());
+    if std::fs::rename(&checked, &displaced).is_ok() {
+        std::fs::rename(&replacement, &checked).unwrap();
+        // The pathname changed. Never return the replacement JSON even though it is
+        // independently owner-only.
+        assert!(storage.read::<String>("agents.json").is_err());
+    } else {
+        // Windows can deny the rename while the validated directory or its children are
+        // open. The current read must still return only the original; after releasing the
+        // handles, the same rename must succeed (the fixture itself is not unrenamable).
+        assert_eq!(
+            storage.read::<String>("agents.json").unwrap().as_deref(),
+            Some("original")
+        );
+        drop(storage);
+        std::fs::rename(&checked, &displaced).unwrap();
+    }
 }
