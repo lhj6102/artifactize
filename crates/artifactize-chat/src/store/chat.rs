@@ -49,15 +49,6 @@ impl Owner {
     }
 }
 
-/// Multi-table SQLite watermark across `(chat_sessions, chat_active_turns, chat_pending_permissions)`
-/// tracked alongside JSONL size in Desktop `watch.rs` so secondary windows converge via `chat_open`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatWatermark {
-    pub session_updated_at: Option<String>,
-    pub active_turn_hash: Option<String>,
-    pub permissions_digest: String,
-}
-
 /// Input to insert a new `PENDING` permission row in one `IMMEDIATE` transaction.
 pub(crate) struct NewPermission {
     pub session_id: SessionId,
@@ -213,64 +204,6 @@ pub(crate) async fn list_permissions(
     Ok(read(state, move |db| query_permissions(db, &id))
         .await?
         .unwrap_or_default())
-}
-
-/// Compute a lightweight SQLite watermark across `(chat_sessions, chat_active_turns,
-/// chat_pending_permissions)` for `watch.rs`, hashing raw row JSON so internal ACP bindings and
-/// turn ownership tokens never cross the public Chat API (`C-ACP-EDGE-ISOLATION`).
-pub(crate) async fn watermark(
-    state: &Path,
-    id: &SessionId,
-) -> Result<Option<ChatWatermark>, String> {
-    use sha2::{Digest, Sha256};
-
-    fn hash_text(text: &str) -> String {
-        Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-
-    let id = id.clone();
-    read(state, move |db| {
-        let session_updated_at: Option<String> = db
-            .query_row(
-                "SELECT updated_at || '|' || data FROM chat_sessions WHERE id=?1",
-                [&id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|raw| hash_text(&raw));
-        let active_turn_hash: Option<String> = db
-            .query_row(
-                "SELECT data FROM chat_active_turns WHERE session_id=?1",
-                [&id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|raw| hash_text(&raw));
-        let mut stmt = db.prepare(
-            "SELECT permission_id, status, COALESCE(selected_option_id,'') \
-             FROM chat_pending_permissions WHERE session_id=?1 ORDER BY created_at, permission_id",
-        )?;
-        let perms = stmt
-            .query_map([&id], |row| {
-                Ok(format!(
-                    "{}:{}:{}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-            .join(",");
-        Ok(ChatWatermark {
-            session_updated_at,
-            active_turn_hash,
-            permissions_digest: perms,
-        })
-    })
-    .await
 }
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<String>, bool)> {

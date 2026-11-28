@@ -1,20 +1,21 @@
-//! Workspace-bound conversations and their independently owned state.
-pub mod acp;
+//! Workspace-bound conversations and their independently owned state. The daemon is the only
+//! entry point: clients reach it through `artifactize-chat-client`.
+mod acp;
 mod acp_state;
 mod agent;
-pub mod branches;
-pub mod chat;
+mod branches;
+mod chat;
 mod children;
 pub mod daemon;
 mod llm;
 mod plugins;
 mod store;
 mod task;
-pub mod types;
+mod types;
 mod workspace;
 
 pub(crate) use artifactize_acp::platform;
-pub use artifactize_acp::workspace as repository;
+pub(crate) use artifactize_acp::workspace as repository;
 pub(crate) use artifactize_foundation::platform::process;
 pub(crate) use artifactize_provider::names as config;
 mod broker {

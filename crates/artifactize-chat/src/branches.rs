@@ -1,5 +1,5 @@
 //! Chat workspace and project identities (independent of any Verify history).
-use crate::repository::{self, Identity};
+use crate::repository::Identity;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -38,23 +38,6 @@ impl Place {
         }
     }
 
-    /// Refuse a stale path rather than scanning or editing a different branch.
-    pub async fn checked_workspace(&self, workspace: PathBuf) -> Result<PathBuf, String> {
-        let place = self.clone();
-        crate::task::blocking(move || {
-            if !artifactize_chat_client::platform::is_directory(&workspace) {
-                return Err("This worktree no longer exists.".into());
-            }
-            let path =
-                crate::platform::canonicalize(&workspace).map_err(|error| error.to_string())?;
-            if Self::for_checkout(&path, &repository::identify(&path)) != place {
-                return Err("This branch is no longer checked out in the worktree.".into());
-            }
-            Ok(path)
-        })
-        .await?
-    }
-
     /// The project the branch belongs to: every branch of a Git repository shares one.
     pub fn project(&self) -> Project {
         match self {
@@ -70,14 +53,6 @@ impl Place {
 pub enum Project {
     Git(#[serde(with = "crate::platform::path_serde")] PathBuf),
     Folder(#[serde(with = "crate::platform::path_serde")] PathBuf),
-}
-
-impl Project {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::Git(path) | Self::Folder(path) => path,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

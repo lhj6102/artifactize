@@ -3,7 +3,7 @@
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, str::FromStr, time::Duration};
+use std::{fmt, str::FromStr};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 /// RFC 3339 uses a four-digit year. Keep UTC years within that width so normalized
@@ -25,15 +25,6 @@ impl Timestamp {
         time.checked_to_offset(UtcOffset::UTC)
             .filter(|time| (0..=MAX_SORTABLE_YEAR).contains(&time.year()))
             .map(Self)
-    }
-
-    pub fn time(self) -> OffsetDateTime {
-        self.0
-    }
-
-    /// How long after `earlier` this is; zero when it is not later.
-    pub fn since(self, earlier: Self) -> Duration {
-        (self.0 - earlier.0).try_into().unwrap_or_default()
     }
 }
 

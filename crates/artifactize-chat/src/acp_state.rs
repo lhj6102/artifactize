@@ -17,17 +17,6 @@ pub enum PermissionStatus {
 }
 
 impl PermissionStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Selected => "SELECTED",
-            Self::Delivering => "DELIVERING",
-            Self::Delivered => "DELIVERED",
-            Self::Cancelled => "CANCELLED",
-            Self::Expired => "EXPIRED",
-        }
-    }
-
     pub fn from_db(value: &str) -> Result<Self, String> {
         match value {
             "PENDING" => Ok(Self::Pending),
