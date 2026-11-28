@@ -1,6 +1,6 @@
 <script lang="ts">
   // Target & Config Picker (J-CHAT-MODEL, D-CHAT-7): groups ready ACP Chat agents (with live
-  // configOptions: model, mode with bypass warning, thought_level) above direct HTTP API
+  // config options whose choices carry approval warnings) above direct HTTP API
   // providers, ending with Manage chat agents and Connect provider.
   import type { Attachment } from "svelte/attachments";
   import { getAppState } from "../shell/app.svelte";
@@ -217,7 +217,7 @@
                         <button
                           class="item choice-chip"
                           class:bypass={choice.bypassWarning}
-                          title={choice.bypassWarning ? "This agent mode may change automatic approvals" : undefined}
+                          title={choice.bypassWarning ? "This agent option may change automatic approvals" : undefined}
                           role="menuitemradio"
                           aria-checked={selected && current === choice.value}
                           disabled={c.choosing.has(session.id)}

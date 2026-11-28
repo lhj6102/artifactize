@@ -106,9 +106,21 @@ pub struct ConfigChoice {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Warn that an agent-native mode may change approvals; ACP cannot attest its behavior.
+    /// Warn that changing an agent-provided option may affect approvals; ACP cannot attest its behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_warning: bool,
+}
+
+impl ConfigChoice {
+    pub(crate) fn from_agent(value: String, name: String, description: Option<String>) -> Self {
+        Self {
+            value,
+            name,
+            description,
+            // Agent-reported categories, IDs, and labels say nothing about approval behavior.
+            bypass_warning: true,
+        }
+    }
 }
 
 /// One select `configOption` advertised by an ACP agent.
@@ -280,6 +292,12 @@ impl Problem {
         } else {
             None
         }
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Failure::from(self.clone()), formatter)
     }
 }
 

@@ -234,7 +234,7 @@ function backend() {
                 name: "Model",
                 category: "model",
                 currentValue: "gemini-demo",
-                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false }],
+                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: true }],
               },
             ],
           } satisfies ChatAgentAvailability;
@@ -397,7 +397,9 @@ it("probes Antigravity ACP agent after sign-in on reopening the Chat target menu
 
   await fireEvent.click(trigger);
   const reopened = screen.getByRole("menu", { name: "Chat agents and models" });
-  const agent = await within(reopened).findByRole("menuitemradio", { name: "Antigravity" });
+  const model = await within(reopened).findByRole("menuitemradio", { name: /Gemini Demo/ });
+  expect(model.getAttribute("title")).toBe("This agent option may change automatic approvals");
+  const agent = within(reopened).getByRole("menuitemradio", { name: "Antigravity" });
   await fireEvent.click(agent);
   expect(calls.find(({ cmd }) => cmd === "chat_set_target")?.args).toEqual({
     id: session.id,

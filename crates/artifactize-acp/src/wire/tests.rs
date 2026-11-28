@@ -137,7 +137,7 @@ fn acp_v1_schema_contract_validates_outbound_and_inbound_frames() {
 }
 
 #[test]
-fn every_legacy_mode_warns_without_claiming_that_models_are_modes() {
+fn every_legacy_choice_warns_without_reclassifying_models_as_modes() {
     let raw: RawSession = serde_json::from_value(json!({
         "sessionId": "s-legacy",
         "models": {
@@ -163,29 +163,47 @@ fn every_legacy_mode_warns_without_claiming_that_models_are_modes() {
         .unwrap();
     assert_eq!(mode.choices.len(), 2);
     assert!(mode.choices.iter().all(|choice| choice.bypass_warning));
-    assert!(!session.config_options[0].choices[0].bypass_warning);
+    let model = session
+        .config_options
+        .iter()
+        .find(|opt| opt.category == ConfigCategory::Model)
+        .unwrap();
+    assert_eq!(model.choices.len(), 1);
+    assert!(model.choices[0].bypass_warning);
 }
 
 #[test]
-fn grouped_mode_choices_warn_regardless_of_their_ids_and_names() {
-    let raw: RawSession = serde_json::from_value(json!({
-        "sessionId": "s-modern",
-        "configOptions": [{
+fn grouped_config_choices_warn_regardless_of_agent_metadata() {
+    for (reported, expected) in [
+        (Some("mode"), ConfigCategory::Mode),
+        (Some("model"), ConfigCategory::Model),
+        (Some("thought_level"), ConfigCategory::ThoughtLevel),
+        (Some("other"), ConfigCategory::Other),
+        (None, ConfigCategory::Other),
+    ] {
+        let mut option = json!({
             "type": "select",
-            "id": "agent-permissions",
-            "category": "mode",
+            "id": "agent-defaults",
             "currentValue": "standard",
             "options": [
                 { "value": "standard", "name": "Standard" },
                 { "options": [{ "value": "review", "name": "Review changes" }] }
             ]
-        }]
-    }))
-    .unwrap();
-    let session = normalize_session(raw);
-    let choices = &session.config_options[0].choices;
-    assert_eq!(choices.len(), 2);
-    assert!(choices.iter().all(|choice| choice.bypass_warning));
+        });
+        if let Some(category) = reported {
+            option["category"] = json!(category);
+        }
+        let raw: RawSession = serde_json::from_value(json!({
+            "sessionId": "s-modern",
+            "configOptions": [option]
+        }))
+        .unwrap();
+        let session = normalize_session(raw);
+        let option = &session.config_options[0];
+        assert_eq!(option.category, expected);
+        assert_eq!(option.choices.len(), 2);
+        assert!(option.choices.iter().all(|choice| choice.bypass_warning));
+    }
 }
 
 #[test]

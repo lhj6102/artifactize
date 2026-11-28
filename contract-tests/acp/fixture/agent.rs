@@ -64,16 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{
                             "code": -32001, "message": format!("fixture RPC error: {secret} {left}\u{0}{right} {}", "x".repeat(count)),
-                            "data": {"nested": secret},
+                            "data": {"opaque-rpc-data": {"nested": secret}},
                         }})
                     );
                     std::io::stdout().flush()?;
                     continue;
                 }
-                let native_tool = if std::env::var_os("FIXTURE_TOOL").is_some() {
-                    let output = Command::new("acp-contract-tool")
-                        .arg("--native-tool")
-                        .output()?;
+                let native_tool = if let Some(tool) = std::env::var_os("FIXTURE_TOOL") {
+                    let output = Command::new(tool).arg("--native-tool").output()?;
                     output
                         .status
                         .success()
@@ -94,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => "unset or unknown",
                         },
                         "nativeToolCwd": native_tool,
-                        "absolutePath": std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).all(|entry| entry.is_absolute())),
+                        "path": std::env::var("PATH").ok(),
                     }),
                 )?;
                 let update = |update| {

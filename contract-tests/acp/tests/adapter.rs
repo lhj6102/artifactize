@@ -24,6 +24,8 @@ const SECRET: &str = "explicit-contract-secret-880fd";
 const DECOY_SECRET: &str = "decoy-contract-secret-00469";
 // A valid ACP frame with display fields large enough to exercise output clipping.
 const WIDE_FIELD_BYTES: usize = 2 * 1024 * 1024;
+// Room for both clipped tool outputs and metadata, but smaller than either raw output.
+const MAX_STORED_BYTES: u64 = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(30);
 const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
@@ -83,12 +85,45 @@ impl Fixture {
                         .into_string()
                         .unwrap(),
                 ),
-                ("FIXTURE_TOOL".into(), "1".into()),
+                ("FIXTURE_TOOL".into(), executable_name("acp-contract-tool")),
                 ("LAUNCH_CONFIG".into(), "from-user-state".into()),
             ]),
             secret_env_keys: vec![],
             registry: None,
             entrypoint_sha256: None,
+        }
+    }
+
+    fn assert_workspace_spawn(&self, expected_turns: usize) {
+        let entries = observations(&self.observations);
+        let prompts: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["operation"] == "prompt")
+            .collect();
+        assert_eq!(
+            prompts.len(),
+            expected_turns,
+            "ACP-WORKSPACE-SPAWN: observed turns"
+        );
+        let cwd = self.workspace.canonicalize().unwrap();
+        for launched in prompts {
+            assert_eq!(
+                canonical_json_path(&launched["cwd"]),
+                cwd,
+                "ACP-WORKSPACE-SPAWN: agent cwd"
+            );
+            assert_eq!(
+                canonical_json_path(&launched["detail"]["nativeToolCwd"]),
+                cwd,
+                "ACP-WORKSPACE-SPAWN: native tool on PATH inherited workspace cwd"
+            );
+            let path = launched["detail"]["path"]
+                .as_str()
+                .expect("agent PATH observation");
+            assert!(
+                std::env::split_paths(std::ffi::OsStr::new(path)).all(|entry| entry.is_absolute()),
+                "ACP-WORKSPACE-SPAWN: agent PATH contains a relative entry: {path}"
+            );
         }
     }
 
@@ -299,36 +334,26 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
         );
         let saved = fixture.root.path().join("consumer-output");
         std::fs::write(&saved, format!("{text}\n{}", records.join("\n"))).unwrap();
+        assert!(
+            std::fs::metadata(&saved).unwrap().len() <= MAX_STORED_BYTES,
+            "ACP-REDACTED: persisted typed output is bounded"
+        );
         let stored = std::fs::read_to_string(saved).unwrap();
         assert!(
             stored.contains("tool detail") && !stored.contains(SECRET),
             "ACP-REDACTED: a consumer can persist the typed output as delivered"
         );
-        // If the adapter writes diagnostics or other results under its own state root, those
-        // files are another observable output. The authored credential file is input, not output.
-        assert_scrubbed_state(&fixture.state, &fixture.state.join("chat/secrets.json"));
-        let prompts = observations(&fixture.observations);
-        let launched = prompts
-            .iter()
-            .find(|entry| entry["operation"] == "prompt")
-            .unwrap();
-        let cwd = std::fs::canonicalize(&fixture.workspace).unwrap();
-        assert_eq!(
-            canonical_json_path(&launched["cwd"]),
-            cwd,
-            "ACP-WORKSPACE-SPAWN"
-        );
-        assert_eq!(
-            canonical_json_path(&launched["detail"]["nativeToolCwd"]),
-            cwd,
-            "ACP-WORKSPACE-SPAWN: native tool on PATH inherited workspace cwd"
-        );
-        assert_eq!(
-            launched["detail"]["absolutePath"], true,
-            "ACP-WORKSPACE-SPAWN"
-        );
         drop(connection);
         process.terminate().await;
+        // Diagnostics or other results under the adapter's state root are observable too.
+        // The authored credential file is input, not output.
+        let mut remaining = MAX_STORED_BYTES;
+        assert_scrubbed_state(
+            &fixture.state,
+            &fixture.state.join("chat/secrets.json"),
+            &mut remaining,
+        );
+        fixture.assert_workspace_spawn(1);
     })
     .await
     .unwrap();
@@ -515,21 +540,31 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             .start_prompt(&sid, &format!("fail {WIDE_FIELD_BYTES}"))
             .await
             .unwrap();
-        let error = format!(
-            "{:?}",
-            connection
-                .next_prompt_frame(prompt, &sid)
-                .await
-                .unwrap_err()
-        );
+        let error = connection
+            .next_prompt_frame(prompt, &sid)
+            .await
+            .unwrap_err();
         assert!(
-            error.contains("fixture RPC error:") && !error.contains(SECRET),
-            "ACP-REDACTED: RPC error"
+            matches!(error, Problem::Failed(_)),
+            "ACP-TYPED-EDGE: RPC error"
         );
-        assert!(
-            error.len() < WIDE_FIELD_BYTES,
-            "ACP-REDACTED: RPC error is bounded"
-        );
+        for (format, rendered) in [
+            ("Display", error.to_string()),
+            ("Debug", format!("{error:?}")),
+        ] {
+            assert!(
+                rendered.contains("fixture RPC error:") && !rendered.contains(SECRET),
+                "ACP-REDACTED: RPC error {format}"
+            );
+            assert!(
+                rendered.len() < WIDE_FIELD_BYTES,
+                "ACP-REDACTED: RPC error {format} is bounded"
+            );
+            assert!(
+                !rendered.contains("jsonrpc") && !rendered.contains("opaque-rpc-data"),
+                "ACP-TYPED-EDGE: RPC error {format} omits the envelope and raw data"
+            );
+        }
         drop(connection);
         let stderr = process.terminate().await;
         assert!(
@@ -738,13 +773,16 @@ async fn trust_requires_fresh_consent_for_a_different_executable_path() {
     .unwrap();
 }
 
-fn assert_scrubbed_state(path: &Path, authored_secret: &Path) {
+fn assert_scrubbed_state(path: &Path, authored_secret: &Path, remaining: &mut u64) {
     for entry in std::fs::read_dir(path).unwrap() {
         let entry = entry.unwrap();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            assert_scrubbed_state(&entry.path(), authored_secret);
+            assert_scrubbed_state(&entry.path(), authored_secret, remaining);
         } else if kind.is_file() && entry.path() != authored_secret {
+            *remaining = remaining
+                .checked_sub(entry.metadata().unwrap().len())
+                .expect("ACP-REDACTED: combined adapter-owned output is bounded");
             let bytes = std::fs::read(entry.path()).unwrap();
             assert!(
                 !bytes
@@ -1269,6 +1307,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             agent_answer(&mut connection, &opened, "show the executed script").await,
             "original pinned code"
         );
+        fixture.assert_workspace_spawn(1);
         std::fs::write(&dependency, "export default 'updated pinned code';").unwrap();
         assert!(
             matches!(
@@ -1308,6 +1347,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             agent_answer(&mut connection, &sid, "show the executed script").await,
             "updated pinned code"
         );
+        fixture.assert_workspace_spawn(2);
         drop(connection);
         child.terminate().await;
     })
@@ -1331,12 +1371,9 @@ async fn an_explicitly_consented_python_agent_completes_a_turn() {
             .await
             .unwrap();
         let sid = session(&mut connection, &fixture.workspace).await;
-        let reply = agent_answer(&mut connection, &sid, "which workspace?").await;
-        assert_eq!(
-            Path::new(&reply).canonicalize().unwrap(),
-            fixture.workspace.canonicalize().unwrap(),
-            "ACP-WORKSPACE-SPAWN: Python's cwd is the workspace, not the script's directory"
-        );
+        let reply = agent_answer(&mut connection, &sid, "complete a turn").await;
+        assert_eq!(reply, "Python fixture reply");
+        fixture.assert_workspace_spawn(1);
         drop(connection);
         process.terminate().await;
     })

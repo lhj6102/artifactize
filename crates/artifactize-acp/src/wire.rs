@@ -2249,7 +2249,7 @@ enum RawChoice {
     Other(serde::de::IgnoredAny),
 }
 
-fn flatten_choices(raw: &[RawChoice], category: ConfigCategory, out: &mut Vec<ConfigChoice>) {
+fn flatten_choices(raw: &[RawChoice], out: &mut Vec<ConfigChoice>) {
     for item in raw {
         match item {
             RawChoice::Value {
@@ -2258,16 +2258,14 @@ fn flatten_choices(raw: &[RawChoice], category: ConfigCategory, out: &mut Vec<Co
                 description,
             } => {
                 if !out.iter().any(|existing| existing.value == *value) {
-                    out.push(ConfigChoice {
-                        value: value.clone(),
-                        name: name.clone(),
-                        description: description.clone(),
-                        // ACP mode labels and IDs say nothing about approval behavior.
-                        bypass_warning: category == ConfigCategory::Mode,
-                    });
+                    out.push(ConfigChoice::from_agent(
+                        value.clone(),
+                        name.clone(),
+                        description.clone(),
+                    ));
                 }
             }
-            RawChoice::Group { options } => flatten_choices(options, category, out),
+            RawChoice::Group { options } => flatten_choices(options, out),
             RawChoice::Other(_) => {}
         }
     }
@@ -2301,7 +2299,7 @@ fn normalize_config_options(raw: Vec<RawConfigOption>) -> Vec<ConfigOption> {
             } => {
                 let category = infer_category(&id, category.as_deref());
                 let mut choices = Vec::new();
-                flatten_choices(&options, category, &mut choices);
+                flatten_choices(&options, &mut choices);
                 Some(ConfigOption {
                     name: name.unwrap_or_else(|| id.clone()),
                     id,
@@ -2337,11 +2335,9 @@ fn normalize_session(raw: RawSession) -> OpenedSession {
             choices: models
                 .available_models
                 .into_iter()
-                .map(|entry| ConfigChoice {
-                    name: entry.name.unwrap_or_else(|| entry.model_id.clone()),
-                    value: entry.model_id,
-                    description: entry.description,
-                    bypass_warning: false,
+                .map(|entry| {
+                    let name = entry.name.unwrap_or_else(|| entry.model_id.clone());
+                    ConfigChoice::from_agent(entry.model_id, name, entry.description)
                 })
                 .collect(),
         });
@@ -2362,12 +2358,7 @@ fn normalize_session(raw: RawSession) -> OpenedSession {
                 .into_iter()
                 .map(|entry| {
                     let name = entry.name.unwrap_or_else(|| entry.id.clone());
-                    ConfigChoice {
-                        value: entry.id,
-                        name,
-                        description: entry.description,
-                        bypass_warning: true,
-                    }
+                    ConfigChoice::from_agent(entry.id, name, entry.description)
                 })
                 .collect(),
         });
