@@ -20,6 +20,7 @@ const OUTPUT_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 4096;
 /// A search match includes only enough context to identify the matching line.
 const MATCH_CHARS: usize = 512;
+/// A workspace command cannot hold a turn open indefinitely.
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(crate) struct Tools<'a> {
@@ -103,14 +104,33 @@ impl<'a> Tools<'a> {
     ) -> Result<String, String> {
         let root = self.root.to_owned();
         let expected = self.checkout.cloned();
-        crate::task::blocking(move || super::verify_checkout(&root, expected.as_ref())).await??;
         if name == "run_command" {
+            let state = self.owner.state().to_owned();
+            crate::task::blocking(move || {
+                crate::workspace::check_state(&state, &root)?;
+                super::verify_checkout(&root, expected.as_ref())
+            })
+            .await??;
             return self.command(parse(arguments)?, cancel).await;
         }
         let name = name.to_owned();
-        let root = self.root.to_owned();
-        crate::task::blocking(move || file_tool(&root, &name, arguments)).await?
+        let cancel = cancel.clone();
+        let owner = self.owner.clone();
+        crate::task::blocking(move || {
+            // Stop/timeout can drop the awaiting future but cannot join an in-progress
+            // filesystem operation. The closure keeps the lease until it has finished.
+            if cancel.is_cancelled() {
+                return Err("Workspace tool stopped.".into());
+            }
+            crate::workspace::check_state(owner.state(), &root)?;
+            super::verify_checkout(&root, expected.as_ref())?;
+            file_tool(&root, &name, arguments)
+        })
+        .await?
     }
+
+    /// Native commands run as the user in the workspace. Their effects are outside the
+    /// daemon's guarantee that only its state lease holder writes Chat state.
     async fn command(
         &self,
         options: Command,
@@ -235,6 +255,7 @@ struct List {
     #[serde(default)]
     path: String,
 }
+
 #[derive(Deserialize)]
 struct Command {
     program: String,
@@ -306,6 +327,7 @@ fn write(root: &Path, path: &Path, text: &str) -> Result<String, String> {
     Ok(format!("Wrote {}.", platform::path_text(path)))
 }
 fn file_tool(root: &Path, name: &str, arguments: Value) -> Result<String, String> {
+    crate::workspace::outside_stores(root)?;
     match name {
         "read" => {
             let ReadFile {

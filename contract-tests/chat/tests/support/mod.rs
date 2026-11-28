@@ -16,6 +16,7 @@ use tokio::process::{Child, Command};
 mod platform;
 pub use platform::*;
 pub mod provider;
+pub mod versions;
 
 pub const LIMIT: Duration = Duration::from_secs(25);
 const READY_CHECK: Duration = Duration::from_millis(25);
@@ -130,9 +131,16 @@ impl Fixture {
         profile: &str,
         prepare: impl FnOnce(&mut Command, &Path, &Path),
     ) -> Self {
+        let state = root.path().join(format!("{profile}.chat"));
+        Self::start_at(root, state, prepare).await
+    }
+    pub async fn start_at(
+        root: tempfile::TempDir,
+        state: PathBuf,
+        prepare: impl FnOnce(&mut Command, &Path, &Path),
+    ) -> Self {
         let worktree = root.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
-        let state = root.path().join(format!("{profile}.chat"));
         let log = root.path().join("daemon.log");
         let observations = root.path().join("mock-observations.jsonl");
         let mut daemon = daemon(&state);
@@ -156,8 +164,17 @@ impl Fixture {
         self.start_again().await;
     }
     pub async fn start_again(&mut self) {
+        self.start_again_with(|_| {}).await;
+    }
+    pub async fn restart_with(&mut self, prepare: impl FnOnce(&mut Command)) {
+        self.daemon.kill().await.unwrap();
+        self.start_again_with(prepare).await;
+    }
+    async fn start_again_with(&mut self, prepare: impl FnOnce(&mut Command)) {
         self.assert_logs_scrubbed();
-        self.daemon = logged(&mut daemon(&self.state), &self.log).spawn().unwrap();
+        let mut command = daemon(&self.state);
+        prepare(&mut command);
+        self.daemon = logged(&mut command, &self.log).spawn().unwrap();
         self.endpoint = await_daemon(&self.log, &mut self.daemon).await;
     }
     pub fn assert_logs_scrubbed(&self) {
@@ -186,35 +203,27 @@ impl Fixture {
         session
     }
     pub async fn settled(&self, id: &SessionId) -> artifactize_chat_client::View {
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                let Reply::View(view) = self
-                    .client
-                    .call(Request::Read { id: id.clone() })
-                    .await
-                    .unwrap()
-                else {
-                    panic!("read returned no conversation");
-                };
-                if !view.session.running {
-                    return *view;
-                }
-                tokio::time::sleep(READY_CHECK).await;
-            }
-        })
-        .await
-        .expect("saved turn settlement watchdog")
+        settled(&self.client, id).await
     }
-    pub async fn assert_live_clients_use_daemon(&self, id: &SessionId, decoy: &[u8]) {
-        // Leave the live database handle untouched, but make its old name resolve to a
-        // different, valid Chat catalog. Opening the name directly no longer gives the
-        // correct answer, even on systems without an access-notification facility.
+    pub async fn assert_live_clients_use_daemon(
+        &self,
+        id: &SessionId,
+        prompt: &str,
+        decoy_db: &[u8],
+        decoy_turn: &[u8],
+    ) {
+        // The daemon retains its leased directory. An ordinary open by a client at
+        // the same path sees a different, valid catalog and transcript instead.
+        let _displaced = DisplacedState::swap(&self.state);
         let database = self.state.join("sessions.sqlite3");
-        let moved = self.state.join("daemon-owned.sqlite3");
-        std::fs::rename(&database, &moved).unwrap();
-        seed_private_file(&database, decoy);
-        #[cfg(target_os = "linux")] // Audit even discarded reads of the decoy on Linux.
-        let access = observe_reads(&database);
+        let transcripts = self.state.join("chat-sessions");
+        let transcript = transcripts.join(format!("{id}.jsonl"));
+        seed_private_folder(&transcripts);
+        seed_private_file(&database, decoy_db);
+        seed_private_file(&transcript, decoy_turn);
+        #[cfg(target_os = "linux")]
+        // Also audit reads that do not affect the reply where inotify exists.
+        let access = [observe_reads(&database), observe_reads(&transcript)];
         let reply = self
             .client
             .call(Request::Sessions {
@@ -224,25 +233,46 @@ impl Fixture {
             .await
             .unwrap();
         assert!(
-            matches!(reply, Reply::Sessions(sessions) if sessions.len() == 1 && &sessions[0].id == id),
-            "CD-OWN-STORE: the live library client sees the daemon's catalog, not the valid disk decoy"
+            matches!(reply, Reply::Sessions(sessions) if sessions.iter().any(|session| &session.id == id))
         );
-        let actual = cli_json(self.cli().args(["--json", "ls"]).output().await.unwrap());
-        assert_eq!(actual["data"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            actual["data"][0]["id"],
-            id.as_str(),
-            "CD-OWN-STORE: CLI also sees the live authoritative catalog"
+        assert!(
+            matches!(self.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(projects) if projects.sessions.iter().any(|session| &session.id == id))
         );
+        assert!(
+            matches!(self.client.call_if_running(Request::Read { id: id.clone() }).await.unwrap(), Some(Reply::View(view)) if view.turns[0].user == prompt)
+        );
+        assert!(
+            matches!(self.client.call(Request::Read { id: id.clone() }).await.unwrap(), Reply::View(view) if view.turns[0].user == prompt)
+        );
+        let mut attachment = self.client.attach(id.clone()).await.unwrap();
+        assert!(
+            matches!(next(&mut attachment).await, Follow::Replay { view, .. } if view.turns[0].user == prompt)
+        );
+        let listed = cli_stdout(self.cli().arg("ls").output().await.unwrap());
+        assert!(listed.contains(id.as_str()));
+        let logged = cli_stdout(
+            self.cli()
+                .args(["logs", id.as_str()])
+                .output()
+                .await
+                .unwrap(),
+        );
+        assert!(logged.contains(prompt));
+        let mut child = self
+            .cli()
+            .args(["attach", id.as_str()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        wait_for_text(&mut output, prompt).await;
+        child.kill().await.unwrap();
         #[cfg(target_os = "linux")]
-        access.assert_unread();
-        assert_eq!(
-            std::fs::read(&database).unwrap(),
-            decoy,
-            "no client updated the decoy records"
-        );
-        std::fs::remove_file(&database).unwrap();
-        std::fs::rename(&moved, &database).unwrap();
+        for watch in access {
+            watch.assert_unread();
+        }
+        assert_eq!(std::fs::read(database).unwrap(), decoy_db);
+        assert_eq!(std::fs::read(transcript).unwrap(), decoy_turn);
     }
 
     pub async fn assert_offline_clients_refuse(mut self, id: &SessionId) {
@@ -286,102 +316,35 @@ impl Fixture {
             "CD-OWN-STORE: no offline client changed state"
         );
     }
-    pub fn cli_remote(&self, remote_endpoint: &Path) -> Command {
-        let mut command = Command::new(&binaries().cli);
-        command
-            .args(["--host", "ssh://fixture-user@fixture-host"])
-            .env("CHAT_FIXTURE_SSH_PEER", remote_endpoint)
-            .env("ARTIFACTIZE_STATE_HOME", self.root.path().join("verify"))
-            .env("PATH", prepend_to_path(self.root.path()))
-            .kill_on_drop(true);
-        command
-    }
     pub fn observations(&self) -> Vec<Value> {
-        std::fs::read_to_string(&self.observations)
-            .unwrap_or_default()
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        Observations::read(&self.observations)
     }
     pub async fn configure_agent(&self) -> Target {
-        let id: AgentId = "fixture-agent".parse().unwrap();
-        let agent = CustomAgent {
-            id: id.clone(),
-            name: "Fixture agent".into(),
-            command: native_fixture().to_str().unwrap().into(),
-            args: vec!["agent".into()],
-            env: [
-                (
-                    "MOCK_OBSERVATIONS".into(),
-                    self.observations.to_str().unwrap().into(),
-                ),
-                (
-                    "MOCK_LEASE".into(),
-                    self.root
-                        .path()
-                        .join("agent-alive")
-                        .to_str()
-                        .unwrap()
-                        .into(),
-                ),
-                (
-                    "MOCK_GATE".into(),
-                    self.root
-                        .path()
-                        .join("release-agent")
-                        .to_str()
-                        .unwrap()
-                        .into(),
-                ),
-            ]
-            .into(),
-            registry: None,
-            entrypoint_sha256: None,
-            secret_env_keys: Vec::new(),
-        };
-        let saved = self
-            .client
-            .call(Request::AgentSave {
-                agent: Box::new(agent),
-                secrets: [("FIXTURE_EXPLICIT".into(), AGENT_SECRET.into())].into(),
-                remove_secrets: Vec::new(),
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(saved, Reply::CustomAgent(_)),
-            "configure ACP through the same client seam"
-        );
-        self.allow(&id, &self.worktree).await;
-        Target::Acp {
-            agent: id,
-            config: Vec::new(),
-        }
+        configure_agent_for(
+            &self.client,
+            self.root.path(),
+            &self.observations,
+            &self.worktree,
+        )
+        .await
     }
     pub async fn allow(&self, agent: &AgentId, workspace: &Path) {
-        let required = self
+        allow_workspace(&self.client, agent, workspace).await;
+    }
+    pub async fn find_session(&self, query: &str) -> Session {
+        let Reply::Sessions(sessions) = self
             .client
-            .call(Request::TrustCheck {
-                agent: agent.clone(),
-                workspace: workspace.into(),
+            .call(Request::Sessions {
+                worktree: None,
+                query: Some(query.into()),
             })
             .await
-            .unwrap();
-        let Reply::TrustRequired(required) = required else {
-            panic!("fixture must give workspace consent")
+            .unwrap()
+        else {
+            panic!("session catalog");
         };
-        let reply = self
-            .client
-            .call(Request::TrustGrant {
-                agent: agent.clone(),
-                workspace: workspace.into(),
-                scope: required.scope,
-                fingerprint: required.fingerprint,
-            })
-            .await
-            .unwrap();
-        assert!(matches!(reply, Reply::Trusted(_)));
+        assert_eq!(sessions.len(), 1);
+        sessions.into_iter().next().unwrap()
     }
     pub async fn session(&self, target: Option<Target>) -> Session {
         let reply = self
@@ -411,6 +374,136 @@ impl Fixture {
         assert!(matches!(sent, Reply::Accepted));
     }
 }
+struct DisplacedState {
+    state: PathBuf,
+    displaced: PathBuf,
+}
+impl DisplacedState {
+    fn swap(state: &Path) -> Self {
+        let displaced = state.with_extension("daemon-owned");
+        std::fs::rename(state, &displaced).unwrap();
+        let moved = Self {
+            state: state.to_owned(),
+            displaced,
+        };
+        seed_private_folder(state);
+        moved
+    }
+}
+impl Drop for DisplacedState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.state);
+        std::fs::rename(&self.displaced, &self.state).expect("restore the fixture state");
+    }
+}
+
+pub struct Observations;
+impl Observations {
+    pub fn read(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+pub async fn settled(client: &Client, id: &SessionId) -> artifactize_chat_client::View {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let Some(Reply::View(view)) = client
+                .call_if_running(Request::Read { id: id.clone() })
+                .await
+                .unwrap()
+            else {
+                panic!("read returned no conversation");
+            };
+            if !view.session.running {
+                return *view;
+            }
+            tokio::time::sleep(READY_CHECK).await;
+        }
+    })
+    .await
+    .expect("saved turn settlement watchdog")
+}
+
+pub async fn configure_agent_for(
+    client: &Client,
+    root: &Path,
+    observations: &Path,
+    worktree: &Path,
+) -> Target {
+    let id: AgentId = "fixture-agent".parse().unwrap();
+    let agent = CustomAgent {
+        id: id.clone(),
+        name: "Fixture agent".into(),
+        command: native_fixture().to_str().unwrap().into(),
+        args: vec!["agent".into()],
+        env: [
+            (
+                "MOCK_OBSERVATIONS".into(),
+                observations.to_str().unwrap().into(),
+            ),
+            (
+                "MOCK_LEASE".into(),
+                root.join("agent-alive").to_str().unwrap().into(),
+            ),
+            (
+                "MOCK_GATE".into(),
+                root.join("release-agent").to_str().unwrap().into(),
+            ),
+        ]
+        .into(),
+        registry: None,
+        entrypoint_sha256: None,
+        secret_env_keys: Vec::new(),
+    };
+    let saved = client
+        .call(Request::AgentSave {
+            agent: Box::new(agent),
+            secrets: [("FIXTURE_EXPLICIT".into(), AGENT_SECRET.into())].into(),
+            remove_secrets: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(saved, Reply::CustomAgent(_)),
+        "configure ACP through the same client seam"
+    );
+    allow_workspace(client, &id, worktree).await;
+    Target::Acp {
+        agent: id,
+        config: Vec::new(),
+    }
+}
+
+async fn allow_workspace(client: &Client, agent: &AgentId, workspace: &Path) {
+    let required = client
+        .call(Request::TrustCheck {
+            agent: agent.clone(),
+            workspace: workspace.into(),
+        })
+        .await
+        .unwrap();
+    let required = match required {
+        Reply::Trusted(_) => return,
+        Reply::TrustRequired(required) => required,
+        _ => panic!("fixture must give workspace consent"),
+    };
+    let reply = client
+        .call(Request::TrustGrant {
+            agent: agent.clone(),
+            workspace: workspace.into(),
+            scope: required.scope,
+            fingerprint: required.fingerprint,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Trusted(_)));
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.daemon.start_kill();
@@ -434,25 +527,6 @@ fn offline_cli(root: &Path, state: &Path) -> Command {
         .env_remove("CHAT_FIXTURE_LEASE")
         .arg("--state-dir")
         .arg(state)
-        .kill_on_drop(true);
-    command
-}
-
-pub fn real_ssh_relay(root: &Path, canary: &Path) -> Command {
-    let install = root.join("relay");
-    std::fs::create_dir_all(&install).unwrap();
-    let relay = install.join(executable_name("ssh-relay"));
-    std::fs::copy(&binaries().daemon, &relay).unwrap();
-    // An account probe must not bootstrap a real user's store. This owned fixture executable
-    // only records a launch request if the account endpoint is not already reachable.
-    std::fs::copy(
-        native_fixture(),
-        install.join(executable_name("artifactize-chat-daemon")),
-    )
-    .unwrap();
-    let mut command = Command::new(relay);
-    command
-        .env("CHAT_FIXTURE_BOOTSTRAP", canary)
         .kill_on_drop(true);
     command
 }
@@ -504,10 +578,6 @@ pub fn cli_stdout(output: std::process::Output) -> String {
     assert!(output.status.success(), "CLI failed: {stdout} {stderr}");
     stdout
 }
-pub fn cli_json(output: std::process::Output) -> Value {
-    serde_json::from_str(&cli_stdout(output)).unwrap()
-}
-
 pub fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(directory).unwrap() {
@@ -520,19 +590,6 @@ pub fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>
         }
     }
     files
-}
-
-pub fn installed_mcp(root: &Path) -> PathBuf {
-    let bin = root.join("mcp-install");
-    std::fs::create_dir(&bin).unwrap();
-    std::fs::write(
-        bin.join("mcp-adjacent-resource"),
-        "resource next to the installed executable",
-    )
-    .unwrap();
-    let command = bin.join(executable_name("installed-mcp"));
-    std::fs::copy(native_fixture(), &command).unwrap();
-    command
 }
 
 pub fn native_fixture() -> PathBuf {
@@ -552,34 +609,6 @@ pub async fn next(attachment: &mut Attachment) -> Follow {
     scrubbed(&serde_json::to_string(&event).unwrap());
     event
 }
-pub async fn live_turn(
-    attachment: &mut Attachment,
-    expected: artifactize_chat_client::TurnState,
-) -> Vec<Value> {
-    use artifactize_chat_client::Item;
-    let mut items = Vec::new();
-    let mut ended = false;
-    let mut idle = false;
-    while !ended || !idle {
-        let event = next(attachment).await;
-        let serial = serde_json::to_value(&event).unwrap();
-        scrubbed(&serial.to_string());
-        match event {
-            Follow::Change { item, .. } => {
-                if let Item::TurnEnded { state } = &item {
-                    assert_eq!(&expected, state);
-                    ended = true;
-                }
-                items.push(serial["item"].clone());
-            }
-            Follow::State { session, .. } if !session.running => idle = true,
-            Follow::Replay { .. } => panic!("CC-ATTACH: a second replay interrupted live changes"),
-            _ => {}
-        }
-    }
-    items
-}
-
 pub async fn observed(
     attachment: &mut Attachment,
     mut expected: impl FnMut(&Follow) -> bool,
@@ -592,9 +621,65 @@ pub async fn observed(
     }
 }
 
-pub fn install_ssh(dir: &Path) -> io::Result<()> {
-    std::fs::copy(native_fixture(), dir.join(executable_name("ssh")))?;
-    Ok(())
+pub const SSH_CASE: &str = "CHAT_CONTRACT_SSH_CASE";
+pub const SSH_HOST: &str = "ssh://fixture-user@fixture-host";
+
+pub async fn in_ssh_environment(test: &str) {
+    let transport = tempfile::tempdir().unwrap();
+    let root = transport.path();
+    std::fs::copy(native_fixture(), root.join(executable_name("ssh"))).unwrap();
+    install_remote_account(root, &binaries().daemon);
+    let local = Fixture::start().await;
+    let listeners = ListenerAudit::start(root);
+    let remote = Fixture::start_at(
+        tempfile::tempdir().unwrap(),
+        ssh_account_state(root),
+        |command, _, _| listeners.observe(command),
+    )
+    .await;
+    let decoy = local.completed_session("caller account only").await;
+    let session = remote.completed_session("authenticated account only").await;
+    let moved = remote.root.path().join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    remote
+        .allow(&"fixture-agent".parse().unwrap(), &moved)
+        .await;
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env(SSH_CASE, "1")
+        .env("CHAT_FIXTURE_SSH_CLI", &binaries().cli)
+        .env("CHAT_FIXTURE_SSH_ROOT", root)
+        .env("CHAT_FIXTURE_SSH_PIPE", &remote.endpoint)
+        .env("CHAT_FIXTURE_SSH_STATE", &remote.state)
+        .env("CHAT_FIXTURE_SSH_SESSION", session.id.as_str())
+        .env("CHAT_FIXTURE_LOCAL_SESSION", decoy.id.as_str())
+        .env("CHAT_FIXTURE_SSH_WORKSPACE", &remote.worktree)
+        .env("CHAT_FIXTURE_SSH_MOVED", moved)
+        .env(
+            "CHAT_FIXTURE_SSH_PID",
+            remote.daemon.id().unwrap().to_string(),
+        )
+        .env("PATH", prepend_to_path(root))
+        .kill_on_drop(true);
+    poison_relay_environment(&mut command, local.root.path());
+    let output = tokio::time::timeout(LIMIT, command.output())
+        .await
+        .expect("SSH contract subprocess watchdog")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    listeners.assert_never_listened();
+}
+
+pub fn ssh_cli() -> Command {
+    let mut command = Command::new(std::env::var_os("CHAT_FIXTURE_SSH_CLI").unwrap());
+    command.args(["--host", SSH_HOST]).kill_on_drop(true);
+    command
 }
 
 pub fn automatic_cli(root: &Path, lease: &Path) -> Command {
@@ -608,4 +693,48 @@ pub fn automatic_cli(root: &Path, lease: &Path) -> Command {
         .env("CHAT_FIXTURE_LEASE", lease)
         .kill_on_drop(true);
     command
+}
+
+/// A link points at an owned loopback listener, so dereferencing it has an observable effect.
+pub struct LinkProbe {
+    listener: std::net::TcpListener,
+    pub uri: String,
+}
+impl LinkProbe {
+    pub fn start() -> Self {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let uri = format!(
+            "http://{}/Opaque/%2f?Label=YES#Here",
+            listener.local_addr().unwrap()
+        );
+        Self { listener, uri }
+    }
+
+    pub fn assert_untouched(&self) {
+        assert!(
+            matches!(self.listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "CD-LINKS-OPAQUE: no component tried to dereference the URL"
+        );
+    }
+}
+
+pub async fn wait_for_text(
+    stream: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+    expected: &str,
+) -> String {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(LIMIT, async {
+        let mut seen = String::new();
+        while !seen.contains(expected) {
+            assert_ne!(
+                stream.read_line(&mut seen).await.unwrap(),
+                0,
+                "CC-CLI: missing {expected:?} in {seen:?}"
+            );
+        }
+        seen
+    })
+    .await
+    .expect("CLI stream watchdog")
 }

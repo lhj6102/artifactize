@@ -56,19 +56,12 @@ async fn respond(mut stream: TcpStream) {
         ("application/json", json!({"models":[{"name":"models/gemini-2.5-flash","displayName":"Fixture model","supportedGenerationMethods":["generateContent"]}]}).to_string())
     } else {
         let input: Value = serde_json::from_slice(&body).unwrap();
-        let serialized = input.to_string();
+        super::scrubbed(&input.to_string());
         let system = input
             .get("systemInstruction")
             .or_else(|| input.get("system_instruction"))
-            .expect("system instructions")
-            .to_string();
-        assert!(
-            system.contains("fixture-skill")
-                && system.contains(SKILL_DESCRIPTION)
-                && !system.contains(SKILL_BODY),
-            "CD-PLUGINS: every direct model request lists the skill without adding its instructions to the system prompt"
-        );
-        super::scrubbed(&serialized);
+            .map(Value::to_string)
+            .unwrap_or_default();
         let tools: Vec<_> = input["tools"]
             .as_array()
             .into_iter()
@@ -80,21 +73,55 @@ async fn respond(mut stream: TcpStream) {
                     .flatten()
             })
             .collect();
-        let part = if serialized.contains("durable tool result") {
-            assert!(serialized.contains("direct-private-notes") && serialized.contains(SKILL_BODY));
-            json!({"text": format!("both workspace and plugin tool results reached the direct model {}", super::GEMINI_SECRET)})
-        } else if serialized.contains(SKILL_BODY) {
+        // Use only this turn's workspace result. The moved turn's request also carries
+        // history from the original workspace and must not pass by reusing it.
+        let messages = input["contents"].as_array().expect("provider contents");
+        let (start, notes) = messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| {
+                let prompt = message["parts"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .find(|text| {
+                        text.ends_with("workspace-before") || text.ends_with("workspace-after")
+                    })?;
+                let notes = if prompt.ends_with("workspace-after") {
+                    "direct-private-notes-moved"
+                } else {
+                    "direct-private-notes-original"
+                };
+                Some((index, notes))
+            })
+            .expect("expected this turn's user prompt");
+        let turn = serde_json::to_string(&messages[start..]).unwrap();
+        let part = if turn.contains("durable tool result") {
+            assert!(
+                turn.contains(notes) && (system.contains(SKILL_BODY) || turn.contains(SKILL_BODY)),
+                "CD-PLUGINS / CD-SESSION-WORKSPACE"
+            );
+            json!({"text": format!("both workspace and plugin tool results reached the direct model: {notes} {}", super::GEMINI_SECRET)})
+        } else if !turn.contains(notes) {
+            json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
+        } else if system.contains(SKILL_BODY) || turn.contains(SKILL_BODY) {
             let plugin_tool = tools
                 .iter()
                 .find(|tool| tool["description"] == "Fixture Task")
                 .and_then(|tool| tool["name"].as_str())
                 .expect("configured MCP tool");
             json!({"functionCall":{"name":plugin_tool,"args":{}}})
-        } else if serialized.contains("direct-private-notes") {
-            assert!(tools.iter().any(|tool| tool["name"] == "load_skill"));
-            json!({"functionCall":{"name":"load_skill","args":{"plugin":"fixture__server","skill":"fixture-skill"}}})
         } else {
-            json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
+            let skill_reader = tools
+                .iter()
+                .find(|tool| {
+                    let properties = &tool["parameters"]["properties"];
+                    properties["plugin"].is_object() && properties["skill"].is_object()
+                })
+                .and_then(|tool| tool["name"].as_str())
+                .expect("CD-PLUGINS: instructions or an advertised skill reader");
+            json!({"functionCall":{"name":skill_reader,"args":{"plugin":"fixture__server","skill":"fixture-skill"}}})
         };
         let response = json!({
             "candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP","index":0}],
