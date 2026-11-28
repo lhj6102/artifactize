@@ -446,19 +446,32 @@ fn assert_only_verify_diagnostics(report: &Value, project: &Project, command: &s
                 .replace(&artifactize_core::platform::path_text(root), "")
                 .to_ascii_lowercase()
                 .replace("chatgpt", "");
-            let names_other_stack =
-                text.split(|ch: char| !ch.is_ascii_alphanumeric())
-                    .any(|word| {
-                        word == "chat"
-                            || word.starts_with("acp")
-                            || ["chatagent", "chatdaemon", "chatsession", "chatstore"]
-                                .iter()
-                                .any(|prefix| word.starts_with(prefix))
-                    })
-                    || text.contains("agent client protocol");
+            let words: Vec<_> = text
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect();
+            let reports_other_stack = words.iter().any(|word| {
+                *word == "chat"
+                    || [
+                        "acp",
+                        "chatagent",
+                        "chatdaemon",
+                        "chatsession",
+                        "chatstore",
+                        "workspacetrust",
+                        "agentclientprotocol",
+                    ]
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix))
+            }) || words
+                .windows(2)
+                .any(|words| words == ["workspace", "trust"])
+                || words
+                    .windows(3)
+                    .any(|words| words == ["agent", "client", "protocol"]);
             assert!(
-                !names_other_stack,
-                "CLI-OWN-STACK: {command} must not report on Chat or ACP: {text}"
+                !reports_other_stack,
+                "CLI-OWN-STACK: {command} must not report on Chat, ACP, or Workspace Trust: {text}"
             );
         }
         _ => {}

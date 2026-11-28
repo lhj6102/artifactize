@@ -760,63 +760,29 @@ async fn a_submitted_run_rejects_an_unsupported_backend_in_the_admitted_request(
     assert_eq!(provider.requests().len(), 1);
 }
 
-#[tokio::test]
-async fn harness_invokes_caller_prepared_tools() {
-    use artifactize_harness::{
-        Content, Event, Io, Review, ToolOutput, budgets::Limits, claude, verdict::Verdict,
-    };
-    struct Caller(Vec<(String, Value)>);
-    impl Io for Caller {
-        fn event(&mut self, _: Event<'_>) {}
-
-        async fn invoke(
-            &mut self,
-            name: &str,
-            arguments: Value,
-            _: CancellationToken,
-        ) -> ToolOutput {
-            self.0.push((name.to_owned(), arguments));
-            ToolOutput {
-                failed: false,
-                content: vec![Content::Text("opaque ticket accepted".into())],
-            }
-        }
-    }
-
-    let sandbox = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(sandbox.path()).unwrap();
-    let programs = root.join("bin");
+#[test]
+fn cli_native_eval_invokes_its_declared_tool() {
+    let project = Project::new();
+    agent_project(&project, "claude-agent", 1);
+    let programs = project.repo.parent().unwrap().join("bin");
     fs::create_dir(&programs).unwrap();
     platform::program_alias(
         Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
         &programs,
         "claude",
     );
-    let mut caller = Caller(Vec::new());
-    let result = claude::review(Review {
-        model: &"fixture-model".parse().unwrap(), reasoning: None, cache_key: "opaque-ticket-fixture",
-        system: "Use the supplied tool.".to_owned(), prompt: "Look up ticket 47.".to_owned(),
-        tools: serde_json::from_value(json!([{
-            "name":"opaque_lookup","description":"Resolve the caller's opaque ticket",
-            "parameters":{"type":"object","required":["ticket"],"properties":{"ticket":{"type":"integer"}}},
-        }])).unwrap(),
-        red_at: None,
-        limits: Limits { timeout: WATCHDOG, deadline: tokio::time::Instant::now() + WATCHDOG,
-            max_tokens: None, max_tool_calls: Some(1) },
-        cancellation: &CancellationToken::new(),
-    }, claude::Host {
-        environment: [("PATH".into(), programs.into_os_string())].into(),
-        temporary_parent: &root,
-        workspace: None,
-        is_project: |_| Ok(false),
-    }, &mut caller).await.unwrap();
+
+    // The offline executable returns a verdict only after receiving and calling the
+    // declared tool and seeing the contents of the project's scoped file.
+    let output = checked_output(
+        project
+            .command()
+            .env("PATH", programs)
+            .args(["verify", "--all", "--wait", "--json"]),
+    );
     assert!(
-        result.verdict == Verdict::Green,
-        "VE-TOOLS-FROM-ENGINE: the supplied tool suffices to complete the eval"
+        output.status.success(),
+        "VE-TOOLS-FROM-ENGINE: the native eval completed using the declared tool: {output:?}"
     );
-    assert_eq!(
-        caller.0,
-        [("opaque_lookup".to_owned(), json!({"ticket":47}))],
-        "VE-TOOLS-FROM-ENGINE: the harness passes the requested name and arguments to the caller"
-    );
+    assert_eq!(json_output(&output)["status"], "GREEN");
 }
