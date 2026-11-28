@@ -101,21 +101,19 @@ impl Tree {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn kill_group(group: rustix::process::Pid) -> io::Result<()> {
     match rustix::process::kill_process_group(group, rustix::process::Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::PERM) => {
+            use artifactize_foundation::platform::process::{child_identity, kill_saved_group};
+
+            // Darwin may refuse a signal to a zombie-only group. Use Foundation's
+            // fallback while the unreaped leader still reserves the group ID.
+            kill_saved_group(child_identity(group.as_raw_pid() as u32)?)
+        }
         Err(error) => Err(error.into()),
     }
-}
-
-#[cfg(target_os = "macos")]
-fn kill_group(group: rustix::process::Pid) -> io::Result<()> {
-    use artifactize_foundation::platform::process::{child_identity, kill_saved_group};
-
-    // Darwin can return EPERM for a zombie-only group. Reuse the platform's check
-    // for that case; the unreaped leader is still ours even though it has exited.
-    kill_saved_group(child_identity(group.as_raw_pid() as u32)?)
 }
 
 impl Drop for Tree {
