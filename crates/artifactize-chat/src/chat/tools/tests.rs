@@ -66,3 +66,35 @@ fn a_descendant_of_another_store_is_not_a_workspace_for_file_tools() {
     );
     assert_eq!(std::fs::read_to_string(note).unwrap(), "unchanged");
 }
+
+#[tokio::test]
+async fn direct_commands_run_in_the_workspace() {
+    let scratch = tempfile::tempdir().unwrap();
+    let workspace = scratch.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let workspace = platform::canonicalize(&workspace).unwrap();
+    std::fs::write(
+        workspace.join("workspace-canary"),
+        "native command saw workspace",
+    )
+    .unwrap();
+    let owner = Owner::take(&scratch.path().join("chat-state")).unwrap();
+    let inventory = Inventory::read(None, None);
+    let tools = Tools::new(&workspace, &owner, &inventory);
+    assert!(tools.list().iter().any(|tool| tool.name == "run_command"));
+    let result = tools.call(
+        "run_command",
+        json!({
+            "program": platform::path_text(&std::env::current_exe().unwrap()),
+            "args": ["--ignored", "--exact", "chat::tools::tests::workspace_command_probe", "--nocapture"],
+        }),
+        &CancellationToken::new(),
+    ).await.unwrap();
+    assert!(result.contains("native command saw workspace"));
+}
+
+#[test]
+#[ignore = "invoked from the workspace by the native command tool test"]
+fn workspace_command_probe() {
+    println!("{}", std::fs::read_to_string("workspace-canary").unwrap());
+}

@@ -1,7 +1,10 @@
 //! Durable process registrations published before a daemon-owned program can execute.
 use artifactize_chat_client::platform::Owner;
 use artifactize_foundation::platform::private::PinnedDir;
-use artifactize_foundation::platform::process::{self, Child, ChildIdentity};
+use artifactize_foundation::platform::{
+    executable,
+    process::{self, Child, ChildIdentity},
+};
 use std::{ffi::OsString, io, path::Path, process::Stdio};
 
 pub(crate) struct Registration {
@@ -52,10 +55,23 @@ pub(crate) fn recover(owner: &Owner) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep the death record for the life of the native child.
+/// Keep the death record, and any verified-image lease, for the life of the native child.
 pub(crate) struct ChildLease {
     pub child: Child,
+    _image: Option<executable::Lease>,
     _registration: Registration,
+}
+
+pub(crate) async fn spawn_verified(
+    owner: &Owner,
+    launch: executable::Launch<'_>,
+) -> io::Result<ChildLease> {
+    let ((child, registration), image) = launch.spawn_with(|command| admit(owner, command)).await?;
+    Ok(ChildLease {
+        child,
+        _image: Some(image),
+        _registration: registration,
+    })
 }
 
 /// Owner-configured MCP servers run from their installed location so they can open adjacent
@@ -79,6 +95,7 @@ pub(crate) async fn spawn_plugin(
     let (child, registration) = admit(owner, command).await?;
     Ok(ChildLease {
         child,
+        _image: None,
         _registration: registration,
     })
 }

@@ -1626,7 +1626,7 @@ impl Chat {
             Ok(plugin_definitions) => {
                 let inventory = crate::inventory(&self.state);
                 let skills = crate::plugins::Skills::new(&plugin_definitions);
-                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner)
+                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
                     .guard_checkout(session.repository.as_ref());
                 match engine {
                     ChatEngine::Direct {
