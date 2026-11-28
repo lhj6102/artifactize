@@ -31,6 +31,12 @@ impl From<Provider> for config::Provider {
     }
 }
 
+impl From<config::HttpProvider> for Provider {
+    fn from(provider: config::HttpProvider) -> Self {
+        config::Provider::from(provider).into()
+    }
+}
+
 impl From<config::Provider> for Provider {
     fn from(provider: config::Provider) -> Self {
         match provider {
@@ -235,7 +241,12 @@ pub async fn provider_custom_save(
     let name: config::Backend = name.trim().parse().map_err(Failure::Invalid)?;
     let custom = match target {
         Target::Alias { provider } => providers::Custom::Alias {
-            provider: provider.into(),
+            provider: config::Provider::from(provider).try_into().map_err(|_| {
+                Failure::Invalid(format!(
+                    "{} uses a native CLI and cannot be aliased by a custom provider.",
+                    config::Provider::from(provider)
+                ))
+            })?,
         },
         Target::Endpoint { api, url, .. } => providers::Custom::Endpoint {
             api: api.into(),

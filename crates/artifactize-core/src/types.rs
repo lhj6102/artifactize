@@ -12,13 +12,11 @@ pub use timestamp::Timestamp;
 pub(crate) const MAX_ID_BYTES: usize = 200;
 /// Bound provider-controlled SSE item identifiers retained by the delivery tap;
 /// 1 KiB accommodates opaque IDs without allowing unbounded per-block memory.
-pub(crate) const ITEM_ID_BYTES: usize = 1024;
 /// Bounds a tool name a model called, which the model controls.
 const MAX_CALLED_TOOL_BYTES: usize = 256;
 /// The longest Artifact name or tool name (`config::identifier`).
 const MAX_NAME_BYTES: usize = 64;
 /// 128 bits of randomness, lowercase hex-encoded: the length of a Codex OAuth `state`.
-const OAUTH_STATE_HEX_BYTES: usize = 32;
 /// Mirrors retain the remote wire identity verbatim under this local-only namespace.
 const REMOTE_EXECUTION_PREFIX: &str = "remote-";
 /// Bound script output and reuse-key components without requiring a cryptographic digest.
@@ -297,16 +295,8 @@ fn sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-// A provider's own opaque identifier for one SSE reasoning-summary item, validated once
-// where it is decoded (`llm::delivery`) rather than carried as an unchecked String.
-identity!(ItemId, |value: &str| value.len() <= ITEM_ID_BYTES);
-// The Codex OAuth sign-in's CSRF `state` correlation value (`auth::codex`): generated as
-// 128 bits of randomness, so always exactly 32 lowercase hex characters.
-identity!(OAuthState, |value: &str| value.len()
-    == OAUTH_STATE_HEX_BYTES
-    && value
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+pub use artifactize_provider::names::ItemId;
+pub use artifactize_provider::names::OAuthState;
 identity!(ReuseKey, sha256_hex);
 // The SHA-256 of an eval's review strategy (`cache::eval_definition_hash`).
 identity!(DefinitionHash, sha256_hex);
@@ -545,7 +535,7 @@ impl RequestStatus {
 }
 
 // OAuth account claims are opaque provider strings, historically any nonempty text.
-identity!(CodexAccountId, |value: &str| !value.is_empty());
+pub use artifactize_provider::names::CodexAccountId;
 
 // The Messages API's opaque ids that Claude Code passes on: a response's (`msg_…`) and a
 // tool call's (`toolu_…`). Any nonempty text is valid; artifactize only matches them.

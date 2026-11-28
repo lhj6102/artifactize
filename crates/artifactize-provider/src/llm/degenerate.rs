@@ -1,7 +1,7 @@
 //! A response whose visible text has degenerated into whitespace: the model stopped its
 //! answer and streams nothing else until the output cap or the connection ends.
 
-use crate::agent::error::{Code, Failure};
+use super::{Code, Failure};
 
 /// Whitespace characters in a row at the end of a response's text that stop its stream.
 /// Degenerated responses seen in reviews streamed 157,000 to 7,150,000 of them after an

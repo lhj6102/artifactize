@@ -10,9 +10,10 @@ pub mod error;
 pub mod session;
 pub mod verdict;
 
+use artifactize_provider::llm::driver;
 use rig_core::{
-    completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition},
-    message::{AssistantContent, ImageMediaType, Message, ToolCall, ToolChoice, ToolResultContent},
+    completion::{CompletionRequest, ToolDefinition},
+    message::{ImageMediaType, Message, ToolCall, ToolChoice, ToolResultContent},
 };
 use serde::Serialize;
 use serde_json::json;
@@ -24,7 +25,7 @@ use crate::{
         error::{Code, Failure},
         session::{Conversation, Recorder},
     },
-    config::{ArtifactName, Eval, ModelId, Profile, RepoConfig},
+    config::{ArtifactName, Eval, Profile, RepoConfig},
     llm::{self, Attempt, Client},
     scope::{self, InstructionPart},
     tools::{Content, Registry, ToolResult},
@@ -235,212 +236,102 @@ fn recorded_call(recorder: &mut Recorder, called: crate::chat::tools::Called) ->
     called.result
 }
 
-/// One conversation's turns: the deadline and budgets they share, their counters, and the
-/// record of every message.
-struct Turns<'a> {
-    client: &'a Client,
+/// Map the provider's observations and injected-tool calls to a caller's records and policy.
+struct TurnHandler<'a> {
     registry: Toolset<'a, 'a>,
-    model: &'a ModelId,
     output: &'a Path,
-    deadline: Instant,
-    cancellation: &'a CancellationToken,
-    max_tokens: Option<u64>,
-    max_tool_calls: Option<u64>,
-    turn: usize,
-    tokens_used: u64,
-    calls_issued: u64,
-    call_ids: HashSet<rig_core::message::CallId>,
     recorder: &'a mut Recorder,
+    attempts: &'a mut Vec<Attempt>,
 }
 
-impl Turns<'_> {
-    /// Record a message the next turn sends.
-    fn input(&mut self, message: &Message, repair: bool) {
-        self.recorder.message(self.turn + 1, message, repair);
-    }
-
-    /// One provider turn, checked against the model and the token budget, its attempts and
-    /// answer recorded.
-    async fn next(
-        &mut self,
-        request: &CompletionRequest,
-        attempts: &mut Vec<Attempt>,
-    ) -> Result<CompletionResponse, Failure> {
-        self.turn += 1;
-        let first = attempts.len();
-        let response = self
-            .client
-            .turn_observed(
-                request,
-                llm::Turn {
-                    number: self.turn,
-                    model: self.model,
-                    deadline: self.deadline,
-                    cancellation: self.cancellation,
-                    max_tokens: self.max_tokens,
-                    tokens_used: &mut self.tokens_used,
+impl driver::Handler for TurnHandler<'_> {
+    fn event(&mut self, event: driver::Event<'_>) {
+        use driver::Event;
+        match event {
+            Event::Delivery(delivery) => self
+                .recorder
+                .event(session::Kind::Delivery(delivery.into())),
+            Event::Attempt(attempt) => {
+                let attempt = Attempt::from(attempt);
+                self.recorder.event(session::Kind::Attempt(attempt.clone()));
+                self.attempts.push(attempt);
+            }
+            Event::Output { turn, response } => self.recorder.message(
+                turn,
+                &Message::Assistant {
+                    id: response.message_id.clone(),
+                    content: response.choice.clone(),
                 },
-                attempts,
-                &mut |delivery| self.recorder.event(session::Kind::Delivery(delivery)),
-            )
-            .await;
-        for attempt in &attempts[first..] {
-            self.recorder.event(session::Kind::Attempt(attempt.clone()));
-        }
-        let response = response?;
-        check_deadline(
-            self.cancellation.is_cancelled(),
-            self.deadline,
-            Instant::now(),
-        )?;
-        self.recorder.message(
-            self.turn,
-            &Message::Assistant {
-                id: response.message_id.clone(),
-                content: response.choice.clone(),
-            },
-            false,
-        );
-        // Every attempt of the turn, failed or not, is counted.
-        if self
-            .max_tokens
-            .is_some_and(|limit| self.tokens_used > limit)
-        {
-            return Err(Failure::new(
-                Code::ProviderBudgetExceeded,
-                "PROVIDER_BUDGET_EXCEEDED: review exceeded its maxTokens budget.",
-            ));
-        }
-        Ok(response)
-    }
-
-    /// Run the answer's tool calls one at a time and record their results, with which of
-    /// them failed. The calls that ran keep their results when a budget, the deadline or a
-    /// repeated call ID stops the rest.
-    async fn call_tools(&mut self, calls: Vec<ToolCall>) -> Result<Message, Failure> {
-        let mut results = Vec::new();
-        let mut failed = Vec::new();
-        let mut stopped = None;
-        // Each call is awaited before the next starts: tool concurrency is exactly one.
-        let show_individual = matches!(self.registry, Toolset::Chat(_)) && calls.len() > 1;
-        for call in calls {
-            match self.call_tool(&call).await {
-                Ok((result, is_error)) => {
-                    if show_individual {
-                        self.recorder.event(session::Kind::ToolOutcome(
-                            session::MessageEvent::new(
-                                self.turn + 1,
-                                Message::tool_results(vec![result.clone()]),
-                                false,
-                                vec![is_error],
-                                None,
-                            ),
-                        ));
-                    }
-                    results.push(result);
-                    failed.push(is_error);
-                }
-                Err(failure) => {
-                    stopped = Some(failure);
-                    break;
-                }
+                false,
+            ),
+            Event::Tool {
+                turn,
+                result,
+                failed,
+                batch_size,
+            } if matches!(self.registry, Toolset::Chat(_)) && batch_size > 1 => {
+                self.recorder
+                    .event(session::Kind::ToolOutcome(session::MessageEvent::new(
+                        turn,
+                        Message::tool_results(vec![result.clone()]),
+                        false,
+                        vec![failed],
+                        None,
+                    )));
             }
-            if let Err(failure) = check_deadline(
-                self.cancellation.is_cancelled(),
-                self.deadline,
-                Instant::now(),
-            ) {
-                stopped = Some(failure);
-                break;
-            }
-        }
-        let message = Message::tool_results(results);
-        if !failed.is_empty() {
-            self.recorder.tool_results(self.turn + 1, &message, &failed);
-        }
-        match stopped {
-            Some(failure) => Err(failure),
-            None => Ok(message),
+            Event::Tool { .. } => {}
+            Event::ToolBatch {
+                turn,
+                results,
+                failed,
+            } => self.recorder.tool_results(turn, results, failed),
         }
     }
 
-    /// One tool call, counted against the budget: its result and whether it failed.
-    async fn call_tool(
+    fn before_tool_replies(&mut self, request: &mut CompletionRequest) {
+        if matches!(self.registry, Toolset::Chat(_)) {
+            // Relocation is startup context, not an instruction to repeat on each tool reply.
+            request.chat_history[0] = Message::system(chat::SYSTEM);
+        }
+    }
+
+    fn unavailable(&self, name: &str) -> String {
+        match self.registry {
+            Toolset::Review(_) => "Unknown registered Agent tool.".into(),
+            Toolset::Chat(_) => format!("Unknown Chat tool: {name}"),
+        }
+    }
+
+    async fn invoke(
         &mut self,
         call: &ToolCall,
-    ) -> Result<(rig_core::message::ToolResult, bool), Failure> {
-        let (cancellation, deadline) = (self.cancellation, self.deadline);
-        check_deadline(cancellation.is_cancelled(), deadline, Instant::now())?;
-        self.calls_issued = self.calls_issued.saturating_add(1);
-        if self
-            .max_tool_calls
-            .is_some_and(|limit| self.calls_issued > limit)
-        {
-            return Err(Failure::new(
-                Code::ProviderBudgetExceeded,
-                "PROVIDER_BUDGET_EXCEEDED: review exceeded its maxToolCalls budget.",
-            ));
-        }
-        // Responses has an output-item ID as well as its correlation ID. Uniqueness
-        // concerns the correlation ID across turns, not the changing output item.
-        let identity = match &call.id {
-            rig_core::message::CallId::Provider(provider) => rig_core::message::CallId::from(
-                rig_core::message::ProviderCallId::new(provider.call_id.clone())
-                    .expect("validated call ID"),
-            ),
-            rig_core::message::CallId::Local(local) => rig_core::message::CallId::from(*local),
-        };
-        if !self.call_ids.insert(identity) {
-            return Err(Failure::new(
-                Code::ProviderError,
-                "Provider repeated a tool-call ID; no further tools were executed.",
-            ));
-        }
+        context: driver::ToolContext<'_>,
+    ) -> Result<driver::Outcome, artifactize_provider::llm::Failure> {
+        use artifactize_provider::llm::Failure as TransportFailure;
         let name = call.function.name.as_str();
         let invoke = self.registry.invoke(
             name,
             call.function.arguments.clone(),
             self.output,
-            cancellation.clone(),
+            context.cancellation.clone(),
         );
         let result = if self.registry.durable_start(name) {
-            // An accepted Verify is independent of this turn. Keep its reference even if
-            // Stop raced the admission, then honor Stop before the next model/tool call.
+            // Keep the Run reference even when Stop races an independent Verify admission.
             invoke.await
         } else {
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Err(Failure::cancelled()),
-                _ = tokio::time::sleep_until(deadline) => return Err(Failure::timeout()),
+                _ = context.cancellation.cancelled() => return Err(TransportFailure::cancelled()),
+                _ = tokio::time::sleep_until(context.deadline) => return Err(TransportFailure::timeout()),
                 result = invoke => result,
             }
         };
         let result = recorded_call(self.recorder, result);
-        let failed = result.is_error();
-        Ok((call.result(tool_content(result)), failed))
+        Ok(driver::Outcome {
+            failed: result.is_error(),
+            content: tool_content(result),
+        })
     }
-}
-
-fn calls_of(response: &CompletionResponse) -> Vec<ToolCall> {
-    response
-        .choice
-        .iter()
-        .filter_map(|part| match part {
-            AssistantContent::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn text_of(response: &CompletionResponse) -> String {
-    response
-        .choice
-        .iter()
-        .filter_map(|part| match part {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 #[expect(
@@ -496,78 +387,72 @@ async fn run(
         tools: Some(request.tools.clone()),
         ..session::Header::default()
     });
-    let mut turns = Turns {
-        client,
+    let mut driver = driver::Driver::new(
+        &client.0,
+        driver::Options {
+            model,
+            deadline,
+            cancellation,
+            max_tokens: *max_tokens,
+            max_tool_calls: *max_tool_calls,
+        },
+    );
+    let mut handler = TurnHandler {
         registry: Toolset::Review(&registry),
-        model,
         output,
-        deadline,
-        cancellation,
-        max_tokens: *max_tokens,
-        max_tool_calls: *max_tool_calls,
-        turn: 0,
-        tokens_used: 0,
-        calls_issued: 0,
-        call_ids: HashSet::new(),
         recorder,
+        attempts,
     };
     for message in &request.chat_history {
-        turns.input(message, false);
+        handler
+            .recorder
+            .message(driver.next_number(), message, false);
     }
     let mut repairing = false;
     loop {
-        let response = turns.next(&request, attempts).await?;
-        let calls = calls_of(&response);
-        if calls.is_empty() {
-            if response.finish_reason() != Some(FinishReason::Stop) {
+        let tools = if repairing {
+            driver::Tools::Disabled
+        } else {
+            driver::Tools::Offered
+        };
+        let response = match driver.run(&mut request, tools, &mut handler).await? {
+            driver::Answer::Final(response) => response,
+            driver::Answer::ToolsDisabled => {
                 return Err(Failure::new(
-                    Code::ProviderError,
-                    "Provider ended with tool calls but supplied no callable tool.",
+                    Code::InvalidResult,
+                    "Invalid final Agent result after one format repair: tools are disabled.",
                 ));
             }
-            let text = text_of(&response);
-            let result = issues.parse_model(&text);
-            check_deadline(cancellation.is_cancelled(), deadline, Instant::now())?;
-            // A schema failure earns the one repair turn.
-            let repair = match result {
-                Ok(value) => return Ok(value),
-                Err(error) if repairing => {
-                    return Err(Failure::new(
-                        Code::InvalidResult,
-                        format!("Invalid final Agent result after one format repair: {error}."),
-                    ));
-                }
-                Err(error) => format!(
-                    "Your final response did not match the required schema: {}",
-                    verdict::Issues::repair_detail(error)
-                ),
-            };
-            repairing = true;
-            request.tools.clear();
-            request.tool_choice = Some(ToolChoice::None);
-            request.chat_history.push(Message::Assistant {
-                id: response.message_id,
-                content: response.choice,
-            });
-            let repair = Message::user(format!(
-                "{repair}\nReturn only one JSON object matching the schema."
-            ));
-            turns.input(&repair, true);
-            request.chat_history.push(repair);
-            continue;
-        }
-        if repairing {
-            return Err(Failure::new(
-                Code::InvalidResult,
-                "Invalid final Agent result after one format repair: tools are disabled.",
-            ));
-        }
+        };
+        let result = issues.parse_model(&driver::text(&response));
+        check_deadline(cancellation.is_cancelled(), deadline, Instant::now())?;
+        let repair = match result {
+            Ok(value) => return Ok(value),
+            Err(error) if repairing => {
+                return Err(Failure::new(
+                    Code::InvalidResult,
+                    format!("Invalid final Agent result after one format repair: {error}."),
+                ));
+            }
+            Err(error) => format!(
+                "Your final response did not match the required schema: {}",
+                verdict::Issues::repair_detail(error),
+            ),
+        };
+        repairing = true;
+        request.tools.clear();
+        request.tool_choice = Some(ToolChoice::None);
         request.chat_history.push(Message::Assistant {
             id: response.message_id,
             content: response.choice,
         });
-        let results = turns.call_tools(calls).await?;
-        request.chat_history.push(results);
+        let repair = Message::user(format!(
+            "{repair}\nReturn only one JSON object matching the schema."
+        ));
+        handler
+            .recorder
+            .message(driver.next_number(), &repair, true);
+        request.chat_history.push(repair);
     }
 }
 
@@ -728,56 +613,37 @@ async fn continue_conversation(
         Vec::new(),
         Some(message.into()),
     )));
-    let mut turns = Turns {
-        client: &client,
-        registry: Toolset::Review(&registry),
-        model,
-        output: continuation.output,
-        deadline,
-        cancellation,
-        max_tokens: budgets.max_tokens,
-        max_tool_calls: budgets.max_tool_calls,
-        turn: 0,
-        tokens_used: 0,
-        calls_issued: 0,
-        call_ids: HashSet::new(),
-        recorder,
-    };
-    // The send is recorded at this point, even if cancellation prevents an HTTP attempt.
+    let mut driver = driver::Driver::new(
+        &client.0,
+        driver::Options {
+            model,
+            deadline,
+            cancellation,
+            max_tokens: budgets.max_tokens,
+            max_tool_calls: budgets.max_tool_calls,
+        },
+    );
+    // The send is recorded even if cancellation prevents an HTTP attempt.
     let mut attempts = Vec::new();
-    let answer = answer_follow_up(&mut turns, request, &mut attempts).await;
-    drop(turns);
+    let mut handler = TurnHandler {
+        registry: Toolset::Review(&registry),
+        output: continuation.output,
+        recorder,
+        attempts: &mut attempts,
+    };
+    let answer = driver
+        .run(&mut request, driver::Tools::Offered, &mut handler)
+        .await
+        .map_err(Failure::from)
+        .map(|answer| match answer {
+            driver::Answer::Final(response) => driver::text(&response),
+            driver::Answer::ToolsDisabled => unreachable!("follow-up permits tools"),
+        });
     let cleaned = tools.close().await;
     let answer = cleaned
         .map_err(|error| Failure::new(Code::AgentError, error))
         .and(answer);
     Ok(StartedFollowUp { answer, attempts })
-}
-
-async fn answer_follow_up(
-    turns: &mut Turns<'_>,
-    mut request: CompletionRequest,
-    attempts: &mut Vec<Attempt>,
-) -> Result<String, Failure> {
-    loop {
-        let response = turns.next(&request, attempts).await?;
-        let calls = calls_of(&response);
-        if calls.is_empty() {
-            if response.finish_reason() != Some(FinishReason::Stop) {
-                return Err(Failure::new(
-                    Code::ProviderError,
-                    "Provider ended with tool calls but supplied no callable tool.",
-                ));
-            }
-            return Ok(text_of(&response));
-        }
-        request.chat_history.push(Message::Assistant {
-            id: response.message_id,
-            content: response.choice,
-        });
-        let results = turns.call_tools(calls).await?;
-        request.chat_history.push(results);
-    }
 }
 
 /// The registry's tools as the provider sees them.

@@ -274,9 +274,26 @@ impl Connection {
         hide_always_options: bool,
         known_secrets: Vec<String>,
     ) -> Self {
+        Self::with_redactor(
+            agent_name,
+            auth_hint,
+            stdout,
+            stdin,
+            hide_always_options,
+            StreamRedactor::new(known_secrets),
+        )
+    }
+
+    pub(crate) fn with_redactor(
+        agent_name: impl Into<String>,
+        auth_hint: impl Into<String>,
+        stdout: ChildStdout,
+        stdin: ChildStdin,
+        hide_always_options: bool,
+        redactor: StreamRedactor,
+    ) -> Self {
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
-        let redactor = StreamRedactor::new(known_secrets);
         let signals = Arc::new(ReaderSignals::default());
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,

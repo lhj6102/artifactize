@@ -3,47 +3,6 @@
 use super::identifier;
 use serde::{Deserialize, Serialize};
 
-/// A built-in direct HTTP provider (API key or Codex OAuth): never an ACP CLI or Claude Code.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    clap::ValueEnum,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum HttpProvider {
-    Codex,
-    Openai,
-    Anthropic,
-    Gemini,
-}
-
-impl HttpProvider {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Openai, Self::Anthropic, Self::Gemini];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Openai => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Gemini => "gemini",
-        }
-    }
-
-    pub fn named(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|provider| provider.as_str() == name)
-    }
-}
-
 impl From<HttpProvider> for Provider {
     fn from(provider: HttpProvider) -> Self {
         match provider {
@@ -71,98 +30,7 @@ impl TryFrom<Provider> for HttpProvider {
     }
 }
 
-impl std::fmt::Display for HttpProvider {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Built-in provider names rejected at parse time by [`CustomBackendName`].
-const RESERVED_BUILTIN_NAMES: [&str; 6] = [
-    "codex",
-    "openai",
-    "anthropic",
-    "gemini",
-    "claude-agent",
-    "antigravity",
-];
-
-/// Custom HTTP backend identifier that rejects all built-in provider names
-/// (`codex`, `openai`, `anthropic`, `gemini`, `claude-agent`, `antigravity`) at parse time.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct CustomBackendName(String);
-
-impl CustomBackendName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for CustomBackendName {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        if RESERVED_BUILTIN_NAMES.contains(&name) {
-            return Err(format!(
-                "{name} is a built-in provider name and cannot be used as a custom HTTP backend."
-            ));
-        }
-        identifier(name, "custom backend")?;
-        Ok(Self(name.to_owned()))
-    }
-}
-
-impl<'de> Deserialize<'de> for CustomBackendName {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-impl std::fmt::Display for CustomBackendName {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Direct HTTP backend for Chat (`ChatTarget::Direct`): either a built-in [`HttpProvider`] or a
-/// machine-local custom HTTP provider in `$STATE/auth/providers.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum DirectBackend {
-    Builtin {
-        provider: HttpProvider,
-    },
-    /// Resolved at runtime exclusively against `$STATE/auth/providers.json`
-    /// `Custom::Endpoint` or `Custom::Alias(HttpProvider)`.
-    Custom {
-        name: CustomBackendName,
-    },
-}
-
-impl DirectBackend {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Builtin { provider } => provider.as_str(),
-            Self::Custom { name } => name.as_str(),
-        }
-    }
-
-    pub fn to_backend(&self) -> Backend {
-        match self {
-            Self::Builtin { provider } => Backend::from(Provider::from(*provider)),
-            Self::Custom { name } => Backend(name.as_str().to_owned()),
-        }
-    }
-}
-
-impl std::fmt::Display for DirectBackend {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
+pub use artifactize_provider::names::{CustomBackendName, DirectBackend, HttpProvider};
 
 /// A built-in eval/direct provider: one artifactize reaches with a sign-in, an API key, or
 /// isolated Claude Code (`claude-agent`). Chat-only ACP agents (including Antigravity) live
@@ -265,7 +133,7 @@ impl Backend {
 
     /// Whether this name is reserved and cannot be used for a custom HTTP provider.
     pub(crate) fn is_reserved_custom(&self) -> bool {
-        RESERVED_BUILTIN_NAMES.contains(&self.0.as_str())
+        artifactize_provider::names::is_reserved_custom(&self.0)
     }
 }
 
@@ -305,5 +173,11 @@ impl<'de> Deserialize<'de> for Backend {
 impl std::fmt::Display for Backend {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+impl From<&DirectBackend> for Backend {
+    fn from(direct: &DirectBackend) -> Self {
+        Self(direct.as_str().to_owned())
     }
 }

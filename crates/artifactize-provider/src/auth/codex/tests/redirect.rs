@@ -1,5 +1,5 @@
 //! Verify both redirect policies without contacting Codex or binding its registered port.
-use super::*;
+use super::super::*;
 use crate::{auth::codex::tests::jwt, llm::tests::Server};
 use rig_core::test_utils::MockHttpResponse;
 
@@ -25,8 +25,8 @@ async fn ephemeral_redirect_matches_the_listener_and_token_exchange() {
 
 async fn assert_redirect_exchange(listener: Option<Callback>, redirect: &str) {
     let callback_expected = listener.is_some();
-    let directory = crate::test_os::tempdir();
-    let storage = Storage::new(Some(directory.path()), None, Tokens::Codex).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let storage = super::storage(directory.path());
     Server::run(
         vec![MockHttpResponse::success(
             json!({
@@ -38,13 +38,13 @@ async fn assert_redirect_exchange(listener: Option<Callback>, redirect: &str) {
         )],
         async |server| {
             let (send, receive) = oneshot::channel();
-            sign_in(
+            sign_in_opening(
                 &storage,
                 &server.base.parse().unwrap(),
                 listener,
                 redirect,
                 Some(receive),
-                false,
+                None::<fn(&OsStr) -> std::future::Ready<std::io::Result<()>>>,
                 |url, callback| {
                     assert_eq!(callback, callback_expected);
                     let pairs: BTreeMap<_, _> = url.query_pairs().into_owned().collect();

@@ -11,7 +11,7 @@ fn public_summary_allowlist_survives_every_chunk_split_utf8_crlf_and_multiline_s
         let events = sink.take(2, 3);
         assert_eq!(events.len(), 1, "split {split}");
         assert_eq!(events[0].text, "공개 요약");
-        assert!(events[0].block.ends_with("-1"));
+        assert!(matches!(&events[0].block, Block::Summary { index: 1, .. }));
     }
     let sink = Sink::default();
     let mut observer = Observer::default();

@@ -201,3 +201,40 @@ fn a_saved_key_passes_the_checks_of_a_typed_one() {
         );
     }
 }
+
+#[tokio::test]
+async fn provider_inspection_leaves_the_legacy_file_and_a_write_transfers_ownership() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let legacy = Storage::new(Some(&state), None, Tokens::Remote).unwrap();
+    let old = serde_json::json!({"custom":{"legacy":{"kind":"alias","provider":"codex"}}});
+    legacy.save("providers.json", &old).unwrap();
+    legacy
+        .save("remote-token.json", &secret("remote-only"))
+        .unwrap();
+
+    let inspected = super::providers::list(Some(&state), None).unwrap();
+    assert!(inspected.custom.contains_key("legacy"));
+    assert!(legacy.directory.join("providers.json").exists());
+    let provider = super::credential_location(Some(&state), None, Tokens::Providers).unwrap();
+    assert!(!provider.path().exists());
+
+    super::providers::remove_custom(Some(&state), None, &"legacy".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(!legacy.directory.join("providers.json").exists());
+    assert!(provider.path().join("providers.json").exists());
+    assert_eq!(
+        legacy.read("remote-token.json").unwrap(),
+        Some(secret("remote-only"))
+    );
+
+    // A stale process cannot put a removed key or endpoint back into use.
+    legacy.save("providers.json", &old).unwrap();
+    assert!(
+        super::providers::list(Some(&state), None)
+            .unwrap()
+            .custom
+            .is_empty()
+    );
+}

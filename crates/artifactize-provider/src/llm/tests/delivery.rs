@@ -1,6 +1,6 @@
 //! Offline staged SSE exercises delivered data before part/turn completion and keeps replay safe.
-use super::*;
-use crate::agent::session::{self, DeliveryKind, DeliveryState, Header, Kind, Recorder};
+use super::super::delivery::{Delivery, DeliveryKind, DeliveryState};
+use super::super::*;
 use rig_core::{completion::CompletionRequest, message::Message, providers::openai::OpenAIConfig};
 use serde_json::json;
 use tokio::{
@@ -31,7 +31,7 @@ tokio::task_local! {
 
 /// Signal the paused clock only after the last small delta has reached the buffer, not when
 /// the server wrote it: loopback socket progress need not be synchronous with fixture writes.
-pub(super) fn text_buffered(text: &str) {
+pub(crate) fn text_buffered(text: &str) {
     if text == LAST_EARLY_TEXT {
         let _ = TEXT_BUFFERED.try_with(|buffered| {
             if let Some(ready) = buffered.take() {
@@ -89,7 +89,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) {
 
 #[tokio::test(start_paused = true)]
 async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_enters_delivery() {
-    let listener = crate::test_os::tcp::async_loopback_listener();
+    let listener = super::loopback().await;
     let address = listener.local_addr().unwrap();
     let (release_tx, release_rx) = oneshot::channel();
     let server = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -201,7 +201,7 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
             .await
             .unwrap();
     }));
-    let client = Client::Openai(
+    let client = Client::from_openai(
         Box::new(
             OpenAIConfig::new("fixture-key")
                 .with_base_url(format!("http://{address}/v1"))
@@ -210,9 +210,6 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
         ),
         "fixture-key".into(),
     );
-    let root = crate::test_os::tempdir();
-    let mut recorder = Recorder::test(root.path(), "stream-fixture");
-    recorder.start(Header::default());
     let cancellation = CancellationToken::new();
     let mut attempts = Vec::new();
     let mut release = Some(release_tx);
@@ -223,9 +220,8 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
     let response = with_held_clock(async {
         let model = "fixture-model".parse().unwrap();
         let mut tokens_used = 0;
-        let mut receive = |event: session::Delivery| {
+        let mut receive = |event: Delivery| {
             received.push(event.clone());
-            recorder.event(Kind::Delivery(event));
             let summary = received
                 .iter()
                 .filter(|event| event.kind == DeliveryKind::Summary)
@@ -240,19 +236,6 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
                 && text.contains("Visible first visible second")
                 && release.is_some()
             {
-                let saved = session::Conversation::load(&session::path(
-                    root.path(),
-                    &"stream-fixture".parse().unwrap(),
-                ))
-                .unwrap()
-                .unwrap();
-                assert!(
-                    saved
-                        .events()
-                        .iter()
-                        .any(|event| matches!(event.kind, Kind::Delivery(_)))
-                );
-                assert!(saved.history().unwrap().is_empty());
                 early_observed = true;
                 release.take().unwrap().send(()).unwrap();
             }
@@ -304,41 +287,25 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
             .all(|event| !event.text.contains("PRIVATE_RAW")
                 && !event.text.contains("PRIVATE_ENCRYPTED"))
     );
-    let mut transcript = session::transcript::Transcript::default();
-    let mut blocks = std::collections::BTreeMap::new();
-    for delivery in received {
-        for patch in transcript.apply(&session::Event {
-            at: None,
-            send: None,
-            kind: Kind::Delivery(delivery),
-        }) {
-            blocks.insert(patch.id, patch.text);
-        }
-    }
-    for patch in transcript.apply(&session::Event {
-        at: None,
-        send: None,
-        kind: Kind::Message(session::MessageEvent::new(
-            1,
-            Message::Assistant {
-                id: response.message_id,
-                content: response.choice,
-            },
-            false,
-            vec![],
-            None,
-        )),
-    }) {
-        blocks.insert(patch.id, patch.text);
-    }
-    let shown = blocks.values().cloned().collect::<String>();
-    assert_eq!(shown.matches("Visible first visible second").count(), 1);
-    assert_eq!(shown.matches("Public first public second").count(), 1);
+    assert!(
+        received
+            .iter()
+            .any(|event| event.state == DeliveryState::Complete
+                && event.kind == DeliveryKind::Text
+                && event.text.contains("Visible first visible second"))
+    );
+    assert!(
+        received
+            .iter()
+            .any(|event| event.state == DeliveryState::Complete
+                && event.kind == DeliveryKind::Summary
+                && event.text.contains("Public first public second"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_text_keeps_partial_and_does_not_retry() {
-    let listener = crate::test_os::tcp::async_loopback_listener();
+    let listener = super::loopback().await;
     let address = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = oneshot::channel();
     let server = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -370,7 +337,7 @@ async fn cancelled_text_keeps_partial_and_does_not_retry() {
             .unwrap();
         let _ = stop_rx.await;
     }));
-    let client = Client::Openai(
+    let client = Client::from_openai(
         Box::new(
             OpenAIConfig::new("fixture")
                 .with_base_url(format!("http://{address}/v1"))
@@ -386,7 +353,7 @@ async fn cancelled_text_keeps_partial_and_does_not_retry() {
     let request = CompletionRequest::new(Message::user("fixture"));
     let model = "fixture-model".parse().unwrap();
     let mut tokens_used = 0;
-    let mut receive = |event: session::Delivery| {
+    let mut receive = |event: Delivery| {
         if event.text.contains("partial visible") {
             cancel.cancel();
         }

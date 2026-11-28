@@ -81,7 +81,10 @@ pub enum Details {
         test_endpoint: Option<llm::TestEndpoint>,
     },
     Providers {
-        custom: std::collections::BTreeMap<Backend, auth::providers::CustomView>,
+        custom: std::collections::BTreeMap<
+            crate::config::CustomBackendName,
+            auth::providers::CustomView,
+        >,
     },
     NoRemote {
         configured: bool,
@@ -295,7 +298,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
                 if present { "present" } else { "absent" }
             ),
         };
-        match llm::test_endpoint(backend) {
+        match llm::test_endpoint(backend.into()) {
             Ok(None) => report.add(
                 name,
                 if present {
@@ -312,7 +315,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
                 CheckStatus::Warn,
                 &format!(
                     "{key}; {} sends this backend's requests to the local test endpoint {endpoint}.",
-                    llm::base_url_variable(backend).unwrap_or_default()
+                    llm::base_url_variable(backend.into()).unwrap_or_default()
                 ),
                 Details::ApiKey { present, test_endpoint: Some(endpoint) },
             ),

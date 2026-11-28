@@ -99,7 +99,7 @@ const ENDPOINT_HEX_BYTES: usize = 64;
 fn name(value: &str) -> bool {
     super::identifier(value, "").is_ok()
 }
-identity!(ModelId, |value: &str| !value.trim().is_empty());
+pub use artifactize_provider::names::ModelId;
 identity!(ProfileName, name);
 identity!(ToolFqn, |value: &str| ToolFqn::namespace(value).is_ok());
 // Published tool names concatenate an operation and Artifact name with `_`; each

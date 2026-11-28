@@ -14,6 +14,7 @@ use crate::{
     config::{Provider, read_workspace_config},
     llm::Api,
 };
+use rig_core::message::AssistantContent;
 
 mod budgets;
 mod follow_up;
@@ -152,22 +153,22 @@ impl Fixture {
             _ => unreachable!(),
         };
         let client = match backend.builtin().expect("a built-in provider") {
-            Provider::Openai => Client::Openai(
+            Provider::Openai => Client(artifactize_provider::llm::Client::from_openai(
                 Box::new(
                     OpenAIConfig::new("fake-openai-key")
                         .connect(http.clone())
                         .responses("exact-model"),
                 ),
                 "fake-openai-key".into(),
-            ),
-            Provider::Anthropic => Client::Anthropic(
+            )),
+            Provider::Anthropic => Client(artifactize_provider::llm::Client::from_anthropic(
                 Box::new(
                     AnthropicConfig::new("fake-anthropic-key")
                         .connect(http.clone())
                         .completion("exact-model"),
                 ),
                 "fake-anthropic-key".into(),
-            ),
+            )),
             Provider::Codex | Provider::Gemini | Provider::ClaudeAgent => {
                 unreachable!("Codex, Gemini and Claude Code reviews are tested on their own")
             }

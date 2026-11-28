@@ -55,6 +55,7 @@ impl WarmChild {
         launch: &VerifiedAcpLaunch,
         generation: u64,
         worktree: &Path,
+        managed: &crate::auth::ManagedSecrets,
     ) -> Result<Self, Problem> {
         let (verified_file, verified_cwd) = launch.open_and_reverify_before_exec(worktree)?;
         let cwd_identity = platform::file_identity(&verified_cwd).map_err(|error| {
@@ -109,13 +110,13 @@ impl WarmChild {
             }
             kept
         });
-        let connection = Connection::new(
+        let connection = Connection::with_redactor(
             &spec.name,
             &spec.install_hint,
             stdout,
             stdin,
             spec.hide_always_options,
-            spec.known_secrets(),
+            managed.stream_with(spec.known_secrets()),
         );
         Ok(Self {
             session_id,

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
 const execute = promisify(execFile);
-const CRATES = ["artifactize", "artifactize-core", "artifactize-tools", "artifactize-mcp", "artifactize-foundation"];
+const CRATES = ["artifactize", "artifactize-core", "artifactize-tools", "artifactize-mcp", "artifactize-foundation", "artifactize-provider"];
 const PAGES = ["", "ko/", "docs/", "docs/ko/", "install.sh", "install.ps1"];
 // Leave time for the enclosing 30-second eval to save an address-specific diagnostic.
 const OBSERVATION_MS = 25000;

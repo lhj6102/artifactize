@@ -426,6 +426,14 @@ impl AgentSpec {
     /// (`C-TRUST-BEFORE-WORKTREE`).
     pub fn build_env(&self, for_worktree: bool) -> BTreeMap<OsString, OsString> {
         let mut env = platform::environment::for_command();
+        // A custom configuration can explicitly set a provider key below; the default
+        // agent does not inherit keys configured for the direct HTTP transport.
+        for provider in crate::config::HttpProvider::ALL {
+            if let Some(variable) = crate::auth::providers::key_variable(provider.into()) {
+                platform::environment::remove(&mut env, variable);
+            }
+        }
+
         for (key, value) in &self.extra_env {
             platform::environment::set(&mut env, key, value);
         }

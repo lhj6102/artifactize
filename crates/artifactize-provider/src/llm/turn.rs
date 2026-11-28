@@ -6,8 +6,8 @@ impl Client {
     /// before producing any output or usage, or with a failure of the provider's output
     /// ([`Failure::output_failed`]): at any turn, since every request replays the whole
     /// conversation up to its last tool results. A retry waits as long as the provider's
-    /// `Retry-After` asks, or a short backoff, within the review's deadline. Every attempt
-    /// keeps its counters, and its tokens count against the review's `maxTokens`: an output
+    /// `Retry-After` asks, or a short backoff, within the caller's deadline. Every attempt
+    /// keeps its counters, and its tokens count against the caller's token budget: an output
     /// failure is not sent again once they reach it. A delivered response that fails
     /// [`validate_response`] for another reason fails its attempt and is not retried.
     pub async fn turn(
@@ -26,7 +26,7 @@ impl Client {
         request: &CompletionRequest,
         context: Turn<'_>,
         attempts: &mut Vec<Attempt>,
-        observe: &mut impl FnMut(crate::agent::session::Delivery),
+        observe: &mut impl FnMut(delivery::Delivery),
     ) -> Result<CompletionResponse, Failure> {
         for attempt in 1..=ATTEMPTS {
             if context.cancellation.is_cancelled() {
@@ -43,7 +43,7 @@ impl Client {
             );
             let mut emitted = false;
             let mut tail = degenerate::Tail::default();
-            let sink = delivery::Sink::default();
+            let sink = delivery::Sink::with_inventory(self.inventory());
             // Task-local registration encloses opening AND every poll, not just request creation.
             let (result, partial) = sink
                 .scope(async {
@@ -108,13 +108,13 @@ impl Client {
                         observe(event);
                     }
                     if let Err(error) = &result {
-                        observe(crate::agent::session::Delivery {
+                        observe(delivery::Delivery {
                             turn: context.number,
                             attempt,
-                            block: crate::types::DeliveryBlock::attempt(),
-                            kind: crate::agent::session::DeliveryKind::Text,
+                            block: delivery::Block::Attempt,
+                            kind: delivery::DeliveryKind::Text,
                             text: error.message.clone(),
-                            state: crate::agent::session::DeliveryState::Interrupted,
+                            state: delivery::DeliveryState::Interrupted,
                         });
                     }
                     (result, Some(partial))
@@ -137,9 +137,12 @@ impl Client {
                 .unwrap_or(0);
             *context.tokens_used = context.tokens_used.saturating_add(spent);
             let result = result.and_then(|response| {
-                validate_response(&response, context.model)
-                    .map(|()| response)
-                    .map_err(Classified::from)
+                let inventory = self.inventory();
+                validate_response(&response, context.model).map_err(|mut error| {
+                    error.message = inventory.scrub(&error.message);
+                    error
+                })?;
+                protect_response(response, &inventory).map_err(Classified::from)
             });
             attempts.push(Attempt {
                 turn: context.number,
@@ -185,7 +188,7 @@ impl Client {
                 return Err(Failure::new(
                     failure.code,
                     format!(
-                        "{}. The provider asked to retry after {:.1} s, past the review deadline.",
+                        "{}. The provider asked to retry after {:.1} s, past the request deadline.",
                         failure.message.trim_end_matches('.'),
                         wait.as_secs_f64()
                     ),
@@ -207,9 +210,9 @@ pub struct Turn<'a> {
     pub model: &'a ModelId,
     pub deadline: Instant,
     pub cancellation: &'a CancellationToken,
-    /// The review's `maxTokens`, if any.
+    /// The caller's token budget, if any.
     pub max_tokens: Option<u64>,
-    /// The tokens the review has spent; every attempt of the turn adds its own.
+    /// The tokens already spent; every attempt of the turn adds its own.
     pub tokens_used: &'a mut u64,
 }
 
@@ -262,4 +265,48 @@ fn validate_response(response: &CompletionResponse, model: &ModelId) -> Result<(
         });
     }
     Ok(())
+}
+
+fn protect_response(
+    mut response: CompletionResponse,
+    inventory: &Inventory,
+) -> Result<CompletionResponse, Failure> {
+    use rig_core::message::AssistantContent;
+    let invalid = || {
+        Failure::new(
+            Code::ProviderError,
+            "Provider response contained a protected credential in a tool call.",
+        )
+    };
+    for item in &mut response.choice {
+        match item {
+            AssistantContent::ToolCall(call) => {
+                let mut wire = serde_json::to_value(&*call).map_err(|_| invalid())?;
+                if inventory.scrub_json(&mut wire) {
+                    return Err(invalid());
+                }
+            }
+            AssistantContent::Text(text) => text.text = inventory.scrub(&text.text),
+            other => {
+                // Altering opaque replay/signature data would make the replay invalid.
+                let mut wire = serde_json::to_value(&*other).map_err(|_| invalid())?;
+                if inventory.scrub_json(&mut wire) {
+                    *other = AssistantContent::text(crate::secret::REDACTED);
+                }
+            }
+        }
+    }
+    for id in [
+        &mut response.message_id,
+        &mut response.response_id,
+        &mut response.provider_request_id,
+        &mut response.model,
+    ] {
+        if id.as_ref().is_some_and(|id| inventory.contains(id)) {
+            *id = None;
+        }
+    }
+    response.provider = inventory.scrub(&response.provider);
+    inventory.scrub_json(&mut response.raw);
+    Ok(response)
 }

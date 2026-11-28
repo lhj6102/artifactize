@@ -5,6 +5,7 @@ mod response;
 pub use resolver::Launch;
 
 use artifactize_core::{
+    auth::ManagedSecrets,
     runs,
     verify_tools::{self, Call, Error, Output},
 };
@@ -32,6 +33,7 @@ impl Server {
         &self,
         call: Call,
         transport: RequestContext<RoleServer>,
+        secrets: &ManagedSecrets,
     ) -> Result<Output, Error> {
         let context = self
             .resolver
@@ -44,8 +46,10 @@ impl Server {
         call.execute(&context, transport.ct, |event| {
             sequence += 1;
             let notification = token.clone().map(|token| {
+                let mut event = serde_json::to_value(&event).expect("Run event serializes");
+                secrets.scrub_json(&mut event);
                 ProgressNotificationParam::new(token, f64::from(sequence))
-                    .with_message(serde_json::to_string(&event).expect("Run event serializes"))
+                    .with_message(event.to_string())
             });
             let peer = transport.peer.clone();
             async move {
@@ -108,16 +112,25 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let call = Call::parse(
-            &request.name,
-            request.arguments.unwrap_or_default(),
-            time::OffsetDateTime::now_utc(),
-        );
+        let secrets = self.resolver.secrets();
+        let mut payload = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        if secrets.scrub_json(&mut payload) || secrets.contains(&request.name) {
+            return encode(
+                Err(Error::Operation(
+                    "MCP arguments contained a protected credential.".into(),
+                )),
+                &secrets,
+            );
+        }
+        let serde_json::Value::Object(arguments) = payload else {
+            unreachable!("scrubbing preserves object shape")
+        };
+        let call = Call::parse(&request.name, arguments, time::OffsetDateTime::now_utc());
         let operation = match call {
-            Ok(call) => self.invoke(call, context).await,
+            Ok(call) => self.invoke(call, context, &secrets).await,
             Err(error) => Err(Error::Arguments(error)),
         };
-        encode(operation)
+        encode(operation, &secrets)
     }
 }
 

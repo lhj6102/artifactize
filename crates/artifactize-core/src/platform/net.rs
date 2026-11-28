@@ -52,35 +52,6 @@ fn listen(address: SocketAddr, ipv6: Ipv6, backlog: i32) -> io::Result<TcpListen
     TcpListener::from_std(socket.into())
 }
 
-pub(crate) fn address_in_use(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::AddrInUse {
-        return true;
-    }
-    // Winsock reports an exclusive bind collision as WSAEACCES as well as WSAEADDRINUSE.
-    #[cfg(windows)]
-    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEACCES) {
-        return true;
-    }
-    false
-}
-
-/// An IPv4-only host need not reserve an address it cannot serve.
-pub(crate) fn ipv6_unavailable(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::AddrNotAvailable {
-        return true;
-    }
-    #[cfg(unix)]
-    let unsupported = [libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];
-    #[cfg(windows)]
-    let unsupported = {
-        use windows_sys::Win32::Networking::WinSock::{WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT};
-        [WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT]
-    };
-    error
-        .raw_os_error()
-        .is_some_and(|code| unsupported.contains(&code))
-}
-
 #[cfg(windows)]
 fn exclusive(socket: &Socket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
@@ -106,6 +77,3 @@ fn exclusive(socket: &Socket) -> io::Result<()> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-pub(crate) mod fixtures;

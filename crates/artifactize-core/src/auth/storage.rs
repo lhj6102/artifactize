@@ -40,18 +40,17 @@ pub(crate) struct Location {
 }
 
 impl Location {
-    pub fn find(state: Option<&Path>, repo: Option<&Path>) -> Result<Self, String> {
-        Self::find_in(state, repo, "auth")
-    }
-
     pub fn find_in(
         state: Option<&Path>,
         repo: Option<&Path>,
         folder: &str,
     ) -> Result<Self, String> {
-        let directory = crate::store::state_dir(state)?.join(folder);
+        Self::at(crate::store::state_dir(state)?.join(folder), repo)
+    }
+
+    pub fn at(directory: PathBuf, repo: Option<&Path>) -> Result<Self, String> {
         let directory =
-            crate::workspace::canonical_target(&directory).map_err(|e| e.to_string())?;
+            crate::workspace::canonical_target(&directory).map_err(|error| error.to_string())?;
         let mut marked = None;
         for ancestor in directory.ancestors() {
             let kind =

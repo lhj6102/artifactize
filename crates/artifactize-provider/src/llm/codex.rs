@@ -14,8 +14,6 @@
 //! fresh `session_id` per request instead (0xPlaygrounds/rig#2719), which artifactize
 //! turns off.
 
-use std::path::{Path, PathBuf};
-
 use reqwest::StatusCode;
 use rig_core::{
     Model,
@@ -80,11 +78,10 @@ pub fn user_agent() -> String {
 }
 
 pub struct Codex {
-    model: crate::config::ModelId,
+    model: crate::names::ModelId,
     /// The validated API root; text only where the HTTP adapter wants it.
     base: reqwest::Url,
-    state: PathBuf,
-    repo: PathBuf,
+    location: Result<crate::auth::Location, String>,
     http: reqwest::Client,
     /// Every access token a turn of this client sent: a provider error may echo any of them.
     sent: std::sync::Mutex<Vec<String>>,
@@ -92,16 +89,14 @@ pub struct Codex {
 
 impl Codex {
     pub(super) fn new(
-        model: &crate::config::ModelId,
+        model: &crate::names::ModelId,
         base: reqwest::Url,
-        state: &Path,
-        repo: &Path,
+        location: Result<crate::auth::Location, String>,
     ) -> Result<Self, String> {
         Ok(Self {
             model: model.clone(),
             base,
-            state: state.into(),
-            repo: repo.into(),
+            location,
             http: super::http_client()?,
             sent: std::sync::Mutex::new(Vec::new()),
         })
@@ -115,7 +110,7 @@ impl Codex {
     /// The Responses model for one turn, with credentials read (and refreshed) now.
     /// Callers must never print or log the token it carries.
     pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
-        let token = auth::access_token(Some(&self.state), Some(&self.repo)).await?;
+        let token = auth::access_token(self.location.as_ref().map_err(String::as_str)).await?;
         {
             let mut sent = self.sent.lock().expect("sent tokens lock");
             if !sent.contains(&token.access_token) {
@@ -235,7 +230,7 @@ fn picker_models(data: &[u8]) -> Result<Vec<super::models::ListedModel>, String>
         .filter_map(|model| model.0.map(|crate::json::Object(model)| model))
         .filter(|model| model.visibility.0.as_deref() == Some("list"))
         .map(|model| {
-            let slug: crate::config::ModelId = model
+            let slug: crate::names::ModelId = model
                 .slug
                 .0
                 .and_then(|slug| slug.parse().ok())
@@ -257,12 +252,13 @@ fn picker_models(data: &[u8]) -> Result<Vec<super::models::ListedModel>, String>
 /// server order, from `GET <root>/models?client_version=…` as the Codex CLI asks.
 pub(super) async fn models(
     base: &reqwest::Url,
-    state: Option<&Path>,
-    repo: Option<&Path>,
+    location: Result<&crate::auth::Location, &str>,
+    mut managed: crate::secret::Inventory,
 ) -> Result<Vec<super::models::ListedModel>, String> {
-    let token = auth::access_token(state, repo)
+    let token = auth::access_token(location)
         .await
         .map_err(|error| error.message)?;
+    managed.include(token.access_token.clone());
     let base = base.as_str().trim_end_matches('/');
     let response = super::http_client()?
         .get(format!("{base}/models?client_version={CLIENT_VERSION}"))
@@ -282,14 +278,13 @@ pub(super) async fn models(
         let now = auth::now().ok();
         // The provider's text answers a request that carried the access token: the whole,
         // unclipped text is checked before anything is cut.
-        let text = crate::secret::server_text(
+        let text = managed.diagnostic(
             &describe_text(
                 Some(status),
                 body.as_ref(),
                 || "Codex model listing failed.".to_owned(),
                 now,
             ),
-            &[&token.access_token],
             super::MAX_DIAGNOSTIC_CHARS,
         );
         return Err(if text == crate::secret::WITHHELD {
@@ -301,7 +296,7 @@ pub(super) async fn models(
             text
         });
     }
-    picker_models(&data)
+    picker_models(&data).map(|models| super::models::scrub_models(models, &managed))
 }
 
 /// A Codex provider error as text, cleaned for a terminal but not clipped: callers decide

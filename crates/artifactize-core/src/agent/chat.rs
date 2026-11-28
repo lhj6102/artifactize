@@ -1,18 +1,15 @@
 //! Conversational turns reuse the Agent provider loop without the verdict schema or repair.
-use std::{borrow::Cow, collections::HashSet, path::Path, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 
-use rig_core::{
-    completion::{CompletionRequest, FinishReason},
-    message::Message,
-};
+use artifactize_provider::llm::driver;
+use rig_core::{completion::CompletionRequest, message::Message};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Toolset, Turns, calls_of, check_deadline, definitions,
+    Toolset, TurnHandler, check_deadline, definitions,
     error::{Code, Failure},
     session::Recorder,
-    text_of,
 };
 use crate::{
     chat::{DirectSelection, tools::Tools},
@@ -67,7 +64,7 @@ pub(crate) async fn turn(
 ) -> Result<String, Failure> {
     let deadline = Instant::now() + TURN_TIMEOUT;
     check_deadline(cancellation.is_cancelled(), deadline, Instant::now())?;
-    let backend = selection.backend.to_backend();
+    let backend = crate::config::Backend::from(&selection.backend);
     let route = llm::route(
         &backend,
         Some(context.state()),
@@ -93,40 +90,33 @@ pub(crate) async fn turn(
         selection.effort.as_deref(),
         recorder.id(),
     ));
-    let mut turns = Turns {
-        client: &client,
-        registry: Toolset::Chat(tools),
-        model: &selection.model,
-        output: tools.output(),
-        deadline,
-        cancellation,
-        max_tokens: None,
-        max_tool_calls: None,
-        turn: 0,
-        tokens_used: 0,
-        calls_issued: 0,
-        call_ids: HashSet::new(),
-        recorder,
-    };
+    let mut driver = driver::Driver::new(
+        &client.0,
+        driver::Options {
+            model: &selection.model,
+            deadline,
+            cancellation,
+            max_tokens: None,
+            max_tool_calls: None,
+        },
+    );
     let mut attempts = Vec::new();
-    loop {
-        let response = turns.next(&request, &mut attempts).await?;
-        let calls = calls_of(&response);
-        if calls.is_empty() {
-            if response.finish_reason() != Some(FinishReason::Stop) {
-                return Err(Failure::new(
-                    Code::ProviderError,
-                    "Provider ended without an answer or a callable tool.",
-                ));
-            }
-            return Ok(text_of(&response));
-        }
-        // The relocation note is startup context, not a repeat instruction on tool replies.
-        request.chat_history[0] = Message::system(SYSTEM);
-        request.chat_history.push(Message::Assistant {
-            id: response.message_id,
-            content: response.choice,
-        });
-        request.chat_history.push(turns.call_tools(calls).await?);
+    let mut handler = TurnHandler {
+        registry: Toolset::Chat(tools),
+        output: tools.output(),
+        recorder,
+        attempts: &mut attempts,
+    };
+    match driver
+        .run(&mut request, driver::Tools::Offered, &mut handler)
+        .await
+    {
+        Ok(driver::Answer::Final(response)) => Ok(driver::text(&response)),
+        Ok(driver::Answer::ToolsDisabled) => unreachable!("direct chat permits tools"),
+        Err(failure) if failure.message == driver::NO_CALLABLE_TOOL => Err(Failure::new(
+            Code::ProviderError,
+            "Provider ended without an answer or a callable tool.",
+        )),
+        Err(failure) => Err(failure.into()),
     }
 }

@@ -106,13 +106,10 @@ pub(super) struct FileToken {
     pub(super) expires_at: Option<Timestamp>,
 }
 
-pub(super) fn read_auth_file_at(path: &Path, now: Timestamp) -> Result<FileToken, AuthFileError> {
-    let name = crate::platform::path_text(path);
-    let unreadable = |reason: &str| {
-        AuthFileError::Unreadable(format!(
-            "{AUTH_FILE_VARIABLE}: cannot read {name}: {reason}."
-        ))
-    };
+fn read_file(
+    path: &Path,
+    unreadable: impl Fn(&str) -> AuthFileError,
+) -> Result<Option<AuthFileTokens>, AuthFileError> {
     let file =
         crate::platform::open_regular(path).map_err(|error| unreadable(&error.to_string()))?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
@@ -128,10 +125,28 @@ pub(super) fn read_auth_file_at(path: &Path, now: Timestamp) -> Result<FileToken
     }
     let auth: crate::json::Optional<crate::json::Object<AuthFile>> =
         serde_json::from_slice(&data).map_err(|_| unreadable("it is not a Codex auth file"))?;
-    let tokens = auth
+    Ok(auth
         .0
         .and_then(|crate::json::Object(auth)| auth.tokens.0)
-        .map(|crate::json::Object(tokens)| tokens);
+        .map(|crate::json::Object(tokens)| tokens))
+}
+
+pub(super) fn secret_values(path: &Path) -> Result<Vec<String>, AuthFileError> {
+    let tokens = read_file(path, |reason| AuthFileError::Unreadable(reason.to_owned()))?;
+    Ok(tokens
+        .and_then(|tokens| tokens.access_token.0)
+        .into_iter()
+        .collect())
+}
+
+pub(super) fn read_auth_file_at(path: &Path, now: Timestamp) -> Result<FileToken, AuthFileError> {
+    let name = crate::platform::path_text(path);
+    let unreadable = |reason: &str| {
+        AuthFileError::Unreadable(format!(
+            "{AUTH_FILE_VARIABLE}: cannot read {name}: {reason}."
+        ))
+    };
+    let tokens = read_file(path, unreadable)?;
     let access_token = tokens
         .as_ref()
         .and_then(|tokens| tokens.access_token.0.as_deref())

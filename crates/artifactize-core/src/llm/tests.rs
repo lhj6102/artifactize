@@ -1,9 +1,6 @@
 //! A loopback HTTP server that replays canned provider responses, and the test endpoint rules.
 
-use std::{cell::RefCell, collections::BTreeMap};
-
 use rig_core::test_utils::MockHttpResponse;
-use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -13,16 +10,8 @@ use tokio::{
 // task's stack; both headers and bodies keep accumulating until their framing is complete.
 const READ_CHUNK_BYTES: usize = 4096;
 
-#[derive(Clone)]
-pub(crate) struct Request {
-    pub line: String,
-    pub headers: BTreeMap<String, String>,
-    pub body: Value,
-}
-
 pub(crate) struct Server {
     pub base: String,
-    requests: RefCell<Vec<Request>>,
 }
 
 impl Server {
@@ -35,7 +24,6 @@ impl Server {
         let listener = crate::test_os::tcp::async_loopback_listener();
         let server = Self {
             base: format!("http://{}/v1", listener.local_addr().unwrap()),
-            requests: RefCell::default(),
         };
         let mut exercise = std::pin::pin!(exercise(&server));
         tokio::select! {
@@ -59,15 +47,12 @@ impl Server {
                 }
             };
             let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
-            let mut lines = head.lines();
-            let line = lines.next().unwrap().to_owned();
-            let headers: BTreeMap<String, String> = lines
+            let length = head
+                .lines()
+                .skip(1)
                 .filter_map(|line| line.split_once(':'))
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
-                .collect();
-            let length = headers
-                .get("content-length")
-                .map(|value| value.parse().unwrap())
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
                 .unwrap_or(0);
             while bytes.len() < end + length {
                 let mut buffer = [0; READ_CHUNK_BYTES];
@@ -75,19 +60,6 @@ impl Server {
                 assert_ne!(count, 0);
                 bytes.extend_from_slice(&buffer[..count]);
             }
-            // A form body is kept as its raw text.
-            let raw = &bytes[end..end + length];
-            let body = if length == 0 {
-                Value::Null
-            } else {
-                serde_json::from_slice(raw)
-                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(raw).into_owned()))
-            };
-            self.requests.borrow_mut().push(Request {
-                line,
-                headers,
-                body,
-            });
             let (status, body, content_type) = match response {
                 MockHttpResponse::Success(body) => (200, body, "application/json".to_owned()),
                 MockHttpResponse::SuccessWithHeaders(body, headers) => (
@@ -116,10 +88,6 @@ impl Server {
             socket.write_all(&body).await.unwrap();
         }
     }
-
-    pub fn requests(&self) -> Vec<Request> {
-        self.requests.borrow().clone()
-    }
 }
 
 #[test]
@@ -140,107 +108,4 @@ fn http_client_rejects_claude_agent_backend() {
             .message
             .contains("Unsupported client backend: claude-agent")
     );
-}
-
-#[test]
-fn test_endpoints_are_loopback_only() {
-    for (value, expected) in [
-        ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1"),
-        ("http://127.0.0.1:8080/v1/", "http://127.0.0.1:8080/v1"),
-        ("http://127.1.2.3:9/root", "http://127.1.2.3:9/root"),
-        ("http://LOCALHOST:9", "http://localhost:9"),
-        ("https://[::1]:8443/", "https://[::1]:8443"),
-    ] {
-        assert_eq!(
-            super::loopback_url(value).unwrap().root(),
-            expected,
-            "{value}"
-        );
-    }
-    for value in [
-        "https://api.openai.com/v1",
-        "http://10.0.0.1/v1",
-        "http://0.0.0.0:8080",
-        "http://[::ffff:10.0.0.1]/",
-        "http://localhost.example/",
-        "http://user:secret@127.0.0.1/",
-        "http://127.0.0.1/?key=1",
-        "http://127.0.0.1/#part",
-        "ftp://127.0.0.1/",
-        "127.0.0.1:8080",
-        "",
-    ] {
-        assert!(super::loopback_url(value).is_err(), "{value}");
-    }
-}
-
-#[test]
-fn retry_after_reads_milliseconds_seconds_and_http_dates() {
-    use rig_core::http_client::{HeaderMap, HeaderValue};
-    use std::time::Duration;
-    let now = time::OffsetDateTime::from_unix_timestamp(1_445_412_480).unwrap();
-    let wait = |pairs: &[(&'static str, &str)]| {
-        let mut headers = HeaderMap::new();
-        for (name, value) in pairs {
-            headers.insert(*name, HeaderValue::from_str(value).unwrap());
-        }
-        super::wait_header(&headers, now)
-    };
-    assert_eq!(
-        wait(&[("retry-after-ms", "1500"), ("retry-after", "9")]),
-        Some(Duration::from_millis(1500))
-    );
-    assert_eq!(wait(&[("retry-after", "2")]), Some(Duration::from_secs(2)));
-    assert_eq!(
-        wait(&[("retry-after", "0.5")]),
-        Some(Duration::from_millis(500))
-    );
-    assert_eq!(
-        wait(&[("retry-after", "Wed, 21 Oct 2015 07:28:30 GMT")]),
-        Some(Duration::from_secs(30))
-    );
-    assert_eq!(
-        wait(&[("retry-after", "Wed, 21 Oct 2015 07:27:00 GMT")]),
-        Some(Duration::ZERO)
-    );
-    // A finite value too large for a Duration is ignored, not a panic.
-    for value in ["-1", "soon", "NaN", "1e100"] {
-        assert_eq!(wait(&[("retry-after", value)]), None, "{value}");
-    }
-    assert_eq!(wait(&[]), None);
-}
-
-#[test]
-fn codex_errors_classify_usage_and_overload_with_the_same_diagnostic() {
-    use super::{Client, Code, codex};
-    use rig_core::{ProviderResponseError, error::ProviderError};
-
-    let root = crate::test_os::tempdir();
-    let client = Client::Codex(
-        codex::Codex::new(
-            &"test-model".parse().unwrap(),
-            "http://localhost/".parse().unwrap(),
-            &root.path().join("state"),
-            root.path(),
-        )
-        .unwrap(),
-    );
-    let now = time::OffsetDateTime::from_unix_timestamp(1_800).unwrap();
-    let usage = ProviderError::ProviderResponse(ProviderResponseError::new(
-        reqwest::StatusCode::TOO_MANY_REQUESTS,
-        r#"{"error":{"type":"usage_limit_reached","plan_type":"PRO","resets_at":1861}}"#,
-    ));
-    let classified = client.classify(&usage, now);
-    assert_eq!(classified.code, Code::Quota);
-    assert_eq!(
-        classified.message,
-        "usage_limit_reached: You have hit your ChatGPT usage limit (pro plan). Try again in ~2 min. (HTTP 429)"
-    );
-
-    let overload = ProviderError::ProviderResponse(ProviderResponseError::without_status(
-        r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"Try later"}}}"#,
-    ));
-    let classified = client.classify(&overload, now);
-    assert_eq!(classified.code, Code::Transient);
-    assert_eq!(classified.message, "server_is_overloaded: Try later");
 }

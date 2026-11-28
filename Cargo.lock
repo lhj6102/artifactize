@@ -158,10 +158,10 @@ name = "artifactize-core"
 version = "0.0.0-dev"
 dependencies = [
  "artifactize-foundation",
+ "artifactize-provider",
  "artifactize-tools",
  "axum",
  "base64 0.22.1",
- "bytes",
  "chrono",
  "clap",
  "futures-util",
@@ -175,7 +175,6 @@ dependencies = [
  "process-wrap",
  "reqwest",
  "rig-core",
- "rig-reqwest",
  "rusqlite",
  "semver",
  "serde",
@@ -256,6 +255,32 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "artifactize-provider"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "futures-util",
+ "getrandom 0.4.3",
+ "libc",
+ "reqwest",
+ "rig-core",
+ "rig-reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

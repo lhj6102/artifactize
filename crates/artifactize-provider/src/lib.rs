@@ -1,0 +1,9 @@
+//! Direct HTTP providers, credentials, and conversation turns.
+
+pub mod auth;
+#[doc(hidden)]
+pub mod json;
+pub mod llm;
+pub mod names;
+mod platform;
+pub mod secret;

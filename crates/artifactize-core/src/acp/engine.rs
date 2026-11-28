@@ -422,7 +422,8 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     // echoing it in streamed output or errors can never persist it unredacted (`C-ACP-EDGE-ISOLATION`).
     let mut known_secrets = input.launch.spec.known_secrets();
     known_secrets.push(bridge_capability.clone());
-    let redactor = StreamRedactor::new(known_secrets);
+    let managed = crate::auth::managed_secrets(Some(input.context.state()), Some(input.worktree));
+    let redactor = managed.stream_with(known_secrets);
 
     // Open a fresh one-turn Verify MCP bridge (disarmed until `session/prompt`).
     let mut bridge = match VerifyBridge::start(
@@ -496,6 +497,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     &input.launch,
                     generation,
                     input.worktree,
+                    &managed,
                 )
                 .await
                 {
@@ -518,6 +520,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 &input.launch,
                 generation,
                 input.worktree,
+                &managed,
             )
             .await
             {

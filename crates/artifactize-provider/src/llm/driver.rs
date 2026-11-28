@@ -1,0 +1,325 @@
+//! A model conversation with caller-supplied tools and observations.
+
+use std::{collections::HashSet, future::Future};
+
+use rig_core::{
+    completion::{CompletionRequest, CompletionResponse, FinishReason},
+    message::{
+        AssistantContent, CallId, Message, ProviderCallId, ToolCall, ToolResult, ToolResultContent,
+    },
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{Attempt, Client, Code, Failure, ModelId, Turn, delivery::Delivery};
+
+pub const NO_CALLABLE_TOOL: &str = "Provider ended with tool calls but supplied no callable tool.";
+pub const TOKEN_BUDGET: &str = "Provider token budget exceeded.";
+pub const TOOL_BUDGET: &str = "Provider tool-call budget exceeded.";
+
+pub struct Options<'a> {
+    pub model: &'a ModelId,
+    pub deadline: Instant,
+    pub cancellation: &'a CancellationToken,
+    pub max_tokens: Option<u64>,
+    pub max_tool_calls: Option<u64>,
+}
+
+/// A model turn sends requests until it answers. Budgets and call IDs persist when the caller
+/// asks a subsequent question using the same driver.
+pub struct Driver<'a> {
+    client: &'a Client,
+    options: Options<'a>,
+    number: usize,
+    tokens: u64,
+    calls: u64,
+    call_ids: HashSet<CallId>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolContext<'a> {
+    pub deadline: Instant,
+    pub cancellation: &'a CancellationToken,
+}
+
+pub struct Outcome {
+    pub content: Vec<ToolResultContent>,
+    pub failed: bool,
+}
+
+pub enum Event<'a> {
+    Delivery(Delivery),
+    Attempt(Attempt),
+    Output {
+        turn: usize,
+        response: &'a CompletionResponse,
+    },
+    Tool {
+        turn: usize,
+        result: &'a ToolResult,
+        failed: bool,
+        batch_size: usize,
+    },
+    ToolBatch {
+        turn: usize,
+        results: &'a Message,
+        failed: &'a [bool],
+    },
+}
+
+pub trait Handler {
+    fn event(&mut self, event: Event<'_>);
+
+    /// Adjust caller context before replaying tool results, without handling provider details.
+    fn before_tool_replies(&mut self, _request: &mut CompletionRequest) {}
+
+    /// The caller's result text for an unoffered tool. No executor is called.
+    fn unavailable(&self, name: &str) -> String {
+        format!("Unknown tool {name:?}.")
+    }
+
+    /// A tool may need caller-specific cancellation or commit semantics. The driver checks
+    /// cancellation and deadline before dispatch and again before the next tool or request.
+    fn invoke(
+        &mut self,
+        call: &ToolCall,
+        context: ToolContext<'_>,
+    ) -> impl Future<Output = Result<Outcome, Failure>> + Send;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tools {
+    Offered,
+    Disabled,
+}
+
+pub enum Answer {
+    Final(Box<CompletionResponse>),
+    ToolsDisabled,
+}
+
+impl<'a> Driver<'a> {
+    pub fn new(client: &'a Client, options: Options<'a>) -> Self {
+        Self {
+            client,
+            options,
+            number: 0,
+            tokens: 0,
+            calls: 0,
+            call_ids: HashSet::new(),
+        }
+    }
+
+    /// The next provider request's sequence number (also the destination of newly added input).
+    pub fn next_number(&self) -> usize {
+        self.number + 1
+    }
+
+    pub async fn run(
+        &mut self,
+        request: &mut CompletionRequest,
+        tools: Tools,
+        handler: &mut impl Handler,
+    ) -> Result<Answer, Failure> {
+        loop {
+            let response = self.next(request, handler).await?;
+            let calls = response
+                .choice
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantContent::ToolCall(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if calls.is_empty() {
+                return if response.finish_reason() == Some(FinishReason::Stop) {
+                    Ok(Answer::Final(Box::new(response)))
+                } else {
+                    Err(Failure::new(Code::ProviderError, NO_CALLABLE_TOOL))
+                };
+            }
+            if tools == Tools::Disabled {
+                return Ok(Answer::ToolsDisabled);
+            }
+            handler.before_tool_replies(request);
+            request.chat_history.push(Message::Assistant {
+                id: response.message_id,
+                content: response.choice,
+            });
+            let results = self.call_tools(request, calls, handler).await?;
+            request.chat_history.push(results);
+        }
+    }
+
+    async fn next(
+        &mut self,
+        request: &CompletionRequest,
+        handler: &mut impl Handler,
+    ) -> Result<CompletionResponse, Failure> {
+        self.number += 1;
+        let mut attempts = Vec::new();
+        let response = self
+            .client
+            .turn_observed(
+                request,
+                Turn {
+                    number: self.number,
+                    model: self.options.model,
+                    deadline: self.options.deadline,
+                    cancellation: self.options.cancellation,
+                    max_tokens: self.options.max_tokens,
+                    tokens_used: &mut self.tokens,
+                },
+                &mut attempts,
+                &mut |event| handler.event(Event::Delivery(event)),
+            )
+            .await;
+        for attempt in attempts {
+            handler.event(Event::Attempt(attempt));
+        }
+        let response = response?;
+        self.check_deadline()?;
+        handler.event(Event::Output {
+            turn: self.number,
+            response: &response,
+        });
+        if self
+            .options
+            .max_tokens
+            .is_some_and(|limit| self.tokens > limit)
+        {
+            return Err(Failure::new(Code::BudgetExceeded, TOKEN_BUDGET));
+        }
+        Ok(response)
+    }
+
+    async fn call_tools(
+        &mut self,
+        request: &CompletionRequest,
+        calls: Vec<ToolCall>,
+        handler: &mut impl Handler,
+    ) -> Result<Message, Failure> {
+        let mut results = Vec::new();
+        let mut failed = Vec::new();
+        let mut stopped = None;
+        let turn = self.next_number();
+        let batch_size = calls.len();
+        // A response never makes tool calls concurrent or admits a tool the caller did not offer.
+        for call in calls {
+            let result = self.call_tool(request, &call, handler).await;
+            match result {
+                Ok(Outcome {
+                    content,
+                    failed: is_error,
+                }) => {
+                    let result = call.result(content);
+                    handler.event(Event::Tool {
+                        turn,
+                        result: &result,
+                        failed: is_error,
+                        batch_size,
+                    });
+                    results.push(result);
+                    failed.push(is_error);
+                }
+                Err(failure) => {
+                    stopped = Some(failure);
+                    break;
+                }
+            }
+            if let Err(failure) = self.check_deadline() {
+                stopped = Some(failure);
+                break;
+            }
+        }
+        let message = Message::tool_results(results);
+        if !failed.is_empty() {
+            handler.event(Event::ToolBatch {
+                turn,
+                results: &message,
+                failed: &failed,
+            });
+        }
+        match stopped {
+            Some(failure) => Err(failure),
+            None => Ok(message),
+        }
+    }
+
+    async fn call_tool(
+        &mut self,
+        request: &CompletionRequest,
+        call: &ToolCall,
+        handler: &mut impl Handler,
+    ) -> Result<Outcome, Failure> {
+        self.check_deadline()?;
+        self.calls = self.calls.saturating_add(1);
+        if self
+            .options
+            .max_tool_calls
+            .is_some_and(|limit| self.calls > limit)
+        {
+            return Err(Failure::new(Code::BudgetExceeded, TOOL_BUDGET));
+        }
+        // An OpenAI Responses output-item ID is not its tool-result correlation ID.
+        let identity = match &call.id {
+            CallId::Provider(provider) => ProviderCallId::new(provider.call_id.clone())
+                .expect("validated call ID")
+                .into(),
+            CallId::Local(local) => (*local).into(),
+        };
+        if !self.call_ids.insert(identity) {
+            return Err(Failure::new(
+                Code::ProviderError,
+                "Provider repeated a tool-call ID; no further tools were executed.",
+            ));
+        }
+        let name = call.function.name.as_str();
+        if !request.tools.iter().any(|tool| tool.name == name) {
+            return Ok(Outcome {
+                content: vec![ToolResultContent::text(handler.unavailable(name))],
+                failed: true,
+            });
+        }
+        let mut outcome = handler
+            .invoke(
+                call,
+                ToolContext {
+                    deadline: self.options.deadline,
+                    cancellation: self.options.cancellation,
+                },
+            )
+            .await?;
+        let inventory = self.client.inventory();
+        for content in &mut outcome.content {
+            inventory
+                .scrub_typed(content)
+                .map_err(|_| Failure::new(Code::Configuration, "Cannot sanitize a tool result."))?;
+        }
+        Ok(outcome)
+    }
+
+    fn check_deadline(&self) -> Result<(), Failure> {
+        if self.options.cancellation.is_cancelled() {
+            return Err(Failure::cancelled());
+        }
+        if Instant::now() >= self.options.deadline {
+            return Err(Failure::timeout());
+        }
+        Ok(())
+    }
+}
+
+pub fn text(response: &CompletionResponse) -> String {
+    response
+        .choice
+        .iter()
+        .filter_map(|part| match part {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

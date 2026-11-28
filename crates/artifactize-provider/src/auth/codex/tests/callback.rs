@@ -1,10 +1,8 @@
 //! Exercise real competing listeners and both browser routes without the registered port.
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use super::{
-    tests::{browser_at, jwt},
-    *,
-};
+use super::super::*;
+use super::{browser_at, jwt};
 use crate::{llm::tests::Server, platform::net::fixtures::competitor};
 use rig_core::test_utils::MockHttpResponse;
 
@@ -23,8 +21,8 @@ async fn pasted_after_conflict(address: SocketAddr, reuse: bool) {
     let Some((other, port)) = competitor(address, reuse) else {
         return;
     };
-    let directory = crate::test_os::tempdir();
-    let storage = Storage::new(Some(directory.path()), None, Tokens::Codex).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let storage = super::storage(directory.path());
     Server::run(token_responses(), async |server| {
         let (send, receive) = oneshot::channel();
         let listener = Callback::bind(port).unwrap();
@@ -39,13 +37,13 @@ async fn pasted_after_conflict(address: SocketAddr, reuse: bool) {
                 std::io::ErrorKind::ConnectionRefused,
             );
         }
-        sign_in(
+        sign_in_opening(
             &storage,
             &server.base.parse().unwrap(),
             listener,
             "http://localhost:1455/auth/callback",
             Some(receive),
-            false,
+            None::<fn(&OsStr) -> std::future::Ready<std::io::Result<()>>>,
             |url, callback| {
                 assert!(!callback, "competing listener at {address}, reuse={reuse}");
                 let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
@@ -100,8 +98,8 @@ async fn ipv6_browser_callback_completes_and_releases_both_listeners() {
     let Some(ipv6) = &listener.ipv6 else { return };
     let address = ipv6.local_addr().unwrap();
     let port = address.port();
-    let directory = crate::test_os::tempdir();
-    let storage = Storage::new(Some(directory.path()), None, Tokens::Codex).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let storage = super::storage(directory.path());
     Server::run(token_responses(), async |server| {
         let (send, receive) = oneshot::channel();
         let browse = async {
@@ -118,13 +116,13 @@ async fn ipv6_browser_callback_completes_and_releases_both_listeners() {
         let redirect = format!("http://localhost:{port}/auth/callback");
         let auth_root = server.base.parse().unwrap();
         let (result, ()) = tokio::join!(
-            sign_in(
+            sign_in_opening(
                 &storage,
                 &auth_root,
                 Some(listener),
                 &redirect,
                 None,
-                false,
+                None::<fn(&OsStr) -> std::future::Ready<std::io::Result<()>>>,
                 |url, callback| {
                     assert!(callback);
                     send.send(url.clone()).unwrap();

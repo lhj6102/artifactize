@@ -36,7 +36,7 @@ use crate::{
         session::{Answer, Conversation, Kind, Recorder, Send},
     },
     auth::providers,
-    config::{CustomBackendName, DirectBackend, HttpProvider, ModelId, Provider},
+    config::{CustomBackendName, DirectBackend, HttpProvider, ModelId},
     llm,
     monitor::live::{self, Branch, Place},
     repository, runs,
@@ -149,10 +149,9 @@ pub(crate) fn resolved_engine_label(target: &ChatTarget, state: &Path, worktree:
             model,
             ..
         } => {
-            let backend = DirectBackend::Custom { name: name.clone() }.to_backend();
             let detail = providers::list(Some(state), Some(worktree))
                 .ok()
-                .and_then(|listed| listed.custom.get(&backend).cloned())
+                .and_then(|listed| listed.custom.get(name).cloned())
                 .map(|view| match view {
                     providers::CustomView::Alias { provider } => {
                         format!("{name} -> {provider}")
@@ -831,21 +830,18 @@ impl Chat {
             .into_iter()
             .map(|provider| DirectBackend::Builtin { provider })
             .collect();
-        for (name, view) in providers.custom {
-            if matches!(
-                view,
-                providers::CustomView::Alias {
-                    provider: Provider::ClaudeAgent
-                }
-            ) {
-                continue;
-            }
-            if let Ok(custom) = name.as_str().parse::<CustomBackendName>() {
-                direct_backends.push(DirectBackend::Custom { name: custom });
-            }
-        }
+        direct_backends.extend(
+            providers
+                .custom
+                .into_keys()
+                .map(|name| DirectBackend::Custom { name }),
+        );
         let listings = futures_util::future::join_all(direct_backends.iter().map(|backend| {
-            llm::models::list(backend.to_backend(), Some(&self.state), Some(worktree))
+            llm::models::list(
+                crate::config::Backend::from(backend),
+                Some(&self.state),
+                Some(worktree),
+            )
         }))
         .await;
         Ok(direct_backends
@@ -2048,7 +2044,7 @@ impl Chat {
         mut selection: DirectSelection,
         previous: Option<&DirectSelection>,
     ) -> Result<DirectSelection, String> {
-        let backend = selection.backend.to_backend();
+        let backend = crate::config::Backend::from(&selection.backend);
         let route = llm::route(
             &backend,
             Some(&self.state),

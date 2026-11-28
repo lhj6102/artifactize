@@ -1,11 +1,7 @@
 //! Interactive OAuth, from the request state through the authorization-code exchange.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    ffi::OsStr,
-    io::{self, Write},
-};
+use std::{collections::BTreeMap, ffi::OsStr, io};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -32,11 +28,11 @@ pub(super) const PKCE_VERIFIER_BYTES: usize = 32;
 
 pub(super) const SCOPE: &str = "openid profile email offline_access";
 
-pub(super) const CALLBACK_PATH: &str = "/auth/callback";
+pub const CALLBACK_PATH: &str = "/auth/callback";
 
 /// Match the localhost callback convention of the Codex public-client flow that Pi
 /// also uses; listener and OAuth redirect must agree for browser/pasted-URL interoperability.
-pub(super) const CALLBACK_PORT: u16 = 1455;
+pub const CALLBACK_PORT: u16 = 1455;
 
 /// The registered redirect, or a private loopback redirect for a test provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +73,7 @@ pub(super) fn random(bytes: usize) -> Result<Vec<u8>, String> {
 /// One sign-in attempt: PKCE verifier, its S256 challenge and the `state` it expects.
 pub(super) struct Pending {
     pub(super) verifier: String,
-    pub(super) state: crate::types::OAuthState,
+    pub(super) state: crate::names::OAuthState,
 }
 
 impl Pending {
@@ -289,78 +285,29 @@ pub struct Prompt {
     pub callback: bool,
 }
 
-/// Sign in interactively and save artifactize's own tokens. The sign-in URL goes to
-/// stderr, also with --json.
-pub async fn login(state: Option<&Path>, repo: Option<&Path>) -> Result<(), String> {
-    // Refuse before reading the terminal: where the tokens go and the sign-in root.
-    Storage::new(state, repo, Tokens::Codex)?;
-    auth_root()?;
-    let terminal = crate::platform::stdin_is_terminal();
-    let pasted = if terminal {
-        let (send, receive) = oneshot::channel();
-        // Detached: a sign-in finished in the browser leaves this read unanswered.
-        std::thread::Builder::new()
-            .name("codex-login-input".into())
-            .spawn(move || {
-                for line in std::io::stdin().lines() {
-                    match line {
-                        Ok(line) if line.trim().is_empty() => continue,
-                        Ok(line) => {
-                            let _ = send.send(line);
-                        }
-                        Err(_) => {}
-                    }
-                    break;
-                }
-            })
-            .map_err(|error| format!("Cannot start Codex sign-in input: {error}"))?;
-        Some(receive)
-    } else {
-        None
-    };
-    login_with(state, repo, pasted, true, CallbackPort::Registered, |prompt| {
-        let mut err = std::io::stderr().lock();
-        let _ = writeln!(err, "Open this URL to sign in with Codex:\n{}", prompt.url);
-        if !prompt.callback {
-            let _ = writeln!(
-                err,
-                "Port {CALLBACK_PORT} is in use (another sign-in, such as the Codex CLI or app, may hold it), so the browser cannot return here."
-            );
-        }
-        if terminal {
-            let _ = writeln!(
-                err,
-                "When the browser cannot return here, paste the full URL it was sent to (starting http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}?code=) and press Enter. Find it in the browser's address bar after the failed load, or in DevTools → Network if the page keeps loading."
-            );
-        }
-    })
-    .await
-}
-
 /// The sign-in behind `login codex` for any interface: `show` receives the prompt once the
 /// callback listener is up, `pasted` may deliver the redirect URL the browser was sent to,
 /// and `browser` hands the URL to the desktop's opener. It ends when the tokens are saved, the
 /// sign-in fails, or after five minutes; dropping the future stops it and frees the port.
 pub async fn login_with(
-    state: Option<&Path>,
-    repo: Option<&Path>,
+    location: &Location,
     pasted: Option<oneshot::Receiver<String>>,
-    browser: bool,
+    open: Option<impl AsyncFnOnce(&OsStr) -> io::Result<()>>,
     callback_port: CallbackPort,
     show: impl FnOnce(&Prompt),
 ) -> Result<(), String> {
     // Check where the tokens will go before anyone signs in.
-    let storage = Storage::new(state, repo, Tokens::Codex)?;
+    let storage = Storage::new(location)?;
     let root = auth_root()?;
     let listener = callback_port.bind()?;
     let redirect_uri = callback_port.redirect(listener.as_ref())?;
-    sign_in(
+    sign_in_opening(
         &storage,
         &root,
         listener,
         &redirect_uri,
         pasted,
-        browser,
+        open,
         |url, callback| {
             show(&Prompt {
                 url: url.to_string(),
@@ -371,20 +318,7 @@ pub async fn login_with(
     .await
 }
 
-pub(super) async fn sign_in(
-    storage: &Storage,
-    root: &Url,
-    listener: Option<Callback>,
-    redirect_uri: &str,
-    pasted: Option<oneshot::Receiver<String>>,
-    browser: bool,
-    show: impl FnOnce(&Url, bool),
-) -> Result<(), String> {
-    let open = browser.then_some(crate::platform::program::open_desktop);
-    sign_in_opening(storage, root, listener, redirect_uri, pasted, open, show).await
-}
-
-/// [`sign_in`] that hands the sign-in URL to `open`, when given, as the browser's opener.
+/// Hand the sign-in URL to the caller's opener while the callback is listening.
 pub(super) async fn sign_in_opening(
     storage: &Storage,
     root: &Url,
