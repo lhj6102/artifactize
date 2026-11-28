@@ -13,7 +13,7 @@ async fn fenced_json_is_repaired_with_same_settings_and_no_tools() {
         ])
         .await;
     assert_eq!(
-        review.result.unwrap().into_json(),
+        json!(review.result.unwrap()),
         json!({"verdict":"GREEN","issues":[]})
     );
     let requests = http.requests();
@@ -51,7 +51,7 @@ async fn an_invalid_finding_is_repaired_and_the_reason_is_kept_unchanged() {
             final_text(&json!({"issues":result["issues"]}).to_string()),
         ])
         .await;
-    assert_eq!(review.result.unwrap().into_json(), result);
+    assert_eq!(json!(review.result.unwrap()), result);
     assert_eq!(http.requests().len(), 2);
     let repair: Value = serde_json::from_slice(&http.requests()[1].body).unwrap();
     let prompt = repair["input"].as_array().unwrap().last().unwrap()["content"][0]["text"]
@@ -150,7 +150,7 @@ async fn anthropic_repair_after_tools_exposes_no_tools() {
         .await;
     let failure = review.result.unwrap_err();
     assert!(failure.message.contains("after one format repair"));
-    assert_eq!(failure.code, crate::agent::error::Code::InvalidResult);
+    assert_eq!(failure.code, Code::InvalidResult);
     assert_eq!(fixture.calls().len(), 1);
     let requests = http.requests();
     assert_eq!(requests.len(), 3);
@@ -189,19 +189,11 @@ impl rig_core::http_client::HttpMiddleware for HoldRepair {
 async fn repair_shares_original_deadline_and_cancellation_precedes_budget() {
     for cancel in [false, true] {
         let mut fixture = Fixture::new("openai");
-        let Profile::Agent {
-            timeout_ms,
-            max_tokens,
-            ..
-        } = fixture.config.evals[0].declaration.profile_mut()
-        else {
-            unreachable!()
-        };
-        *timeout_ms = Some(Duration::from_millis(100));
-        *max_tokens = Some(1);
+        fixture.budgets.timeout = Some(Duration::from_millis(100));
+        fixture.budgets.max_tokens = Some(1);
         let http = SequencedHttpClient::new(vec![final_text("invalid"), final_openai()]);
         let reached = std::sync::Arc::new(tokio::sync::Notify::new());
-        let client = Client(artifactize_provider::llm::Client::from_openai(
+        let client = Client::from_openai(
             Box::new(
                 OpenAIConfig::new("fake-key")
                     .connect(
@@ -215,19 +207,9 @@ async fn repair_shares_original_deadline_and_cancellation_precedes_budget() {
                     .responses("exact-model"),
             ),
             "fake-key".into(),
-        ));
-        let cancellation = CancellationToken::new();
-        let mut recorder = session::Recorder::off(&SESSION.parse().unwrap());
-        let tools = crate::tools::sessions::Sessions::default();
-        let review = review(
-            &client,
-            &fixture.config,
-            &fixture.config.evals[0],
-            &fixture.output,
-            &mut recorder,
-            cancellation.clone(),
-            &tools,
         );
+        let cancellation = CancellationToken::new();
+        let review = fixture.review(&client, &cancellation);
         tokio::pin!(review);
         tokio::select! {
             _ = reached.notified() => {},

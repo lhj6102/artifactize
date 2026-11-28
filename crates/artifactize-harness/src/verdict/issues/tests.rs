@@ -22,10 +22,9 @@ fn an_issue_at_or_above_red_at_makes_the_eval_red_and_one_below_it_does_not() {
         assert_eq!(result.verdict, expected, "{issues:?}");
         // Issues below the bar are recorded with their priorities, in the evaluator's order.
         assert_eq!(
-            crate::store::ExecutionResult::from(result).to_json(),
+            json!({"verdict": result.verdict, "issues": result.issues}),
             json!({
                 "verdict": expected,
-                "kind": "agent",
                 "issues": issues
                     .iter()
                     .map(|(priority, reason)| json!({"priority": priority, "reason": reason}))

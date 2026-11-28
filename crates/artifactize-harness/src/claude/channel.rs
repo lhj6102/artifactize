@@ -6,9 +6,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     task::JoinHandle,
-    time::Instant,
 };
-use tokio_util::sync::CancellationToken;
 
 use super::{
     command::{self, Launch},
@@ -16,9 +14,8 @@ use super::{
     wire::{self, ControlResponse, Initialized, Line},
 };
 use crate::{
-    agent::error::{Code, Failure},
-    platform::{self, environment},
-    process,
+    error::{Code, Failure},
+    platform::{self, Environment},
 };
 
 /// One line holds at most one message, tool result or verdict: artifactize's own tool
@@ -165,7 +162,7 @@ fn failure(message: String) -> Failure {
 pub struct Running {
     child: platform::Child,
     stderr: JoinHandle<Vec<u8>>,
-    _cwd_dir: Option<platform::PrivateTempDir>,
+    _cwd_dir: Option<artifactize_foundation::platform::private::PrivateTempDir>,
 }
 
 pub type ProcessChannel = Channel<tokio::process::ChildStdout, tokio::process::ChildStdin>;
@@ -175,49 +172,38 @@ pub type ProcessChannel = Channel<tokio::process::ChildStdout, tokio::process::C
 pub async fn start(
     launch: &Launch<'_>,
     cwd: &Path,
-    deadline: Instant,
-    cancellation: &CancellationToken,
+    environment: Environment,
 ) -> Result<(ProcessChannel, Running), Failure> {
-    let command = process::Command {
-        program: command::PROGRAM.into(),
-        args: launch.args(),
-        cwd: cwd.to_owned(),
-        env: command::environment(environment::for_command()),
-        timeout: deadline.saturating_duration_since(Instant::now()),
+    let command = platform::command(
+        command::PROGRAM,
+        launch.args(),
+        cwd,
+        &command::environment(environment),
+        true,
+    );
+    let result = match command {
+        Ok(command) => Running::spawn(command).await,
+        Err(error) => Err(error),
     };
-    let (stdout, stdin, running) = Running::spawn(&command, deadline, cancellation)
-        .await
-        .map_err(|error| match error {
-            process::Error::Spawn(error) if error.kind() == io::ErrorKind::NotFound => Failure::new(
-                Code::Authentication,
-                "Claude Code (`claude`) is not on PATH; install it and sign in with `claude auth login`.",
-            ),
-            error => Failure::new(Code::AgentError, format!("Cannot start Claude Code: {error}.")),
-        })?;
+    let (stdout, stdin, running) = result.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Failure::new(
+            Code::Authentication,
+            "Claude Code (`claude`) is not on PATH; install it and sign in with `claude auth login`.",
+        ),
+        _ => Failure::new(Code::AgentError, format!("Cannot start Claude Code: process could not be spawned: {error}.")),
+    })?;
     Ok((Channel::new(stdout, stdin), running))
 }
 
 impl Running {
-    pub(crate) async fn spawn(
-        command: &process::Command,
-        deadline: Instant,
-        cancellation: &CancellationToken,
-    ) -> Result<
-        (
-            tokio::process::ChildStdout,
-            tokio::process::ChildStdin,
-            Self,
-        ),
-        process::Error,
-    > {
-        let mut child = process::spawn_owned(
-            command,
-            true,
-            cancellation.clone(),
-            deadline,
-            None::<process::Unregistered>,
-        )
-        .await?;
+    async fn spawn(
+        command: tokio::process::Command,
+    ) -> io::Result<(
+        tokio::process::ChildStdout,
+        tokio::process::ChildStdin,
+        Self,
+    )> {
+        let mut child = platform::spawn_now(command).await?;
         let stdout = child.stdout().take().expect("stdout is piped");
         let stdin = child.stdin().take().expect("stdin is piped");
         let mut stderr = child.stderr().take().expect("stderr is piped");
@@ -246,7 +232,10 @@ impl Running {
         ))
     }
 
-    pub(crate) fn with_tempdir(mut self, dir: platform::PrivateTempDir) -> Self {
+    pub(crate) fn with_tempdir(
+        mut self,
+        dir: artifactize_foundation::platform::private::PrivateTempDir,
+    ) -> Self {
         self._cwd_dir = Some(dir);
         self
     }
@@ -262,10 +251,13 @@ impl Running {
     pub(crate) async fn reap(mut self) -> Vec<u8> {
         let exited = tokio::time::timeout(STOP_GRACE, self.child.wait()).await;
         if !matches!(exited, Ok(Ok(_))) {
-            let _ = process::terminate(&mut self.child).await;
+            let _ = platform::terminate(&mut self.child).await;
         }
         let _ = self.child.cleanup().await;
-        let stderr = crate::task::joined(self.stderr.await).unwrap_or_default();
+        let stderr = match self.stderr.await {
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            result => result.unwrap_or_default(),
+        };
         drop(self._cwd_dir);
         stderr
     }

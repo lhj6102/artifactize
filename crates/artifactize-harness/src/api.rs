@@ -1,6 +1,6 @@
 //! The wire APIs artifactize speaks, and what each accepts.
 
-use crate::config::Provider;
+use crate::backend::Provider;
 
 /// The API a review's requests use: a built-in provider's, or a custom endpoint's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,7 @@ impl From<EndpointApi> for Api {
 }
 
 impl Api {
-    pub(super) fn http(self) -> Option<HttpApi> {
+    fn http(self) -> Option<HttpApi> {
         Some(match self {
             Self::OpenaiResponses => HttpApi::OpenaiResponses,
             Self::OpenaiChat => HttpApi::OpenaiChat,
@@ -68,5 +68,42 @@ impl Api {
                 "Unsupported reasoning {reasoning:?} for {self:?}; effort is never remapped."
             )),
         }
+    }
+}
+
+/// Checked request parameters, shared by reviews and their follow-ups.
+pub fn parameters(
+    api: Api,
+    reasoning: Option<&str>,
+    session: &str,
+) -> Result<serde_json::Value, String> {
+    if let Some(reasoning) = reasoning {
+        api.validate_reasoning(reasoning)?;
+    }
+    Ok(parameters_unchecked(api, reasoning, session))
+}
+
+pub fn parameters_unchecked(api: Api, reasoning: Option<&str>, session: &str) -> serde_json::Value {
+    use serde_json::json;
+    if let Some(api) = api.http() {
+        return artifactize_provider::llm::Client::parameters_unchecked(api, reasoning, session);
+    }
+    let mut value = json!({"thinking":"adaptive", "thinkingDisplay":"summarized"});
+    if let Some(effort) = reasoning {
+        value["effort"] = json!(effort);
+    }
+    value
+}
+
+pub fn output_format(api: Api, parameters: &mut serde_json::Value, schema: serde_json::Value) {
+    if let Some(api) = api.http() {
+        artifactize_provider::llm::Client::output_format(
+            api,
+            parameters,
+            "artifactize_verdict",
+            schema,
+        );
+    } else {
+        parameters["jsonSchema"] = schema;
     }
 }

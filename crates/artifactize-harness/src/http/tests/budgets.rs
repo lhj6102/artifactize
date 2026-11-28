@@ -10,12 +10,7 @@ async fn tool_budget_counts_unknown_and_invalid_calls_before_validation() {
         (invalid, true),
     ] {
         let mut fixture = Fixture::new("openai");
-        let Profile::Agent { max_tool_calls, .. } =
-            fixture.config.evals[0].declaration.profile_mut()
-        else {
-            unreachable!()
-        };
-        *max_tool_calls = Some(1);
+        fixture.budgets.max_tool_calls = Some(1);
         let (review, http) = fixture
             .run(vec![
                 openai_response(
@@ -36,7 +31,7 @@ async fn tool_budget_counts_unknown_and_invalid_calls_before_validation() {
         // The first call ran and keeps its result; the budget stopped the others.
         let calls = fixture.calls();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].1.as_ref().unwrap().1, failed);
+        assert_eq!(calls[0].1.unwrap(), failed);
         assert!(calls[1].1.is_none() && calls[2].1.is_none());
     }
 }
@@ -45,12 +40,7 @@ async fn tool_budget_counts_unknown_and_invalid_calls_before_validation() {
 async fn tool_budget_and_duplicate_ids_span_turns() {
     for duplicate in [false, true] {
         let mut fixture = Fixture::new("openai");
-        let Profile::Agent { max_tool_calls, .. } =
-            fixture.config.evals[0].declaration.profile_mut()
-        else {
-            unreachable!()
-        };
-        *max_tool_calls = if duplicate { None } else { Some(1) };
+        fixture.budgets.max_tool_calls = if duplicate { None } else { Some(1) };
         let mut second = call(
             if duplicate { "first" } else { "second" },
             "a-tools_inspect_a",
@@ -80,7 +70,7 @@ async fn tool_budget_and_duplicate_ids_span_turns() {
         assert_eq!(http.requests().len(), 2);
         let calls = fixture.calls();
         assert_eq!(calls.len(), 2);
-        assert!(!calls[0].1.as_ref().unwrap().1);
+        assert!(!calls[0].1.unwrap());
         assert!(calls[1].1.is_none());
     }
 }
@@ -88,11 +78,7 @@ async fn tool_budget_and_duplicate_ids_span_turns() {
 #[tokio::test]
 async fn token_budget_is_cumulative_and_crosses_before_tools() {
     let mut fixture = Fixture::new("openai");
-    let Profile::Agent { max_tokens, .. } = fixture.config.evals[0].declaration.profile_mut()
-    else {
-        unreachable!()
-    };
-    *max_tokens = Some(14);
+    fixture.budgets.max_tokens = Some(14);
     let (review, http) = fixture
         .run(vec![
             openai_response(
@@ -137,12 +123,8 @@ async fn token_budget_is_cumulative_and_crosses_before_tools() {
 #[tokio::test]
 async fn token_budget_includes_anthropic_cache_reads_and_writes() {
     let mut fixture = Fixture::new("anthropic");
-    let Profile::Agent { max_tokens, .. } = fixture.config.evals[0].declaration.profile_mut()
-    else {
-        unreachable!()
-    };
     // 10 uncached + 2 cache reads + 5 cache writes + 4 output = 21.
-    *max_tokens = Some(20);
+    fixture.budgets.max_tokens = Some(20);
     let (review, http) = fixture
         .run(vec![anthropic_response(true, "tool_use")])
         .await;
@@ -156,11 +138,7 @@ async fn token_budget_includes_anthropic_cache_reads_and_writes() {
 #[tokio::test]
 async fn repair_tokens_can_exceed_budget_even_with_a_valid_verdict() {
     let mut fixture = Fixture::new("openai");
-    let Profile::Agent { max_tokens, .. } = fixture.config.evals[0].declaration.profile_mut()
-    else {
-        unreachable!()
-    };
-    *max_tokens = Some(14);
+    fixture.budgets.max_tokens = Some(14);
     let (review, http) = fixture
         .run(vec![
             openai_response(
@@ -186,11 +164,7 @@ async fn a_failed_output_counts_against_the_token_budget_before_its_turn_is_sent
         (42, 2, Ok(())),
     ] {
         let mut fixture = Fixture::new("anthropic");
-        let Profile::Agent { max_tokens, .. } = fixture.config.evals[0].declaration.profile_mut()
-        else {
-            unreachable!()
-        };
-        *max_tokens = Some(limit);
+        fixture.budgets.max_tokens = Some(limit);
         let (review, http) = fixture
             .run(vec![
                 anthropic_response(false, "max_tokens"),

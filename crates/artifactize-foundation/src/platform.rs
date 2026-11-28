@@ -5,4 +5,5 @@ pub mod files;
 pub mod paths;
 pub mod private;
 pub mod probe;
+pub mod process;
 pub mod program;

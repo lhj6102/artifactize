@@ -60,7 +60,7 @@ fn held_slots(
                 Ok((
                     row.get::<_, crate::types::ExecutionId>(0)?,
                     process::ChildIdentity {
-                        pid: row.get(1)?,
+                        pid: row.get::<_, std::num::NonZeroU32>(1)?.into(),
                         start_time: row.get::<_, i64>(2)? as u64,
                     },
                 ))
@@ -156,7 +156,7 @@ pub(super) fn active_owner(
                 Ok((
                     row.get::<_, crate::types::ExecutionId>(0)?,
                     process::ChildIdentity {
-                        pid: row.get(1)?,
+                        pid: row.get::<_, std::num::NonZeroU32>(1)?.into(),
                         start_time: row.get::<_, i64>(2)? as u64,
                     },
                     row.get::<_, ExecutionStatus>(3)?,

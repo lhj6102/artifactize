@@ -5,10 +5,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{
-    llm::stdio_mcp::Rpc,
-    types::{ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId},
-};
+use crate::stdio_mcp::Rpc;
+use artifactize_provider::names::ModelId;
 
 /// One line from Claude Code.
 #[derive(Debug, Deserialize)]
@@ -52,12 +50,14 @@ pub enum ControlRequest {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum ControlResponse {
     Success {
-        request_id: ClaudeRequestId,
+        #[serde(rename = "request_id")]
+        _request_id: ClaudeRequestId,
         #[serde(default)]
         response: Option<Initialized>,
     },
     Error {
-        request_id: ClaudeRequestId,
+        #[serde(rename = "request_id")]
+        _request_id: ClaudeRequestId,
         #[serde(default)]
         error: String,
     },
@@ -105,7 +105,7 @@ pub enum System {
     /// The session started, with the model it runs.
     Init {
         #[serde(default, deserialize_with = "reported_model")]
-        model: Option<crate::config::ModelId>,
+        model: Option<ModelId>,
     },
     #[serde(other)]
     Other,
@@ -139,7 +139,7 @@ pub struct AssistantMessage {
     #[serde(default, deserialize_with = "nonempty")]
     pub id: Option<ClaudeMessageId>,
     #[serde(default, deserialize_with = "reported_model")]
-    pub model: Option<crate::config::ModelId>,
+    pub model: Option<ModelId>,
     #[serde(default)]
     pub content: Vec<Block>,
     #[serde(default)]
@@ -183,8 +183,12 @@ pub struct UserMessage {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum UserContent {
-    Text(String),
+    Text(#[serde(deserialize_with = "ignore_text")] ()),
     Blocks(Vec<UserBlock>),
+}
+
+fn ignore_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    String::deserialize(deserializer).map(drop)
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,9 +264,7 @@ pub enum StreamEvent {
     Other,
 }
 
-fn reported_model<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Option<crate::config::ModelId>, D::Error> {
+fn reported_model<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ModelId>, D::Error> {
     Option::<String>::deserialize(de)?
         .filter(|name| !name.is_empty())
         .map(|name| name.parse().map_err(serde::de::Error::custom))
@@ -273,7 +275,7 @@ fn reported_model<'de, D: serde::Deserializer<'de>>(
 pub struct StartedMessage {
     pub id: ClaudeMessageId,
     #[serde(default, deserialize_with = "reported_model")]
-    pub model: Option<crate::config::ModelId>,
+    pub model: Option<ModelId>,
     #[serde(default)]
     pub usage: Option<Usage>,
 }
@@ -281,12 +283,10 @@ pub struct StartedMessage {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
-    TextDelta {
-        text: String,
-    },
-    ThinkingDelta {
-        thinking: String,
-    },
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
     #[serde(other)]
     Other,
 }
@@ -425,6 +425,50 @@ fn unix_time<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<i64>::deserialize(deserializer)?
         .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok()))
 }
+
+// Claude Code's opaque wire identities are nonempty and are never interpreted as paths or names.
+macro_rules! identity {
+    ($name:ident) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                if value.is_empty() {
+                    Err(format!("Invalid {}: {value:?}", stringify!($name)))
+                } else {
+                    Ok(Self(value.into()))
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                String::deserialize(de)?
+                    .parse()
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+identity!(ClaudeMessageId);
+identity!(ClaudeToolUseId);
+identity!(ClaudeRequestId);
 
 /// The id of the one control request artifactize sends.
 pub const INITIALIZE: &str = "initialize";
