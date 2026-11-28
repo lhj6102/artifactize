@@ -11,7 +11,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     ptr,
 };
@@ -246,7 +246,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Pre
 
 fn stage_native(
     mut source: File,
-    args: &[std::ffi::OsString],
+    args: &[OsString],
     digest: DigestBytes,
 ) -> io::Result<(Command, super::PrivateTempDir, Vec<File>)> {
     let parent = std::fs::canonicalize(std::env::temp_dir())?;

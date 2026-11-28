@@ -1,7 +1,7 @@
 //! Darwin ACLs act independently of the POSIX mode, including at creation.
 
 use std::{
-    ffi::{CStr, CString, c_void},
+    ffi::{CString, c_void},
     fs::{File, OpenOptions},
     io,
     os::{

@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::{ffi::CStr, os::unix::fs::PermissionsExt};
 
 use super::*;
 use crate::platform::private::{
