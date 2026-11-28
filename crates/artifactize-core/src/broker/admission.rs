@@ -227,16 +227,15 @@ impl<'a> Scheduler<'a, '_> {
                 }
                 _ => None,
             };
-            if let Some(error) = eval_backend_err
-                .or_else(|| cache::validate_file_inputs(&self.config, declared).err())
-            {
+            let invalid_inputs = || {
+                cache::validate_file_inputs(&self.config, declared)
+                    .err()
+                    .map(|error| (error, crate::types::FailureCode::PreparationFailed))
+            };
+            if let Some((error, code)) = eval_backend_err.or_else(invalid_inputs) {
                 admissions[index] = Admission::Idle;
                 request.blocked_reason = None;
-                request.state = crate::store::RequestState::failed(
-                    error,
-                    Some(crate::types::FailureCode::PreparationFailed),
-                    now(),
-                );
+                request.state = crate::store::RequestState::failed(error, Some(code), now());
                 self.receipts.save_request(request).await?;
                 evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
                 evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);

@@ -50,22 +50,30 @@ pub(crate) enum Route {
     Http(HttpRoute),
 }
 
-/// Resolve `backend` on this machine: a built-in eval/direct provider, or the custom HTTP
-/// provider `state` saved under that name. `purpose` completes a missing-key error; a missing
-/// Reject backends outside the eval registry before claiming an execution.
+/// Reject names outside the registered eval backends before claiming an execution.
 pub(crate) fn validate_eval_backend(
     backend: &Backend,
     state: Option<&Path>,
     repo: Option<&Path>,
-) -> Result<(), String> {
-    backend.validate_eval()?;
-    if backend.builtin().is_none() && !provider_registered(backend, state, repo)? {
-        return Err(format!("Unknown eval backend {backend}."));
+) -> Result<(), (String, crate::types::FailureCode)> {
+    use crate::types::FailureCode;
+    let preparation = |error| (error, FailureCode::PreparationFailed);
+    backend.validate_eval().map_err(preparation)?;
+    if backend.builtin().is_none()
+        && !provider_registered(backend, state, repo).map_err(preparation)?
+    {
+        return Err((missing_provider(backend), FailureCode::Authentication));
     }
     Ok(())
 }
 
-/// A missing provider or key is an authentication failure.
+fn missing_provider(backend: &Backend) -> String {
+    format!(
+        "No provider named {backend} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {backend}`."
+    )
+}
+
+/// Resolve a built-in or registered HTTP provider. A missing provider or key is an authentication failure.
 pub(crate) fn route(
     backend: &Backend,
     state: Option<&Path>,
@@ -91,9 +99,7 @@ pub(crate) fn route(
     {
         return Ok(Route::Http(route));
     }
-    Err(missing(format!(
-        "No provider named {backend} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {backend}`."
-    )))
+    Err(missing(missing_provider(backend)))
 }
 
 fn provider_registered(
