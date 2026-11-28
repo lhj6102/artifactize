@@ -24,12 +24,8 @@ macro_rules! names {
 }
 
 names!(VerifyTool {
-    Start => "verify_start",
-    Status => "verify_status",
-    Wait => "verify_wait",
-    Watch => "verify_watch",
-    Result => "verify_result",
-    Cancel => "verify_cancel",
+    Start => "verify",
+    Cancel => "run_cancel",
 });
 names!(ReadTool {
     Status => "status",

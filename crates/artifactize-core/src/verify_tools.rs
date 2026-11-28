@@ -11,22 +11,18 @@ pub use error::{ArgumentsError, Error};
 pub use input::Call;
 pub use page::{CursorError, Page};
 
-use std::{future::Future, time::Duration};
+use std::future::Future;
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{project::VerifyOptions, runs, types::RunId};
-use input::{Command, DEFAULT_WAIT_SECONDS, Plugin, Verify};
-
-/// Includes a zero-bound initial read and failure recovery; no MCP call reaches 45 s.
-const WAIT_CALL_LIMIT: Duration = Duration::from_secs(44);
+use input::{Command, Plugin, Verify};
 
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Output {
     Observation(runs::RunObservation),
-    Result(Box<runs::RunResultPage>),
     Cancellation(runs::CancelAcknowledgement),
     Inspection(Page),
     Plugin(PluginResult),
@@ -57,7 +53,7 @@ impl Call {
         self,
         context: &runs::Context,
         cancel: CancellationToken,
-        progress: impl FnMut(runs::RunEvent) -> F,
+        _progress: impl FnMut(runs::RunEvent) -> F,
     ) -> Result<Output, Error> {
         let command = match self.command {
             Command::Verify(command) => command,
@@ -76,7 +72,7 @@ impl Call {
             }
             Command::Inspect(inspection) => {
                 return Ok(Output::Inspection(
-                    read::inspect(context, inspection).await?,
+                    read::inspect(context, inspection, cancel).await?,
                 ));
             }
         };
@@ -87,46 +83,24 @@ impl Call {
                     modes: runs::RunModes {
                         speculate: args.speculate,
                     },
-                    comment: args.comment,
+                    comment: args.comment.clone(),
                     ..Default::default()
                 };
+                let fingerprint = args
+                    .request_args_hash
+                    .clone()
+                    .or_else(|| args.request_key.as_ref().map(|_| args.fingerprint()));
                 Output::Observation(
                     runs::start_with_args_hash(
                         context,
                         args.scope.selection(),
                         &options,
                         args.request_key,
-                        args.request_args_hash,
+                        fingerprint,
                     )
                     .await?,
                 )
             }
-            Verify::Status(run) => Output::Observation(runs::status(context, &run).await?),
-            Verify::Wait(args) => Output::Observation(
-                tokio::time::timeout(
-                    WAIT_CALL_LIMIT,
-                    runs::wait(context, &args.run, Some(args.duration()), cancel),
-                )
-                .await
-                .map_err(|_| Error::Timeout)??,
-            ),
-            Verify::Watch(run) => Output::Observation(
-                tokio::time::timeout(
-                    WAIT_CALL_LIMIT,
-                    runs::watch(
-                        context,
-                        &run,
-                        Some(Duration::from_secs(DEFAULT_WAIT_SECONDS)),
-                        cancel,
-                        progress,
-                    ),
-                )
-                .await
-                .map_err(|_| Error::Timeout)??,
-            ),
-            Verify::Result(args) => Output::Result(Box::new(
-                runs::result(context, &args.run, args.cursor).await?,
-            )),
             Verify::Cancel(run) => Output::Cancellation(runs::cancel(context, &run).await?),
         })
     }
@@ -177,17 +151,10 @@ impl Call {
                 "jobs": args.jobs,
                 "comment": args.comment,
             }),
-            Command::Verify(Verify::Status(run) | Verify::Watch(run) | Verify::Cancel(run)) => {
-                json!({ "run": run })
-            }
-            Command::Verify(Verify::Wait(args)) => json!({
-                "run": args.run,
-                "seconds": args.duration().as_secs(),
-            }),
-            Command::Verify(Verify::Result(args)) => json!({ "run": args.run }),
+            Command::Verify(Verify::Cancel(run)) => json!({ "run": run }),
             Command::Inspect(inspection) => match &inspection.read {
                 Read::Status(status) => json!({ "scope": status.scope.selection() }),
-                Read::Run(run) => json!({ "run": run }),
+                Read::Run(show) => json!({ "run": show.run }),
                 Read::Request(id) => json!({ "id": id }),
                 Read::Models(provider) => json!({ "provider": provider }),
                 Read::Runs(runs) => json!({ "limit": runs.limit(), "offset": runs.offset }),

@@ -276,7 +276,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
- "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -856,6 +856,23 @@ dependencies = [
  "artifactize-provider",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "contract-tests-verify"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-core",
+ "axum",
+ "libc",
+ "rmcp",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3661,6 +3678,8 @@ dependencies = [
  "indexmap 2.14.2",
  "nix",
  "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -4050,11 +4069,13 @@ dependencies = [
  "indexmap 2.14.2",
  "pastey",
  "pin-project-lite",
+ "process-wrap",
  "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "uuid",
@@ -5448,6 +5469,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 

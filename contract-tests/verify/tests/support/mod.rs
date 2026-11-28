@@ -1,0 +1,241 @@
+mod client;
+pub(crate) mod platform;
+pub(crate) mod provider;
+
+pub(crate) use client::Host;
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::OnceLock,
+    time::Duration,
+};
+
+/// Long enough for a loaded CI machine; progress checks below use observable state, not timing.
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(25);
+
+pub(crate) fn binary() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        // Cargo's binary-path variable only names the contract package's own fixture binary.
+        // Build the production binary explicitly and read Cargo's executable receipt.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--quiet",
+                "-p",
+                "artifactize",
+                "--bin",
+                "artifactize",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("invoke Cargo for the production CLI");
+        assert!(
+            output.status.success(),
+            "CLI-SUBMIT / MCP-STANDARD: fixture builds the production artifactize binary"
+        );
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| {
+                let message: Value = serde_json::from_slice(line).ok()?;
+                (message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "artifactize")
+                    .then(|| message["executable"].as_str().map(PathBuf::from))?
+            })
+            .next()
+            .expect("Cargo reports the production CLI's executable path")
+    })
+}
+
+pub(crate) struct Project {
+    _root: tempfile::TempDir,
+    pub repo: PathBuf,
+    pub state: PathBuf,
+}
+
+impl Project {
+    pub fn new() -> Self {
+        let _root = tempfile::tempdir().expect("own a disposable project and state");
+        let directory = fs::canonicalize(_root.path()).expect("canonical fixture workspace");
+        let repo = Self::create_repo(&directory, "repo");
+        let state = directory.join("state");
+        Self { _root, repo, state }
+    }
+
+    pub fn sibling(&self, name: &str) -> PathBuf {
+        Self::create_repo(self.repo.parent().expect("fixture owns the parent"), name)
+    }
+
+    fn create_repo(parent: &Path, name: &str) -> PathBuf {
+        let repo = parent.join(name);
+        fs::create_dir_all(repo.join(".artifactize")).unwrap();
+        fs::write(repo.join("content.txt"), "original fingerprint input").unwrap();
+        repo
+    }
+
+    pub fn declare(&self, text: &str) {
+        Self::declare_in(&self.repo, text);
+    }
+
+    pub fn declare_in(repo: &Path, text: &str) {
+        fs::write(repo.join(".artifactize/project.artf"), text).unwrap();
+    }
+
+    pub fn executable(&self) -> &Path {
+        binary()
+    }
+
+    pub fn command_in(&self, cwd: &Path, repo: Option<&Path>) -> Command {
+        let mut command = Command::new(self.executable());
+        command
+            .current_dir(cwd)
+            .arg("--state-dir")
+            .arg(&self.state)
+            .env("ARTIFACTIZE_REMOTE", "off");
+        if let Some(repo) = repo {
+            command.arg("--repo").arg(repo);
+        }
+        command
+    }
+
+    pub fn command(&self) -> Command {
+        self.command_in(&self.repo, Some(&self.repo))
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.command()
+            .args(args)
+            .output()
+            .expect("launch fixture CLI")
+    }
+
+    pub fn json(&self, clause: &str, args: &[&str]) -> Value {
+        let output = self.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{clause}: {args:?}: {output:?}"
+        );
+        json_output(&output)
+    }
+
+    pub fn gate(&self) {
+        self.declare(&artifact("app", &runtime("check", "gate")));
+    }
+
+    pub fn release(&self) {
+        fs::write(self.repo.join("release"), "release").unwrap();
+    }
+
+    pub async fn ready(&self) {
+        until(|| async {
+            fs::read_to_string(self.repo.join("ready"))
+                .as_deref()
+                .is_ok_and(|s| s == "ready")
+                .then_some(())
+        })
+        .await;
+    }
+
+    pub fn context(&self) -> artifactize_core::runs::Context {
+        artifactize_core::runs::Context::new(&self.repo, Some(&self.state), self.executable())
+            .expect("bind the public library interface to the fixture")
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        // Cleanup is also through the CLI. On failure, release controlled work and stop any
+        // remaining Runs before deleting their temporary project and state.
+        let _ = fs::write(self.repo.join("release"), "release");
+        let Ok(output) = self
+            .command()
+            .args(["run", "list", "--all", "--json"])
+            .output()
+        else {
+            return;
+        };
+        if let Ok(Value::Array(runs)) = serde_json::from_slice::<Value>(&output.stdout) {
+            for run in runs
+                .iter()
+                .filter(|run| matches!(run["status"].as_str(), Some("RUNNING" | "WAITING_HUMAN")))
+            {
+                if let Some(id) = run["id"].as_str() {
+                    let _ = self.command().args(["run", "cancel", id]).output();
+                    let _ = self
+                        .command()
+                        .args(["run", "show", id, "--wait", "--timeout-ms", "10000"])
+                        .output();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn json_output(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "invalid CLI JSON: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+pub(crate) async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            if let Some(result) = read().await {
+                return result;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("controlled fixture reached the expected visible state")
+}
+
+pub(crate) fn runtime(id: &str, action: &str) -> String {
+    let path = artifactize_core::platform::path_text(Path::new(env!(
+        "CARGO_BIN_EXE_verify-contract-fixture"
+    )));
+    let path = Value::String(path);
+    format!("eval {id} : runtime(command = {path}, args = [\"{action}\"]) = {{ title = \"{id}\" }}")
+}
+
+pub(crate) fn artifact(id: &str, body: &str) -> String {
+    format!("artf {id} : files = {{ path = \"content.txt\"\n{body}\n}}\n")
+}
+
+pub(crate) fn declare_outcomes(project: &Project) {
+    let positive = artifact("green", &runtime("check", "pass"));
+    let negative = artifact("red", &runtime("check", "red"));
+    let error = artifact(
+        "error",
+        "eval check : runtime(command = \"verify-contract-program-does-not-exist\", args = []) = { title = \"Cannot start\" }",
+    );
+    let incomplete = artifact(
+        "incomplete",
+        &runtime("check", "pass").replace(
+            "title = \"check\"",
+            "title = \"Dependency deferred\"\n deps = [yellow]",
+        ),
+    );
+    let human = artifact(
+        "yellow",
+        "eval sign : human = { title = \"Person signs off\"\n instruction = \"Read the contract input.\" }",
+    );
+    project.declare(&format!("{positive}{negative}{error}{incomplete}{human}"));
+    project.json(
+        "CLI-OUTCOME / MCP-SIGNOFFS",
+        &["limits", "--signoff-idle-grace", "0", "--json"],
+    );
+}

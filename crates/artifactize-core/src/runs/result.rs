@@ -31,6 +31,54 @@ impl RunVerdict {
         }
     }
 }
+/// The durable Run's outcome, independent of how a surface observed it.
+#[derive(Debug, Serialize)]
+pub struct Completion {
+    pub run: RunId,
+    pub outcome: RunVerdict,
+    /// Total awaiting Review; Run detail lists all requests if the preview is truncated.
+    pub waiting_signoff_count: usize,
+    pub waiting_signoffs: Vec<Signoff>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Signoff {
+    pub request: RequestId,
+    pub eval: EvalId,
+}
+
+/// Read only the final outcome. Non-YELLOW Runs need no full request snapshot.
+pub async fn completion(context: &Context, id: &RunId) -> Result<Option<Completion>, String> {
+    let observed = observe::status(context, id).await?;
+    let Some(outcome) = RunVerdict::from_state(observed.state) else {
+        return Ok(None);
+    };
+    let mut waiting_signoffs = Vec::new();
+    let mut waiting_signoff_count = 0;
+    if matches!(outcome, RunVerdict::Yellow) {
+        let view = observe::view(context, id).await?;
+        for request in view
+            .requests
+            .iter()
+            .filter(|request| request.status().is_human_wait())
+        {
+            waiting_signoff_count += 1;
+            if waiting_signoffs.len() < PAGE_SIZE {
+                waiting_signoffs.push(Signoff {
+                    request: request.id.clone(),
+                    eval: request.eval_id.clone(),
+                });
+            }
+        }
+    }
+    Ok(Some(Completion {
+        run: observed.run,
+        outcome,
+        waiting_signoff_count,
+        waiting_signoffs,
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ResultCursor {

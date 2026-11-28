@@ -14,8 +14,8 @@ exclude = ["index.artf"]
 [dependencies]
 artifactize-core.workspace = true
 rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io"] }
-serde = { version = "1", features = ["derive"] }
+serde = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-time = { version = "0.3", features = ["formatting", "parsing"] }
+time = { version = "0.3", features = ["formatting"] }
+uuid = { version = "1", features = ["v4"] }

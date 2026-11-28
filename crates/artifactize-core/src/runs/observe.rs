@@ -1,6 +1,7 @@
 //! One subscribed observer, independent of execution and Eval kind.
 use super::{Activity, Context};
 use crate::{
+    changes::Change,
     store::{self, Request, Run, RunView},
     types::{FailureCode, RequestStatus, RunId, RunStatus, Timestamp},
 };
@@ -176,8 +177,9 @@ pub async fn reconcile_interrupted(state: &std::path::Path, id: &RunId) -> Resul
     Ok(!settled.run.status().is_open())
 }
 
-/// The optional bound covers registration and all reads. At its deadline return the last
-/// authoritative snapshot; cancellation disposes only this observer, never the Run.
+/// The optional bound covers following changes. At its deadline return the last
+/// snapshot (or read one if the bound expired before the first read). Cancelling
+/// disposes only this observer, never the Run.
 pub async fn wait(
     context: &Context,
     id: &RunId,
@@ -195,9 +197,46 @@ pub async fn wait_observing(
     cancellation: CancellationToken,
     mut observe: impl FnMut(&RunObservation),
 ) -> Result<RunObservation, String> {
+    wait_until(context, id, bound, cancellation, |snapshot, _| {
+        observe(snapshot);
+        snapshot.state.is_terminal()
+    })
+    .await
+}
+
+/// Wait for an update to this Run (ignoring clock-only changes), or for settlement.
+pub async fn wait_for_change(
+    context: &Context,
+    id: &RunId,
+    bound: Duration,
+    cancellation: CancellationToken,
+) -> Result<RunObservation, String> {
+    let mut initial = None;
+    wait_until(
+        context,
+        id,
+        Some(bound),
+        cancellation,
+        |snapshot, change| {
+            let signature = (snapshot.state, snapshot.counts.clone());
+            snapshot.state.is_terminal()
+                || matches!(change, Some(Change::RunInvalidated(changed)) if changed == id)
+                || initial.get_or_insert_with(|| signature.clone()) != &signature
+        },
+    )
+    .await
+}
+
+async fn wait_until(
+    context: &Context,
+    id: &RunId,
+    bound: Option<Duration>,
+    cancellation: CancellationToken,
+    mut stop: impl FnMut(&RunObservation, Option<&Change>) -> bool,
+) -> Result<RunObservation, String> {
     if bound.is_some_and(|bound| bound.is_zero()) {
         let snapshot = status(context, id).await?;
-        observe(&snapshot);
+        stop(&snapshot, None);
         return Ok(snapshot);
     }
     let deadline = bound
@@ -213,15 +252,15 @@ pub async fn wait_observing(
         let observing = async {
             let changes =
                 subscription.insert(crate::changes::Subscription::new(&context.state).await);
+            let mut change = None;
             loop {
                 let current = status(context, id).await?;
-                let ended = current.state.is_terminal();
-                observe(&current);
+                let ended = stop(&current, change.as_ref());
                 last = Some(current);
                 if ended {
                     return Ok::<(), String>(());
                 }
-                changes.next_reconciled().await;
+                change = Some(changes.next_reconciled().await);
             }
         };
         tokio::pin!(observing);
@@ -238,9 +277,14 @@ pub async fn wait_observing(
         None => Ok(()),
     };
     match (result, closed) {
-        (Ok(()), Ok(())) => {
-            last.ok_or_else(|| "State unavailable within the observation bound.".into())
-        }
+        (Ok(()), Ok(())) => match last {
+            Some(snapshot) => Ok(snapshot),
+            None => {
+                let snapshot = status(context, id).await?;
+                stop(&snapshot, None);
+                Ok(snapshot)
+            }
+        },
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(error), Err(close)) => Err(format!(
             "{error}; closing observation subscription: {close}"
