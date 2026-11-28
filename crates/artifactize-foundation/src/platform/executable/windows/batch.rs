@@ -25,7 +25,7 @@ pub(super) fn verified_command(path: &Path, args: &[OsString]) -> io::Result<(Co
     let command = command(path, args)?;
     let interpreter = Path::new(command.as_std().get_program());
     let mut guards = super::pin_ancestors(interpreter)?;
-    guards.push(super::open_verified_executable(interpreter)?);
+    guards.push(super::open_executable(interpreter)?);
     Ok((command, guards))
 }
 

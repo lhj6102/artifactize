@@ -118,9 +118,7 @@ pub(crate) async fn spawn_isolated(
     let launcher = Launcher::plan(spec, arguments, cwd, worktree, environment, true)
         .map_err(io::Error::other)?;
     let launch = Launch {
-        path: &launcher.path,
-        file: launcher.image,
-        sha256: &launcher.image_hash,
+        executable: launcher.executable,
         cwd,
         directory: platform::open_verified_worktree(cwd)?,
         args: &launcher.args,

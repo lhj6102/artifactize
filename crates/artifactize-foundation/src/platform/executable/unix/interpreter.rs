@@ -50,7 +50,7 @@ pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
                         pending.push_front(component);
                     }
                 } else if pending.is_empty() {
-                    let file = super::open_verified_executable(&next)?;
+                    let file = super::open_executable(&next)?;
                     check(&file)?;
                     #[cfg(target_os = "linux")]
                     if !super::same_file(&kernel, &next)? {

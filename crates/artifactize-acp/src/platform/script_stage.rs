@@ -3,9 +3,11 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+
+use sha2::{Digest, Sha256};
 
 use super::{PrivateTempDir, files, image, private};
 
@@ -130,8 +132,7 @@ fn verify_tree(
                 if metadata.len() != *len || image::executable(&file)? != *executable {
                     return Err(changed());
                 }
-                let hash = artifactize_foundation::platform::executable::hash(&mut file)?;
-                if hash != crate::trust::hex_digest(sha256) {
+                if digest(&mut file)? != *sha256 {
                     return Err(changed());
                 }
             }
@@ -140,6 +141,20 @@ fn verify_tree(
         *remaining = remaining.checked_sub(1).ok_or_else(changed)?;
     }
     Ok(())
+}
+
+fn digest(file: &mut File) -> io::Result<[u8; 32]> {
+    // Reattest staged files a chunk at a time rather than retaining their contents.
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut buffer = [0; CHUNK_BYTES];
+    let mut hash = Sha256::new();
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&buffer[..read]);
+    }
 }
 
 fn changed() -> io::Error {

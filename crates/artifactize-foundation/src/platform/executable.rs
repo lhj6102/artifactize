@@ -1,4 +1,7 @@
 //! Launch from verified native handles without a second executable lookup.
+//!
+//! To check an executable by digest or request consent, inspect an [`Executable`] and
+//! give that same snapshot to [`Launch`]. A digest by itself does not verify a pathname.
 
 use std::{
     collections::BTreeMap,
@@ -6,7 +9,7 @@ use std::{
     fs::File,
     future::Future,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use super::process::ResolvedCommand;
@@ -24,7 +27,7 @@ use unix as os;
 #[cfg(windows)]
 use windows as os;
 
-pub use os::{open_verified_directory, open_verified_executable, same_directory, same_file};
+pub use os::{open_executable, open_verified_directory, same_directory, same_file};
 
 // Bound chunks for hashing and copying executable images.
 const COPY_BUFFER: usize = 64 * 1024;
@@ -50,25 +53,50 @@ fn file_digest(file: &mut File) -> io::Result<DigestBytes> {
     Ok(digest)
 }
 
-/// Hash a pinned file's bytes independently of its path and rewind it afterwards.
-pub fn hash(file: &mut File) -> io::Result<String> {
-    Ok(file_digest(file)?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+/// Snapshot of a selected executable's handle and byte digest. Only [`Launch`] can use
+/// this snapshot to spawn; ordinary commands do not carry it.
+pub struct Executable {
+    path: PathBuf,
+    file: File,
+    digest: DigestBytes,
 }
 
-fn parse_digest(text: &str) -> io::Result<DigestBytes> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a SHA-256 hex digest");
-    if text.len() != DigestBytes::default().len() * 2 {
-        return Err(invalid());
+impl Executable {
+    /// Snapshot an executable at the caller's resolved absolute path.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::from_file(path, open_executable(path)?)
     }
-    let mut bytes = DigestBytes::default();
-    for (slot, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        let digit = |byte| char::from(byte).to_digit(16).ok_or_else(invalid);
-        *slot = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+
+    /// Snapshot the handle a caller already opened and inspected, without reopening its path.
+    /// `path` must be the resolved absolute name from which `file` was opened.
+    pub fn from_file(path: &Path, mut file: File) -> io::Result<Self> {
+        if !path.is_absolute() || !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "executable snapshot requires an absolute path and a regular file",
+            ));
+        }
+        let digest = file_digest(&mut file)?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            digest,
+        })
     }
-    Ok(bytes)
+
+    /// The resolved name at selection, not a claim about what the path names now.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The snapshot's SHA-256 in lowercase hex, for comparison or consent. Pass this
+    /// snapshot, not its path, to the launch after checking the digest.
+    pub fn sha256(&self) -> String {
+        self.digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 fn verify_image(image: &mut File, expected: DigestBytes) -> io::Result<()> {
@@ -81,11 +109,10 @@ fn verify_image(image: &mut File, expected: DigestBytes) -> io::Result<()> {
     Ok(())
 }
 
-/// The identity, current directory, arguments and complete environment of a launch.
+/// Spawn only the bytes captured in an [`Executable`] snapshot. If those bytes cannot
+/// be bound to the command at admission, the launch fails rather than resolving a new image.
 pub struct Launch<'a> {
-    pub path: &'a Path,
-    pub file: File,
-    pub sha256: &'a str,
+    pub executable: Executable,
     pub cwd: &'a Path,
     pub directory: File,
     pub args: &'a [OsString],
@@ -152,14 +179,13 @@ impl Launch<'_> {
     where
         F: Future<Output = io::Result<C>>,
     {
-        if !self.path.is_absolute() || !self.cwd.is_absolute() {
+        if !self.cwd.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "verified launch requires absolute paths",
+                "verified launch requires an absolute working directory",
             ));
         }
-        let digest = parse_digest(self.sha256)?;
-        let Prepared { command, lease } = os::prepare(self, digest)?;
+        let Prepared { command, lease } = os::prepare(self)?;
         Ok((spawn(command).await?, lease))
     }
 }

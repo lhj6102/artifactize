@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use artifactize_foundation::platform::executable::Executable;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -65,9 +66,7 @@ impl<'a> Arguments<'a> {
 /// Match by the resolved process image, not the declared shim or its path on disk.
 pub(crate) struct Launcher {
     pub fingerprint: LauncherFingerprint,
-    pub path: PathBuf,
-    pub image: File,
-    pub image_hash: String,
+    pub executable: Executable,
     pub args: Vec<OsString>,
     pub stage: Option<platform::script_stage::Stage>,
 }
@@ -174,12 +173,10 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let fingerprint =
-                LauncherFingerprint::compute_from_file(command.clone(), &mut image, args)?;
+            let executable = snapshot(&command, image)?;
+            let fingerprint = LauncherFingerprint::for_image(&executable, args);
             return Ok(Self {
-                path: command,
-                image,
-                image_hash: fingerprint.executable_sha256.clone(),
+                executable,
                 fingerprint,
                 args: args.iter().map(Into::into).collect(),
                 stage: None,
@@ -285,7 +282,7 @@ impl Script<'_> {
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
         }
-        let image_hash = trust::hash_file(&mut image, &runtime_path)?;
+        let executable = snapshot(&runtime_path, image)?;
         let entry = platform::canonicalize(&self.entry)
             .map_err(|error| format!("Cannot locate ACP entry script: {error}."))?;
         let check_outside = |path: &Path| -> Result<(), String> {
@@ -304,7 +301,7 @@ impl Script<'_> {
         snapshot.field(b"acp-script-launch-v2");
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
         snapshot.field(platform::path_text(&runtime_path).as_bytes());
-        snapshot.field(image_hash.as_bytes());
+        snapshot.field(executable.sha256().as_bytes());
         snapshot.field(&interpreter_config);
         snapshot.field(self.shim.as_deref().unwrap_or_default());
         snapshot.field(trust::hash_args(self.flags).as_bytes());
@@ -391,9 +388,7 @@ impl Script<'_> {
         };
         Ok(Launcher {
             fingerprint,
-            path: runtime_path,
-            image,
-            image_hash,
+            executable,
             args: launch_args,
             stage,
         })
@@ -617,6 +612,15 @@ impl<'a> Snapshot<'a> {
         }
         Ok(())
     }
+}
+
+fn snapshot(path: &Path, file: File) -> Result<Executable, String> {
+    Executable::from_file(path, file).map_err(|error| {
+        format!(
+            "Cannot read ACP executable {}: {error}.",
+            platform::path_text(path)
+        )
+    })
 }
 
 fn open_absolute(path: &Path) -> io::Result<File> {

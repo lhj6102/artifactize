@@ -56,7 +56,7 @@ fn admitted_file(path: &Path) -> io::Result<File> {
 
 #[cfg(not(target_os = "linux"))]
 fn admitted_file(path: &Path) -> io::Result<File> {
-    super::open_verified_executable(path)
+    super::open_executable(path)
 }
 
 pub(crate) fn native(file: &mut File) -> io::Result<bool> {
@@ -201,7 +201,7 @@ pub(crate) fn runtime_image(
     };
     let config = venv.join("pyvenv.cfg");
     let mut bytes = Vec::new();
-    match super::open_verified_executable(&config) {
+    match super::open_executable(&config) {
         Ok(file) => {
             let canonical = super::canonicalize(&config)?;
             if !super::same_file(&file, &canonical)?
@@ -430,7 +430,7 @@ fn running_identity(pid: u32) -> io::Result<FileIdentity> {
         return Err(io::Error::last_os_error());
     }
     let name = std::ffi::CStr::from_bytes_until_nul(&bytes).map_err(io::Error::other)?;
-    file_identity(&super::open_verified_executable(Path::new(
+    file_identity(&super::open_executable(Path::new(
         std::ffi::OsStr::from_bytes(name.to_bytes()),
     ))?)
 }
@@ -468,7 +468,7 @@ fn running_identity(pid: u32) -> io::Result<FileIdentity> {
     }
     let path = std::ffi::OsString::from_wide(&bytes[..len as usize]);
     let path = super::canonicalize(Path::new(&path))?;
-    file_identity(&super::open_verified_executable(&path)?)
+    file_identity(&super::open_executable(&path)?)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]

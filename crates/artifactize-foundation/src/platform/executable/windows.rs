@@ -2,7 +2,7 @@ use super::super::private::{
     create_private_file, file_identity, is_owner_only, private_tempdir_in,
 };
 use super::super::process::{Program, ResolvedCommand};
-use super::{DigestBytes, Launch, Lease, Prepared, verify_image};
+use super::{DigestBytes, Executable, Launch, Lease, Prepared, verify_image};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -25,10 +25,10 @@ use windows_sys::Win32::{
     },
 };
 
-/// Open a canonical executable path for direct byte hashing without following reparse points and
-/// with `FILE_SHARE_READ` only. Windows rejects this open if the file has a writable handle
-/// or a writable mapping, and rejects later writable or delete opens while this handle lives.
-pub fn open_verified_executable(path: &Path) -> io::Result<File> {
+/// Open a regular file without following reparse points, with `FILE_SHARE_READ` only.
+/// This excludes writers but does not verify a launch; use [`Executable`] to bind the
+/// file's bytes to a subsequent spawn.
+pub fn open_executable(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).share_mode(FILE_SHARE_READ);
     let file = super::super::files::open_no_follow(&mut options, path)?;
@@ -65,7 +65,7 @@ pub fn open_verified_directory(path: &Path) -> io::Result<File> {
 /// Whether `path` currently resolves (without following reparse points) to the exact same
 /// regular file identity as `file`.
 pub fn same_file(file: &File, path: &Path) -> io::Result<bool> {
-    let current = open_verified_executable(path)?;
+    let current = open_executable(path)?;
     Ok(file_identity(file)? == file_identity(&current)?)
 }
 
@@ -166,21 +166,19 @@ impl Drop for ImageView {
     }
 }
 
-pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Prepared> {
+pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     let Launch {
-        path,
-        file,
+        executable: Executable { path, file, digest },
         cwd,
         directory,
         args,
         environment,
-        ..
     } = launch;
     let path = std::fs::canonicalize(path)?;
     let cwd = super::super::files::canonicalize(cwd)?;
     let executable_guards = pin_ancestors(&path)?;
     let mut until_spawn = pin_ancestors(&cwd)?;
-    let mut pinned_file = open_verified_executable(&path)?;
+    let mut pinned_file = open_executable(&path)?;
     let pinned_cwd = open_verified_directory(&cwd)?;
     if file_identity(&pinned_file)? != file_identity(&file)?
         || file_identity(&pinned_cwd)? != file_identity(&directory)?
@@ -261,7 +259,7 @@ fn stage_native(
     let staged = copy_image(&mut source, &target)?;
     let identity = file_identity(&staged)?;
     drop(staged);
-    let mut pinned = open_verified_executable(&target)?;
+    let mut pinned = open_executable(&target)?;
     if file_identity(&pinned)? != identity {
         return Err(changed());
     }

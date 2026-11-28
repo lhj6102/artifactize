@@ -15,7 +15,11 @@ async fn trust_requires_reconsent_when_executable_bytes_change() {
     let scope = TrustScope::for_worktree(&worktree, &repository::Identity::default()).unwrap();
     assert!(matches!(scope, TrustScope::Directory { .. }));
 
-    let fp1 = LauncherFingerprint::compute(&exe, &["acp".to_owned()]).unwrap();
+    let fingerprint = || {
+        let exe = platform::canonicalize(&exe).unwrap();
+        LauncherFingerprint::for_image(&Executable::open(&exe).unwrap(), &["acp".to_owned()])
+    };
+    let fp1 = fingerprint();
     assert!(
         check_trust(
             Some(&state),
@@ -52,7 +56,7 @@ async fn trust_requires_reconsent_when_executable_bytes_change() {
 
     // Same-path binary replacement forces re-consent even if size matches.
     std::fs::write(&exe, b"version-2").unwrap();
-    let fp2 = LauncherFingerprint::compute(&exe, &["acp".to_owned()]).unwrap();
+    let fp2 = fingerprint();
     assert_ne!(fp1.executable_sha256, fp2.executable_sha256);
     let req = check_trust(
         Some(&state),
@@ -136,8 +140,8 @@ async fn verified_spawn_runs_hashed_script_even_if_path_is_replaced_before_exec(
     std::fs::write(&script, b"#!/bin/sh\nprintf 'verified-original'\n").unwrap();
     crate::test_os::make_executable(&script);
 
-    let mut file = platform::open_verified_executable(&script).unwrap();
-    let sha256 = hash_file(&mut file, &script).unwrap();
+    let script = platform::canonicalize(&script).unwrap();
+    let executable = Executable::open(&script).unwrap();
 
     // Atomically replace the pathname on disk with different bytes AFTER verification.
     let replacement = root.path().join("agent.sh.new");
@@ -149,9 +153,7 @@ async fn verified_spawn_runs_hashed_script_even_if_path_is_replaced_before_exec(
     let env = std::collections::BTreeMap::new();
     let mut child = artifactize_foundation::platform::process::spawn_verified(
         artifactize_foundation::platform::executable::Launch {
-            path: &script,
-            file,
-            sha256: &sha256,
+            executable,
             args: &[],
             cwd: root.path(),
             directory: verified_cwd,

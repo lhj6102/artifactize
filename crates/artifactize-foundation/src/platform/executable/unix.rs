@@ -1,7 +1,7 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
 use super::super::private::{create_private_file, private_tempdir_in};
-use super::{Launch, Prepared, ResolvedCommand};
+use super::{Executable, Launch, Prepared, ResolvedCommand};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -12,9 +12,9 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Open a canonical executable path for direct byte hashing without following a link in its last
-/// component, returning the open handle to bind the subsequent spawn to the verified file.
-pub fn open_verified_executable(path: &Path) -> io::Result<File> {
+/// Open a regular file without following a final link. This does not verify a launch;
+/// use [`Executable`] to bind the file's bytes to a subsequent spawn.
+pub fn open_executable(path: &Path) -> io::Result<File> {
     super::super::files::open_regular(path)
 }
 
@@ -40,7 +40,7 @@ pub fn open_verified_directory(path: &Path) -> io::Result<File> {
 /// Whether `path` currently resolves (without following a link in its final component) to the
 /// exact same regular file inode as `file`.
 pub fn same_file(file: &File, path: &Path) -> io::Result<bool> {
-    let current = open_verified_executable(path)?;
+    let current = open_executable(path)?;
     Ok(file_identity(file)? == file_identity(&current)?)
 }
 
@@ -57,15 +57,18 @@ pub(in crate::platform) mod interpreter;
 /// Bind the working directory by descriptor and every image in the interpreter chain
 /// to bytes protected from replacement. The kernel never opens the source script or
 /// its shebang pathname in the fork-to-exec interval.
-pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Result<Prepared> {
+pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     let Launch {
-        path,
-        mut file,
+        executable:
+            Executable {
+                path,
+                mut file,
+                digest,
+            },
         cwd,
         directory,
         args,
         environment,
-        ..
     } = launch;
     let cwd_fd = directory.as_raw_fd();
     #[cfg(target_os = "linux")]
@@ -74,7 +77,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
     let mut images = image::Images::new()?;
     let mut staged = images.stage(&mut file)?;
     super::verify_image(&mut staged.file, digest)?;
-    let mut original = path.to_owned();
+    let mut original = path;
     let mut args = args.to_vec();
 
     use interpreter::shebang;

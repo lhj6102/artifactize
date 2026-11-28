@@ -112,8 +112,8 @@ impl Program {
     }
 }
 
-/// Select the executable using the caller's lookup environment. The resulting command
-/// runs the selected path even if its launch environment has a different search path.
+/// Select an ordinary program using the caller's lookup environment. Its command uses
+/// the selected path rather than the child's search path, but does not verify its bytes.
 pub fn resolve_with(
     program: &Path,
     cwd: &Path,
@@ -123,8 +123,9 @@ pub fn resolve_with(
 }
 
 /// Build an ordinary command from an absolute path supplied by the caller.
-/// For a custom lookup environment, use [`resolve_with`]. For an identity guarantee,
-/// use [`super::executable::Launch`].
+/// For a custom lookup environment, use [`resolve_with`]. To check a digest or get consent
+/// before spawning, use an [`Executable`](super::executable::Executable) and pass that snapshot
+/// to [`super::executable::Launch`]. An ordinary command does not verify its executable.
 pub fn resolved_command(
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,

@@ -77,7 +77,7 @@ impl Images {
         target.set_permissions(std::fs::Permissions::from_mode(OWNER_READ_EXECUTE))?;
         drop(target);
         Ok(Image {
-            file: super::open_verified_executable(&path)?,
+            file: super::open_executable(&path)?,
             path,
         })
     }

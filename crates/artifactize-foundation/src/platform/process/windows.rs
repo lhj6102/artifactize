@@ -10,9 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::platform::executable::{
-    Launch, Lease, open_verified_executable, same_file, windows::ImageView,
-};
+use crate::platform::executable::{Launch, Lease, open_executable, same_file, windows::ImageView};
 
 use super::ResolvedCommand;
 use tokio::{
@@ -96,7 +94,7 @@ impl ResolvedCommand {
         section: Option<ImageView>,
     ) -> io::Result<Self> {
         let path = PathBuf::from(command.as_std().get_program());
-        let file = open_verified_executable(&path)?;
+        let file = open_executable(&path)?;
         Ok(Self {
             command,
             binding: Binding {

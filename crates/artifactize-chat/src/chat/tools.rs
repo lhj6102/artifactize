@@ -152,15 +152,12 @@ impl<'a> Tools<'a> {
             platform::environment::lookup(&environment, name).map(ToOwned::to_owned)
         })
         .map_err(text_error)?;
-        let mut file = executable::open_verified_executable(&path).map_err(text_error)?;
-        let sha256 = executable::hash(&mut file).map_err(text_error)?;
+        let executable = executable::Executable::open(&path).map_err(text_error)?;
         let args: Vec<_> = options.args.iter().map(Into::into).collect();
         let mut child = crate::children::spawn_verified(
             self.owner,
             executable::Launch {
-                path: &path,
-                file,
-                sha256: &sha256,
+                executable,
                 cwd: &cwd,
                 directory,
                 environment: &environment,

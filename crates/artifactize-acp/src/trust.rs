@@ -5,11 +5,9 @@
 //! Consent binds `(agent_id, TrustScope, LauncherFingerprint)` and hashes the resolved
 //! executable's bytes directly at the Trust gate before every spawn or warm reuse.
 
-use std::{
-    io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
+use artifactize_foundation::platform::executable::Executable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -24,8 +22,6 @@ use super::AgentId;
 
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = "trust";
-/// Streaming buffer for direct SHA-256 hashing of resolved ACP executables.
-const HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// Current schema version of `$STATE/chat/trust.json`.
 const TRUST_SCHEMA_VERSION: u32 = 1;
 
@@ -93,37 +89,12 @@ pub struct LauncherFingerprint {
 }
 
 impl LauncherFingerprint {
-    /// Compute the launcher fingerprint by hashing the executable bytes directly (no mtime/size cache).
-    pub fn compute(resolved_executable: &Path, args: &[String]) -> Result<Self, String> {
-        let canonical = platform::canonicalize(resolved_executable).map_err(|error| {
-            format!(
-                "Cannot resolve ACP executable {}: {error}.",
-                platform::path_text(resolved_executable)
-            )
-        })?;
-        let executable_sha256 = hash_executable(&canonical)?;
-        let args_hash = hash_args(args);
-        Ok(Self {
-            resolved_executable: canonical,
-            executable_sha256,
-            args_hash,
-        })
-    }
-
-    /// Compute the launcher fingerprint directly from an already-opened executable handle so the
-    /// caller can bind spawn to that exact verified handle.
-    pub(crate) fn compute_from_file(
-        resolved_executable: PathBuf,
-        file: &mut std::fs::File,
-        args: &[String],
-    ) -> Result<Self, String> {
-        let executable_sha256 = hash_file(file, &resolved_executable)?;
-        let args_hash = hash_args(args);
-        Ok(Self {
-            resolved_executable,
-            executable_sha256,
-            args_hash,
-        })
+    pub(crate) fn for_image(executable: &Executable, args: &[String]) -> Self {
+        Self {
+            resolved_executable: executable.path().to_owned(),
+            executable_sha256: executable.sha256(),
+            args_hash: hash_args(args),
+        }
     }
 
     /// Combine with `auth_generation` into the `AcpBinding::runtime_fingerprint` key.
@@ -240,55 +211,6 @@ pub fn outside_worktree(canonical: &Path, worktree: &Path) -> Result<(), String>
         }
     }
     Ok(())
-}
-
-/// Hash the executable's bytes directly via SHA-256 (never `(mtime, size)`).
-pub fn hash_executable(path: &Path) -> Result<String, String> {
-    let mut file = platform::open_regular_input(path)
-        .map_err(|error| {
-            format!(
-                "Cannot open ACP executable {}: {error}.",
-                platform::path_text(path)
-            )
-        })?
-        .ok_or_else(|| {
-            format!(
-                "ACP executable {} is not a regular file.",
-                platform::path_text(path)
-            )
-        })?;
-    hash_file(&mut file, path)
-}
-
-/// Hash an already-opened regular executable file directly via SHA-256 and rewind it to offset 0.
-pub(crate) fn hash_file(file: &mut std::fs::File, path: &Path) -> Result<String, String> {
-    file.seek(SeekFrom::Start(0)).map_err(|error| {
-        format!(
-            "Cannot seek ACP executable {}: {error}.",
-            platform::path_text(path)
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; HASH_CHUNK_BYTES];
-    loop {
-        let count = file.read(&mut buffer).map_err(|error| {
-            format!(
-                "Cannot read ACP executable {}: {error}.",
-                platform::path_text(path)
-            )
-        })?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    file.seek(SeekFrom::Start(0)).map_err(|error| {
-        format!(
-            "Cannot rewind ACP executable {}: {error}.",
-            platform::path_text(path)
-        )
-    })?;
-    Ok(hex_digest(hasher.finalize().as_slice()))
 }
 
 /// Pure deterministic digest over an argument vector.

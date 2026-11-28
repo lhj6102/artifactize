@@ -288,9 +288,7 @@ impl VerifiedAcpLaunch {
         let stage = launcher.stage.map(Arc::new);
         let script = stage.as_deref();
         let launch = Launch {
-            path: &launcher.path,
-            file: launcher.image,
-            sha256: &launcher.image_hash,
+            executable: launcher.executable,
             cwd: worktree,
             directory,
             args: &launcher.args,

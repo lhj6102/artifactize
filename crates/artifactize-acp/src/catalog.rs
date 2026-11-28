@@ -4,6 +4,7 @@
 //! Never loads ACP commands, arguments or environment from repository-committed files.
 //! All status, version and model probes run exclusively in empty private tempdirs.
 
+use artifactize_foundation::platform::executable::Executable;
 use artifactize_provider::llm::models::ListedModel;
 use std::{
     collections::BTreeMap,
@@ -1500,7 +1501,14 @@ pub async fn install_registry_agent_in(
             "Installed ACP runtime entrypoint escaped its pinned runtime directory.".into(),
         );
     }
-    let entrypoint_sha256 = trust::hash_executable(&canonical_entry)?;
+    let entrypoint_sha256 = Executable::open(&canonical_entry)
+        .map_err(|error| {
+            format!(
+                "Cannot read installed ACP entrypoint {}: {error}.",
+                platform::path_text(&canonical_entry)
+            )
+        })?
+        .sha256();
 
     let agent = CustomAgent {
         id: spec.registry_id.clone(),
@@ -1712,7 +1720,7 @@ fn verify_runtime_tree(root: &Path, kind: DistributionKind) -> Result<(), String
                         && platform::paths_equal(&dir, &venv_bin)
                         && crate::launcher::is_python(&child)
                         && crate::launcher::is_python(&target)
-                        && platform::open_verified_executable(&target)
+                        && platform::open_executable(&target)
                             .and_then(|mut file| platform::image::native(&mut file))
                             .unwrap_or(false);
                     if !platform::is_within(&target, root) && !venv_interpreter {

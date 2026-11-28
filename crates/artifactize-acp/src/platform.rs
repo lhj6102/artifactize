@@ -15,8 +15,8 @@ pub(crate) mod script_stage;
 
 pub use artifactize_foundation::platform::{
     executable::{
-        open_verified_directory as open_verified_worktree, open_verified_executable,
-        same_directory, same_file,
+        open_executable, open_verified_directory as open_verified_worktree, same_directory,
+        same_file,
     },
     files::{
         self, FileKind, canonicalize, entry_kind, open_directory, open_no_follow, open_regular,
@@ -113,11 +113,6 @@ pub fn entry_exists(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-pub(crate) fn open_regular_input(path: &Path) -> io::Result<Option<std::fs::File>> {
-    let file = files::open_nonblocking(path)?;
-    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 pub fn output_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {

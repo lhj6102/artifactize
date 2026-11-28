@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, env, ffi::OsString, fs, path::Path};
 
 use artifactize_foundation::platform::{
-    executable::{Launch, hash, open_verified_directory, open_verified_executable},
+    executable::{Executable, Launch, open_verified_directory},
     paths::{canonical_target, paths_equal},
     private::{create_private_dir, create_private_file, restrict_file},
     probe,
@@ -40,13 +40,9 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
         (OsString::from(SPAWN_PAYLOAD), SPAWN_VALUE.into()),
         ("PATH".into(), decoy_path()),
     ]);
-    let mut file = open_verified_executable(&path).unwrap();
-    let digest = hash(&mut file).unwrap();
     let (pid, output) = run(async {
         let (child, _lease) = Launch {
-            path: &path,
-            file,
-            sha256: &digest,
+            executable: Executable::open(&path).unwrap(),
             cwd: &cwd,
             directory: open_verified_directory(&cwd).unwrap(),
             args: &[receipts.clone().into_os_string()],

@@ -62,11 +62,9 @@ impl Fixture {
         path
     }
 
-    fn launch<'a>(&'a self, path: &'a Path, expected: &'a str, args: &'a [OsString]) -> Launch<'a> {
+    fn launch<'a>(&'a self, executable: Executable, args: &'a [OsString]) -> Launch<'a> {
         Launch {
-            path,
-            file: open_verified_executable(path).unwrap(),
-            sha256: expected,
+            executable,
             cwd: &self.cwd,
             directory: open_verified_directory(&self.cwd).unwrap(),
             args,
@@ -84,16 +82,12 @@ async fn assert_child(child: tokio::process::Child, marker: &str) {
     );
 }
 
-fn fixture_digest(path: &Path) -> String {
-    hash(&mut open_verified_executable(path).unwrap()).unwrap()
-}
-
 #[tokio::test]
 async fn launch_uses_the_verified_bytes_cwd_and_environment() {
     let fixture = Fixture::new();
     let path = fixture.native_image();
     let (child, _stage) = fixture
-        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
@@ -101,11 +95,22 @@ async fn launch_uses_the_verified_bytes_cwd_and_environment() {
 }
 
 #[tokio::test]
-async fn mismatched_digest_never_reaches_spawn() {
+async fn modified_bytes_never_reach_spawn() {
+    use std::io::Write;
+
     let fixture = Fixture::new();
     let path = fixture.native_image();
+    // Allow a second writable open on Windows so the test exercises digest rejection
+    // even when the snapshot came from a caller's less restrictive handle.
+    let executable = Executable::from_file(&path, File::open(&path).unwrap()).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"different bytes")
+        .unwrap();
     let result = fixture
-        .launch(&path, &"0".repeat(64), &[])
+        .launch(executable, &[])
         .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
@@ -121,7 +126,7 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     use tokio::io::AsyncReadExt;
 
     let (mut child, lease) = fixture
-        .launch(&path, &fixture_digest(&path), &[])
+        .launch(Executable::open(&path).unwrap(), &[])
         .spawn_with(crate::platform::process::spawn_now)
         .await
         .unwrap();
@@ -150,7 +155,7 @@ async fn extensionless_launch_uses_only_the_verified_image() {
     let path = fixture.copy_program("verified");
     fixture.script("verified.exe", "not the program");
     let (child, _stage) = fixture
-        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
@@ -163,13 +168,12 @@ async fn extensionless_launch_uses_only_the_verified_image() {
 async fn verified_windows_image_excludes_writers_and_keeps_its_application_directory() {
     let fixture = Fixture::new();
     let path = fixture.copy_program("verified.exe");
-    let digest = fixture_digest(&path);
     let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    assert!(open_verified_executable(&path).is_err());
+    assert!(Executable::open(&path).is_err());
     drop(writer);
 
     let (child, _lease) = fixture
-        .launch(&path, &digest, &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with(async |command| {
             let program = Path::new(command.as_std().get_program());
             assert_eq!(canonicalize(program)?, canonicalize(&path)?);
@@ -188,7 +192,7 @@ async fn editing_the_source_after_staging_cannot_change_the_launched_image() {
     let fixture = Fixture::new();
     let path = fixture.copy_program("verified");
     let (child, _stage) = fixture
-        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with(async |staged| {
             std::fs::write(&path, b"changed bytes").unwrap();
             staged.spawn()
@@ -208,7 +212,10 @@ async fn a_verified_script_passes_its_arguments_to_the_protected_interpreter() {
         "#!/bin/sh\nprintf 'script argument: %s\\n' \"$1\"\n",
     );
     let (child, _stage) = fixture
-        .launch(&script, &fixture_digest(&script), &["literal value".into()])
+        .launch(
+            Executable::open(&script).unwrap(),
+            &["literal value".into()],
+        )
         .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
@@ -227,7 +234,7 @@ async fn a_verified_script_cannot_delegate_to_a_shared_interpreter_directory() {
     std::fs::copy(fixture.test_binary(), &interpreter).unwrap();
     let script = fixture.script("script", &format!("#!{}\n", interpreter.display()));
     let result = fixture
-        .launch(&script, &fixture_digest(&script), &[])
+        .launch(Executable::open(&script).unwrap(), &[])
         .spawn_with::<(), _>(async |_| panic!("a shared interpreter reached spawn"))
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
@@ -240,7 +247,7 @@ async fn launch_rejects_a_changed_staged_path() {
     let fixture = Fixture::new();
     let path = fixture.test_binary();
     let result = fixture
-        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with(async |command| {
             let staged = command.as_std().get_program().to_owned();
             let (gate, spawning) = crate::platform::process::spawn_gated(command)?;
@@ -269,7 +276,7 @@ async fn launch_rejects_an_elf_with_a_non_native_class() {
         .write_all_at(&[1], 4) // EI_CLASS is byte 4; 1 denotes ELF32.
         .unwrap();
     let result = fixture
-        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .launch(Executable::open(&path).unwrap(), &fixture.args)
         .spawn_with::<(), _>(async |_| panic!("a non-native ELF class reached spawn"))
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
@@ -281,13 +288,13 @@ async fn launch_rejects_an_elf_with_a_non_native_class() {
 async fn a_script_cannot_delegate_its_interpreter_to_a_procfs_descriptor() {
     use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
-    let interpreter = open_verified_executable(&fixture.test_binary()).unwrap();
+    let interpreter = open_executable(&fixture.test_binary()).unwrap();
     let script = fixture.script(
         "script",
         &format!("#!/proc/self/fd/{}\n", interpreter.as_raw_fd()),
     );
     let result = fixture
-        .launch(&script, &fixture_digest(&script), &[])
+        .launch(Executable::open(&script).unwrap(), &[])
         .spawn_with::<(), _>(async |_| panic!("an interpreter from procfs reached spawn"))
         .await;
     assert!(result.is_err());
