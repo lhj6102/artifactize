@@ -1221,7 +1221,9 @@ impl TurnAccumulator {
     }
 
     fn record_display(&mut self, recorder: &mut Recorder, kind: Kind) -> bool {
-        let approx_bytes = serde_json::to_string(&kind).map_or(256, |s| s.len());
+        // Reserve a typical small update's worth when a display record cannot be encoded.
+        const FALLBACK_BYTES: usize = 256;
+        let approx_bytes = serde_json::to_string(&kind).map_or(FALLBACK_BYTES, |s| s.len());
         if self.display_events >= TURN_DISPLAY_EVENTS
             || self.persisted_bytes + approx_bytes > TURN_PERSISTED_BYTES
         {

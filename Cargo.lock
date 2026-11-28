@@ -950,6 +950,7 @@ name = "contract-tests-chat"
 version = "0.0.0-dev"
 dependencies = [
  "artifactize-chat-client",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

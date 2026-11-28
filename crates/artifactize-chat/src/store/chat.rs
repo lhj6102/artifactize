@@ -496,9 +496,10 @@ impl Receipts {
                 session.previous_engine = if current.previous_engine.is_some() {
                     current.previous_engine
                 } else if switched {
-                    current.target.as_ref().map(|prev| {
-                        crate::chat::resolved_engine_label(prev, &state, &session.worktree)
-                    })
+                    current
+                        .target
+                        .as_ref()
+                        .map(|prev| crate::chat::configured_engine_label(prev, &state))
                 } else {
                     None
                 };
@@ -556,11 +557,8 @@ impl Receipts {
                     if session.previous_engine.is_none()
                         && let Some(prev) = &session.target
                     {
-                        session.previous_engine = Some(crate::chat::resolved_engine_label(
-                            prev,
-                            &state,
-                            &session.worktree,
-                        ));
+                        session.previous_engine =
+                            Some(crate::chat::configured_engine_label(prev, &state));
                     }
                     session.target = Some(target);
                     session.updated_at = crate::broker::now();

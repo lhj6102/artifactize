@@ -187,6 +187,7 @@ pub enum AntigravityState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityStatus {
+    #[serde(with = "crate::platform::path_serde::option")]
     pub path: Option<PathBuf>,
     pub version: Option<semver::Version>,
     pub required_version: semver::Version,
