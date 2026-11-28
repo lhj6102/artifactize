@@ -400,3 +400,89 @@ fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_ori
             .all(|request| !request.contains(OAUTH_CODE))
     );
 }
+
+#[test]
+fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation() {
+    const ROTATED: &str = "fixture-rotated-refresh-token-17f";
+    const MODEL: &str = "fixture-codex-model";
+    if let Some(root) = child_root() {
+        run(async {
+            use artifactize_provider::llm::{Client, Turn, driver};
+
+            let location = location(&root);
+            codex::login_with(
+                &location,
+                None,
+                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                CallbackPort::Ephemeral,
+                |prompt| submit_oauth_callback(&prompt.url),
+            )
+            .await
+            .unwrap();
+            let model = MODEL.parse().unwrap();
+            let client = Client::at(
+                builtin(HttpProvider::Codex, &location),
+                &model,
+                Ok(location),
+            )
+            .unwrap();
+            let mut deliveries = String::new();
+            let answer = client
+                .turn_observed(
+                    &driver::CompletionRequest::new("fixture question"),
+                    Turn {
+                        number: 1,
+                        model: &model,
+                        deadline: (std::time::Instant::now() + std::time::Duration::from_secs(10))
+                            .into(),
+                        cancellation: &Default::default(),
+                        max_tokens: None,
+                        tokens_used: &mut 0,
+                    },
+                    &mut Vec::new(),
+                    &mut |event| deliveries.push_str(&event.text),
+                )
+                .await
+                .unwrap();
+            let text = driver::text(&answer);
+            assert!(text.starts_with("before ") && text.ends_with(" after"));
+            assert!(!text.contains(ROTATED) && !deliveries.contains(ROTATED));
+        });
+        return;
+    }
+    let root = temp_in(&env::temp_dir());
+    let auth = Endpoint::new([
+        // Always due for refresh: this grant is shorter than the provider's refresh margin.
+        Reply::json(format!(
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":1}}"#
+        )),
+        Reply::json(format!(
+            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#
+        )),
+    ]);
+    let answer = serde_json::json!({
+        "type":"response.completed", "sequence_number":0, "response":{
+            "id":"resp_fixture", "object":"response", "created_at":1, "model":MODEL, "status":"completed",
+            "output":[{"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":format!("before {ROTATED} after"),"annotations":[]}] }],
+        },
+    });
+    let model = Endpoint::new([Reply::sse(format!("data: {answer}\n\n"))]);
+    in_isolation(root.path(), |command| {
+        command
+            .env(AUTH_URL_VARIABLE, auth.root())
+            .env(base_url_variable(HttpProvider::Codex), model.root());
+    });
+    assert!(
+        auth.finish()
+            .iter()
+            .any(|request| request.body.contains("grant_type=refresh_token")
+                && request.contains(REFRESH_TOKEN))
+    );
+    assert!(
+        model
+            .finish()
+            .iter()
+            .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(ROTATED))
+    );
+}

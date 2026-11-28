@@ -141,6 +141,8 @@ fn fnd_probe_rejects_enclosed_parents_and_cleans_up_an_empty_private_directory()
 
 #[test]
 fn fnd_no_domain_enclosure_policy_is_the_callers() {
+    // The public behavior is caller-defined; which stacks use a primitive (FND-ADMISSION)
+    // and the absence of unrelated APIs are structural properties, not probe observations.
     let root = temp_in(&env::temp_dir());
     let parent = root.path().join("directory");
     fs::create_dir(&parent).unwrap();
