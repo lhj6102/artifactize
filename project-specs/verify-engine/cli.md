@@ -9,5 +9,5 @@ documentation and the skills. Part of [the Verify engine spec](engine.md).
 - **CLI-CANCEL**: only `run cancel` cancels a Run.
 - **CLI-OUTCOME**: a command that waits for a Run exits with the Run's outcome: `0` `GREEN`, `1` `RED`, `2` `ERROR`, `4` `INCOMPLETE`, `5` `YELLOW`. An observation that times out exits `3`, and one interrupted from the keyboard exits `130`.
 - **CLI-JSON**: every command that reports state can print it as JSON, and the MCP inspection tools return that same JSON.
-- **CLI-OWN-STACK**: `artifactize` has commands for Verify and Review only. Its diagnostics report on the Verify stack only. Chat is reached through `chat-cli`.
+- **CLI-OWN-STACK**: `artifactize` has commands for Verify and Review only. Its diagnostics report on the Verify stack only.
 - **CLI-RELEASED**: the commands, flags, defaults and outputs are the released ones; [engine.md](engine.md) VE-UNCHANGED covers them.
