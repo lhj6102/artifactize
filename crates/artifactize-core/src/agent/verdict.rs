@@ -1,7 +1,6 @@
 //! Saved review results and the engine's execution result adapter.
 
 use crate::store::AgentIssue;
-pub(crate) use artifactize_harness::verdict::MAX_RESPONSE_BYTES;
 use serde_json::Value;
 
 pub fn verdict(
@@ -16,6 +15,15 @@ impl From<artifactize_harness::verdict::Verdict> for crate::runtime::Verdict {
         match verdict {
             artifactize_harness::verdict::Verdict::Green => Self::Green,
             artifactize_harness::verdict::Verdict::Red => Self::Red,
+        }
+    }
+}
+
+impl From<crate::runtime::Verdict> for artifactize_harness::verdict::Verdict {
+    fn from(verdict: crate::runtime::Verdict) -> Self {
+        match verdict {
+            crate::runtime::Verdict::Green => Self::Green,
+            crate::runtime::Verdict::Red => Self::Red,
         }
     }
 }

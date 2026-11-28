@@ -970,6 +970,7 @@ dependencies = [
  "artifactize-harness",
  "axum",
  "libc",
+ "rig-core",
  "rmcp",
  "rusqlite",
  "serde_json",

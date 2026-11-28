@@ -11,7 +11,7 @@ use artifactize_core::{
     runtime::Verdict,
     types::{RequestStatus, RunId, RunStatus},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -254,6 +254,95 @@ async fn a_dependent_eval_starts_only_after_its_actual_prerequisite_passes() {
         "ready",
         "VE-UNCHANGED: the dependent actually executed"
     );
+}
+
+#[tokio::test]
+async fn verify_admits_the_same_selection_from_cli_mcp_and_library() {
+    let project = Project::new();
+    project.declare(&format!(
+        "{}{}",
+        artifact("app", &runtime("check", "gate")),
+        artifact("unselected", &runtime("check", "red")),
+    ));
+    // Separate states make all three submissions fresh admissions with no reuse or retry shortcut.
+    let mcp_state = project.state.with_file_name("mcp-state");
+    let library_state = project.state.with_file_name("library-state");
+    let context_for = |state: &std::path::Path| {
+        runs::Context::new(&project.repo, Some(state), project.executable()).unwrap()
+    };
+    let mut server = project.command_for_state(&project.repo, &mcp_state);
+    server.arg("--repo").arg(&project.repo);
+    let host = Host::start(server, false, None).await;
+    let eval = "app/check";
+    let comment = "Check only the selected eval";
+    let cli = project.json(
+        "LIB-ONE-RESULT",
+        &["verify", "--eval", eval, "--comment", comment, "--json"],
+    );
+    let mcp = host
+        .tool(
+            "LIB-ONE-RESULT",
+            "verify",
+            json!({"scope":{"kind":"eval","evalId":eval},"comment":comment}),
+        )
+        .await;
+    let direct_context = context_for(&library_state);
+    let direct = runs::start(
+        &direct_context,
+        &Selection::Eval {
+            eval_id: eval.parse().unwrap(),
+        },
+        &VerifyOptions {
+            comment: Some(comment.parse().unwrap()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let submitted = |surface, reply: &Value| -> RunId {
+        assert!(
+            matches!(reply["state"].as_str(), Some("preparing" | "running")),
+            "LIB-ONE-RESULT: {surface} returns a live Run before the eval can finish: {reply}"
+        );
+        reply["run"].as_str().unwrap().parse().unwrap()
+    };
+    let direct_reply = serde_json::to_value(direct).unwrap();
+    let admissions = [
+        ("CLI", context_for(&project.state), &cli),
+        ("MCP", context_for(&mcp_state), &mcp),
+        ("library", direct_context, &direct_reply),
+    ]
+    .map(|(surface, context, reply)| (surface, context, submitted(surface, reply)));
+
+    project.release();
+    for (surface, context, id) in admissions {
+        let settled = runs::wait(&context, &id, Some(WATCHDOG), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            settled.state,
+            runs::State::Green,
+            "LIB-ONE-RESULT: {surface}"
+        );
+        let view = runs::view(&context, &id).await.unwrap();
+        assert_eq!(
+            view.run.comment.as_deref(),
+            Some(comment),
+            "LIB-ONE-RESULT: {surface} admits the submitted comment"
+        );
+        let evals: Vec<_> = view
+            .requests
+            .iter()
+            .map(|request| request.eval_id.as_str())
+            .collect();
+        assert_eq!(
+            evals,
+            [eval],
+            "LIB-ONE-RESULT: {surface} admits exactly the selected eval"
+        );
+    }
+    host.close().await;
 }
 
 #[tokio::test]

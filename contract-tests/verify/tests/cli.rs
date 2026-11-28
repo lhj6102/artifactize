@@ -1,4 +1,6 @@
-use crate::support::{Project, WATCHDOG, declare_outcomes, json_output, platform, until};
+use crate::support::{
+    Project, WATCHDOG, checked_output, declare_outcomes, json_output, platform, until,
+};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -276,6 +278,52 @@ async fn explicit_cancel_targets_the_run_and_keeps_released_status() {
     );
 }
 
+#[tokio::test]
+async fn monitor_json_reports_the_live_catalog_and_initial_selection() {
+    let project = Project::new();
+    project.gate();
+    let monitor = |args: &[&str]| {
+        let output = checked_output(project.command_in(&project.repo, None).args(args));
+        assert!(
+            output.status.success(),
+            "CLI-JSON: monitor {args:?}: {output:?}"
+        );
+        json_output(&output)
+    };
+    assert_eq!(
+        monitor(&["monitor", "--all", "--json"]),
+        json!({"selected":null,"branches":[],"unreadable":[]}),
+        "CLI-JSON: an empty state is a readable Monitor catalog"
+    );
+    assert!(
+        !project.state.exists(),
+        "CLI-JSON: observing an empty Verify state does not create it"
+    );
+    let accepted = project.json("CLI-SUBMIT", &["verify", "--all", "--json"]);
+    let id = accepted["run"].as_str().unwrap();
+    project.ready().await;
+    let active = monitor(&["monitor", ".", "--json"]);
+    let branch = &active["branches"][0];
+    assert_eq!(
+        branch["workspace"],
+        artifactize_core::platform::path_text(&project.repo),
+        "CLI-JSON: shows the selected workspace in the catalog"
+    );
+    assert_eq!(active["selected"], branch["place"]);
+    assert_eq!(branch["runs"][0]["id"], id);
+    assert_eq!(branch["runs"][0]["status"], "RUNNING");
+
+    project.release();
+    project.json("CLI-OUTCOME", &["run", "show", id, "--wait"]);
+    let finished = monitor(&["monitor", "--all", "--json"]);
+    assert!(finished["selected"].is_null());
+    assert_eq!(finished["branches"][0]["runs"][0]["id"], id);
+    assert_eq!(
+        finished["branches"][0]["runs"][0]["status"], "GREEN",
+        "CLI-JSON: Monitor reflects the same Run's new state"
+    );
+}
+
 #[test]
 fn cli_reports_only_its_own_stack() {
     let project = Project::new();
@@ -309,7 +357,7 @@ fn cli_reports_only_its_own_stack() {
         ],
         "CLI-OWN-STACK / CLI-RELEASED: only the released Verify and Review commands are advertised"
     );
-    for name in ["chat", "chat-agent", "chat-cli", "chat-daemon"] {
+    for name in ["chat", "chat-agent", "chat-daemon"] {
         let command = project.run(&[name, "list", "--json"]);
         assert_eq!(
             command.status.code(),

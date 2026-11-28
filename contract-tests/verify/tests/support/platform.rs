@@ -1,5 +1,5 @@
 //! Portable fixture process setup with the native implementation in one place.
-use std::{io, process::Command};
+use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::Command};
 
 pub(crate) fn interruptible(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -73,4 +73,20 @@ pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
 pub(crate) fn program_alias(exe: &std::path::Path, dir: &std::path::Path, name: &str) {
     let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(exe, alias).unwrap();
+}
+
+/// Find only fixture programs, retaining the settings Windows needs to resolve and start one.
+pub(crate) fn program_environment(dir: &Path) -> BTreeMap<OsString, OsString> {
+    let search = ("PATH".into(), env::join_paths([dir]).unwrap());
+    #[cfg(windows)]
+    let system = ["SystemRoot", "PATHEXT"];
+    #[cfg(not(windows))]
+    let system: [&str; 0] = [];
+    std::iter::once(search)
+        .chain(
+            system
+                .into_iter()
+                .filter_map(|name| Some((name.into(), env::var_os(name)?))),
+        )
+        .collect()
 }

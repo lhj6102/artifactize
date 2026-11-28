@@ -3,11 +3,11 @@
 use super::super::{Delivery, DeliveryKind, DeliveryState, Event, Kind};
 use super::{
     BlockId, Patch,
-    candidate::{Candidate, candidate},
     render::{
         Activity, Group, State, Target, failure_reason, header, markdown, result_text, target,
     },
 };
+use artifactize_harness::verdict::Candidate;
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResult, UserContent};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,7 +63,7 @@ impl Transcript {
             return;
         }
         self.active = None;
-        let candidate = if !user { candidate(text) } else { None };
+        let candidate = if !user { Candidate::parse(text) } else { None };
         let text = markdown(text);
         if !user {
             self.assistant = Some(crate::types::Sha256Bytes::of(text.trim().as_bytes()));
@@ -216,7 +216,7 @@ impl Transcript {
             self.delivered_turns.insert((send, delivery.turn));
         }
         if delivery.kind == DeliveryKind::Text && delivery.state == DeliveryState::Complete {
-            self.result_candidate = candidate(&text).map(|value| (id, value));
+            self.result_candidate = Candidate::parse(&text).map(|value| (id, value));
             self.assistant = Some(crate::types::Sha256Bytes::of(
                 markdown(&text).trim().as_bytes(),
             ));
@@ -333,7 +333,7 @@ impl Transcript {
                 if let Some(result) = end.result() {
                     let text = result_text(result);
                     if let Some((id, candidate)) = self.result_candidate.take()
-                        && candidate.matches(result)
+                        && candidate.matches(result.verdict.into(), &result.fields())
                     {
                         patches.push(Patch {
                             id,

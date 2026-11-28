@@ -88,7 +88,7 @@ pub struct Cli {
 /// Raw interactive arguments are lowered to an exclusive scope at the parse boundary.
 #[derive(Debug, Subcommand)]
 enum CommandArgs {
-    /// Open the Desktop app to browse Runs; paths select only the initial repository.
+    /// Browse Runs in the Desktop app, or print the live catalog with --json.
     Monitor {
         /// Initial repository/worktree; all scopes remain accessible in the UI.
         #[arg(value_name = "PATH", conflicts_with = "repo")]

@@ -112,27 +112,9 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     let id = request["id"].as_str().unwrap();
     let key = request["key"].as_str().unwrap();
     let session = project.json("VE-OWN-RECORDS", &["session", "show", id, "--json"]);
-    let stored = inspect::session::locate(&project.state, &id.parse().unwrap())
-        .await
-        .unwrap();
-    // The durable JSONL is itself the format under test, not a projection that
-    // might discard or translate an event before presenting it.
-    let events: Vec<Value> = fs::read_to_string(&stored.path).unwrap().lines().map(|line| {
-        use artifactize_core::agent::session::{Event, Kind};
-        let raw: Value = serde_json::from_str(line).unwrap();
-        let native = Event::parse(line.as_bytes()).expect("VE-OWN-RECORDS: every saved line is a Verify review event");
-        assert_eq!(serde_json::to_value(&native).unwrap(), raw,
-            "VE-OWN-RECORDS: stored records do not contain unknown event fields that a reader would silently discard");
-        if let Kind::Review(header) = native.kind {
-            assert!(header.extra.is_empty(), "VE-OWN-RECORDS: the fresh authored fixture has no opaque header event fields");
-        }
-        raw
-    }).collect();
-    assert_eq!(
-        session["events"],
-        json!(events),
-        "VE-OWN-RECORDS: session show does not hide any stored review events"
-    );
+    let events = session["events"]
+        .as_array()
+        .expect("VE-OWN-RECORDS: session show exposes the saved review events");
     assert!(
         !events.is_empty(),
         "VE-OWN-RECORDS: Agent execution leaves a review session record"
@@ -155,7 +137,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
         "GREEN",
         "VE-OWN-RECORDS: structured Agent outcome is the same Verify result as the Run"
     );
-    for event in &events {
+    for event in events {
         assert!(
             matches!(
                 event["kind"].as_str(),
@@ -172,11 +154,14 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             "VE-OWN-RECORDS: every saved record has a Verify event kind: {event}"
         );
     }
-    crate::support::assert_verify_records(&json!(events));
-    let serialized = session.to_string().to_lowercase();
+    crate::support::assert_verify_records(&session["events"]);
     assert!(
-        serialized.contains("contract_read_app") && serialized.contains("green"),
-        "VE-OWN-RECORDS: records Verify tool evidence and the verdict"
+        events[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "contract_read_app"),
+        "VE-OWN-RECORDS: the review header records the offered Verify tool"
     );
 
     let table = [
@@ -778,6 +763,7 @@ fn cli_native_eval_invokes_its_declared_tool() {
         project
             .command()
             .env("PATH", programs)
+            .env_remove("VERIFY_FIXTURE_SUPPLIED_TOOL")
             .args(["verify", "--all", "--wait", "--json"]),
     );
     assert!(

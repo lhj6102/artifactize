@@ -1,8 +1,26 @@
-//! Offline native Agent used by a declared Verify eval.
+//! Offline native Agent for declaration-derived and caller-supplied tools.
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 pub(super) fn run() {
+    let (name, description, argument, input_value, evidence) =
+        if std::env::var_os("VERIFY_FIXTURE_SUPPLIED_TOOL").is_some() {
+            (
+                "inventory_lookup",
+                "Look up a stock code",
+                "code",
+                "A17",
+                "24 units in stock",
+            )
+        } else {
+            (
+                "contract_read_app",
+                "Read this contract's authored content",
+                "path",
+                "content.txt",
+                "authored dependency contract marker",
+            )
+        };
     let mut input = io::stdin().lock().lines();
     let mut read = || serde_json::from_str::<Value>(&input.next().unwrap().unwrap()).unwrap();
     let write = |message: Value| {
@@ -33,10 +51,13 @@ pub(super) fn run() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "contract_read_app")
-        .expect("VE-TOOLS-FROM-ENGINE: native eval received the declared, scoped tool");
-    assert_eq!(tool["description"], "Read this contract's authored content");
-    assert_eq!(tool["inputSchema"]["properties"]["path"]["type"], "string");
+        .find(|tool| tool["name"] == name)
+        .expect("VE-TOOLS-FROM-ENGINE: native eval received the offered tool");
+    assert_eq!(tool["description"], description);
+    assert_eq!(
+        tool["inputSchema"]["properties"][argument]["type"],
+        "string"
+    );
     write(
         json!({"type":"control_response","response":{"subtype":"success",
         "request_id":init["request_id"],"response":{"claude_code_version":"2.1.322","models":[]}}}),
@@ -45,7 +66,7 @@ pub(super) fn run() {
     mcp(
         3,
         "tools/call",
-        json!({"name":"contract_read_app","arguments":{"path":"content.txt"}}),
+        json!({"name":name,"arguments":{(argument):input_value}}),
     );
     let result = response(read());
     assert_ne!(result["isError"], true, "VE-TOOLS-FROM-ENGINE: {result}");
@@ -53,9 +74,9 @@ pub(super) fn run() {
         result["content"].as_array().unwrap().iter().any(|item| {
             item["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("authored dependency contract marker"))
+                .is_some_and(|text| text.contains(evidence))
         }),
-        "VE-TOOLS-FROM-ENGINE: the declared tool read the project's scoped file: {result}"
+        "VE-TOOLS-FROM-ENGINE: the offered tool returned its expected evidence: {result}"
     );
     write(
         json!({"type":"result","subtype":"success","is_error":false,"result":"",

@@ -2,7 +2,8 @@
 
 use super::{
     Cli, Command, ConfigCommand, Invocation, Parsed, RunCommand, account, cache, config,
-    maintenance, plugin, provider, remote, request, run, server, session, status, workflow,
+    interactive, maintenance, plugin, provider, remote, request, run, server, session, status,
+    workflow,
 };
 use clap::CommandFactory;
 use std::{io, path::PathBuf};
@@ -21,6 +22,7 @@ pub(super) async fn execute(cli: Parsed) -> Result<u8, String> {
     } = cli;
     match invocation {
         Invocation::Desktop(launch) => launch.run(state_dir).await,
+        Invocation::MonitorJson(scope) => interactive::monitor_json(scope, state_dir.as_deref()),
         Invocation::ToolCheck { options, repo } => {
             maintenance::tools(
                 Context {

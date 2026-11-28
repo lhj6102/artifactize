@@ -1,7 +1,6 @@
 //! Semantic, minimal session presentation. Stored events remain lossless; this view keeps only
 //! prose and bounded activity headers, never tool output, arguments, reasoning or media payloads.
 
-mod candidate;
 mod fold;
 mod render;
 

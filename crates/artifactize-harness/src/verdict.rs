@@ -2,6 +2,8 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
+mod candidate;
+pub use candidate::Candidate;
 mod issues;
 pub(crate) use issues::Issues;
 pub use issues::verdict;
@@ -87,7 +89,7 @@ pub struct AgentIssue {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Verdict {
     Green,

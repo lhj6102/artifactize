@@ -1,7 +1,35 @@
-//! Desktop launch arguments and validation for the CLI shortcuts.
+//! Desktop launch shortcuts and the Monitor's read-only JSON projection.
 
-use artifactize_core::types::{RequestId, ReviewerId};
-use std::{ffi::OsString, path::PathBuf};
+use artifactize_core::{
+    monitor::{self, live},
+    store::{Unreadable, state_dir},
+    types::{RequestId, ReviewerId},
+};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+#[derive(serde::Serialize)]
+struct Catalog {
+    selected: Option<live::Place>,
+    branches: Vec<live::Branch>,
+    unreadable: Vec<Unreadable>,
+}
+
+pub(super) fn monitor_json(scope: Scope, state: Option<&Path>) -> Result<u8, String> {
+    let snapshot = live::Loader::default().load(live::Input {
+        state: state_dir(state)?,
+        launch: monitor::initial(scope.repository()),
+        ..live::Input::default()
+    })?;
+    super::print_json(&Catalog {
+        selected: snapshot.launch,
+        branches: snapshot.branches,
+        unreadable: snapshot.unreadable,
+    })?;
+    Ok(0)
+}
 
 pub(super) enum Scope {
     All,
@@ -54,15 +82,15 @@ pub(super) struct Launch {
 }
 
 impl Launch {
-    pub(super) async fn run(self, state_dir: Option<PathBuf>) -> Result<u8, String> {
+    pub(super) async fn run(self, state: Option<PathBuf>) -> Result<u8, String> {
         if let Screen::Review {
             request: Some(id), ..
         } = &self.screen
         {
-            let state = artifactize_core::store::state_dir(state_dir.as_deref())?;
+            let state = state_dir(state.as_deref())?;
             artifactize_core::store::read_request(&state, id).await?;
         }
-        artifactize_core::platform::launch_desktop(&self.args(state_dir))?;
+        artifactize_core::platform::launch_desktop(&self.args(state))?;
         Ok(0)
     }
 
