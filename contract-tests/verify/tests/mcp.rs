@@ -20,7 +20,27 @@ async fn task(host: &Host, args: Value) -> (CreateTaskResult, String) {
         .as_str()
         .expect("MCP-TASK: the Task seed already carries the Run reference")
         .to_owned();
+    assert_eq!(
+        task.meta.as_ref().unwrap().0["links"][0]["uri"],
+        run_uri(&run),
+        "MCP-TASK: the Task seed carries the Run reference as a link a host relays"
+    );
     (task, run)
+}
+
+fn run_uri(run: &str) -> String {
+    format!("artifactize:run/{run}")
+}
+
+/// The `resource_link` content blocks of a tool result, by URI.
+fn linked(content: &Value) -> Vec<String> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "resource_link")
+        .filter_map(|block| block["uri"].as_str().map(str::to_owned))
+        .collect()
 }
 
 async fn settled(host: &Host, run: &str) -> Value {
@@ -123,9 +143,16 @@ async fn cancel_task_after_another_host_reads_run_then_reconnect_and_retry() {
         TaskStatus::Working,
         "MCP-TASK: verify returns before gated work finishes"
     );
-    let replay = plain
-        .tool("MCP-TASK / MCP-RETRY", "verify", verify_args())
-        .await;
+    let ordinary = plain.result("verify", verify_args()).await;
+    assert_ne!(ordinary.is_error, Some(true), "MCP-RETRY: {ordinary:?}");
+    assert_eq!(
+        linked(&serde_json::to_value(&ordinary.content).unwrap()),
+        [run_uri(&run)],
+        "MCP-TASK: the ordinary result carries the Run reference as a link from the start"
+    );
+    let replay = ordinary
+        .structured_content
+        .expect("MCP-TASK: the ordinary result is structured");
     assert_eq!(
         replay["run"], run,
         "MCP-TASK / MCP-RETRY: non-Task response refers to the identical attempt"
@@ -264,6 +291,11 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
         assert_eq!(
             outcome["run"], run,
             "MCP-TASK-OUTCOME: final result carries seed Run reference"
+        );
+        assert_eq!(
+            linked(&result["content"]),
+            [run_uri(&run)],
+            "MCP-TASK-OUTCOME: final result carries the Run reference as a link"
         );
         assert_eq!(
             outcome["outcome"], status,

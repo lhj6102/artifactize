@@ -70,7 +70,8 @@ impl Server {
                 self.tasks.create(context, observation.run).await,
             )),
             Ok(Output::Observation(observation)) => {
-                encode(Ok(json!({"run": observation.run})), secrets).map(Into::into)
+                encode(Ok(json!({"run": observation.run})), secrets)
+                    .map(|result| response::with_run_link(result, &observation.run).into())
             }
             result => encode(result, secrets).map(Into::into),
         }

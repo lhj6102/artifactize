@@ -44,7 +44,8 @@ impl Tasks {
             &now,
         )
         .with_poll_interval_ms(POLL_INTERVAL_MS);
-        let mut run_reference = serde_json::json!({RUN_REFERENCE:run});
+        let mut run_reference =
+            serde_json::json!({RUN_REFERENCE: run, "links": [response::run_link(&run)]});
         auth::managed_secrets(Some(context.state()), Some(context.repo()))
             .scrub_json(&mut run_reference);
         let serde_json::Value::Object(meta) = run_reference else {
@@ -118,7 +119,9 @@ impl Binding {
         let secrets = auth::managed_secrets(Some(self.context.state()), Some(self.context.repo()));
         let result = match runs::completion(&self.context, &self.run).await {
             Ok(None) => return,
-            Ok(Some(outcome)) => encode(Ok(outcome), &secrets).and_then(response::object),
+            Ok(Some(outcome)) => encode(Ok(outcome), &secrets)
+                .map(|result| response::with_run_link(result, &self.run))
+                .and_then(response::object),
             Err(error) => Err(ErrorData::internal_error(
                 secrets.diagnostic(&error, response::ERROR_CHARS),
                 None,
