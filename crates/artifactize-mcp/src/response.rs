@@ -1,8 +1,9 @@
 //! Structured MCP response encoding and limits.
+use artifactize_core::types::RunId;
 use artifactize_core::{auth::ManagedSecrets, verify_tools::Error};
 use rmcp::{
     ErrorData,
-    model::{CallToolResult, JsonObject},
+    model::{CallToolResult, ContentBlock, JsonObject, Resource},
 };
 use serde_json::json;
 
@@ -35,6 +36,25 @@ pub(super) fn encode<T: serde::Serialize>(
         result
     };
     Ok(bounded)
+}
+
+/// The Run reference as an opaque link a host relays without knowing Artifactize: the same
+/// Run in every surface of the state directory that recorded it.
+pub(super) fn run_uri(run: &RunId) -> String {
+    format!("artifactize:run/{run}")
+}
+
+/// A host-readable link to `run`, as `_meta.links` and `resource_link` carry it.
+pub(super) fn run_link(run: &RunId) -> serde_json::Value {
+    json!({"uri": run_uri(run), "label": format!("Run {run}")})
+}
+
+/// `result` with the Run reference added as a `resource_link`.
+pub(super) fn with_run_link(mut result: CallToolResult, run: &RunId) -> CallToolResult {
+    result.content.push(ContentBlock::resource_link(
+        Resource::new(run_uri(run), run.to_string()).with_title(format!("Run {run}")),
+    ));
+    result
 }
 
 /// SEP-2663 embeds the original tool result (or JSON-RPC error) as an object.

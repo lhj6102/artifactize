@@ -130,6 +130,17 @@ impl Client {
             },
         }
     }
+    /// Start a missing local daemon from `executable`: an application that brings the daemon
+    /// with it. A remote client is unchanged; its host starts its own daemon.
+    pub fn with_daemon(mut self, executable: PathBuf) -> Self {
+        if let Location::Local {
+            executable: daemon, ..
+        } = &mut self.location
+        {
+            *daemon = Some(executable);
+        }
+        self
+    }
     pub fn for_profile(profile: &Path) -> Result<Self, Error> {
         Ok(Self::local(
             platform::state_beside(profile).map_err(Error::Refused)?,

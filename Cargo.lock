@@ -275,7 +275,7 @@ dependencies = [
 name = "artifactize-desktop"
 version = "0.0.0-dev"
 dependencies = [
- "artifactize-chat",
+ "artifactize-chat-client",
  "artifactize-core",
  "artifactize-tools",
  "base64 0.22.1",

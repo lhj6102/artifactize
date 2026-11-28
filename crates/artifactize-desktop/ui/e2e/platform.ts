@@ -6,6 +6,7 @@
 //   user's home, data and web storage;
 // - how a command is found on PATH (a .cmd shim on Windows, an executable script elsewhere),
 //   how pnpm is started, and how a process tree is stopped;
+// - how the processes a fixture's Chat daemon runs as are listed and stopped;
 // - Linux runs the runner inside its own dbus-run-session and xvfb-run, on X11;
 // - a Windows desktop gives page focus events only to its one foreground window, so Windows
 //   runs one app at a time and gives its window the focus; macOS keeps covered windows drawing;
@@ -149,6 +150,18 @@ export function writeNodeCommand(bin: NativePath, name: string, scriptVariable: 
     return `${name}.cmd`;
   }
   writeFileSync(join(bin, name), `#!/bin/sh\nexec "$DESKTOP_TEST_NODE" "$${scriptVariable}" "$@"\n`, { mode: 0o755 });
+  return name;
+}
+
+/** A command `name` in `bin` that runs this Node with the script `script`, both by their literal
+ * paths (a .cmd file on Windows, an executable script elsewhere); returns its file name. */
+export function writeNodeProgram(bin: NativePath, name: string, script: NativePath): string {
+  if (WINDOWS) {
+    writeText(nativePath(bin, `${name}.cmd`), `@"${nodeProgram}" "${script}" %*\r\n`);
+    return `${name}.cmd`;
+  }
+  const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+  writeFileSync(join(bin, name), `#!/bin/sh\nexec ${quoted(nodeProgram)} ${quoted(script)} "$@"\n`, { mode: 0o755 });
   return name;
 }
 
@@ -578,6 +591,53 @@ export async function waitForProcessExit(pid: number, options: { timeout?: numbe
     const left = deadline - performance.now();
     if (left <= 0) throw new Error(`the app's exit was not confirmed for PID ${pid}: ${state}`);
     await delay(Math.min(100, left));
+  }
+}
+
+/** The PIDs of the Chat daemons serving a Chat state inside `root`. The app starts its daemon
+ * detached, and it outlives the app by design, so the fixture that owns the state stops it. */
+function chatDaemons(root: NativePath): number[] {
+  const marker = basename(root);
+  const serves = (args: string[]) => args.some((arg) => basename(arg).startsWith("artifactize-chat-daemon"))
+    && args.includes("__serve") && args.some((arg) => arg.includes(marker));
+  if (LINUX) {
+    return readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).flatMap((entry) => {
+      try { return serves(readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0")) ? [Number(entry)] : []; }
+      catch { return []; }
+    });
+  }
+  if (MACOS) {
+    const listed = spawnSync("ps", ["-axww", "-o", "pid=,args="], { encoding: "utf8" });
+    if (listed.status !== 0) throw new Error(`ps cannot list the fixture's Chat daemon: ${listed.stderr}`);
+    return listed.stdout.split("\n").flatMap((line) => {
+      const [pid, ...args] = line.trim().split(/\s+/);
+      return pid && serves(args) ? [Number(pid)] : [];
+    });
+  }
+  const script = "Get-CimInstance Win32_Process -Filter \"Name='artifactize-chat-daemon.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }";
+  const listed = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
+  if (listed.status !== 0) throw new Error(`PowerShell cannot list the fixture's Chat daemon: ${listed.stderr}`);
+  return listed.stdout.split(/\r?\n/).flatMap((line) => {
+    const [pid, ...args] = line.trim().split(/\s+/);
+    return pid && serves(args.map((arg) => arg.replace(/^"|"$/g, ""))) ? [Number(pid)] : [];
+  });
+}
+
+/** Stop the Chat daemons of the fixture `root` as a person's interrupt does, which lets them
+ * end their turns and plugins; one that does not end in time is killed. */
+export async function stopChatDaemons(root: NativePath, timeout = 10000): Promise<void> {
+  for (const pid of chatDaemons(root)) {
+    if (WINDOWS) spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+    else {
+      try { process.kill(pid, "SIGINT"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    }
+    try { await waitForProcessExit(pid, { timeout }); }
+    catch {
+      try { process.kill(pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      await waitForProcessExit(pid, { timeout });
+    }
   }
 }
 

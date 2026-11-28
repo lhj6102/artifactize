@@ -124,6 +124,10 @@
         $files = $commands
         if (Test-Path -LiteralPath (Join-Path $tmp "$name\artifactize-desktop.exe") -PathType Leaf) {
             $files = $commands + 'artifactize-desktop'
+            # The app starts its Chat daemon from beside itself.
+            if (Test-Path -LiteralPath (Join-Path $tmp "$name\artifactize-chat-daemon.exe") -PathType Leaf) {
+                $files = $files + 'artifactize-chat-daemon'
+            }
         }
 
         # Check both new commands before moving either installed binary or changing

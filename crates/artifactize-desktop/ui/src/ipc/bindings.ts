@@ -64,7 +64,10 @@ branch: string } |
 	chatBranches: () => typedError<ChatBranch[], Failure>(__TAURI_INVOKE("chat_branches")),
 	/**  Acknowledge the latest settled outcome for this machine user. */
 	chatMarkSeen: (id: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_mark_seen", { id })),
-	/**  Read a session, its live transcript, permissions, and live ACP configOptions. */
+	/**
+	 *  Read a session, its conversation with its Run references, and live ACP configOptions,
+	 *  then follow it while it is shown.
+	 */
 	chatOpen: (id: string) => typedError<ChatView, Failure>(__TAURI_INVOKE("chat_open", { id })),
 	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
@@ -82,7 +85,7 @@ branch: string } |
 	chatTrustList: () => typedError<ChatTrustRecord[], Failure>(__TAURI_INVOKE("chat_trust_list")),
 	/**  Revoke a saved Workspace Trust record and terminate any matching warm ACP children. */
 	chatTrustRevoke: (agent: string, scope: ChatTrustScope) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_trust_revoke", { agent, scope })),
-	/**  Ask the library to stop the turn, regardless of which process owns it. */
+	/**  Ask Chat to stop the turn, whichever client started it. */
 	chatStop: (id: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_stop", { id })),
 	/**  Open an HTTP(S) link from a conversation in the system browser. */
 	chatOpenLink: (url: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_open_link", { url })),
@@ -548,7 +551,9 @@ export type ChatAgentModel = {
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
 
-export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | { kind: "run"; card: ChatRun };
+export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
+/**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
+{ kind: "run"; card: ChatRun };
 
 /**  A live branch and the checkout a new Chat on it can use. */
 export type ChatBranch = {
@@ -686,7 +691,9 @@ export type ChatToolDiff = {
 	truncated: boolean,
 };
 
-export type ChatToolKind = "read" | "edit" | "command" | "verify" | "other";
+export type ChatToolKind = "read" | "edit" | "command" | 
+/**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
+"verify" | "other";
 
 export type ChatToolLocation = {
 	path: string,
@@ -724,14 +731,11 @@ export type ChatTurn = {
 
 export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
 
-export type ChatVerifyBridgeState = "notConnected" | "connected";
-
 export type ChatView = {
 	session: ChatSession,
 	activity: ChatActivity,
 	turns: ChatTurn[],
 	liveConfigOptions: ChatConfigOption[],
-	verifyBridgeState: ChatVerifyBridgeState,
 	/**
 	 *  The engine or agent the conversation last ran on, when the session's target is another:
 	 *  the next message continues there with a Handoff.
@@ -1389,7 +1393,9 @@ export type RunFinished = {
 	branch: BranchKey,
 };
 
-export type RunOrigin = { kind: "cli" } | { kind: "mcp" } | { kind: "chat"; sessionId: string; title: string };
+export type RunOrigin = { kind: "cli" } | { kind: "mcp" } | 
+/**  A Chat session whose conversation refers to the Run, found through Chat. */
+{ kind: "chat"; sessionId: string; title: string };
 
 /**  A Run's outcome as its Detail leads with it: what its header row leaves out. */
 export type RunOutcome = {
@@ -1469,7 +1475,7 @@ export type Segment = {
 	tone: Tone | null,
 };
 
-/**  An Agent session file grew; only its open transcript reads again. */
+/**  An Agent session's transcript or a Chat session changed; what shows it reads it again. */
 export type SessionChanged = {
 	session: string,
 };

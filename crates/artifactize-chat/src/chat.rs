@@ -12,7 +12,7 @@ mod transcript;
 use std::{
     collections::{BTreeMap, btree_map::Entry as Slot},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -42,9 +42,10 @@ use crate::{
     types::{SessionId, Timestamp},
 };
 
-pub use crate::store::chat::ChatWatermark;
 pub use details::ToolKind;
-pub use transcript::{Block, ToolResult, Turn, TurnState};
+pub use transcript::{Block, Turn};
+#[cfg(test)]
+pub(crate) use transcript::{ToolResult, TurnState};
 
 pub(crate) fn recorded_outcome(state: &Path, id: &SessionId) -> Option<Outcome> {
     Conversation::load(&path(state, id))
@@ -113,19 +114,8 @@ impl ChatTarget {
         }
     }
 
-    pub fn acp(agent: AgentId, config: Vec<ConfigSelection>) -> Self {
-        Self::Acp { agent, config }
-    }
-
     pub fn is_legacy_claude_agent(&self) -> bool {
         matches!(self, Self::LegacyClaudeAgent { .. })
-    }
-
-    pub fn acp_agent(&self) -> Option<&AgentId> {
-        match self {
-            Self::Acp { agent, .. } => Some(agent),
-            _ => None,
-        }
     }
 
     pub fn engine_label(&self) -> String {
@@ -606,8 +596,6 @@ fn checkout_refusal(
 #[derive(Debug, Clone)]
 pub struct View {
     pub session: Session,
-    pub running: bool,
-    pub waiting_permission: bool,
     pub turns: Vec<Turn>,
     pub live_config_options: Vec<ConfigOption>,
     /// The engine or agent the conversation last ran on, when the session's target is another:
@@ -619,7 +607,6 @@ pub struct View {
 pub struct Chat {
     state: PathBuf,
     owner: Result<StateOwner, String>,
-    _legacy_root: Option<Arc<Self>>,
     active: Arc<ActiveTurns>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
@@ -669,42 +656,6 @@ enum ChatEngine {
 }
 
 impl Chat {
-    pub fn new(state: PathBuf, _executable: PathBuf) -> Self {
-        Self::discover(state)
-    }
-
-    /// Temporary in-process compatibility for the desktop before it adopts the client seam.
-    /// It can operate only as the local OS owner, and never beside a running daemon.
-    pub fn discover(profile: PathBuf) -> Self {
-        // Old desktop windows may open the same profile twice within one OS process. They
-        // share a single owner, active-turn table, and ACP pool; this is not a second owner.
-        static OWNERS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Chat>>>> = OnceLock::new();
-        let state = match artifactize_chat_client::platform::state_beside(&profile) {
-            Ok(state) => state,
-            Err(error) => return Self::build(profile, Err(error)),
-        };
-        let mut owners = OWNERS
-            .get_or_init(Mutex::default)
-            .lock()
-            .expect("local Chat owners");
-        owners.retain(|_, owner| owner.strong_count() != 0);
-        let shared = match owners.get(&state).and_then(Weak::upgrade) {
-            Some(shared) => shared,
-            None => {
-                let owner = match Self::take_owner(&state) {
-                    Ok(owner) => owner,
-                    Err(error) => return Self::build(state, Err(error)),
-                };
-                let shared = Arc::new(Self::at(owner));
-                owners.insert(state, Arc::downgrade(&shared));
-                shared
-            }
-        };
-        let mut chat = shared.as_ref().clone();
-        chat._legacy_root = Some(shared);
-        chat
-    }
-
     pub fn state(&self) -> &Path {
         &self.state
     }
@@ -737,7 +688,6 @@ impl Chat {
         Self {
             state,
             owner,
-            _legacy_root: None,
             active: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
@@ -856,12 +806,6 @@ impl Chat {
         Ok(changed)
     }
 
-    /// The starting target for a new session: the worktree's last available choice, or the first
-    /// ready ACP Chat agent, or the first available direct HTTP provider model.
-    pub async fn default_target(&self, worktree: &Path) -> Result<Option<ChatTarget>, String> {
-        self.default_target_for(worktree, None).await
-    }
-
     pub async fn default_target_for(
         &self,
         worktree: &Path,
@@ -946,15 +890,6 @@ impl Chat {
                     .target
                     .filter(|target| !target.is_legacy_claude_agent())
             }))
-    }
-
-    /// Persist an empty session, with no target unless one is explicitly selected.
-    pub async fn create(
-        &self,
-        worktree: &Path,
-        selection: Option<ChatTarget>,
-    ) -> Result<Session, String> {
-        self.create_for_branch(worktree, None, selection).await
     }
 
     /// Create only on the checkout the person selected, not a branch switched in meanwhile.
@@ -1181,15 +1116,6 @@ impl Chat {
         .await
     }
 
-    /// The most recently active saved session on this branch, even if its checkout is gone.
-    pub async fn latest_for_branch(&self, branch: &Place) -> Result<Option<Session>, String> {
-        self.owner()?;
-        let mut sessions = store::chat::for_branch(&self.state, branch)
-            .await?
-            .into_iter();
-        crate::task::blocking(move || sessions.next().map(Session::with_checkout)).await
-    }
-
     /// Prefer the newest usable session for branch navigation. If the checkout moved and none
     /// can work on it, keep the newest saved conversation reachable with its diagnostic.
     pub async fn latest_for_navigation(&self, branch: &Place) -> Result<Option<Session>, String> {
@@ -1207,21 +1133,6 @@ impl Chat {
                 }
             }
             fallback
-        })
-        .await
-    }
-
-    /// The latest session whose exact checkout can be worked on now.
-    pub async fn latest_available_for_branch(
-        &self,
-        branch: &Place,
-    ) -> Result<Option<Session>, String> {
-        self.owner()?;
-        let sessions = store::chat::for_branch(&self.state, branch).await?;
-        crate::task::blocking(move || {
-            sessions
-                .into_iter()
-                .find(|session| session.check_checkout().is_ok())
         })
         .await
     }
@@ -1267,40 +1178,6 @@ impl Chat {
         Ok(())
     }
 
-    /// Chat records are append-only. Readers can detect a missed hint without parsing a
-    /// transcript, with `None` covering a session that has not yet accepted a turn.
-    pub fn transcript_size(&self, id: &SessionId) -> Option<u64> {
-        self.owner().ok()?;
-        crate::platform::open_regular(&path(&self.state, id))
-            .and_then(|file| file.metadata())
-            .ok()
-            .map(|file| file.len())
-    }
-
-    /// Lightweight SQLite watermark across `(chat_sessions, chat_active_turns,
-    /// chat_pending_permissions)` tracked by Desktop `watch.rs` alongside `transcript_size`.
-    pub async fn watermark(&self, id: &SessionId) -> Result<Option<ChatWatermark>, String> {
-        self.owner()?;
-        store::chat::watermark(&self.state, id).await
-    }
-
-    /// Evict any local warm ACP child whose committed `acp_binding.generation` has advanced
-    /// (called on `Change::SessionInvalidated` so another process's move/switch terminates stale
-    /// local children promptly).
-    pub async fn evict_warm_if_stale(&self, id: &SessionId) {
-        if self.owner().is_err() {
-            return;
-        }
-        let committed_gen = store::chat::load(&self.state, id)
-            .await
-            .ok()
-            .and_then(|session| session.acp_binding)
-            .map(|binding| binding.generation);
-        if let Some(child) = self.pool.take_if_generation_stale(id, committed_gen) {
-            let _ = child.terminate().await;
-        }
-    }
-
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
         self.owner()?;
         if self
@@ -1329,17 +1206,11 @@ impl Chat {
         Ok(true)
     }
 
-    /// The model/agent's streamed text, rich ACP blocks, live permissions, and Run cards.
-    pub async fn open(&self, id: &SessionId) -> Result<View, String> {
-        self.open_snapshot(id).await.map(|(view, _)| view)
-    }
-
     pub(crate) async fn open_snapshot(&self, id: &SessionId) -> Result<(View, u64), String> {
         self.owner()?;
         let session = store::chat::load(&self.state, id).await?;
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         let running = session.running;
-        let waiting_permission = session.waiting_permission;
         let live_config_options = session.live_config_options.clone();
         let live_permissions = store::chat::list_permissions(&self.state, id).await?;
         let conversation = Conversation::load(&path(&self.state, id))?;
@@ -1358,8 +1229,6 @@ impl Chat {
         Ok((
             View {
                 session,
-                running,
-                waiting_permission,
                 turns,
                 live_config_options,
                 handoff_from,

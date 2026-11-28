@@ -19,11 +19,9 @@ const wording = new Map([
   ["grep", words("folder", "Searched", "Searching", "folder")],
   ["write", words("edit", "Wrote", "Writing", "file")],
   ["edit", words("edit", "Edited", "Editing", "file")],
-  ["verify_status", words("verify", "Checked", "Checking", "Run")],
-  ["verify_wait", words("verify", "Waited for", "Waiting for", "Run")],
-  ["verify_watch", words("verify", "Watched", "Watching", "Run")],
-  ["verify_result", words("verify", "Read", "Reading", "Run result")],
-  ["verify_cancel", words("verify", "Cancelled", "Cancelling", "Run")],
+  ["verify", words("verify", "Started", "Starting", "Run")],
+  ["run_show", words("verify", "Checked", "Checking", "Run")],
+  ["run_cancel", words("verify", "Cancelled", "Cancelling", "Run")],
   ["run_command", words("command", "Ran", "Running", "command")],
 ]);
 

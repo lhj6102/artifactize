@@ -184,24 +184,6 @@ impl Pool {
             .remove(session_id)
     }
 
-    /// Evict only when the saved SQLite `generation` no longer matches the warm child's generation
-    /// (called on `SessionInvalidated(session_id)`).
-    pub fn take_if_generation_stale(
-        &self,
-        session_id: &SessionId,
-        saved_generation: Option<u64>,
-    ) -> Option<WarmChild> {
-        let mut entries = self.entries.lock().expect("ACP warm pool lock");
-        let stale = entries
-            .get(session_id)
-            .is_some_and(|warm| saved_generation != Some(warm.generation));
-        if stale {
-            entries.remove(session_id)
-        } else {
-            None
-        }
-    }
-
     /// Collect and remove all idle children past `IDLE_TTL`.
     pub fn take_expired(&self) -> Vec<WarmChild> {
         let mut entries = self.entries.lock().expect("ACP warm pool lock");

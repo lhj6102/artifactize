@@ -3,6 +3,7 @@
 #[path = "tests/lifetime.rs"]
 mod lifetime_tests;
 mod observe;
+mod reference;
 mod result;
 mod watch;
 mod worker;
@@ -16,6 +17,7 @@ pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
     wait_observing,
 };
+pub use reference::{Reference, reference};
 pub use result::{
     Completion, Finding, PAGE_SIZE as RESULT_PAGE_SIZE, ResultCursor, ResultState, RunResultPage,
     RunVerdict, Signoff, completion, result,

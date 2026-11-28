@@ -3,7 +3,7 @@
   "mainBinaryName": "artifactize-desktop",
   "bundle": {
     "active": true,
-    "externalBin": ["binaries/artifactize", "binaries/artifactize-tools"],
+    "externalBin": ["binaries/artifactize", "binaries/artifactize-tools", "binaries/artifactize-chat-daemon"],
     "category": "DeveloperTool",
     "shortDescription": "Declare and verify artifacts with reusable evidence",
     "license": "Apache-2.0",

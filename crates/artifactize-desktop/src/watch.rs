@@ -63,64 +63,33 @@ impl Finished {
     }
 }
 
-/// An Agent session file grew; only its open transcript reads again.
+/// An Agent session's transcript or a Chat session changed; what shows it reads it again.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionChanged {
     pub session: crate::ids::SessionKey,
 }
 
-type StreamCursor = (
-    artifactize_chat::types::SessionId,
-    Option<u64>,
-    Option<artifactize_chat::chat::ChatWatermark>,
-);
-
-/// Only the last opened conversation needs a live transcript + SQLite watermark fallback in this window.
-#[derive(Default)]
-pub(crate) struct ChatStream(Mutex<Option<StreamCursor>>);
-
-impl ChatStream {
-    pub(crate) async fn opened(
-        &self,
-        chat: &artifactize_chat::chat::Chat,
-        id: &artifactize_chat::types::SessionId,
-    ) {
-        let size = chat.transcript_size(id);
-        let mark = chat.watermark(id).await.ok().flatten();
-        let mut shown = self.0.lock().expect("Chat stream lock");
-        *shown = Some((id.clone(), size, mark));
-    }
-
-    async fn changed(&self, chat: &artifactize_chat::chat::Chat) -> Option<crate::ids::SessionKey> {
-        let (id, prev_size, prev_mark) = {
-            let shown = self.0.lock().expect("Chat stream lock");
-            shown.clone()?
-        };
-        let current_size = chat.transcript_size(&id);
-        let current_mark = chat.watermark(&id).await.ok().flatten();
-        if current_size == prev_size && current_mark == prev_mark {
-            return None;
-        }
-        let mut shown = self.0.lock().expect("Chat stream lock");
-        if let Some((current_id, size, mark)) = shown.as_mut()
-            && *current_id == id
-        {
-            *size = current_size;
-            *mark = current_mark;
-        }
-        Some(crate::chat::session_key(&id))
-    }
-}
-
 /// Chat sessions read by a window may be the only record of a live worktree.
 #[derive(Default, Clone)]
 pub(crate) struct ChatWorktrees(Arc<Mutex<BTreeMap<PathBuf, Checkout>>>);
 
-type Checkout = Option<artifactize_chat::repository::Identity>;
+type Checkout = Option<artifactize_core::repository::Identity>;
+
+/// The checkout Chat recorded for a session, as the Verify library names one.
+fn checkout(
+    identity: Option<&artifactize_chat_client::Identity>,
+) -> artifactize_core::repository::Identity {
+    let identity = identity.cloned().unwrap_or_default();
+    artifactize_core::repository::Identity {
+        common_dir: identity.common_dir,
+        worktree_path: identity.worktree_path,
+        branch: identity.branch,
+    }
+}
 
 impl ChatWorktrees {
-    pub(crate) fn watch(&self, sessions: &[artifactize_chat::chat::Session]) {
+    pub(crate) fn watch(&self, sessions: &[artifactize_chat_client::Session]) {
         let mut known = self.0.lock().expect("Chat worktrees lock");
         for session in sessions {
             // Use the observation sent to the frontend, not a second filesystem read.
@@ -128,7 +97,7 @@ impl ChatWorktrees {
             let checkout = session
                 .unavailable
                 .is_none()
-                .then(|| session.repository.clone().unwrap_or_default());
+                .then(|| checkout(session.repository.as_ref()));
             // Once registered, only the rescan consumes filesystem transitions.
             known.entry(session.worktree.clone()).or_insert(checkout);
         }
@@ -140,7 +109,7 @@ impl ChatWorktrees {
             .into_iter()
             .filter_map(|(path, before)| {
                 let current = artifactize_core::platform::is_directory(&path)
-                    .then(|| artifactize_chat::repository::identify(&path));
+                    .then(|| artifactize_core::repository::identify(&path));
                 (before != current).then_some((path, current))
             })
             .collect();
@@ -247,12 +216,11 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
             ticks.tick().await;
             // A failed read is the next load's notice; the rescan tries again next tick.
             let app_state = app.state::<App>();
-            if let Some(session) = app_state.chat_stream.changed(&app_state.chat).await
-                && (SessionChanged { session }).emit(&app).is_err()
-            {
-                return;
+            for session in app_state.chat.changed_sessions().await {
+                if (SessionChanged { session }).emit(&app).is_err() {
+                    return;
+                }
             }
-            let _ = app_state.chat.reconcile_interrupted().await;
             reconcile_runs(&app_state).await;
             let reviews_changed =
                 artifactize_core::store::retire_removed_signoffs(&app_state.launch.state).await;
