@@ -31,7 +31,7 @@ use crate::{
 use super::{
     AgentId, ConfigOption, Problem,
     trust::{self, LauncherFingerprint},
-    wire::{Connection, INITIALIZE_TIMEOUT},
+    wire::INITIALIZE_TIMEOUT,
 };
 
 const AGENTS_FILE: &str = "agents.json";
@@ -1099,27 +1099,18 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
         args.push("--include-default-customizations=false".into());
     }
     let redactor = inventory(None).stream_with(spec.known_secrets());
-    let mut child = process::spawn_isolated(
+    let (mut child, mut conn) = process::spawn_isolated_acp(
         spec,
         Arguments::Launch(&args),
-        probe_dir.path(),
+        &probe_dir,
         None,
         &spec.build_env(true),
-        process::Invocation::Probe,
+        redactor.clone(),
     )
     .await
     .map_err(|error| redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))?;
-    let stdout = child.stdout().take().expect("logout stdout piped");
-    let stdin = child.stdin().take().expect("logout stdin piped");
     let mut stderr = child.stderr().take().expect("logout stderr piped");
     let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
-    let mut conn = Connection::with_redactor(
-        &spec.name,
-        &spec.install_hint,
-        stdout,
-        stdin,
-        redactor.clone(),
-    );
     let result = tokio::time::timeout(PROBE_TIMEOUT, conn.logout())
         .await
         .unwrap_or_else(|_| {
@@ -1228,13 +1219,13 @@ async fn run_live_probe(
         args.push("--sandbox".into());
         args.push("--include-default-customizations=false".into());
     }
-    let mut child = match process::spawn_isolated(
+    let (mut child, mut conn) = match process::spawn_isolated_acp(
         spec,
         Arguments::Launch(&args),
-        probe_dir.path(),
+        &probe_dir,
         worktree,
         &spec.probe_env(inventory),
-        process::Invocation::Probe,
+        redactor.clone(),
     )
     .await
     {
@@ -1247,18 +1238,9 @@ async fn run_live_probe(
             };
         }
     };
-    let stdout = child.stdout().take().expect("probe stdout piped");
-    let stdin = child.stdin().take().expect("probe stdin piped");
     let mut stderr = child.stderr().take().expect("probe stderr piped");
     let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
-    let mut conn = Connection::with_redactor(
-        &spec.name,
-        &spec.install_hint,
-        stdout,
-        stdin,
-        redactor.clone(),
-    );
-    let result = tokio::time::timeout(PROBE_TIMEOUT, conn.inspect_models(probe_dir.path()))
+    let result = tokio::time::timeout(PROBE_TIMEOUT, conn.inspect_models())
         .await
         .unwrap_or_else(|_| {
             Err(Problem::Failed(format!(

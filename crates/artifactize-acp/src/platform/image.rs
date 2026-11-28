@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use super::{Child, FileIdentity, file_identity};
+use super::{FileIdentity, file_identity};
 
 /// Keep the image identity of the command handed to the native supervisor, not the original
 /// pathname. Linux uses a sealed copy, macOS a private staged copy, and Windows a pinned
@@ -25,14 +25,6 @@ impl Image {
             identity: file_identity(&file)?,
             _file: file,
         })
-    }
-
-    pub fn matches(
-        &self,
-        owner: artifactize_foundation::platform::process::ChildIdentity,
-        child: &mut Child,
-    ) -> bool {
-        matches!(child.try_wait_leader(), Ok(None)) && self.is_current(owner)
     }
 
     pub fn is_current(

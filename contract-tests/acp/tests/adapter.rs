@@ -621,6 +621,13 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             matches!(connection.start_prompt(&session_id, "must not reach the revoked child").await,
                 Err(Problem::TrustRequired(_))),
             "ACP-TRUST: a retained connection rechecks revoked consent");
+        assert!(
+            matches!(
+                connection.set_legacy_mode(&session_id, "candidate-mode").await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: a retained connection cannot change the mode after consent is revoked"
+        );
         fixture.grant(fixture.requirement(&fixture.workspace, &fixture.id)).await;
         use std::io::Write;
         std::fs::File::options()

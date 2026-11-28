@@ -1,0 +1,80 @@
+//! The only owner of the ACP stdin pipe. Every outbound frame passes the bound authority.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use serde_json::Value;
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    process::ChildStdin,
+};
+
+use crate::{Problem, process::IsolatedAuthority, redactor::StreamRedactor};
+
+use super::WorkspaceAuthority;
+
+/// Bound writing and flushing one frame if the child stops draining its pipe.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) enum Authority {
+    Workspace(Arc<WorkspaceAuthority>),
+    Isolated(IsolatedAuthority),
+}
+
+pub(crate) struct Outbound<W = ChildStdin> {
+    stdin: W,
+    authority: Authority,
+}
+
+impl<W: AsyncWrite + Unpin> Outbound<W> {
+    pub(crate) fn new(stdin: W, authority: Authority) -> Self {
+        Self { stdin, authority }
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        match &self.authority {
+            Authority::Workspace(workspace) => workspace.cwd(),
+            Authority::Isolated(isolated) => isolated.cwd(),
+        }
+    }
+
+    pub(crate) fn require_cwd(&self, cwd: &Path) -> Result<(), Problem> {
+        if cwd != self.cwd() {
+            return Err(Problem::Failed(
+                "ACP session working directory does not match the admitted launch.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send(
+        &mut self,
+        value: &Value,
+        agent_name: &str,
+        redactor: &StreamRedactor,
+        before_write: impl FnOnce() -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        let mut bytes = value.to_string().into_bytes();
+        bytes.push(b'\n');
+        match &self.authority {
+            Authority::Workspace(workspace) => workspace.check(redactor)?,
+            Authority::Isolated(isolated) => isolated
+                .check()
+                .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
+        }
+        before_write()?;
+        let write_error = |_| Problem::Failed(format!("{agent_name} stopped reading ACP input."));
+        tokio::time::timeout(STDIN_WRITE_TIMEOUT, async {
+            self.stdin.write_all(&bytes).await.map_err(write_error)?;
+            self.stdin.flush().await.map_err(write_error)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(Problem::Failed(format!(
+                "{agent_name} timed out reading ACP input."
+            )))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

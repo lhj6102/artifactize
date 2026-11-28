@@ -4,6 +4,7 @@ use crate::{
     catalog::{self, AgentSpec},
     launcher::{Arguments, Launcher},
     platform,
+    process::LiveChild,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
 };
@@ -13,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+pub(crate) mod outbound;
 
 use crate::redactor::StreamRedactor;
 pub use crate::wire::{
@@ -244,12 +247,13 @@ impl VerifiedAcpLaunch {
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        Ok(process.agent == self.spec.id
-            && process.scope == self.scope
-            && process.runtime_fingerprint == self.runtime_fingerprint
-            && process.workspace == workspace
-            && process.authority.verify_script().is_ok()
-            && process.image.matches(process.owner, &mut process.child))
+        let admitted = &process.authority;
+        Ok(admitted.launch.spec.id == self.spec.id
+            && admitted.launch.scope == self.scope
+            && admitted.launch.runtime_fingerprint == self.runtime_fingerprint
+            && admitted.workspace == workspace
+            && matches!(process.child.try_wait_leader(), Ok(None))
+            && admitted.check_live().is_ok())
     }
 
     /// Start the verified executable, with the workspace and executable handles pinned.
@@ -285,8 +289,8 @@ impl VerifiedAcpLaunch {
             })?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        let stage = launcher.stage.map(Arc::new);
-        let script = stage.as_deref();
+        let stage = launcher.stage;
+        let script = stage.as_ref();
         let launch = Launch {
             executable: launcher.executable,
             cwd: worktree,
@@ -294,43 +298,31 @@ impl VerifiedAcpLaunch {
             args: &launcher.args,
             environment: &environment,
         };
-        let ((mut child, registration, image, owner), lease) = launch
-            .spawn_with(|command| async move {
-                let image =
-                    platform::image::Image::for_command(Path::new(command.as_std().get_program()))?;
-                let (gate, spawning) = process::spawn_gated(command)?;
-                let gate = gate.identify().await?;
-                let owner = process::child_identity(gate.pid())?;
-                let registration = register(owner)?;
-                if let Some(script) = script {
-                    script.verify()?;
-                }
-                if trust::check_trust_in(
-                    self.state(),
-                    Some(worktree),
-                    &spec.id,
-                    &spec.name,
-                    &self.scope,
-                    &self.fingerprint,
-                )
-                .map_err(std::io::Error::other)?
-                .is_err()
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "ACP Workspace Trust changed before admission",
-                    ));
-                }
-                gate.admit()?;
-                let mut child = spawning.await.map_err(std::io::Error::other)??;
-                if !image.matches(owner, &mut child) {
-                    let _ = process::terminate(&mut child).await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "ACP process did not start with the verified executable image",
-                    ));
-                }
-                Ok((child, registration, image, owner))
+        let ((mut child, live, registration), lease) = launch
+            .spawn_with(|command| {
+                LiveChild::spawn(command, |owner| {
+                    let registration = register(owner)?;
+                    if let Some(script) = script {
+                        script.verify()?;
+                    }
+                    if trust::check_trust_in(
+                        self.state(),
+                        Some(worktree),
+                        &spec.id,
+                        &spec.name,
+                        &self.scope,
+                        &self.fingerprint,
+                    )
+                    .map_err(std::io::Error::other)?
+                    .is_err()
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "ACP Workspace Trust changed before admission",
+                        ));
+                    }
+                    Ok(registration)
+                })
             })
             .await
             .map_err(|error| {
@@ -350,28 +342,21 @@ impl VerifiedAcpLaunch {
             )
             .0
         });
-        let image = Arc::new(image);
-        let mut connection =
-            Connection::with_redactor(&spec.name, &spec.install_hint, stdout, stdin, redactor);
-        let authority = Arc::new(PromptAuthority {
+        let authority = Arc::new(WorkspaceAuthority {
             launch: self.clone(),
             worktree: worktree.to_owned(),
             workspace,
             environment,
             stage,
+            live,
         });
-        connection.bind_process(owner, image.clone(), authority.clone());
+        let connection =
+            Connection::with_workspace_authority(spec, stdout, stdin, redactor, authority.clone());
         Ok((
             connection,
             AgentProcess {
                 child,
                 stderr,
-                agent: spec.id.clone(),
-                scope: self.scope.clone(),
-                runtime_fingerprint: self.runtime_fingerprint.clone(),
-                workspace,
-                image,
-                owner,
                 _lease: lease,
                 authority,
                 _registration: Box::new(registration),
@@ -382,17 +367,25 @@ impl VerifiedAcpLaunch {
 
 /// Authority bound to the actual child, not provided by a caller that might skip the
 /// current consent check when it already owns a connected session.
-pub(crate) struct PromptAuthority {
+pub(crate) struct WorkspaceAuthority {
     launch: VerifiedAcpLaunch,
     worktree: PathBuf,
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
-    stage: Option<Arc<platform::script_stage::Stage>>,
+    stage: Option<platform::script_stage::Stage>,
+    live: LiveChild,
 }
 
-impl PromptAuthority {
-    fn verify_script(&self) -> std::io::Result<()> {
-        self.stage.as_ref().map_or(Ok(()), |stage| stage.verify())
+impl WorkspaceAuthority {
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.worktree
+    }
+
+    fn check_live(&self) -> std::io::Result<()> {
+        if let Some(stage) = &self.stage {
+            stage.verify()?;
+        }
+        self.live.check()
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
@@ -409,7 +402,7 @@ impl PromptAuthority {
                 "ACP worktree no longer matches its admitted process.".into(),
             ));
         }
-        self.verify_script()
+        self.check_live()
             .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))
     }
 }
@@ -418,15 +411,9 @@ impl PromptAuthority {
 pub struct AgentProcess {
     child: process::Child,
     stderr: tokio::task::JoinHandle<String>,
-    agent: AgentId,
-    scope: TrustScope,
-    runtime_fingerprint: String,
-    workspace: platform::FileIdentity,
-    image: Arc<platform::image::Image>,
-    owner: process::ChildIdentity,
     _lease: artifactize_foundation::platform::executable::Lease,
     _registration: Box<dyn Send>,
-    authority: Arc<PromptAuthority>,
+    authority: Arc<WorkspaceAuthority>,
 }
 
 impl AgentProcess {

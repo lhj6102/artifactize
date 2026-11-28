@@ -16,13 +16,23 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{ChildStdin, ChildStdout},
     sync::mpsc,
     task::JoinHandle,
 };
 
-use crate::{ToolKind, platform};
+use crate::{
+    ToolKind,
+    catalog::AgentSpec,
+    platform,
+    process::IsolatedAuthority,
+    transport::{
+        WorkspaceAuthority,
+        outbound::{Authority, Outbound},
+    },
+};
+
 use artifactize_provider::llm::models::ListedModel;
 
 use super::redactor::StreamRedactor;
@@ -113,8 +123,6 @@ pub const PERMISSION_DETAIL_BYTES: usize = 16 * 1024;
 pub const UPDATE_CHANNEL_CAPACITY: usize = 256;
 /// Maximum buffered config/mode updates accumulated while awaiting an ACP control response.
 const MAX_CONFIG_UPDATES: usize = 64;
-/// Bounded deadline for writing a JSON-RPC frame to the child's stdin pipe.
-const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Some Antigravity CLI versions print this line before returning an auth error.
 pub const AUTH_LINK_MARKER: &str = "Open the following link to authenticate the ACP server:";
 
@@ -363,7 +371,7 @@ pub struct Connection {
     agent_name: String,
     auth_hint: String,
     redactor: StreamRedactor,
-    write: ChildStdin,
+    outbound: Outbound,
     frames: mpsc::Receiver<WireFrame>,
     buffered_frames: std::collections::VecDeque<WireFrame>,
     reader_task: JoinHandle<()>,
@@ -371,11 +379,6 @@ pub struct Connection {
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
     last_prompt_id: Option<u64>,
-    process: Option<(
-        artifactize_foundation::platform::process::ChildIdentity,
-        Arc<platform::image::Image>,
-        Arc<crate::transport::PromptAuthority>,
-    )>,
     permission_ids: std::collections::BTreeSet<RpcId>,
     replaying: Option<LoadPhase>,
     capabilities: Option<AgentCapabilities>,
@@ -385,15 +388,29 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn with_redactor(
-        agent_name: impl Into<String>,
-        auth_hint: impl Into<String>,
+    pub(crate) fn with_workspace_authority(
+        spec: &AgentSpec,
         stdout: ChildStdout,
         stdin: ChildStdin,
         redactor: StreamRedactor,
+        authority: Arc<WorkspaceAuthority>,
     ) -> Self {
-        let agent_name = safe_label(&redactor, &agent_name.into());
-        let auth_hint = safe_label(&redactor, &auth_hint.into());
+        Self::new(
+            spec,
+            stdout,
+            redactor,
+            Outbound::new(stdin, Authority::Workspace(authority)),
+        )
+    }
+
+    fn new(
+        spec: &AgentSpec,
+        stdout: ChildStdout,
+        redactor: StreamRedactor,
+        outbound: Outbound,
+    ) -> Self {
+        let agent_name = safe_label(&redactor, &spec.name);
+        let auth_hint = safe_label(&redactor, &spec.install_hint);
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let signals = Arc::new(ReaderSignals::default());
@@ -408,7 +425,7 @@ impl Connection {
             agent_name,
             auth_hint,
             redactor,
-            write: stdin,
+            outbound,
             frames: rx,
             buffered_frames: std::collections::VecDeque::new(),
             reader_task,
@@ -416,21 +433,11 @@ impl Connection {
             parked_rx_lines: None,
             next_request_id: 0,
             last_prompt_id: None,
-            process: None,
             permission_ids: std::collections::BTreeSet::new(),
             replaying: None,
             capabilities: None,
             config_updates: Vec::new(),
         }
-    }
-
-    pub(crate) fn bind_process(
-        &mut self,
-        identity: artifactize_foundation::platform::process::ChildIdentity,
-        image: Arc<platform::image::Image>,
-        authority: Arc<crate::transport::PromptAuthority>,
-    ) {
-        self.process = Some((identity, image, authority));
     }
 
     /// Snapshot the stdout reader's received-line counter when parking a warm child so any later
@@ -633,6 +640,7 @@ impl Connection {
         mcp_servers: &[McpServer],
         system_append: Option<&str>,
     ) -> Result<OpenedSession, Problem> {
+        self.outbound.require_cwd(cwd)?;
         let mut params =
             serde_json::to_value(NewSessionParams { cwd, mcp_servers }).map_err(|error| {
                 Problem::Failed(format!(
@@ -678,6 +686,7 @@ impl Connection {
         cwd: &Path,
         mcp_servers: &[McpServer],
     ) -> Result<OpenedSession, Problem> {
+        self.outbound.require_cwd(cwd)?;
         let params = serde_json::to_value(LoadSessionParams {
             session_id: remote_session_id,
             cwd,
@@ -1207,18 +1216,6 @@ impl Connection {
     }
 
     pub async fn start_prompt(&mut self, session_id: &str, text: &str) -> Result<u64, Problem> {
-        if let Some((_, _, authority)) = &self.process {
-            authority.check(&self.redactor)?;
-        }
-        self.permission_ids.clear();
-        let next_id = self.next_request_id + 1;
-        self.last_prompt_id = Some(next_id);
-        self.signals
-            .prompt_end_queued
-            .store(false, Ordering::SeqCst);
-        self.signals
-            .active_prompt_id
-            .store(next_id, Ordering::SeqCst);
         let result = self
             .send_request(
                 Request::Prompt,
@@ -1319,24 +1316,35 @@ impl Connection {
         rpc_id: PermissionId,
         option_id: &str,
     ) -> Result<(), Problem> {
-        let valid = rpc_id.grant.is_some_and(|grant| {
-            grant.connection == self.id
-                && grant.prompt == self.signals.active_prompt_id.load(Ordering::SeqCst)
-                && !self.is_prompt_end_queued()
-                && grant
-                    .options
-                    .iter()
-                    .filter(|id| id.as_str() == option_id)
-                    .count()
-                    == 1
-                && !grant.spent.swap(true, Ordering::SeqCst)
-        });
-        if !valid {
-            return Err(Problem::Failed(
-                "ACP permission choice does not match a live request.".into(),
-            ));
-        }
-        self.send_json(&permission_selected_reply(rpc_id.wire, option_id))
+        self.outbound
+            .send(
+                &permission_selected_reply(rpc_id.wire, option_id),
+                &self.agent_name,
+                &self.redactor,
+                || {
+                    // Trust revalidation may take time. Check prompt completion after it, not
+                    // before it, so an already-queued completion still wins over approval.
+                    let valid = rpc_id.grant.is_some_and(|grant| {
+                        grant.connection == self.id
+                            && grant.prompt == self.signals.active_prompt_id.load(Ordering::SeqCst)
+                            && !self.signals.prompt_end_queued.load(Ordering::SeqCst)
+                            && grant
+                                .options
+                                .iter()
+                                .filter(|id| id.as_str() == option_id)
+                                .count()
+                                == 1
+                            && !grant.spent.swap(true, Ordering::SeqCst)
+                    });
+                    if valid {
+                        Ok(())
+                    } else {
+                        Err(Problem::Failed(
+                            "ACP permission choice does not match a live request.".into(),
+                        ))
+                    }
+                },
+            )
             .await
     }
 
@@ -1476,47 +1484,37 @@ impl Connection {
     async fn send_request(&mut self, request: Request, params: Value) -> Result<u64, Problem> {
         self.next_request_id += 1;
         let id = self.next_request_id;
-        *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": request.method(),
-            "params": params,
-        }))
-        .await?;
+        self.outbound
+            .send(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": request.method(),
+                    "params": params,
+                }),
+                &self.agent_name,
+                &self.redactor,
+                || {
+                    *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
+                    if matches!(request, Request::Prompt) {
+                        self.permission_ids.clear();
+                        self.last_prompt_id = Some(id);
+                        self.signals
+                            .prompt_end_queued
+                            .store(false, Ordering::SeqCst);
+                        self.signals.active_prompt_id.store(id, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         Ok(id)
     }
 
     async fn send_json(&mut self, value: &Value) -> Result<(), Problem> {
-        if self
-            .process
-            .as_ref()
-            .is_some_and(|(owner, image, _)| !image.is_current(*owner))
-        {
-            return Err(Problem::Failed(
-                "ACP native executable image no longer matches its admitted process.".into(),
-            ));
-        }
-        let mut bytes = value.to_string().into_bytes();
-        bytes.push(b'\n');
-        let agent_name = self.agent_name.clone();
-        tokio::time::timeout(STDIN_WRITE_TIMEOUT, async {
-            self.write
-                .write_all(&bytes)
-                .await
-                .map_err(|_| Problem::Failed(format!("{agent_name} stopped reading ACP input.")))?;
-            self.write
-                .flush()
-                .await
-                .map_err(|_| Problem::Failed(format!("{agent_name} stopped reading ACP input.")))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(Problem::Failed(format!(
-                "{} timed out reading ACP input.",
-                self.agent_name
-            )))
-        })
+        self.outbound
+            .send(value, &self.agent_name, &self.redactor, || Ok(()))
+            .await
     }
 
     async fn next_raw_frame(&mut self, method: &str) -> Result<WireFrame, Problem> {
@@ -1638,6 +1636,33 @@ fn legacy_option(raw: Vec<RawConfigOption>, category: ConfigCategory) -> Option<
         .into_iter()
         .find(|option| option.category == category && !option.current_value.is_empty())
         .map(|option| option.current_value)
+}
+
+/// A private wire client for an isolated catalog invocation, with no conversation surface.
+pub(crate) struct IsolatedConnection(Connection);
+
+impl IsolatedConnection {
+    pub(crate) fn new(
+        spec: &AgentSpec,
+        stdout: ChildStdout,
+        stdin: ChildStdin,
+        redactor: StreamRedactor,
+        authority: IsolatedAuthority,
+    ) -> Self {
+        let outbound = Outbound::new(stdin, Authority::Isolated(authority));
+        Self(Connection::new(spec, stdout, redactor, outbound))
+    }
+
+    pub(crate) async fn inspect_models(
+        &mut self,
+    ) -> Result<(Vec<ListedModel>, Vec<ConfigOption>), Problem> {
+        let cwd = self.0.outbound.cwd().to_owned();
+        self.0.inspect_models(&cwd).await
+    }
+
+    pub(crate) async fn logout(&mut self) -> Result<(), Problem> {
+        self.0.logout().await
+    }
 }
 
 impl Drop for Connection {
