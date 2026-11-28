@@ -33,6 +33,7 @@ impl Prompt {
         text: String,
         moved_from: Option<&Path>,
         worktree: &Path,
+        skills: &str,
     ) -> Self {
         let system = match moved_from {
             Some(from) => {
@@ -43,6 +44,11 @@ impl Prompt {
                 ))
             }
             None => Cow::Borrowed(SYSTEM),
+        };
+        let system = if skills.is_empty() {
+            system
+        } else {
+            Cow::Owned(format!("{system}{skills}"))
         };
         Self {
             history,
@@ -56,6 +62,7 @@ pub(crate) async fn turn(
     selection: &DirectSelection,
     state: &Path,
     tools: &Tools<'_>,
+    (plugins, plugin_turn): (&crate::plugins::Catalog, &crate::plugins::Turn),
     prompt: Prompt,
     recorder: &mut Recorder,
     cancellation: &CancellationToken,
@@ -66,6 +73,7 @@ pub(crate) async fn turn(
     request.chat_history.splice(..0, prompt.history);
     request = request.preamble(prompt.system.into_owned());
     request.tools = tools.list();
+    request.tools.extend(plugins.definitions());
     request.additional_params = Some(Client::parameters_unchecked(
         client.api(),
         selection.effort.as_deref(),
@@ -86,6 +94,8 @@ pub(crate) async fn turn(
         tools,
         recorder,
         inventory: &inventory,
+        plugins,
+        plugin_turn,
     };
     match driver
         .run(&mut request, driver::Tools::Offered, &mut handler)
@@ -107,6 +117,8 @@ struct Handler<'a> {
     tools: &'a Tools<'a>,
     recorder: &'a mut Recorder,
     inventory: &'a Inventory,
+    plugins: &'a crate::plugins::Catalog,
+    plugin_turn: &'a crate::plugins::Turn,
 }
 
 impl driver::Handler for Handler<'_> {
@@ -164,10 +176,6 @@ impl driver::Handler for Handler<'_> {
         }
     }
 
-    fn before_tool_replies(&mut self, request: &mut CompletionRequest) {
-        request.chat_history[0] = Message::system(SYSTEM);
-    }
-
     async fn invoke(
         &mut self,
         call: &rig_core::message::ToolCall,
@@ -183,9 +191,22 @@ impl driver::Handler for Handler<'_> {
                 failed: true,
             });
         }
-        let invoke = self
-            .tools
-            .call(call.function.name.as_str(), arguments, context.cancellation);
+        let name = call.function.name.as_str();
+        let invoke = async {
+            if let Some(result) = self
+                .plugins
+                .call(self.plugin_turn, name, arguments.clone())
+                .await
+            {
+                let result = result?;
+                let text = serde_json::to_string(&result).map_err(|error| error.to_string())?;
+                if result.is_error == Some(true) {
+                    return Err(text);
+                }
+                return Ok(text);
+            }
+            self.tools.call(name, arguments, context.cancellation).await
+        };
         let result = tokio::select! {
             biased;
             _ = context.cancellation.cancelled() => return Err(Failure::cancelled()),

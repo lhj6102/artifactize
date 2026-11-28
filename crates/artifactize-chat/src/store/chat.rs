@@ -421,6 +421,24 @@ fn cleanup_open_permissions(
 }
 
 impl Receipts {
+    pub(crate) async fn remove_chat(&self, id: &SessionId) -> Result<bool, String> {
+        let id = id.clone();
+        self.connection
+            .call(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if owner(&tx, &id)?.is_some() {
+                    return Err(Error::Invalid(
+                        "Cannot remove a Chat session during its turn.".into(),
+                    ));
+                }
+                let count = tx.execute("DELETE FROM chat_sessions WHERE id = ?", [&id])?;
+                tx.commit()?;
+                Ok::<_, Error>(count != 0)
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn create_chat(&self, session: &Session) -> Result<(), String> {
         let session = session.clone();
         self.connection

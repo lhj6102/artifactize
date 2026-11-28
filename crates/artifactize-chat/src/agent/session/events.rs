@@ -52,6 +52,10 @@ pub enum Kind {
     AcpPermission(AcpPermissionEvent),
     /// Display-only explicit cross-engine or vendor handoff marker.
     Handoff(HandoffEvent),
+    Task(artifactize_chat_client::Task),
+    Links {
+        links: Vec<artifactize_chat_client::Link>,
+    },
     /// Display-only notice (e.g. config fallback or stream coalescing).
     Notice {
         text: String,

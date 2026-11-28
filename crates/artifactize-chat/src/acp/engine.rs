@@ -1,7 +1,7 @@
 //! Unified ACP Chat turn engine (`C-CHAT-ACP-UNIFIED`, `C-ONE-TURN-OWNERSHIP`, `C-ACP-EDGE-ISOLATION`).
 //!
 //! Coordinates Workspace Trust verification, warm pool reuse (`Same-Child Load` vs
-//! `New-Child Cold Load` vs `session/new` + 128 KiB Handoff), one-turn `VerifyBridge` isolation,
+//! `New-Child Cold Load` vs `session/new` with a bounded handoff), plugin relay admission,
 //! SQLite single-transaction Permission CAS with pauseable `TURN_TIMEOUT`, cross-chunk secret
 //! redaction, and bounded display-event persistence.
 
@@ -40,9 +40,9 @@ use super::{
     ToolDiff, ToolLocation, ToolStatus, WarmOwner, handoff,
     pool::{Pool, TakeOutcome, WarmChild},
     transport::{
-        FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PromptFrame, RpcId, SessionEvent,
-        StopReason, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch, bound_text,
-        reconcile_non_mode_options, redact_options,
+        FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PermissionId, PromptFrame,
+        SessionEvent, StopReason, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch,
+        bound_text, reconcile_non_mode_options, redact_options,
     },
 };
 
@@ -61,7 +61,7 @@ pub(crate) struct AcpTurnOutcome {
     pub generation: u64,
     pub warm_owner: Option<WarmOwner>,
     /// Whether the agent's session ended quiescent, so a later turn may resume it with
-    /// `session/load`; a turn that ended with a Verify call still running is not.
+    /// `session/load`; a turn that used short-lived plugin relays is not.
     pub resumable: bool,
 }
 
@@ -80,6 +80,8 @@ pub(crate) struct AcpTurnInput<'a> {
     pub binding: Option<AcpBinding>,
     pub launch: VerifiedAcpLaunch,
     pub state: &'a Path,
+    pub plugin_turn: &'a crate::plugins::Turn,
+    pub plugins: &'a [artifactize_chat_client::settings::Plugin],
     pub receipts: &'a Receipts,
     pub owner: &'a Owner,
     pub pool: &'a Arc<Pool>,
@@ -87,7 +89,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub turn_cancel: &'a CancellationToken,
 }
 
-/// Execute one ACP Chat turn with full Trust, Pool, one-turn VerifyBridge, Permission CAS,
+/// Execute one ACP Chat turn with full Trust, Pool, MCP relays, Permission CAS,
 /// and secret redaction guarantees.
 pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -> AcpTurnOutcome {
     let current_warm_owner = match WarmOwner::current() {
@@ -127,9 +129,9 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         input.session_id,
         binding.as_ref(),
         current_warm_owner,
-        &input.launch.spec.id,
-        &input.launch.fingerprint.executable_sha256,
-        &input.launch.runtime_fingerprint,
+        input.launch.agent(),
+        &input.launch.fingerprint().executable_sha256,
+        input.launch.runtime_fingerprint(),
     ) {
         TakeOutcome::Warm(child) => Some(*child),
         TakeOutcome::Retired {
@@ -159,10 +161,10 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         b.remote_session_id.is_some()
             && b.settled_send == prior_sends
             && input.last_outcome == Some(Outcome::Completed)
-            && b.agent_id == input.launch.spec.id
+            && &b.agent_id == input.launch.agent()
             && b.worktree == input.worktree
             && b.checkout == *input.identity
-            && b.runtime_fingerprint == input.launch.runtime_fingerprint
+            && b.runtime_fingerprint == input.launch.runtime_fingerprint()
     });
 
     let mut child: Option<WarmChild> = None;
@@ -170,7 +172,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
 
     if let Some(warm) = warm_candidate {
         let same_child_ok = common_load_ok
-            && input.launch.spec.supports_same_child_load
+            && input.launch.supports_same_child_load()
             && binding
                 .as_ref()
                 .is_some_and(|b| b.warm_owner == Some(current_warm_owner));
@@ -231,9 +233,27 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         }
     }
 
-    let managed = crate::inventory(input.state);
-    let redactor = managed.stream_with(input.launch.spec.known_secrets());
-    let mcp_servers = Vec::new();
+    let relay = match crate::plugins::relay::Relays::prepare(
+        input.plugin_turn,
+        input.plugins,
+        input.turn_cancel,
+    ) {
+        Ok(relay) => relay,
+        Err(error) => {
+            return AcpTurnOutcome {
+                result: Err(Failure::from(error)),
+                generation,
+                resumable: false,
+                warm_owner: None,
+            };
+        }
+    };
+    let mut managed = crate::inventory(input.state);
+    for secret in relay.secrets() {
+        managed.include(secret);
+    }
+    let redactor = input.launch.redactor(&managed);
+    let mcp_servers = &relay.servers;
 
     // Re-verify executable hash, Workspace Trust, and live quiescence right before warm reuse
     // or fresh spawn (`C-TRUST-BEFORE-WORKTREE`, `C-ONE-TURN-OWNERSHIP`).
@@ -275,7 +295,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     &input.launch,
                     generation,
                     input.worktree,
-                    &managed,
+                    (&managed, input.state),
                 )
                 .await
                 {
@@ -297,7 +317,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 &input.launch,
                 generation,
                 input.worktree,
-                &managed,
+                (&managed, input.state),
             )
             .await
             {
@@ -319,7 +339,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         &mut child,
         is_fresh_child,
         load_remote_id.as_deref(),
-        &mcp_servers,
+        mcp_servers,
         generation,
         current_warm_owner,
         (expected_generation, settled_send),
@@ -371,14 +391,14 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
             let mut final_failure = if stderr_classify && failure.code == Code::ProviderError {
                 if redacted_stderr.contains(super::transport::AUTH_LINK_MARKER) {
                     Problem::SignedOut {
-                        agent: input.launch.spec.name.clone(),
-                        hint: input.launch.spec.install_hint.clone(),
+                        agent: input.launch.name().to_owned(),
+                        hint: input.launch.install_hint().to_owned(),
                     }
                     .into()
                 } else {
                     Problem::classify_text(
-                        &input.launch.spec.name,
-                        &input.launch.spec.install_hint,
+                        input.launch.name(),
+                        input.launch.install_hint(),
                         &redacted_stderr,
                     )
                     .map(Failure::from)
@@ -406,7 +426,7 @@ struct CompletedTurn {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Turn execution binds the prepared ACP child, bridge, CAS receipts and recorder in one linear lifecycle"
+    reason = "Turn execution binds the prepared ACP child, MCP servers, CAS receipts and recorder in one linear lifecycle"
 )]
 async fn execute_on_child(
     input: &AcpTurnInput<'_>,
@@ -439,6 +459,7 @@ async fn execute_on_child(
         child.connection.capabilities().cloned().unwrap_or_default()
     };
 
+    let skills = crate::plugins::instructions(input.plugins, &crate::inventory(input.state));
     // 2. Open session: try `session/load` when eligible, otherwise `session/new` (+ Handoff).
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
@@ -502,13 +523,13 @@ async fn execute_on_child(
         == opened.session_id)
         .then(|| opened.session_id.clone());
     let updated_binding = AcpBinding {
-        agent_id: input.launch.spec.id.clone(),
+        agent_id: input.launch.agent().clone(),
         worktree: input.worktree.to_path_buf(),
         checkout: input.identity.clone(),
         remote_session_id: persisted_remote_session_id,
         generation,
         settled_send,
-        runtime_fingerprint: input.launch.runtime_fingerprint.clone(),
+        runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
         warm_owner: Some(current_warm_owner),
     };
     // A failed CAS means the binding changed since this turn read it, a target change among
@@ -545,7 +566,7 @@ async fn execute_on_child(
             res.map_err(|p| (Failure::from(p), false))?
         }
     };
-    let mut state = TurnAccumulator::new(input.launch.spec.name.clone());
+    let mut state = TurnAccumulator::new(input.launch.name().to_owned());
     for notice in &applied.notices {
         state.record_config_fallback(recorder, &redactor, notice);
     }
@@ -553,12 +574,12 @@ async fn execute_on_child(
         let notice = if input.prior_turns.is_empty() {
             format!(
                 "Could not resume prior {} session ({reason}); started a fresh ACP session.",
-                input.launch.spec.name
+                input.launch.name()
             )
         } else {
             format!(
                 "Could not resume prior {} session ({reason}); started a fresh ACP session with a deterministic summary of {} prior turn(s).",
-                input.launch.spec.name,
+                input.launch.name(),
                 input.prior_turns.len()
             )
         };
@@ -590,10 +611,10 @@ async fn execute_on_child(
         {
             recorder.event(Kind::Handoff(HandoffEvent {
                 from: prev_label.to_owned(),
-                to: input.launch.spec.name.clone(),
+                to: input.launch.name().to_owned(),
                 summary: format!(
                     "Continued conversation in {} with a deterministic summary of {} prior turn(s).",
-                    input.launch.spec.name,
+                    input.launch.name(),
                     input.prior_turns.len()
                 ),
             }));
@@ -603,6 +624,12 @@ async fn execute_on_child(
             handoff_text.as_deref(),
             !capabilities.system_prompt_append,
         )
+    };
+
+    let prompt_text = if skills.is_empty() {
+        prompt_text
+    } else {
+        format!("{skills}\n\n{prompt_text}")
     };
 
     // 5. Check SQLite Stop FIRST, then drain/reconcile any queued mode or config updates until
@@ -631,7 +658,7 @@ async fn execute_on_child(
             return Err((Failure::from(problem), false));
         }
         let pre_prompt_notices =
-            reconcile_non_mode_options(&input.launch.spec.name, &live_raw, &mut chosen);
+            reconcile_non_mode_options(input.launch.name(), &live_raw, &mut chosen);
         if pre_prompt_notices.is_empty() {
             break;
         }
@@ -769,7 +796,7 @@ async fn execute_on_child(
                             // real mid-turn fallbacks still surface even after intermediate tool
                             // output hits the display cap without allowing unbounded growth.
                             for notice in reconcile_non_mode_options(
-                                &input.launch.spec.name,
+                                input.launch.name(),
                                 options,
                                 &mut chosen,
                             ) {
@@ -869,7 +896,7 @@ async fn execute_on_child(
                 return Err((
                     Failure::new(
                         Code::ProviderError,
-                        format!("{} ended without a Chat answer.", input.launch.spec.name),
+                        format!("{} ended without a Chat answer.", input.launch.name()),
                     ),
                     true,
                 ));
@@ -881,7 +908,7 @@ async fn execute_on_child(
             if let Err(error) = recorder.check_saved() {
                 return Err((Failure::from(error), false));
             }
-            let can_park_warm = permissions_quiescent;
+            let can_park_warm = permissions_quiescent && input.plugins.is_empty();
             Ok(CompletedTurn {
                 answer: bounded_answer,
                 remote_session_id: opened.session_id,
@@ -891,7 +918,7 @@ async fn execute_on_child(
         Ok(StopReason::Cancelled) => Err((Failure::cancelled(), false)),
         Ok(StopReason::Refusal) => Err((
             Failure::from(Problem::Quota {
-                agent: input.launch.spec.name.clone(),
+                agent: input.launch.name().to_owned(),
             }),
             false,
         )),
@@ -900,7 +927,7 @@ async fn execute_on_child(
                 Code::BudgetExceeded,
                 format!(
                     "{} ended the turn at its output or request limit.",
-                    input.launch.spec.name
+                    input.launch.name()
                 ),
             ),
             false,
@@ -908,7 +935,7 @@ async fn execute_on_child(
         Ok(StopReason::Other) => Err((
             Failure::new(
                 Code::ProviderError,
-                format!("{} ended without a Chat answer.", input.launch.spec.name),
+                format!("{} ended without a Chat answer.", input.launch.name()),
             ),
             true,
         )),
@@ -927,7 +954,7 @@ async fn execute_on_child(
 
 struct PendingPermissionSlot {
     permission_id: String,
-    rpc_id: RpcId,
+    rpc_id: PermissionId,
     title: String,
     tool_kind: ToolKind,
     summary: String,
@@ -978,11 +1005,7 @@ async fn admit_permission(
         .collect();
     // Redact agent-supplied text RPC IDs before persisting; raw `req.rpc_id` stays in memory
     // on `PendingPermissionSlot` strictly for sending the ACP JSON-RPC reply.
-    let rpc_request_id = match &req.rpc_id {
-        RpcId::Number(n) => n.to_string(),
-        RpcId::Text(s) => redactor.redact_all(s),
-    };
-    // A request with no option left is cancelled at once, with no row to clean up later.
+    let rpc_request_id = req.rpc_id.label().to_owned();
     let admitted = !options.is_empty()
         && input
             .receipts
@@ -1128,7 +1151,7 @@ async fn process_pending_permissions(
                 || {
                     Failure::from(format!(
                         "{} did not take the permission reply in time.",
-                        input.launch.spec.name
+                        input.launch.name()
                     ))
                 },
                 Failure::from,

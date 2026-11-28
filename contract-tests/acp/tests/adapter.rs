@@ -281,3 +281,56 @@ async fn acp_preset_outside_and_acp_no_repo_config() {
     .await;
     assert!(result.is_err(), "ACP-NO-REPO-CONFIG");
 }
+
+#[test]
+fn acp_owns_antigravity_native_sign_in_without_a_provider_request() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = root
+        .path()
+        .join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_acp-contract-agent"), mock).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(root.path().to_owned()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "antigravity_fixture_probe"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ACP-OWNS: the pinned native CLI sign-in ran end to end:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "launched with a fixture-local native executable on PATH"]
+async fn antigravity_fixture_probe() {
+    tokio::time::timeout(DEADLINE, async {
+        let (code, pasted) = tokio::sync::oneshot::channel();
+        artifactize_acp::antigravity::login_with(pasted, |prompt| {
+            assert_eq!(
+                prompt.url.host_str(),
+                Some("accounts.google.com"),
+                "ACP-OWNS: URL from native CLI"
+            );
+            code.send("contract-native-code".into()).unwrap();
+        })
+        .await
+        .unwrap();
+        let models = artifactize_acp::antigravity::models(None).await.unwrap();
+        assert!(
+            models
+                .iter()
+                .any(|model| model.slug.as_str() == "fixture-model"),
+            "ACP-OWNS: native models, not direct provider listing"
+        );
+        artifactize_acp::antigravity::logout().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

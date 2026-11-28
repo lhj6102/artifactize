@@ -695,6 +695,18 @@ impl From<chat::Block> for ChatBlock {
                 selected_option_id,
             },
             chat::Block::Notice { text } => Self::Notice { text },
+            chat::Block::Task { task } => Self::Notice {
+                text: task
+                    .message
+                    .unwrap_or_else(|| format!("{}: {:?}", task.tool, task.status)),
+            },
+            chat::Block::Links { links } => Self::Notice {
+                text: links
+                    .into_iter()
+                    .map(|link| link.uri)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
             chat::Block::Handoff { from, to, summary } => Self::Handoff { from, to, summary },
         }
     }

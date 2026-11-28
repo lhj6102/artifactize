@@ -462,7 +462,7 @@ impl AgentSpec {
     /// All secret values exposed to this agent's environment (saved `secret_env` values PLUS any
     /// inherited credential-bearing environment variables not stripped by `env_denylist`) for
     /// `StreamRedactor` (`C-ACP-EDGE-ISOLATION`).
-    pub fn known_secrets(&self) -> Vec<String> {
+    pub(crate) fn known_secrets(&self) -> Vec<String> {
         let mut secrets: Vec<String> = self
             .secret_env
             .values()

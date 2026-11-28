@@ -61,6 +61,13 @@ pub fn build_handoff(
                         tool_summaries.push(format!("- {line}"));
                     }
                 }
+                Block::Task { task } => {
+                    if let Some(result) = &task.result {
+                        tool_summaries
+                            .push(format!("- MCP Task {} completed: {result}", task.tool));
+                    }
+                }
+                Block::Links { .. } => {}
                 // Deliberately exclude thoughts, diffs/outputs, permissions, plans, notices,
                 // failed/pending tools, and nested handoffs.
                 Block::Thought { .. }

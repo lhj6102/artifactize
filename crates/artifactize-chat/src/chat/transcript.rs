@@ -70,6 +70,12 @@ pub enum Block {
     Notice {
         text: String,
     },
+    Task {
+        task: artifactize_chat_client::Task,
+    },
+    Links {
+        links: Vec<artifactize_chat_client::Link>,
+    },
     Handoff {
         from: String,
         to: String,
@@ -388,6 +394,14 @@ impl Fold {
                 }
                 Message::System { .. } => {}
             },
+            Kind::Task(task) => {
+                if let Some(Block::Task { task: previous }) = blocks.iter_mut().find(|block| matches!(block, Block::Task { task: previous } if previous.id == task.id)) {
+                    *previous = task.clone();
+                } else {
+                    blocks.push(Block::Task { task: task.clone() });
+                }
+            }
+            Kind::Links { links } => blocks.push(Block::Links { links: links.clone() }),
             Kind::Answer(answer) => {
                 self.turn.state = match outcome(answer) {
                     Outcome::Completed => {

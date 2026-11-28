@@ -16,17 +16,18 @@ use crate::redactor::StreamRedactor;
 pub use crate::wire::{
     AUTH_LINK_MARKER, AppliedConfig, Connection, DIFF_BYTES, FINAL_ANSWER_BYTES,
     IncomingPermission, MAX_PENDING_PERMISSIONS, McpEnv, McpServer, OpenedSession,
-    PERMISSION_DETAIL_BYTES, PromptFrame, RpcId, SessionEvent, StopReason, TOOL_OUTPUT_BYTES,
-    TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text, reconcile_non_mode_options,
+    PERMISSION_DETAIL_BYTES, PermissionId, PromptFrame, SessionEvent, StopReason,
+    TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text,
+    reconcile_non_mode_options,
 };
 
 /// Pre-checked ACP launch context verified BEFORE a Chat turn is accepted into JSONL.
 pub struct VerifiedAcpLaunch {
     state: PathBuf,
     scope: TrustScope,
-    pub spec: AgentSpec,
-    pub fingerprint: LauncherFingerprint,
-    pub runtime_fingerprint: String,
+    spec: AgentSpec,
+    fingerprint: LauncherFingerprint,
+    runtime_fingerprint: String,
 }
 
 impl VerifiedAcpLaunch {
@@ -188,6 +189,28 @@ pub fn verify_launch(
 }
 
 impl VerifiedAcpLaunch {
+    pub fn agent(&self) -> &AgentId {
+        &self.spec.id
+    }
+    pub fn name(&self) -> &str {
+        &self.spec.name
+    }
+    pub fn install_hint(&self) -> &str {
+        &self.spec.install_hint
+    }
+    pub fn supports_same_child_load(&self) -> bool {
+        self.spec.supports_same_child_load
+    }
+    pub fn fingerprint(&self) -> &LauncherFingerprint {
+        &self.fingerprint
+    }
+    pub fn runtime_fingerprint(&self) -> &str {
+        &self.runtime_fingerprint
+    }
+    pub fn redactor(&self, inventory: &Inventory) -> StreamRedactor {
+        inventory.stream_with(self.spec.known_secrets())
+    }
+
     /// Confirm the same consent still covers the running executable and workspace.
     pub fn recheck(
         &self,
@@ -203,6 +226,17 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         inventory: &Inventory,
     ) -> Result<(Connection, AgentProcess), Problem> {
+        self.spawn_registered(worktree, inventory, |_| Ok(())).await
+    }
+
+    /// Admit the verified child only after its owner records the native identity. The lease
+    /// stays attached until the child has been stopped, including when the owner drops it.
+    pub async fn spawn_registered<R: Send + 'static>(
+        &self,
+        worktree: &Path,
+        inventory: &Inventory,
+        register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
+    ) -> Result<(Connection, AgentProcess), Problem> {
         let (file, directory) = self.open_and_reverify_before_exec(worktree)?;
         let spec = &self.spec;
         let args: Vec<OsString> = spec.args.iter().map(Into::into).collect();
@@ -211,7 +245,7 @@ impl VerifiedAcpLaunch {
             !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
         });
         let redactor = inventory.stream_with(spec.known_secrets());
-        let mut child = process::spawn_verified(Launch {
+        let launch = Launch {
             path: &self.fingerprint.resolved_executable,
             file,
             sha256: &self.fingerprint.executable_sha256,
@@ -219,11 +253,22 @@ impl VerifiedAcpLaunch {
             directory,
             args: &args,
             environment: &environment,
-        })
-        .await
-        .map_err(|error| {
-            Problem::Failed(redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))
-        })?;
+        };
+        let ((mut child, registration), image) = launch
+            .spawn_with(|command| async move {
+                let (gate, spawning) = process::spawn_gated(command)?;
+                let registration = register(process::child_identity(gate.pid().await?)?)?;
+                gate.admit()?;
+                drop(gate);
+                let child = spawning.await.map_err(std::io::Error::other)??;
+                Ok((child, registration))
+            })
+            .await
+            .map_err(|error| {
+                Problem::Failed(
+                    redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)),
+                )
+            })?;
         let stdout = child.stdout().take().expect("ACP stdout is piped");
         let stdin = child.stdin().take().expect("ACP stdin is piped");
         let mut stderr = child.stderr().take().expect("ACP stderr is piped");
@@ -240,7 +285,15 @@ impl VerifiedAcpLaunch {
             spec.hide_always_options,
             redactor,
         );
-        Ok((connection, AgentProcess { child, stderr }))
+        Ok((
+            connection,
+            AgentProcess {
+                child,
+                stderr,
+                _image: image,
+                _registration: Box::new(registration),
+            },
+        ))
     }
 }
 
@@ -248,6 +301,8 @@ impl VerifiedAcpLaunch {
 pub struct AgentProcess {
     child: process::Child,
     stderr: tokio::task::JoinHandle<String>,
+    _image: artifactize_foundation::platform::executable::Lease,
+    _registration: Box<dyn Send>,
 }
 
 impl AgentProcess {
