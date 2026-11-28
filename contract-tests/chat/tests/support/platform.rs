@@ -275,10 +275,28 @@ pub fn assert_no_listener(pid: u32) {
 }
 
 #[cfg(target_os = "linux")]
-pub struct ReadWatch(std::fs::File);
+pub struct FileWatch(std::fs::File);
 
 #[cfg(target_os = "linux")]
-pub fn observe_reads(path: &Path) -> ReadWatch {
+pub fn observe_reads(path: &Path) -> FileWatch {
+    watch(path, libc::IN_OPEN | libc::IN_ACCESS)
+}
+
+#[cfg(target_os = "linux")]
+pub fn observe_writes(path: &Path) -> FileWatch {
+    watch(
+        path,
+        libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn watch(path: &Path, mask: u32) -> FileWatch {
     use std::{
         ffi::CString,
         os::{
@@ -293,29 +311,33 @@ pub fn observe_reads(path: &Path) -> ReadWatch {
     let watch = unsafe { std::fs::File::from_raw_fd(fd) };
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: the inotify descriptor and terminated path are valid through the call.
-    let result = unsafe {
-        libc::inotify_add_watch(
-            watch.as_raw_fd(),
-            path.as_ptr(),
-            libc::IN_OPEN | libc::IN_ACCESS,
-        )
-    };
+    let result = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), mask) };
     assert!(
         result >= 0,
         "inotify watch: {}",
         std::io::Error::last_os_error()
     );
-    ReadWatch(watch)
+    FileWatch(watch)
 }
 #[cfg(target_os = "linux")]
-impl ReadWatch {
+impl FileWatch {
     pub fn assert_unread(self) {
+        self.assert_no_event(
+            "CD-OWN-STORE / CD-NO-ARTIFACTIZE: an out-of-domain process opened the watched file",
+        );
+    }
+
+    pub fn assert_unchanged(self) {
+        self.assert_no_event("CD-OWN-STORE: a client modified the decoy state directory");
+    }
+
+    fn assert_no_event(self, reason: &str) {
         use std::io::{self, Read};
         let mut watch = self.0;
         let mut event = [0u8; 1024];
         assert!(
             matches!(watch.read(&mut event), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-            "CD-OWN-STORE / CD-NO-ARTIFACTIZE: an out-of-domain process opened the watched file"
+            "{reason}"
         );
     }
 }

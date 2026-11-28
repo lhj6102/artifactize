@@ -9,7 +9,8 @@ use std::{
 use super::{Child, FileIdentity, file_identity};
 
 /// Keep the image identity of the command handed to the native supervisor, not the original
-/// pathname. Linux runs a sealed copy; macOS can also use a staged copy.
+/// pathname. Linux uses a sealed copy, macOS a private staged copy, and Windows a pinned
+/// native image section for `.exe` paths.
 pub(crate) struct Image {
     identity: FileIdentity,
     // Keep the file identity from being recycled while the child is reusable.

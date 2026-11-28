@@ -136,40 +136,41 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
     update(
         json!({"sessionUpdate":"plan","entries":[{"content":wide,"priority":wide,"status":"pending"}]}),
     );
-    update(json!({
-        "sessionUpdate":"tool_call_update", "toolCallId":format!("fixture {secret}"),
-        "title":format!("fixture {secret}"), "kind":"edit", "status":"completed",
-        "locations":[{"path":format!("fixture/{secret}/location"), "line":2}],
-        "content":[
-            {"type":"content", "content":{"type":"text", "text":format!("fixture {secret}")}},
-            {"type":"diff", "path":format!("fixture/{secret}/diff"),
-             "oldText":format!("fixture {secret} before"), "newText":format!("fixture {secret} after")}
-        ],
-    }));
+    for kind in ["tool_call", "tool_call_update"] {
+        update(json!({
+            "sessionUpdate":kind, "toolCallId":wide,
+            "title":wide, "kind":"edit", "status":"completed",
+            "locations":[{"path":wide, "line":2}],
+            "content":[
+                {"type":"content", "content":{"type":"text", "text":wide}},
+                {"type":"diff", "path":wide, "oldText":wide, "newText":wide}
+            ],
+        }));
+    }
     update(
         json!({"sessionUpdate":"config_option_update", "configOptions":[
-            {"type":"select", "id":format!("fixture {secret}"), "name":"hidden option", "currentValue":"hidden"},
-            {"type":"select", "id":"mode", "name":format!("fixture {secret}"), "currentValue":secret,
-             "options":[{"value":secret,"name":"hidden choice"},
-                        {"value":"visible","name":format!("fixture {secret}"),"description":format!("fixture {secret}")}]
-            },
+            {"type":"select", "id":format!("fixture {secret}"), "name":"secret id", "currentValue":"hidden"},
+            {"type":"select", "id":"x".repeat(count), "name":"wide id", "currentValue":"hidden"},
+            {"type":"select", "id":"mode", "name":wide, "currentValue":wide,
+             "options":[{"value":secret,"name":"secret value"},
+                        {"value":"x".repeat(count),"name":"wide value"},
+                        {"value":"visible","name":wide,"description":wide}]}
         ]}),
     );
-    update(
-        json!({"sessionUpdate":"current_mode_update", "currentModeId":format!("fixture {secret}")}),
-    );
+    update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
     let (left, right) = secret.split_at(secret.len() / 2);
     println!(
         "{}",
         json!({
-            "jsonrpc":"2.0", "id":format!("fixture {secret}"), "method":"session/request_permission",
+            "jsonrpc":"2.0", "id":wide, "method":"session/request_permission",
             "params":{"sessionId":"fixture",
-                "toolCall":{"title":format!("fixture {secret}"),"kind":"edit",
+                "toolCall":{"title":wide,"kind":"edit",
                     "locations":[{"path":format!("fixture/{secret}/permission"),"line":3}],
-                    "rawInput":{"description":format!("fixture {left}\u{0}{right}")}
+                    "rawInput":{"description":format!("fixture {left}\u{0}{right} {}", "x".repeat(count))}
                 },
-                "options":[{"optionId":secret,"name":"hidden permission choice","kind":"allow_once"},
-                           {"optionId":"no","name":format!("fixture {secret}"),"kind":"reject_once"}]
+                "options":[{"optionId":secret,"name":"secret permission choice","kind":"allow_once"},
+                           {"optionId":"x".repeat(count),"name":"wide permission choice","kind":"allow_once"},
+                           {"optionId":"no","name":wide,"kind":"reject_once"}]
             },
         })
     );

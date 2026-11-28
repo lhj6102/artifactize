@@ -502,6 +502,10 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
                 json!({"tools":[{"name":"fixture_tool","description":"Fixture Task","inputSchema":{"type":"object"}}]}),
             )?,
             Some("tools/call") => {
+                record(
+                    &mut observations,
+                    json!({"role":"plugin-call", "cwd":std::env::current_dir()?}),
+                )?;
                 if matches!(label, "authorized" | "ordinary") {
                     let mut content = vec![
                         json!({"type":"text","text":format!("ordinary result: {credential}")}),
