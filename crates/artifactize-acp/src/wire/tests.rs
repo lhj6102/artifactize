@@ -82,7 +82,7 @@ fn acp_v1_schema_contract_validates_outbound_and_inbound_frames() {
         }
     });
     let no_secrets = StreamRedactor::new(Vec::<String>::new());
-    let frame = parse_wire_frame(thought_line.to_string().as_bytes(), false, &no_secrets)
+    let frame = parse_wire_frame(thought_line.to_string().as_bytes(), &no_secrets)
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -110,34 +110,24 @@ fn acp_v1_schema_contract_validates_outbound_and_inbound_frames() {
             ]
         }
     });
-    let frame = parse_wire_frame(perm_line.to_string().as_bytes(), false, &no_secrets)
+    let frame = parse_wire_frame(perm_line.to_string().as_bytes(), &no_secrets)
         .unwrap()
         .unwrap();
     let WireFrame::PermissionRequest(req) = frame else {
         panic!("expected permission request");
     };
     assert_eq!(req.options.len(), 2);
-    assert!(!req.options[0].persists_in_agent_settings);
-    assert!(req.options[1].persists_in_agent_settings);
+    assert!(!req.options[0].kind.may_persist_in_agent_settings());
+    assert!(req.options[1].kind.may_persist_in_agent_settings());
 
     // When a preset hides always options with unverified persistence scopes:
-    let frame_hidden = parse_wire_frame(perm_line.to_string().as_bytes(), true, &no_secrets)
-        .unwrap()
-        .unwrap();
-    let WireFrame::PermissionRequest(req_hidden) = frame_hidden else {
-        panic!("expected permission request");
-    };
-    assert_eq!(req_hidden.options.len(), 1);
-    assert_eq!(req_hidden.options[0].option_id, "once");
-
-    // Unknown server request maps to UnknownServerRequest (answered with -32601).
     let unknown = json!({
         "jsonrpc": "2.0",
         "id": 12,
         "method": "fs/read_text_file",
         "params": {}
     });
-    let frame = parse_wire_frame(unknown.to_string().as_bytes(), false, &no_secrets)
+    let frame = parse_wire_frame(unknown.to_string().as_bytes(), &no_secrets)
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -177,13 +167,15 @@ fn normalize_session_handles_legacy_models_and_modes_with_bypass_flag() {
 
 #[test]
 fn legacy_mode_confirmation_requires_reported_mode_and_rpc_errors_redact_secrets() {
-    assert_eq!(extract_confirmed_legacy_mode(&json!({})), None);
+    let mode = |result| {
+        serde_json::from_value::<RawLegacyReply>(result)
+            .unwrap()
+            .mode()
+    };
+    assert_eq!(mode(json!({})), None);
+    assert_eq!(mode(json!({ "currentModeId": "ask" })), Some("ask".into()));
     assert_eq!(
-        extract_confirmed_legacy_mode(&json!({ "currentModeId": "ask" })),
-        Some("ask".into())
-    );
-    assert_eq!(
-        extract_confirmed_legacy_mode(&json!({ "modes": { "currentModeId": "plan" } })),
+        mode(json!({ "modes": { "currentModeId": "plan" } })),
         Some("plan".into())
     );
 
@@ -218,7 +210,7 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
             }
         }
     });
-    let frame = parse_wire_frame(mode_update.to_string().as_bytes(), false, &no_secrets)
+    let frame = parse_wire_frame(mode_update.to_string().as_bytes(), &no_secrets)
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -246,7 +238,7 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
         }
     });
     let WireFrame::PermissionRequest(req) =
-        parse_wire_frame(perm_typed.to_string().as_bytes(), false, &no_secrets)
+        parse_wire_frame(perm_typed.to_string().as_bytes(), &no_secrets)
             .unwrap()
             .unwrap()
     else {
@@ -271,7 +263,7 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
         }
     });
     let WireFrame::PermissionRequest(req_unknown) =
-        parse_wire_frame(perm_unknown.to_string().as_bytes(), false, &no_secrets)
+        parse_wire_frame(perm_unknown.to_string().as_bytes(), &no_secrets)
             .unwrap()
             .unwrap()
     else {
@@ -306,7 +298,7 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
                 ..
             },
         ..
-    } = parse_wire_frame(tool_line.to_string().as_bytes(), false, &boundary_redactor)
+    } = parse_wire_frame(tool_line.to_string().as_bytes(), &boundary_redactor)
         .unwrap()
         .unwrap()
     else {

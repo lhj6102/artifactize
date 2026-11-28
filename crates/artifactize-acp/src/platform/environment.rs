@@ -128,3 +128,46 @@ pub fn strip_relative_path_entries(environment: &mut BTreeMap<OsString, OsString
         _ => remove(environment, "PATH"),
     }
 }
+
+/// Loader and interpreter startup overrides can execute host or repository code before an
+/// entrypoint runs. Do not pass them to ACP or to package installers, even as overrides.
+pub(crate) fn strip_startup_overrides(environment: &mut BTreeMap<OsString, OsString>) {
+    environment.retain(|key, _| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        ![
+            "LD_",
+            "DYLD_",
+            "BASH_FUNC_",
+            "PYTHON",
+            "NODE_",
+            "NPM_CONFIG_",
+            "UV_",
+            "PERL5",
+            "RUBY",
+            "BUNDLE_",
+            "LUA_INIT",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+            && !matches!(
+                key.as_str(),
+                "BASH_ENV"
+                    | "ENV"
+                    | "ZDOTDIR"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "DOTNET_STARTUP_HOOKS"
+                    | "GCONV_PATH"
+                    | "VIRTUAL_ENV"
+                    | "PIP_CONFIG_FILE"
+            )
+    });
+}
+
+pub(crate) fn installer_env() -> BTreeMap<OsString, OsString> {
+    let mut environment = for_command();
+    strip_relative_path_entries(&mut environment);
+    strip_startup_overrides(&mut environment);
+    environment
+}

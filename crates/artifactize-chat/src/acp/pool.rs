@@ -16,7 +16,7 @@ use super::{
     transport::{AgentProcess, Connection, VerifiedAcpLaunch},
 };
 use crate::children::Registration;
-use crate::{platform, types::SessionId};
+use crate::types::SessionId;
 
 /// Bound idle warm child lifetime so Windows CWD locks do not outlive inactive sessions (`P-FILES`).
 pub const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -29,10 +29,9 @@ pub struct WarmChild {
     pub generation: u64,
     pub executable_sha256: String,
     pub runtime_fingerprint: String,
-    pub(crate) cwd_identity: platform::FileIdentity,
     pub remote_session_id: Option<String>,
     pub connection: Connection,
-    child: AgentProcess,
+    pub(crate) child: AgentProcess,
     last_used: Instant,
     quiescent: bool,
 }
@@ -48,7 +47,6 @@ impl WarmChild {
         worktree: &Path,
         (managed, state): (&Inventory, &Path),
     ) -> Result<Self, Problem> {
-        let cwd_identity = launch.recheck(worktree)?;
         let (connection, child) = launch
             .spawn_registered(worktree, managed, |identity| {
                 Registration::new(state, identity)
@@ -62,7 +60,6 @@ impl WarmChild {
             generation,
             executable_sha256,
             runtime_fingerprint,
-            cwd_identity,
             remote_session_id: None,
             connection,
             child,

@@ -2,6 +2,7 @@
 
 pub mod antigravity;
 pub mod catalog;
+mod launcher;
 #[doc(hidden)]
 pub mod platform;
 mod process;
@@ -134,7 +135,8 @@ pub struct ConfigSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolLocation {
-    pub path: String,
+    #[serde(with = "crate::platform::path_serde")]
+    pub path: std::path::PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
 }
@@ -143,7 +145,8 @@ pub struct ToolLocation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDiff {
-    pub path: String,
+    #[serde(with = "crate::platform::path_serde")]
+    pub path: std::path::PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
     pub new_text: String,
@@ -205,9 +208,6 @@ pub struct PermissionOption {
     pub option_id: String,
     pub name: String,
     pub kind: PermissionOptionKind,
-    /// Disclosed in UI when the agent may persist this choice in its own settings files.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub persists_in_agent_settings: bool,
 }
 
 /// Structured ACP transport or setup failure mapped cleanly to `agent::error::Failure`.
@@ -329,10 +329,10 @@ impl From<Problem> for Failure {
                 Code::Configuration,
                 match actual {
                     Some(actual) => format!(
-                        "ACP agent did not confirm requested mode {requested:?} (reported {actual:?}); refusing silent approval-mode downgrade."
+                        "ACP agent did not confirm requested mode {requested:?} (reported {actual:?})."
                     ),
                     None => format!(
-                        "Requested mode {requested:?} is no longer offered by the ACP agent; refusing silent approval-mode downgrade."
+                        "Requested mode {requested:?} is no longer offered by the ACP agent."
                     ),
                 },
             ),

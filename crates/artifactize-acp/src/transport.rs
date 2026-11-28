@@ -2,6 +2,7 @@
 use crate::{
     AgentId, ConfigChoice, ConfigOption, Inventory, Problem,
     catalog::{self, AgentSpec},
+    launcher::Launcher,
     platform,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
@@ -10,6 +11,7 @@ use artifactize_foundation::platform::{executable::Launch, process};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::redactor::StreamRedactor;
@@ -31,59 +33,24 @@ pub struct VerifiedAcpLaunch {
 }
 
 impl VerifiedAcpLaunch {
-    /// Open both the worktree directory and the resolved executable once without following links,
-    /// hash the executable bytes directly from its open handle, and re-verify Workspace Trust and
-    /// directory identity immediately before spawning or reusing an ACP child in `worktree`
-    /// (`C-TRUST-BEFORE-WORKTREE`). Returns `(verified_executable, verified_worktree)` so fresh
-    /// spawns bind directly to both verified handles.
+    /// Rebuild the native or script launch plan without following a substituted working directory.
+    /// A fresh launch carries the staged code and both verified handles to native admission.
     fn open_and_reverify_before_exec(
         &self,
         worktree: &Path,
-    ) -> Result<(std::fs::File, std::fs::File), Problem> {
+        env: &std::collections::BTreeMap<OsString, OsString>,
+        stage: bool,
+    ) -> Result<(Launcher, std::fs::File), Problem> {
         let verified_cwd = platform::open_verified_worktree(worktree).map_err(|error| {
             Problem::Failed(format!(
                 "Cannot open ACP worktree {}: {error}.",
                 platform::path_text(worktree)
             ))
         })?;
-        let mut file = platform::open_verified_executable(&self.fingerprint.resolved_executable)
-            .map_err(|error| {
-                Problem::Failed(format!(
-                    "Cannot open ACP executable {}: {error}.",
-                    platform::path_text(&self.fingerprint.resolved_executable)
-                ))
-            })?;
-        // Re-canonicalize the executable path AFTER opening and confirm the open handle matches
-        // that exact canonical location, blocking ancestor-symlink swaps into the worktree
-        // (`C-TRUST-BEFORE-WORKTREE`).
-        let live_executable = platform::canonicalize(&self.fingerprint.resolved_executable)
-            .map_err(|error| {
-                Problem::Failed(format!(
-                    "Cannot resolve ACP executable {}: {error}.",
-                    platform::path_text(&self.fingerprint.resolved_executable)
-                ))
-            })?;
-        if !platform::same_file(&file, &live_executable).unwrap_or(false) {
-            return Err(Problem::Failed(format!(
-                "ACP executable {} changed while verifying its location.",
-                platform::path_text(&self.fingerprint.resolved_executable)
-            )));
-        }
-        let current =
-            LauncherFingerprint::compute_from_file(live_executable, &mut file, &self.spec.args)
-                .map_err(Problem::Failed)?;
-        if self.spec.reject_worktree_executable {
-            trust::outside_worktree(&current.resolved_executable, worktree)
-                .map_err(Problem::Failed)?;
-        }
-        // The scope is read again from the checkout the worktree holds now: another repository
-        // put in its place is not covered by the consent given for the one prepared.
         let identity = repository::identify(worktree);
-        if self.spec.reject_worktree_executable
-            && let Some(root) = &identity.worktree_path
-        {
-            trust::outside_worktree(&current.resolved_executable, root).map_err(Problem::Failed)?;
-        }
+        let launcher =
+            launch_plan(&self.spec, worktree, &identity, env, stage).map_err(Problem::Failed)?;
+        let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
             return Err(Problem::TrustRequired(Box::new(TrustRequirement {
@@ -91,7 +58,7 @@ impl VerifiedAcpLaunch {
                 agent_name: self.spec.name.clone(),
                 disclosure: scope.disclosure().to_owned(),
                 scope,
-                fingerprint: current,
+                fingerprint: current.clone(),
                 reason: format!(
                     "The worktree's checkout changed before {} started; confirm Workspace Trust for it.",
                     self.spec.name
@@ -104,11 +71,11 @@ impl VerifiedAcpLaunch {
             &self.spec.id,
             &self.spec.name,
             &scope,
-            &current,
+            current,
         )
         .map_err(Problem::Failed)?
         {
-            Ok(()) if current == self.fingerprint => {
+            Ok(()) if *current == self.fingerprint => {
                 // Confirm the path still resolves to the exact directory handle opened before
                 // computing `TrustScope`, so `fchdir(verified_cwd)` enters the exact verified dir.
                 if !platform::same_directory(&verified_cwd, worktree).unwrap_or(false) {
@@ -117,20 +84,20 @@ impl VerifiedAcpLaunch {
                         agent_name: self.spec.name.clone(),
                         disclosure: scope.disclosure().to_owned(),
                         scope,
-                        fingerprint: current,
+                        fingerprint: current.clone(),
                         reason: format!(
                             "The worktree directory changed before {} started; confirm Workspace Trust for it.",
                             self.spec.name
                         ),
                     })));
                 }
-                Ok((file, verified_cwd))
+                Ok((launcher, verified_cwd))
             }
             Ok(()) => Err(Problem::TrustRequired(Box::new(TrustRequirement {
                 agent_id: self.spec.id.clone(),
                 agent_name: self.spec.name.clone(),
                 scope: self.scope.clone(),
-                fingerprint: current,
+                fingerprint: current.clone(),
                 disclosure: self.scope.disclosure().to_owned(),
                 reason: format!(
                     "{} executable changed between preparation and launch; re-confirm Workspace Trust.",
@@ -151,17 +118,11 @@ pub fn verify_launch(
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
     let identity = repository::identify(worktree);
     let spec = catalog::resolve_spec(agent_id, Some(state), Some(worktree))?;
-    let resolved = trust::resolve_executable(
-        &spec.program,
-        Some(worktree),
-        spec.reject_worktree_executable,
-    )?;
-    if spec.reject_worktree_executable
-        && let Some(root) = &identity.worktree_path
-    {
-        trust::outside_worktree(&resolved, root)?;
-    }
-    let fingerprint = LauncherFingerprint::compute(&resolved, &spec.args)?;
+    let environment = spec.build_env(true);
+    let redactor = Inventory::default().stream_with(spec.known_secrets());
+    let fingerprint = launch_plan(&spec, worktree, &identity, &environment, false)
+        .map_err(|message| redactor.redact_all(&message))?
+        .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
     match trust::check_trust(
         Some(state),
@@ -188,6 +149,32 @@ pub fn verify_launch(
     }
 }
 
+fn launch_plan(
+    spec: &AgentSpec,
+    worktree: &Path,
+    identity: &repository::Identity,
+    env: &std::collections::BTreeMap<OsString, OsString>,
+    stage: bool,
+) -> Result<Launcher, String> {
+    let (declared, resolved) = trust::executable_paths(
+        &spec.program,
+        Some(worktree),
+        spec.reject_worktree_executable,
+    )?;
+    let excluded = spec
+        .reject_worktree_executable
+        .then(|| identity.worktree_path.as_deref().unwrap_or(worktree));
+    // The loader is the only place the authored command and detected interpreter are combined.
+    Launcher::open(
+        (declared, resolved),
+        &spec.args,
+        worktree,
+        excluded,
+        env,
+        stage,
+    )
+}
+
 impl VerifiedAcpLaunch {
     pub fn agent(&self) -> &AgentId {
         &self.spec.id
@@ -211,13 +198,22 @@ impl VerifiedAcpLaunch {
         inventory.stream_with(self.spec.known_secrets())
     }
 
-    /// Confirm the same consent still covers the running executable and workspace.
-    pub fn recheck(
+    /// Check consent again and bind warm reuse to the originally admitted live image, directory,
+    /// and launch. `false` means retire the child rather than send another ACP prompt to it.
+    pub fn recheck_reuse(
         &self,
         worktree: &Path,
-    ) -> Result<artifactize_foundation::platform::private::FileIdentity, Problem> {
-        let (_, directory) = self.open_and_reverify_before_exec(worktree)?;
-        platform::file_identity(&directory).map_err(|error| Problem::Failed(error.to_string()))
+        process: &mut AgentProcess,
+    ) -> Result<bool, Problem> {
+        let env = self.spec.build_env(true);
+        let (_, directory) = self.open_and_reverify_before_exec(worktree, &env, false)?;
+        let workspace = platform::file_identity(&directory)
+            .map_err(|error| Problem::Failed(error.to_string()))?;
+        Ok(process.agent == self.spec.id
+            && process.scope == self.scope
+            && process.runtime_fingerprint == self.runtime_fingerprint
+            && process.workspace == workspace
+            && process.image.matches(process.owner, &mut process.child))
     }
 
     /// Start the verified executable, with the workspace and executable handles pinned.
@@ -237,31 +233,47 @@ impl VerifiedAcpLaunch {
         inventory: &Inventory,
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(Connection, AgentProcess), Problem> {
-        let (file, directory) = self.open_and_reverify_before_exec(worktree)?;
         let spec = &self.spec;
-        let args: Vec<OsString> = spec.args.iter().map(Into::into).collect();
         let mut environment = spec.build_env(true);
         environment.retain(|key, value| {
             !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
         });
         let redactor = inventory.stream_with(spec.known_secrets());
+        let (launcher, directory) = self
+            .open_and_reverify_before_exec(worktree, &environment, true)
+            .map_err(|problem| match problem {
+                Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
+                other => other,
+            })?;
+        let workspace = platform::file_identity(&directory)
+            .map_err(|error| Problem::Failed(error.to_string()))?;
         let launch = Launch {
-            path: &self.fingerprint.resolved_executable,
-            file,
-            sha256: &self.fingerprint.executable_sha256,
+            path: &launcher.path,
+            file: launcher.image,
+            sha256: &launcher.image_hash,
             cwd: worktree,
             directory,
-            args: &args,
+            args: &launcher.args,
             environment: &environment,
         };
-        let ((mut child, registration), image) = launch
+        let ((mut child, registration, image, owner), lease) = launch
             .spawn_with(|command| async move {
+                let image =
+                    platform::image::Image::for_command(Path::new(command.as_std().get_program()))?;
                 let (gate, spawning) = process::spawn_gated(command)?;
                 let gate = gate.identify().await?;
-                let registration = register(process::child_identity(gate.pid())?)?;
+                let owner = process::child_identity(gate.pid())?;
+                let registration = register(owner)?;
                 gate.admit()?;
-                let child = spawning.await.map_err(std::io::Error::other)??;
-                Ok((child, registration))
+                let mut child = spawning.await.map_err(std::io::Error::other)??;
+                if !image.matches(owner, &mut child) {
+                    let _ = process::terminate(&mut child).await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "ACP process did not start with the verified executable image",
+                    ));
+                }
+                Ok((child, registration, image, owner))
             })
             .await
             .map_err(|error| {
@@ -275,22 +287,29 @@ impl VerifiedAcpLaunch {
         let sanitize = redactor.clone();
         let stderr = tokio::spawn(async move {
             let bytes = catalog::read_bounded_stderr(&mut stderr).await;
-            sanitize.redact_all(&platform::output_text(&bytes))
+            bound_text(
+                &sanitize.redact_all(&platform::output_text(&bytes)),
+                catalog::PROBE_STDERR_LIMIT,
+            )
+            .0
         });
-        let connection = Connection::with_redactor(
-            &spec.name,
-            &spec.install_hint,
-            stdout,
-            stdin,
-            spec.hide_always_options,
-            redactor,
-        );
+        let image = Arc::new(image);
+        let mut connection =
+            Connection::with_redactor(&spec.name, &spec.install_hint, stdout, stdin, redactor);
+        connection.bind_image(owner, image.clone());
         Ok((
             connection,
             AgentProcess {
                 child,
                 stderr,
-                _image: image,
+                agent: spec.id.clone(),
+                scope: self.scope.clone(),
+                runtime_fingerprint: self.runtime_fingerprint.clone(),
+                workspace,
+                image,
+                owner,
+                _lease: lease,
+                _script: launcher.stage,
                 _registration: Box::new(registration),
             },
         ))
@@ -301,40 +320,43 @@ impl VerifiedAcpLaunch {
 pub struct AgentProcess {
     child: process::Child,
     stderr: tokio::task::JoinHandle<String>,
-    _image: artifactize_foundation::platform::executable::Lease,
+    agent: AgentId,
+    scope: TrustScope,
+    runtime_fingerprint: String,
+    workspace: platform::FileIdentity,
+    image: Arc<platform::image::Image>,
+    owner: process::ChildIdentity,
+    _lease: artifactize_foundation::platform::executable::Lease,
     _registration: Box<dyn Send>,
+    _script: Option<platform::PrivateTempDir>,
 }
 
 impl AgentProcess {
     pub async fn terminate(mut self) -> String {
         let _ = process::terminate(&mut self.child).await;
-        self.stderr.await.unwrap_or_default()
-    }
-
-    pub fn is_live(&mut self) -> bool {
-        matches!(self.child.try_wait_leader(), Ok(None))
+        self.stderr.await.expect("ACP stderr reader task")
     }
 }
 /// The agent's options as the Chat view and the transcript may hold them: every name, value and
 /// description it sent redacted.
 pub fn redact_options(options: &[ConfigOption], redactor: &StreamRedactor) -> Vec<ConfigOption> {
+    let safe = |text: &str| bound_text(&redactor.redact_all(text), PERMISSION_DETAIL_BYTES).0;
     options
         .iter()
+        .filter(|option| safe(&option.id) == option.id)
         .map(|option| ConfigOption {
-            id: redactor.redact_all(&option.id),
-            name: redactor.redact_all(&option.name),
+            id: option.id.clone(),
+            name: safe(&option.name),
             category: option.category,
-            current_value: redactor.redact_all(&option.current_value),
+            current_value: safe(&option.current_value),
             choices: option
                 .choices
                 .iter()
+                .filter(|choice| safe(&choice.value) == choice.value)
                 .map(|choice| ConfigChoice {
-                    value: redactor.redact_all(&choice.value),
-                    name: redactor.redact_all(&choice.name),
-                    description: choice
-                        .description
-                        .as_deref()
-                        .map(|text| redactor.redact_all(text)),
+                    value: choice.value.clone(),
+                    name: safe(&choice.name),
+                    description: choice.description.as_deref().map(safe),
                     bypass_warning: choice.bypass_warning,
                 })
                 .collect(),

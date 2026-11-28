@@ -1,6 +1,7 @@
 //! Persisted permission decisions and warm process ownership belong to Chat.
+use crate::acp::PermissionOption;
 use crate::repository;
-use artifactize_acp::{AgentId, PermissionOption};
+use artifactize_acp::AgentId;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 

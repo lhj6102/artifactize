@@ -1,34 +1,51 @@
-//! ACP executable shared by the adapter contract tests. Only sends standard ACP wire.
+//! Native agent and tool fixture. Inputs and observations use only the subprocess seam.
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::{
+    io::{BufRead, Write},
+    path::PathBuf,
+    process::Command,
+};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let observation = json!({
-        "cwd": cwd,
-        "empty": std::fs::read_dir(&cwd)?.next().is_none(),
-        "absolutePath": std::env::var_os("PATH").is_none_or(|path| std::env::split_paths(&path).all(|entry| entry.is_absolute())),
-    });
+fn observe(operation: &str, detail: Value) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("OBSERVATIONS") {
         let mut file = std::fs::File::options()
             .append(true)
             .create(true)
             .open(path)?;
-        writeln!(file, "{observation}")?;
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "cwd": std::env::current_dir()?,
+                "operation": operation,
+                "detail": detail,
+            })
+        )?;
     }
-    if std::env::args().any(|argument| argument == "--login") {
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|argument| argument == "--native-tool") {
+        println!("{}", std::env::current_dir()?.display());
+        return Ok(());
+    }
+    if args.iter().any(|argument| argument == "--login") {
         println!(
             "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
         );
         std::io::stdout().flush()?;
         let mut code = String::new();
         std::io::stdin().read_line(&mut code)?;
+        observe("login", json!(code.trim()))?;
         if code.trim() != "contract-native-code" {
             return Err("fixture received the wrong code".into());
         }
         return Ok(());
     }
-    if std::env::args().any(|argument| argument == "--version") {
+    if args.iter().any(|argument| argument == "--version") {
+        observe("version", json!(args))?;
         println!("contract-agent 2.0.0");
         return Ok(());
     }
@@ -41,40 +58,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result = match method {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{"logout":{}}}})
+                observe("status", json!(args))?;
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
             }
             "session/new" => {
+                observe("models", json!(request["params"]["cwd"]))?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
             }
             "session/prompt" => {
+                let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if prompt == "fail" {
+                    eprint!("{}", "noise ".repeat(100_000));
+                    eprintln!("fixture stderr: {secret}");
+                    std::io::stderr().flush()?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code": -32001, "message": format!("fixture RPC error: {secret}"),
+                            "data": {"nested": secret},
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                let native_tool = if std::env::var_os("FIXTURE_TOOL").is_some() {
+                    let output = Command::new("acp-contract-tool")
+                        .arg("--native-tool")
+                        .output()?;
+                    output
+                        .status
+                        .success()
+                        .then(|| String::from_utf8(output.stdout))
+                        .transpose()?
+                        .map(|text| PathBuf::from(text.trim()))
+                } else {
+                    None
+                };
+                observe(
+                    "prompt",
+                    json!({
+                        "args": args,
+                        "configured": std::env::var("LAUNCH_CONFIG").ok(),
+                        "nativeToolCwd": native_tool,
+                        "absolutePath": std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).all(|entry| entry.is_absolute())),
+                    }),
+                )?;
                 let update = |update| {
                     println!(
                         "{}",
                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}})
                     )
                 };
-                update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"one "}}),
-                );
+                let prose = |text: &str| {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+                    )
+                };
+                prose("one ");
                 let (left, right) = secret.split_at(secret.len() / 2);
-                update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":left}}),
-                );
-                update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":right}}),
-                );
+                prose(left);
+                prose(right);
                 update(
                     json!({"sessionUpdate":"plan","entries":[{"content":format!("two {secret}"),"priority":"high","status":"completed"}]}),
                 );
-                update(
-                    json!({"sessionUpdate":"tool_call","toolCallId":"c","title":"three","kind":"read","status":"completed","content":[{"type":"content","content":{"type":"text","text":"x".repeat(300_000)}}]}),
-                );
-                update(
-                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"four"}}),
-                );
+                for (call_id, count) in [("smaller", 2 * 1024 * 1024), ("larger", 4 * 1024 * 1024)]
+                {
+                    let output = format!("tool detail {secret} {}", "x".repeat(count));
+                    update(
+                        json!({"sessionUpdate":"tool_call","toolCallId":call_id,"title":"three","kind":"read","status":"completed", "locations":[{"path":"source.rs","line":7}], "unparsedFixtureField":"opaque-wire-only-field", "content":[{"type":"content","content":{"type":"text","text":output}}]}),
+                    );
+                }
+                prose("four");
                 json!({"stopReason":"end_turn"})
             }
-            "logout" => json!({}),
             _ => continue,
         };
         println!(

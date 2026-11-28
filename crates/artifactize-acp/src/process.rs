@@ -23,9 +23,9 @@ pub(crate) struct Command {
 pub(crate) struct Output {
     pub status: ProcessOutcome,
     pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
 }
 
+/// Bound each retained stream independently while continuing to drain noisy probes.
 const PROBE_OUTPUT_BYTES: u64 = 128 * 1024;
 
 fn piped(command: &Command) -> io::Result<tokio::process::Command> {
@@ -79,15 +79,15 @@ pub(crate) async fn run(command: Command, cancel: CancellationToken) -> io::Resu
     let mut child = spawn_supervised(&command, &cancel).await?;
     child.stdin().take();
     let stdout = child.stdout().take().expect("probe stdout is piped");
-    let stderr = child.stderr().take().expect("probe stderr is piped");
+    let mut stderr = child.stderr().take().expect("probe stderr is piped");
     let reading = async {
-        let (status, stdout, stderr) =
-            tokio::try_join!(child.wait_leader(), capture(stdout), capture(stderr))?;
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
+        let mut discarded = tokio::io::sink();
+        let (status, stdout, _) = tokio::try_join!(
+            child.wait_leader(),
+            capture(stdout),
+            tokio::io::copy(&mut stderr, &mut discarded),
+        )?;
+        Ok(Output { status, stdout })
     };
     let result = tokio::select! {
         _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),

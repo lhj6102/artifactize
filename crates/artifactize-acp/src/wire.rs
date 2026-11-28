@@ -5,16 +5,16 @@
 //! rejects unknown server requests with `-32601`, and validates ACP v1 contract shapes.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -38,7 +38,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const METHOD_NOT_FOUND: i64 = -32601;
 
 /// A JSON-RPC id inside the wire parser.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum RpcId {
     Number(i64),
@@ -57,7 +57,19 @@ impl std::fmt::Debug for RpcId {
 pub struct PermissionId {
     wire: RpcId,
     label: String,
+    observed_prompt: u64,
+    grant: Option<Arc<PermissionGrant>>,
 }
+
+/// Issued by the connection only when handing a permission request to the caller. All options
+/// are opaque agent requests, never assertions the host relies on about sandboxing or scope.
+struct PermissionGrant {
+    connection: u64,
+    prompt: u64,
+    options: Vec<String>,
+    spent: AtomicBool,
+}
+
 impl PermissionId {
     pub fn label(&self) -> &str {
         &self.label
@@ -235,7 +247,7 @@ pub struct AppliedConfig {
 
 /// Frames delivered in strict FIFO receive order from the single stdout reader task.
 #[derive(Debug)]
-pub enum WireFrame {
+enum WireFrame {
     Update {
         session_id: String,
         event: SessionEvent,
@@ -248,7 +260,7 @@ pub enum WireFrame {
     },
     Response {
         id: u64,
-        result: Value,
+        reply: Reply,
     },
     Error {
         id: u64,
@@ -261,10 +273,78 @@ pub enum WireFrame {
     ProtocolError(String),
 }
 
-/// Lock-free signals shared between the stdout reader task and [`Connection`] so quiescence and
+/// The outstanding client request determines the response schema; the agent cannot select it.
+#[derive(Clone, Copy)]
+enum Request {
+    Initialize,
+    New,
+    Load,
+    Config,
+    Model,
+    Mode,
+    Logout,
+    Prompt,
+}
+
+impl Request {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::New => "session/new",
+            Self::Load => "session/load",
+            Self::Config => "session/set_config_option",
+            Self::Model => "session/set_model",
+            Self::Mode => "session/set_mode",
+            Self::Logout => "logout",
+            Self::Prompt => "session/prompt",
+        }
+    }
+
+    fn decode(self, payload: &RawValue) -> Result<Reply, String> {
+        fn decode<T: serde::de::DeserializeOwned>(payload: &RawValue) -> Option<T> {
+            serde_json::from_str(payload.get()).ok()
+        }
+        match self {
+            Self::Initialize => decode(payload).map(Reply::Initialized),
+            Self::New => decode(payload).map(Reply::Opened),
+            Self::Load => decode(payload).map(Reply::Loaded),
+            Self::Config => decode(payload).map(Reply::Configured),
+            Self::Model => decode::<Option<RawLegacyReply>>(payload)
+                .map(|result| Reply::Model(result.and_then(RawLegacyReply::model))),
+            Self::Mode => decode::<Option<RawLegacyReply>>(payload)
+                .map(|result| Reply::Mode(result.and_then(RawLegacyReply::mode))),
+            Self::Logout => Some(Reply::LoggedOut),
+            Self::Prompt => {
+                decode::<RawPromptResult>(payload).map(|result| Reply::Prompt(result.stop_reason))
+            }
+        }
+        .ok_or_else(|| format!("ACP agent sent an invalid {} response.", self.method()))
+    }
+}
+
+enum Reply {
+    Initialized(RawInitialized),
+    Opened(RawSession),
+    Loaded(RawSessionLoadResult),
+    Configured(RawConfigOptionsReply),
+    Model(Option<String>),
+    Mode(Option<String>),
+    LoggedOut,
+    Prompt(StopReason),
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reply(…)")
+    }
+}
+
+/// Signals shared between the stdout reader task and [`Connection`] so quiescence and
 /// queued prompt-completion detection never miss buffered or redactor-held frames.
 #[derive(Default)]
 struct ReaderSignals {
+    /// At most one outstanding client call; later calls supersede timed-out calls.
+    request: Mutex<Option<(u64, Request)>>,
     /// Monotonically incremented for every non-whitespace stdout line read from the child,
     /// including late thought chunks held inside the reader's redaction window.
     rx_lines: AtomicU64,
@@ -290,6 +370,12 @@ pub struct Connection {
     signals: Arc<ReaderSignals>,
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
+    last_prompt_id: Option<u64>,
+    process: Option<(
+        artifactize_foundation::platform::process::ChildIdentity,
+        Arc<platform::image::Image>,
+    )>,
+    permission_ids: std::collections::BTreeSet<RpcId>,
     replaying: Option<LoadPhase>,
     capabilities: Option<AgentCapabilities>,
     /// Option and mode changes the agent reported while a configuration request waited for its
@@ -303,18 +389,16 @@ impl Connection {
         auth_hint: impl Into<String>,
         stdout: ChildStdout,
         stdin: ChildStdin,
-        hide_always_options: bool,
         redactor: StreamRedactor,
     ) -> Self {
-        let agent_name = redactor.redact_all(&agent_name.into());
-        let auth_hint = redactor.redact_all(&auth_hint.into());
+        let agent_name = safe_label(&redactor, &agent_name.into());
+        let auth_hint = safe_label(&redactor, &auth_hint.into());
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         let signals = Arc::new(ReaderSignals::default());
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,
             tx,
-            hide_always_options,
             redactor.clone(),
             signals.clone(),
         ));
@@ -330,10 +414,21 @@ impl Connection {
             signals,
             parked_rx_lines: None,
             next_request_id: 0,
+            last_prompt_id: None,
+            process: None,
+            permission_ids: std::collections::BTreeSet::new(),
             replaying: None,
             capabilities: None,
             config_updates: Vec::new(),
         }
+    }
+
+    pub(crate) fn bind_image(
+        &mut self,
+        identity: artifactize_foundation::platform::process::ChildIdentity,
+        image: Arc<platform::image::Image>,
+    ) {
+        self.process = Some((identity, image));
     }
 
     /// Snapshot the stdout reader's received-line counter when parking a warm child so any later
@@ -499,9 +594,16 @@ impl Connection {
     }
 
     pub async fn initialize(&mut self) -> Result<Initialized, Problem> {
-        let result: RawInitialized = self
-            .request_with_timeout("initialize", initialization_params(), INITIALIZE_TIMEOUT)
-            .await?;
+        let Reply::Initialized(result) = self
+            .request_with_timeout(
+                Request::Initialize,
+                initialization_params(),
+                INITIALIZE_TIMEOUT,
+            )
+            .await?
+        else {
+            unreachable!("initialize decodes its own reply")
+        };
         if result.protocol_version != PROTOCOL_VERSION {
             return Err(Problem::Failed(format!(
                 "{} offered unsupported ACP version {} (expected {PROTOCOL_VERSION}).",
@@ -542,9 +644,12 @@ impl Connection {
                 "systemPrompt": { "append": self.redactor.redact_all(system) }
             });
         }
-        let raw: RawSession = self
-            .request_with_timeout("session/new", params, SESSION_OPEN_TIMEOUT)
-            .await?;
+        let Reply::Opened(raw) = self
+            .request_with_timeout(Request::New, params, SESSION_OPEN_TIMEOUT)
+            .await?
+        else {
+            unreachable!("session/new decodes its own reply")
+        };
         self.received_session(raw)
     }
 
@@ -582,7 +687,7 @@ impl Connection {
                 self.agent_name
             ))
         })?;
-        let request_id = self.send_request("session/load", params).await?;
+        let request_id = self.send_request(Request::Load, params).await?;
         self.replaying = Some(LoadPhase {
             connection_id: self.id,
             load_request_id: request_id,
@@ -605,14 +710,10 @@ impl Connection {
                         // Never grant permission during session/load replay.
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
-                    WireFrame::Response { id, result } if id == request_id => {
-                        let raw: RawSessionLoadResult =
-                            serde_json::from_value(result).map_err(|_| {
-                                Problem::Failed(format!(
-                                    "{} returned an invalid ACP session/load response.",
-                                    self.agent_name
-                                ))
-                            })?;
+                    WireFrame::Response {
+                        id,
+                        reply: Reply::Loaded(raw),
+                    } if id == request_id => {
                         return self.received_session(RawSession {
                             session_id: raw
                                 .session_id
@@ -665,9 +766,9 @@ impl Connection {
         config_id: &str,
         value: &str,
     ) -> Result<Vec<ConfigOption>, Problem> {
-        let updated: RawConfigOptionsReply = self
+        let Reply::Configured(updated) = self
             .request_with_timeout(
-                "session/set_config_option",
+                Request::Config,
                 json!({
                     "sessionId": session_id,
                     "configId": config_id,
@@ -675,7 +776,10 @@ impl Connection {
                 }),
                 CONFIG_TIMEOUT,
             )
-            .await?;
+            .await?
+        else {
+            unreachable!("config setter decodes its own reply")
+        };
         Ok(super::transport::redact_options(
             &normalize_config_options(updated.config_options),
             &self.redactor,
@@ -687,14 +791,17 @@ impl Connection {
         session_id: &str,
         model_id: &str,
     ) -> Result<Option<String>, Problem> {
-        let result: Value = self
+        let Reply::Model(model) = self
             .request_with_timeout(
-                "session/set_model",
+                Request::Model,
                 json!({ "sessionId": session_id, "modelId": model_id }),
                 CONFIG_TIMEOUT,
             )
-            .await?;
-        Ok(extract_confirmed_legacy_model(&result).map(|model| safe_label(&self.redactor, &model)))
+            .await?
+        else {
+            unreachable!("model setter decodes its own reply")
+        };
+        Ok(model.map(|model| safe_label(&self.redactor, &model)))
     }
 
     pub async fn set_legacy_mode(
@@ -704,7 +811,7 @@ impl Connection {
     ) -> Result<Option<String>, Problem> {
         let request_id = self
             .send_request(
-                "session/set_mode",
+                Request::Mode,
                 json!({ "sessionId": session_id, "modeId": mode_id }),
             )
             .await?;
@@ -736,8 +843,11 @@ impl Connection {
                         }
                         _ => {}
                     },
-                    WireFrame::Response { id, result } if id == request_id => {
-                        return Ok(extract_confirmed_legacy_mode(&result)
+                    WireFrame::Response {
+                        id,
+                        reply: Reply::Mode(mode),
+                    } if id == request_id => {
+                        return Ok(mode
                             .or(observed_mode)
                             .map(|mode| safe_label(&self.redactor, &mode)));
                     }
@@ -784,12 +894,20 @@ impl Connection {
     ///
     /// Falls back with a `Notice` only when a previously saved `model` or `thought_level`
     /// disappeared from the live list; **aborts with `Problem::ModeMismatch`** if a user-selected
-    /// `mode` is missing or mismatched (never silently downgrades approval level).
+    /// `mode` is missing or mismatched. A reported configuration is never host authority.
     pub async fn apply_config_options(
         &mut self,
         session: &OpenedSession,
         requested: &[ConfigSelection],
     ) -> Result<AppliedConfig, Problem> {
+        if requested.iter().any(|choice| {
+            safe_label(&self.redactor, &choice.id) != choice.id
+                || safe_label(&self.redactor, &choice.value) != choice.value
+        }) {
+            return Err(Problem::Failed(
+                "An ACP configuration selection contained unsafe text.".into(),
+            ));
+        }
         let mut live = session.config_options.clone();
         self.config_updates.clear();
         self.drain_pending_config_updates(&session.session_id, &mut live)
@@ -913,7 +1031,10 @@ impl Connection {
                 continue;
             }
 
-            if current_opt.current_value != selection.value {
+            // A mode report is display data, never a substitute for asking the agent to
+            // apply the person's choice. Its acknowledgement is protocol consistency,
+            // not proof of native sandboxing or authority for an ACP permission reply.
+            if is_mode || current_opt.current_value != selection.value {
                 if session.uses_legacy_models && current_opt.category == ConfigCategory::Model {
                     let confirmed = self
                         .set_legacy_model(&session.session_id, &selection.value)
@@ -970,9 +1091,8 @@ impl Connection {
                 category: Some(current_opt.category),
             });
         }
-        // Drain any mode or config updates already queued on stdout before approving the final
-        // configuration so a late mode change after `session/new` / `session/load` or setter
-        // aborts before `session/prompt` is sent (`C-NO-SILENT-REGRESSION`).
+        // Surface a reported mode change instead of silently ignoring it. This consistency
+        // check does not grant permissions or establish what native tools can do.
         self.drain_pending_config_updates(&session.session_id, &mut live)
             .await?;
         for (id, requested) in modes {
@@ -1079,14 +1199,15 @@ impl Connection {
                 self.agent_name
             )));
         }
-        let _: Value = self
-            .request_with_timeout("logout", json!({}), INITIALIZE_TIMEOUT)
+        self.request_with_timeout(Request::Logout, json!({}), INITIALIZE_TIMEOUT)
             .await?;
         Ok(())
     }
 
     pub async fn start_prompt(&mut self, session_id: &str, text: &str) -> Result<u64, Problem> {
+        self.permission_ids.clear();
         let next_id = self.next_request_id + 1;
+        self.last_prompt_id = Some(next_id);
         self.signals
             .prompt_end_queued
             .store(false, Ordering::SeqCst);
@@ -1095,7 +1216,7 @@ impl Connection {
             .store(next_id, Ordering::SeqCst);
         let result = self
             .send_request(
-                "session/prompt",
+                Request::Prompt,
                 json!({
                     "sessionId": session_id,
                     "prompt": [{ "type": "text", "text": self.redactor.redact_all(text) }],
@@ -1122,7 +1243,30 @@ impl Connection {
                     event,
                 } if sid == session_id => return Ok(PromptFrame::Update(event)),
                 WireFrame::Update { .. } => {}
-                WireFrame::PermissionRequest(req) if req.session_id == session_id => {
+                WireFrame::PermissionRequest(mut req)
+                    if req.session_id == session_id
+                        && req.rpc_id.observed_prompt == prompt_request_id
+                        && self.signals.active_prompt_id.load(Ordering::SeqCst)
+                            == prompt_request_id =>
+                {
+                    if self.permission_ids.len() >= TURN_DISPLAY_EVENTS
+                        || !self.permission_ids.insert(req.rpc_id.wire.clone())
+                    {
+                        return Err(Problem::Failed(
+                            "ACP agent reused or exceeded its permission request identifiers."
+                                .into(),
+                        ));
+                    }
+                    req.rpc_id.grant = Some(Arc::new(PermissionGrant {
+                        connection: self.id,
+                        prompt: prompt_request_id,
+                        options: req
+                            .options
+                            .iter()
+                            .map(|opt| opt.option_id.clone())
+                            .collect(),
+                        spent: AtomicBool::new(false),
+                    }));
                     return Ok(PromptFrame::Permission(req));
                 }
                 WireFrame::PermissionRequest(req) => {
@@ -1131,14 +1275,11 @@ impl Connection {
                 WireFrame::UnknownServerRequest { id, .. } => {
                     self.send_method_not_found(id).await?;
                 }
-                WireFrame::Response { id, result } if id == prompt_request_id => {
-                    let parsed: RawPromptResult = serde_json::from_value(result).map_err(|_| {
-                        Problem::Failed(format!(
-                            "{} returned an invalid ACP session/prompt response.",
-                            self.agent_name
-                        ))
-                    })?;
-                    return Ok(PromptFrame::Finished(parsed.stop_reason));
+                WireFrame::Response {
+                    id,
+                    reply: Reply::Prompt(reason),
+                } if id == prompt_request_id => {
+                    return Ok(PromptFrame::Finished(reason));
                 }
                 WireFrame::Error {
                     id,
@@ -1172,12 +1313,36 @@ impl Connection {
         rpc_id: PermissionId,
         option_id: &str,
     ) -> Result<(), Problem> {
+        let valid = rpc_id.grant.is_some_and(|grant| {
+            grant.connection == self.id
+                && grant.prompt == self.signals.active_prompt_id.load(Ordering::SeqCst)
+                && !self.is_prompt_end_queued()
+                && grant
+                    .options
+                    .iter()
+                    .filter(|id| id.as_str() == option_id)
+                    .count()
+                    == 1
+                && !grant.spent.swap(true, Ordering::SeqCst)
+        });
+        if !valid {
+            return Err(Problem::Failed(
+                "ACP permission choice does not match a live request.".into(),
+            ));
+        }
         self.send_json(&permission_selected_reply(rpc_id.wire, option_id))
             .await
     }
 
     /// Send ACP `session/request_permission` `cancelled` outcome per ACP v1 spec.
     pub async fn send_permission_cancelled(&mut self, rpc_id: PermissionId) -> Result<(), Problem> {
+        if let Some(grant) = rpc_id.grant
+            && (grant.connection != self.id
+                || Some(grant.prompt) != self.last_prompt_id
+                || grant.spent.swap(true, Ordering::SeqCst))
+        {
+            return Ok(());
+        }
         self.send_json(&permission_cancelled_reply(rpc_id.wire))
             .await
     }
@@ -1220,13 +1385,14 @@ impl Connection {
         self.send_json(&method_not_found_reply(id)).await
     }
 
-    async fn request_with_timeout<T: serde::de::DeserializeOwned>(
+    async fn request_with_timeout(
         &mut self,
-        method: &str,
+        request: Request,
         params: Value,
         timeout: Duration,
-    ) -> Result<T, Problem> {
-        let request_id = self.send_request(method, params).await?;
+    ) -> Result<Reply, Problem> {
+        let method = request.method();
+        let request_id = self.send_request(request, params).await?;
         let outcome = tokio::time::timeout(timeout, async {
             loop {
                 match self.next_raw_frame(method).await? {
@@ -1236,14 +1402,7 @@ impl Connection {
                     WireFrame::PermissionRequest(req) => {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
-                    WireFrame::Response { id, result } if id == request_id => {
-                        return serde_json::from_value(result).map_err(|_| {
-                            Problem::Failed(format!(
-                                "{} returned an invalid ACP {method} response.",
-                                self.agent_name
-                            ))
-                        });
-                    }
+                    WireFrame::Response { id, reply } if id == request_id => return Ok(reply),
                     WireFrame::Error {
                         id,
                         code,
@@ -1308,13 +1467,14 @@ impl Connection {
         self.config_updates.push((session_id, event));
     }
 
-    async fn send_request(&mut self, method: &str, params: Value) -> Result<u64, Problem> {
+    async fn send_request(&mut self, request: Request, params: Value) -> Result<u64, Problem> {
         self.next_request_id += 1;
         let id = self.next_request_id;
+        *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
-            "method": method,
+            "method": request.method(),
             "params": params,
         }))
         .await?;
@@ -1322,6 +1482,15 @@ impl Connection {
     }
 
     async fn send_json(&mut self, value: &Value) -> Result<(), Problem> {
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|(owner, image)| !image.is_current(*owner))
+        {
+            return Err(Problem::Failed(
+                "ACP native executable image no longer matches its admitted process.".into(),
+            ));
+        }
         let mut bytes = value.to_string().into_bytes();
         bytes.push(b'\n');
         let agent_name = self.agent_name.clone();
@@ -1416,72 +1585,52 @@ fn classify_rpc_error(
     })
 }
 
-/// Extract a confirmed model ID from a legacy `session/set_model` JSON-RPC result when present.
-fn extract_confirmed_legacy_model(result: &Value) -> Option<String> {
-    if let Some(model) = result
-        .get("currentModelId")
-        .or_else(|| result.get("modelId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(model.to_owned());
-    }
-    if let Some(model) = result
-        .get("models")
-        .and_then(|m| m.get("currentModelId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(model.to_owned());
-    }
-    if let Some(raw_opts) = result.get("configOptions").and_then(Value::as_array) {
-        let parsed: Vec<RawConfigOption> = raw_opts
-            .iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect();
-        let options = normalize_config_options(parsed);
-        if let Some(opt) = options
-            .into_iter()
-            .find(|opt| opt.category == ConfigCategory::Model && !opt.current_value.is_empty())
-        {
-            return Some(opt.current_value);
-        }
-    }
-    None
+/// Legacy setters may report the new selection directly, under a nested legacy field, or
+/// as part of a modern options list. An empty reply does not claim a selection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLegacyReply {
+    current_model_id: Option<String>,
+    model_id: Option<String>,
+    current_mode_id: Option<String>,
+    mode_id: Option<String>,
+    models: Option<RawLegacyModels>,
+    modes: Option<RawLegacyModes>,
+    #[serde(default)]
+    config_options: Vec<RawConfigOption>,
 }
 
-/// Extract a confirmed mode ID from a legacy `session/set_mode` JSON-RPC result when present.
-fn extract_confirmed_legacy_mode(result: &Value) -> Option<String> {
-    if let Some(mode) = result
-        .get("currentModeId")
-        .or_else(|| result.get("modeId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(mode.to_owned());
+impl RawLegacyReply {
+    fn model(self) -> Option<String> {
+        self.current_model_id
+            .or(self.model_id)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.models
+                    .map(|models| models.current_model_id)
+                    .filter(|id| !id.is_empty())
+            })
+            .or_else(|| legacy_option(self.config_options, ConfigCategory::Model))
     }
-    if let Some(mode) = result
-        .get("modes")
-        .and_then(|m| m.get("currentModeId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(mode.to_owned());
+
+    fn mode(self) -> Option<String> {
+        self.current_mode_id
+            .or(self.mode_id)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.modes
+                    .map(|modes| modes.current_mode_id)
+                    .filter(|id| !id.is_empty())
+            })
+            .or_else(|| legacy_option(self.config_options, ConfigCategory::Mode))
     }
-    if let Some(raw_opts) = result.get("configOptions").and_then(Value::as_array) {
-        let parsed: Vec<RawConfigOption> = raw_opts
-            .iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect();
-        let options = normalize_config_options(parsed);
-        if let Some(opt) = options
-            .into_iter()
-            .find(|opt| opt.category == ConfigCategory::Mode && !opt.current_value.is_empty())
-        {
-            return Some(opt.current_value);
-        }
-    }
-    None
+}
+
+fn legacy_option(raw: Vec<RawConfigOption>, category: ConfigCategory) -> Option<String> {
+    normalize_config_options(raw)
+        .into_iter()
+        .find(|option| option.category == category && !option.current_value.is_empty())
+        .map(|option| option.current_value)
 }
 
 impl Drop for Connection {
@@ -1539,14 +1688,12 @@ pub enum PromptFrame {
 async fn stdout_reader_loop(
     stdout: ChildStdout,
     tx: mpsc::Sender<WireFrame>,
-    hide_always_options: bool,
     redactor: StreamRedactor,
     signals: Arc<ReaderSignals>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
-    let mut prose = TextStream::new(redactor.clone(), false);
-    let mut thought = TextStream::new(redactor.clone(), true);
+    let mut text = TextStream::new(redactor.clone());
     loop {
         line.clear();
         let read = match (&mut reader)
@@ -1566,7 +1713,7 @@ async fn stdout_reader_loop(
             }
         };
         if read == 0 {
-            if !prose.finish(&tx).await || !thought.finish(&tx).await {
+            if !text.finish(&tx).await {
                 return;
             }
             signals.prompt_end_queued.store(true, Ordering::SeqCst);
@@ -1592,7 +1739,7 @@ async fn stdout_reader_loop(
             let _ = tx.send(WireFrame::SignedOut).await;
             return;
         }
-        let parsed = match parse_wire_frame(&line, hide_always_options, &redactor) {
+        let parsed = match parse_frame(&line, &redactor, &signals) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(error) => {
@@ -1615,68 +1762,88 @@ async fn stdout_reader_loop(
         match parsed {
             WireFrame::Update {
                 session_id,
-                event: SessionEvent::AgentMessageChunk { text },
+                event: SessionEvent::AgentMessageChunk { text: chunk },
             } => {
-                if !prose.push(&tx, session_id, &text).await {
+                if !text.push(&tx, session_id, TextKind::Message, &chunk).await {
                     return;
                 }
             }
             WireFrame::Update {
                 session_id,
-                event: SessionEvent::AgentThoughtChunk { text },
+                event: SessionEvent::AgentThoughtChunk { text: chunk },
             } => {
-                if !thought.push(&tx, session_id, &text).await {
+                if !text.push(&tx, session_id, TextKind::Thought, &chunk).await {
                     return;
                 }
             }
             frame => {
-                if matches!(frame, WireFrame::Response { .. } | WireFrame::Error { .. })
-                    && (!prose.finish(&tx).await || !thought.finish(&tx).await)
-                {
-                    return;
+                if matches!(frame, WireFrame::Response { .. } | WireFrame::Error { .. }) {
+                    if !text.finish(&tx).await {
+                        return;
+                    }
+                } else {
+                    text.barrier();
                 }
                 if tx.send(frame).await.is_err() {
                     return;
                 }
             }
         }
-        signals.thought_pending.store(
-            prose.redactor.has_pending() || thought.redactor.has_pending(),
-            Ordering::SeqCst,
-        );
+        signals
+            .thought_pending
+            .store(text.redactor.has_pending(), Ordering::SeqCst);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Message,
+    Thought,
 }
 
 struct TextStream {
     redactor: StreamRedactor,
-    session: Option<String>,
-    thought: bool,
+    source: Option<(String, TextKind)>,
 }
 
 impl TextStream {
-    fn new(redactor: StreamRedactor, thought: bool) -> Self {
+    fn new(redactor: StreamRedactor) -> Self {
         Self {
             redactor,
-            session: None,
-            thought,
+            source: None,
         }
     }
 
-    async fn push(&mut self, tx: &mpsc::Sender<WireFrame>, session: String, text: &str) -> bool {
-        if self.session.as_ref() != Some(&session) {
-            if !self.finish(tx).await {
-                return false;
-            }
-            self.session = Some(session);
+    async fn push(
+        &mut self,
+        tx: &mpsc::Sender<WireFrame>,
+        session: String,
+        kind: TextKind,
+        chunk: &str,
+    ) -> bool {
+        if !self
+            .source
+            .as_ref()
+            .is_some_and(|(id, previous)| id == &session && *previous == kind)
+        {
+            self.barrier();
+            self.source = Some((session, kind));
         }
-        let safe = self.redactor.push(text);
+        let safe = self.redactor.push(chunk);
         self.emit(tx, safe).await
+    }
+
+    fn barrier(&mut self) {
+        // An unresolved tail can be the beginning of a credential. Never emit it past an
+        // intervening event or flush it ahead of a later chunk that could complete it.
+        self.redactor.flush();
+        self.source = None;
     }
 
     async fn finish(&mut self, tx: &mpsc::Sender<WireFrame>) -> bool {
         let safe = self.redactor.flush();
         let sent = self.emit(tx, safe).await;
-        self.session = None;
+        self.source = None;
         sent
     }
 
@@ -1684,14 +1851,13 @@ impl TextStream {
         if text.is_empty() {
             return true;
         }
-        let Some(session_id) = &self.session else {
+        let Some((session_id, kind)) = &self.source else {
             return true;
         };
         let text = bound_text(&text, FINAL_ANSWER_BYTES).0;
-        let event = if self.thought {
-            SessionEvent::AgentThoughtChunk { text }
-        } else {
-            SessionEvent::AgentMessageChunk { text }
+        let event = match kind {
+            TextKind::Message => SessionEvent::AgentMessageChunk { text },
+            TextKind::Thought => SessionEvent::AgentThoughtChunk { text },
         };
         tx.send(WireFrame::Update {
             session_id: session_id.clone(),
@@ -1703,64 +1869,87 @@ impl TextStream {
 }
 
 /// Pure edge parser turning one JSON-RPC line into a typed [`WireFrame`] (`T-PARSE-AT-EDGE`).
-pub(crate) fn parse_wire_frame(
+#[cfg(test)]
+fn parse_wire_frame(bytes: &[u8], redactor: &StreamRedactor) -> Result<Option<WireFrame>, String> {
+    parse_frame(bytes, redactor, &ReaderSignals::default())
+}
+
+fn parse_frame(
     bytes: &[u8],
-    hide_always_options: bool,
     redactor: &StreamRedactor,
+    signals: &ReaderSignals,
 ) -> Result<Option<WireFrame>, String> {
-    let incoming: RawIncoming = serde_json::from_slice(bytes).map_err(|error| {
+    let incoming: RawIncoming<'_> = serde_json::from_slice(bytes).map_err(|error| {
         safe_label(
             redactor,
             &format!("ACP agent wrote an invalid JSON-RPC message: {error}."),
         )
     })?;
-    match incoming {
-        RawIncoming::ServerRequest { id, method, params } => {
-            if method == "session/request_permission" {
-                let parsed: RawPermissionParams = serde_json::from_value(params).map_err(|_| {
-                    "ACP agent sent malformed session/request_permission parameters.".to_owned()
-                })?;
-                Ok(Some(WireFrame::PermissionRequest(normalize_permission(
-                    id,
-                    parsed,
-                    hide_always_options,
-                    redactor,
-                ))))
-            } else {
-                #[cfg(not(test))]
-                let _ = method;
-                Ok(Some(WireFrame::UnknownServerRequest {
-                    id,
-                    #[cfg(test)]
-                    method,
-                }))
+    if let Some(method) = incoming.method {
+        return match (incoming.id, method.as_str()) {
+            (Some(id), "session/request_permission") => {
+                let params = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("ACP agent sent malformed session/request_permission parameters.")?;
+                let mut request = normalize_permission(id, params, redactor);
+                request.rpc_id.observed_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+                Ok(Some(WireFrame::PermissionRequest(request)))
             }
-        }
-        RawIncoming::Notification { method, params } => {
-            if method != "session/update" {
-                return Ok(None);
+            (Some(id), _) => Ok(Some(WireFrame::UnknownServerRequest {
+                id,
+                #[cfg(test)]
+                method,
+            })),
+            (None, "session/update") => {
+                let update: RawUpdateNotification = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("ACP agent sent malformed session/update notification.")?;
+                Ok(
+                    normalize_update(update.update, redactor).map(|event| WireFrame::Update {
+                        session_id: update.session_id,
+                        event,
+                    }),
+                )
             }
-            let update: RawUpdateNotification = serde_json::from_value(params)
-                .map_err(|_| "ACP agent sent malformed session/update notification.".to_owned())?;
-            Ok(
-                normalize_update(update.update, redactor).map(|event| WireFrame::Update {
-                    session_id: update.session_id,
-                    event,
-                }),
-            )
+            (None, _) => Ok(None),
+        };
+    }
+    let Some(RpcId::Number(id)) = incoming.id else {
+        return Ok(None);
+    };
+    let Ok(id) = u64::try_from(id) else {
+        return Ok(None);
+    };
+    let request = {
+        let mut pending = signals.request.lock().expect("ACP request lock");
+        pending
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == id)
+            .then(|| pending.take().expect("matching ACP request").1)
+    };
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    match (incoming.result, incoming.error) {
+        (Some(result), None) => request
+            .decode(result)
+            .map(|reply| Some(WireFrame::Response { id, reply })),
+        (None, Some(error)) => {
+            let error: RawRpcError<'_> = serde_json::from_str(error.get())
+                .map_err(|_| "ACP agent sent a malformed JSON-RPC error.")?;
+            Ok(Some(WireFrame::Error {
+                id,
+                code: error.code,
+                message: safe_label(redactor, &error.message),
+                data: error
+                    .data
+                    .map(|raw| safe_label(redactor, raw.get()))
+                    .unwrap_or_default(),
+            }))
         }
-        RawIncoming::Result { id, result } => Ok(Some(WireFrame::Response { id, result })),
-        RawIncoming::Error { id, error } => Ok(Some(WireFrame::Error {
-            id,
-            code: error.code,
-            message: error.message,
-            data: if error.data.is_null() {
-                String::new()
-            } else {
-                error.data.to_string()
-            },
-        })),
-        RawIncoming::Other(_) => Ok(None),
+        _ => Err("ACP agent sent an invalid JSON-RPC response envelope.".into()),
     }
 }
 
@@ -1849,38 +2038,34 @@ struct LoadSessionParams<'a> {
     mcp_servers: &'a [McpServer],
 }
 
+/// Borrow opaque wire fragments only inside this parser. The matching request or event
+/// name selects the typed schema before anything enters the FIFO queue.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum RawIncoming {
-    ServerRequest {
-        id: RpcId,
-        method: String,
-        #[serde(default)]
-        params: Value,
-    },
-    Notification {
-        method: String,
-        #[serde(default)]
-        params: Value,
-    },
-    Result {
-        id: u64,
-        result: Value,
-    },
-    Error {
-        id: u64,
-        error: RawRpcError,
-    },
-    Other(serde::de::IgnoredAny),
+struct RawIncoming<'a> {
+    id: Option<RpcId>,
+    method: Option<String>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present_result")]
+    result: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+}
+
+/// A present JSON null is an intentional legacy setter or logout acknowledgement.
+fn present_result<'de: 'a, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'a RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
-struct RawRpcError {
+struct RawRpcError<'a> {
     code: i64,
     #[serde(default)]
     message: String,
-    #[serde(default)]
-    data: Value,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -2255,7 +2440,7 @@ enum RawContentBlock {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawToolLocation {
-    path: String,
+    path: PathBuf,
     #[serde(default)]
     line: Option<u32>,
 }
@@ -2267,7 +2452,7 @@ enum RawToolContent {
         content: RawContentBlock,
     },
     Diff {
-        path: String,
+        path: PathBuf,
         #[serde(rename = "oldText", default)]
         old_text: Option<String>,
         #[serde(rename = "newText", default)]
@@ -2407,7 +2592,7 @@ fn extract_tool_content(
             } => {
                 let (old_text, new_text, truncated) = bound_diff(old_text, new_text, redactor);
                 diff = Some(ToolDiff {
-                    path: redactor.redact_all(&platform::normalize_external_path(&path)),
+                    path: display_path(redactor, &path),
                     old_text,
                     new_text,
                     truncated,
@@ -2457,6 +2642,12 @@ pub fn bound_text(text: &str, max_bytes: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+/// Keep paths typed through the adapter. They are UI hints, never reopened by the host.
+fn display_path(redactor: &StreamRedactor, path: &Path) -> PathBuf {
+    let safe = safe_label(redactor, &platform::path_text(path));
+    platform::files::path_from_text(&safe).unwrap_or_else(|_| PathBuf::from(safe))
+}
+
 fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
     bound_text(&redactor.redact_all(text), PERMISSION_DETAIL_BYTES).0
 }
@@ -2481,14 +2672,14 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             let locations: Vec<ToolLocation> = locations
                 .into_iter()
                 .map(|loc| ToolLocation {
-                    path: safe_label(redactor, &platform::normalize_external_path(&loc.path)),
+                    path: display_path(redactor, &loc.path),
                     line: loc.line,
                 })
                 .collect();
             let summary = if !title.trim().is_empty() {
                 title.clone()
             } else if let Some(first) = locations.first() {
-                first.path.clone()
+                platform::path_text(&first.path)
             } else {
                 "Tool call".into()
             };
@@ -2518,7 +2709,7 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             let locations = locations.map(|locs| {
                 locs.into_iter()
                     .map(|loc| ToolLocation {
-                        path: safe_label(redactor, &platform::normalize_external_path(&loc.path)),
+                        path: display_path(redactor, &loc.path),
                         line: loc.line,
                     })
                     .collect()
@@ -2628,7 +2819,6 @@ fn format_permission_detail(
 fn normalize_permission(
     rpc_id: RpcId,
     raw: RawPermissionParams,
-    hide_always_options: bool,
     redactor: &StreamRedactor,
 ) -> IncomingPermission {
     let tool = raw.tool_call.unwrap_or(RawPermissionToolCall {
@@ -2647,7 +2837,7 @@ fn normalize_permission(
             .locations
             .iter()
             .map(|loc| {
-                let path = platform::normalize_external_path(&loc.path);
+                let path = platform::path_text(&loc.path);
                 match loc.line {
                     Some(line) => format!("{path}:{line}"),
                     None => path,
@@ -2672,17 +2862,13 @@ fn normalize_permission(
                 "reject_always" => PermissionOptionKind::RejectAlways,
                 _ => return None,
             };
-            if hide_always_options && kind.may_persist_in_agent_settings() {
-                return None;
-            }
-            if redactor.redact_all(&opt.option_id) != opt.option_id {
+            if safe_label(redactor, &opt.option_id) != opt.option_id {
                 return None;
             }
             Some(PermissionOption {
                 option_id: opt.option_id,
                 name: safe_label(redactor, &opt.name),
                 kind,
-                persists_in_agent_settings: kind.may_persist_in_agent_settings(),
             })
         })
         .collect();
@@ -2694,6 +2880,8 @@ fn normalize_permission(
         rpc_id: PermissionId {
             wire: rpc_id,
             label,
+            observed_prompt: 0,
+            grant: None,
         },
         session_id: raw.session_id,
         title: safe_label(redactor, &title),
