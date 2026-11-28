@@ -29,22 +29,16 @@ pub fn logical_below(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
-/// `path` below `root`: the part after it. On Windows a verbatim (`\\?\`) spelling of either
-/// is compared as its plain one, the spelling path text renders.
+/// `path` below `root`: the part after the matching ancestor. Compare opened
+/// directory identities when the spelling differs, without rewriting child names.
 pub(crate) fn relative_below(root: &Path, path: &Path) -> Option<PathBuf> {
     if let Ok(relative) = path.strip_prefix(root) {
         return Some(relative.to_path_buf());
     }
-    #[cfg(windows)]
-    {
-        let plain = |path: &Path| plain(path).unwrap_or_else(|| path.to_path_buf());
-        plain(path)
-            .strip_prefix(plain(root))
-            .ok()
-            .map(Path::to_path_buf)
-    }
-    #[cfg(not(windows))]
-    None
+    let ancestor = path
+        .ancestors()
+        .find(|ancestor| artifactize_foundation::platform::paths::paths_equal(ancestor, root))?;
+    path.strip_prefix(ancestor).ok().map(Path::to_path_buf)
 }
 
 pub(crate) fn parent(path: &Path) -> Option<&Path> {

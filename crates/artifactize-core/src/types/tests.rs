@@ -58,7 +58,9 @@ fn run_comments_are_one_trimmed_line_of_at_most_200_characters() {
 }
 #[test]
 fn identities_validate_json_and_sql_edges() {
-    for value in ["", ".", "..", "a/b", "a\\b", "a b", "a\n"] {
+    for value in [
+        "", ".", "..", "a/b", "a\\b", "a b", "a\n", "NuL", "LPT2.old", "Com1",
+    ] {
         assert!(value.parse::<SessionId>().is_err(), "{value:?}");
         assert!(value.parse::<RunId>().is_err());
         assert!(value.parse::<RequestId>().is_err());

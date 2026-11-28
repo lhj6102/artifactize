@@ -13,7 +13,7 @@ pub(super) fn prepare(
     run_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, BTreeMap<OsString, OsString>), Error> {
     let workspace = platform::canonicalize(workspace)?;
-    if !workspace.is_dir() {
+    if !platform::paths::target_is_dir(&workspace) {
         return Err(io::Error::other("runtime workspace must be a directory").into());
     }
     let output_root = canonical_target(run_dir)?;

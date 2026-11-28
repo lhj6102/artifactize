@@ -261,7 +261,7 @@ pub fn state_schema(state: &Path) -> Result<Option<u32>, String> {
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     regular_files(&state)?;
     let database = state.join(DATABASE);
-    if !database.try_exists().map_err(|e| e.to_string())? {
+    if !crate::platform::paths::target_exists(&database).map_err(|e| e.to_string())? {
         return Ok(None);
     }
     let read = || -> Result<u32, rusqlite::Error> {
@@ -286,7 +286,7 @@ pub fn read_state_id(state: &Path) -> Result<Option<crate::types::StateId>, Stri
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     check_files(&state)?;
     let database = state.join(DATABASE);
-    if !database.try_exists().map_err(|e| e.to_string())? {
+    if !crate::platform::paths::target_exists(&database).map_err(|e| e.to_string())? {
         return Ok(None);
     }
     let read = || -> Result<Option<crate::types::StateId>, Error> {

@@ -123,7 +123,7 @@ impl Place {
     pub async fn checked_workspace(&self, workspace: PathBuf) -> Result<PathBuf, String> {
         let place = self.clone();
         crate::task::blocking(move || {
-            if !workspace.is_dir() {
+            if !crate::platform::paths::target_is_dir(&workspace) {
                 return Err("This worktree no longer exists.".into());
             }
             let path =

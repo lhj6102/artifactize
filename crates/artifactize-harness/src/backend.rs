@@ -99,10 +99,6 @@ impl std::fmt::Display for Provider {
 
 /// Backends that 0.5.0 removed; a declaration naming one fails with its replacements.
 const REMOVED_BACKENDS: [&str; 2] = ["chatgpt", "claude"];
-/// Chat-only Antigravity backend name, statically rejected in `.artf` eval declarations.
-const ANTIGRAVITY_BACKEND: &str = "antigravity";
-/// Static refusal message when an eval declaration or override names `antigravity`.
-const ANTIGRAVITY_EVAL_REFUSAL: &str = "Antigravity is available for Chat only: Google's consumer plans don't cover automated evaluation and the CLI can't be confined to an eval's tools; use the `gemini` API-key backend";
 
 /// What an Agent profile's `backend` names: a built-in [`Provider`], or a custom provider
 /// set up on the machine that runs the eval. The project only declares the name.
@@ -120,25 +116,21 @@ impl Backend {
         Provider::named(&self.0)
     }
 
-    /// A declaration or profile may refer to a machine-local HTTP registration not
-    /// present on the parsing machine. Reject reserved names before that lookup.
+    /// A custom HTTP registration may live on a different machine from the parser.
     pub fn validate_eval(&self) -> Result<(), String> {
-        if self.0 == ANTIGRAVITY_BACKEND {
-            Err(ANTIGRAVITY_EVAL_REFUSAL.to_owned())
-        } else {
-            Ok(())
-        }
+        self.selection().map(|_| ())
     }
 
     pub fn selection(&self) -> Result<Selection, String> {
-        self.validate_eval()?;
         Ok(match self.builtin() {
             Some(Provider::ClaudeAgent) => Selection::ClaudeAgent,
             Some(provider) => Selection::Http(DirectBackend::Builtin {
                 provider: provider.try_into().expect("direct HTTP provider"),
             }),
             None => Selection::Http(DirectBackend::Custom {
-                name: self.0.parse()?,
+                name: self.0.parse().map_err(|error| {
+                    format!("Backend {self} is not an evaluation backend: {error}")
+                })?,
             }),
         })
     }
@@ -159,7 +151,7 @@ impl Backend {
 
     pub fn not_registered(&self) -> String {
         format!(
-            "No provider named {self} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {self}`."
+            "Backend {self} is not an evaluation backend on this machine. No provider named {self} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {self}`."
         )
     }
 

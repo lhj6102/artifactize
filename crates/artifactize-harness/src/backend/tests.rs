@@ -37,7 +37,7 @@ fn reserved_and_removed_names_never_reach_a_provider_lookup() {
         backend
             .validate_eval()
             .unwrap_err()
-            .contains("use the `gemini` API-key backend")
+            .contains("is not an evaluation backend")
     );
     assert!(
         backend

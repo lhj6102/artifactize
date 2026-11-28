@@ -674,7 +674,7 @@ pub async fn open(
             .await?
             .remove(&view.request.run_id);
     }
-    let outside_reason = if query.live && !repo.is_dir() {
+    let outside_reason = if query.live && !crate::platform::paths::target_is_dir(&repo) {
         Some("This review's repository folder no longer exists.".into())
     } else if Box::pin(follows_waiting(state, &view, query.live)).await {
         Some("This review shares the original request's sign-off.".into())
@@ -791,7 +791,10 @@ async fn read_matching(
             Labels::new()
         };
         for (offset, (view, repo)) in batch.into_iter().enumerate() {
-            if (query.live && !*exists.entry(repo.clone()).or_insert_with(|| repo.is_dir()))
+            if (query.live
+                && !*exists
+                    .entry(repo.clone())
+                    .or_insert_with(|| crate::platform::paths::target_is_dir(&repo)))
                 || Box::pin(follows_waiting(state, &view, query.live)).await
             {
                 continue;
@@ -857,5 +860,5 @@ async fn follows_waiting(state: &Path, view: &RequestView, live: bool) -> bool {
     !live
         || store::read_request_repo_by_id(state, source.clone())
             .await
-            .is_ok_and(|repo| repo.is_dir())
+            .is_ok_and(|repo| crate::platform::paths::target_is_dir(&repo))
 }

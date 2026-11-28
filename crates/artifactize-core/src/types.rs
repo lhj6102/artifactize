@@ -36,6 +36,8 @@ fn segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && crate::platform::paths::portable_stem(value.split('.').next().expect("first segment"))
+            .is_ok()
 }
 
 macro_rules! identity {
@@ -182,7 +184,7 @@ identity!(
     )
 );
 
-identity!(RunId, segment);
+identity!(RunId, |value: &str| segment(value) && !value.ends_with('.'));
 identity!(RequestId, segment);
 // Stored mirrors predate typed identities and can be 207 bytes: the unchanged
 // `remote-` prefix plus a maximum-length 200-byte wire identity. Only that

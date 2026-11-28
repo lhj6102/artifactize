@@ -69,7 +69,7 @@ impl Location {
             (None, Some(repo)) => {
                 let repo = platform::canonicalize(repo).map_err(|e| e.to_string())?;
                 let repo = match repo.parent() {
-                    Some(parent) if repo.is_file() => parent.to_owned(),
+                    Some(parent) if platform::paths::target_is_file(&repo) => parent.to_owned(),
                     _ => repo,
                 };
                 platform::is_within(&directory, &repo).then_some(("reviewed repository", repo))

@@ -33,21 +33,19 @@ pub(crate) async fn run(
         .kill_on_drop(true);
     let mut tree =
         super::spawn_tree(&mut command).map_err(|error| LaunchError::Failed(error.to_string()))?;
-    let stdout = tree.child.stdout.take().expect("piped stdout");
-    let stderr = tree.child.stderr.take().expect("piped stderr");
+    let (stdout, stderr) = tree.take_output();
     let execution = async {
-        let (stdout, stderr, status) = tokio::try_join!(
-            capture(stdout, capture_limit),
-            capture(stderr, capture_limit),
-            tree.child.wait()
+        let finish = async {
+            tree.exited().await.map_err(failed)?;
+            // Descendants can inherit the output pipes. Stop them at leader exit, while
+            // its group identity is still reserved, then let capture drain buffered bytes.
+            tree.reap().await.map_err(cleanup_failed)
+        };
+        tokio::try_join!(
+            async { capture(stdout, capture_limit).await.map_err(failed) },
+            async { capture(stderr, capture_limit).await.map_err(failed) },
+            finish,
         )
-        .map_err(|error| LaunchError::Failed(error.to_string()))?;
-        Ok(Finished {
-            status: ProcessOutcome::from_native(status),
-            truncated: stdout.len() > limit || stderr.len() > limit,
-            stdout,
-            stderr,
-        })
     };
     let result = tokio::select! {
         _ = cancellation.cancelled() => Err(LaunchError::Cancelled),
@@ -55,14 +53,26 @@ pub(crate) async fn run(
             result.unwrap_or(Err(LaunchError::TimedOut))
         }
     };
-    let killed = tree.kill();
-    // Expiry/cancellation must reap the direct child before returning, not leave it
-    // to Tokio's best-effort orphan queue when the caller shuts down its runtime.
-    let _ = tree.child.wait().await;
-    killed.map_err(|error| {
-        LaunchError::Failed(format!("Could not stop the command's processes: {error}"))
-    })?;
-    result
+    if result.is_err() {
+        tree.reap().await.map_err(cleanup_failed)?;
+    }
+    let (stdout, stderr, status) = result?;
+    Ok(Finished {
+        status: ProcessOutcome::from_native(status),
+        truncated: stdout.len() > limit || stderr.len() > limit,
+        stdout,
+        stderr,
+    })
+}
+
+fn failed(error: std::io::Error) -> LaunchError {
+    LaunchError::Failed(error.to_string())
+}
+
+fn cleanup_failed(error: std::io::Error) -> LaunchError {
+    LaunchError::Failed(format!(
+        "Could not clean up the command's processes: {error}"
+    ))
 }
 
 async fn capture(reader: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Vec<u8>> {

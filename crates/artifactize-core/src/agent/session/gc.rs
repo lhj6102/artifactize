@@ -103,7 +103,7 @@ pub fn usage(state: &Path) -> Result<Usage, String> {
 fn running(state: &Path) -> Result<BTreeSet<SessionId>, String> {
     crate::store::check_probe_files(state)?;
     let database = state.join(DATABASE);
-    if !database.try_exists().map_err(|e| e.to_string())? {
+    if !crate::platform::paths::target_exists(&database).map_err(|e| e.to_string())? {
         return Ok(BTreeSet::new());
     }
     let read = || -> Result<BTreeSet<SessionId>, rusqlite::Error> {
