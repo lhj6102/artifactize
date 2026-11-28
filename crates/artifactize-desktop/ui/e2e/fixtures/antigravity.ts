@@ -1,6 +1,6 @@
 // A fixture-owned installation of the Antigravity CLI. Initially off PATH: the scenario can
 // install it and change its reported version while the app is open, as on a user's machine.
-import { folderHoldsCommand, nodeProgram, withPathFirst, writeNodeProgram, type Environment } from "../platform.ts";
+import { folderHoldsCommand, nodeProgram, withPathFirst, writeNodeCommand, type Environment } from "../platform.ts";
 import { copyFile, makeDirectory, nativePath, suitePath, writeText, type NativePath } from "../portable.ts";
 import type { Fixture } from "./repo.ts";
 
@@ -19,7 +19,8 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
   const bin = makeDirectory(nativePath(fixture.root, "agy-bin"));
   const staged = makeDirectory(nativePath(fixture.root, "agy-staged"));
   const program = stageProgram(makeDirectory(nativePath(fixture.root, "agy-program")));
-  const command = writeNodeProgram(staged, "agy", program);
+  // The launcher form ACP pins: `exec "$NODE" "$SCRIPT" "$@"`, both named by the fixture.
+  const command = writeNodeCommand(staged, "agy", "DESKTOP_TEST_AGY_PROGRAM");
   const version = nativePath(fixture.root, "agy-version");
   writeText(version, "1.5.0");
   const answer = nativePath(fixture.root, "agy-answer");
@@ -29,6 +30,7 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
     env: {
       ...withPathFirst(env, [bin], (folder) => !folderHoldsCommand(folder, "agy")),
       DESKTOP_TEST_NODE: nodeProgram,
+      DESKTOP_TEST_AGY_PROGRAM: program,
       DESKTOP_TEST_AGY_VERSION: version,
       DESKTOP_TEST_AGY_ANSWER: answer,
       DESKTOP_TEST_AGY_PROMPTS: prompts,
