@@ -48,6 +48,7 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         env: &std::collections::BTreeMap<OsString, OsString>,
         stage: bool,
+        inventory: &Inventory,
     ) -> Result<(Launcher, std::fs::File), Problem> {
         let verified_cwd = platform::open_verified_worktree(worktree).map_err(|error| {
             Problem::Failed(format!(
@@ -58,6 +59,12 @@ impl VerifiedAcpLaunch {
         let identity = repository::identify(worktree);
         let active_spec = catalog::resolve_spec_in(&self.spec.id, self.state(), Some(worktree))
             .map_err(Problem::Failed)?;
+        let redactor = inventory.stream_with(
+            self.spec
+                .known_secrets()
+                .into_iter()
+                .chain(active_spec.known_secrets()),
+        );
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
@@ -66,7 +73,7 @@ impl VerifiedAcpLaunch {
             env,
             stage,
         )
-        .map_err(Problem::Failed)?;
+        .map_err(|message| Problem::Failed(redactor.redact_all(&message)))?;
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -153,7 +160,7 @@ pub fn verify_launch_in(
     let identity = repository::identify(worktree);
     let spec = catalog::resolve_spec_in(agent_id, state, Some(worktree))?;
     let environment = spec.build_env(true);
-    let redactor = Inventory::default().stream_with(spec.known_secrets());
+    let redactor = catalog::inventory(state.path()).stream_with(spec.known_secrets());
     let fingerprint = Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
@@ -232,7 +239,9 @@ impl VerifiedAcpLaunch {
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
         let env = self.spec.build_env(true);
-        let (_, directory) = self.open_and_reverify_before_exec(worktree, &env, false)?;
+        let inventory = catalog::inventory(self.state().path());
+        let (_, directory) =
+            self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         Ok(process.agent == self.spec.id
@@ -261,13 +270,15 @@ impl VerifiedAcpLaunch {
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(Connection, AgentProcess), Problem> {
         let spec = &self.spec;
+        let mut inventory = inventory.clone();
+        inventory.merge(catalog::inventory(self.state().path()));
         let mut environment = spec.build_env(true);
         environment.retain(|key, value| {
             !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
         });
         let redactor = inventory.stream_with(spec.known_secrets());
         let (launcher, directory) = self
-            .open_and_reverify_before_exec(worktree, &environment, true)
+            .open_and_reverify_before_exec(worktree, &environment, true, &inventory)
             .map_err(|problem| match problem {
                 Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                 other => other,
@@ -387,9 +398,10 @@ impl PromptAuthority {
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
+        let inventory = catalog::inventory(self.launch.state().path());
         let (_, directory) = self
             .launch
-            .open_and_reverify_before_exec(&self.worktree, &self.environment, false)
+            .open_and_reverify_before_exec(&self.worktree, &self.environment, false, &inventory)
             .map_err(|problem| match problem {
                 Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                 other => other,
