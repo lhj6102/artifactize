@@ -294,13 +294,13 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
                 && event.kind == DeliveryKind::Text
                 && event.text.contains("Visible first visible second"))
     );
-    assert!(
-        received
-            .iter()
-            .any(|event| event.state == DeliveryState::Complete
-                && event.kind == DeliveryKind::Summary
-                && event.text.contains("Public first public second"))
-    );
+    // This endpoint supplies the public summary as deltas, without a complete summary event.
+    let streamed_summary: String = received
+        .iter()
+        .filter(|event| event.kind == DeliveryKind::Summary && event.state == DeliveryState::Delta)
+        .map(|event| event.text.as_str())
+        .collect();
+    assert!(streamed_summary.contains("Public first public second"));
 }
 
 #[tokio::test(start_paused = true)]

@@ -15,7 +15,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const CRATES: [&str; 4] = [
+const CRATES: [&str; 6] = [
+    "artifactize-foundation",
+    "artifactize-provider",
     "artifactize-tools",
     "artifactize-core",
     "artifactize-mcp",
