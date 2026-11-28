@@ -279,7 +279,18 @@ async fn explicit_cancel_targets_the_run_and_keeps_released_status() {
 #[test]
 fn cli_reports_only_its_own_stack() {
     let project = Project::new();
-    project.declare(&crate::support::artifact("app", "basis = true"));
+    project.declare(
+        r#"
+        tool diagnostic = { human preview = builtin(op = "read", args = ["@{path self}"]) }
+        artf app : files & diagnostic = {
+          path = "content.txt"
+          eval review : human = {
+            title = "Review the fixture"
+            instruction = "Inspect the fixture content."
+          }
+        }
+        "#,
+    );
     let output = project.run(&["--help"]);
     let help = String::from_utf8_lossy(&output.stdout);
     let commands: Vec<_> = help
@@ -313,7 +324,32 @@ fn cli_reports_only_its_own_stack() {
             "CLI-OWN-STACK: {name} fails at command dispatch, not within an undocumented command: {error}"
         );
     }
-    let doctor = project.json("CLI-OWN-STACK", &["doctor", "--json"]);
+    let diagnostics = |args: &[&str], exit_code| {
+        let output = project.run(args);
+        let command = args.join(" ");
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "CLI-OWN-STACK: {command}: {output:?}"
+        );
+        assert!(
+            !output.stdout.is_empty(),
+            "CLI-OWN-STACK: {command} reports diagnostics"
+        );
+        let report = if args.contains(&"--json") {
+            json_output(&output)
+        } else {
+            json!(String::from_utf8_lossy(&output.stdout))
+        };
+        assert_only_verify_diagnostics(&report, &project, &command);
+        assert_only_verify_diagnostics(
+            &json!(String::from_utf8_lossy(&output.stderr)),
+            &project,
+            &command,
+        );
+        report
+    };
+    let doctor = diagnostics(&["doctor", "--json"], 0);
     let mut checks: Vec<_> = doctor["checks"]
         .as_array()
         .unwrap()
@@ -360,7 +396,25 @@ fn cli_reports_only_its_own_stack() {
         sessions["details"], expected_details,
         "CLI-OWN-STACK: the sessions check describes only the Verify review store"
     );
-    assert_only_verify_diagnostics(&doctor, &project);
+
+    let tools = diagnostics(&["tools", "check", "--json"], 0);
+    assert_eq!(
+        tools["scopes"][0]["evalId"], "app/review",
+        "CLI-OWN-STACK: tool diagnostics reach the declared Verify eval"
+    );
+    assert_eq!(
+        tools["checks"][0]["tool"], "diagnostic_preview_app",
+        "CLI-OWN-STACK: tool diagnostics report on the declared Verify tool"
+    );
+    let config = diagnostics(&["config", "check", "--json"], 0);
+    assert_eq!(config["ok"], true);
+    let remote = diagnostics(&["remote", "status", "--json"], 1);
+    assert_eq!(remote["configured"], false);
+
+    // The text reports are separate presentation paths. tools check always emits JSON.
+    diagnostics(&["doctor"], 0);
+    diagnostics(&["config", "check"], 0);
+    diagnostics(&["remote", "status"], 1);
     let bad = project.run(&["config", "check", "--not-a-flag", "--json"]);
     assert_eq!(
         bad.status.code(),
@@ -374,17 +428,17 @@ fn cli_reports_only_its_own_stack() {
     );
 }
 
-fn assert_only_verify_diagnostics(report: &Value, project: &Project) {
+fn assert_only_verify_diagnostics(report: &Value, project: &Project, command: &str) {
     match report {
         Value::Object(fields) => {
             for (name, value) in fields {
-                assert_only_verify_diagnostics(&json!(name), project);
-                assert_only_verify_diagnostics(value, project);
+                assert_only_verify_diagnostics(&json!(name), project, command);
+                assert_only_verify_diagnostics(value, project, command);
             }
         }
         Value::Array(values) => values
             .iter()
-            .for_each(|value| assert_only_verify_diagnostics(value, project)),
+            .for_each(|value| assert_only_verify_diagnostics(value, project, command)),
         Value::String(text) => {
             // ChatGPT is Verify's Codex login, not the Chat stack.
             let root = project.repo.parent().unwrap();
@@ -392,14 +446,19 @@ fn assert_only_verify_diagnostics(report: &Value, project: &Project) {
                 .replace(&artifactize_core::platform::path_text(root), "")
                 .to_ascii_lowercase()
                 .replace("chatgpt", "");
-            let names_other_stack = text
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
-                .any(|word| matches!(word, "chat" | "acp"))
-                || text.starts_with("chatsession")
-                || text.starts_with("acpsession");
+            let names_other_stack =
+                text.split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .any(|word| {
+                        word == "chat"
+                            || word.starts_with("acp")
+                            || ["chatagent", "chatdaemon", "chatsession", "chatstore"]
+                                .iter()
+                                .any(|prefix| word.starts_with(prefix))
+                    })
+                    || text.contains("agent client protocol");
             assert!(
                 !names_other_stack,
-                "CLI-OWN-STACK: diagnostics must not report on Chat or ACP: {text}"
+                "CLI-OWN-STACK: {command} must not report on Chat or ACP: {text}"
             );
         }
         _ => {}

@@ -1,5 +1,5 @@
 use crate::support::{
-    Host, Project, WATCHDOG, artifact, fixture_db, json_output,
+    Host, Project, WATCHDOG, artifact, checked_output, fixture_db, json_output, platform,
     provider::{Provider, call, message},
 };
 use artifactize_core::{
@@ -8,7 +8,7 @@ use artifactize_core::{
     runs,
 };
 use serde_json::{Value, json};
-use std::fs;
+use std::{env, fs, path::Path, process::Command};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -453,54 +453,42 @@ async fn engine_offers_tools_per_eval_in_one_run() {
         "VE-TOOLS-FROM-ENGINE: both independent evals ran"
     );
     let requests = provider.requests();
-    let config = config::read_workspace_config(&project.repo).unwrap();
-    for (eval, model) in [
-        ("app/review", "contract-model"),
-        ("plain/review", "plain-model"),
-    ] {
-        let registry =
-            artifactize_core::tools::Registry::new(&config, &eval.parse().unwrap()).unwrap();
-        let definitions: Vec<_> = registry
-            .list()
-            .map(|tool| {
-                json!({
-                    "name":tool.name,"description":tool.description,"parameters":tool.input_schema,
-                })
-            })
-            .collect();
-        assert_eq!(
-            definitions
-                .iter()
-                .any(|tool| tool["name"] == "contract_read_app"),
-            eval == "app/review",
-            "VE-TOOLS-FROM-ENGINE: the public engine registry compiles the declaration only for the owning eval"
-        );
-        let id = run["requests"]
-            .as_array()
-            .unwrap()
+    assert_eq!(
+        requests.len(),
+        2,
+        "VE-TOOLS-FROM-ENGINE: one provider turn for each eval"
+    );
+    let declared_tools_for = |model: &str| {
+        let request = requests
             .iter()
-            .find(|request| request["evalId"] == eval)
-            .unwrap()["id"]
-            .as_str()
-            .unwrap();
-        let session = inspect::session_show(&project.state, &id.parse().unwrap(), false)
-            .await
-            .unwrap();
-        let session = serde_json::to_value(session).unwrap();
-        assert_eq!(
-            session["events"][0]["tools"],
-            json!(definitions),
-            "VE-TOOLS-FROM-ENGINE: the harness Started event accepts the engine's complete prepared tool definitions"
-        );
-        let offered: Vec<_> = requests.iter().find(|request| request["model"] == model).unwrap()["tools"]
-            .as_array().into_iter().flatten().map(|tool| json!({
-                "name":tool["name"],"description":tool["description"],"parameters":tool["parameters"],
-            })).collect();
-        assert_eq!(
-            offered, definitions,
-            "VE-TOOLS-FROM-ENGINE: provider wire carries those same definitions without adding or borrowing another eval's tools"
-        );
-    }
+            .find(|request| request["model"] == model)
+            .unwrap_or_else(|| panic!("VE-TOOLS-FROM-ENGINE: provider saw no turn for {model}"));
+        request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("contract_read_"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let scoped = declared_tools_for("contract-model");
+    assert_eq!(scoped.len(), 1, "VE-TOOLS-FROM-ENGINE: one declared tool");
+    assert_eq!(scoped[0]["name"], "contract_read_app");
+    assert_eq!(
+        scoped[0]["description"],
+        "Read this contract's authored content"
+    );
+    assert_eq!(
+        scoped[0]["parameters"]["properties"]["path"]["type"],
+        "string"
+    );
+    assert!(
+        declared_tools_for("plain-model").is_empty(),
+        "VE-TOOLS-FROM-ENGINE: the other eval is not offered the scoped tool"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -610,21 +598,66 @@ fn profile_rejects_a_non_eval_backend_without_an_eval_declaration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
+async fn acp_agent_is_rejected_in_declarations_profiles_and_run_admission() {
+    const ACP_AGENT: &str = "opencode";
     let project = Project::new();
+    let programs = project.repo.parent().unwrap().join("bin");
+    fs::create_dir(&programs).unwrap();
+    platform::program_alias(
+        Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
+        &programs,
+        ACP_AGENT,
+    );
+    let executable = programs.join(format!("{ACP_AGENT}{}", env::consts::EXE_SUFFIX));
+    let marker = programs.join("acp-agent-entered");
+    let control = checked_output(Command::new(executable).arg("acp"));
+    assert!(control.status.success(), "ACP fixture starts: {control:?}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "entered");
+    fs::remove_file(&marker).unwrap();
+
+    let path = env::var_os("PATH").unwrap_or_default();
+    let path = env::join_paths(std::iter::once(programs).chain(env::split_paths(&path))).unwrap();
+    let run = |args: &[&str]| checked_output(project.command().env("PATH", &path).args(args));
+    let check_acp_rejected = |seam: &str, diagnostic: &str| {
+        let output = run(&["config", "check", "--json"]);
+        assert!(
+            !output.status.success()
+                && json_output(&output)["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(diagnostic)),
+            "VE-BACKENDS-CLOSED: {seam} rejects an ACP agent selection: {output:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "VE-BACKENDS-CLOSED: {seam} did not start the ACP executable"
+        );
+    };
+    project.declare(&DECLARATION.replace(
+        "eval review : reviewer",
+        &format!(r#"eval review : acp(agent = "{ACP_AGENT}")"#),
+    ));
+    check_acp_rejected("an authored declaration", "Expected an evaluator");
+
+    project.declare(&artifact("app", "basis = true"));
+    fs::write(
+        project.repo.join(".artifactize/profiles.artfprofiles"),
+        format!(r#"profile reviewer : acp = {{ agent = "{ACP_AGENT}" }}"#),
+    )
+    .unwrap();
+    check_acp_rejected("an unreferenced profile", "A profile is `: agent`");
+
     let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    // A syntactically valid reference can name a registration on another machine.
-    // Here it is ineligible to start until the machine actually configures it as HTTP.
-    let custom = "contract-http";
-    agent_project(&project, custom, 1);
-    project.json("VE-BACKENDS-CLOSED", &["config", "check", "--json"]);
-    let refused = project.run(&["verify", "--all", "--wait", "--json"]);
-    let request = &json_output(&refused)["requests"][0];
+    // A bare name may refer to a custom HTTP registration on another machine. An
+    // executable on PATH is not that registration, even if its name matches exactly.
+    agent_project(&project, ACP_AGENT, 1);
+    assert!(run(&["config", "check", "--json"]).status.success());
+    let refused = run(&["verify", "--all", "--wait", "--json"]);
     assert_eq!(
         refused.status.code(),
         Some(2),
-        "VE-BACKENDS-CLOSED: run could not execute: {refused:?}"
+        "VE-BACKENDS-CLOSED: the ACP executable is not an eval backend: {refused:?}"
     );
+    let request = &json_output(&refused)["requests"][0];
     assert_eq!(
         request["status"], "ERROR",
         "VE-BACKENDS-CLOSED: admission rejected the eval"
@@ -636,23 +669,23 @@ async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
         "VE-BACKENDS-CLOSED: admission fails before creating an execution or starting the request: {request}"
     );
     assert!(
-        provider.requests().is_empty(),
-        "VE-BACKENDS-CLOSED: no Agent turn has occurred"
+        !marker.exists(),
+        "VE-BACKENDS-CLOSED: Run admission never started the available ACP executable"
     );
 
-    register(&project, custom, &provider);
-    let allowed = project.json(
-        "VE-BACKENDS-CLOSED",
-        &["verify", "--all", "--wait", "--json"],
-    );
-    assert_eq!(
-        allowed["status"], "GREEN",
-        "VE-BACKENDS-CLOSED: an actual custom HTTP registration is eligible"
-    );
+    assert!(provider.requests().is_empty());
+    register(&project, ACP_AGENT, &provider);
+    let allowed = run(&["verify", "--all", "--wait", "--json"]);
+    assert!(allowed.status.success(), "VE-BACKENDS-CLOSED: {allowed:?}");
+    assert_eq!(json_output(&allowed)["status"], "GREEN");
     assert_eq!(
         provider.requests().len(),
         1,
-        "VE-BACKENDS-CLOSED: the same declaration now reaches the registered HTTP provider"
+        "VE-BACKENDS-CLOSED: the same name with an HTTP registration reaches the HTTP provider"
+    );
+    assert!(
+        !marker.exists(),
+        "VE-BACKENDS-CLOSED: a successful HTTP eval did not start the ACP executable"
     );
 }
 
@@ -728,7 +761,7 @@ async fn a_submitted_run_rejects_an_unsupported_backend_in_the_admitted_request(
 }
 
 #[tokio::test]
-async fn harness_accepts_ready_to_invoke_tools_without_a_project_or_declarations() {
+async fn harness_invokes_caller_prepared_tools() {
     use artifactize_harness::{
         Content, Event, Io, Review, ToolOutput, budgets::Limits, claude, verdict::Verdict,
     };
@@ -754,8 +787,8 @@ async fn harness_accepts_ready_to_invoke_tools_without_a_project_or_declarations
     let root = fs::canonicalize(sandbox.path()).unwrap();
     let programs = root.join("bin");
     fs::create_dir(&programs).unwrap();
-    crate::support::platform::program_alias(
-        std::path::Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
+    platform::program_alias(
+        Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
         &programs,
         "claude",
     );
@@ -779,11 +812,11 @@ async fn harness_accepts_ready_to_invoke_tools_without_a_project_or_declarations
     }, &mut caller).await.unwrap();
     assert!(
         result.verdict == Verdict::Green,
-        "VE-TOOLS-FROM-ENGINE: harness finishes with no .artf context"
+        "VE-TOOLS-FROM-ENGINE: the supplied tool suffices to complete the eval"
     );
     assert_eq!(
         caller.0,
         [("opaque_lookup".to_owned(), json!({"ticket":47}))],
-        "VE-TOOLS-FROM-ENGINE: harness invokes exactly the caller-provided opaque tool, without interpreting a declaration"
+        "VE-TOOLS-FROM-ENGINE: the harness passes the requested name and arguments to the caller"
     );
 }

@@ -1,4 +1,5 @@
 //! Tiny cross-platform runtime eval; the test controls its continuation with files.
+mod acp_agent;
 mod native_agent;
 use std::{
     env, fs,
@@ -9,6 +10,11 @@ use std::{
 };
 
 fn main() -> ExitCode {
+    let executable = env::current_exe().expect("fixture executable path");
+    if executable.file_stem().and_then(|name| name.to_str()) == Some("opencode") {
+        acp_agent::run(&executable);
+        return ExitCode::SUCCESS;
+    }
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {
         "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" => {
