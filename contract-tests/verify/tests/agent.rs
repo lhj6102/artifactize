@@ -763,7 +763,6 @@ fn cli_native_eval_invokes_its_declared_tool() {
         project
             .command()
             .env("PATH", programs)
-            .env_remove("VERIFY_FIXTURE_SUPPLIED_TOOL")
             .args(["verify", "--all", "--wait", "--json"]),
     );
     assert!(
