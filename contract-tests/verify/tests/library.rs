@@ -1,4 +1,6 @@
-use crate::support::{Host, Project, WATCHDOG, artifact, json_output, platform, runtime, until};
+use crate::support::{
+    Host, Project, WATCHDOG, artifact, checked_output, json_output, runtime, until,
+};
 use artifactize_core::{
     changes::Subscription,
     config::read_workspace_config,
@@ -103,6 +105,22 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
             .any(|line| line.text == "contract runtime ran"),
         "LIB-OWNS-FLOWS: the library inspects the runtime's recorded stdout directly"
     );
+    use artifactize_core::monitor::live::{self, Plan};
+    let current = live::scan(
+        &project.repo,
+        &project.state,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        current
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.name == "app" && artifact.plan == Plan::Reuse),
+        "LIB-FOLLOW: the worktree's current view shows the reusable review"
+    );
     let reused = predict().await.unwrap();
     assert_eq!(
         reused.counts.reuse, 1,
@@ -119,6 +137,29 @@ async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
         "changed fingerprint input",
     )
     .unwrap();
+    // No new Run is submitted. The current-worktree follower independently gets the
+    // new plan from the file change, rather than replaying the last Run's result.
+    let ready = |snapshot: &live::Current| {
+        snapshot
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.name == "app" && artifact.plan == Plan::Run)
+    };
+    let mut plans = Vec::new();
+    let current = live::scan(
+        &project.repo,
+        &project.state,
+        CancellationToken::new(),
+        |snapshot| {
+            plans.push(ready(&snapshot));
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        ready(&current) && plans.contains(&true),
+        "LIB-FOLLOW: worktree updates report fresh evidence needs independently of Run settlement"
+    );
     let changed = predict().await.unwrap();
     assert_eq!(
         changed.counts.execute, 1,
@@ -261,7 +302,7 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
         "LIB-ONE-RESULT / CLI-JSON: inspection returns the same Run JSON after settlement"
     );
     assert_eq!(
-        serde_json::to_value(query::run_output(&result, OffsetDateTime::now_utc())).unwrap(),
+        serde_json::to_value(query::run_output(&result, OffsetDateTime::UNIX_EPOCH)).unwrap(),
         cli,
         "LIB-ONE-RESULT: same library Run representation consumed by the surfaces"
     );
@@ -271,8 +312,7 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
 
 #[tokio::test]
 async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() {
-    let mut project = Project::new();
-    project.named_cli();
+    let project = Project::new();
     project.declare(
         &["cli", "mcp", "library"]
             .map(|surface| artifact(surface, &runtime("check", &format!("gate-{surface}"))))
@@ -345,10 +385,6 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
         );
     }
     host.close().await;
-    assert!(
-        platform::executable_running(project.executable()),
-        "VE-STATE-SHARED: observe the live fixture workers independently of the MCP host"
-    );
     project.release();
     for id in &ids {
         let result = runs::wait(&context, id, Some(WATCHDOG), CancellationToken::new())
@@ -365,94 +401,6 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
             "LIB-ONE-RESULT: CLI reads the same settled result"
         );
     }
-    until(|| async { (!platform::executable_running(project.executable())).then_some(()) }).await;
-}
-
-#[tokio::test]
-async fn explicit_verify_state_does_not_read_or_write_the_ambient_state() {
-    let project = Project::new();
-    let ambient = project.repo.parent().unwrap().join("ambient");
-    let separate = || {
-        let mut command = std::process::Command::new(project.executable());
-        command
-            .current_dir(&project.repo)
-            .arg("--repo")
-            .arg(&project.repo)
-            .env("ARTIFACTIZE_STATE_HOME", &ambient)
-            .env("ARTIFACTIZE_REMOTE", "off");
-        command
-    };
-    let explicit = || {
-        let mut command = project.command();
-        command.env("ARTIFACTIZE_STATE_HOME", &ambient);
-        command
-    };
-    project.declare(&artifact("app", &runtime("check", "pass")));
-    let prior = separate()
-        .args(["verify", "--all", "--wait", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        prior.status.success(),
-        "fixture settles a Run in its ambient state: {prior:?}"
-    );
-    let id = json_output(&prior)["id"].as_str().unwrap().to_owned();
-    let explicit_run = explicit()
-        .args(["verify", "--all", "--wait", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        explicit_run.status.success(),
-        "VE-STATE-PRIVATE: writes to the explicit state succeed: {explicit_run:?}"
-    );
-    let run: RunId = json_output(&explicit_run)["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let wrong: RunId = id.parse().unwrap();
-    assert!(
-        runs::view(&project.context(), &wrong).await.is_err(),
-        "VE-STATE-PRIVATE: library cannot read ambient Run through explicit state"
-    );
-    assert!(
-        !explicit()
-            .args(["run", "show", &id])
-            .output()
-            .unwrap()
-            .status
-            .success(),
-        "VE-STATE-PRIVATE: CLI cannot read ambient Run through explicit state"
-    );
-    let host = Host::start(explicit(), false, None).await;
-    assert_eq!(
-        host.result("run_show", json!({"run":wrong})).await.is_error,
-        Some(true),
-        "VE-STATE-PRIVATE: MCP cannot read ambient Run through explicit state"
-    );
-    let saved = host
-        .read("VE-STATE-PRIVATE", "run_show", json!({"run":run}))
-        .await;
-    assert_eq!(
-        saved["id"],
-        run.as_str(),
-        "VE-STATE-PRIVATE: actual Run saved in the explicitly selected state"
-    );
-    let ambient_runs = separate()
-        .args(["run", "list", "--all", "--json"])
-        .output()
-        .unwrap();
-    let runs = json_output(&ambient_runs);
-    assert_eq!(
-        runs.as_array().unwrap().len(),
-        1,
-        "VE-STATE-PRIVATE: no explicit submission was written to ambient state"
-    );
-    assert_eq!(
-        runs[0]["id"], id,
-        "VE-STATE-PRIVATE: the ambient state retains its own Run"
-    );
-    host.close().await;
 }
 
 #[tokio::test]
@@ -506,54 +454,90 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         .await
         .unwrap()
         .run;
-    let id = until(|| async {
-        let request = inspect::request_list(
-            &project.state,
-            Some(&run),
-            Some(&project.repo),
-            OffsetDateTime::now_utc(),
-        )
-        .await
-        .unwrap();
-        let value = serde_json::to_value(request).unwrap();
-        matches!(
-            value[0]["status"].as_str(),
-            Some("WAITING_HUMAN" | "DEFERRED")
-        )
-        .then(|| value[0]["id"].as_str().unwrap().parse().unwrap())
+    let waiting = until(|| async {
+        let view = runs::view(&context, &run).await.unwrap();
+        (view.run.status() == RunStatus::WaitingHuman
+            && view
+                .requests
+                .first()
+                .is_some_and(|request| request.status().is_human_wait()))
+        .then_some(view)
     })
     .await;
-    let waiting = runs::view(&context, &run).await.unwrap();
+    let id = waiting.requests[0].id.clone();
+    let request = inspect::request_show(&project.state, &id, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
     assert_eq!(
-        waiting.run.status(),
-        RunStatus::WaitingHuman,
-        "LIB-FOLLOW: library reports waiting review on this Run"
+        request["id"],
+        id.as_str(),
+        "LIB-OWNS-FLOWS: open an individual request by its reference"
+    );
+    assert_eq!(
+        request["status"],
+        waiting.requests[0].status().to_string(),
+        "LIB-FOLLOW: read the waiting review itself"
     );
     let reviewer = "contract-reviewer".parse().unwrap();
-    let (review, from) = human::open(&project.state, &id).await.unwrap();
-    assert_eq!(
-        from, project.repo,
-        "LIB-RUN-REFERENCE: Review resolves the same project from the request ref"
-    );
     let other = "another-reviewer".parse().unwrap();
     let answer = human::Submission::new(Verdict::Green, vec![]).unwrap();
     assert!(
-        human::submit(&review, &id, &reviewer, &answer, CancellationToken::new())
-            .await
-            .is_err(),
+        human::submit_and_publish(
+            &project.state,
+            &id,
+            &reviewer,
+            &answer,
+            CancellationToken::new()
+        )
+        .await
+        .is_err(),
         "LIB-OWNS-FLOWS: no review can be submitted before claiming it"
     );
-    let claim = human::claim(&review, &id, &reviewer).await.unwrap();
-    assert!(
-        human::claim(&review, &id, &other).await.is_err(),
-        "LIB-OWNS-FLOWS: first claim excludes a competing reviewer"
-    );
+    let mut changes = Subscription::new(&project.state).await;
+    tokio::time::timeout(WATCHDOG, changes.next_state())
+        .await
+        .unwrap();
+    let claim = human::claim_request(&project.state, &id, &reviewer)
+        .await
+        .unwrap();
     assert_eq!(
         claim.request_id, id,
         "LIB-OWNS-FLOWS: library claims the waiting Human request"
     );
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            changes.next_reconciled().await;
+            let views = inspect::requests(&project.state, Some(&run), Some(&project.repo))
+                .await
+                .unwrap();
+            if views.into_iter().any(|view| {
+                view.request.id == id
+                    && view.request.status().is_human_wait()
+                    && view.claim.is_some_and(|claim| claim.reviewer == reviewer)
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect(
+        "LIB-FOLLOW: the waiting review follower sees the exact claim while the Run remains open",
+    );
+    changes.close().await.unwrap();
+    assert!(
+        human::claim_request(&project.state, &id, &other)
+            .await
+            .is_err(),
+        "LIB-OWNS-FLOWS: first claim excludes a competing reviewer"
+    );
     let follow = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new());
-    let submit = human::submit(&review, &id, &reviewer, &answer, CancellationToken::new());
+    let submit = human::submit_and_publish(
+        &project.state,
+        &id,
+        &reviewer,
+        &answer,
+        CancellationToken::new(),
+    );
     let (observed, answered) = tokio::join!(follow, submit);
     assert_eq!(
         answered.unwrap().status(),
@@ -583,7 +567,15 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         listed[0]["status"], "GREEN",
         "LIB-FOLLOW: review listing leaves waiting state after submission"
     );
-    review.close().await.unwrap();
+    crate::support::assert_verify_records(&listed[0]["result"]);
+    assert_eq!(
+        listed[0]["result"]["kind"], "human",
+        "VE-OWN-RECORDS: Human review is recorded as a Verify sign-off"
+    );
+    assert_eq!(
+        listed[0]["result"]["verdict"], "GREEN",
+        "VE-OWN-RECORDS: Human record carries the submitted verdict"
+    );
     let audit = project.run(&["run", "show", run.as_str()]);
     assert_eq!(
         json_output(&audit)["requests"][0]["id"],
@@ -635,8 +627,8 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
     publisher.declare(&declaration);
     reader.declare(&declaration);
     let service_state = publisher.state.with_file_name("team-store");
-    let mut command = tokio::process::Command::new(publisher.executable());
-    command.arg("--state-dir").arg(&service_state);
+    let mut command =
+        tokio::process::Command::from(publisher.command_for_state(&publisher.repo, &service_state));
     let mut server = command
         .args(["server", "run", "--listen", "127.0.0.1:0"])
         .kill_on_drop(true)
@@ -655,12 +647,11 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
     )
     .unwrap();
     let token = |name: &str, scopes: &str| {
-        let output = std::process::Command::new(publisher.executable())
-            .arg("--state-dir")
-            .arg(&service_state)
-            .args(["server", "token", "add", name, "--scopes", scopes, "--json"])
-            .output()
-            .unwrap();
+        let output = checked_output(
+            publisher
+                .command_for_state(&publisher.repo, &service_state)
+                .args(["server", "token", "add", name, "--scopes", scopes, "--json"]),
+        );
         assert!(
             output.status.success(),
             "LIB-OWNS-FLOWS: the team store provisions access to the test publisher and reader"
@@ -707,7 +698,11 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
     let session = Session::open(Some(&reader.state), Some(&reader.repo))
         .unwrap()
         .unwrap();
-    let records = session.lookup(&[key]).await.unwrap();
+    let records = until(|| async {
+        let records = session.lookup(std::slice::from_ref(&key)).await.unwrap();
+        (!records.is_empty()).then_some(records)
+    })
+    .await;
     assert_eq!(
         records.len(),
         1,

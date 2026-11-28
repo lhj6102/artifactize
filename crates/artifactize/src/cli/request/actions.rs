@@ -1,4 +1,4 @@
-//! Perform Human review actions and finish their SQLite writes before returning.
+//! Invoke Human review actions and render the library results.
 
 use std::{
     io::{self, Write},
@@ -22,10 +22,7 @@ pub(super) async fn claim(
     reviewer: Option<ReviewerId>,
 ) -> Result<(), String> {
     let reviewer = reviewer.map_or_else(human::default_reviewer, Ok)?;
-    let (receipts, _) = human::open(state, &id).await?;
-    let result = human::claim(&receipts, &id, &reviewer).await;
-    let closed = receipts.close().await;
-    print_json(&result.and_then(|claim| closed.map(|()| claim))?)
+    print_json(&human::claim_request(state, &id, &reviewer).await?)
 }
 
 pub(super) async fn unclaim(
@@ -34,10 +31,7 @@ pub(super) async fn unclaim(
     reviewer: Option<ReviewerId>,
 ) -> Result<(), String> {
     let reviewer = reviewer.map_or_else(human::default_reviewer, Ok)?;
-    let (receipts, _) = human::open(state, &id).await?;
-    let result = human::unclaim(&receipts, &id, &reviewer).await;
-    let closed = receipts.close().await;
-    print_json(&result.and_then(|claim| closed.map(|()| claim))?)
+    print_json(&human::unclaim_request(state, &id, &reviewer).await?)
 }
 
 pub(super) async fn tool(
@@ -48,24 +42,10 @@ pub(super) async fn tool(
     json: bool,
 ) -> Result<u8, String> {
     let reviewer = reviewer.map_or_else(human::default_reviewer, Ok)?;
-    let (receipts, _) = human::open(state, &id).await?;
-    let result = async {
-        let (cancellation, listener) = cancellation_listener()?;
-        let result = human::run_human_tool(
-            &receipts,
-            &id,
-            &reviewer,
-            &tool,
-            cancellation,
-            artifactize_core::review::log::Run::unwatched(),
-        )
-        .await;
-        listener.abort();
-        result
-    }
-    .await;
-    let closed = receipts.close().await;
-    let result = result.and_then(|result| closed.map(|()| result))?;
+    let (cancellation, listener) = cancellation_listener()?;
+    let result = human::run_request_tool(state, &id, &reviewer, &tool, cancellation).await;
+    listener.abort();
+    let result = result?;
     if json {
         print_json(&result)?;
     } else {

@@ -30,37 +30,4 @@ use unix as os;
 #[cfg(windows)]
 use windows as os;
 
-pub(crate) use os::{open_desktop, spawn_tree};
-
-/// Resolves when the terminal interrupts this process: Ctrl+C, as Unix and Windows deliver it;
-/// on Windows, its console closing; on Unix, its terminal hanging up (`SIGHUP`) or a request to
-/// terminate (`SIGTERM`).
-pub(crate) async fn interrupted() {
-    #[cfg(windows)]
-    {
-        let close = async {
-            match tokio::signal::windows::ctrl_close() {
-                Ok(mut close) => {
-                    close.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            () = interrupt() => {}
-            () = close => {}
-        }
-    }
-    #[cfg(not(windows))]
-    tokio::select! {
-        () = interrupt() => {}
-        () = os::hung_up() => {}
-    }
-}
-
-async fn interrupt() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // Without a handler there is no interrupt to wait for.
-        std::future::pending::<()>().await;
-    }
-}
+pub(crate) use os::{open_desktop, spawn_tree, stop_requested};

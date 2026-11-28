@@ -453,18 +453,16 @@ impl<'a> Registry<'a> {
                 }
             };
             // The desktop's opener takes the file; what it prints is not the tool's.
-            return tokio::select! {
-                _ = cancellation.cancelled() => {
+            return match artifactize_tools::opener::open_cancellable(&target, &cancellation).await {
+                Ok(()) => {
+                    run.end(End::Launched);
+                    ToolResult::success(Content::Launch { launched: true })
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                     run.end(End::Cancelled);
                     ToolResult::error("Human tool call was cancelled.")
                 }
-                result = crate::platform::program::open_desktop(std::ffi::OsStr::new(&target)) => match result {
-                    Ok(()) => {
-                        run.end(End::Launched);
-                        ToolResult::success(Content::Launch { launched: true })
-                    }
-                    Err(error) => failed(run, error.to_string()),
-                }
+                Err(error) => failed(run, error.to_string()),
             };
         }
         // A Human tool runs as the reviewer, with the reviewer's environment, as output

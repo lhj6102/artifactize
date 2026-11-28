@@ -158,6 +158,14 @@ pub fn tools(binary: &str) -> Command {
     Command::new(binary)
 }
 
+/// Only Unix delivers terminal hangups as signals; the test owns this launched process.
+#[cfg(unix)]
+pub fn hang_up(child: u32) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    let child = Pid::from_raw(i32::try_from(child).unwrap()).unwrap();
+    Ok(kill_process(child, Signal::HUP)?)
+}
+
 pub fn succeeded(status: &std::process::ExitStatus) -> bool {
     status.success()
 }

@@ -554,6 +554,22 @@ pub(crate) fn artifactize_executable() -> Result<std::path::PathBuf, String> {
     platform::program::resolve_near_current("artifactize".as_ref()).map_err(|e| e.to_string())
 }
 
+/// The supervisor and executor append diagnostics to the same Run-local file.
+fn worker_stderr(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.join("worker.stderr")
+}
+
+pub(crate) fn run_worker_diagnostics(state: &std::path::Path, id: &crate::types::RunId) -> String {
+    use std::io::Read;
+    // Operational diagnostics stay bounded independently of authored command output.
+    const DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    if let Ok(log) = platform::open_regular(&worker_stderr(&state.join("runs").join(id.as_str()))) {
+        let _ = log.take(DIAGNOSTIC_BYTES).read_to_end(&mut bytes);
+    }
+    platform::output_lines(&bytes)
+}
+
 /// The internal supervisor and executor have no inherited requester stdio/lifetime.
 #[derive(Clone, Copy)]
 pub(crate) enum RunEntry {
@@ -579,7 +595,7 @@ pub(crate) fn spawn_run(
     }
     let directory = state.join("runs").join(id.as_str());
     let stderr = options
-        .open(directory.join("worker.stderr"))
+        .open(worker_stderr(&directory))
         .map_err(Error::Spawn)?;
     let program = platform::program::resolve(program, repo).map_err(Error::Spawn)?;
     let args = [

@@ -13,10 +13,15 @@ async fn scoped_cli_open_records_exactly_one_absolute_target() {
     .unwrap();
     let mut targets = Vec::new();
     // Both platforms execute the real CLI resolution; the native handoff alone is replaced.
-    execute_in(cli.command, &root, async |target| {
-        targets.push(PathBuf::from(target));
-        Ok(())
-    })
+    execute_in(
+        cli.command,
+        &root,
+        &CancellationToken::new(),
+        async |target, _| {
+            targets.push(PathBuf::from(target));
+            Ok(())
+        },
+    )
     .await
     .unwrap();
     assert!(crate::files::is_absolute(&file));
@@ -34,9 +39,12 @@ async fn scoped_cli_open_refuses_links_and_escapes_without_a_handoff() {
     for target in [Path::new("link.md"), &relative_escape, &outside] {
         let cli =
             Cli::try_parse_from(["artifactize-tools", "open", target.to_str().unwrap()]).unwrap();
-        let outcome = execute_in(cli.command, &root, async |_| {
-            panic!("rejected path reached the desktop handoff")
-        })
+        let outcome = execute_in(
+            cli.command,
+            &root,
+            &CancellationToken::new(),
+            async |_, _| panic!("rejected path reached the desktop handoff"),
+        )
         .await;
         assert!(outcome.is_err(), "{target:?} was not rejected");
     }

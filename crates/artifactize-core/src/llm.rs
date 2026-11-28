@@ -49,18 +49,6 @@ pub(crate) enum Route {
     Http(Box<HttpRoute>),
 }
 
-/// Reject unregistered eval backends before admitting an execution.
-pub(crate) fn validate_eval_backend(
-    backend: &Backend,
-    state: Option<&Path>,
-    repo: Option<&Path>,
-) -> Result<(), Failure> {
-    backend.admit(|name| {
-        let listed = crate::auth::providers::list(state, repo)?;
-        Ok(listed.custom.contains_key(name.as_str()))
-    })
-}
-
 /// Resolve a native Claude route or a direct HTTP provider with its credentials.
 pub(crate) fn route(
     backend: &Backend,

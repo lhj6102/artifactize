@@ -14,7 +14,11 @@ const OPENER: &str = "open";
 const OPENER: &str = "xdg-open";
 
 /// Run the desktop opener with the target as its one argument, never through a shell.
-pub(crate) async fn open_desktop(target: &OsStr, deadline: Duration) -> io::Result<()> {
+pub(crate) async fn open_desktop(
+    target: &OsStr,
+    deadline: Duration,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> io::Result<()> {
     let cwd = std::env::current_dir()?;
     let program = crate::program::resolve(std::path::Path::new(OPENER), &cwd)?;
     let mut command = tokio::process::Command::new(program);
@@ -24,13 +28,8 @@ pub(crate) async fn open_desktop(target: &OsStr, deadline: Duration) -> io::Resu
         .envs(crate::environment::user())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    // The opener runs as a group of its own, so a timeout stops it with what it started.
-    let mut tree = super::spawn_tree(&mut command)?;
-    let result = tokio::time::timeout(deadline, tree.exited()).await;
-    let status = tree.reap().await?;
-    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Desktop opener timed out."))??;
+        .stderr(Stdio::null());
+    let status = crate::platform::process::handoff(&mut command, deadline, cancellation).await?;
     if !opened(&status, is_wsl()) {
         return Err(io::Error::other(format!(
             "Desktop opener exited with {status}."

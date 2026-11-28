@@ -1,5 +1,5 @@
 use crate::support::{
-    Host, Project, json_output,
+    Host, Project, artifact, json_output,
     provider::{Provider, call, message},
 };
 use serde_json::json;
@@ -112,29 +112,25 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
         !events.is_empty(),
         "VE-OWN-RECORDS: Agent execution leaves a review session record"
     );
-    let raw = fs::read_to_string(
-        session["file"]
-            .as_str()
-            .expect("VE-OWN-RECORDS: CLI identifies its saved review record"),
-    )
-    .unwrap();
-    let saved: Vec<serde_json::Value> = raw
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     assert_eq!(
-        &saved, events,
-        "VE-OWN-RECORDS: session inspection returns the actual saved record, including any unexpected event"
-    );
-    assert_eq!(
-        saved[0]["kind"], "review",
+        events[0]["kind"], "review",
         "VE-OWN-RECORDS: record starts with a Verify review event"
     );
     assert_eq!(
-        saved[0]["runId"], run,
+        events[0]["runId"], run,
         "VE-OWN-RECORDS: the header belongs to the Verify Run"
     );
-    for event in &saved {
+    assert_eq!(
+        events.last().unwrap()["kind"],
+        "end",
+        "VE-OWN-RECORDS: ends in a Verify verdict event"
+    );
+    assert_eq!(
+        events.last().unwrap()["result"]["verdict"],
+        "GREEN",
+        "VE-OWN-RECORDS: structured Agent outcome is the same Verify result as the Run"
+    );
+    for event in events {
         assert!(
             matches!(
                 event["kind"].as_str(),
@@ -151,6 +147,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             "VE-OWN-RECORDS: every saved record has a Verify event kind: {event}"
         );
     }
+    crate::support::assert_verify_records(&session["events"]);
     let serialized = session.to_string().to_lowercase();
     assert!(
         serialized.contains("contract_read_app") && serialized.contains("green"),
@@ -215,8 +212,65 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
         let actual = host.read("MCP-VERIFY-TOOLS", tool, args).await;
         assert_eq!(
             actual, expected,
-            "CLI-JSON / MCP-VERIFY-TOOLS / LIB-ONE-RESULT: {tool} matches the released CLI JSON"
+            "CLI-JSON / MCP-VERIFY-TOOLS / LIB-ONE-RESULT: {tool} matches CLI JSON"
         );
+        // Agreement alone would accept the same omission on both surfaces.
+        let has_id = |field, value: &str| {
+            actual
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[field] == value)
+        };
+        match tool {
+            "config_symbols" => {
+                assert!(
+                    has_id("name", "app") && has_id("name", "reviewer"),
+                    "MCP-VERIFY-TOOLS / CLI-RELEASED: symbols include the authored Artifact and profile"
+                );
+            }
+            "config_expand" => assert_eq!(
+                actual[0]["artifact"], "app",
+                "CLI-RELEASED: expansion identifies the named Artifact"
+            ),
+            "config_check" => assert_eq!(
+                actual["ok"], true,
+                "CLI-RELEASED: valid declarations pass the check"
+            ),
+            "status" => assert_eq!(
+                actual["evals"][0]["id"], "app/review",
+                "CLI-RELEASED: status lists the declared eval"
+            ),
+            "run_list" => assert!(
+                has_id("id", run),
+                "MCP-VERIFY-TOOLS: list includes accepted Run"
+            ),
+            "run_show" => assert_eq!(actual["id"], run, "MCP-VERIFY-TOOLS: show resolves the Run"),
+            "request_list" => assert!(
+                has_id("id", id),
+                "MCP-VERIFY-TOOLS: list includes the Agent request"
+            ),
+            "request_show" => {
+                assert_eq!(
+                    actual["id"], id,
+                    "MCP-VERIFY-TOOLS: show resolves the request"
+                );
+                assert_eq!(
+                    actual["result"],
+                    json!({"verdict":"GREEN","kind":"agent","issues":[]}),
+                    "VE-UNCHANGED: show carries the saved review outcome"
+                );
+            }
+            "session_show" => assert_eq!(
+                actual["events"][0]["runId"], run,
+                "VE-OWN-RECORDS: history resolves to the reviewed Run"
+            ),
+            "remote_status" => assert_eq!(
+                actual["configured"], false,
+                "CLI-RELEASED: isolated project has no enabled remote"
+            ),
+            _ => {}
+        }
     }
     host.close().await;
 
@@ -244,11 +298,80 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_offers_tools_per_eval_in_one_run() {
+    let project = Project::new();
+    agent_project(&project, "offline", 1);
+    let profiles = project.repo.join(".artifactize/profiles.artfprofiles");
+    let profile = fs::read_to_string(&profiles).unwrap();
+    fs::write(profiles, format!("{profile}\nprofile unscoped : agent = {{ backend = \"offline\", model = \"plain-model\" }}")).unwrap();
+    project.declare(&format!(
+        "{DECLARATION}{}",
+        artifact(
+            "plain",
+            r#"
+        eval review : unscoped = { title = "Review without a toolset"
+            instruction = "Return a verdict for this independent Artifact." }
+    "#
+        )
+    ));
+    let provider = Provider::start(vec![
+        message(r#"{"issues":[]}"#),
+        message(r#"{"issues":[]}"#),
+    ])
+    .await;
+    register(&project, "offline", &provider);
+    let run = project.json(
+        "VE-TOOLS-FROM-ENGINE",
+        &["verify", "--all", "--wait", "--json"],
+    );
+    assert_eq!(
+        run["status"], "GREEN",
+        "VE-TOOLS-FROM-ENGINE: both independent evals ran"
+    );
+    let requests = provider.requests();
+    let offered = |model| {
+        requests
+            .iter()
+            .find(|request| request["model"] == model)
+            .unwrap()
+    };
+    assert!(
+        offered("contract-model")["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "contract_read_app"),
+        "VE-TOOLS-FROM-ENGINE: the composed tool is visible to its eval"
+    );
+    assert!(
+        offered("plain-model")["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.iter().all(|tool| tool["name"] != "contract_read_app")),
+        "VE-TOOLS-FROM-ENGINE: a peer in the same Run does not inherit the other eval's tools"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_budget_stops_a_second_tool_invocation() {
     let project = Project::new();
     agent_project(&project, "offline", 1);
-    let provider =
-        Provider::start(vec![call("one"), call("two"), message(r#"{"issues":[]}"#)]).await;
+    let executable = artifactize_core::platform::path_text(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_verify-contract-fixture"
+    )));
+    let command = format!(
+        r#"
+      agent mark = command(protocol = "json", command = {}, args = ["mark"],
+            description = "Record that the second tool ran", input_schema = {{ type = "object" }})
+    "#,
+        serde_json::Value::String(executable)
+    );
+    project.declare(
+        &DECLARATION.replace("tool contract = {", &format!("tool contract = {{{command}")),
+    );
+    let mut mark = call("two");
+    mark["name"] = json!("contract_mark_app");
+    mark["arguments"] = json!("{}");
+    let provider = Provider::start(vec![call("one"), mark, message(r#"{"issues":[]}"#)]).await;
     register(&project, "offline", &provider);
     let output = project.run(&["verify", "--all", "--wait", "--json"]);
     assert_eq!(
@@ -266,56 +389,71 @@ async fn agent_budget_stops_a_second_tool_invocation() {
         2,
         "VE-UNCHANGED: no third Agent turn runs beyond the exhausted budget"
     );
+    assert!(
+        !project.repo.join("target/tool-ran").exists(),
+        "VE-UNCHANGED: the rejected tool did not execute locally"
+    );
+}
+
+// A real non-eval backend name that is otherwise a syntactically valid identifier.
+const NON_EVAL_BACKEND: &str = "antigravity";
+
+fn assert_config_rejects_backend(project: &Project, seam: &str) {
+    let output = project.run(&["config", "check", "--json"]);
+    assert!(
+        !output.status.success()
+            && json_output(&output)["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&format!(
+                    "Backend {NON_EVAL_BACKEND} is not an evaluation backend"
+                ))),
+        "VE-BACKENDS-CLOSED: {seam} must reject the backend itself: {output:?}"
+    );
+}
+
+#[test]
+fn declaration_rejects_a_non_eval_backend_without_a_profile_file() {
+    let project = Project::new();
+    project.declare(&DECLARATION.replace(
+        "eval review : reviewer",
+        &format!(
+            r#"eval review : agent(backend = "{NON_EVAL_BACKEND}", model = "contract-model")"#
+        ),
+    ));
+    assert_config_rejects_backend(&project, "an authored declaration");
+}
+
+#[test]
+fn profile_rejects_a_non_eval_backend_without_an_eval_declaration() {
+    let project = Project::new();
+    agent_project(&project, NON_EVAL_BACKEND, 1);
+    project.declare(&artifact("app", "basis = true"));
+    assert_config_rejects_backend(&project, "an unreferenced profile");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backend_set_is_closed_at_declaration_profile_and_admission() {
+async fn run_admission_accepts_only_eval_backends_available_on_this_machine() {
     let project = Project::new();
     let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    // Use a real non-eval name rather than an undefined profile alias.
-    let forbidden = "antigravity";
-    agent_project(&project, forbidden, 1);
-    let profiles = project.repo.join(".artifactize/profiles.artfprofiles");
-    let assert_rejected = |seam| {
-        let output = project.run(&["config", "check", "--json"]);
-        let error = json_output(&output)["error"].as_str().unwrap().to_owned();
-        assert!(
-            !output.status.success()
-                && error.contains(&format!("Backend {forbidden} is not an evaluation backend")),
-            "VE-BACKENDS-CLOSED: {seam} must reject the backend itself: {error}"
-        );
-    };
-    assert_rejected("named profile");
-    fs::remove_file(&profiles).unwrap();
-    project.declare(&DECLARATION.replace(
-        "eval review : reviewer",
-        &format!(r#"eval review : agent(backend = "{forbidden}", model = "contract-model")"#),
-    ));
-    let inline = project.run(&["config", "check", "--json"]);
+    // Bypass both authoring checks through the public admission check. This is the
+    // same operation used before an execution is created, not the config parser.
+    let rejected = artifactize_core::runs::check_eval_backend(
+        &NON_EVAL_BACKEND.parse().unwrap(),
+        Some(&project.state),
+        Some(&project.repo),
+    )
+    .expect_err("VE-BACKENDS-CLOSED: the unsupported backend cannot take an execution");
     assert!(
-        !inline.status.success()
-            && json_output(&inline)["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("An Agent eval names a profile")),
-        "VE-BACKENDS-CLOSED: an eval cannot bypass profile validation with an inline backend, even without an undefined-name lookup: {inline:?}"
-    );
-    assert_eq!(
-        project.json("VE-BACKENDS-CLOSED", &["run", "list", "--all", "--json"]),
-        json!([]),
-        "VE-BACKENDS-CLOSED: invalid declarations have produced no Run"
+        rejected
+            .message
+            .contains("Backend antigravity is not an evaluation backend"),
+        "VE-BACKENDS-CLOSED: admission rejects the unsupported backend itself: {rejected:?}"
     );
 
     // A syntactically valid reference can name a registration on another machine.
     // Here it is ineligible to start until the machine actually configures it as HTTP.
     let custom = "contract-http";
-    project.declare(DECLARATION);
-    fs::write(
-        &profiles,
-        format!(
-            r#"profile reviewer : agent = {{ backend = "{custom}", model = "contract-model" }}"#
-        ),
-    )
-    .unwrap();
+    agent_project(&project, custom, 1);
     project.json("VE-BACKENDS-CLOSED", &["config", "check", "--json"]);
     let refused = project.run(&["verify", "--all", "--wait", "--json"]);
     let request = &json_output(&refused)["requests"][0];

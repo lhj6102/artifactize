@@ -35,6 +35,64 @@ pub async fn open(
     Ok((Receipts::open(state, &repo).await?, repo))
 }
 
+/// A standalone review action owns its receipts connection until all writes finish.
+async fn with_receipts<T>(
+    state: &Path,
+    request: &crate::types::RequestId,
+    action: impl AsyncFnOnce(&Receipts) -> Result<T, String>,
+) -> Result<T, String> {
+    let (receipts, _) = open(state, request).await?;
+    let result = action(&receipts).await;
+    let closed = receipts.close().await;
+    result.and_then(|value| closed.map(|()| value))
+}
+
+/// Claim this waiting request in the given Verify state.
+pub async fn claim_request(
+    state: &Path,
+    request: &crate::types::RequestId,
+    reviewer: &crate::types::ReviewerId,
+) -> Result<HumanClaim, String> {
+    with_receipts(state, request, async |receipts| {
+        claim(receipts, request, reviewer).await
+    })
+    .await
+}
+
+/// Give up this reviewer's claim on a waiting request.
+pub async fn unclaim_request(
+    state: &Path,
+    request: &crate::types::RequestId,
+    reviewer: &crate::types::ReviewerId,
+) -> Result<HumanClaim, String> {
+    with_receipts(state, request, async |receipts| {
+        unclaim(receipts, request, reviewer).await
+    })
+    .await
+}
+
+/// Run a waiting review's tool without a live log follower.
+pub async fn run_request_tool(
+    state: &Path,
+    request: &crate::types::RequestId,
+    reviewer: &crate::types::ReviewerId,
+    tool: &crate::config::ToolName,
+    cancellation: CancellationToken,
+) -> Result<ToolResult, String> {
+    with_receipts(state, request, async |receipts| {
+        run_human_tool(
+            receipts,
+            request,
+            reviewer,
+            tool,
+            cancellation,
+            crate::tools::human::log::Run::unwatched(),
+        )
+        .await
+    })
+    .await
+}
+
 pub async fn claim(
     receipts: &Receipts,
     request: &crate::types::RequestId,
@@ -56,10 +114,10 @@ pub async fn claim_acquisition(
 
 /// Release this particular claim, returning false if it is gone or has been replaced.
 pub async fn release_exact_claim(state: &Path, claim: &HumanClaim) -> Result<bool, String> {
-    let (receipts, _) = open(state, &claim.request_id).await?;
-    let result = receipts.release_exact_claim(claim.clone()).await;
-    let closed = receipts.close().await;
-    result.and_then(|released| closed.map(|()| released))
+    with_receipts(state, &claim.request_id, async |receipts| {
+        receipts.release_exact_claim(claim.clone()).await
+    })
+    .await
 }
 
 /// Release the reviewer lock without a verdict, so another reviewer can claim the request.

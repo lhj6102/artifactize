@@ -218,7 +218,7 @@ impl<'a> Scheduler<'a, '_> {
             let declared = declarations[&request.eval_id];
             let eval_backend_err = match &request.profile {
                 crate::config::StoredProfile::Agent { backend, .. } => {
-                    crate::llm::validate_eval_backend(
+                    crate::runs::check_eval_backend(
                         backend,
                         Some(&self.run.state_dir),
                         Some(&self.config.root),

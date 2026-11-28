@@ -13,23 +13,37 @@ use serde_json::Value;
 use std::{
     path::Path,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) struct Host {
     pub peer: RunningService<RoleClient, Client>,
     roots: Arc<Mutex<Vec<Root>>>,
+    elicited: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Client {
     info: ClientConfig,
     roots: Arc<Mutex<Vec<Root>>>,
+    elicited: Arc<AtomicBool>,
 }
 
 impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
         self.info.clone()
+    }
+
+    async fn create_elicitation(
+        &self,
+        _: ElicitRequestParams,
+        _: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        self.elicited.store(true, Ordering::SeqCst);
+        Ok(ElicitResult::new(ElicitationAction::Decline))
     }
 
     async fn list_roots(
@@ -52,6 +66,7 @@ impl Host {
         }
         if tasks {
             capabilities["extensions"] = serde_json::json!({TASKS_EXTENSION_ID: {}});
+            capabilities["elicitation"] = serde_json::json!({"form": {}});
         }
         let capabilities = serde_json::from_value(capabilities).unwrap();
         let mut info = ClientConfig::new(
@@ -62,15 +77,25 @@ impl Host {
             info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         }
         let roots = Arc::new(Mutex::new(roots_uris));
+        let elicited = Arc::new(AtomicBool::new(false));
         let client = Client {
             info,
             roots: roots.clone(),
+            elicited: elicited.clone(),
         };
         let peer = tokio::time::timeout(WATCHDOG, client.serve(transport))
             .await
             .unwrap()
             .expect("MCP-STANDARD: negotiate with an independent rmcp stdio client");
-        Self { peer, roots }
+        Self {
+            peer,
+            roots,
+            elicited,
+        }
+    }
+
+    pub fn asked_for_input(&self) -> bool {
+        self.elicited.load(Ordering::SeqCst)
     }
 
     pub async fn change_roots(&self, paths: &[&Path]) {
