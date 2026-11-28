@@ -106,6 +106,22 @@ impl Fixture {
             "ACP-WORKSPACE-SPAWN: observed turns"
         );
         let cwd = self.workspace.canonicalize().unwrap();
+        let sessions: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["operation"] == "session/new")
+            .collect();
+        assert_eq!(
+            sessions.len(),
+            expected_turns,
+            "ACP-WORKSPACE-SPAWN: observed session/new requests"
+        );
+        for session in sessions {
+            assert_eq!(
+                canonical_json_path(&session["detail"]),
+                cwd,
+                "ACP-WORKSPACE-SPAWN: session/new cwd"
+            );
+        }
         for launched in prompts {
             assert_eq!(
                 canonical_json_path(&launched["cwd"]),
@@ -1035,7 +1051,7 @@ async fn catalog_probes_version_status_and_models_outside_the_workspace() {
 
 fn check_probe_locations(entries: &[Value], workspace: &Path) {
     let workspace = workspace.canonicalize().unwrap();
-    for operation in ["version", "status", "models"] {
+    for operation in ["version", "status", "session/new"] {
         let matches = entries
             .iter()
             .filter(|entry| entry["operation"] == operation)
@@ -1057,7 +1073,7 @@ fn check_probe_locations(entries: &[Value], workspace: &Path) {
                 "ACP-PROBES-ISOLATED: {operation} must use the allocated probe directory, not {}",
                 cwd.display()
             );
-            if operation == "models" {
+            if operation == "session/new" {
                 assert_eq!(
                     Path::new(entry["detail"].as_str().unwrap()),
                     cwd,

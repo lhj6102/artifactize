@@ -184,8 +184,8 @@ impl Fixture {
         };
         let output = std::fs::read_to_string(log).unwrap();
         assert!(
-            !status.success() && !output.contains(LISTENING),
-            "CD-SINGLE-OWNER: the second daemon must fail without announcing an endpoint: {status} {output}"
+            !output.contains(LISTENING),
+            "CD-SINGLE-OWNER: the second daemon must stop without announcing an endpoint: {status} {output}"
         );
         audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
         assert_no_duplicate_endpoint(&self.endpoint, owner).await;

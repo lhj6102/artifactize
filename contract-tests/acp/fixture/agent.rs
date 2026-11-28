@@ -37,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
+        if request["jsonrpc"] != "2.0" {
+            return Err("expected JSON-RPC 2.0 on every ACP frame".into());
+        }
         let Some(method) = request["method"].as_str() else {
             continue;
         };
@@ -47,9 +50,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
             }
             "session/new" => {
-                let declared = PathBuf::from(request["params"]["cwd"].as_str().unwrap());
+                let declared = PathBuf::from(
+                    request["params"]["cwd"]
+                        .as_str()
+                        .ok_or("missing session/new cwd")?,
+                );
                 let location = std::fs::canonicalize(&declared).unwrap_or(declared);
-                observe("models", json!(location))?;
+                observe("session/new", json!(location))?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
             }
             "session/prompt" => {
