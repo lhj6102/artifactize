@@ -189,6 +189,14 @@ pub async fn record_deferred(
     .await
 }
 
+/// Submit a Run of every eval and return once it is admitted, without waiting for its work:
+/// a scenario that holds an Agent review open observes the Run itself.
+pub async fn submit(repo: &Path, state: &Path) -> Result<RunId, String> {
+    let context = runs::Context::new(repo, Some(state), fixture_worker::executable()?)?;
+    let observation = submit_fixture(&context, &Selection::All, &VerifyOptions::default()).await?;
+    Ok(observation.run)
+}
+
 pub async fn submit_fixture(
     context: &runs::Context,
     selection: &Selection,
