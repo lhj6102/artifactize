@@ -3,6 +3,8 @@
 The base both stacks build on. Everything depends on it, so it holds only what both stacks
 need. Shape of its evals: [eval-graph.md](eval-graph.md).
 
+Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-provider`.
+
 ## Boundary
 
 - **FND-DEPENDS**: `foundation` depends on no other workspace crate.

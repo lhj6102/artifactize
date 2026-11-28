@@ -4,6 +4,8 @@ Artifactize's core: declarations, the Artifact graph, Runs, reviews and their st
 states the stack's boundaries. Its consumer seams are [mcp.md](mcp.md), [library.md](library.md)
 and [cli.md](cli.md). Shape of its evals: [../eval-graph.md](../eval-graph.md).
 
+Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `artifactize-core` together with `artifactize-tools`; `artifactize-cli` is `artifactize`; `artifactize-mcp` is `artifactize-mcp`.
+
 ## Boundary
 
 - **VE-DEPENDS**: the Verify crates depend only on the Base and on each other, in one direction: `verify-harness`, then `artifactize-engine`, then `artifactize-cli` and `artifactize-mcp`.
@@ -13,8 +15,7 @@ and [cli.md](cli.md). Shape of its evals: [../eval-graph.md](../eval-graph.md).
 
 - **VE-BACKENDS-CLOSED**: the list of eval backends is closed. A backend outside it is rejected in a declaration, in a profile and when a Run admits an eval, so no ACP agent ever executes an eval.
 - **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness. The harness knows no `.artf` type.
-- **VE-STATE-SHARED**: the command line, MCP servers, the desktop app and CI jobs use one Verify state directory at the same time, safely, with no daemon running.
-- **VE-STATE-PRIVATE**: only Verify crates read or write the Verify state directory.
+- **VE-STATE-SHARED**: processes that run the Verify binaries or link the Verify library use one Verify state directory at the same time, safely, with no daemon running.
 - **VE-OWN-RECORDS**: review session records are Verify's own format and carry no Chat or ACP event.
 - **VE-UNCHANGED**: the split changes no released behaviour of `.artf` projects, Runs, reuse or reviews. The MCP verification tools change as [mcp.md](mcp.md) states.
 

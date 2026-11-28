@@ -4,6 +4,8 @@ The one layer that speaks the Agent Client Protocol to coding-agent CLIs, and th
 decides whether such a CLI may run in a workspace. Shape of its evals:
 [eval-graph.md](eval-graph.md).
 
+Packages: `acp` is `artifactize-acp`.
+
 ## Boundary
 
 - **ACP-DEPENDS**: `acp` depends only on `foundation` and `provider`.

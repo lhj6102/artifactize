@@ -6,7 +6,7 @@ agent-plugin documentation, MCP hosts and the desktop app. Part of
 
 ## Guarantees
 
-- **MCP-STANDARD**: `artifactize mcp` is a standard MCP server over stdio. The bundled Chat attaches it exactly as an external host does; there is no other path into Verify for any chat.
+- **MCP-STANDARD**: `artifactize mcp` is a standard MCP server over stdio, and the only MCP path into Verify.
 - **MCP-PROJECT**: a call resolves its project from, in order, its `project` argument, the server's `--repo`, the host's first root, and the server's working directory. A verify keeps the project it was admitted with whatever the host's roots become later.
 - **MCP-VERIFY-TOOLS**: verification is three tools. `verify` submits a Run and returns its Run reference at once. `run_show` reads a Run, and on request waits a bounded time for it to change or settle. `run_cancel` requests cancellation of a Run. The inspection tools stay as released.
 - **MCP-RUN-OWNED**: a Run belongs to Artifactize, not to the MCP connection or to a Task. It continues when the host disconnects, and any host of the same project can read it by its reference.

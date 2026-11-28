@@ -4,6 +4,8 @@ One long-lived process per user that owns every Chat session. Clients come and g
 keeps the work running. Its client seam is [client.md](client.md). Shape of its evals:
 [../eval-graph.md](../eval-graph.md).
 
+Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-chat-client`; `chat-cli` is `artifactize-chat-cli`.
+
 ## Boundary
 
 - **CD-DEPENDS**: `chat-daemon` depends only on `foundation`, `provider` and `acp`. `chat-cli` depends only on the Base and the client seam.
