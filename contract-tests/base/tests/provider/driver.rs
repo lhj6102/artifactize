@@ -686,6 +686,53 @@ pub(super) fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_too
 }
 
 #[test]
+pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
+    scenario(|root| {
+        const SHORT_KEY: &str = "1";
+        const ORDINARY: &str = "step 1 is done";
+        let text = format!("{ORDINARY}: {ANTHROPIC_KEY}");
+        let echoed = serde_json::json!({"role": "assistant", "content": text}).to_string();
+        let args = serde_json::json!({"payload": "1", "count": 1});
+        let endpoint = Endpoint::new([
+            call_with_arguments(args.clone()),
+            chat_reply(&[(&echoed, r#""stop""#)]),
+        ]);
+        run(async {
+            let location = location(root);
+            configure_route(&location, "local", &endpoint.root(), SHORT_KEY).await;
+            let inventory = Inventory::read(Some(&location), None);
+            assert_eq!(inventory.diagnostic(ORDINARY, 100), ORDINARY);
+            assert!(!inventory.diagnostic(&text, 100).contains(ANTHROPIC_KEY));
+
+            let (client, model) = connect_route(&location, "local");
+            let mut caller = Caller::default();
+            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
+                panic!("expected a completed turn");
+            };
+            assert_eq!(caller.calls, [(OFFERED.to_owned(), args)]);
+            assert_eq!(caller.attempts[0]["turn"], 1);
+            assert_eq!(caller.attempts[0]["attempt"], 1);
+            for visible in [
+                driver::text(&answer),
+                caller.deltas,
+                caller.completions.concat(),
+                serde_json::to_string(&caller.output).unwrap(),
+            ] {
+                assert!(visible.contains(ORDINARY));
+                assert!(!visible.contains(ANTHROPIC_KEY));
+            }
+        });
+        let requests = endpoint.finish();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.method_path(), ("POST", "/chat/completions"));
+            assert_eq!(request.header("authorization"), Some("Bearer 1"));
+            assert!(!request.contains(ANTHROPIC_KEY));
+        }
+    });
+}
+
+#[test]
 pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
     scenario(|root| {
         let (first, last) = ROUTE_KEY.split_at(ROUTE_KEY.len() / 2);
