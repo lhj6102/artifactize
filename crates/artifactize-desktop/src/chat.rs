@@ -239,6 +239,7 @@ pub enum ChatVerifyBridgeState {
     Connected,
 }
 
+/// What a chat's turn is doing now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatActivity {
