@@ -38,6 +38,7 @@ fn holds_piece(text: &str, secret: &str) -> bool {
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod history;
 mod stream;
 pub use stream::{REDACTED, StreamRedactor};
 
@@ -130,6 +131,11 @@ impl Inventory {
             .last_mut()
             .expect("checked nonempty")
             .push_str(&stream.flush());
+    }
+
+    pub(crate) fn contains_piece(&self, text: &str) -> bool {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.0.iter().any(|secret| holds_piece(&text, secret))
     }
 
     pub fn diagnostic(&self, text: &str, max_chars: usize) -> String {

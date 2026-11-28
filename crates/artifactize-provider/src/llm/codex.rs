@@ -293,6 +293,7 @@ pub(super) async fn models(
                 body.as_ref(),
                 || "Codex model listing failed.".to_owned(),
                 now,
+                &managed,
             ),
             super::MAX_DIAGNOSTIC_CHARS,
         );
@@ -315,11 +316,12 @@ pub(super) fn diagnostic_text(
     body: Option<&Body>,
     fallback: impl FnOnce() -> String,
     now: Option<auth::Timestamp>,
+    managed: &crate::secret::Inventory,
 ) -> String {
     if body.is_none() {
         return fallback();
     }
-    describe_text(status, body, fallback, now)
+    describe_text(status, body, fallback, now, managed)
 }
 
 /// The wait before a usage limit resets is shown in whole minutes, rounded up.
@@ -335,10 +337,16 @@ fn describe(
     fallback: &str,
     now: Option<auth::Timestamp>,
 ) -> String {
-    describe_text(status, body, || fallback.to_owned(), now)
-        .chars()
-        .take(super::MAX_DIAGNOSTIC_CHARS)
-        .collect()
+    describe_text(
+        status,
+        body,
+        || fallback.to_owned(),
+        now,
+        &Default::default(),
+    )
+    .chars()
+    .take(super::MAX_DIAGNOSTIC_CHARS)
+    .collect()
 }
 
 /// [`describe`] before clipping.
@@ -347,12 +355,17 @@ fn describe_text(
     body: Option<&Body>,
     fallback: impl FnOnce() -> String,
     now: Option<auth::Timestamp>,
+    managed: &crate::secret::Inventory,
 ) -> String {
     let fields = body.map(Body::codex_fields);
     let code = fields.and_then(super::error_body::Fields::code);
     let mut message = if body.is_some_and(|body| body.usage_limit(status)) {
-        let plan = fields
-            .and_then(|fields| fields.plan_type.0.as_deref())
+        let plan = fields.and_then(|fields| fields.plan_type.0.as_deref());
+        // Check server text before normalizing its spelling; lowercasing can mask a token.
+        if plan.is_some_and(|plan| managed.contains_piece(plan)) {
+            return crate::secret::WITHHELD.to_owned();
+        }
+        let plan = plan
             .map(|plan| format!(" ({} plan)", plan.to_lowercase()))
             .unwrap_or_default();
         let reset = fields

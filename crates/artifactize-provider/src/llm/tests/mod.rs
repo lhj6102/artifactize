@@ -212,14 +212,14 @@ fn codex_errors_classify_usage_and_overload_with_the_same_diagnostic() {
             )
             .unwrap(),
         )),
-        managed: super::Inventory::default(),
+        managed: Default::default(),
     };
     let now = time::OffsetDateTime::from_unix_timestamp(1_800).unwrap();
     let usage = ProviderError::ProviderResponse(ProviderResponseError::new(
         reqwest::StatusCode::TOO_MANY_REQUESTS,
         r#"{"error":{"type":"usage_limit_reached","plan_type":"PRO","resets_at":1861}}"#,
     ));
-    let classified = client.classify(&usage, now);
+    let classified = client.classify(&usage, now, &Default::default());
     assert_eq!(classified.code, Code::Quota);
     assert_eq!(
         classified.message,
@@ -229,7 +229,7 @@ fn codex_errors_classify_usage_and_overload_with_the_same_diagnostic() {
     let overload = ProviderError::ProviderResponse(ProviderResponseError::without_status(
         r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"Try later"}}}"#,
     ));
-    let classified = client.classify(&overload, now);
+    let classified = client.classify(&overload, now, &Default::default());
     assert_eq!(classified.code, Code::Transient);
     assert_eq!(classified.message, "server_is_overloaded: Try later");
 }

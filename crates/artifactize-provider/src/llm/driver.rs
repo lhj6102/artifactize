@@ -226,23 +226,7 @@ impl<'a> Driver<'a> {
                     content,
                     failed: is_error,
                 }) => {
-                    let mut result = call.result(content);
-                    let inventory = self.client.inventory();
-                    let sanitized = scrub_result(&inventory, &mut result);
-                    if sanitized.is_err() {
-                        stopped = Some(Failure::new(
-                            Code::Configuration,
-                            "Cannot sanitize a tool result.",
-                        ));
-                        break;
-                    }
-                    handler.event(Event::Tool {
-                        turn,
-                        result: &result,
-                        failed: is_error,
-                        batch_size,
-                    });
-                    results.push(result);
+                    results.push(call.result(content));
                     failed.push(is_error);
                 }
                 Err(failure) => {
@@ -255,12 +239,21 @@ impl<'a> Driver<'a> {
                 break;
             }
         }
-        let mut message = Message::tool_results(results);
+        let inventory = self.client.inventory();
+        scrub_results(&inventory, &mut results)
+            .map_err(|_| Failure::new(Code::Configuration, "Cannot sanitize tool results."))?;
+        // Individual events are emitted only once the joined text is clean. Otherwise
+        // two tools could disclose the two halves of a credential in separate events.
+        for (result, &failed) in results.iter().zip(&failed) {
+            handler.event(Event::Tool {
+                turn,
+                result,
+                failed,
+                batch_size,
+            });
+        }
+        let message = Message::tool_results(results);
         if !failed.is_empty() {
-            self.client
-                .inventory()
-                .scrub_typed(&mut message)
-                .map_err(|_| Failure::new(Code::Configuration, "Cannot sanitize tool results."))?;
             handler.event(Event::ToolBatch {
                 turn,
                 results: &message,
@@ -343,21 +336,24 @@ impl<'a> Driver<'a> {
     }
 }
 
-fn scrub_result(
+fn scrub_results(
     inventory: &crate::secret::Inventory,
-    result: &mut ToolResult,
-) -> Result<bool, serde_json::Error> {
+    results: &mut [ToolResult],
+) -> Result<(), serde_json::Error> {
     inventory.scrub_joined(
-        &mut result
-            .content
+        &mut results
             .iter_mut()
+            .flat_map(|result| result.content.iter_mut())
             .filter_map(|item| match item {
                 ToolResultContent::Text(text) => Some(&mut text.text),
                 _ => None,
             })
             .collect::<Vec<_>>(),
     );
-    inventory.scrub_typed(result)
+    for result in results {
+        inventory.scrub_typed(result)?;
+    }
+    Ok(())
 }
 
 pub fn text(response: &CompletionResponse) -> String {

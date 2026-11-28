@@ -1,16 +1,20 @@
 use std::{
     env,
+    ffi::OsStr,
+    io,
     path::Path,
+    process::Command,
     time::{Duration, Instant},
 };
 
 use artifactize_provider::{
     auth::{
         Location,
+        codex::{self, AUTH_URL_VARIABLE, CallbackPort},
         providers::{self, Custom, KeyChange},
     },
     llm::{
-        Client, EndpointApi, Failure, HttpRoute,
+        Client, Code, EndpointApi, Failure, HttpRoute,
         delivery::{DeliveryKind, DeliveryState},
         driver::{
             self, Answer, CompletionRequest, Driver, Event, Handler, Options, Outcome, ToolCall,
@@ -21,7 +25,10 @@ use artifactize_provider::{
     secret::Inventory,
 };
 
-use super::{ANTHROPIC_KEY, Endpoint, OPENAI_KEY, Reply, child_root, in_isolation, location};
+use super::{
+    ACCESS_TOKEN, ANTHROPIC_KEY, Endpoint, OPENAI_KEY, REFRESH_TOKEN, Reply, child_root,
+    in_isolation, location, submit_oauth_callback,
+};
 use crate::support::{run, temp_in};
 
 const MODEL: &str = "fixture-direct-model";
@@ -29,19 +36,37 @@ const ROUTE_KEY: &str = "fixture-direct-key-398";
 const OFFERED: &str = "record_fixture";
 const UNOFFERED: &str = "unoffered_fixture";
 const TOOL_RESULT: &str = "fixture-result-from-the-caller";
+const MID_CALL_KEY: &str = "fixture-key-only-known-mid-call";
+const REPLACEMENT_KEY: &str = "fixture-key-after-rotation";
 // Liveness bound for a failed request; no assertion depends on time passing.
 const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
-struct Caller {
+pub(super) struct Caller {
     calls: Vec<(String, serde_json::Value)>,
     deny: bool,
     deltas: String,
     completions: Vec<String>,
+    results: Vec<serde_json::Value>,
+    batches: Vec<serde_json::Value>,
+    rotate: Option<Location>,
+}
+
+impl Caller {
+    pub(super) fn delivered_text(&self) -> String {
+        format!("{}{}", self.deltas, self.completions.concat())
+    }
 }
 
 impl Handler for Caller {
     fn event(&mut self, event: Event<'_>) {
+        match &event {
+            Event::Tool { result, .. } => self.results.push(serde_json::to_value(result).unwrap()),
+            Event::ToolBatch { results, .. } => {
+                self.batches.push(serde_json::to_value(results).unwrap())
+            }
+            _ => {}
+        }
         if let Event::Delivery(delivery) = event
             && delivery.kind == DeliveryKind::Text
         {
@@ -64,14 +89,28 @@ impl Handler for Caller {
                 failed: true,
             });
         }
+        let result = if let Some(location) = &self.rotate {
+            for key in [MID_CALL_KEY, REPLACEMENT_KEY] {
+                providers::save_key(location, HttpProvider::Gemini, key.parse().unwrap())
+                    .await
+                    .unwrap();
+            }
+            format!("{TOOL_RESULT}: {MID_CALL_KEY}")
+        } else {
+            TOOL_RESULT.to_owned()
+        };
         Ok(Outcome {
-            content: vec![ToolResultContent::text(TOOL_RESULT)],
+            content: vec![ToolResultContent::text(result)],
             failed: false,
         })
     }
 }
 
 fn scenario(case: impl FnOnce(&Path)) {
+    scenario_with(|_| {}, case);
+}
+
+fn scenario_with(configure: impl FnOnce(&mut Command), case: impl FnOnce(&Path)) {
     if let Some(root) = child_root() {
         case(&root);
     } else {
@@ -90,6 +129,7 @@ fn scenario(case: impl FnOnce(&Path)) {
                 providers::key_variable(HttpProvider::Anthropic).unwrap(),
                 ANTHROPIC_KEY,
             );
+            configure(command);
         });
     }
 }
@@ -145,7 +185,11 @@ fn offered_request() -> CompletionRequest {
     request
 }
 
-async fn ask(client: &Client, model: &ModelId, caller: &mut Caller) -> Result<Answer, Failure> {
+pub(super) async fn ask(
+    client: &Client,
+    model: &ModelId,
+    caller: &mut Caller,
+) -> Result<Answer, Failure> {
     let cancellation = Default::default();
     let options = Options {
         model,
@@ -205,52 +249,140 @@ fn prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_suppli
     });
 }
 
+fn call_reply(value: &str) -> Reply {
+    let call = serde_json::json!({
+        "role": "assistant",
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-fixture",
+            "type": "function",
+            "function": {
+                "name": OFFERED,
+                "arguments": serde_json::json!({"payload": value}).to_string(),
+            },
+        }],
+    });
+    chat_reply(&[(&call.to_string(), r#""tool_calls""#)])
+}
+
+fn final_reply() -> Reply {
+    chat_reply(&[(r#"{"content":"turn ended"}"#, r#""stop""#)])
+}
+
 #[test]
-fn prv_withheld_model_cannot_put_managed_credentials_in_tool_arguments() {
-    // Base owns the turn seam. The consumer suites exercise their own child process
-    // environment and plugin configuration policies at the consuming boundaries.
-    scenario(|root| {
-        run(async {
-            let location = location(root);
-            providers::save_key(&location, HttpProvider::Openai, OPENAI_KEY.parse().unwrap())
+fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments() {
+    let auth = Endpoint::new([Reply::json(format!(
+        r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
+    ))]);
+    scenario_with(
+        |command| {
+            command.env(AUTH_URL_VARIABLE, auth.root());
+        },
+        |root| {
+            run(async {
+                let location = location(root);
+                providers::save_key(&location, HttpProvider::Openai, OPENAI_KEY.parse().unwrap())
+                    .await
+                    .unwrap();
+                codex::login_with(
+                    &location,
+                    None,
+                    None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
+                    CallbackPort::Ephemeral,
+                    |prompt| submit_oauth_callback(&prompt.url),
+                )
                 .await
                 .unwrap();
-            // Give each source its own call. One correctly withheld key must not hide a
-            // leak in handling another source.
-            for value in [ROUTE_KEY, OPENAI_KEY, ANTHROPIC_KEY] {
-                let call = format!(
-                    r#"{{"role":"assistant","tool_calls":[{{"index":0,"id":"call-secret","type":"function","function":{{"name":"{OFFERED}","arguments":"{{\"payload\":\"{value}\"}}"}}}}]}}"#
-                );
-                let endpoint = Endpoint::new([
-                    chat_reply(&[(&call, r#""tool_calls""#)]),
-                    chat_reply(&[(r#"{"content":"turn ended"}"#, r#""stop""#)]),
-                ]);
-                let (client, model) = client(&endpoint, &location).await;
-                let mut caller = Caller::default();
-                // Either declining the protected call or sanitizing it satisfies withholding.
-                let _ = ask(&client, &model, &mut caller).await;
-                assert!(
-                    caller
-                        .calls
-                        .iter()
-                        .all(|(_, arguments)| !arguments.to_string().contains(value)),
-                    "managed credential reached a caller's tool"
-                );
-                assert!(
-                    endpoint
-                        .finish()
-                        .first()
-                        .is_some_and(|request| request.body.contains(OFFERED)),
-                    "the protected call must follow a real offer of the tool"
-                );
+                let protected = [
+                    ROUTE_KEY,
+                    OPENAI_KEY,
+                    ANTHROPIC_KEY,
+                    ACCESS_TOKEN,
+                    REFRESH_TOKEN,
+                ];
+                for value in protected {
+                    let endpoint = Endpoint::new([call_reply(value), final_reply()]);
+                    let (client, model) = client(&endpoint, &location).await;
+                    let mut caller = Caller::default();
+                    let result = ask(&client, &model, &mut caller).await;
+                    if let Err(failure) = result {
+                        // An unrelated parse/transport failure must not count as withholding.
+                        assert_eq!(failure.code, Code::ProviderError);
+                        assert!(failure.message.contains("protected credential"));
+                        assert!(caller.calls.is_empty());
+                    } else {
+                        assert_eq!(caller.calls.len(), 1);
+                        assert!(!caller.calls[0].1.to_string().contains(value));
+                    }
+                    let outbound = endpoint.finish();
+                    assert!(
+                        outbound
+                            .first()
+                            .is_some_and(|request| request.body.contains(OFFERED))
+                    );
+                    for request in outbound {
+                        assert_eq!(
+                            request.header("authorization"),
+                            Some(format!("Bearer {ROUTE_KEY}").as_str())
+                        );
+                        assert!(!request.body.contains(ROUTE_KEY));
+                        assert!(protected[1..].iter().all(|value| !request.contains(value)));
+                    }
+                }
+                for public_view in [
+                    serde_json::to_string(&providers::list(&location).unwrap()).unwrap(),
+                    serde_json::to_string(&codex::status(Ok(&location)).unwrap()).unwrap(),
+                ] {
+                    assert!(protected.iter().all(|value| !public_view.contains(value)));
+                }
+            })
+        },
+    );
+}
+
+#[test]
+fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call() {
+    scenario(|root| {
+        let endpoint = Endpoint::new([call_reply("ordinary payload"), final_reply()]);
+        run(async {
+            let location = location(root);
+            let (client, model) = client(&endpoint, &location).await;
+            let mut caller = Caller {
+                rotate: Some(location),
+                ..Caller::default()
+            };
+            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
+                panic!("expected a completed turn")
+            };
+            assert_eq!(driver::text(&answer), "turn ended");
+            assert_eq!(caller.calls.len(), 1);
+            let [result] = caller.results.as_slice() else {
+                panic!("expected one tool result")
+            };
+            let [batch] = caller.batches.as_slice() else {
+                panic!("expected one tool batch")
+            };
+            for text in [result.to_string(), batch.to_string()] {
+                assert!(text.contains(TOOL_RESULT));
+                assert!(!text.contains(MID_CALL_KEY));
             }
         });
+        let outbound = endpoint.finish();
+        assert!(
+            outbound
+                .iter()
+                .any(|request| request.body.contains(TOOL_RESULT))
+        );
+        assert!(
+            outbound
+                .iter()
+                .all(|request| !request.contains(MID_CALL_KEY))
+        );
     });
 }
 
 #[test]
 fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
-    // Per-boundary application is exercised by ACP-REDACTED, CD-SCRUBBED and MCP-SCRUBBED.
     scenario(|root| {
         let (first, last) = ROUTE_KEY.split_at(ROUTE_KEY.len() / 2);
         let head = format!(r#"{{"role":"assistant","content":"before {first}"}}"#);

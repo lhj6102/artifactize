@@ -94,8 +94,20 @@ async fn ipv6_loopback_and_wildcard_conflicts_release_ipv4_and_accept_pastes() {
 
 #[tokio::test]
 async fn ipv6_browser_callback_completes_and_releases_both_listeners() {
+    // Probe the host independently; a missing listener cannot justify its own skip.
+    let supported = match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(error) if crate::platform::net::ipv6_unavailable(&error) => false,
+        Err(error) => panic!("IPv6 loopback probe failed: {error}"),
+    };
+    if !supported {
+        return;
+    }
     let listener = Callback::bind(0).unwrap().unwrap();
-    let Some(ipv6) = &listener.ipv6 else { return };
+    let ipv6 = listener
+        .ipv6
+        .as_ref()
+        .expect("the host supports IPv6 loopback");
     let address = ipv6.local_addr().unwrap();
     let port = address.port();
     let directory = tempfile::tempdir().unwrap();

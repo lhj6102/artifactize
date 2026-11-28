@@ -29,7 +29,7 @@ impl Handler for Calls {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn only_an_offered_tool_reaches_the_executor_and_results_are_scrubbed() {
     let config = OpenAIConfig::new("fixture-secret");
     let client = Client::from_openai(

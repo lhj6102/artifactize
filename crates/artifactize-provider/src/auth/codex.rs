@@ -74,6 +74,24 @@ struct Credentials {
     saved_at: Timestamp,
 }
 
+impl Credentials {
+    fn record(&self, storage: &Storage) {
+        crate::secret::history::record(
+            crate::secret::history::Source::Codex,
+            &storage.directory,
+            [self.access_token.as_str(), self.refresh_token.as_str()].into_iter(),
+        );
+    }
+}
+
+fn read_stored(storage: &Storage) -> Result<Option<Credentials>, String> {
+    let stored = storage.read::<Credentials>(CREDENTIALS)?;
+    if let Some(credentials) = &stored {
+        credentials.record(storage);
+    }
+    Ok(stored)
+}
+
 /// Why no token is available. A transient failure (the token endpoint unreachable or
 /// failing with 429 or 5xx) may succeed on a retry; any other means signing in again.
 #[derive(Debug)]
@@ -132,7 +150,7 @@ fn endpoint(root: &Url, route: &str) -> Result<Url, String> {
 pub fn auth_file() -> Option<PathBuf> {
     crate::platform::var(AUTH_FILE_VARIABLE)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .map(crate::platform::env_path)
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -286,8 +304,8 @@ async fn token_request(
         let body: OAuthError = response.json().await.unwrap_or_default();
         let code = body.code().unwrap_or_default();
         // Rate limiting and server failures pass; a client error does not.
-        let transient =
-            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let transient = !(refreshing.is_some() && terminal(code))
+            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error());
         let status = status.as_u16();
         let message = match refreshing {
             Some(storage) if terminal(code) => {
@@ -332,9 +350,7 @@ async fn stored_token_at(
     clock: impl Fn() -> Result<Timestamp, String>,
 ) -> Result<Token, TokenError> {
     let _lock = storage.lock(LOCK).await?;
-    let stored = storage
-        .read::<Credentials>(CREDENTIALS)?
-        .ok_or(LOGIN_REQUIRED)?;
+    let stored = read_stored(storage)?.ok_or(LOGIN_REQUIRED)?;
     if stored.expires_at > clock()?.saturating_add(REFRESH_MARGIN) {
         return Ok(Token {
             access_token: stored.access_token,
@@ -359,6 +375,7 @@ async fn stored_token_at(
                 .into(),
         );
     }
+    refreshed.record(storage);
     storage.save(CREDENTIALS, &refreshed)?;
     Ok(Token {
         access_token: refreshed.access_token,
@@ -449,7 +466,7 @@ pub fn status(location: Result<&Location, &str>) -> Result<Status, String> {
     if let Some(reason) = location.refusal(CREDENTIALS)? {
         return Ok(Status::Refused { reason });
     }
-    let stored = Storage::inspect(location)?.read::<Credentials>(CREDENTIALS)?;
+    let stored = read_stored(&Storage::inspect(location)?)?;
     Ok(match stored {
         None => Status::Absent,
         Some(stored) => Status::Stored {
@@ -478,7 +495,7 @@ pub async fn logout(location: Result<&Location, &str>) -> Result<bool, String> {
 
 async fn sign_out(storage: &Storage, root: &Url) -> Result<bool, String> {
     let _lock = storage.lock(LOCK).await?;
-    let Some(stored) = storage.read::<Credentials>(CREDENTIALS)? else {
+    let Some(stored) = read_stored(storage)? else {
         return Ok(true);
     };
     let revoked = revoke(root, &stored.refresh_token).await;
@@ -511,7 +528,7 @@ mod tests;
 pub(crate) fn secret_values(location: Option<&Location>) -> Vec<String> {
     let mut known = location
         .and_then(|location| Storage::inspect(location).ok())
-        .and_then(|storage| storage.read::<Credentials>(CREDENTIALS).ok().flatten())
+        .and_then(|storage| read_stored(&storage).ok().flatten())
         .map(|saved| vec![saved.access_token, saved.refresh_token])
         .unwrap_or_default();
     if let Some(path) = auth_file() {

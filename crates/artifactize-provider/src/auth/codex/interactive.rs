@@ -355,6 +355,9 @@ pub(super) async fn sign_in_opening(
     .map_err(|error| error.message)?;
     let credentials = credentials(tokens, now()?)?;
     let _lock = storage.lock(LOCK).await?;
+    // A fresh sign-in may replace malformed old state as well.
+    let _ = super::read_stored(storage);
+    credentials.record(storage);
     storage.save(CREDENTIALS, &credentials)
 }
 

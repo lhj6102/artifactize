@@ -60,6 +60,10 @@ impl Location {
         self
     }
 
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refusal.is_some()
+    }
+
     /// Read-only import for callers upgrading an old credential store. In-memory bytes are
     /// not a path; the provider never opens the old directory. Mutations use the new store.
     #[doc(hidden)]
@@ -75,9 +79,10 @@ impl Location {
         let Some(reason) = &self.refusal else {
             return Ok(None);
         };
-        match self.path.join(file).symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(reason.clone())),
-            _ => Err(reason.clone()),
+        if platform::entry_missing(&self.path.join(file)) {
+            Ok(Some(reason.clone()))
+        } else {
+            Err(reason.clone())
         }
     }
 }
