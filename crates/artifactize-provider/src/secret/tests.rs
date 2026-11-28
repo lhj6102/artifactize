@@ -78,3 +78,15 @@ fn inventory_never_echoes_the_marker_or_debug_escaped_values() {
     assert!(!clean.contains(key) && !clean.contains(escaped) && !clean.contains(REDACTED));
     assert!(clean.starts_with("prefix ") && clean.ends_with(" end"));
 }
+
+#[test]
+fn redaction_sees_surrogate_pairs_and_escaped_slashes_in_nested_json() {
+    let token = "fixture/\u{1f642}/secret";
+    let inner = r#"{"fixture\/🙂\/secret":"fixture/🙂/secret"}"#;
+    let text = serde_json::json!({"nested": inner}).to_string();
+    let inventory = Inventory::new([token.into()]);
+    let clean: serde_json::Value = serde_json::from_str(&inventory.scrub(&text)).unwrap();
+    let clean: serde_json::Value = serde_json::from_str(clean["nested"].as_str().unwrap()).unwrap();
+    assert_eq!(clean, serde_json::json!({"[REDACTED]":"[REDACTED]"}));
+    assert!(!inventory.contains(&clean.to_string()));
+}

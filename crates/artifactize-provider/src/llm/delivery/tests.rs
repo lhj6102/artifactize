@@ -149,3 +149,41 @@ fn summary_deltas_and_completed_items_cannot_reassemble_a_credential() {
         .collect();
     assert_eq!(completed, "before [REDACTED] after");
 }
+
+#[test]
+fn completion_does_not_reassemble_credentials_across_delivery_kinds() {
+    use rig_core::message::Reasoning;
+    let key = "fixture-two-channel-key";
+    let (head, tail) = key.split_at(key.len() / 2);
+    let inventory = Inventory::new([key.to_owned()]);
+    let sink = Sink::with_inventory(inventory.clone());
+    sink.delta(
+        DeliveryKind::Text,
+        Block::text(0),
+        &format!("before {head}"),
+    );
+    let live: String = sink
+        .take(1, 1)
+        .into_iter()
+        .map(|event| event.text)
+        .collect();
+    sink.final_response(
+        &[
+            AssistantContent::text(format!("before {head}")),
+            AssistantContent::Reasoning(
+                Reasoning {
+                    id: Some("fixture".into()),
+                    content: vec![ReasoningContent::Summary(format!("{tail} after"))],
+                }
+                .sealed("fixture"),
+            ),
+        ],
+        &inventory,
+    );
+    let complete: String = sink
+        .take(1, 1)
+        .into_iter()
+        .map(|event| event.text)
+        .collect();
+    assert!(!format!("{live}{complete}").contains(key));
+}

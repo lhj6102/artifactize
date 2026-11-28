@@ -37,6 +37,10 @@ impl StreamRedactor {
         }
     }
 
+    pub(super) fn marker(&self) -> &str {
+        &self.replacement
+    }
+
     /// Push a chunk and emit the safe prefix whose characters can no longer begin or extend into
     /// any known secret.
     pub fn push(&mut self, chunk: &str) -> String {

@@ -16,7 +16,12 @@ pub const WITHHELD: &str = "[withheld: it contained part of the credential sent]
 /// `max_chars` characters.
 pub fn server_text(text: &str, secrets: &[&str], max_chars: usize) -> String {
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
-    if secrets.iter().any(|secret| holds_piece(&text, secret)) {
+    if !secrets.is_empty()
+        && escapes::matches(&text, |spelling| {
+            let visible: String = spelling.chars().filter(|c| !c.is_control()).collect();
+            secrets.iter().any(|secret| holds_piece(&visible, secret))
+        })
+    {
         return StreamRedactor::new(secrets.iter().map(|value| (*value).to_owned()))
             .redact_all(WITHHELD);
     }
@@ -38,6 +43,7 @@ fn holds_piece(text: &str, secret: &str) -> bool {
 #[cfg(test)]
 mod tests;
 
+mod escapes;
 pub(crate) mod history;
 mod stream;
 pub use stream::{REDACTED, StreamRedactor};
@@ -62,10 +68,10 @@ impl Inventory {
         providers: Option<&crate::auth::Location>,
         codex: Option<&crate::auth::Location>,
     ) -> Self {
-        Self::new(
-            crate::auth::providers::secret_values(providers)
-                .chain(crate::auth::codex::secret_values(codex)),
-        )
+        match crate::auth::codex::secret_values(codex) {
+            Ok(codex) => Self::new(crate::auth::providers::secret_values(providers).chain(codex)),
+            Err(_) => Self::withheld(),
+        }
     }
 
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
@@ -119,14 +125,22 @@ impl Inventory {
 
     pub fn contains(&self, text: &str) -> bool {
         self.unavailable && !text.is_empty()
-            || self.values.iter().any(|secret| text.contains(secret))
+            || !self.values.is_empty()
+                && escapes::matches(text, |text| {
+                    self.values.iter().any(|secret| text.contains(secret))
+                })
     }
 
     pub fn scrub(&self, text: &str) -> String {
         if !self.contains(text) {
             return text.to_owned();
         }
-        self.stream().redact_all(text)
+        if !text.contains('\\') {
+            return self.stream().redact_all(text);
+        }
+        let mut clean = text.to_owned();
+        self.scrub_escaped(text, &mut [&mut clean]);
+        clean
     }
 
     /// Scrub text items as one display stream, retaining their order and item count.
@@ -136,6 +150,10 @@ impl Inventory {
         }
         let joined: String = parts.iter().map(|part| part.as_str()).collect();
         if !self.contains(&joined) {
+            return;
+        }
+        if joined.contains('\\') {
+            self.scrub_escaped(&joined, parts);
             return;
         }
         let mut stream = self.stream();
@@ -148,10 +166,51 @@ impl Inventory {
             .push_str(&stream.flush());
     }
 
+    fn scrub_escaped(&self, joined: &str, parts: &mut [&mut String]) {
+        let ranges = (!self.unavailable)
+            .then(|| escapes::spans(joined, &self.values))
+            .flatten();
+        let Some(ranges) = ranges else {
+            parts.iter_mut().for_each(|part| part.clear());
+            return;
+        };
+        let pattern = self.stream();
+        let marker = pattern.marker();
+        let mut offset = 0;
+        let mut ranges = ranges.into_iter().peekable();
+        for part in parts.iter_mut() {
+            let end = offset + part.len();
+            let mut cursor = offset;
+            let mut clean = String::new();
+            while let Some(range) = ranges.peek().filter(|range| range.start < end) {
+                if range.start >= cursor {
+                    clean.push_str(&joined[cursor..range.start]);
+                    clean.push_str(marker);
+                }
+                cursor = end.min(range.end);
+                if range.end > end {
+                    break;
+                }
+                ranges.next();
+            }
+            clean.push_str(&joined[cursor..end]);
+            **part = clean;
+            offset = end;
+        }
+        let clean: String = parts.iter().map(|part| part.as_str()).collect();
+        if self.contains(&clean) {
+            // Removing a range may change the interpretation of surrounding escapes.
+            parts.iter_mut().for_each(|part| part.clear());
+        }
+    }
+
     pub(crate) fn contains_piece(&self, text: &str) -> bool {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
         self.unavailable && !text.is_empty()
-            || self.values.iter().any(|secret| holds_piece(&text, secret))
+            || !self.values.is_empty()
+                && escapes::matches(text, |spelling| {
+                    let text: String = spelling.chars().filter(|c| !c.is_control()).collect();
+                    self.values.iter().any(|secret| holds_piece(&text, secret))
+                })
     }
 
     pub fn diagnostic(&self, text: &str, max_chars: usize) -> String {
@@ -173,7 +232,7 @@ impl Inventory {
                 *text = self.scrub(text);
                 true
             }
-            Value::Number(number) if self.contains(&number.to_string()) => {
+            Value::Number(_) | Value::Bool(_) if self.contains(&value.to_string()) => {
                 *value = Value::Null;
                 true
             }

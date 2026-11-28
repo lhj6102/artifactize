@@ -213,6 +213,14 @@ impl<'a> Driver<'a> {
         calls: Vec<ToolCall>,
         handler: &mut impl Handler,
     ) -> Result<Message, Failure> {
+        use crate::auth::codex::import_stamp;
+        let import_changed = || {
+            Failure::new(
+                Code::Configuration,
+                "Imported credentials changed during tool execution; tool output was withheld.",
+            )
+        };
+        let import = import_stamp().map_err(|_| import_changed())?;
         let mut results = Vec::new();
         let mut failed = Vec::new();
         let mut stopped = None;
@@ -238,6 +246,9 @@ impl<'a> Driver<'a> {
                 stopped = Some(failure);
                 break;
             }
+        }
+        if import_stamp().map_err(|_| import_changed())? != import {
+            return Err(import_changed());
         }
         let inventory = self.client.inventory();
         scrub_results(&inventory, &mut results)

@@ -110,7 +110,7 @@ impl Codex {
     /// Callers must never print or log the token it carries.
     pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
         let location = self.location.as_ref().map_err(String::as_str);
-        let before = crate::secret::Inventory::new(auth::secret_values(location.ok()));
+        let before = crate::secret::Inventory::read(None, location.ok());
         self.known
             .lock()
             .expect("known credentials lock")
