@@ -204,6 +204,7 @@ pub(crate) fn runtime_image(
         Ok(file) => {
             let canonical = super::canonicalize(&config)?;
             if !super::same_file(&file, &canonical)?
+                || !super::launch_source::outside_repository(&config)?
                 || !super::launch_source::outside_repository(&canonical)?
             {
                 return Err(io::Error::new(
@@ -238,13 +239,45 @@ pub(crate) fn runtime_image(
     Ok((image, bytes))
 }
 
+/// A Windows isolated path descriptor can override the command-line isolation flags and
+/// import `site` before the verified entry. Do not hand one to the native Python loader.
+#[cfg(windows)]
+pub(crate) fn reject_python_path_override(runtime: &Path) -> io::Result<()> {
+    if let Some(parent) = runtime.parent() {
+        for entry in std::fs::read_dir(parent)? {
+            let name = entry?.file_name();
+            if name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("._pth")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "ACP Python cannot use an interpreter with an isolated path descriptor",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn reject_python_path_override(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) struct PythonLibrary {
+    pub root: std::path::PathBuf,
+    pub installation: std::path::PathBuf,
+}
+
 /// Python under venv/bin or venv/Scripts has a private installation root. Give the staged
 /// entry point those libraries explicitly, instead of invoking site startup from the venv.
 pub(crate) fn python_libraries(
     declared: &Path,
     resolved: &Path,
     configuration: &[u8],
-) -> io::Result<Vec<std::path::PathBuf>> {
+) -> io::Result<Vec<PythonLibrary>> {
     let system_site = configuration.is_empty()
         || std::str::from_utf8(configuration)
             .map_err(io::Error::other)?
@@ -257,11 +290,22 @@ pub(crate) fn python_libraries(
     let prefixes = std::iter::once(declared)
         .chain(system_site.then_some(resolved))
         .filter_map(|path| path.parent().and_then(Path::parent));
-    let mut libraries = Vec::new();
+    let mut libraries: Vec<PythonLibrary> = Vec::new();
     for prefix in prefixes {
-        for library in site_libraries(prefix)? {
-            if !libraries.contains(&library) {
-                libraries.push(library);
+        let installation = super::canonicalize(prefix)?;
+        for library in site_libraries(&installation)? {
+            let root = super::canonicalize(&library)?;
+            if !super::is_within(&root, &installation) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Python package directory is outside its installation",
+                ));
+            }
+            if !libraries.iter().any(|element| element.root == root) {
+                libraries.push(PythonLibrary {
+                    root,
+                    installation: installation.clone(),
+                });
             }
         }
     }
@@ -304,23 +348,40 @@ fn site_libraries(prefix: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     Ok(result)
 }
 
-/// Preserve execute permission for bundled native tools copied out of installed packages.
+/// Preserve whether a bundled native tool is executable in the source installation.
 #[cfg(unix)]
-pub(crate) fn preserve_execution(source: &File, target: &File) -> io::Result<()> {
+pub(crate) fn executable(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    // Any execute bit marks an executable source; its private copy is owner-only.
     const EXECUTE: u32 = 0o111;
+    Ok(file.metadata()?.permissions().mode() & EXECUTE != 0)
+}
+
+#[cfg(unix)]
+pub(crate) fn set_executable(file: &File, executable: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     const OWNER_RWX: u32 = 0o700;
-    if source.metadata()?.permissions().mode() & EXECUTE != 0 {
-        target.set_permissions(std::fs::Permissions::from_mode(OWNER_RWX))?;
+    if executable {
+        file.set_permissions(std::fs::Permissions::from_mode(OWNER_RWX))?;
     }
     Ok(())
 }
 
 #[cfg(windows)]
-pub(crate) fn preserve_execution(_: &File, _: &File) -> io::Result<()> {
+pub(crate) fn executable(_: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn set_executable(_: &File, _: bool) -> io::Result<()> {
     Ok(())
 }
+
+/// Node must preserve the descriptor-relative names of the detached Linux mount.
+#[cfg(target_os = "linux")]
+pub(crate) const NODE_SNAPSHOT_FLAGS: &[&str] =
+    &["--preserve-symlinks", "--preserve-symlinks-main"];
+#[cfg(not(target_os = "linux"))]
+pub(crate) const NODE_SNAPSHOT_FLAGS: &[&str] = &[];
 
 #[cfg(target_os = "linux")]
 fn native_magic(magic: [u8; 4]) -> bool {

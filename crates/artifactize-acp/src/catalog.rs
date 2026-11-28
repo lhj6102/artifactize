@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::State;
 use crate::{
+    launcher::Arguments,
     platform, process,
     storage::{Storage, Tokens},
 };
@@ -978,12 +979,12 @@ async fn probe_unredacted(
         return entry.availability.clone();
     }
 
+    drop(probe_dir);
     let redactor = inventory.stream_with(spec.known_secrets());
     let availability = scrub_availability(
         run_live_probe(spec, &resolved, worktree, inventory).await,
         &redactor,
     );
-    drop(probe_dir);
     if let Ok(mut cache) = probe_cache().lock() {
         cache.insert(
             cache_key,
@@ -1091,28 +1092,26 @@ fn scrub_availability(
 pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
     let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", None)
         .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
-    let resolved = trust::resolve_executable(&spec.program, None, false)?;
-    let mut args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
+    let mut args = spec.args.clone();
     if spec.id.as_str() == "antigravity" {
         args.push("--sandbox".into());
         args.push("--include-default-customizations=false".into());
     }
-    let command = process::Command {
-        program: resolved.into_os_string(),
-        args,
-        cwd: probe_dir.path().to_path_buf(),
-        env: spec.build_env(true),
-        timeout: PROBE_TIMEOUT,
-    };
-    let cancel = CancellationToken::new();
-    let mut child = process::spawn_supervised(&command, &cancel)
-        .await
-        .map_err(|error| format!("Cannot start {}: {error}.", spec.name))?;
+    let redactor = inventory(None).stream_with(spec.known_secrets());
+    let mut child = process::spawn_isolated(
+        spec,
+        Arguments::Launch(&args),
+        probe_dir.path(),
+        None,
+        &spec.build_env(true),
+        process::Invocation::Probe,
+    )
+    .await
+    .map_err(|error| redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))?;
     let stdout = child.stdout().take().expect("logout stdout piped");
     let stdin = child.stdin().take().expect("logout stdin piped");
     let mut stderr = child.stderr().take().expect("logout stderr piped");
     let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
-    let redactor = inventory(None).stream_with(spec.known_secrets());
     let mut conn = Connection::with_redactor(
         &spec.name,
         &spec.install_hint,
@@ -1176,7 +1175,7 @@ async fn run_live_probe(
     };
     let detected_version = probe_version(
         spec,
-        executable,
+        worktree,
         version_dir.path(),
         deadline,
         &cancel,
@@ -1222,21 +1221,22 @@ async fn run_live_probe(
         }
     };
 
-    let mut args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
+    let mut args = spec.args.clone();
     // For Antigravity empty-tempdir probes, disable default customizations cleanly.
     if spec.id.as_str() == "antigravity" {
         args.push("--sandbox".into());
         args.push("--include-default-customizations=false".into());
     }
-    let command = process::Command {
-        program: executable.as_os_str().to_owned(),
-        args,
-        cwd: probe_dir.path().to_path_buf(),
-        env: spec.probe_env(inventory),
-        timeout: PROBE_TIMEOUT,
-    };
-    let process_cancel = CancellationToken::new();
-    let mut child = match process::spawn_supervised(&command, &process_cancel).await {
+    let mut child = match process::spawn_isolated(
+        spec,
+        Arguments::Launch(&args),
+        probe_dir.path(),
+        worktree,
+        &spec.probe_env(inventory),
+        process::Invocation::Probe,
+    )
+    .await
+    {
         Ok(child) => child,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -1337,7 +1337,7 @@ pub(crate) async fn read_bounded_stderr(stderr: &mut tokio::process::ChildStderr
 
 async fn probe_version(
     spec: &AgentSpec,
-    executable: &Path,
+    worktree: Option<&Path>,
     probe_dir: &Path,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
@@ -1346,16 +1346,22 @@ async fn probe_version(
     if spec.version_args.is_empty() {
         return None;
     }
-    let command = process::Command {
-        program: executable.as_os_str().to_owned(),
-        args: spec.version_args.iter().map(OsString::from).collect(),
-        cwd: probe_dir.to_path_buf(),
-        env: spec.probe_env(inventory),
-        timeout: deadline
+    let output = process::run_isolated(
+        spec,
+        Arguments::Version {
+            launch: &spec.args,
+            version: &spec.version_args,
+        },
+        probe_dir,
+        worktree,
+        &spec.probe_env(inventory),
+        deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(INITIALIZE_TIMEOUT),
-    };
-    let output = process::run(command, cancel.clone()).await.ok()?;
+        cancel.clone(),
+    )
+    .await
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1583,14 +1589,14 @@ async fn install_pinned_npm(
         "{}@{}",
         spec.package_or_url, spec.exact_version
     )));
-    let command = process::Command {
-        program: OsString::from("npm"),
+    let command = process::Install {
+        tool: process::Installer::Npm,
         args,
         cwd: empty_cwd.path().to_path_buf(),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };
-    let output = process::run(command, CancellationToken::new())
+    let output = process::install(command)
         .await
         .map_err(|error| format!("Pinned npm install failed: {error}."))?;
     if !output.status.success() {
@@ -1631,8 +1637,8 @@ async fn install_pinned_uv(
 ) -> Result<PathBuf, String> {
     let empty_cwd = crate::workspace::isolated_probe("acp-uv-", repo).map_err(|e| e.to_string())?;
     let venv_dir = target_dir.join("venv");
-    let create = process::Command {
-        program: OsString::from("uv"),
+    let create = process::Install {
+        tool: process::Installer::Uv,
         args: vec![
             OsString::from("--no-config"),
             OsString::from("venv"),
@@ -1642,7 +1648,7 @@ async fn install_pinned_uv(
         env: platform::environment::installer_env(),
         timeout: VENV_CREATE_TIMEOUT,
     };
-    let created = process::run(create, CancellationToken::new())
+    let created = process::install(create)
         .await
         .map_err(|error| format!("Cannot create pinned uv venv: {error}."))?;
     if !created.status.success() {
@@ -1663,14 +1669,14 @@ async fn install_pinned_uv(
         "{}=={}",
         spec.package_or_url, spec.exact_version
     )));
-    let install = process::Command {
-        program: OsString::from("uv"),
+    let install = process::Install {
+        tool: process::Installer::Uv,
         args,
         cwd: empty_cwd.path().to_path_buf(),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };
-    let installed = process::run(install, CancellationToken::new())
+    let installed = process::install(install)
         .await
         .map_err(|error| format!("Pinned uv install failed: {error}."))?;
     if !installed.status.success() {
@@ -1855,17 +1861,11 @@ pub fn compute_launcher_fingerprint(
     spec: &AgentSpec,
     worktree: &Path,
 ) -> Result<LauncherFingerprint, String> {
-    let (declared, resolved) = trust::executable_paths(
-        &spec.program,
-        Some(worktree),
-        spec.reject_worktree_executable,
-    )?;
-    let excluded = spec.reject_worktree_executable.then_some(worktree);
-    Ok(crate::launcher::Launcher::open(
-        (declared, resolved),
-        &spec.args,
+    Ok(crate::launcher::Launcher::plan(
+        spec,
+        Arguments::Launch(&spec.args),
         worktree,
-        excluded,
+        Some(worktree),
         &spec.build_env(true),
         false,
     )?

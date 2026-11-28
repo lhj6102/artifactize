@@ -10,6 +10,7 @@ pub(crate) mod launch_source;
 pub mod path_serde;
 pub mod paths;
 pub mod program;
+pub(crate) mod script_stage;
 
 pub use artifactize_foundation::platform::{
     executable::{
@@ -239,3 +240,39 @@ pub fn program_path(command: &str) -> std::io::Result<std::path::PathBuf> {
     }
     files::path_from_text(command)
 }
+
+#[cfg(windows)]
+pub(crate) async fn spawn_windowless_verified(
+    command: tokio::process::Command,
+) -> io::Result<Child> {
+    use artifactize_foundation::platform::process;
+    use std::process::Stdio;
+
+    // `Launch` has already pinned the exact native application and directory. The Windows
+    // supervisor's handoff entry takes a resolved command so it can apply CREATE_NO_WINDOW
+    // when it also sets CREATE_SUSPENDED. Do not perform another PATH lookup.
+    let prepared = command.as_std();
+    let mut windowless =
+        process::resolved_command(Path::new(prepared.get_program()), prepared.get_args())?;
+    windowless.env_clear();
+    for (key, value) in prepared
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+    {
+        windowless.env(key, value);
+    }
+    windowless
+        .current_dir(
+            prepared
+                .get_current_dir()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    process::spawn_windowless(windowless).await
+}
+
+#[cfg(unix)]
+pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;

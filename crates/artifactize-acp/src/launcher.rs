@@ -12,6 +12,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
+    catalog::AgentSpec,
     platform,
     trust::{self, LauncherFingerprint},
 };
@@ -28,6 +29,39 @@ const UNSUPPORTED: &str = "Cannot pin this ACP launcher. Use a native ACP execut
 
 type Environment = BTreeMap<OsString, OsString>;
 
+/// Version probes of an explicitly declared interpreter keep its script operand, but replace
+/// the agent arguments just like a native CLI's version probe.
+#[derive(Clone, Copy)]
+pub(crate) enum Arguments<'a> {
+    Launch(&'a [String]),
+    Version {
+        launch: &'a [String],
+        version: &'a [String],
+    },
+}
+
+impl<'a> Arguments<'a> {
+    fn cli(self) -> &'a [String] {
+        match self {
+            Self::Launch(args) => args,
+            Self::Version { version, .. } => version,
+        }
+    }
+
+    fn interpreter(self) -> &'a [String] {
+        match self {
+            Self::Launch(args) | Self::Version { launch: args, .. } => args,
+        }
+    }
+
+    fn script(self, script_args: &'a [String]) -> &'a [String] {
+        match self {
+            Self::Launch(_) => script_args,
+            Self::Version { version, .. } => version,
+        }
+    }
+}
+
 /// Match by the resolved process image, not the declared shim or its path on disk.
 pub(crate) struct Launcher {
     pub fingerprint: LauncherFingerprint,
@@ -35,13 +69,35 @@ pub(crate) struct Launcher {
     pub image: File,
     pub image_hash: String,
     pub args: Vec<OsString>,
-    pub stage: Option<platform::PrivateTempDir>,
+    pub stage: Option<platform::script_stage::Stage>,
 }
 
 impl Launcher {
-    pub fn open(
+    pub fn plan(
+        spec: &AgentSpec,
+        arguments: Arguments<'_>,
+        cwd: &Path,
+        worktree: Option<&Path>,
+        env: &Environment,
+        stage: bool,
+    ) -> Result<Self, String> {
+        let paths =
+            trust::executable_paths(&spec.program, worktree, spec.reject_worktree_executable)?;
+        let excluded = worktree.filter(|_| spec.reject_worktree_executable);
+        let checkout = excluded.and_then(|path| crate::workspace::identify(path).worktree_path);
+        Self::open(
+            paths,
+            arguments,
+            cwd,
+            checkout.as_deref().or(excluded),
+            env,
+            stage,
+        )
+    }
+
+    fn open(
         (declared, command): (PathBuf, PathBuf),
-        args: &[String],
+        arguments: Arguments<'_>,
         cwd: &Path,
         excluded: Option<&Path>,
         env: &Environment,
@@ -68,11 +124,18 @@ impl Launcher {
             }
             Ok(file)
         };
+        // A repository symlink can itself declare another native executable.
+        check_alias_source(&declared, &command)?;
+        let wrapper_source = || {
+            check_wrapper_source(&declared)?;
+            check_wrapper_source(&command)
+        };
+        let args = arguments.cli();
         let mut image = opened(&command)?;
         if let Some(interpreter) =
             platform::image::python_zip(&mut image).map_err(|error| error.to_string())?
         {
-            check_wrapper_source(&command)?;
+            wrapper_source()?;
             let interpreter = resolve_runtime(&interpreter, cwd, env)?;
             if !matches!(Runtime::from_path(&interpreter), Some(Runtime::Python)) {
                 return Err(UNSUPPORTED.into());
@@ -90,7 +153,7 @@ impl Launcher {
             Runtime::from_path(&declared).or_else(|| Runtime::from_path(&command))
             && platform::image::native(&mut image).map_err(|error| error.to_string())?
         {
-            let (flags, rest) = runtime.startup_flags(args);
+            let (flags, rest) = runtime.startup_flags(arguments.interpreter());
             let (entry, args) = rest
                 .split_first()
                 .filter(|(entry, _)| !entry.starts_with('-'))
@@ -103,7 +166,14 @@ impl Launcher {
                 shim: None,
                 flags,
             }
-            .open(command, args, cwd, excluded, stage, opened);
+            .open(
+                command,
+                arguments.script(args),
+                cwd,
+                excluded,
+                stage,
+                opened,
+            );
         }
         if platform::image::native(&mut image).map_err(|error| error.to_string())?
             && !platform::image::batch(&command)
@@ -122,6 +192,7 @@ impl Launcher {
                 stage: None,
             });
         }
+        wrapper_source()?;
         let mut bytes = Vec::new();
         image
             .take(SHIM_BYTES + 1)
@@ -208,11 +279,16 @@ impl Script<'_> {
     ) -> Result<Launcher, String> {
         let runtime_path = platform::canonicalize(&self.interpreter)
             .map_err(|error| format!("Cannot locate ACP interpreter: {error}."))?;
+        check_alias_source(&self.interpreter, &runtime_path)?;
         let (runtime_path, interpreter_config) = match self.runtime {
             Runtime::Node => (runtime_path, Vec::new()),
             Runtime::Python => platform::image::runtime_image(&self.interpreter, runtime_path)
                 .map_err(|error| format!("Cannot resolve ACP interpreter image: {error}."))?,
         };
+        if matches!(self.runtime, Runtime::Python) {
+            platform::image::reject_python_path_override(&runtime_path)
+                .map_err(|error| error.to_string())?;
+        }
         let mut image = open_image(&runtime_path)?;
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
@@ -231,13 +307,11 @@ impl Script<'_> {
             }
         };
         check_outside(&entry)?;
-        let stage = stage
-            .then(|| crate::workspace::isolated_probe("artifactize-acp-script-", Some(cwd)))
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let stage_root = stage.as_ref().map(|dir| dir.path());
-        let mut snapshot = Snapshot::new(stage_root, &check_outside);
-        snapshot.field(b"acp-script-launch-v1");
+        let draft = stage
+            .then(|| platform::script_stage::Draft::new(cwd))
+            .transpose()?;
+        let mut snapshot = Snapshot::new(draft, &check_outside);
+        snapshot.field(b"acp-script-launch-v2");
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
         snapshot.field(platform::path_text(&runtime_path).as_bytes());
         snapshot.field(image_hash.as_bytes());
@@ -245,11 +319,19 @@ impl Script<'_> {
         snapshot.field(self.shim.as_deref().unwrap_or_default());
         snapshot.field(trust::hash_args(self.flags).as_bytes());
         snapshot.field(platform::path_text(&entry).as_bytes());
+        let script = || -> Result<PathBuf, String> {
+            Ok(Path::new("script").join(entry.file_name().ok_or(UNSUPPORTED)?))
+        };
         let mut launch_args: Vec<OsString> = self.flags.iter().map(Into::into).collect();
-        let target = match self.runtime {
+        let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
-                if let Some(package) = node_root(&entry)? {
+                launch_args.extend(
+                    platform::image::NODE_SNAPSHOT_FLAGS
+                        .iter()
+                        .map(OsString::from),
+                );
+                let target = if let Some(package) = node_root(&entry)? {
                     check_outside(&package)?;
                     let relative = entry
                         .strip_prefix(&package)
@@ -259,19 +341,20 @@ impl Script<'_> {
                     } else {
                         "package"
                     };
-                    let package = snapshot.tree(&package, Path::new(layout))?;
-                    package.join(relative)
+                    snapshot.tree(&package, &package, Path::new(layout))?;
+                    Path::new(layout).join(relative)
                 } else {
-                    snapshot.entry(
-                        &entry,
-                        &Path::new("script").join(entry.file_name().ok_or(UNSUPPORTED)?),
-                    )?
-                }
+                    let target = script()?;
+                    snapshot.entry(&entry, &target)?;
+                    target
+                };
+                (target, None)
             }
             Runtime::Python => {
                 // Ignore environment paths and startup .pth/sitecustomize scripts; give the
                 // interpreter only the copied entrypoint and the libraries selected below.
-                launch_args.extend(["-I", "-S", "-u", "-c", PYTHON_ENTRY].map(OsString::from));
+                launch_args
+                    .extend(["-I", "-S", "-B", "-u", "-c", PYTHON_ENTRY].map(OsString::from));
                 let libraries = platform::image::python_libraries(
                     &self.interpreter,
                     &runtime_path,
@@ -281,23 +364,35 @@ impl Script<'_> {
                 let installed = libraries
                     .iter()
                     .enumerate()
-                    .map(|(index, root)| {
-                        let root =
-                            platform::canonicalize(root).map_err(|error| error.to_string())?;
-                        snapshot.tree(&root, &Path::new("lib").join(index.to_string()))
+                    .map(|(index, library)| {
+                        let target = Path::new("lib").join(index.to_string());
+                        snapshot.tree(&library.root, &library.installation, &target)?;
+                        Ok(target)
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
-                launch_args
-                    .push(std::env::join_paths(installed).map_err(|error| error.to_string())?);
-                snapshot.entry(
-                    &entry,
-                    &Path::new("script").join(entry.file_name().ok_or(UNSUPPORTED)?),
-                )?
+                    .collect::<Result<Vec<_>, String>>()?;
+                let target = script()?;
+                snapshot.entry(&entry, &target)?;
+                (target, Some(installed))
             }
         };
         snapshot.field(trust::hash_args(args).as_bytes());
+        let stage = snapshot
+            .draft
+            .map(platform::script_stage::Draft::seal)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let staged_path = |path: PathBuf| match &stage {
+            Some(stage) => stage.path().join(path),
+            None => path,
+        };
+        if let Some(libraries) = libraries {
+            launch_args.push(
+                std::env::join_paths(libraries.into_iter().map(staged_path))
+                    .map_err(|error| error.to_string())?,
+            );
+        }
         let digest = trust::hex_digest(&snapshot.digest.finalize());
-        launch_args.push(target.into_os_string());
+        launch_args.push(staged_path(target).into_os_string());
         launch_args.extend(args.iter().map(OsString::from));
         let fingerprint = LauncherFingerprint {
             resolved_executable: command,
@@ -318,6 +413,13 @@ impl Script<'_> {
 /// Use the staged script and pinned third-party libraries rather than re-reading startup
 /// configuration from a virtualenv, system site directory or workspace.
 const PYTHON_ENTRY: &str = "import os, runpy, sys; libs, entry, *args = sys.argv[1:]; sys.path[:0] = [os.path.dirname(entry), *filter(None, libs.split(os.pathsep))]; sys.argv[:] = [entry, *args]; runpy.run_path(entry, run_name='__main__')";
+
+fn check_alias_source(declared: &Path, resolved: &Path) -> Result<(), String> {
+    if !platform::paths_equal(declared, resolved) {
+        check_wrapper_source(declared)?;
+    }
+    Ok(())
+}
 
 fn check_wrapper_source(path: &Path) -> Result<(), String> {
     if !platform::launch_source::outside_repository(path).map_err(|error| error.to_string())? {
@@ -359,7 +461,7 @@ fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 struct Snapshot<'a> {
-    destination: Option<&'a Path>,
+    draft: Option<platform::script_stage::Draft>,
     check_outside: &'a dyn Fn(&Path) -> Result<(), String>,
     files: usize,
     bytes: u64,
@@ -368,11 +470,11 @@ struct Snapshot<'a> {
 
 impl<'a> Snapshot<'a> {
     fn new(
-        destination: Option<&'a Path>,
+        draft: Option<platform::script_stage::Draft>,
         check_outside: &'a dyn Fn(&Path) -> Result<(), String>,
     ) -> Self {
         Self {
-            destination,
+            draft,
             check_outside,
             files: 0,
             bytes: 0,
@@ -385,28 +487,21 @@ impl<'a> Snapshot<'a> {
         self.digest.update(bytes);
     }
 
-    fn destination(&self, target: &Path) -> PathBuf {
-        self.destination
-            .map_or_else(|| target.to_owned(), |dir| dir.join(target))
-    }
-
-    fn entry(&mut self, path: &Path, target: &Path) -> Result<PathBuf, String> {
+    fn entry(&mut self, path: &Path, target: &Path) -> Result<(), String> {
         (self.check_outside)(path)?;
         let file = open_absolute(path).map_err(|error| error.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err(UNSUPPORTED.into());
         }
-        self.copy(file, target)?;
-        Ok(self.destination(target))
+        self.copy(file, target)
     }
 
-    fn tree(&mut self, source: &Path, target: &Path) -> Result<PathBuf, String> {
+    fn tree(&mut self, source: &Path, link_root: &Path, target: &Path) -> Result<(), String> {
         (self.check_outside)(source)?;
         let directory =
             platform::open_verified_worktree(source).map_err(|error| error.to_string())?;
         self.field(platform::path_text(source).as_bytes());
-        self.directory(directory, source, source, target, &mut Vec::new())?;
-        Ok(self.destination(target))
+        self.directory(directory, link_root, source, target, &mut Vec::new())
     }
 
     fn directory(
@@ -425,9 +520,10 @@ impl<'a> Snapshot<'a> {
             return Err("ACP launch package contains a cyclic directory link.".into());
         }
         seen.push(identity);
-        if self.destination.is_some() {
-            platform::create_private_dir_all(&self.destination(target))
-                .map_err(|error| error.to_string())?;
+        self.field(b"directory");
+        self.field(target.as_os_str().as_encoded_bytes());
+        if let Some(draft) = &mut self.draft {
+            draft.directory(target).map_err(|error| error.to_string())?;
         }
         let entries = platform::files::read_dir(&directory).map_err(|error| error.to_string())?;
         let mut names = entries
@@ -455,6 +551,10 @@ impl<'a> Snapshot<'a> {
                         return Err("ACP launch package links outside its pinned root.".into());
                     }
                     (self.check_outside)(&canonical)?;
+                    // System Python packages may link nonlocal assets under their installed
+                    // prefix (for example locale data). Pin those bytes too, but never pull
+                    // another repository into the install via such a link.
+                    check_wrapper_source(&canonical)?;
                     let opened = open_absolute(&canonical).map_err(|error| error.to_string())?;
                     (opened, canonical)
                 }
@@ -477,18 +577,17 @@ impl<'a> Snapshot<'a> {
     fn copy(&mut self, mut file: File, target: &Path) -> Result<(), String> {
         // Hash bytes while copying them without allocating a second package in memory.
         const CHUNK_BYTES: usize = 64 * 1024;
-        self.field(platform::path_text(target).as_bytes());
-        let mut output = if let Some(destination) = self.destination {
-            let destination = destination.join(target);
-            platform::create_private_dir_all(destination.parent().ok_or(UNSUPPORTED)?)
-                .map_err(|e| e.to_string())?;
-            let output =
-                platform::private::create_private_file(&destination).map_err(|e| e.to_string())?;
-            platform::image::preserve_execution(&file, &output).map_err(|e| e.to_string())?;
-            Some(output)
-        } else {
-            None
-        };
+        self.field(b"file");
+        self.field(target.as_os_str().as_encoded_bytes());
+        let executable = platform::image::executable(&file).map_err(|e| e.to_string())?;
+        self.field(&[u8::from(executable)]);
+        let mut output = self
+            .draft
+            .as_mut()
+            .map(|draft| draft.create(target, executable))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let before = self.bytes;
         let mut hash = Sha256::new();
         let mut bytes = [0; CHUNK_BYTES];
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -506,7 +605,11 @@ impl<'a> Snapshot<'a> {
                 out.write_all(&bytes[..count]).map_err(|e| e.to_string())?;
             }
         }
-        self.field(&hash.finalize());
+        let digest: [u8; 32] = hash.finalize().into();
+        self.field(&digest);
+        if let Some(draft) = &mut self.draft {
+            draft.record(target, digest, self.bytes - before, executable);
+        }
         Ok(())
     }
 }
