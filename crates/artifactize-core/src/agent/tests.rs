@@ -16,10 +16,7 @@ use crate::{
 };
 use rig_core::message::AssistantContent;
 
-mod budgets;
 mod follow_up;
-mod issues;
-mod repair;
 mod tool_sessions;
 
 const SESSION: &str = "0f4c2a9e-review-session";
@@ -280,21 +277,6 @@ fn final_openai() -> MockHttpResponse {
             "output_tokens_details":{"reasoning_tokens":2},
         }),
     )
-}
-
-/// An Anthropic final answer of `text`.
-fn anthropic_text(text: &str) -> MockHttpResponse {
-    sse(vec![
-        json!({"type":"message_start","message":{
-            "id":"msg_1","type":"message","role":"assistant","model":"exact-model",
-            "content":[],"usage":{"input_tokens":1,"output_tokens":0}
-        }}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
-        json!({"type":"content_block_stop","index":0}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
-        json!({"type":"message_stop"}),
-    ])
 }
 
 fn anthropic_response(tools: bool, stop: &str) -> MockHttpResponse {
@@ -876,28 +858,4 @@ async fn instruction_names_artifacts_and_lists_each_once_without_paths() {
          {\"name\":\"b\",\"role\":\"input\",\"tools\":[\"b-tools_read_b\"]}]"
     );
     assert!(!body.to_string().contains("input.txt"));
-}
-
-#[test]
-fn a_review_deadline_comes_from_the_profile_then_the_variable_then_thirty_minutes() {
-    let minute = std::time::Duration::from_secs(60);
-    assert_eq!(resolve_timeout(None, None).unwrap(), 30 * minute);
-    assert_eq!(
-        resolve_timeout(None, Some("90000".into())).unwrap(),
-        std::time::Duration::from_millis(90_000)
-    );
-    // A profile's own timeout_ms is what that review asked for, whatever the variable says.
-    assert_eq!(
-        resolve_timeout(Some(minute), Some("90000".into())).unwrap(),
-        minute
-    );
-    for invalid in ["0", "ten minutes", "-5", ""] {
-        let failure = resolve_timeout(None, Some(invalid.into())).unwrap_err();
-        assert_eq!(failure.code, error::Code::AgentError);
-        assert!(
-            failure.message.contains(TIMEOUT_VARIABLE),
-            "{}",
-            failure.message
-        );
-    }
 }

@@ -10,13 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{config::Priority, runtime::Verdict};
 
-/// An Agent's issue: how important it is and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentIssue {
-    pub priority: Priority,
-    pub reason: String,
-}
+pub use artifactize_harness::verdict::AgentIssue;
 
 /// A person's issue: what must change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

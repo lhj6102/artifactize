@@ -43,8 +43,7 @@ where
     .map(Some)
 }
 
-/// Millisecond timeouts retain the signed 32-bit external protocol bound.
-pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
+pub use artifactize_harness::budgets::MAX_TIMEOUT_MS;
 
 pub(super) fn timeout_number<E: Error>(number: Number) -> Result<std::time::Duration, E> {
     let value = number

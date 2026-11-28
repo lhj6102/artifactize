@@ -31,11 +31,7 @@ async fn every_backend_is_sent_the_issues_schema_and_the_verdict_follows_red_at(
                 .await;
             let mut saved = answer.clone();
             saved["verdict"] = json!(verdict);
-            assert_eq!(
-                review.result.unwrap().into_json(),
-                saved,
-                "{backend} {answer}"
-            );
+            assert_eq!(json!(review.result.unwrap()), saved, "{backend} {answer}");
             let body: Value = serde_json::from_slice(&http.requests()[0].body).unwrap();
             let format = if backend == "openai" {
                 &body["text"]["format"]

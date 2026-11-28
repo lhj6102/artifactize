@@ -460,11 +460,6 @@ pub(crate) fn marker_metadata(path: &std::path::Path) -> std::io::Result<std::fs
 }
 
 #[cfg(test)]
-pub(crate) fn successful_outcome() -> ProcessOutcome {
-    ProcessOutcome::from_native(std::process::ExitStatus::default())
-}
-
-#[cfg(test)]
 mod stop_tests {
     use super::*;
     use std::{path::PathBuf, time::Duration};

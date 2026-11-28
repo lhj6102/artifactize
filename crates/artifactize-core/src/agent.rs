@@ -1,7 +1,7 @@
 //! Scoped, sequential Agent reviews with budgets and one tools-disabled result repair, and
 //! follow-ups that continue a saved review's conversation.
 
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, path::Path};
 
 mod chat;
 mod claude_agent;
@@ -10,12 +10,14 @@ pub mod error;
 pub mod session;
 pub mod verdict;
 
+use artifactize_harness::{self as harness, budgets::Budgets};
 use artifactize_provider::llm::driver;
 use rig_core::{
     completion::{CompletionRequest, ToolDefinition},
-    message::{ImageMediaType, Message, ToolCall, ToolChoice, ToolResultContent},
+    message::{ImageMediaType, Message, ToolCall, ToolResultContent},
 };
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::json;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -31,49 +33,8 @@ use crate::{
     tools::{Content, Registry, ToolResult},
 };
 
-/// The variable that sets an Agent review's deadline, in milliseconds, when its profile sets
-/// no `timeout_ms`.
-pub const TIMEOUT_VARIABLE: &str = "ARTIFACTIZE_AGENT_TIMEOUT_MS";
-
-/// An Agent review's deadline without `timeout_ms` or [`TIMEOUT_VARIABLE`]: long enough for a
-/// careful review of a large Artifact, bounded so an unattended review still ends.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-
-/// An Agent review's deadline: the profile's `timeout_ms`, else [`TIMEOUT_VARIABLE`], else
-/// [`DEFAULT_TIMEOUT`]. A variable that is not a valid timeout fails the review, naming it.
-pub(crate) fn timeout(declared: Option<Duration>) -> Result<Duration, Failure> {
-    resolve_timeout(
-        declared,
-        crate::platform::environment::var(TIMEOUT_VARIABLE),
-    )
-}
-
-/// [`timeout`] given the variable's value.
-fn resolve_timeout(
-    declared: Option<Duration>,
-    variable: Option<std::ffi::OsString>,
-) -> Result<Duration, Failure> {
-    if let Some(declared) = declared {
-        return Ok(declared);
-    }
-    let Some(value) = variable else {
-        return Ok(DEFAULT_TIMEOUT);
-    };
-    value
-        .to_str()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|ms| (1..=crate::config::validation::MAX_TIMEOUT_MS).contains(ms))
-        .map(Duration::from_millis)
-        .ok_or_else(|| {
-            Failure::new(
-                error::Code::AgentError,
-                format!(
-                    "{TIMEOUT_VARIABLE} must be a whole number of milliseconds from 1 to {}, not {value:?}.",
-                    crate::config::validation::MAX_TIMEOUT_MS
-                ),
-            )
-        })
-}
+pub use artifactize_harness::budgets::TIMEOUT_VARIABLE;
+use artifactize_harness::budgets::timeout;
 
 /// What every follow-up's question starts with, before the person's message: the review's
 /// system prompt still asks for JSON issues, and this turn sets that aside.
@@ -149,9 +110,29 @@ pub async fn execute(
         llm::Route::Http(route) => Client::at(route, model, state, &config.root).map(Some),
     });
     match client {
-        Ok(None) => claude_agent::review(config, eval, output, recorder, cancellation, tools).await,
+        Ok(None) => {
+            run_review(
+                ReviewBackend::Claude,
+                config,
+                eval,
+                output,
+                recorder,
+                cancellation,
+                tools,
+            )
+            .await
+        }
         Ok(Some(client)) => {
-            review(&client, config, eval, output, recorder, cancellation, tools).await
+            run_review(
+                ReviewBackend::Http(&client),
+                config,
+                eval,
+                output,
+                recorder,
+                cancellation,
+                tools,
+            )
+            .await
         }
         Err(error) => Review {
             result: Err(error),
@@ -160,6 +141,179 @@ pub async fn execute(
     }
 }
 
+enum ReviewBackend<'a> {
+    Http(&'a Client),
+    Claude,
+}
+
+async fn run_review(
+    route: ReviewBackend<'_>,
+    config: &RepoConfig,
+    eval: &Eval,
+    output: &Path,
+    recorder: &mut Recorder,
+    cancellation: CancellationToken,
+    tools: &crate::tools::sessions::Sessions,
+) -> Review {
+    let mut attempts = Vec::new();
+    let result: Result<verdict::ValidatedResult, Failure> = async {
+        let Profile::Agent {
+            backend,
+            model,
+            reasoning,
+            timeout_ms,
+            max_tokens,
+            max_tool_calls,
+        } = eval.declaration.profile()
+        else {
+            unreachable!("Agent executor requires an Agent profile")
+        };
+        let limits = Budgets {
+            timeout: *timeout_ms,
+            max_tokens: *max_tokens,
+            max_tool_calls: *max_tool_calls,
+        }
+        .resolve()?;
+        let registry = Registry::new(config, &eval.id)?.with_sessions(tools);
+        let Prompt { system, text } = prompt_text(eval, &registry);
+        let system = match route {
+            ReviewBackend::Http(_) => system.to_owned(),
+            ReviewBackend::Claude => format!("{}{system}", claude_agent::HOST_NOTE),
+        };
+        let id = recorder.id().clone();
+        let review = harness::Review {
+            model,
+            reasoning: reasoning.map(crate::config::Reasoning::as_str),
+            cache_key: id.as_str(),
+            system,
+            prompt: text,
+            tools: definitions(registry.list()),
+            red_at: eval.declaration.red_at(),
+            limits,
+            cancellation: &cancellation,
+        };
+        let mut sink = ReviewSink {
+            registry: &registry,
+            output,
+            recorder,
+            attempts: &mut attempts,
+            header: Some(session::Header {
+                backend: Some(backend.clone()),
+                model: Some(model.clone()),
+                reasoning: *reasoning,
+                budgets: Some(session::Budgets {
+                    timeout_ms: Some(limits.timeout),
+                    max_tokens: limits.max_tokens,
+                    max_tool_calls: limits.max_tool_calls,
+                }),
+                ..session::Header::default()
+            }),
+        };
+        match route {
+            ReviewBackend::Http(client) => harness::review_http(&client.0, review, &mut sink).await,
+            ReviewBackend::Claude => {
+                harness::claude::review(
+                    review,
+                    llm::claude_agent::host(
+                        &crate::platform::temporary_directory(),
+                        Some(Toolset::Review(&registry).workspace_root()),
+                    ),
+                    &mut sink,
+                )
+                .await
+            }
+        }
+        .map(Into::into)
+    }
+    .await;
+    recorder.event(match &result {
+        Ok(result) => session::Kind::End(session::End::Completed(result.clone())),
+        Err(failure) => session::Kind::End(session::End::Failed {
+            code: Some(failure.code),
+            message: Some(failure.message.clone()),
+        }),
+    });
+    Review { result, attempts }
+}
+
+/// Adapt eval events to Verify's session format, and resolve calls against the eval's registry.
+struct ReviewSink<'a> {
+    registry: &'a Registry<'a>,
+    output: &'a Path,
+    recorder: &'a mut Recorder,
+    attempts: &'a mut Vec<Attempt>,
+    header: Option<session::Header>,
+}
+
+impl harness::Io for ReviewSink<'_> {
+    fn event(&mut self, event: harness::Event<'_>) {
+        use harness::Event;
+        match event {
+            Event::Started { parameters, tools } => {
+                let header = self
+                    .header
+                    .take()
+                    .expect("a review starts its session once");
+                self.recorder.start(session::Header {
+                    parameters,
+                    tools: Some(tools.to_vec()),
+                    ..header
+                });
+            }
+            Event::Message {
+                turn,
+                message,
+                repair,
+            } => self.recorder.message(turn, message, repair),
+            Event::ToolResults {
+                turn,
+                results,
+                failed,
+            } => self.recorder.tool_results(turn, results, failed),
+            Event::Delivery(delivery) => self
+                .recorder
+                .event(session::Kind::Delivery(delivery.into())),
+            Event::Attempt(attempt) => {
+                self.recorder.event(session::Kind::Attempt(attempt.clone()));
+                self.attempts.push(attempt);
+            }
+        }
+    }
+
+    async fn invoke(
+        &mut self,
+        name: &str,
+        arguments: serde_json::Value,
+        cancellation: CancellationToken,
+    ) -> harness::ToolOutput {
+        let result = self
+            .registry
+            .call(name, arguments, self.output, cancellation)
+            .await;
+        harness::ToolOutput {
+            failed: result.is_error(),
+            content: result
+                .into_content()
+                .into_iter()
+                .map(|block| match block {
+                    Content::Text { text } => harness::Content::Text(text),
+                    Content::Json { data } => harness::Content::Json(data),
+                    Content::Image { data, mime_type } => {
+                        use artifactize_tools::image::Mime;
+                        let mime = match mime_type {
+                            Mime::Png => harness::ImageMime::Png,
+                            Mime::Jpeg => harness::ImageMime::Jpeg,
+                            Mime::Webp => harness::ImageMime::Webp,
+                        };
+                        harness::Content::Image { data, mime }
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
 async fn review(
     client: &Client,
     config: &RepoConfig,
@@ -169,32 +323,16 @@ async fn review(
     cancellation: CancellationToken,
     tools: &crate::tools::sessions::Sessions,
 ) -> Review {
-    let mut review = Review {
-        result: Err(Failure::new(
-            Code::AgentError,
-            "Agent review did not complete.",
-        )),
-        attempts: Vec::new(),
-    };
-    review.result = run(
-        client,
+    run_review(
+        ReviewBackend::Http(client),
         config,
         eval,
         output,
         recorder,
-        &cancellation,
-        &mut review.attempts,
+        cancellation,
         tools,
     )
-    .await;
-    recorder.event(match &review.result {
-        Ok(result) => session::Kind::End(session::End::Completed(result.clone())),
-        Err(failure) => session::Kind::End(session::End::Failed {
-            code: Some(failure.code),
-            message: Some(failure.message.clone()),
-        }),
-    });
-    review
+    .await
 }
 
 /// The review and Chat loops execute tools through one narrow provider-independent boundary.
@@ -331,128 +469,6 @@ impl driver::Handler for TurnHandler<'_> {
             failed: result.is_error(),
             content: tool_content(result),
         })
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "review context, its recorder, budgets and prepared tool sessions"
-)]
-async fn run(
-    client: &Client,
-    config: &RepoConfig,
-    eval: &Eval,
-    output: &Path,
-    recorder: &mut Recorder,
-    cancellation: &CancellationToken,
-    attempts: &mut Vec<Attempt>,
-    tools: &crate::tools::sessions::Sessions,
-) -> Result<verdict::ValidatedResult, Failure> {
-    let Profile::Agent {
-        backend,
-        model,
-        reasoning,
-        timeout_ms,
-        max_tokens,
-        max_tool_calls,
-    } = eval.declaration.profile()
-    else {
-        unreachable!()
-    };
-    let timeout_ms = timeout(*timeout_ms)?;
-    let deadline = Instant::now() + timeout_ms;
-    let registry = Registry::new(config, &eval.id)?.with_sessions(tools);
-    let issues = verdict::Issues::new(eval.declaration.red_at());
-    let mut request = prompt(eval, &registry);
-    request.additional_params = Some(Client::parameters(
-        client.api(),
-        reasoning.map(crate::config::Reasoning::as_str),
-        recorder.id(),
-    )?);
-    Client::output_format(
-        client.api(),
-        request.additional_params.as_mut().expect("parameters set"),
-        issues.schema.clone(),
-    );
-    recorder.start(session::Header {
-        backend: Some(backend.clone()),
-        model: Some(model.clone()),
-        reasoning: *reasoning,
-        parameters: json!(request.additional_params),
-        budgets: Some(session::Budgets {
-            timeout_ms: Some(timeout_ms),
-            max_tool_calls: *max_tool_calls,
-            max_tokens: *max_tokens,
-        }),
-        tools: Some(request.tools.clone()),
-        ..session::Header::default()
-    });
-    let mut driver = driver::Driver::new(
-        &client.0,
-        driver::Options {
-            model,
-            deadline,
-            cancellation,
-            max_tokens: *max_tokens,
-            max_tool_calls: *max_tool_calls,
-        },
-    );
-    let mut handler = TurnHandler {
-        registry: Toolset::Review(&registry),
-        output,
-        recorder,
-        attempts,
-    };
-    for message in &request.chat_history {
-        handler
-            .recorder
-            .message(driver.next_number(), message, false);
-    }
-    let mut repairing = false;
-    loop {
-        let tools = if repairing {
-            driver::Tools::Disabled
-        } else {
-            driver::Tools::Offered
-        };
-        let response = match driver.run(&mut request, tools, &mut handler).await? {
-            driver::Answer::Final(response) => response,
-            driver::Answer::ToolsDisabled => {
-                return Err(Failure::new(
-                    Code::InvalidResult,
-                    "Invalid final Agent result after one format repair: tools are disabled.",
-                ));
-            }
-        };
-        let result = issues.parse_model(&driver::text(&response));
-        check_deadline(cancellation.is_cancelled(), deadline, Instant::now())?;
-        let repair = match result {
-            Ok(value) => return Ok(value),
-            Err(error) if repairing => {
-                return Err(Failure::new(
-                    Code::InvalidResult,
-                    format!("Invalid final Agent result after one format repair: {error}."),
-                ));
-            }
-            Err(error) => format!(
-                "Your final response did not match the required schema: {}",
-                verdict::Issues::repair_detail(error),
-            ),
-        };
-        repairing = true;
-        request.tools.clear();
-        request.tool_choice = Some(ToolChoice::None);
-        request.chat_history.push(Message::Assistant {
-            id: response.message_id,
-            content: response.choice,
-        });
-        let repair = Message::user(format!(
-            "{repair}\nReturn only one JSON object matching the schema."
-        ));
-        handler
-            .recorder
-            .message(driver.next_number(), &repair, true);
-        request.chat_history.push(repair);
     }
 }
 
@@ -677,13 +693,6 @@ fn tool_content(result: ToolResult) -> Vec<ToolResultContent> {
             }
         })
         .collect()
-}
-
-fn prompt(eval: &Eval, registry: &Registry<'_>) -> CompletionRequest {
-    let Prompt { system, text } = prompt_text(eval, registry);
-    let mut request = CompletionRequest::new(text).preamble(system);
-    request.tools = definitions(registry.list());
-    request
 }
 
 /// A review's system prompt and its first message.

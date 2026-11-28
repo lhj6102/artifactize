@@ -7,21 +7,23 @@ use rig_core::message::{Message, UserContent};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{Session, record, record::Counters};
+use super::{
+    channel::Channel,
+    command, mcp,
+    wire::{
+        self, Block, ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId, Delta, Finished, Line,
+        StreamEvent, System,
+    },
+};
 use crate::{
-    agent::{
-        error::{Code, Failure},
-        session::{self, DeliveryKind},
-    },
-    llm::{
-        self, Attempt,
-        claude_agent::{
-            channel::Channel,
-            command, mcp,
-            wire::{self, Block, Delta, Finished, Line, StreamEvent, System},
-        },
-        delivery::Sink,
-    },
-    types::{ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId, DeliveryBlock},
+    Event, Io, ToolOutput,
+    budgets::check_deadline,
+    error::{Attempt, Code, Failure},
+    verdict::Issues,
+};
+use artifactize_provider::{
+    llm::delivery::{self, Block as DeliveryBlock, DeliveryKind, Sink},
+    names::ModelId,
 };
 
 /// The text of one content block while it streams.
@@ -41,8 +43,8 @@ struct Response {
 }
 
 /// One Claude Code session's conversation.
-pub(super) struct Conversation<'a, 'r, R, W> {
-    pub(super) session: Session<'a, 'r>,
+pub(super) struct Conversation<'a, I, R, W> {
+    pub(super) session: Session<'a, I>,
     pub(super) channel: Channel<R, W>,
     /// Whether tool calls run; the format repair refuses them.
     pub(super) tools_open: bool,
@@ -57,8 +59,8 @@ pub(super) struct Conversation<'a, 'r, R, W> {
     limit: Option<wire::RateLimit>,
 }
 
-impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R, W> {
-    pub(super) fn new(session: Session<'a, 'r>, channel: Channel<R, W>) -> Self {
+impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I, R, W> {
+    pub(super) fn new(session: Session<'a, I>, channel: Channel<R, W>) -> Self {
         Self {
             session,
             channel,
@@ -80,7 +82,7 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
             biased;
             _ = cancellation.cancelled() => Err(Failure::cancelled()),
             _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
-            initialized = self.channel.initialize(Some(self.session.server)) => initialized.map(|_| ()),
+            initialized = self.channel.initialize(Some(&self.session.server)) => initialized.map(|_| ()),
         }
     }
 
@@ -88,7 +90,7 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
     /// structured output, or its text.
     pub(super) async fn ask(&mut self, text: &str) -> Result<String, Failure> {
         self.channel.send(&wire::user(text)).await?;
-        let mut cadence = tokio::time::interval(llm::delivery::CADENCE);
+        let mut cadence = tokio::time::interval(delivery::CADENCE);
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let (deadline, cancellation) =
@@ -243,12 +245,9 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
         &mut self,
         name: &str,
         arguments: serde_json::Value,
-    ) -> Result<crate::tools::ToolResult, Failure> {
+    ) -> Result<ToolOutput, Failure> {
         if !self.tools_open {
-            return Err(Failure::new(
-                Code::InvalidResult,
-                "Invalid final Agent result after one format repair: tools are disabled.",
-            ));
+            return Err(Issues::repair_tools_disabled());
         }
         self.calls = self.calls.saturating_add(1);
         if self
@@ -263,28 +262,24 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
             ));
         }
         let (deadline, cancellation) = (self.session.limits.deadline, self.session.cancellation);
-        super::super::check_deadline(
+        check_deadline(
             cancellation.is_cancelled(),
             deadline,
             tokio::time::Instant::now(),
         )?;
-        let invoke = self.session.registry.invoke(
-            name,
-            arguments,
-            self.session.output,
-            cancellation.clone(),
-        );
-        let result = if self.session.registry.durable_start(name) {
-            invoke.await
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(Failure::cancelled()),
-                _ = tokio::time::sleep_until(deadline) => return Err(Failure::timeout()),
-                result = invoke => result,
-            }
-        };
-        Ok(super::super::recorded_call(self.session.recorder, result))
+        if !self.session.tools.iter().any(|tool| tool.name == name) {
+            return Ok(ToolOutput::error("Unknown registered Agent tool."));
+        }
+        let invoke = self
+            .session
+            .io
+            .invoke(name, arguments, cancellation.clone());
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(Failure::cancelled()),
+            _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
+            result = invoke => Ok(result),
+        }
     }
 
     fn stream(&mut self, event: StreamEvent) -> Result<(), Failure> {
@@ -317,8 +312,8 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
             }
             StreamEvent::ContentBlockDelta { index, delta } => {
                 let text = match delta {
-                    Delta::TextDelta { text } => text,
-                    Delta::ThinkingDelta { thinking } => thinking,
+                    Delta::Text { text } => text,
+                    Delta::Thinking { thinking } => thinking,
                     Delta::Other => return Ok(()),
                 };
                 if let Some(streaming) = self.streaming.get_mut(&index) {
@@ -347,7 +342,7 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
         Ok(())
     }
 
-    fn check_model(&self, actual: Option<&crate::config::ModelId>) -> Result<(), Failure> {
+    fn check_model(&self, actual: Option<&ModelId>) -> Result<(), Failure> {
         match actual {
             Some(actual) if actual.as_str() != self.session.model.as_str() => Err(Failure::new(
                 Code::ProviderError,
@@ -413,9 +408,11 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
                 let message = Message::User {
                     content: vec![result],
                 };
-                self.session
-                    .recorder
-                    .tool_results(self.turn + 1, &message, &[failed]);
+                self.session.io.event(Event::ToolResults {
+                    turn: self.turn + 1,
+                    results: &message,
+                    failed: &[failed],
+                });
             }
         }
     }
@@ -425,13 +422,21 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
         let Some(response) = self.response.take() else {
             return;
         };
-        let recorder = &mut self.session.recorder;
+        let io = &mut self.session.io;
         if let Some(message) = record::assistant(&response.id, &response.blocks) {
-            recorder.message(response.turn, &message, false);
+            io.event(Event::Message {
+                turn: response.turn,
+                message: &message,
+                repair: false,
+            });
         }
         if !response.results.is_empty() {
             let (content, failed): (Vec<_>, Vec<_>) = response.results.into_iter().unzip();
-            recorder.tool_results(response.turn + 1, &Message::User { content }, &failed);
+            io.event(Event::ToolResults {
+                turn: response.turn + 1,
+                results: &Message::User { content },
+                failed: &failed,
+            });
         }
         let attempt = Attempt {
             turn: response.turn,
@@ -446,8 +451,7 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
             error: failure.map(|failure| failure.message.clone()),
             error_code: failure.map(|failure| failure.code),
         };
-        recorder.event(session::Kind::Attempt(attempt.clone()));
-        self.session.attempts.push(attempt);
+        io.event(Event::Attempt(attempt));
     }
 
     /// Record how the conversation failed: on the response being received, or on the turn
@@ -465,19 +469,17 @@ impl<'a, 'r, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, 'r, R
             error: Some(failure.message.clone()),
             error_code: Some(failure.code),
         };
-        self.session
-            .recorder
-            .event(session::Kind::Attempt(attempt.clone()));
-        self.session.attempts.push(attempt);
+        self.session.io.event(Event::Attempt(attempt));
     }
 
     /// Pass the text received since the last delivery on to the live view.
     fn deliver(&mut self) {
         let turn = self.turn.max(1);
         for delivery in self.sink.take(turn, 1) {
-            self.session
-                .recorder
-                .event(session::Kind::Delivery(delivery));
+            self.session.io.event(Event::Delivery(delivery));
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

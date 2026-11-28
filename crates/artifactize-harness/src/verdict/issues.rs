@@ -4,8 +4,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{MAX_RESPONSE_BYTES, ValidatedResult, bounded, bounded_result};
-use crate::{config::Priority, runtime::Verdict, store::AgentIssue};
+use super::{AgentIssue, Judgment, MAX_RESPONSE_BYTES, Priority, Verdict, bounded, bounded_result};
+
+use crate::error::{Code, Failure};
 
 /// The final answer's object. Providers' structured output needs an object root, so the list
 /// is its one field.
@@ -29,7 +30,7 @@ pub fn verdict(issues: &[AgentIssue], red_at: Option<Priority>) -> Verdict {
 }
 
 /// The result schema sent to the backend, and the eval's bar to judge the answer by.
-pub(in crate::agent) struct Issues {
+pub(crate) struct Issues {
     pub schema: Value,
     red_at: Option<Priority>,
 }
@@ -37,7 +38,7 @@ pub(in crate::agent) struct Issues {
 /// Print only the bare error in the saved failure. The detail goes to the repair turn.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-pub(in crate::agent) struct ModelError {
+pub(crate) struct ModelError {
     message: &'static str,
     detail: Option<String>,
 }
@@ -85,7 +86,7 @@ impl Issues {
         }
     }
 
-    pub fn parse_model(&self, text: &str) -> Result<ValidatedResult, ModelError> {
+    pub fn parse_model(&self, text: &str) -> Result<Judgment, ModelError> {
         if text.len() > MAX_RESPONSE_BYTES {
             return Err("over_size: final JSON exceeds 1 MiB".into());
         }
@@ -107,11 +108,31 @@ impl Issues {
             return Err("schema_mismatch: every issue needs a reason".into());
         }
         bounded_result(&value)?;
-        Ok(ValidatedResult {
+        Ok(Judgment {
             verdict: verdict(&answer.issues, self.red_at),
             issues: answer.issues,
-            earlier: serde_json::Map::new(),
         })
+    }
+
+    pub fn repair_prompt(error: ModelError) -> String {
+        format!(
+            "Your final response did not match the required schema: {}\nReturn only one JSON object matching the schema.",
+            Self::repair_detail(error),
+        )
+    }
+
+    pub fn repair_failed(error: ModelError) -> Failure {
+        Failure::new(
+            Code::InvalidResult,
+            format!("Invalid final Agent result after one format repair: {error}."),
+        )
+    }
+
+    pub fn repair_tools_disabled() -> Failure {
+        Failure::new(
+            Code::InvalidResult,
+            "Invalid final Agent result after one format repair: tools are disabled.",
+        )
     }
 
     /// The error with what failed in the answer, for the repair turn.

@@ -1,69 +1,24 @@
-//! The review conversation against a scripted Claude Code on the other end of the channel:
-//! what artifactize writes to Claude Code, and the issues, verdict, failures, attempts and saved
-//! conversation it makes of what Claude Code writes back.
+//! The native tool and event seam against a scripted Claude Code channel.
+use std::time::Duration;
 
-use std::{path::PathBuf, time::Duration};
-
-use rig_core::message::AssistantContent;
+use rig_core::{completion::ToolDefinition, message::AssistantContent};
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
+    time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::{config::read_workspace_config, llm::claude_agent::channel::Channel};
+use crate::{
+    Content,
+    budgets::Limits,
+    claude::{Session, judge},
+    verdict::{Judgment, Priority},
+};
 
-const SESSION: &str = "7d1c8e2a-claude-agent-session";
 const MODEL: &str = "claude-opus-5-5";
-/// Claude Code's version in a successful `initialize`.
 const VERSION: &str = "2.1.322";
-
-struct Fixture {
-    _directory: TempDir,
-    config: RepoConfig,
-    output: PathBuf,
-    state: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let directory = crate::test_os::tempdir();
-        let repo = directory.path().join("repo");
-        let output = directory.path().join("output");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&output).unwrap();
-        crate::test_declaration::write(
-            &repo,
-            repo.join("index.artf"),
-            json!({
-                "name": "a",
-                "evals": [{
-                    "id": "review",
-                    "title": "Review",
-                    "profile": {"kind": "agent", "backend": "claude-agent", "model": MODEL, "reasoning": "high"},
-                    "payload": {"instruction": "Check {a}"},
-                    "red_at": "P1",
-                }],
-                "views": {"agent_tools": {"read": {"builtin": "read"}}},
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            crate::test_declaration::source_path(repo.join("notes.txt")),
-            "the evidence line\n",
-        )
-        .unwrap();
-        let config = read_workspace_config(&repo).unwrap();
-        Self {
-            state: directory.path().join("state"),
-            _directory: directory,
-            config,
-            output,
-        }
-    }
-}
 
 /// Claude Code's end of the channel: what artifactize wrote, and what Claude Code writes.
 struct Claude {
@@ -224,62 +179,107 @@ impl Claude {
     }
 }
 
-/// The review's budgets in a test: a minute, and `max_tool_calls` calls.
+fn tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "a-tools_read_a".into(),
+        description: "Read the scoped evidence.".into(),
+        parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+    }
+}
+
+#[derive(Default)]
+struct Observer {
+    messages: Vec<Message>,
+    attempts: Vec<Attempt>,
+    deliveries: Vec<delivery::Delivery>,
+}
+
+impl Io for Observer {
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Message { message, .. } => self.messages.push(message.clone()),
+            Event::Delivery(delivery) => self.deliveries.push(delivery),
+            Event::Attempt(attempt) => self.attempts.push(attempt),
+            _ => {}
+        }
+    }
+
+    async fn invoke(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        _cancel: CancellationToken,
+    ) -> ToolOutput {
+        assert_eq!(name, "a-tools_read_a");
+        assert_eq!(arguments, json!({"path":"notes.txt"}));
+        ToolOutput {
+            failed: false,
+            content: vec![Content::Text("the evidence line".into())],
+        }
+    }
+}
+
 fn limits(max_tool_calls: Option<u64>) -> Limits {
+    let timeout = Duration::from_secs(60);
     Limits {
-        deadline: Instant::now() + Duration::from_secs(60),
+        timeout,
+        deadline: Instant::now() + timeout,
         max_tokens: None,
         max_tool_calls,
     }
 }
 
 struct Outcome {
-    result: Result<ValidatedResult, Failure>,
-    attempts: Vec<Attempt>,
-    fixture: Fixture,
+    result: Result<Judgment, Failure>,
+    io: Observer,
 }
 
-impl Outcome {
-    fn saved(&self) -> session::Conversation {
-        let path = session::path(&self.fixture.state, &SESSION.parse().unwrap());
-        session::Conversation::load(&path).unwrap().unwrap()
-    }
-}
-
-/// Run one review against Claude Code playing `script`.
 async fn review<F, Fut>(limits: Limits, script: F) -> Outcome
 where
     F: FnOnce(Claude) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let fixture = Fixture::new();
-    let eval = &fixture.config.evals[0];
-    let registry = Registry::new(&fixture.config, &eval.id).unwrap();
-    let findings = Issues::new(eval.declaration.red_at());
-    let server = Server::new(registry.list());
-    let mut recorder = Recorder::test(&fixture.state, SESSION);
-    recorder.start(session::Header::default());
-    let mut attempts = Vec::new();
+    let issues = Issues::new(Some(Priority::P1));
+    let (result, io) = exercise(limits, script, async |conversation| {
+        judge(conversation, "Review a.", &issues).await
+    })
+    .await;
+    Outcome { result, io }
+}
+
+type PipeConversation<'a> =
+    Conversation<'a, Observer, ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+async fn exercise<T, F, Fut, Run>(
+    limits: Limits,
+    script: F,
+    run: Run,
+) -> (Result<T, Failure>, Observer)
+where
+    F: FnOnce(Claude) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    Run: for<'a, 'b> AsyncFnOnce(&'a mut PipeConversation<'b>) -> Result<T, Failure>,
+{
+    let tools = [tool()];
     let cancellation = CancellationToken::new();
+    let mut io = Observer::default();
     let (ours, theirs) = channel();
     let model: ModelId = MODEL.parse().unwrap();
     let mut conversation = Conversation::new(
         Session {
-            server: &server,
-            registry: super::Toolset::Review(&registry),
-            output: &fixture.output,
+            server: mcp::Server::new(&tools),
+            tools: &tools,
             model: &model,
             limits,
             cancellation: &cancellation,
-            recorder: &mut recorder,
-            attempts: &mut attempts,
+            io: &mut io,
         },
         ours,
     );
     let (result, ()) = tokio::join!(
         async {
             let result = match conversation.initialize().await {
-                Ok(()) => judge(&mut conversation, "Review a.", &findings).await,
+                Ok(()) => run(&mut conversation).await,
                 Err(failure) => Err(failure),
             };
             if let Err(failure) = &result {
@@ -289,13 +289,7 @@ where
         },
         script(theirs),
     );
-    drop(conversation);
-    drop(recorder);
-    Outcome {
-        result,
-        attempts,
-        fixture,
-    }
+    (result, io)
 }
 
 #[tokio::test]
@@ -336,26 +330,30 @@ async fn a_review_runs_its_tools_in_artifactize_and_returns_the_issues_with_the_
     );
     // One attempt per response, with the highest usage Claude Code reported for it.
     let turns: Vec<_> = outcome
+        .io
         .attempts
         .iter()
         .map(|attempt| attempt.turn)
         .collect();
     assert_eq!(turns, [1, 2, 3]);
-    assert_eq!(outcome.attempts[0].usage["outputTokens"], 30);
-    let saved = outcome.saved();
-    let history = saved.history().unwrap();
-    let call = history.iter().find_map(|message| match message {
-        Message::Assistant { content, .. } => content.iter().find_map(|part| match part {
-            AssistantContent::ToolCall(call) => Some(call.function.name.as_str().to_owned()),
-            _ => None,
-        }),
-        _ => None,
-    });
-    assert_eq!(call.as_deref(), Some("a-tools_read_a"));
-    let delivered = saved
-        .wire_events()
+    assert_eq!(outcome.io.attempts[0].usage["outputTokens"], 30);
+    let call = outcome
+        .io
+        .messages
         .iter()
-        .any(|event| event["kind"] == "delivery" && event["text"] == "It holds.");
+        .find_map(|message| match message {
+            Message::Assistant { content, .. } => content.iter().find_map(|part| match part {
+                AssistantContent::ToolCall(call) => Some(call.function.name.as_str().to_owned()),
+                _ => None,
+            }),
+            _ => None,
+        });
+    assert_eq!(call.as_deref(), Some("a-tools_read_a"));
+    let delivered = outcome
+        .io
+        .deliveries
+        .iter()
+        .any(|delivery| delivery.text == "It holds.");
     assert!(delivered, "the text reached the live view");
 }
 
@@ -373,7 +371,7 @@ async fn a_tool_call_past_the_budget_is_refused_and_ends_the_review() {
     let failure = outcome.result.unwrap_err();
     assert_eq!(failure.code, Code::ProviderBudgetExceeded);
     assert_eq!(
-        outcome.attempts.last().unwrap().error_code,
+        outcome.io.attempts.last().unwrap().error_code,
         Some(Code::ProviderBudgetExceeded)
     );
 }
@@ -489,73 +487,19 @@ async fn an_answer_from_another_model_fails_the_review() {
 }
 
 #[tokio::test]
-async fn claude_code_chat_uses_the_worktree_and_verify_tools() {
-    let fixture = Fixture::new();
-    let context = crate::runs::Context::new(
-        &fixture.config.root,
-        Some(&fixture.state),
-        &crate::test_os::test_executable(),
-    )
-    .unwrap();
-    let tools = crate::chat::tools::Tools::new(&context, &fixture.output);
-    let server = Server::new(tools.list());
-    let mut recorder = Recorder::off(&SESSION.parse().unwrap());
-    let mut attempts = Vec::new();
-    let cancellation = CancellationToken::new();
-    let model = MODEL.parse().unwrap();
-    let (ours, mut provider) = channel();
-    let mut conversation = Conversation::new(
-        Session {
-            server: &server,
-            registry: Toolset::Chat(&tools),
-            output: &fixture.output,
-            model: &model,
-            limits: limits(None),
-            cancellation: &cancellation,
-            recorder: &mut recorder,
-            attempts: &mut attempts,
-        },
-        ours,
-    );
-    let (answer, ()) = tokio::join!(
-        async {
-            conversation.initialize().await.unwrap();
-            conversation.ask("Read the notes.").await.unwrap()
-        },
-        async {
-            let names = provider.start(VERSION).await;
-            for name in [
-                "read",
-                "list",
-                "glob",
-                "grep",
-                "edit",
-                "write",
-                "run_command",
-                "verify_start",
-                "verify_wait",
-                "config_graph",
-                "run_show",
-                "request_show",
-            ] {
-                assert!(
-                    names.iter().any(|offered| offered == name),
-                    "Claude Code did not get {name}: {names:?}"
-                );
-            }
-            assert_eq!(provider.prompt().await, "Read the notes.");
-            let result = provider
-                .call("read-notes", "read", json!({"path": "notes.txt"}))
-                .await;
-            assert_eq!(result["isError"], false);
-            assert!(result["content"].to_string().contains("the evidence line"));
-            provider.answered("read-notes", &result).await;
-            provider
-                .respond("msg-final", vec![json!({"type":"text","text":"Read it."})])
-                .await;
-            provider.stop().await;
-            provider.write(json!({"type":"result","subtype":"success","is_error":false,"result":"Read it."})).await;
-        }
-    );
-    assert_eq!(answer, "Read it.");
+async fn a_free_text_follow_up_uses_only_the_supplied_tools_without_a_verdict() {
+    let (answer, _) = exercise(limits(None), |mut provider| async move {
+        assert_eq!(provider.start(VERSION).await, ["a-tools_read_a"]);
+        assert_eq!(provider.prompt().await, "Read the notes.");
+        let unoffered = provider.call("unknown", "run_command", json!({})).await;
+        assert_eq!(unoffered["isError"], true);
+        let result = provider.call("read-notes", "a-tools_read_a", json!({"path": "notes.txt"})).await;
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"][0]["text"], "the evidence line");
+        provider.answered("read-notes", &result).await;
+        provider.respond("msg-final", vec![json!({"type":"text","text":"Read it."})]).await;
+        provider.stop().await;
+        provider.write(json!({"type":"result","subtype":"success","is_error":false,"result":"Read it."})).await;
+    }, async |conversation| conversation.ask("Read the notes.").await).await;
+    assert_eq!(answer.unwrap(), "Read it.");
 }
