@@ -942,6 +942,7 @@ dependencies = [
  "artifactize-provider",
  "base64 0.22.1",
  "serde_json",
+ "tokio",
  "url",
 ]
 

@@ -9,7 +9,7 @@ use super::storage::{Location, Storage};
 use crate::{
     llm::EndpointApi,
     names::{CustomBackendName, HttpProvider},
-    secret::history,
+    secret::{Inventory, history},
 };
 
 pub(super) const FILE: &str = "providers.json";
@@ -61,15 +61,26 @@ impl std::str::FromStr for ApiKey {
 /// A custom endpoint's API root: http(s), without credentials, a query or a fragment, which
 /// belong in its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EndpointUrl(Url);
+pub struct EndpointUrl(Option<Url>);
 
 impl EndpointUrl {
+    /// Empty in a public listing when presenting the URL would disclose a credential.
     pub fn as_str(&self) -> &str {
-        self.0.as_str().trim_end_matches('/')
+        self.0
+            .as_ref()
+            .map_or("", |url| url.as_str().trim_end_matches('/'))
     }
 
     pub(crate) fn into_url(self) -> Url {
-        self.0
+        self.0.expect("only stored endpoint URLs may be routed")
+    }
+
+    fn visible(&self, inventory: &Inventory) -> Self {
+        if inventory.contains(self.as_str()) {
+            Self(None)
+        } else {
+            self.clone()
+        }
     }
 }
 
@@ -100,7 +111,7 @@ impl std::str::FromStr for EndpointUrl {
             let path = url.path().trim_end_matches('/').to_owned();
             url.set_path(&path);
         }
-        Ok(Self(url))
+        Ok(Self(Some(url)))
     }
 }
 
@@ -143,13 +154,23 @@ pub enum CustomView {
 
 impl From<&Custom> for CustomView {
     fn from(custom: &Custom) -> Self {
+        let inventory = Inventory::new(match custom {
+            Custom::Endpoint { key, .. } => key.as_ref().map(|key| key.expose().to_owned()),
+            Custom::Alias { .. } => None,
+        });
+        Self::visible(custom, &inventory)
+    }
+}
+
+impl CustomView {
+    fn visible(custom: &Custom, inventory: &Inventory) -> Self {
         match custom {
             Custom::Alias { provider } => Self::Alias {
                 provider: *provider,
             },
             Custom::Endpoint { api, url, key } => Self::Endpoint {
                 api: *api,
-                url: url.clone(),
+                url: url.visible(inventory),
                 key: key.is_some(),
             },
         }
@@ -328,11 +349,13 @@ fn read(location: &Location) -> Result<Configuration, String> {
 
 /// What this profile has set up, without any key.
 pub fn list(location: &Location) -> Result<Providers, String> {
-    let configured = read(location)?;
+    let mut inventory = Inventory::read(Some(location), Some(location));
+    let configured = read(location).map_err(|error| inventory.scrub(&error))?;
     let (saved, refused) = match configured {
         Configuration::Saved(saved) => (saved, None),
         Configuration::Refused(refusal) => (Saved::default(), Some(refusal)),
     };
+    inventory.merge(Inventory::new(saved.secrets().map(str::to_owned)));
     let available = HttpProvider::ALL
         .into_iter()
         .filter_map(|provider| {
@@ -364,9 +387,10 @@ pub fn list(location: &Location) -> Result<Providers, String> {
         custom: saved
             .custom
             .iter()
-            .map(|(name, custom)| (name.clone(), custom.into()))
+            .filter(|(name, _)| !inventory.contains(name.as_str()))
+            .map(|(name, custom)| (name.clone(), CustomView::visible(custom, &inventory)))
             .collect(),
-        refused,
+        refused: refused.map(|reason| inventory.scrub(&reason)),
     })
 }
 
@@ -455,7 +479,10 @@ pub async fn save_custom(
     key: KeyChange,
 ) -> Result<(), String> {
     update(location, |saved| {
-        if let Custom::Endpoint { key: slot, .. } = &mut custom {
+        if let Custom::Endpoint { url, key: slot, .. } = &mut custom {
+            if url.0.is_none() {
+                return Err("Enter a valid endpoint URL.".into());
+            }
             *slot = match key {
                 KeyChange::Set(key) => Some(key),
                 KeyChange::Keep => match saved.custom.get(&name) {
@@ -487,7 +514,9 @@ pub async fn remove_custom(location: &Location, name: &CustomBackendName) -> Res
 mod tests;
 
 /// Saved and configured API key values, including custom endpoints.
-pub(crate) fn secret_values(location: Option<&Location>) -> impl Iterator<Item = String> {
+pub(crate) fn secret_values(
+    location: Option<&Location>,
+) -> Result<impl Iterator<Item = String>, String> {
     // Inventory is deliberately more tolerant than configuration loading: a malformed
     // provider entry or unknown field must not make intact secret fields unsafe to scrub.
     use crate::json::{Object, Optional};
@@ -505,13 +534,10 @@ pub(crate) fn secret_values(location: Option<&Location>) -> impl Iterator<Item =
         key: Optional<String>,
     }
     let stored = location
-        .and_then(|location| Storage::inspect(location).ok())
-        .and_then(|storage| {
-            storage
-                .read::<Object<CredentialFields>>(FILE)
-                .ok()
-                .flatten()
-        })
+        .filter(|location| !location.is_refused())
+        .map(|location| Storage::inspect(location)?.read::<Object<CredentialFields>>(FILE))
+        .transpose()?
+        .flatten()
         .into_iter()
         .flat_map(|Object(fields)| {
             let keys = fields
@@ -532,5 +558,5 @@ pub(crate) fn secret_values(location: Option<&Location>) -> impl Iterator<Item =
         .filter_map(key_variable)
         .filter_map(crate::platform::var_text)
         .flat_map(|value| [value.trim().to_owned(), value]);
-    stored.into_iter().chain(environment)
+    Ok(stored.chain(environment))
 }

@@ -12,9 +12,7 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
     // an existing name without ever opening or changing that existing directory.
     const RANDOM_BYTES: usize = 16;
     const CREATE_ATTEMPTS: usize = 128;
-    if prefix.contains(['/', '\\', '\0']) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    super::checked_prefix(prefix)?;
     // Match TempDir's absolute paths so a later working-directory change cannot redirect
     // cleanup to a different relative parent.
     let parent = super::super::paths::canonical_target(parent)?;
@@ -22,9 +20,6 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
         let mut random = [0_u8; RANDOM_BYTES];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         let name = format!("{prefix}{:032x}", u128::from_ne_bytes(random));
-        if !super::is_basename(&name) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let path = parent.join(name);
         match create_private_dir(&path) {
             Ok(()) => return Ok(PrivateTempDir(Some(path))),
@@ -40,9 +35,7 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
 
 /// A protected scratch directory whose basename is already reserved by its lease.
 pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir> {
-    if !super::is_basename(name) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    super::checked_basename(name)?;
     let path = super::super::paths::canonical_target(parent)?.join(name);
     create_private_dir(&path)?;
     Ok(PrivateTempDir(Some(path)))

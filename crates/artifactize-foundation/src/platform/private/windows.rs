@@ -26,16 +26,16 @@ use windows_sys::Win32::{
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
         },
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-        GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+        GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
         TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, READ_CONTROL, ReOpenFile,
-        WRITE_DAC,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, READ_CONTROL, ReOpenFile, WRITE_DAC,
     },
     System::{
         SystemServices::{
@@ -117,8 +117,8 @@ pub fn is_private_file(file: &File) -> io::Result<bool> {
     owner_only_handle(handle)
 }
 
-/// Windows options cannot carry a security descriptor: a new file inherits the owner-only
-/// DACL of its private directory, and `is_private_file` verifies the result.
+/// Options for opening an existing private file. Use `create_private_file` to create an
+/// owner-only file: `OpenOptions` cannot supply a security descriptor.
 pub fn private_options() -> OpenOptions {
     OpenOptions::new()
 }
@@ -201,8 +201,8 @@ fn restrict(handle: HANDLE, directory: bool) -> io::Result<()> {
 
 /// The closest Windows reading of Unix's "no group or other bits": the owner is the current
 /// user, or Administrators or SYSTEM, who can take ownership of anything anyway; and every
-/// ACE that grants access to the object names the current user. Deny ACEs and inherit-only
-/// ACEs grant nothing here; any other kind of ACE fails the check, as does a NULL DACL.
+/// ACE that can grant access now or on a descendant names the current user. Deny ACEs
+/// grant nothing; unfamiliar ACEs fail closed, as does a NULL DACL.
 fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -257,9 +257,6 @@ fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
         }
         // SAFETY: every ACE starts with an ACE_HEADER.
         let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
-        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-            continue;
-        }
         match u32::from(header.AceType) {
             ACCESS_ALLOWED_ACE_TYPE => {
                 // SAFETY: an ACCESS_ALLOWED_ACE's SID starts at its SidStart field.
@@ -408,14 +405,23 @@ pub fn sync_dir(_path: &Path) -> io::Result<()> {
 
 /// A file's identity on its volume: the volume serial number and the file index.
 pub fn file_identity(file: &File) -> io::Result<super::FileIdentity> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: an open file handle and a correctly sized writable output.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    // ReFS file IDs are 128 bits; the legacy 64-bit index can alias distinct files.
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: an open file handle and a correctly sized writable FILE_ID_INFO.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(super::FileIdentity {
-        volume: u64::from(info.dwVolumeSerialNumber),
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        volume: info.VolumeSerialNumber,
+        index: u128::from_le_bytes(info.FileId.Identifier),
     })
 }
 

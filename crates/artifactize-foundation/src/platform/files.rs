@@ -89,5 +89,36 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// A name the Win32 layer keeps as is: no trailing dot or space, no reserved character, and
+/// no DOS device name such as `NUL` or `com1.txt`.
+pub(super) fn portable_basename(name: &str) -> bool {
+    // Use a common byte limit so a validated generated name fits Unix too.
+    const MAX_COMPONENT_BYTES: usize = 255;
+    // Win32 recognizes ISO-8859-1 superscript 1, 2 and 3 as DOS COM/LPT digits too.
+    const DOS_PORT_DIGITS: &str = "0123456789¹²³";
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let device = match stem.to_ascii_uppercase().as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        port => port
+            .strip_prefix("COM")
+            .or_else(|| port.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                number.chars().count() == 1
+                    && number.chars().all(|digit| DOS_PORT_DIGITS.contains(digit))
+            }),
+    };
+    !name.is_empty()
+        && name.len() <= MAX_COMPONENT_BYTES
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        && !device
+}
+
 #[cfg(test)]
 mod tests;

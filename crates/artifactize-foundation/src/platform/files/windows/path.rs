@@ -54,37 +54,6 @@ pub fn plain(path: &Path) -> Option<PathBuf> {
     (plain.encode_wide().count() < MAX_PLAIN_PATH_UNITS).then(|| PathBuf::from(plain))
 }
 
-/// A name the Win32 layer keeps as is: no trailing dot or space, no reserved character, and
-/// no DOS device name such as `NUL` or `com1.txt`.
 fn plain_name(name: &OsStr) -> bool {
-    // Conservatively permit only short UTF-8 components when removing a
-    // verbatim prefix; do not normalize names beyond this existing byte bound.
-    const MAX_PLAIN_NAME_BYTES: usize = 255;
-    // Win32 recognizes ISO-8859-1 superscript 1, 2 and 3 as DOS COM/LPT digits too.
-    const DOS_PORT_DIGITS: &str = "0123456789¹²³";
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    let device = match stem.to_ascii_uppercase().as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        port => port
-            .strip_prefix("COM")
-            .or_else(|| port.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                number.chars().count() == 1
-                    && number.chars().all(|digit| DOS_PORT_DIGITS.contains(digit))
-            }),
-    };
-    !name.is_empty()
-        && name.len() <= MAX_PLAIN_NAME_BYTES
-        && !name.ends_with(['.', ' '])
-        && !name
-            .chars()
-            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-        && !device
+    name.to_str().is_some_and(super::super::portable_basename)
 }

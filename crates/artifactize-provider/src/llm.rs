@@ -111,6 +111,17 @@ impl HttpRoute {
         location: Result<&Location, &str>,
         purpose: &str,
     ) -> Result<Option<Self>, Failure> {
+        Self::resolve_route(backend, location, purpose).map_err(|mut failure| {
+            failure.message = Inventory::read(location.ok(), location.ok()).scrub(&failure.message);
+            failure
+        })
+    }
+
+    fn resolve_route(
+        backend: &DirectBackend,
+        location: Result<&Location, &str>,
+        purpose: &str,
+    ) -> Result<Option<Self>, Failure> {
         let provider = match backend {
             DirectBackend::Builtin { provider } => *provider,
             DirectBackend::Custom { name } => {

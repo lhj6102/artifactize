@@ -9,6 +9,11 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    #[cfg(windows)]
+    let absolute = std::path::absolute(path)?;
+    #[cfg(windows)]
+    let (base, tail) = (PathBuf::new(), absolute.as_path());
+    #[cfg(unix)]
     let (base, tail) = anchor(path)?;
     let mut resolved = base;
     for component in tail.components() {
@@ -19,8 +24,8 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
             }
             // A Windows prefix alone names a volume device, not a directory.
             Component::Prefix(_) | Component::RootDir => resolved.push(component),
-            Component::Normal(_) => {
-                resolved.push(component);
+            Component::Normal(name) => {
+                push_name(&mut resolved, name);
                 match resolved.symlink_metadata() {
                     Ok(_) => resolved = super::files::canonicalize(&resolved)?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -32,8 +37,8 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-// Keep the input as a separate component iterator. Windows absolute()/verbatim join
-// can otherwise eliminate a `..` before the preceding link has been resolved.
+// Unix must resolve a link before stepping up from its target; Windows normalizes
+// ordinary Win32 paths first, just as its native file opens do.
 #[cfg(unix)]
 fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
     if path.is_absolute() {
@@ -42,34 +47,28 @@ fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
     Ok((super::files::canonicalize(&std::env::current_dir()?)?, path))
 }
 
+#[cfg(unix)]
+fn push_name(path: &mut PathBuf, name: &std::ffi::OsStr) {
+    path.push(name);
+}
+
 #[cfg(windows)]
-fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
-    if path.is_absolute() {
-        return Ok((PathBuf::new(), path));
+fn push_name(path: &mut PathBuf, name: &std::ffi::OsStr) {
+    // A normal component of a complete path may look like a drive prefix when
+    // reparsed alone (such as the stream name `a:stream`). Append it literally.
+    if !path.as_os_str().as_encoded_bytes().ends_with(b"\\") {
+        path.as_mut_os_string().push(r"\");
     }
-    let mut components = path.components();
-    let (base, tail) = match components.next() {
-        Some(Component::Prefix(prefix)) => {
-            // Ask Windows only for the drive's working directory, never to normalize the tail.
-            let mut drive = prefix.as_os_str().to_owned();
-            drive.push(".");
-            (std::path::absolute(drive)?, components.as_path())
-        }
-        Some(Component::RootDir) => {
-            let cwd = std::env::current_dir()?;
-            let root = cwd.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
-            (root.to_owned(), components.as_path())
-        }
-        _ => (std::env::current_dir()?, path),
-    };
-    Ok((super::files::canonicalize(&base)?, tail))
+    path.as_mut_os_string().push(name);
 }
 
 /// Compare opened identities, not aliases or spellings. Unavailable paths compare lexically.
 pub fn paths_equal(left: &Path, right: &Path) -> bool {
     let identity = |path: &Path| {
         super::files::open_directory(path)
-            .or_else(|_| super::files::open_regular(path))
+            .or_else(|_| {
+                super::files::canonicalize(path).and_then(|path| super::files::open_regular(&path))
+            })
             .and_then(|file| super::private::file_identity(&file))
     };
     match (identity(left), identity(right)) {

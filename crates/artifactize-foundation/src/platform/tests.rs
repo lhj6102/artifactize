@@ -19,13 +19,18 @@ pub(super) fn shared_directory(path: &Path) {
 
 #[cfg(windows)]
 pub(super) fn grant_inheritable_read(path: &Path) {
+    grant_access(path, "*S-1-1-0:(OI)(CI)(R)");
+}
+
+#[cfg(windows)]
+pub(super) fn grant_access(path: &Path, ace: &str) {
     let root = std::env::var_os("SystemRoot").expect("Windows system directory");
     let tool = std::path::PathBuf::from(root)
         .join("System32")
         .join("icacls.exe");
     let output = std::process::Command::new(tool)
         .arg(path)
-        .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+        .args(["/grant", ace])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

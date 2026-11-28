@@ -12,12 +12,25 @@ fn temporary_directory_has_an_explicit_owner_only_dacl_under_a_shared_parent() {
     assert!(is_private_dir(&path).unwrap());
     assert!(!has_inherited_aces(&path));
     let file = path.join("draft");
-    std::fs::write(&file, "private").unwrap();
-    let file = File::open(file).unwrap();
+    let file = create_private_file(&file).unwrap();
     assert!(is_private_file(&file).unwrap());
     drop(file);
     drop(lease);
     assert!(!path.exists());
+}
+
+#[test]
+fn inherit_only_grants_are_not_private_and_created_files_do_not_inherit_them() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("custom inheritance");
+    create_private_dir(&path).unwrap();
+    crate::platform::tests::grant_access(&path, "*S-1-1-0:(OI)(CI)(IO)(R)");
+    assert!(!is_private_dir(&path).unwrap());
+
+    let path = path.join("record");
+    let created = create_private_file(&path).unwrap();
+    assert!(is_private_file(&created).unwrap());
+    assert!(!has_inherited_aces(&path));
 }
 
 fn has_inherited_aces(path: &Path) -> bool {

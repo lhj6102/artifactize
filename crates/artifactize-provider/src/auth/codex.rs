@@ -506,6 +506,46 @@ impl Serialize for Status {
 
 /// Inspect the sign-in offline: no lock, refresh, network or writes.
 pub fn status(location: Result<&Location, &str>) -> Result<Status, String> {
+    let mut managed = crate::secret::Inventory::read(location.ok(), location.ok());
+    let status = read_status(location);
+    managed.merge(crate::secret::Inventory::read(location.ok(), location.ok()));
+    status
+        .map_err(|error| managed.scrub(&error))
+        .and_then(|status| public_status(status, &managed))
+}
+
+fn public_status(mut status: Status, managed: &crate::secret::Inventory) -> Result<Status, String> {
+    let expires_at = match &mut status {
+        Status::Absent => None,
+        Status::Refused { reason } => {
+            *reason = managed.scrub(reason);
+            None
+        }
+        Status::File { path, expiry } => {
+            let display = crate::platform::path_text(path);
+            if managed.contains(&display) {
+                // This is a presentation path, never the path used to read the import.
+                *path = PathBuf::new();
+            }
+            if let FileExpiry::Usable { expires_at } = expiry {
+                *expires_at =
+                    expires_at.filter(|time| !managed.contains(&time.seconds().to_string()));
+            }
+            None
+        }
+        Status::Stored { expiry } => match expiry {
+            StoredExpiry::Usable { expires_at } | StoredExpiry::Expired { expires_at } => {
+                Some(*expires_at)
+            }
+        },
+    };
+    if expires_at.is_some_and(|time| managed.contains(&time.seconds().to_string())) {
+        return Err(managed.scrub("Cannot show Codex sign-in expiry safely."));
+    }
+    Ok(status)
+}
+
+fn read_status(location: Result<&Location, &str>) -> Result<Status, String> {
     let now = now()?;
     if let Some(path) = auth_file() {
         // Reading fails on an expiring token; that is a state to report, not an error.

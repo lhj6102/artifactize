@@ -2,7 +2,7 @@
 //! errors, backpressure and retry decisions remain rig's; private reasoning never reaches UI.
 #[cfg(test)]
 mod tests;
-use crate::secret::{Inventory, StreamRedactor};
+use crate::secret::{ESCAPE_MARKERS, Inventory, StreamRedactor};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use rig_core::{
@@ -227,6 +227,7 @@ impl Sink {
         ordered
             .into_iter()
             .filter_map(|((kind, block), entry)| {
+                let public = public_block(&block, &buffer.inventory)?;
                 let text = match entry.state {
                     DeliveryState::Delta if !buffer.inventory.is_empty() => {
                         // Stream the first block of each kind. At the first channel
@@ -251,7 +252,8 @@ impl Sink {
                             return None;
                         }
                         let key = (kind, block.clone());
-                        let text = if let Some((prefix, _)) = entry.text.split_once('\\') {
+                        let text = if let Some((prefix, _)) = entry.text.split_once(ESCAPE_MARKERS)
+                        {
                             buffer.deferred = true;
                             prefix
                         } else {
@@ -277,17 +279,10 @@ impl Sink {
                     }
                     _ => entry.text,
                 };
-                let block = match block {
-                    Block::Opaque(name) => Block::Opaque(buffer.inventory.scrub(&name)),
-                    Block::Summary { item, index } => {
-                        Block::summary(&buffer.inventory.scrub(&item), index)
-                    }
-                    block => block,
-                };
                 Some(Delivery {
                     turn,
                     attempt,
-                    block,
+                    block: public,
                     kind,
                     text,
                     state: entry.state,
@@ -309,7 +304,6 @@ impl Sink {
         else {
             return;
         };
-        let identity = self.0.lock().unwrap().inventory.scrub(&identity);
         let block = Block::summary(&identity, index);
         {
             let mut buffer = self.0.lock().unwrap();
@@ -421,6 +415,26 @@ impl Sink {
         }
         self.final_summaries(choice, inventory, crossed);
     }
+}
+
+fn public_block(block: &Block, inventory: &Inventory) -> Option<Block> {
+    if inventory.is_empty() {
+        return Some(block.clone());
+    }
+    let clean = match block {
+        Block::Opaque(name) => Block::Opaque(inventory.scrub(name)),
+        Block::Summary { item, index } => {
+            if inventory.contains(&index.to_string()) {
+                return None;
+            }
+            Block::summary(&inventory.scrub(item), *index)
+        }
+        Block::Text(index) if inventory.contains(&index.to_string()) => return None,
+        block => block.clone(),
+    };
+    // The rendered block name combines the item's fields; checking them separately
+    // would miss a credential whose spelling straddles the separator.
+    (!inventory.contains(&clean.to_string())).then_some(clean)
 }
 
 /// Redacting each channel alone is insufficient when one credential spans them.

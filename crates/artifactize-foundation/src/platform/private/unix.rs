@@ -68,6 +68,8 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 /// A new 0700 temporary directory below `parent`.
 #[cfg(not(target_os = "macos"))]
 pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTempDir> {
+    super::checked_prefix(prefix)?;
+    let parent = super::super::paths::canonical_target(parent)?;
     let directory = tempfile::Builder::new()
         .prefix(prefix)
         .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
@@ -79,9 +81,8 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
 /// A private scratch directory that shares its exact basename with an existing lease.
 #[cfg(not(target_os = "macos"))]
 pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir> {
-    if !super::is_basename(name) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    super::checked_basename(name)?;
+    let parent = super::super::paths::canonical_target(parent)?;
     let directory = tempfile::Builder::new()
         .prefix(name)
         .rand_bytes(0)
@@ -158,7 +159,7 @@ pub fn file_identity(file: &File) -> io::Result<super::FileIdentity> {
     let metadata = file.metadata()?;
     Ok(super::FileIdentity {
         volume: metadata.dev(),
-        index: metadata.ino(),
+        index: metadata.ino().into(),
     })
 }
 

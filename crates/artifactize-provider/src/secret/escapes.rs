@@ -1,11 +1,11 @@
-//! Decode JSON escape layers without losing the spans of the original text.
+//! Decode JSON and URL escape layers without losing the original spans.
 
 use std::ops::Range;
 
 /// Match any JSON nesting serde_json admits, then withhold pathological deeper input.
 const MAX_LAYERS: usize = 128;
 
-fn escape(bytes: &[u8]) -> Option<(char, usize)> {
+fn json_escape(bytes: &[u8]) -> Option<(char, usize)> {
     let simple = match *bytes.get(1)? {
         b'"' => '"',
         b'\\' => '\\',
@@ -41,11 +41,36 @@ fn hex(bytes: &[u8]) -> Option<u32> {
     })
 }
 
+fn percent_byte(bytes: &[u8]) -> Option<u8> {
+    (bytes.first() == Some(&b'%')).then_some(())?;
+    u8::try_from(hex(bytes.get(1..3)?)?).ok()
+}
+
+fn url_escape(bytes: &[u8]) -> Option<(char, usize)> {
+    let first = percent_byte(bytes)?;
+    let width = match first {
+        0..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    let mut scalar = [0; 4]; // UTF-8 uses at most four bytes per scalar.
+    scalar[0] = first;
+    for (index, byte) in scalar[..width].iter_mut().enumerate().skip(1) {
+        *byte = percent_byte(bytes.get(index * 3..)?)?;
+    }
+    let character = std::str::from_utf8(&scalar[..width]).ok()?.chars().next()?;
+    Some((character, width * 3))
+}
+
+pub(crate) const MARKERS: [char; 2] = ['\\', '%'];
+
 /// Visit each different spelling. `offsets` maps the start of a scalar (or the end
 /// of the string) back into the original. Escape recognition also works inside
 /// prose, JSON fragments, and strings containing more serialized values.
 fn decoded(text: &str, mut visit: impl FnMut(&str, &[usize]) -> bool) -> bool {
-    if !text.contains('\\') {
+    if !text.contains(MARKERS) {
         return false;
     }
     let mut text = text.to_owned();
@@ -58,11 +83,12 @@ fn decoded(text: &str, mut visit: impl FnMut(&str, &[usize]) -> bool) -> bool {
         while index < text.len() {
             let rest = &text[index..];
             let ch = rest.chars().next().expect("index is a scalar boundary");
-            let (replacement, consumed) = if ch == '\\' {
-                escape(rest.as_bytes()).unwrap_or((ch, ch.len_utf8()))
-            } else {
-                (ch, ch.len_utf8())
-            };
+            let (replacement, consumed) = match ch {
+                '\\' => json_escape(rest.as_bytes()),
+                '%' => url_escape(rest.as_bytes()),
+                _ => None,
+            }
+            .unwrap_or((ch, ch.len_utf8()));
             next.push(replacement);
             map.extend(std::iter::repeat_n(original(index), replacement.len_utf8()));
             index += consumed;
@@ -74,7 +100,7 @@ fn decoded(text: &str, mut visit: impl FnMut(&str, &[usize]) -> bool) -> bool {
         if visit(&next, &map) {
             return true;
         }
-        if !next.contains('\\') {
+        if !next.contains(MARKERS) {
             return false;
         }
         text = next;

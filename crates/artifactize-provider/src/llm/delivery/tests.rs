@@ -187,3 +187,19 @@ fn completion_does_not_reassemble_credentials_across_delivery_kinds() {
         .collect();
     assert!(!format!("{live}{complete}").contains(key));
 }
+
+#[test]
+fn delivery_never_exports_provider_indices_containing_a_numeric_credential() {
+    let sink = Sink::with_inventory(Inventory::new(["62839172".to_owned()]));
+    let mut observer = Observer::default();
+    observer.push(
+        b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs\",\"summary_index\":62839172,\"delta\":\"protected metadata\"}\n\n",
+        &sink,
+    );
+    assert!(!format!("{:?}", sink.take(1, 1)).contains("62839172"));
+    observer.push(
+        b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs\",\"summary_index\":1,\"delta\":\"ordinary summary\"}\n\n",
+        &sink,
+    );
+    assert_eq!(sink.take(1, 1)[0].text, "ordinary summary");
+}

@@ -32,18 +32,21 @@ pub fn owner_descriptor() -> std::io::Result<OwnerDescriptor> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileIdentity {
     volume: u64,
-    index: u64,
+    index: u128,
 }
 
-/// Accept exactly one native component, without allowing hidden trailing separators.
-fn is_basename(name: &str) -> bool {
-    use std::{
-        ffi::OsStr,
-        path::{Component, Path},
-    };
-
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(Component::Normal(part)) if part == OsStr::new(name))
-        && components.next().is_none()
-        && !name.contains('\0')
+/// Admit the same literal scratch names on every host, including after suffixing a prefix.
+fn checked_basename(name: &str) -> std::io::Result<()> {
+    if !super::files::portable_basename(name) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
+
+fn checked_prefix(prefix: &str) -> std::io::Result<()> {
+    // Both generators append ASCII alphanumerics. Check using the longer suffix of the two.
+    checked_basename(&format!("{prefix}{:032x}", 0))
+}
+
+#[cfg(test)]
+mod tests;
