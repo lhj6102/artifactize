@@ -3,6 +3,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -13,7 +14,16 @@ use std::{
 use tokio::process::Command;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<Command> {
+pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<(Command, Vec<File>)> {
+    let interpreter = std::fs::canonicalize(system_interpreter()?)?;
+    let mut guards = super::pin_ancestors(&interpreter)?;
+    guards.push(super::open_verified_executable(&interpreter)?);
+    let mut command = std::process::Command::new(interpreter);
+    command.raw_arg(command_line(path, args)?);
+    Ok((Command::from(command), guards))
+}
+
+fn command_line(path: &Path, args: &[OsString]) -> io::Result<OsString> {
     // cmd.exe must see an ordinary absolute path. Do not let its percent expansion rewrite it.
     let path = super::super::super::files::plain(path).ok_or_else(invalid_arguments)?;
     let script = path.as_os_str();
@@ -33,9 +43,7 @@ pub(super) fn command(path: &Path, args: &[OsString]) -> io::Result<Command> {
         append_argument(&mut line, arg)?;
     }
     line.push(u16::from(b'"'));
-    let mut command = std::process::Command::new(system_interpreter()?);
-    command.raw_arg(OsString::from_wide(&line));
-    Ok(Command::from(command))
+    Ok(OsString::from_wide(&line))
 }
 
 fn invalid_arguments() -> io::Error {

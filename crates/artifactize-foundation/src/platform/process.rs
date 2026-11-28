@@ -1,5 +1,5 @@
 //! Native process lifetimes and admission, shared by process-owning callers.
-use std::{io, time::Duration};
+use std::{ffi::OsStr, io, path::Path, time::Duration};
 use tokio::time::sleep;
 
 #[cfg(unix)]
@@ -10,6 +10,40 @@ mod windows;
 pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
+
+#[cfg(unix)]
+pub use tokio::process::Command as ResolvedCommand;
+#[cfg(unix)]
+pub use unix::spawn_gated as spawn_resolved_gated;
+
+/// Specify the resolved executable and its complete argument vector before stdio and
+/// environment configuration. Windows must encode batch arguments before reaching std.
+pub fn resolved_command(
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> io::Result<ResolvedCommand> {
+    if !program.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch requires a resolved absolute program",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mut command = ResolvedCommand::new(program);
+        command.args(args);
+        Ok(command)
+    }
+    #[cfg(windows)]
+    {
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        let (command, lease) = super::executable::windows::resolved_command(program, &args)?;
+        Ok(ResolvedCommand::native(command, lease))
+    }
+}
 
 mod outcome;
 pub use outcome::{ProcessEnd, ProcessOutcome};

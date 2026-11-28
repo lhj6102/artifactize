@@ -4,13 +4,17 @@ use std::{
     ffi::OsString,
     fs::File,
     io, mem,
-    os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_NO_MORE_FILES,
+    Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-        GetFileInformationByHandleEx,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+        GetFileInformationByHandleEx, ReOpenFile,
     },
 };
 
@@ -25,9 +29,25 @@ struct Page([u8; DIRECTORY_PAGE_BYTES]);
 
 /// The entries of a pinned directory, read from its handle rather than a path that could
 /// have been replaced by a link.
-pub fn read_dir(directory: &File) -> io::Result<impl Iterator<Item = io::Result<DirEntry>> + '_> {
+pub fn read_dir(directory: &File) -> io::Result<impl Iterator<Item = io::Result<DirEntry>>> {
+    // Reopen the pinned directory, not its pathname or a duplicated file object: each
+    // scan needs an independent kernel enumeration cursor.
+    // SAFETY: an open handle, directory access, and compatible share and open flags.
+    let handle = unsafe {
+        ReOpenFile(
+            directory.as_raw_handle(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a fresh handle owned by this scan.
+    let scan = unsafe { File::from_raw_handle(handle) };
     Ok(ReadDir::new(move |query, buffer: &mut Page| {
-        query_directory(directory, query, buffer)
+        query_directory(&scan, query, buffer)
     }))
 }
 

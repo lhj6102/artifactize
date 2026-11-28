@@ -65,7 +65,10 @@ pub fn open_nonblocking(path: &Path) -> io::Result<File> {
 
 /// Open a directory by path, such as the root a scoped walk starts from.
 pub fn open_directory(path: &Path) -> io::Result<File> {
-    File::open(path)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::DIRECTORY.bits() as i32)
+        .open(path)
 }
 
 /// One path component, ready for `openat`.

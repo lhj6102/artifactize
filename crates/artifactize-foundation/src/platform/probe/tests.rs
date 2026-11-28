@@ -17,7 +17,7 @@ fn excluded_and_marked_paths_do_not_receive_probes() {
     let workspace = tempfile::tempdir().unwrap();
     let child = workspace.path().join("child");
     std::fs::create_dir(&child).unwrap();
-    let root = canonicalize(workspace.path()).unwrap();
+    let root = canonical_target(workspace.path()).unwrap();
     assert!(
         matches!(directory("probe-", &child, Some(workspace.path()), |_| Ok(false)), Err(Error::Enclosed(path)) if path == root)
     );

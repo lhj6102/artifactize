@@ -11,7 +11,6 @@ use std::{
 
 pub(crate) struct Registration {
     path: PathBuf,
-    identity: ChildIdentity,
 }
 impl Registration {
     pub(crate) fn new(state: &Path, identity: ChildIdentity) -> io::Result<Self> {
@@ -19,15 +18,14 @@ impl Registration {
         platform::create_private_dir_all(&directory)?;
         let path = directory.join(format!("{}-{}.json", identity.pid, identity.start_time));
         super::plugins::save_file(&path, &identity)?;
-        Ok(Self { path, identity })
+        Ok(Self { path })
     }
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        // Dropping a direct turn on cancellation must stop the whole group first.
-        if process::kill_saved_group(self.identity).is_ok() {
-            let _ = platform::paths::remove_regular(&self.path);
-        }
+        // Live ownership kills the group before reaping. A second numeric signal here
+        // would race reuse after that ownership ended; recovery is only for crashes.
+        let _ = platform::paths::remove_regular(&self.path);
     }
 }
 

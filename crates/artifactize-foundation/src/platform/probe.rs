@@ -6,8 +6,8 @@ use std::{
 };
 
 use super::{
-    files::{canonicalize, path_text},
-    paths::is_within,
+    files::{open_directory, path_text},
+    paths::{canonical_target, is_within},
     private::{PrivateTempDir, private_tempdir_in},
 };
 
@@ -27,9 +27,10 @@ pub fn directory(
     excluded: Option<&Path>,
     mut encloses: impl FnMut(&Path) -> io::Result<bool>,
 ) -> Result<PrivateTempDir, Error> {
-    let parent = canonicalize(parent)?;
+    let parent = canonical_target(parent)?;
+    open_directory(&parent)?;
     if let Some(root) = excluded {
-        let root = super::paths::canonical_target(root)?;
+        let root = canonical_target(root)?;
         if is_within(&parent, &root) {
             return Err(Error::Enclosed(root));
         }

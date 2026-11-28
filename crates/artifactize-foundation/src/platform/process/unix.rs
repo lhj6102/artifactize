@@ -8,60 +8,103 @@ use std::{
 };
 
 use crate::platform::executable::{Launch, Lease};
-use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitId, WaitIdOptions},
+};
 use tokio::{
     io::unix::AsyncFd,
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
+    signal::unix::{SignalKind, signal},
     task::JoinHandle,
 };
 
 /// The child's process group, killed when dropped.
 pub struct Child {
-    child: Box<dyn ChildWrapper>,
-    group: Option<super::ChildIdentity>,
+    child: tokio::process::Child,
+    group: Group,
     _verified: Option<Lease>,
+}
+
+enum Group {
+    Owned(super::ChildIdentity),
+    Signalled(super::ChildIdentity),
+    Released,
 }
 
 use super::ProcessOutcome;
 
 impl Child {
     pub fn stdin(&mut self) -> &mut Option<ChildStdin> {
-        self.child.stdin()
+        &mut self.child.stdin
     }
 
     pub fn stdout(&mut self) -> &mut Option<ChildStdout> {
-        self.child.stdout()
+        &mut self.child.stdout
     }
 
     pub fn stderr(&mut self) -> &mut Option<ChildStderr> {
-        self.child.stderr()
+        &mut self.child.stderr
     }
 
-    /// Wait for the leader, then reap the rest of its group.
+    /// Observe the leader's exit without reaping it. The zombie reserves its process
+    /// group ID until cleanup has finished signalling and observing its descendants.
     pub async fn wait(&mut self) -> io::Result<ProcessOutcome> {
-        self.child.wait().await.map(ProcessOutcome::from_native)
+        self.wait_leader().await
     }
 
-    /// Session liveness is the leader's, not its descendants'.
     pub async fn wait_leader(&mut self) -> io::Result<ProcessOutcome> {
-        self.child
-            .inner_mut()
-            .wait()
-            .await
-            .map(ProcessOutcome::from_native)
+        // Repeated checks register for SIGCHLD first, so a fast exit cannot lose its wakeup.
+        drop(self.child.stdin.take());
+        let mut exited = signal(SignalKind::child())?;
+        loop {
+            if let Some(status) = self.try_wait_leader()? {
+                return Ok(status);
+            }
+            exited.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+        }
     }
 
     pub fn try_wait_leader(&mut self) -> io::Result<Option<ProcessOutcome>> {
-        self.child
-            .inner_mut()
-            .try_wait()
-            .map(|status| status.map(ProcessOutcome::from_native))
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        let Some(pid) = self.child.id() else {
+            return self
+                .child
+                .try_wait()
+                .map(|status| status.map(ProcessOutcome::from_native));
+        };
+        let pid = native_pid(pid)?;
+        let status = loop {
+            match rustix::process::waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+            ) {
+                Err(Errno::INTR) => continue,
+                result => break result?,
+            }
+        };
+        Ok(status.map(|status| {
+            // waitid reports the exit code or signal separately, not a waitpid word.
+            // POSIX Unix waitpid stores normal exit in the high byte and core in bit 7.
+            const EXIT_CODE_SHIFT: u32 = 8;
+            const CORE_DUMPED: i32 = 0x80;
+            let raw = if let Some(code) = status.exit_status() {
+                code << EXIT_CODE_SHIFT
+            } else {
+                status
+                    .terminating_signal()
+                    .expect("WEXITED only reports a terminal status")
+                    | if status.dumped() { CORE_DUMPED } else { 0 }
+            };
+            ProcessOutcome::from_native(ExitStatus::from_raw(raw))
+        }))
     }
 
     /// Ask the group to stop with SIGTERM.
     pub fn interrupt(&self) -> io::Result<()> {
-        if let Some(group) = self.group {
-            signal_saved_group(group, libc::SIGTERM)
+        if let Group::Owned(group) = self.group {
+            signal_owned_group(group.pid, Signal::TERM)
         } else {
             Ok(())
         }
@@ -69,25 +112,116 @@ impl Child {
 
     /// SIGKILL the group; a group that is already gone is not an error.
     pub fn kill(&mut self) -> io::Result<()> {
-        if let Some(group) = self.group {
-            kill_saved_group(group)?;
+        if let Group::Owned(group) = self.group {
+            signal_owned_group(group.pid, Signal::KILL)?;
             // No later wait, cleanup or Drop may signal this numeric PGID again.
-            self.group = None;
+            self.group = Group::Signalled(group);
         }
         Ok(())
     }
 
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
-        self.wait().await
+        self.wait_leader().await?;
+        if let Group::Signalled(group) = self.group {
+            tokio::task::spawn_blocking(move || wait_empty(group))
+                .await
+                .map_err(io::Error::other)??;
+            self.group = Group::Released;
+        }
+        self.child.wait().await.map(ProcessOutcome::from_native)
     }
 
     /// Let what the child left running in its group, such as a browser it opened, go on:
     /// dropping this kills nothing.
     pub fn release(mut self) -> io::Result<()> {
-        self.group = None;
+        self.group = Group::Released;
         Ok(())
     }
+}
+
+fn native_pid(pid: u32) -> io::Result<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or(io::ErrorKind::InvalidInput.into())
+}
+
+fn native_group(pid: Pid) -> io::Result<Option<Pid>> {
+    // Some WSL system processes return a successful zero (outside a process group).
+    // rustix's getpgid assumes success is strictly positive and panics on that result.
+    // SAFETY: the query takes a valid positive PID and no pointers.
+    let raw = unsafe { libc::getpgid(pid.as_raw_pid()) };
+    if raw < 0 {
+        return vanished::<Pid>(Err(io::Error::last_os_error()));
+    }
+    Ok(Pid::from_raw(raw))
+}
+
+fn native_session(pid: Pid) -> io::Result<Option<Pid>> {
+    // WSL may similarly report that a kernel-managed process has no session.
+    // SAFETY: the query takes a valid positive PID and no pointers.
+    let raw = unsafe { libc::getsid(pid.as_raw_pid()) };
+    if raw < 0 {
+        return vanished::<Pid>(Err(io::Error::last_os_error()));
+    }
+    Ok(Pid::from_raw(raw))
+}
+
+fn vanished<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_empty(group: super::ChildIdentity) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    // Like Windows Job cleanup, wait for forced termination to take effect, not for
+    // unrelated parents to reap zombies. Bound a descendant stuck inside the kernel.
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let pid = native_pid(group.pid.get())?;
+    loop {
+        match rustix::process::test_kill_process_group(pid) {
+            Err(Errno::SRCH) => return Ok(()),
+            Err(Errno::PERM) | Ok(()) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if process_group_exited(group.pid.get())? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process group descendants did not terminate",
+            ));
+        }
+        std::thread::sleep(CHECK_INTERVAL);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_group_exited(pgid: u32) -> io::Result<bool> {
+    let group = native_pid(pgid)?;
+    for pid in process_ids()? {
+        let Some(pid) = Pid::from_raw(pid) else {
+            continue;
+        };
+        if native_group(pid)? == Some(group)
+            && vanished(running_process_start_time(pid.as_raw_pid() as u32))?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Darwin proc_info.h: a process committed to exit() can still report SRUN
@@ -100,9 +234,16 @@ fn process_group_exited(pgid: u32) -> io::Result<bool> {
     let pgid = i32::try_from(pgid).map_err(|_| io::ErrorKind::InvalidInput)?;
     // libproc returns PID counts, not bytes, including spare capacity on a size query.
     // SAFETY: a null buffer asks for capacity and does not read or write records.
-    let capacity = unsafe { libc::proc_listpgrppids(pgid, std::ptr::null_mut(), 0) };
+    let (capacity, error) = unsafe {
+        *libc::__error() = 0;
+        let read = libc::proc_listpgrppids(pgid, std::ptr::null_mut(), 0);
+        (read, io::Error::last_os_error())
+    };
+    if capacity == 0 && matches!(error.raw_os_error(), Some(0 | libc::ESRCH)) {
+        return Ok(true);
+    }
     if capacity <= 0 {
-        return Err(io::Error::last_os_error());
+        return Err(error);
     }
     let bytes = capacity
         .checked_mul(std::mem::size_of::<i32>() as i32)
@@ -123,7 +264,7 @@ fn process_group_exited(pgid: u32) -> io::Result<bool> {
         let read = libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast(), bytes);
         (read, io::Error::last_os_error())
     };
-    if read < 0 || (read == 0 && error.raw_os_error() != Some(0)) {
+    if read < 0 || (read == 0 && !matches!(error.raw_os_error(), Some(0 | libc::ESRCH))) {
         return Err(error);
     }
     if read >= capacity {
@@ -155,9 +296,8 @@ impl Drop for Child {
 }
 
 /// Spawn `command` as the leader of a new process group, held before exec until admitted.
-pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
-    let mut command = CommandWrap::from(command);
-    command.wrap(ProcessGroup::leader());
+pub fn spawn_gated(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    command.process_group(0).kill_on_drop(false);
     spawn(command)
 }
 
@@ -171,17 +311,22 @@ pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
 /// Spawn `command` as the leader of a new process group, running at once. Without the gate's
 /// `pre_exec` std starts it with `posix_spawn`, whose cost does not grow with this process's
 /// memory as `fork`'s copy of its page tables does.
-pub async fn spawn_now(command: Command) -> io::Result<Child> {
-    let mut command = CommandWrap::from(command);
-    command.wrap(ProcessGroup::leader());
-    let child = command.spawn()?;
-    // Unreaped until waited for, the leader keeps its /proc entry even if it already exited.
+pub async fn spawn_now(mut command: Command) -> io::Result<Child> {
+    command.process_group(0).kill_on_drop(false);
+    let mut child = command.spawn()?;
     let pid = child.id().expect("a newly spawned child has a PID");
-    Ok(Child {
-        group: Some(super::child_identity(pid)?),
-        child,
-        _verified: None,
-    })
+    match super::child_identity(pid) {
+        Ok(identity) => Ok(Child {
+            group: Group::Owned(identity),
+            child,
+            _verified: None,
+        }),
+        Err(error) => {
+            let _ = signal_owned_group(super::ProcessId::new(pid), Signal::KILL);
+            let _ = child.wait().await;
+            Err(error)
+        }
+    }
 }
 
 /// Spawn in a session of its own, for a desktop handoff that outlives artifactize.
@@ -440,7 +585,7 @@ impl Drop for Gate {
     }
 }
 
-fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+fn spawn(mut command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     let (parent, child) = UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let (admitted, admission) = mpsc::channel();
@@ -456,7 +601,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
     // meaningful. The other runs' pipes this child inherited go before it is held, so
     // that it cannot keep their output open while it waits for admission.
     unsafe {
-        command.command_mut().pre_exec(move || {
+        command.pre_exec(move || {
             libc::close(parent.get_ref().as_raw_fd());
             let fd = child.as_raw_fd();
             inherited.release(fd);
@@ -503,7 +648,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
         match admission.recv() {
             Ok(group) => Ok(Child {
                 child,
-                group: Some(group),
+                group: Group::Owned(group),
                 _verified: None,
             }),
             Err(_) => {
@@ -511,7 +656,7 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
                 // pre_exec child died and closed the exec-error pipe. It never
                 // executed user code or forked descendants. Reap its owned handle,
                 // without inventing an identity or signalling a numeric PGID.
-                tokio::runtime::Handle::current().block_on(child.inner_mut().wait())?;
+                tokio::runtime::Handle::current().block_on(child.wait())?;
                 Err(io::Error::from_raw_os_error(libc::ECANCELED))
             }
         }
@@ -520,59 +665,91 @@ fn spawn(mut command: CommandWrap) -> io::Result<(Gate, JoinHandle<io::Result<Ch
 }
 
 /// Detached Run workers own a session, including preparation commands that have no request
-/// row yet. Recover all its groups, not just the worker's group. The saved start identity
-/// excludes a reused session leader; group IDs remain reserved while members refer to them.
+/// row yet. Recover every identifiable member, including those in subordinate groups.
 pub fn kill_saved_session(leader: super::ChildIdentity) -> io::Result<()> {
-    match process_start_time(leader.pid.get()) {
-        Ok(start) if start != leader.start_time => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let session = i32::try_from(leader.pid.get()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut groups = std::collections::BTreeMap::new();
-    for pid in process_ids()? {
-        if pid <= 0 {
-            continue;
-        }
-        let Ok(member_start) = process_start_time(pid as u32) else {
-            continue;
-        };
-        // SAFETY: these read-only queries take a PID; vanished members return -1.
-        let (sid, group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
-        if sid != session || group <= 0 {
-            continue;
-        }
-        let start = match process_start_time(group as u32) {
-            Ok(start) => Some(start),
-            // An orphaned group has no leader, but its members still reserve its ID.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if process_start_time(pid as u32).ok() == Some(member_start) {
-            groups.insert(group, start);
-        }
-    }
-    for (group, start_time) in groups {
-        if process_start_time(leader.pid.get()).is_ok_and(|start| start != leader.start_time) {
+    recover_members(leader, native_session)
+}
+
+/// Recover a previously registered group after its owning process dies. Unlike live
+/// supervision, recovery cannot keep the original leader unreaped; never submit a
+/// numeric group signal from this path.
+pub fn kill_saved_group(leader: super::ChildIdentity) -> io::Result<()> {
+    recover_members(leader, native_group)
+}
+
+fn recover_members(
+    leader: super::ChildIdentity,
+    membership: impl Fn(Pid) -> io::Result<Option<Pid>>,
+) -> io::Result<()> {
+    let owner = native_pid(leader.pid.get())?;
+    let mut pids = process_ids()?;
+    // Keep the leader's identity available as long as possible while recovering members.
+    pids.sort_unstable_by_key(|pid| *pid == owner.as_raw_pid());
+    for pid in pids.into_iter().filter_map(Pid::from_raw) {
+        if vanished(process_start_time(leader.pid.get()))?
+            .is_some_and(|start| start != leader.start_time)
+        {
             return Ok(());
         }
-        // Reuse identity checks and Darwin's zombie-only group handling too.
-        signal_saved_group_at(
-            super::ProcessId::new(group as u32),
-            start_time,
-            libc::SIGKILL,
-        )?;
+        if membership(pid)? != Some(owner) {
+            continue;
+        }
+        let member = pid.as_raw_pid() as u32;
+        let Some(start) = vanished(running_process_start_time(member))? else {
+            continue;
+        };
+        if start < leader.start_time || (pid == owner && start != leader.start_time) {
+            continue;
+        }
+        recover_member(pid, || {
+            Ok(membership(pid)? == Some(owner)
+                && vanished(running_process_start_time(member))? == Some(start)
+                && vanished(process_start_time(leader.pid.get()))?
+                    .is_none_or(|start| start == leader.start_time))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recover_member(pid: Pid, same: impl FnOnce() -> io::Result<bool>) -> io::Result<()> {
+    use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+    let Some(file) = vanished(pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from))?
+    else {
+        return Ok(());
+    };
+    if same()? {
+        vanished(pidfd_send_signal(&file, Signal::KILL).map_err(io::Error::from))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn recover_member(pid: Pid, same: impl FnOnce() -> io::Result<bool>) -> io::Result<()> {
+    // Darwin has no signal-by-process-handle API. Check membership and birth time
+    // immediately before signalling only the observed member, never the whole PGID.
+    if same()? {
+        vanished(rustix::process::kill_process(pid, Signal::KILL).map_err(io::Error::from))?;
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 fn process_ids() -> io::Result<Vec<i32>> {
-    Ok(std::fs::read_dir("/proc")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect())
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
 }
+
 #[cfg(target_os = "macos")]
 fn process_ids() -> io::Result<Vec<i32>> {
     // Bound the same kernel enumeration cost as the existing group-cleanup query.
@@ -601,54 +778,23 @@ fn process_ids() -> io::Result<Vec<i32>> {
     Ok(pids)
 }
 
-/// Recover only the saved group, never a reused leader PID. An absent leader can
-/// still have live descendants; Darwin's zombie-only EPERM follows ordinary cleanup.
-pub fn kill_saved_group(leader: super::ChildIdentity) -> io::Result<()> {
-    signal_saved_group(leader, libc::SIGKILL)
+// For live ownership the leader is not reaped, including when we have observed its exit.
+fn signal_owned_group(group: super::ProcessId, signal: Signal) -> io::Result<()> {
+    match signal_group(native_pid(group.get())?, signal) {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) if process_group_exited(group.get())? => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
-
-fn signal_saved_group(leader: super::ChildIdentity, signal: i32) -> io::Result<()> {
-    signal_saved_group_at(leader.pid, Some(leader.start_time), signal)
-}
-
-fn signal_saved_group_at(
-    group: super::ProcessId,
-    observed_start: Option<u64>,
-    signal: i32,
-) -> io::Result<()> {
-    match process_start_time(group.get()) {
-        Ok(start) if Some(start) != observed_start => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let pgid = i32::try_from(group.get()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    // SAFETY: the nonzero saved PID names a group owned by the dead artifactize owner;
-    // the preceding identity check excludes a known reused leader.
-    if signal_group(pgid, signal) == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(libc::EPERM) && process_group_exited(group.get())? {
-        return Ok(());
-    }
-    Err(error)
-}
-
-// Observe actual OS-boundary signal attempts, not private Child fields. The
-// test catches an extra syscall even when the kernel answers ESRCH successfully.
 
 mod descriptors;
 
-fn signal_group(pgid: i32, signal: i32) -> i32 {
+// Observe actual OS-boundary signal attempts, not private Child fields.
+fn signal_group(pgid: Pid, signal: Signal) -> Result<(), Errno> {
     #[cfg(test)]
     GROUP_SIGNALS.with(|count| count.set(count.get() + 1));
-    // SAFETY: the caller identity-checked a nonzero, owned group before signalling.
-    unsafe { libc::killpg(pgid, signal) }
+    rustix::process::kill_process_group(pgid, signal)
 }
 
 #[cfg(test)]

@@ -28,17 +28,8 @@ pub const PRIVATE_FILE: &str = "readable by their owner only (mode 0600)";
 /// compared with [`PRIVATE_FILE_MODE`] exactly.
 const PERMISSION_BITS: u32 = 0o777;
 
-/// Create a directory and its missing parents as 0700; existing ones keep their mode.
-#[cfg(not(target_os = "macos"))]
-pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(PRIVATE_DIR_MODE)
-        .create(path)
-}
-
-/// Create each missing component without inheriting grants; existing parents are untouched.
-#[cfg(target_os = "macos")]
+/// Create each missing component with all owner permissions and no inherited grants.
+/// Existing parents are untouched.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     match create_private_dir(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -104,7 +95,7 @@ pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     let (path, _) = super::super::files::terminal_component(path);
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || !owner_only_mode(&metadata) {
+    if !metadata.is_dir() || !owner_only_mode(&metadata, rustix::process::geteuid().as_raw()) {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]
@@ -136,17 +127,16 @@ pub fn private_options() -> OpenOptions {
 /// Create a new owner-only read/write file, including in a shared directory.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     #[cfg(target_os = "macos")]
-    {
-        let file = macos::create_file(path, PRIVATE_FILE_MODE as libc::mode_t)?;
-        restrict_file(&file)?;
-        Ok(file)
-    }
+    let file = macos::create_file(path, PRIVATE_FILE_MODE as libc::mode_t)?;
     #[cfg(not(target_os = "macos"))]
-    private_options()
+    let file = private_options()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(path)
+        .open(path)?;
+    // Creation starts with at most owner access. Restore any owner bits masked by umask.
+    restrict_file(&file)?;
+    Ok(file)
 }
 
 /// Make an open file 0600 and remove access independently granted by ACLs.
@@ -160,7 +150,7 @@ const GROUP_OTHER_BITS: u32 = 0o077;
 
 /// Persist a directory's entries, such as a file just renamed into it.
 pub fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path).and_then(|directory| directory.sync_all())
+    super::super::files::open_directory(path).and_then(|directory| directory.sync_all())
 }
 
 /// A file's identity on its volume: its device and inode.
@@ -172,12 +162,12 @@ pub fn file_identity(file: &File) -> io::Result<super::FileIdentity> {
     })
 }
 
-fn owner_only_mode(metadata: &fs::Metadata) -> bool {
-    metadata.mode() & GROUP_OTHER_BITS == 0 && metadata.uid() == rustix::process::geteuid().as_raw()
+fn owner_only_mode(metadata: &fs::Metadata, user: u32) -> bool {
+    metadata.mode() & GROUP_OTHER_BITS == 0 && metadata.uid() == user
 }
 
 fn owner_only(_file: &File, metadata: &fs::Metadata) -> io::Result<bool> {
-    if !owner_only_mode(metadata) {
+    if !owner_only_mode(metadata, rustix::process::geteuid().as_raw()) {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]

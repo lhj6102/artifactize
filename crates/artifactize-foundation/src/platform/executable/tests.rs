@@ -2,72 +2,105 @@ use super::*;
 use crate::platform::files::canonicalize;
 
 const PAYLOAD: &str = "NATIVE_LAUNCH_PAYLOAD";
+const CHILD_ARGS: [&str; 4] = [
+    "--ignored",
+    "--exact",
+    "platform::executable::tests::payload",
+    "--nocapture",
+];
 
 #[test]
+#[ignore = "launched only by the verified executable fixture"]
 fn payload() {
-    if let Some(value) = std::env::var_os(PAYLOAD) {
-        assert_eq!(value, "explicit-env");
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
-        let cwd = std::env::current_dir().unwrap();
-        assert_eq!(
-            std::fs::read(cwd.join("identity")).unwrap(),
-            b"verified cwd"
-        );
-        println!("verified child executed");
+    let value = std::env::var_os(PAYLOAD).expect("fixture environment");
+    assert_eq!(value, "explicit-env");
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
+    assert_eq!(std::fs::read("identity").unwrap(), b"verified cwd");
+    println!("verified child executed");
+}
+
+struct Fixture {
+    _work: tempfile::TempDir,
+    cwd: std::path::PathBuf,
+    args: Vec<OsString>,
+    environment: BTreeMap<OsString, OsString>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = canonicalize(work.path()).unwrap();
+        std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
+        Self {
+            _work: work,
+            cwd,
+            args: CHILD_ARGS.map(OsString::from).into(),
+            environment: BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]),
+        }
     }
+
+    fn test_binary(&self) -> std::path::PathBuf {
+        canonicalize(&std::env::current_exe().unwrap()).unwrap()
+    }
+
+    fn copy_program(&self, name: &str) -> std::path::PathBuf {
+        let path = self.cwd.join(name);
+        std::fs::copy(self.test_binary(), &path).unwrap();
+        path
+    }
+
+    fn script(&self, name: &str, contents: &str) -> std::path::PathBuf {
+        let path = self.cwd.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn launch<'a>(&'a self, path: &'a Path, expected: &'a str, args: &'a [OsString]) -> Launch<'a> {
+        Launch {
+            path,
+            file: open_verified_executable(path).unwrap(),
+            sha256: expected,
+            cwd: &self.cwd,
+            directory: open_verified_directory(&self.cwd).unwrap(),
+            args,
+            environment: &self.environment,
+        }
+    }
+}
+
+async fn assert_child(child: tokio::process::Child, marker: &str) {
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(marker),
+        "{output:?}"
+    );
+}
+
+fn fixture_digest(path: &Path) -> String {
+    hash(&mut open_verified_executable(path).unwrap()).unwrap()
 }
 
 #[tokio::test]
 async fn launch_uses_the_verified_bytes_cwd_and_environment() {
-    let work = tempfile::tempdir().unwrap();
-    let cwd = canonicalize(work.path()).unwrap();
-    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
-    let path = canonicalize(&std::env::current_exe().unwrap()).unwrap();
-    let mut file = open_verified_executable(&path).unwrap();
-    let digest = hash(&mut file).unwrap();
-    let args = [
-        "--exact".into(),
-        "platform::executable::tests::payload".into(),
-        "--nocapture".into(),
-    ];
-    let environment = BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]);
-    let (child, _stage) = Launch {
-        path: &path,
-        file,
-        sha256: &digest,
-        cwd: &cwd,
-        directory: open_verified_directory(&cwd).unwrap(),
-        args: &args,
-        environment: &environment,
-    }
-    .spawn_with(async |mut command| command.spawn())
-    .await
-    .unwrap();
-    let output = child.wait_with_output().await.unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+    let fixture = Fixture::new();
+    let path = fixture.test_binary();
+    let (child, _stage) = fixture
+        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .spawn_with(async |mut command| command.spawn())
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
 }
 
 #[tokio::test]
 async fn mismatched_digest_never_reaches_spawn() {
-    let path = canonicalize(&std::env::current_exe().unwrap()).unwrap();
-    let work = tempfile::tempdir().unwrap();
-    let cwd = canonicalize(work.path()).unwrap();
-    let result = Launch {
-        path: &path,
-        file: open_verified_executable(&path).unwrap(),
-        sha256: &"0".repeat(64),
-        cwd: &cwd,
-        directory: open_verified_directory(&cwd).unwrap(),
-        args: &[],
-        environment: &BTreeMap::new(),
-    }
-    .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
-    .await;
+    let fixture = Fixture::new();
+    let path = fixture.test_binary();
+    let result = fixture
+        .launch(&path, &"0".repeat(64), &[])
+        .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
+        .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
 
@@ -75,28 +108,15 @@ async fn mismatched_digest_never_reaches_spawn() {
 #[cfg(windows)]
 #[tokio::test]
 async fn verified_batch_path_is_pinned_for_the_launch_lease() {
-    let work = tempfile::tempdir().unwrap();
-    let cwd = canonicalize(work.path()).unwrap();
-    let path = cwd.join("verified.cmd");
-    std::fs::write(&path, "@echo verified script\r\n").unwrap();
-    let mut file = open_verified_executable(&path).unwrap();
-    let digest = hash(&mut file).unwrap();
-    let (child, lease) = Launch {
-        path: &path,
-        file,
-        sha256: &digest,
-        cwd: &cwd,
-        directory: open_verified_directory(&cwd).unwrap(),
-        args: &[],
-        environment: &BTreeMap::new(),
-    }
-    .spawn_with(async |mut command| command.spawn())
-    .await
-    .unwrap();
+    let fixture = Fixture::new();
+    let path = fixture.script("verified.cmd", "@echo verified script\r\n");
+    let (child, lease) = fixture
+        .launch(&path, &fixture_digest(&path), &[])
+        .spawn_with(async |mut command| command.spawn())
+        .await
+        .unwrap();
     assert!(std::fs::remove_file(&path).is_err());
-    let output = child.wait_with_output().await.unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("verified script"));
+    assert_child(child, "verified script").await;
     drop(lease);
     std::fs::remove_file(&path).unwrap();
 }
@@ -106,66 +126,65 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
 #[cfg(windows)]
 #[tokio::test]
 async fn extensionless_launch_uses_only_the_verified_image() {
-    let work = tempfile::tempdir().unwrap();
-    let cwd = canonicalize(work.path()).unwrap();
-    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
-    let path = cwd.join("verified");
-    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-    std::fs::write(path.with_extension("exe"), b"not the program").unwrap();
-    let mut file = open_verified_executable(&path).unwrap();
-    let digest = hash(&mut file).unwrap();
-    let (child, _stage) = Launch {
-        path: &path,
-        file,
-        sha256: &digest,
-        cwd: &cwd,
-        directory: open_verified_directory(&cwd).unwrap(),
-        args: &[
-            "--exact".into(),
-            "platform::executable::tests::payload".into(),
-            "--nocapture".into(),
-        ],
-        environment: &BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]),
-    }
-    .spawn_with(async |mut command| command.spawn())
-    .await
-    .unwrap();
-    let output = child.wait_with_output().await.unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+    let fixture = Fixture::new();
+    let path = fixture.copy_program("verified");
+    fixture.script("verified.exe", "not the program");
+    let (child, _stage) = fixture
+        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .spawn_with(async |mut command| command.spawn())
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
 }
 
 // Unix stages the executable bytes rather than preventing changes to the original file.
 #[cfg(unix)]
 #[tokio::test]
 async fn editing_the_source_after_staging_cannot_change_the_launched_image() {
-    let work = tempfile::tempdir().unwrap();
-    let cwd = canonicalize(work.path()).unwrap();
-    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
-    let path = cwd.join("verified");
-    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-    let mut file = open_verified_executable(&path).unwrap();
-    let digest = hash(&mut file).unwrap();
-    let (child, _stage) = Launch {
-        path: &path,
-        file,
-        sha256: &digest,
-        cwd: &cwd,
-        directory: open_verified_directory(&cwd).unwrap(),
-        args: &[
-            "--exact".into(),
-            "platform::executable::tests::payload".into(),
-            "--nocapture".into(),
-        ],
-        environment: &BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]),
-    }
-    .spawn_with(async |mut staged| {
-        std::fs::write(&path, b"changed bytes").unwrap();
-        staged.spawn()
-    })
-    .await
-    .unwrap();
-    let output = child.wait_with_output().await.unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+    let fixture = Fixture::new();
+    let path = fixture.copy_program("verified");
+    let (child, _stage) = fixture
+        .launch(&path, &fixture_digest(&path), &fixture.args)
+        .spawn_with(async |mut staged| {
+            std::fs::write(&path, b"changed bytes").unwrap();
+            staged.spawn()
+        })
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
+}
+
+// POSIX kernels have a shebang interpreter boundary rather than Windows batch dispatch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verified_script_passes_its_arguments_to_the_protected_interpreter() {
+    let fixture = Fixture::new();
+    let script = fixture.script(
+        "script",
+        "#!/bin/sh\nprintf 'script argument: %s\\n' \"$1\"\n",
+    );
+    let (child, _stage) = fixture
+        .launch(&script, &fixture_digest(&script), &["literal value".into()])
+        .spawn_with(async |mut command| command.spawn())
+        .await
+        .unwrap();
+    assert_child(child, "script argument: literal value").await;
+}
+
+// A Unix shebang may name an executable other OS users can replace; never admit it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verified_script_cannot_delegate_to_a_shared_interpreter_directory() {
+    use crate::platform::tests::shared_directory;
+    let fixture = Fixture::new();
+    let shared = fixture.cwd.join("shared");
+    shared_directory(&shared);
+    let interpreter = shared.join("interpreter");
+    std::fs::copy(fixture.test_binary(), &interpreter).unwrap();
+    let script = fixture.script("script", &format!("#!{}\n", interpreter.display()));
+    let result = fixture
+        .launch(&script, &fixture_digest(&script), &[])
+        .spawn_with::<(), _>(async |_| panic!("a shared interpreter reached spawn"))
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }

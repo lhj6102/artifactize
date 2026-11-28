@@ -4,13 +4,7 @@ use super::*;
 #[test]
 fn temporary_directory_has_an_explicit_owner_only_dacl_under_a_shared_parent() {
     let parent = tempfile::tempdir().unwrap();
-    // This Windows system tool gives Everyone a read ACE that children would inherit.
-    let shared = std::process::Command::new("icacls")
-        .arg(parent.path())
-        .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
-        .output()
-        .unwrap();
-    assert!(shared.status.success(), "{shared:?}");
+    crate::platform::tests::grant_inheritable_read(parent.path());
     assert!(!is_private_dir(parent.path()).unwrap());
 
     let lease = private_tempdir_in("draft-", parent.path()).unwrap();

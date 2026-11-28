@@ -6,14 +6,18 @@ use std::{
 };
 
 pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
+    if path.as_os_str().is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (base, tail) = anchor(path)?;
+    let mut resolved = base;
+    for component in tail.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
                 resolved.pop();
             }
-            // A Windows prefix alone, such as `\\?\C:`, names the volume device, not a folder.
+            // A Windows prefix alone names a volume device, not a directory.
             Component::Prefix(_) | Component::RootDir => resolved.push(component),
             Component::Normal(_) => {
                 resolved.push(component);
@@ -26,6 +30,39 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+// Keep the input as a separate component iterator. Windows absolute()/verbatim join
+// can otherwise eliminate a `..` before the preceding link has been resolved.
+#[cfg(unix)]
+fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
+    if path.is_absolute() {
+        return Ok((PathBuf::new(), path));
+    }
+    Ok((super::files::canonicalize(&std::env::current_dir()?)?, path))
+}
+
+#[cfg(windows)]
+fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
+    if path.is_absolute() {
+        return Ok((PathBuf::new(), path));
+    }
+    let mut components = path.components();
+    let (base, tail) = match components.next() {
+        Some(Component::Prefix(prefix)) => {
+            // Ask Windows only for the drive's working directory, never to normalize the tail.
+            let mut drive = prefix.as_os_str().to_owned();
+            drive.push(".");
+            (std::path::absolute(drive)?, components.as_path())
+        }
+        Some(Component::RootDir) => {
+            let cwd = std::env::current_dir()?;
+            let root = cwd.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
+            (root.to_owned(), components.as_path())
+        }
+        _ => (std::env::current_dir()?, path),
+    };
+    Ok((super::files::canonicalize(&base)?, tail))
 }
 
 /// Compare opened identities, not aliases or spellings. Unavailable paths compare lexically.

@@ -3,7 +3,8 @@
 
 use std::{
     io, mem,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ops::{Deref, DerefMut},
+    os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr,
     sync::Mutex,
 };
@@ -44,6 +45,32 @@ use windows_sys::Win32::{
     },
 };
 
+/// A command whose image name has already been made exact by the platform layer.
+pub struct ResolvedCommand {
+    command: tokio::process::Command,
+    image: Lease,
+}
+
+impl ResolvedCommand {
+    pub(in crate::platform) fn native(command: tokio::process::Command, image: Lease) -> Self {
+        Self { command, image }
+    }
+}
+
+impl Deref for ResolvedCommand {
+    type Target = tokio::process::Command;
+
+    fn deref(&self) -> &Self::Target {
+        &self.command
+    }
+}
+
+impl DerefMut for ResolvedCommand {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.command
+    }
+}
+
 /// Forced job termination uses a nonzero exit code so killed children cannot appear to
 /// have completed successfully; keep the existing generic failure code of one.
 const FORCED_TERMINATION_EXIT_CODE: u32 = 1;
@@ -59,6 +86,7 @@ pub struct Child {
     job: Job,
     released: bool,
     _verified: Option<Lease>,
+    _image: Lease,
 }
 
 use super::ProcessOutcome;
@@ -271,21 +299,34 @@ impl IdentifiedGate {
     }
 }
 
-/// Spawn `command` suspended, in a new console process group and a kill-on-close job. The
-/// task yields the child once the gate admits it, or kills it if the gate drops first.
+/// Spawn a prepared command suspended in an owned Job. Verified launch hands this
+/// function an exact native application; ordinary user commands use `spawn_resolved_gated`.
 pub fn spawn_gated(command: Command) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    let program = std::path::Path::new(command.as_std().get_program());
+    if !program.is_absolute() || !crate::platform::executable::windows::extension_is(program, "exe")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an exact prepared Windows application",
+        ));
+    }
+    spawn_resolved_gated(ResolvedCommand::native(command, Lease::default()))
+}
+
+/// Spawn a resolved ordinary command suspended; keep its image lease for the Job's child.
+pub fn spawn_resolved_gated(
+    command: ResolvedCommand,
+) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     spawn_gated_with(command, 0)
 }
 
-/// [`spawn_gated`] with `flags` added to its creation flags.
 fn spawn_gated_with(
-    mut command: Command,
+    mut command: ResolvedCommand,
     flags: u32,
 ) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     let job = Job::new()?;
     command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags);
-    // Pass the argument vector to std. For PATHEXT batch shims it constructs and
-    // validates the native invocation; artifactize supplies no shell string or raw args.
+    // The application passed to std has already been made exact, including batch shims.
     let spawned = {
         let _guard = SPAWN.lock().unwrap();
         command.spawn()
@@ -315,6 +356,7 @@ fn spawn_gated_with(
             job,
             released: false,
             _verified: None,
+            _image: command.image,
         })
     });
     Ok((gate, spawning))
@@ -322,15 +364,17 @@ fn spawn_gated_with(
 
 /// Spawn the verified file with the stack's process-group/admission lifecycle.
 pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
-    let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
+    let (mut spawned, lease) = launch
+        .spawn_with(|command| async { admitted(spawn_gated(command)?).await })
+        .await?;
     spawned._verified = Some(lease);
     Ok(spawned)
 }
 
 /// Spawn `command` as [`spawn_gated`] does and admit it at once: it joins its job before it
 /// runs.
-pub async fn spawn_now(command: Command) -> io::Result<Child> {
-    admitted(spawn_gated(command)?).await
+pub async fn spawn_now(command: ResolvedCommand) -> io::Result<Child> {
+    admitted(spawn_resolved_gated(command)?).await
 }
 
 fn join_error(error: tokio::task::JoinError) -> io::Error {
@@ -352,7 +396,7 @@ async fn admitted((gate, spawning): (Gate, JoinHandle<io::Result<Child>>)) -> io
 /// `.cmd` shim, then shares that console and the pipes, where without a console
 /// (`DETACHED_PROCESS`) Windows would give it a new console and its output would go there.
 /// Its job keeps it and everything it starts from outliving its owner.
-pub async fn spawn_windowless(command: Command) -> io::Result<Child> {
+pub async fn spawn_windowless(command: ResolvedCommand) -> io::Result<Child> {
     admitted(spawn_gated_with(command, CREATE_NO_WINDOW)?).await
 }
 
@@ -403,18 +447,34 @@ fn resume(pid: u32) -> io::Result<()> {
 /// outlives it: a terminal, IDE or CI runner may hold artifactize in a kill-on-close job. A
 /// job that forbids breakaway refuses that spawn with access denied; the handoff then starts
 /// inside the job, as it did before.
-pub fn spawn_detached(mut command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     let _guard = SPAWN.lock().unwrap();
     let _suppressed = SuppressedStdio::new();
     let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     command.creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB);
-    match command.spawn() {
+    let child = match command.spawn() {
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             command.creation_flags(detached);
             command.spawn()
         }
         spawned => spawned,
+    }?;
+    // A handoff is not killed or waited on by its requester. Keep a private executable or
+    // batch lease alive until the detached process exits, even if its caller drops Child.
+    if command.image.has_resources() {
+        let handle = child
+            .raw_handle()
+            .expect("a just-spawned child has a process handle");
+        // SAFETY: Child still owns this handle; clone it for the detached waiter.
+        let process = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
+        let lease = command.image;
+        std::thread::spawn(move || {
+            // SAFETY: own the process handle until it is signalled on exit.
+            unsafe { WaitForSingleObject(process.as_raw_handle(), u32::MAX) };
+            drop(lease);
+        });
     }
+    Ok(child)
 }
 
 /// Detached children must not keep the launcher's pipes alive by inheriting its handles
@@ -453,13 +513,13 @@ impl Drop for SuppressedStdio {
 
 /// Run workers also detach from their requester when its enclosing Job forbids breakaway;
 /// that Job's lifetime remains an OS-imposed bound, just as for a desktop handoff.
-pub fn spawn_run(command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }
 
 /// A desktop handoff whose output pipes a Tool log drains. A write to a pipe nobody reads
 /// fails with an error on Windows; no signal ends the program.
-pub fn spawn_watched(command: Command) -> io::Result<tokio::process::Child> {
+pub fn spawn_watched(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }
 

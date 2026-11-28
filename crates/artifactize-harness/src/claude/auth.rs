@@ -96,7 +96,7 @@ enum AskError {
 }
 
 impl Host<'_> {
-    fn command(self, args: &[&str], input: bool) -> io::Result<tokio::process::Command> {
+    fn command(self, args: &[&str], input: bool) -> io::Result<platform::Command> {
         platform::command(
             command::PROGRAM,
             args,

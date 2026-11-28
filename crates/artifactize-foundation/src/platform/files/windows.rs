@@ -74,10 +74,14 @@ pub fn open_nonblocking(path: &Path) -> io::Result<File> {
 
 /// Open a directory by path, such as the root a scoped walk starts from.
 pub fn open_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
+        .open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(file)
 }
 
 /// One path component as UTF-16: never empty, `.` or `..`, and without separators, stream

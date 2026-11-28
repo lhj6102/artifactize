@@ -7,7 +7,8 @@ use std::io;
 #[tokio::test]
 async fn an_unadmitted_gate_never_runs_the_child_and_kills_it() {
     let directory = crate::test_os::tempdir();
-    let (gate, spawning) = spawn_gated(crate::test_os::windows_marker(directory.path())).unwrap();
+    let (gate, spawning) =
+        spawn_resolved_gated(crate::test_os::windows_marker(directory.path())).unwrap();
     let gate = gate.identify().await.unwrap();
     let pid = gate.pid();
     assert!(process_start_time(pid).is_ok(), "the held child exists");
@@ -28,7 +29,8 @@ async fn an_unadmitted_gate_never_runs_the_child_and_kills_it() {
     assert!(!directory.path().join("marker").exists());
 
     // Admitted, the same child runs: the marker would have shown an early start.
-    let (gate, spawning) = spawn_gated(crate::test_os::windows_marker(directory.path())).unwrap();
+    let (gate, spawning) =
+        spawn_resolved_gated(crate::test_os::windows_marker(directory.path())).unwrap();
     gate.identify().await.unwrap().admit().unwrap();
     let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait().await.unwrap().success());
@@ -43,6 +45,12 @@ fn marker_probe() {
         return;
     }
     std::fs::File::create("marker").unwrap();
+}
+
+#[test]
+#[ignore = "child fixture started by the Windows process tests"]
+fn stdin_waiter_probe() {
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
 }
 
 /// A job that forbids breakaway refuses CREATE_BREAKAWAY_FROM_JOB; the handoff then starts
