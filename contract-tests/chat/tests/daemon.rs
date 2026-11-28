@@ -109,8 +109,8 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
 
 #[tokio::test]
 async fn cd_survives_clients_and_permission_once_with_cc_ordered_attach() {
+    let fixture = Fixture::start().await;
     tokio::time::timeout(LIMIT, async {
-        let fixture = Fixture::start().await;
         let target = fixture.configure_agent().await;
         let session = fixture.session(Some(target)).await;
         let mut early = fixture.client.attach(session.id.clone()).await.unwrap();
@@ -143,8 +143,8 @@ async fn cd_survives_clients_and_permission_once_with_cc_ordered_attach() {
 
 #[tokio::test]
 async fn cd_recovery_interrupts_and_reaps_an_agent_and_refuses_its_old_permission() {
+    let mut fixture = Fixture::start().await;
     tokio::time::timeout(LIMIT, async {
-        let mut fixture = Fixture::start().await;
         let target = fixture.configure_agent().await;
         let session = fixture.session(Some(target)).await;
         let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
@@ -167,8 +167,8 @@ async fn cd_recovery_interrupts_and_reaps_an_agent_and_refuses_its_old_permissio
 
 #[tokio::test]
 async fn cd_plugins_and_task_completion_survive_daemon_restart_with_opaque_links() {
+    let mut fixture = Fixture::start().await;
     tokio::time::timeout(LIMIT, async {
-        let mut fixture = Fixture::start().await;
         let target = fixture.configure_agent().await;
         let gate = fixture.root.path().join("complete-task");
         let plugin = Plugin {
@@ -277,9 +277,9 @@ fn changed_block(event: &Follow) -> Option<&Block> {
 
 #[tokio::test]
 async fn cd_targets_and_cd_plugins_use_the_same_conversation_for_direct_provider() {
+    let provider = support::provider::Provider::start().await;
+    let fixture = Fixture::start_for(Some(&provider.endpoint)).await;
     tokio::time::timeout(LIMIT, async {
-        let provider = support::provider::Provider::start().await;
-        let fixture = Fixture::start_for(Some(&provider.endpoint)).await;
         let gate = fixture.root.path().join("finished-direct-task");
         std::fs::write(&gate, "already complete").unwrap();
         std::fs::write(fixture.worktree.join("notes.txt"), "direct-private-notes").unwrap();
@@ -469,8 +469,8 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
 
 #[tokio::test]
 async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn() {
+    let fixture = Fixture::start().await;
     tokio::time::timeout(LIMIT, async {
-        let fixture = Fixture::start().await;
         let target = fixture.configure_agent().await;
         let next_workspace = fixture.root.path().join("queued-workspace");
         std::fs::create_dir(&next_workspace).unwrap();

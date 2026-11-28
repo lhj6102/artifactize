@@ -93,6 +93,8 @@ pub struct Fixture {
     pub client: Client,
 }
 impl Fixture {
+    /// Start the fixture before timing protocol operations: Cargo may build the shared
+    /// production binaries on first use, and daemon readiness has its own watchdog.
     pub async fn start() -> Self {
         Self::start_for(None).await
     }
