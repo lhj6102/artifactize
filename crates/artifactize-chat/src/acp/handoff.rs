@@ -16,7 +16,7 @@ use crate::{
 pub const HANDOFF_MAX_BYTES: usize = 128 * 1024;
 /// Guardrail text injected via system-prompt append extension when supported, or first-prompt
 /// preamble otherwise.
-pub const ACP_CHAT_GUARDRAILS: &str = "You are running inside Artifactize Chat in the user's selected worktree. Use your native coding tools for files and commands, and use the Artifactize Verify MCP tools to start verifies, inspect Runs, and explain failures or waiting Human reviews. Run acceptance is not approval. Never claim a Human review or submit a verdict for a person.";
+pub const ACP_CHAT_GUARDRAILS: &str = "You are a coding assistant in the user's selected workspace. Use your native workspace tools and the configured plugins. Explain tool failures and ask before making a decision that requires the user's approval.";
 
 /// Build a deterministic handoff summary from prior completed/stopped turns.
 /// `prior_turns` must exclude the current turn being sent.
