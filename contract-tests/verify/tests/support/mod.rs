@@ -37,7 +37,10 @@ pub(crate) fn binary() -> &'static Path {
             .stderr(Stdio::inherit())
             .output()
             .expect("invoke Cargo for the production CLI");
-        assert!(output.status.success(), "fixture setup: build artifactize");
+        assert!(
+            output.status.success(),
+            "CLI-SUBMIT / MCP-STANDARD: fixture builds the production artifactize binary"
+        );
         output
             .stdout
             .split(|byte| *byte == b'\n')

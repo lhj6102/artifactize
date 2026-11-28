@@ -169,6 +169,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             vec!["session", "show", id],
         ),
         ("tools_check", json!({}), vec!["tools", "check"]),
+        ("doctor", json!({}), vec!["doctor"]),
         (
             "models",
             json!({"provider":"offline"}),

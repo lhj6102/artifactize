@@ -219,6 +219,10 @@ async fn cancel_task_after_another_host_reads_run_then_reconnect_and_retry() {
         updated["id"], run,
         "MCP-RUN-OWNED: bounded read returns the same Run"
     );
+    assert_eq!(
+        updated["requests"][0]["status"], "GREEN",
+        "MCP-VERIFY-TOOLS: bounded read sees the controlled change, not its pre-wait snapshot"
+    );
     let finished = settled(&reconnected, &run).await;
     assert_eq!(
         finished["status"], "GREEN",

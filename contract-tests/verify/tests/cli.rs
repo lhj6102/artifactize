@@ -130,8 +130,8 @@ async fn explicit_cancel_targets_the_run_and_keeps_released_status() {
         "CLI-RELEASED: a cancelled Run has the released error exit"
     );
     assert_eq!(
-        json_output(&cancelled)["control"]["failureCode"],
-        "CANCELLED",
+        json_output(&cancelled)["error"],
+        "Run was cancelled.",
         "CLI-CANCEL: same Run, cancelled"
     );
 }
