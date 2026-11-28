@@ -8,8 +8,8 @@ artf base-contract-tests = rust-test-code!(
         For each Guarantee, find a test through a declared seam and a plausible violation
         that would fail that test. For each assertion, find the clause it proves. Report
         missing or ineffective coverage, an assertion without a clause, or a test that uses
-        an internal interface instead of the declared seam. Boundary clauses and Review
-        invariants have their own checks.
+        an internal interface instead of the declared seam. Judge only the clauses under each spec file's Guarantees heading; Boundary clauses and
+        Review invariants are proven by other evals and are never missing coverage here.
       """
     }
   },
@@ -26,8 +26,8 @@ artf verify-contract-tests = rust-test-code!(
         Guarantee, find a test through a declared seam and a plausible violation that would
         fail that test. For each assertion, find the clause it proves. Report missing or
         ineffective coverage, an assertion without a clause, or a test that uses an internal
-        interface instead of the declared seam. Boundary clauses and Review invariants have
-        their own checks.
+        interface instead of the declared seam. Judge only the clauses under each spec file's Guarantees heading; Boundary clauses and
+        Review invariants are proven by other evals and are never missing coverage here.
       """
     }
   },
@@ -44,8 +44,8 @@ artf acp-contract-tests = rust-test-code!(
         For each Guarantee, find a test through a declared seam and a plausible violation
         that would fail that test. For each assertion, find the clause it proves. Report
         missing or ineffective coverage, an assertion without a clause, or a test that uses
-        an internal interface instead of the declared seam. Boundary clauses and Review
-        invariants have their own checks.
+        an internal interface instead of the declared seam. Judge only the clauses under each spec file's Guarantees heading; Boundary clauses and
+        Review invariants are proven by other evals and are never missing coverage here.
       """
     }
   },
@@ -62,8 +62,9 @@ artf chat-contract-tests = rust-test-code!(
         not implementation. For each Guarantee, find a test through a declared seam and a
         plausible violation that would fail that test. For each assertion, find the clause
         it proves. Report missing or ineffective coverage, an assertion without a clause, or
-        a test that uses an internal interface instead of the declared seam. Boundary clauses
-        and Review invariants have their own checks.
+        a test that uses an internal interface instead of the declared seam. Judge only the
+        clauses under each spec file's Guarantees heading; Boundary clauses and Review
+        invariants are proven by other evals and are never missing coverage here.
       """
     }
   },

@@ -22,7 +22,7 @@ Crate names in these specs name roles. The published package names are the build
 
 - **EG-SPEC-CONTENT**: a spec states what a consumer outside the domain can rely on and what the domain may depend on. It holds no Rust signatures, internal types, storage layouts or wire encodings.
 - **EG-SPEC-SECTIONS**: a spec sorts its clauses by how each is proven. **Boundary** clauses are proven by the deterministic check (EG-BOUNDARY). **Guarantees** are proven by contract tests. **Review invariants** are the few that no test from outside can prove, and are proven by review of the implementation.
-- **EG-SPEC-SIGNOFF**: each spec file carries one Human eval: the owner approves it. A domain's other layers need no person.
+- **EG-SPEC-SIGNOFF**: each spec file carries one Human eval: the owner approves it. A domain's contract tests, implementation and internal tests need no person.
 - **EG-SEAM-FILES**: a domain with more than one consumer seam keeps its spec as a folder with one file per seam. An eval outside the domain names only the seam files it consumes.
 
 ## The layers of a domain
@@ -35,7 +35,7 @@ Crate names in these specs name roles. The published package names are the build
 - **EG-INTERNAL-TESTS**: unit, regression and performance tests are internal tests. Their crate's runtime evals run them, no eval outside the crate names them, and the builder adds, changes and deletes them freely.
 - **EG-IMPL-FINGERPRINT**: an implementation Artifact's fingerprint covers production code only. Editing a test changes no implementation fingerprint.
 - **EG-IMPL-REVIEW**: the Agent evals that read an implementation are the shared checklists (code, platform) and one eval for the Review invariants of its spec. No other Agent eval reads implementation code.
-- **EG-BOUNDARY**: one deterministic runtime eval proves every spec's Boundary clauses: each crate depends only on what its spec allows, and what a domain exposes to other domains is what its spec declares.
+- **EG-BOUNDARY**: one deterministic runtime eval proves every spec's Boundary clauses: each crate depends only on the workspace crates its spec allows (third-party crates are the builder's choice), and what a domain exposes to other domains is what its spec declares.
 
 ## Evals outside a domain
 
