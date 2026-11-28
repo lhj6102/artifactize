@@ -23,7 +23,7 @@ use std::{
 const SECRET: &str = "explicit-contract-secret-880fd";
 const DECOY_SECRET: &str = "decoy-contract-secret-00469";
 // A valid ACP frame with display fields large enough to exercise output clipping.
-const WIDE_FIELD_BYTES: usize = 4 * 1024 * 1024;
+const WIDE_FIELD_BYTES: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(30);
 const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
@@ -343,51 +343,151 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
             .await
             .unwrap();
         let mut seen = std::collections::BTreeSet::new();
-        let bounded = |text: &str| {
-            assert!(text.starts_with("fixture ") && text.len() < WIDE_FIELD_BYTES,
-                "ACP-REDACTED: oversized display text retains safe text without forwarding the full input");
+        let clipped = |field: &str, text: &str| {
+            assert!(
+                text.len() < WIDE_FIELD_BYTES,
+                "ACP-REDACTED: {field} exceeds the display bound"
+            );
+        };
+        let bounded = |field: &str, text: &str| {
+            clipped(field, text);
+            assert!(
+                text.starts_with("fixture "),
+                "ACP-TYPED-EDGE: {field} retains its ordinary text"
+            );
+        };
+        let bounded_tool = |call_id: &str,
+                            title: &str,
+                            summary: &str,
+                            locations: &[artifactize_acp::ToolLocation],
+                            output: &str,
+                            diff: &artifactize_acp::ToolDiff| {
+            bounded("tool call ID", call_id);
+            bounded("tool title", title);
+            bounded("tool summary", summary);
+            bounded("tool location", locations[0].path.to_str().unwrap());
+            bounded("tool output", output);
+            bounded("diff path", diff.path.to_str().unwrap());
+            bounded("old diff text", diff.old_text.as_deref().unwrap());
+            bounded("new diff text", &diff.new_text);
         };
         loop {
             let frame = connection.next_prompt_frame(prompt, &sid).await.unwrap();
-            assert!(!format!("{frame:?}").contains(SECRET), "ACP-REDACTED: typed frame");
+            assert!(
+                !format!("{frame:?}").contains(SECRET),
+                "ACP-REDACTED: typed frame"
+            );
             match frame {
                 PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => {
-                    bounded(&text);
+                    bounded("message", &text);
                     seen.insert("message");
                 }
                 PromptFrame::Update(SessionEvent::AgentThoughtChunk { text }) => {
-                    bounded(&text);
+                    bounded("thought", &text);
                     seen.insert("thought");
                 }
                 PromptFrame::Update(SessionEvent::Plan { steps }) => {
-                    for step in steps {
-                        bounded(&step.content);
-                        if let Some(priority) = step.priority {
-                            bounded(&priority);
-                        }
-                    }
+                    bounded("plan content", &steps[0].content);
+                    bounded("plan priority", steps[0].priority.as_deref().unwrap());
                     seen.insert("plan");
                 }
-                PromptFrame::Update(SessionEvent::ToolCallUpdate { diff, .. }) => {
-                    assert!(diff.is_some_and(|diff| diff.new_text.ends_with(" after")), "ACP-TYPED-EDGE: safe portions of a typed diff survive");
+                PromptFrame::Update(SessionEvent::ToolCall {
+                    call_id,
+                    title,
+                    summary,
+                    locations,
+                    output,
+                    diff,
+                    ..
+                }) => {
+                    bounded_tool(
+                        &call_id,
+                        &title,
+                        &summary,
+                        &locations,
+                        &output.unwrap(),
+                        &diff.unwrap(),
+                    );
+                    seen.insert("tool call");
+                }
+                PromptFrame::Update(SessionEvent::ToolCallUpdate {
+                    call_id,
+                    title,
+                    summary,
+                    locations,
+                    output,
+                    diff,
+                    ..
+                }) => {
+                    bounded_tool(
+                        &call_id,
+                        &title.unwrap(),
+                        &summary.unwrap(),
+                        &locations.unwrap(),
+                        &output.unwrap(),
+                        &diff.unwrap(),
+                    );
                     seen.insert("tool update");
                 }
                 PromptFrame::Update(SessionEvent::ConfigOptionsUpdated { options }) => {
-                    assert!(options.iter().any(|option| option.id == "mode"), "ACP-TYPED-EDGE: ordinary options survive");
+                    for option in &options {
+                        clipped("config ID", &option.id);
+                        for choice in &option.choices {
+                            clipped("config choice value", &choice.value);
+                        }
+                    }
+                    let option = options.iter().find(|option| option.id == "mode").unwrap();
+                    bounded("config name", &option.name);
+                    bounded("config current value", &option.current_value);
+                    let choice = option
+                        .choices
+                        .iter()
+                        .find(|choice| choice.value == "visible")
+                        .unwrap();
+                    bounded("config choice name", &choice.name);
+                    bounded(
+                        "config choice description",
+                        choice.description.as_deref().unwrap(),
+                    );
                     seen.insert("config options");
                 }
-                PromptFrame::Update(SessionEvent::ModeChanged { .. }) => {
+                PromptFrame::Update(SessionEvent::ModeChanged { mode_id }) => {
+                    bounded("mode ID", &mode_id);
                     seen.insert("mode");
                 }
                 PromptFrame::Permission(request) => {
-                    assert!(request.options.iter().any(|option| option.option_id == "no"), "ACP-TYPED-EDGE: ordinary permission choices survive");
+                    bounded("permission request label", request.rpc_id.label());
+                    bounded("permission title", &request.title);
+                    bounded("permission summary", &request.summary);
+                    bounded("permission detail", request.detail.as_deref().unwrap());
+                    for option in &request.options {
+                        clipped("permission option ID", &option.option_id);
+                    }
+                    let choice = request
+                        .options
+                        .iter()
+                        .find(|option| option.option_id == "no")
+                        .unwrap();
+                    bounded("permission option name", &choice.name);
                     seen.insert("permission");
                 }
                 PromptFrame::Finished(StopReason::EndTurn) => break,
                 _ => panic!("unexpected event type"),
             }
         }
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["config options", "message", "mode", "permission", "plan", "thought", "tool update"]);
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            [
+                "config options",
+                "message",
+                "mode",
+                "permission",
+                "plan",
+                "thought",
+                "tool call",
+                "tool update"
+            ]
+        );
         drop(connection);
         process.terminate().await;
     })

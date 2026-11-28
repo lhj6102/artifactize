@@ -65,7 +65,6 @@ impl Tokens {
 /// a second pathname lookup. A missing state directory is an empty read-only snapshot.
 pub(crate) struct Storage {
     pub directory: PathBuf,
-    pinned_root: bool,
     checked: CheckedDirectory,
 }
 
@@ -196,11 +195,7 @@ impl Storage {
         } else {
             checked
         };
-        Ok(Self {
-            directory,
-            checked,
-            pinned_root: false,
-        })
+        Ok(Self { directory, checked })
     }
 
     fn owned(
@@ -209,10 +204,21 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        if repo.is_some_and(|repo| platform::is_within(&state.path, repo)) {
-            return Err("Private ACP state cannot be inside the workspace.".into());
-        }
+        let path = platform::paths::canonical_target(&state.path).map_err(|err| err.to_string())?;
+        let mut checked = CheckedDirectory::open(&path, repo, tokens)?;
+        let root = checked
+            .directory
+            .take()
+            .ok_or("Pinned ACP state is missing.")?;
         let parent = &state.directory;
+        let identity =
+            |dir: &PinnedDir| platform::file_identity(dir.handle()).map_err(|err| err.to_string());
+        if identity(&root)? != identity(parent)? {
+            return Err("Pinned ACP state directory moved while in use.".into());
+        }
+        checked
+            .ancestors
+            .push(root.handle().try_clone().map_err(|err| err.to_string())?);
         let name = OsStr::new(tokens.folder());
         let directory = match if create {
             parent.create_child(name)
@@ -223,15 +229,11 @@ impl Storage {
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
-        let checked = CheckedDirectory {
-            ancestors: vec![parent.handle().try_clone().map_err(|err| err.to_string())?],
-            directory,
-        };
+        checked.directory = directory;
         checked.recheck_markers()?;
         Ok(Self {
-            directory: state.path.join(name),
+            directory: path.join(name),
             checked,
-            pinned_root: true,
         })
     }
 
@@ -242,9 +244,8 @@ impl Storage {
             .directory
             .as_ref()
             .ok_or("ACP state directory is missing.")?;
-        if !self.pinned_root
-            && !platform::same_directory(directory.handle(), &self.directory)
-                .map_err(|e| e.to_string())?
+        if !platform::same_directory(directory.handle(), &self.directory)
+            .map_err(|e| e.to_string())?
         {
             return Err("ACP state directory moved while in use.".into());
         }
@@ -275,6 +276,7 @@ impl Storage {
         let Some(directory) = &self.checked.directory else {
             return Ok(None);
         };
+        self.check_path()?;
         let file = match directory.file(OsStr::new(name), PinnedFile::Read) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
