@@ -152,6 +152,18 @@ export function writeNodeCommand(bin: NativePath, name: string, scriptVariable: 
   return name;
 }
 
+/** A command `name` in `bin` that runs this Node with the script `script`, both by their literal
+ * paths (a .cmd file on Windows, an executable script elsewhere); returns its file name. */
+export function writeNodeProgram(bin: NativePath, name: string, script: NativePath): string {
+  if (WINDOWS) {
+    writeText(nativePath(bin, `${name}.cmd`), `@"${nodeProgram}" "${script}" %*\r\n`);
+    return `${name}.cmd`;
+  }
+  const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+  writeFileSync(join(bin, name), `#!/bin/sh\nexec ${quoted(nodeProgram)} ${quoted(script)} "$@"\n`, { mode: 0o755 });
+  return name;
+}
+
 /** Whether `folder` holds a program a shell would run as `name`. */
 export function folderHoldsCommand(folder: string, name: string): boolean {
   try {
