@@ -51,7 +51,7 @@ Crate names in these specs name roles. The published package names are the build
 
 ## What the shape achieves
 
-- **EG-REFACTOR-FREE**: a change to implementation code only re-runs the evals of its own crate and the runtime evals that build with it. It re-runs no coverage eval and no Agent eval outside its domain.
+- **EG-REFACTOR-FREE**: a change to implementation code only re-runs the evals of its own crate and the runtime evals that build with it. It re-runs no coverage eval, and no Agent eval outside its domain except one that names the crate under EG-DOWNSTREAM.
 - **EG-TEST-EDIT-FREE**: a change to internal tests only re-runs the runtime evals of its crate and no Agent eval of the implementation.
 - **EG-CHAT-APART**: a change or a RED in ACP or Chat re-runs and blocks nothing in the Verify stack, the documentation, the skills or the media. A change or a RED in the Verify stack does the same for ACP and Chat.
 - **EG-SPEC-EDIT**: editing a spec file asks for its sign-off again and re-runs only the evals that name that file.
