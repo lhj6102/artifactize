@@ -23,14 +23,6 @@ use windows_sys::Win32::{
 mod desktop;
 pub(crate) use desktop::open_desktop;
 
-/// An extensionless program name is tried with each `PATHEXT` suffix.
-pub(crate) const USES_PATHEXT: bool = true;
-
-/// Windows has no execute bit; any regular file is a lookup candidate, including batch shims.
-pub(crate) fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| metadata.is_file())
-}
-
 /// A started program in a kill-on-close Job Object, so that its children die with it.
 pub(crate) struct Tree {
     pub(crate) child: tokio::process::Child,

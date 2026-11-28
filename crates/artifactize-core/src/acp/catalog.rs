@@ -834,10 +834,7 @@ pub async fn probe_spec(
     worktree: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let probe_dir = match platform::private_tempdir_in(
-        "artifactize-acp-probe-",
-        &platform::temporary_directory(),
-    ) {
+    let probe_dir = match crate::repository::isolated_probe("artifactize-acp-probe-", worktree) {
         Ok(dir) => dir,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -902,17 +899,6 @@ pub async fn probe_spec(
         return entry.availability.clone();
     }
 
-    if let Err(error) = check_probe_dir_isolated(probe_dir.path(), worktree) {
-        return AgentAvailability::Failed {
-            executable: Some(resolved.clone()),
-            version: None,
-            error: format!(
-                "Refusing to probe {} inside a workspace: {error}",
-                spec.name
-            ),
-        };
-    }
-
     let availability = run_live_probe(spec, &resolved, worktree).await;
     drop(probe_dir);
     if let Ok(mut cache) = probe_cache().lock() {
@@ -927,39 +913,12 @@ pub async fn probe_spec(
     availability
 }
 
-/// Ensure a probe tempdir never lands inside a selected `worktree` OR inside any enclosing Git
-/// repository checkout (e.g. if `TMPDIR`/`TEMP` was pointed into a worktree), even for callers
-/// that pass `worktree: None` (`C-TRUST-BEFORE-WORKTREE`).
-pub(crate) fn check_probe_dir_isolated(
-    probe_dir: &Path,
-    worktree: Option<&Path>,
-) -> Result<(), String> {
-    if let Some(worktree) = worktree {
-        trust::outside_worktree(probe_dir, worktree)?;
-    }
-    if let Some(repo_root) = crate::repository::identify(probe_dir).worktree_path {
-        return Err(format!(
-            "temporary probe directory {} is inside Git worktree {}.",
-            platform::path_text(probe_dir),
-            platform::path_text(&repo_root),
-        ));
-    }
-    Ok(())
-}
-
 /// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
 /// tempdir outside any Git checkout, keeping all ACP wire handling confined to `src/acp/`
 /// (`C-TRUST-BEFORE-WORKTREE`, `C-ACP-EDGE-ISOLATION`).
 pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
-    let probe_dir =
-        platform::private_tempdir_in("artifactize-acp-logout-", &platform::temporary_directory())
-            .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
-    check_probe_dir_isolated(probe_dir.path(), None).map_err(|error| {
-        format!(
-            "Refusing to run {} logout inside a workspace: {error}",
-            spec.name
-        )
-    })?;
+    let probe_dir = crate::repository::isolated_probe("artifactize-acp-logout-", None)
+        .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
     let resolved = trust::resolve_executable(&spec.program, None, false)?;
     let mut args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
     if spec.id.as_str() == "antigravity" {
@@ -1032,10 +991,8 @@ async fn run_live_probe(
     let cancel = CancellationToken::new();
     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
 
-    let version_dir = match platform::private_tempdir_in(
-        "artifactize-acp-version-",
-        &platform::temporary_directory(),
-    ) {
+    let version_dir = match crate::repository::isolated_probe("artifactize-acp-version-", worktree)
+    {
         Ok(dir) => dir,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -1045,16 +1002,6 @@ async fn run_live_probe(
             };
         }
     };
-    if let Err(error) = check_probe_dir_isolated(version_dir.path(), worktree) {
-        return AgentAvailability::Failed {
-            executable: Some(executable.to_path_buf()),
-            version: None,
-            error: format!(
-                "Refusing to run {} version probe inside a workspace: {error}",
-                spec.name
-            ),
-        };
-    }
     let detected_version =
         probe_version(spec, executable, version_dir.path(), deadline, &cancel).await;
     drop(version_dir);
@@ -1085,10 +1032,7 @@ async fn run_live_probe(
         }
     }
 
-    let probe_dir = match platform::private_tempdir_in(
-        "artifactize-acp-models-",
-        &platform::temporary_directory(),
-    ) {
+    let probe_dir = match crate::repository::isolated_probe("artifactize-acp-models-", worktree) {
         Ok(dir) => dir,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -1098,16 +1042,6 @@ async fn run_live_probe(
             };
         }
     };
-    if let Err(error) = check_probe_dir_isolated(probe_dir.path(), worktree) {
-        return AgentAvailability::Failed {
-            executable: Some(executable.to_path_buf()),
-            version: detected_version.map(|v| v.to_string()),
-            error: format!(
-                "Refusing to run {} model probe inside a workspace: {error}",
-                spec.name
-            ),
-        };
-    }
 
     let mut args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
     // For Antigravity empty-tempdir probes, disable default customizations cleanly.

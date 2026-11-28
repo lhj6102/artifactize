@@ -1,0 +1,72 @@
+use super::*;
+use crate::platform::files::canonicalize;
+
+const PAYLOAD: &str = "NATIVE_LAUNCH_PAYLOAD";
+
+#[test]
+fn payload() {
+    if let Some(value) = std::env::var_os(PAYLOAD) {
+        assert_eq!(value, "explicit-env");
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            std::fs::read(cwd.join("identity")).unwrap(),
+            b"verified cwd"
+        );
+        println!("verified child executed");
+    }
+}
+
+#[tokio::test]
+async fn launch_uses_the_verified_bytes_cwd_and_environment() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = canonicalize(work.path()).unwrap();
+    std::fs::write(cwd.join("identity"), b"verified cwd").unwrap();
+    let path = canonicalize(&std::env::current_exe().unwrap()).unwrap();
+    let mut file = open_verified_executable(&path).unwrap();
+    let digest = hash(&mut file).unwrap();
+    let args = [
+        "--exact".into(),
+        "platform::executable::tests::payload".into(),
+        "--nocapture".into(),
+    ];
+    let environment = BTreeMap::from([(PAYLOAD.into(), "explicit-env".into())]);
+    let (child, _stage) = Launch {
+        path: &path,
+        file,
+        sha256: &digest,
+        cwd: &cwd,
+        directory: open_verified_directory(&cwd).unwrap(),
+        args: &args,
+        environment: &environment,
+    }
+    .spawn_with(async |mut command| command.spawn())
+    .await
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("verified child executed"));
+}
+
+#[tokio::test]
+async fn mismatched_digest_never_reaches_spawn() {
+    let path = canonicalize(&std::env::current_exe().unwrap()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cwd = canonicalize(work.path()).unwrap();
+    let result = Launch {
+        path: &path,
+        file: open_verified_executable(&path).unwrap(),
+        sha256: &"0".repeat(64),
+        cwd: &cwd,
+        directory: open_verified_directory(&cwd).unwrap(),
+        args: &[],
+        environment: &BTreeMap::new(),
+    }
+    .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
+    .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}

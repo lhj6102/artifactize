@@ -7,7 +7,7 @@ use std::{
 };
 
 /// The absolute path of an existing file with every link resolved, without the `\\?\`
-/// prefix when the plain path names the same file. A logical Artifact path joined to a plain
+/// prefix when the plain path names the same file. A portable path joined to a plain
 /// path keeps `/` as a separator, and child programs accept it as a working directory.
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     let path = std::fs::canonicalize(path)?;
@@ -16,7 +16,7 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 
 /// `\\?\C:\a` as `C:\a` and `\\?\UNC\server\share\a` as `\\server\share\a`, when the Win32
 /// layer would pass every component through unchanged and the result is below `MAX_PATH`.
-pub(in crate::platform::files) fn plain(path: &Path) -> Option<PathBuf> {
+pub fn plain(path: &Path) -> Option<PathBuf> {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return None;

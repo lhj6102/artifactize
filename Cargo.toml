@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools"]
+members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-desktop", "crates/artifactize-mcp", "crates/artifactize-tools", "crates/artifactize-foundation"]
 exclude = ["crates/artifactize-desktop/vendor/tauri-plugin-wdio-webdriver"]
 # Plain `cargo build/clippy/test` at the root cover the CLI and its tools. The desktop app
 # needs WebKitGTK and a built frontend, so it builds only when named (`-p artifactize-desktop`)
 # and has its own CI job; the CLI's builds, releases and lockfile versions stay as they were.
-default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp"]
+default-members = ["crates/artifactize", "crates/artifactize-core", "crates/artifactize-tools", "crates/artifactize-mcp", "crates/artifactize-foundation"]
 
 [workspace.package]
 version = "0.0.0-dev"
@@ -14,7 +14,11 @@ license = "Apache-2.0"
 repository = "https://github.com/lhj6102/artifactize"
 homepage = "https://artifactize.dev"
 
-# The release version script updates both this publish dependency and the workspace version.
+# The release version script updates the publish dependencies and the workspace version.
+[workspace.dependencies.artifactize-foundation]
+version = "0.0.0-dev"
+path = "crates/artifactize-foundation"
+
 [workspace.dependencies.artifactize-core]
 version = "0.0.0-dev"
 path = "crates/artifactize-core"

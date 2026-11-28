@@ -1,6 +1,6 @@
 //! Unix executable lookup and process groups.
 
-use std::{io, os::unix::fs::PermissionsExt, path::Path};
+use std::io;
 
 mod desktop;
 pub(crate) use desktop::open_desktop;
@@ -21,18 +21,6 @@ pub(crate) async fn hung_up() {
         () = delivered(SignalKind::hangup()) => {}
         () = delivered(SignalKind::terminate()) => {}
     }
-}
-
-/// Unix names programs exactly; extensions carry no meaning for lookup.
-pub(crate) const USES_PATHEXT: bool = false;
-
-/// Any execute bit is the declared-command preflight rule.
-const EXECUTE_BITS: u32 = 0o111;
-
-pub(crate) fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| {
-        metadata.is_file() && metadata.permissions().mode() & EXECUTE_BITS != 0
-    })
 }
 
 /// A started program in a process group of its own, so that its children can be killed

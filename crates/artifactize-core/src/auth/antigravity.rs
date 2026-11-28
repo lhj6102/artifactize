@@ -16,8 +16,7 @@ use crate::{
         AgentId, Problem,
         catalog::{
             ANTIGRAVITY_MINIMUM, AgentAvailability, AgentSpec, PROBE_TIMEOUT, bump_auth_generation,
-            check_probe_dir_isolated, invalidate_probe_cache, logout_spec, preset_by_id,
-            probe_spec,
+            invalidate_probe_cache, logout_spec, preset_by_id, probe_spec,
         },
     },
     llm::models::ListedModel,
@@ -151,14 +150,8 @@ pub async fn login_with(
     let spec = antigravity_spec();
     let executable = crate::acp::trust::resolve_executable(&spec.program, None, false)?;
     // Verify minimum CLI version in its own isolated empty private tempdir before interactive login.
-    let version_dir =
-        platform::private_tempdir_in("artifactize-acp-version-", &platform::temporary_directory())
-            .map_err(|error| {
-                format!("Cannot create Antigravity version check directory: {error}.")
-            })?;
-    check_probe_dir_isolated(version_dir.path(), None).map_err(|error| {
-        format!("Refusing to run Antigravity version check inside a workspace: {error}")
-    })?;
+    let version_dir = crate::repository::isolated_probe("artifactize-acp-version-", None)
+        .map_err(|error| format!("Cannot create Antigravity version check directory: {error}."))?;
     let version_cmd = process::Command {
         program: executable.as_os_str().to_owned(),
         args: vec!["--version".into()],
@@ -180,12 +173,8 @@ pub async fn login_with(
     }
     drop(version_dir);
 
-    let login_dir =
-        platform::private_tempdir_in("artifactize-acp-login-", &platform::temporary_directory())
-            .map_err(|error| format!("Cannot create Antigravity sign-in directory: {error}."))?;
-    check_probe_dir_isolated(login_dir.path(), None).map_err(|error| {
-        format!("Refusing to run Antigravity sign-in inside a workspace: {error}")
-    })?;
+    let login_dir = crate::repository::isolated_probe("artifactize-acp-login-", None)
+        .map_err(|error| format!("Cannot create Antigravity sign-in directory: {error}."))?;
     let command = process::Command {
         program: executable.into_os_string(),
         args: vec!["acp".into(), "--login".into()],

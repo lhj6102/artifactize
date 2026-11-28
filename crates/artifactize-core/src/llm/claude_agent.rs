@@ -26,10 +26,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Claude Code's text cleaned for a terminal and clipped.
 pub(crate) fn shown(text: &str) -> String {
-    let cleaned = super::clean_text(text.trim());
+    let cleaned = crate::platform::output_text(text.trim().as_bytes());
     match cleaned.char_indices().nth(SHOWN_CHARS) {
         Some((end, _)) => format!("{}…", &cleaned[..end]),
-        None => cleaned,
+        None => cleaned.into_owned(),
     }
 }
 
@@ -44,22 +44,13 @@ pub struct Probe {
 /// Open a Claude Code session and read its `initialize` answer; no tokens are used.
 pub async fn probe(cancellation: &CancellationToken) -> Result<Probe, Failure> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    let cwd_dir = crate::platform::private_tempdir_in(
-        "artifactize-claude-probe-",
-        &crate::platform::temporary_directory(),
-    )
-    .map_err(|error| {
-        Failure::new(
-            crate::agent::error::Code::AgentError,
-            format!("Cannot create isolated directory for Claude Code probe: {error}."),
-        )
-    })?;
-    crate::acp::catalog::check_probe_dir_isolated(cwd_dir.path(), None).map_err(|error| {
-        Failure::new(
-            crate::agent::error::Code::AgentError,
-            format!("Refusing to probe Claude Code inside a workspace: {error}"),
-        )
-    })?;
+    let cwd_dir =
+        crate::repository::isolated_probe("artifactize-claude-probe-", None).map_err(|error| {
+            Failure::new(
+                crate::agent::error::Code::AgentError,
+                format!("Cannot create isolated directory for Claude Code probe: {error}."),
+            )
+        })?;
     let (mut channel, running) = channel::start(
         &command::Launch::default(),
         cwd_dir.path(),

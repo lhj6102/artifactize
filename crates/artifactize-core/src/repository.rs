@@ -105,6 +105,23 @@ fn parse_worktrees(bytes: &[u8]) -> Vec<Worktree> {
         .collect()
 }
 
+/// Adapt repository discovery to the native probe-directory lease. A probe never creates
+/// files under a registered workspace or a directory carrying a project marker.
+pub(crate) fn isolated_probe(
+    prefix: &str,
+    workspace: Option<&std::path::Path>,
+) -> Result<crate::platform::PrivateTempDir, artifactize_foundation::platform::probe::Error> {
+    artifactize_foundation::platform::probe::directory(
+        prefix,
+        &crate::platform::temporary_directory(),
+        workspace,
+        |ancestor| {
+            Ok(crate::platform::entry_exists(&ancestor.join(".git"))?
+                || crate::workspace::has_artifact_marker(ancestor)?)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

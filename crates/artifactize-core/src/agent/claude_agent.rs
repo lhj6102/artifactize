@@ -344,9 +344,9 @@ impl<'a, 'r> Session<'a, 'r> {
     /// directory outside both the reviewed workspace and any Git checkout so it holds nothing of
     /// the review and reads files only through the offered tools (`C-EVAL-ARTIFACTIZE-DRIVEN`).
     async fn open(self, launch: &Launch<'_>) -> Result<(Started<'a, 'r>, Running), Failure> {
-        let cwd_dir = crate::platform::private_tempdir_in(
+        let cwd_dir = crate::repository::isolated_probe(
             "artifactize-claude-",
-            &crate::platform::temporary_directory(),
+            Some(self.registry.workspace_root()),
         )
         .map_err(|error| {
             Failure::new(
@@ -354,16 +354,6 @@ impl<'a, 'r> Session<'a, 'r> {
                 format!("Cannot create isolated directory for claude-agent eval: {error}."),
             )
         })?;
-        let workspace_root = self.registry.workspace_root();
-        crate::acp::catalog::check_probe_dir_isolated(cwd_dir.path(), Some(workspace_root))
-            .map_err(|error| {
-                Failure::new(
-                    Code::AgentError,
-                    format!(
-                        "Refusing to launch isolated claude-agent eval inside a workspace: {error}"
-                    ),
-                )
-            })?;
         let (channel, running) = channel::start(
             launch,
             cwd_dir.path(),

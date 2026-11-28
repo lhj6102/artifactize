@@ -39,21 +39,26 @@ use unix as os;
 #[cfg(windows)]
 use windows as os;
 
+pub(crate) use artifactize_foundation::platform::executable::{
+    open_verified_directory as open_verified_worktree, open_verified_executable, same_directory,
+    same_file,
+};
+pub(crate) use artifactize_foundation::platform::private::{
+    FileIdentity, PRIVATE_DIRECTORY, PRIVATE_FILE, PrivateTempDir, create_private_dir,
+    create_private_dir_all, file_identity, is_owner_only, is_private_dir, is_private_file,
+    private_named_dir, private_options, private_tempdir_in, remove_tree, restrict_file, sync_dir,
+};
 pub(crate) use detached::{DetachedChild, spawn_detached, spawn_run, spawn_watched};
 pub use hidden_input::{SecretInput, secret_input, stdin_is_terminal};
 pub use os::HiddenInput;
 pub use os::stop_requested;
 pub(crate) use os::{
-    CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, PrivateTempDir, TEMP_VARIABLES,
-    USER_VARIABLES, create_private_dir, create_private_dir_all, file_identity, hide_console_window,
-    home_directory, host_name, ipc, is_owner_only, is_private_dir, is_private_file,
-    kill_saved_group, kill_saved_session, open_verified_executable, open_verified_worktree,
-    path_from_bytes, private_named_dir, private_options, private_tempdir_in, process_start_time,
-    release_free_memory, remove_tree, resolve_system_aliases, restrict_executable_file,
-    restrict_file, running_process_start_time, same_directory, same_file, spawn_gated, spawn_now,
-    spawn_verified, spawn_windowless, sync_dir, transient_file_access, venv_bin_dir,
+    CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
+    hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
+    path_from_bytes, process_start_time, release_free_memory, resolve_system_aliases,
+    restrict_executable_file, running_process_start_time, spawn_gated, spawn_now, spawn_verified,
+    spawn_windowless, transient_file_access, venv_bin_dir,
 };
-pub(crate) use os::{PRIVATE_DIRECTORY, PRIVATE_FILE};
 
 /// A share in a large read's memory, such as an opened Run's: everyone who keeps part of the
 /// read keeps a share, declared after what it keeps so that it is dropped last. When the last
@@ -79,14 +84,6 @@ impl Drop for Release {
     fn drop(&mut self) {
         release_free_memory();
     }
-}
-
-/// A file's identity on its volume. Two open files with equal identities are the same file,
-/// whatever paths reached them; a replaced file gets a new identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct FileIdentity {
-    volume: u64,
-    index: u64,
 }
 
 pub use artifactize_tools::launch::{ProcessEnd, ProcessOutcome};
@@ -143,19 +140,7 @@ pub fn open_regular_input(path: &std::path::Path) -> std::io::Result<Option<std:
     Ok(file.metadata()?.is_file().then_some(file))
 }
 
-/// Open an existing regular file for reading without following a link in its last
-/// component (on Windows, any reparse point), and check what was opened.
-pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let file = open_no_follow(std::fs::OpenOptions::new().read(true), path)?;
-    if file.metadata()?.is_file() {
-        Ok(file)
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ))
-    }
-}
+pub use artifactize_foundation::platform::files::open_regular;
 
 /// The civil day on this machine at `instant`, using its offset at that instant (including
 /// daylight-saving changes). If the system cannot describe it, use the UTC date.

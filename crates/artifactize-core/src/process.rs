@@ -585,17 +585,18 @@ pub(crate) async fn spawn_verified_supervised(
         return Err(Error::Cancelled);
     }
     let environment = platform::environment::for_child(env);
-    let mut spawned = platform::spawn_verified(
-        path,
-        verified_file,
-        expected_sha256,
-        args,
-        cwd,
-        verified_cwd,
-        &environment,
-    )
-    .await
-    .map_err(Error::Spawn)?;
+    let mut spawned =
+        platform::spawn_verified(artifactize_foundation::platform::executable::Launch {
+            path,
+            file: verified_file,
+            sha256: expected_sha256,
+            args,
+            cwd,
+            directory: verified_cwd,
+            environment: &environment,
+        })
+        .await
+        .map_err(Error::Spawn)?;
     if process_cancel.is_cancelled() {
         let _ = terminate(&mut spawned).await;
         return Err(Error::Cancelled);

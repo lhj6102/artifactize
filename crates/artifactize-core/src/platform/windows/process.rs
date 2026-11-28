@@ -2,14 +2,8 @@
 //! kill-on-close job, and its primary thread resumes only when the gate admits it.
 
 use std::{
-    ffi::OsString,
-    fs::{File, OpenOptions},
     io, mem,
-    os::windows::{
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
-    path::Path,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::Stdio,
     ptr,
     sync::atomic::{AtomicBool, Ordering},
@@ -25,7 +19,6 @@ use windows_sys::Win32::{
         ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, FILETIME,
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
     },
-    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE},
     System::{
         Console::{
             CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetStdHandle, STD_ERROR_HANDLE,
@@ -316,83 +309,13 @@ fn spawn_gated_with(
     Ok((gate, spawning))
 }
 
-/// Open a canonical executable path for direct byte hashing without following reparse points and
-/// with `FILE_SHARE_READ` only, blocking writes, renames, and deletes until the handle closes.
-pub(crate) fn open_verified_executable(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).share_mode(FILE_SHARE_READ);
-    let file = crate::platform::open_no_follow(&mut options, path)?;
-    if file.metadata()?.is_file() {
-        Ok(file)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ))
-    }
-}
-
-/// Open a verified worktree directory without following reparse points and without
-/// `FILE_SHARE_DELETE`, preventing rename or deletion of the directory until the handle closes
-/// (`C-TRUST-BEFORE-WORKTREE`).
-pub(crate) fn open_verified_worktree(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-    let file = crate::platform::open_no_follow(&mut options, path)?;
-    if file.metadata()?.is_dir() {
-        Ok(file)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a directory",
-        ))
-    }
-}
-
-/// Whether `path` currently resolves (without following reparse points) to the exact same
-/// regular file identity as `file`.
-pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
-    let current = open_verified_executable(path)?;
-    Ok(super::file_identity(file)? == super::file_identity(&current)?)
-}
-
-/// Whether `path` currently resolves (without following reparse points) to the exact same
-/// directory identity as `dir`.
-pub(crate) fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
-    let current = open_verified_worktree(path)?;
-    Ok(super::file_identity(dir)? == super::file_identity(&current)?)
-}
-
-/// Spawn a previously hashed executable directly without re-resolving `PATH` or `cwd`, holding
-/// the read-only-shared `verified_file` handle and non-delete-shared `verified_cwd` handle until
-/// process creation completes so neither executable nor worktree directory can be replaced
-/// meanwhile.
+/// Spawn the verified file with the stack's process-group/admission lifecycle.
 pub(crate) async fn spawn_verified(
-    path: &Path,
-    verified_file: File,
-    _expected_sha256: &str,
-    args: &[OsString],
-    cwd: &Path,
-    verified_cwd: File,
-    environment: &std::collections::BTreeMap<OsString, OsString>,
+    launch: artifactize_foundation::platform::executable::Launch<'_>,
 ) -> io::Result<Child> {
-    let mut command = Command::new(path);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(environment.iter())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let spawned = spawn_now(command).await;
-    drop(verified_cwd);
-    drop(verified_file);
-    spawned
+    let (spawned, staged) = launch.spawn_with(spawn_now).await?;
+    debug_assert!(staged.is_none());
+    Ok(spawned)
 }
 
 /// Spawn `command` as [`spawn_gated`] does and admit it at once: it joins its job before it

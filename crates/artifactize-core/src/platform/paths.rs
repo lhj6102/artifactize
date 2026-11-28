@@ -19,28 +19,7 @@ pub(crate) fn target_is_file(path: &Path) -> bool {
     path.is_file()
 }
 
-pub(crate) fn canonical_target(path: &Path) -> io::Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            // A Windows prefix alone, such as `\\?\C:`, names the volume device, not a folder.
-            Component::Prefix(_) | Component::RootDir => resolved.push(component),
-            Component::Normal(_) => {
-                resolved.push(component);
-                match resolved.symlink_metadata() {
-                    Ok(_) => resolved = super::canonicalize(&resolved)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-    }
-    Ok(resolved)
-}
+pub(crate) use artifactize_foundation::platform::paths::canonical_target;
 
 /// Whether a prospective directory can be reused, without following links or resolving
 /// another spelling on case-insensitive filesystems. Refuse case variants on all volumes so

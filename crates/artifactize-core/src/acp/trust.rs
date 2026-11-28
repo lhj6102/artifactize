@@ -187,9 +187,8 @@ pub fn resolve_executable(
     worktree: Option<&Path>,
     reject_inside_worktree: bool,
 ) -> Result<PathBuf, String> {
-    let probe_dir =
-        platform::private_tempdir_in("artifactize-resolve-", &platform::temporary_directory())
-            .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
+    let probe_dir = crate::repository::isolated_probe("artifactize-resolve-", worktree)
+        .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
     let program_path = platform::program_path(program)
         .map_err(|error| format!("Invalid ACP program path {program:?}: {error}."))?;
     let resolved = platform::program::resolve(&program_path, probe_dir.path())

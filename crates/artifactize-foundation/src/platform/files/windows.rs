@@ -41,7 +41,7 @@ mod directory;
 mod path;
 pub use directory::read_dir;
 pub use path::canonicalize;
-pub(super) use path::plain;
+pub use path::plain;
 
 /// Reparse tags with this bit name another file: symbolic links, junctions and mount points.
 const NAME_SURROGATE: u32 = 0x2000_0000;
