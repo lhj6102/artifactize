@@ -1,0 +1,54 @@
+{
+  "writer": "7b44ca32",
+  "sessions": [
+    "chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a",
+    "chat-59fd544f-c049-4f0a-85bf-2a263a2ec02f"
+  ],
+  "view": {
+    "session": {
+      "id": "chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a",
+      "title": "Golden conversation from Chat store schema 1",
+      "worktree": "/home/user/.cache/artifactize-510/scratch-chat2/capture/worktree",
+      "repository": {},
+      "branch": {
+        "folder": "/home/user/.cache/artifactize-510/scratch-chat2/capture/worktree"
+      },
+      "label": {
+        "project": "worktree",
+        "project_key": {
+          "folder": "/home/user/.cache/artifactize-510/scratch-chat2/capture/worktree"
+        },
+        "branch": ""
+      },
+      "target": {
+        "engine": "acp",
+        "agent": "fixture-agent",
+        "config": []
+      },
+      "view": "conversation",
+      "createdAt": "2026-11-28T14:11:34.803385657Z",
+      "updatedAt": "2026-11-28T14:11:35.065240136Z",
+      "running": false,
+      "waitingPermission": false,
+      "outcome": "completed",
+      "unseen": true,
+      "unavailable": null
+    },
+    "turns": [
+      {
+        "user": "Golden conversation from Chat store schema 1",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "begin. finish."
+          }
+        ],
+        "state": {
+          "kind": "completed"
+        }
+      }
+    ],
+    "liveConfigOptions": [],
+    "handoffFrom": null
+  }
+}

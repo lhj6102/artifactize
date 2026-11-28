@@ -14,6 +14,18 @@ pub fn launch_environment(command: &mut Command) {
 }
 
 #[cfg(unix)]
+pub fn connect(address: &Path) -> std::io::Result<impl std::io::Read + std::io::Write> {
+    std::os::unix::net::UnixStream::connect(address)
+}
+#[cfg(windows)]
+pub fn connect(address: &Path) -> std::io::Result<impl std::io::Read + std::io::Write> {
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(address)
+}
+
+#[cfg(unix)]
 pub fn probe(address: &Path) -> super::Result<()> {
     use serde_json::json;
     use std::{

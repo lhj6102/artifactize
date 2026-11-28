@@ -1,13 +1,45 @@
 use std::{
     ffi::OsStr,
     fs::{File, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::platform;
+use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
+
+/// A state location already pinned by the service that owns it. The path is for display
+/// and for locating separately managed provider credentials, not for opening Chat records.
+#[derive(Clone)]
+pub struct PinnedState {
+    path: PathBuf,
+    directory: PinnedDir,
+}
+
+impl PinnedState {
+    pub fn new(path: &Path, directory: &PinnedDir) -> Self {
+        Self {
+            path: path.to_owned(),
+            directory: directory.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum State<'a> {
+    Path(Option<&'a Path>),
+    Pinned(&'a PinnedState),
+}
+impl<'a> State<'a> {
+    pub(crate) fn path(self) -> Option<&'a Path> {
+        match self {
+            Self::Path(path) => path,
+            Self::Pinned(state) => Some(&state.path),
+        }
+    }
+}
 
 /// Allow complete token envelopes while bounding memory for malformed credential
 /// files, consistently for application-owned storage and read-only Codex imports.
@@ -33,12 +65,13 @@ impl Tokens {
 /// a second pathname lookup. A missing state directory is an empty read-only snapshot.
 pub(crate) struct Storage {
     pub directory: PathBuf,
+    pinned_root: bool,
     checked: CheckedDirectory,
 }
 
 struct CheckedDirectory {
     ancestors: Vec<File>,
-    directory: Option<File>,
+    directory: Option<PinnedDir>,
 }
 
 impl CheckedDirectory {
@@ -102,7 +135,7 @@ impl CheckedDirectory {
         }
         Ok(Self {
             ancestors,
-            directory: Some(directory),
+            directory: Some(PinnedDir::from_handle(directory).map_err(|err| err.to_string())?),
         })
     }
 
@@ -111,7 +144,7 @@ impl CheckedDirectory {
     fn recheck_markers(&self) -> Result<(), String> {
         self.ancestors
             .iter()
-            .chain(&self.directory)
+            .chain(self.directory.as_ref().map(PinnedDir::handle))
             .try_for_each(|dir| {
                 check_marker(dir).map_err(|error| {
                     error.map_or_else(
@@ -133,25 +166,24 @@ fn check_marker(dir: &File) -> Result<(), Option<io::Error>> {
 }
 
 impl Storage {
-    pub fn new(state: Option<&Path>, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
+    pub fn new(state: State<'_>, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
         Self::open(state, repo, tokens, true)
     }
 
-    pub fn inspect(
-        state: Option<&Path>,
-        repo: Option<&Path>,
-        tokens: Tokens,
-    ) -> Result<Self, String> {
+    pub fn inspect(state: State<'_>, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
         Self::open(state, repo, tokens, false)
     }
 
     fn open(
-        state: Option<&Path>,
+        state: State<'_>,
         repo: Option<&Path>,
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let directory = platform::state_dir(state)?.join(tokens.folder());
+        if let State::Pinned(state) = state {
+            return Self::owned(state, repo, tokens, create);
+        }
+        let directory = platform::state_dir(state.path())?.join(tokens.folder());
         let directory = platform::paths::canonical_target(&directory).map_err(|e| e.to_string())?;
         let checked = CheckedDirectory::open(&directory, repo, tokens)?;
         let checked = if create && checked.directory.is_none() {
@@ -164,7 +196,43 @@ impl Storage {
         } else {
             checked
         };
-        Ok(Self { directory, checked })
+        Ok(Self {
+            directory,
+            checked,
+            pinned_root: false,
+        })
+    }
+
+    fn owned(
+        state: &PinnedState,
+        repo: Option<&Path>,
+        tokens: Tokens,
+        create: bool,
+    ) -> Result<Self, String> {
+        if repo.is_some_and(|repo| platform::is_within(&state.path, repo)) {
+            return Err("Private ACP state cannot be inside the workspace.".into());
+        }
+        let parent = &state.directory;
+        let name = OsStr::new(tokens.folder());
+        let directory = match if create {
+            parent.create_child(name)
+        } else {
+            parent.child(name)
+        } {
+            Ok(directory) => Some(directory),
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        let checked = CheckedDirectory {
+            ancestors: vec![parent.handle().try_clone().map_err(|err| err.to_string())?],
+            directory,
+        };
+        checked.recheck_markers()?;
+        Ok(Self {
+            directory: state.path.join(name),
+            checked,
+            pinned_root: true,
+        })
     }
 
     fn check_path(&self) -> Result<(), String> {
@@ -174,7 +242,10 @@ impl Storage {
             .directory
             .as_ref()
             .ok_or("ACP state directory is missing.")?;
-        if !platform::same_directory(directory, &self.directory).map_err(|e| e.to_string())? {
+        if !self.pinned_root
+            && !platform::same_directory(directory.handle(), &self.directory)
+                .map_err(|e| e.to_string())?
+        {
             return Err("ACP state directory moved while in use.".into());
         }
         Ok(())
@@ -184,16 +255,10 @@ impl Storage {
     /// refreshes across processes.
     pub async fn lock(&self, name: &str) -> Result<File, String> {
         self.check_path()?;
-        let file = platform::open_no_follow(
-            platform::private_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false),
-            &self.directory.join(format!("{name}.lock")),
-        )
-        .map_err(|e| e.to_string())?;
-        check_private_file(&file)?;
+        let directory = self.checked.directory.as_ref().expect("checked directory");
+        let file = directory
+            .file(format!("{name}.lock").as_ref(), PinnedFile::OpenOrCreate)
+            .map_err(|err| err.to_string())?;
         self.check_path()?;
         loop {
             match platform::paths::try_lock(&file) {
@@ -210,14 +275,11 @@ impl Storage {
         let Some(directory) = &self.checked.directory else {
             return Ok(None);
         };
-        let entry =
-            platform::files::EntryName::new(OsStr::new(name)).expect("fixed ACP state filename");
-        let file = match platform::files::open_entry(directory, &entry) {
+        let file = match directory.file(OsStr::new(name), PinnedFile::Read) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        check_private_file(&file)?;
         let mut data = Vec::new();
         // One sentinel byte detects an oversized file without reading it in full.
         file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
@@ -234,32 +296,13 @@ impl Storage {
 
     pub fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
         self.check_path()?;
-        let mut file =
-            tempfile::NamedTempFile::new_in(&self.directory).map_err(|e| e.to_string())?;
-        platform::restrict_file(file.as_file()).map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut file, value)
-            .map_err(|_| "Cannot encode credentials.".to_owned())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        self.check_path()?;
-        platform::paths::replace_open_file(file, &self.directory.join(name))
-            .map_err(|error| error.to_string())?;
-        self.sync()
+        let directory = self.checked.directory.as_ref().expect("checked directory");
+        directory
+            .replace(OsStr::new(name), |file| {
+                serde_json::to_writer(file, value).map_err(io::Error::other)
+            })
+            .map_err(|error| error.to_string())
     }
-
-    fn sync(&self) -> Result<(), String> {
-        platform::sync_dir(&self.directory).map_err(|e| e.to_string())
-    }
-}
-
-fn check_private_file(file: &File) -> Result<(), String> {
-    if !platform::is_private_file(file).map_err(|e| e.to_string())? {
-        return Err(format!(
-            "Auth files must be regular, single-link files {}.",
-            platform::PRIVATE_FILE
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

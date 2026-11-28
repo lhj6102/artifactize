@@ -82,35 +82,27 @@ pub(crate) enum PermissionDelivery {
 }
 
 async fn read<T: Send + 'static>(
-    state: &Path,
+    db: &Receipts,
     read: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
 ) -> Result<Option<T>, String> {
-    let Some(connection) = super::open_read(state).await? else {
-        return Ok(None);
-    };
-    let result = connection
-        .call(move |db| {
-            super::wait_when_busy(db)?;
-            let transaction = db.transaction()?;
-            let rows = read(&transaction)?;
-            transaction.commit()?;
-            Ok::<_, Error>(Some(rows))
-        })
-        .await
-        .map_err(|error| error.to_string());
-    let closed = connection.close().await.map_err(|error| error.to_string());
-    result.and_then(|rows| closed.map(|()| rows))
+    db.call(move |db| {
+        let transaction = db.transaction()?;
+        let rows = read(&transaction)?;
+        transaction.commit()?;
+        Ok::<_, Error>(Some(rows))
+    })
+    .await
 }
 
-pub(crate) async fn list(state: &Path, worktree: Option<&Path>) -> Result<Vec<Session>, String> {
+pub(crate) async fn list(db: &Receipts, worktree: Option<&Path>) -> Result<Vec<Session>, String> {
     let worktree = worktree
         .map(crate::workspace::canonical_target)
         .transpose()
         .map_err(|error| error.to_string())?
         .as_deref()
         .map(crate::platform::path_text);
-    let state_path = state.to_owned();
-    Ok(read(state, move |db| {
+    let state_owner = db.owner.clone();
+    Ok(read(db, move |db| {
         let mut statement = db.prepare(
             "SELECT s.data, a.data, \
              EXISTS(SELECT 1 FROM chat_pending_permissions p WHERE p.session_id=s.id AND p.status='PENDING') \
@@ -119,7 +111,7 @@ pub(crate) async fn list(state: &Path, worktree: Option<&Path>) -> Result<Vec<Se
         )?;
         let rows = statement
             .query_map([worktree], session_row)?
-            .map(|row| session(row?, &state_path))
+            .map(|row| session(row?, &state_owner))
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(rows)
     })
@@ -127,10 +119,10 @@ pub(crate) async fn list(state: &Path, worktree: Option<&Path>) -> Result<Vec<Se
     .unwrap_or_default())
 }
 
-pub(crate) async fn for_branch(state: &Path, branch: &Place) -> Result<Vec<Session>, String> {
+pub(crate) async fn for_branch(db: &Receipts, branch: &Place) -> Result<Vec<Session>, String> {
     let branch = branch.clone();
-    let state_path = state.to_owned();
-    Ok(read(state, move |db| {
+    let state_owner = db.owner.clone();
+    Ok(read(db, move |db| {
         let mut statement = db.prepare(
             "SELECT s.data, a.data, \
              EXISTS(SELECT 1 FROM chat_pending_permissions p WHERE p.session_id=s.id AND p.status='PENDING') \
@@ -142,7 +134,7 @@ pub(crate) async fn for_branch(state: &Path, branch: &Place) -> Result<Vec<Sessi
             let (data, owner, pending_perm) = row?;
             let saved = Session::from_storage_json(&data)?;
             if saved.branch() == branch {
-                sessions.push(with_activity(saved, owner, pending_perm, &state_path)?);
+                sessions.push(with_activity(saved, owner, pending_perm, &state_owner)?);
             }
         }
         Ok(sessions)
@@ -153,11 +145,11 @@ pub(crate) async fn for_branch(state: &Path, branch: &Place) -> Result<Vec<Sessi
 
 /// Read only active owners, even if they are no longer alive.
 pub(crate) async fn active_turns(
-    state: &Path,
+    db: &Receipts,
     live: bool,
 ) -> Result<Vec<(Session, Owner)>, String> {
-    let state_path = state.to_owned();
-    Ok(read(state, move |db| {
+    let state_owner = db.owner.clone();
+    Ok(read(db, move |db| {
         let mut query = db.prepare(
             "SELECT s.data, a.data FROM chat_active_turns a JOIN chat_sessions s ON s.id=a.session_id",
         )?;
@@ -171,7 +163,7 @@ pub(crate) async fn active_turns(
             if owner.live().map_err(Error::Invalid)? == live {
                 let mut session = Session::from_storage_json(&data)?;
                 if !live {
-                    refresh_activity(&mut session, &state_path);
+                    refresh_activity(&mut session, &state_owner);
                 }
                 active.push((session, owner));
             }
@@ -182,26 +174,26 @@ pub(crate) async fn active_turns(
     .unwrap_or_default())
 }
 
-pub(crate) async fn turn_owner(state: &Path, id: &SessionId) -> Result<Option<Owner>, String> {
+pub(crate) async fn turn_owner(db: &Receipts, id: &SessionId) -> Result<Option<Owner>, String> {
     let id = id.clone();
-    Ok(read(state, move |db| owner(db, &id)).await?.flatten())
+    Ok(read(db, move |db| owner(db, &id)).await?.flatten())
 }
 
-pub(crate) async fn load(state: &Path, id: &SessionId) -> Result<Session, String> {
+pub(crate) async fn load(db: &Receipts, id: &SessionId) -> Result<Session, String> {
     let id = id.clone();
-    let state_path = state.to_owned();
-    read(state, move |db| load_session(db, &state_path, &id))
+    let state_owner = db.owner.clone();
+    read(db, move |db| load_session(db, &state_owner, &id))
         .await?
         .ok_or_else(|| "No Chat sessions have been saved.".into())
 }
 
 /// Read all permission rows for a session (ordered by creation time).
 pub(crate) async fn list_permissions(
-    state: &Path,
+    db: &Receipts,
     id: &SessionId,
 ) -> Result<Vec<PermissionRecord>, String> {
     let id = id.clone();
-    Ok(read(state, move |db| query_permissions(db, &id))
+    Ok(read(db, move |db| query_permissions(db, &id))
         .await?
         .unwrap_or_default())
 }
@@ -210,7 +202,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<Stri
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
-fn load_session(db: &Connection, state: &Path, id: &SessionId) -> Result<Session, Error> {
+fn load_session(db: &Connection, state: &super::Owner, id: &SessionId) -> Result<Session, Error> {
     let row = db
         .query_row(
             "SELECT s.data, a.data, \
@@ -226,7 +218,7 @@ fn load_session(db: &Connection, state: &Path, id: &SessionId) -> Result<Session
 
 fn session(
     (data, owner, pending_perm): (String, Option<String>, bool),
-    state: &Path,
+    state: &super::Owner,
 ) -> Result<Session, Error> {
     with_activity(
         Session::from_storage_json(&data)?,
@@ -240,7 +232,7 @@ fn with_activity(
     mut session: Session,
     owner_json: Option<String>,
     pending_perm: bool,
-    state: &Path,
+    state: &super::Owner,
 ) -> Result<Session, Error> {
     if let Some(owner_json) = owner_json {
         let active: Owner = serde_json::from_str(&owner_json)?;
@@ -254,7 +246,7 @@ fn with_activity(
     Ok(session)
 }
 
-fn refresh_activity(session: &mut Session, state: &Path) {
+fn refresh_activity(session: &mut Session, state: &super::Owner) {
     if session.needs_activity() {
         session.refresh_activity(crate::chat::recorded_outcome(state, &session.id));
     }
@@ -356,39 +348,35 @@ fn cleanup_open_permissions(
 impl Receipts {
     pub(crate) async fn remove_chat(&self, id: &SessionId) -> Result<bool, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if owner(&tx, &id)?.is_some() {
-                    return Err(Error::Invalid(
-                        "Cannot remove a Chat session during its turn.".into(),
-                    ));
-                }
-                let count = tx.execute("DELETE FROM chat_sessions WHERE id = ?", [&id])?;
-                tx.commit()?;
-                Ok::<_, Error>(count != 0)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if owner(&tx, &id)?.is_some() {
+                return Err(Error::Invalid(
+                    "Cannot remove a Chat session during its turn.".into(),
+                ));
+            }
+            let count = tx.execute("DELETE FROM chat_sessions WHERE id = ?", [&id])?;
+            tx.commit()?;
+            Ok::<_, Error>(count != 0)
+        })
+        .await
     }
 
     pub(crate) async fn create_chat(&self, session: &Session) -> Result<(), String> {
         let session = session.clone();
-        self.connection
-            .call(move |db| {
-                db.execute(
-                    "INSERT INTO chat_sessions(id,worktree,updated_at,data) VALUES (?,?,?,?)",
-                    params![
-                        session.id,
-                        crate::platform::path_text(&session.worktree),
-                        session.updated_at,
-                        session.to_storage_json()?
-                    ],
-                )?;
-                Ok::<_, Error>(())
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO chat_sessions(id,worktree,updated_at,data) VALUES (?,?,?,?)",
+                params![
+                    session.id,
+                    crate::platform::path_text(&session.worktree),
+                    session.updated_at,
+                    session.to_storage_json()?
+                ],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .await
     }
 
     /// Accept the turn with an explicit target, or take the latest saved target atomically.
@@ -396,206 +384,185 @@ impl Receipts {
     /// never overwrite a concurrent `generation` bump.
     pub(crate) async fn accept_chat(
         &self,
-        state: &Path,
         session: &Session,
         selection: Option<ChatTarget>,
     ) -> Result<(ChatTarget, Option<AcpBinding>), String> {
-        let state = state.to_owned();
+        let state = self.owner.clone();
         let mut session = session.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let current = saved_chat(&transaction, &session.id)?;
-                let target = selection.or(current.target.clone()).ok_or_else(|| {
-                    Error::Invalid(
-                        "The saved Chat target was removed before the turn started.".into(),
-                    )
-                })?;
-                let mut acp_binding = current.acp_binding.clone();
-                // If the explicit selection switches to a different ACP agent (or away from ACP),
-                // atomically bump generation and clear remote_session_id / warm_owner.
-                if let Some(binding) = acp_binding.as_mut() {
-                    let same_agent = matches!(
-                        &target,
-                        ChatTarget::Acp { agent, .. } if agent == &binding.agent_id
-                    );
-                    if !same_agent {
-                        binding.generation = binding.generation.saturating_add(1);
-                        binding.remote_session_id = None;
-                        binding.warm_owner = None;
-                    }
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = saved_chat(&transaction, &session.id)?;
+            let target = selection.or(current.target.clone()).ok_or_else(|| {
+                Error::Invalid("The saved Chat target was removed before the turn started.".into())
+            })?;
+            let mut acp_binding = current.acp_binding.clone();
+            // If the explicit selection switches to a different ACP agent (or away from ACP),
+            // atomically bump generation and clear remote_session_id / warm_owner.
+            if let Some(binding) = acp_binding.as_mut() {
+                let same_agent = matches!(
+                    &target,
+                    ChatTarget::Acp { agent, .. } if agent == &binding.agent_id
+                );
+                if !same_agent {
+                    binding.generation = binding.generation.saturating_add(1);
+                    binding.remote_session_id = None;
+                    binding.warm_owner = None;
                 }
-                let switched = current.target.as_ref() != Some(&target);
-                session.previous_engine = if current.previous_engine.is_some() {
-                    current.previous_engine
-                } else if switched {
-                    current
-                        .target
-                        .as_ref()
-                        .map(|prev| crate::chat::configured_engine_label(prev, &state))
-                } else {
-                    None
-                };
-                session.target = Some(target.clone());
-                session.view = current.view;
-                session.next_workspace = current.next_workspace;
-                session.acp_binding = acp_binding.clone();
-                session.moved_from = None;
-                save(&transaction, &session)?;
-                transaction.commit()?;
-                Ok::<_, Error>((target, acp_binding))
-            })
-            .await
-            .map_err(|error| error.to_string())
+            }
+            let switched = current.target.as_ref() != Some(&target);
+            session.previous_engine = if current.previous_engine.is_some() {
+                current.previous_engine
+            } else if switched {
+                current
+                    .target
+                    .as_ref()
+                    .map(|prev| crate::chat::configured_engine_label(prev, state.state()))
+            } else {
+                None
+            };
+            session.target = Some(target.clone());
+            session.view = current.view;
+            session.next_workspace = current.next_workspace;
+            session.acp_binding = acp_binding.clone();
+            session.moved_from = None;
+            save(&transaction, &session)?;
+            transaction.commit()?;
+            Ok::<_, Error>((target, acp_binding))
+        })
+        .await
     }
 
     /// Save the session's ChatTarget; when switching ACP agent (or engine), atomically
     /// increment `acp_binding.generation` and clear `remote_session_id` and `warm_owner`.
     pub(crate) async fn set_chat_target(
         &self,
-        state: &Path,
         id: &SessionId,
         target: ChatTarget,
     ) -> Result<(Session, bool), String> {
-        let state = state.to_owned();
+        let state = self.owner.clone();
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut session = load_session(&transaction, &state, &id)?;
-                let changed = session.target.as_ref() != Some(&target);
-                let mut agent_changed = false;
-                if changed {
-                    let prev_agent = match &session.target {
-                        Some(ChatTarget::Acp { agent, .. }) => Some(agent.clone()),
-                        _ => None,
-                    };
-                    let next_agent = match &target {
-                        ChatTarget::Acp { agent, .. } => Some(agent.clone()),
-                        _ => None,
-                    };
-                    // A running turn owns the binding it claimed: the next turn sees the new
-                    // agent differ from it and neither reuses nor loads it.
-                    let running = owner(&transaction, &id)?.is_some();
-                    if prev_agent != next_agent {
-                        agent_changed = true;
-                        if let Some(binding) = session.acp_binding.as_mut().filter(|_| !running) {
-                            binding.generation = binding.generation.saturating_add(1);
-                            binding.remote_session_id = None;
-                            binding.warm_owner = None;
-                        }
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            let changed = session.target.as_ref() != Some(&target);
+            let mut agent_changed = false;
+            if changed {
+                let prev_agent = match &session.target {
+                    Some(ChatTarget::Acp { agent, .. }) => Some(agent.clone()),
+                    _ => None,
+                };
+                let next_agent = match &target {
+                    ChatTarget::Acp { agent, .. } => Some(agent.clone()),
+                    _ => None,
+                };
+                // A running turn owns the binding it claimed: the next turn sees the new
+                // agent differ from it and neither reuses nor loads it.
+                let running = owner(&transaction, &id)?.is_some();
+                if prev_agent != next_agent {
+                    agent_changed = true;
+                    if let Some(binding) = session.acp_binding.as_mut().filter(|_| !running) {
+                        binding.generation = binding.generation.saturating_add(1);
+                        binding.remote_session_id = None;
+                        binding.warm_owner = None;
                     }
-                    // Remember the engine the conversation last ran on before a picker switch so
-                    // legacy transcripts without `Send.engine` still emit a Handoff event.
-                    if session.previous_engine.is_none()
-                        && let Some(prev) = &session.target
-                    {
-                        session.previous_engine =
-                            Some(crate::chat::configured_engine_label(prev, &state));
-                    }
-                    session.target = Some(target);
-                    session.updated_at = crate::broker::now();
-                    save(&transaction, &session)?;
                 }
-                transaction.commit()?;
-                Ok::<_, Error>((session, agent_changed))
-            })
-            .await
-            .map_err(|error| error.to_string())
+                // Remember the engine the conversation last ran on before a picker switch so
+                // legacy transcripts without `Send.engine` still emit a Handoff event.
+                if session.previous_engine.is_none()
+                    && let Some(prev) = &session.target
+                {
+                    session.previous_engine =
+                        Some(crate::chat::configured_engine_label(prev, state.state()));
+                }
+                session.target = Some(target);
+                session.updated_at = crate::broker::now();
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>((session, agent_changed))
+        })
+        .await
     }
 
     pub(crate) async fn set_chat_view(
         &self,
-        state: &Path,
         id: &SessionId,
         view: SessionView,
     ) -> Result<(Session, bool), String> {
-        let state = state.to_owned();
+        let state = self.owner.clone();
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut session = load_session(&transaction, &state, &id)?;
-                let changed = session.view != view;
-                if changed {
-                    session.view = view;
-                    save(&transaction, &session)?;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>((session, changed))
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            let changed = session.view != view;
+            if changed {
+                session.view = view;
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>((session, changed))
+        })
+        .await
     }
 
     /// Share the same writer reservation as turn admission. A dead owner does not bar a move.
     /// Atomically bumps `acp_binding.generation` and clears `remote_session_id` + `warm_owner`.
     pub(crate) async fn set_chat_worktree(
         &self,
-        state: &Path,
         id: &SessionId,
         worktree: PathBuf,
         repository: repository::Identity,
     ) -> Result<(Session, bool), String> {
-        let state = state.to_owned();
+        let state = self.owner.clone();
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut session = load_session(&transaction, &state, &id)?;
-                let next = NextWorkspace {
-                    path: worktree,
-                    repository,
-                };
-                let changed = if session.running {
-                    session.next_workspace = (session.worktree != next.path).then_some(next);
-                    false
-                } else {
-                    session.next_workspace = None;
-                    session.use_workspace(next)
-                };
-                save(&transaction, &session)?;
-                transaction.commit()?;
-                Ok::<_, Error>((session, changed))
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            let next = NextWorkspace {
+                path: worktree,
+                repository,
+            };
+            let changed = if session.running {
+                session.next_workspace = (session.worktree != next.path).then_some(next);
+                false
+            } else {
+                session.next_workspace = None;
+                session.use_workspace(next)
+            };
+            save(&transaction, &session)?;
+            transaction.commit()?;
+            Ok::<_, Error>((session, changed))
+        })
+        .await
     }
 
-    pub(crate) async fn mark_chat_seen(
-        &self,
-        state: &Path,
-        id: &SessionId,
-    ) -> Result<bool, String> {
-        let state = state.to_owned();
+    pub(crate) async fn mark_chat_seen(&self, id: &SessionId) -> Result<bool, String> {
+        let state = self.owner.clone();
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut session = load_session(&transaction, &state, &id)?;
-                let changed = session.mark_seen();
-                if changed {
-                    save(&transaction, &session)?;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(changed)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            let changed = session.mark_seen();
+            if changed {
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(changed)
+        })
+        .await
     }
 
     /// Claim active turn ownership, cleaning up any stale open permissions from a dead owner
     /// in the same `IMMEDIATE` transaction.
     pub(crate) async fn claim_chat(
         &self,
-        state: &Path,
         id: &SessionId,
         claimant: &Owner,
     ) -> Result<Session, String> {
-        let state = state.to_owned();
+        let state = self.owner.clone();
         let id = id.clone();
         let claimant = claimant.clone();
-        self.connection
+        self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if let Some(current) = owner(&transaction, &id)?
@@ -623,7 +590,6 @@ impl Receipts {
                 Ok(session)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// `chat_active_turns.data` for the active owner token.
@@ -635,30 +601,28 @@ impl Receipts {
     ) -> Result<(), String> {
         let id = id.clone();
         let owner_token = owner_token.to_owned();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if let Some(mut active) = owner(&transaction, &id)?
-                    && active.token == owner_token
-                {
-                    active.live_config_options = live_config_options;
-                    transaction.execute(
-                        "UPDATE chat_active_turns SET data=?1 WHERE session_id=?2",
-                        params![serde_json::to_string(&active)?, id],
-                    )?;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(())
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(mut active) = owner(&transaction, &id)?
+                && active.token == owner_token
+            {
+                active.live_config_options = live_config_options;
+                transaction.execute(
+                    "UPDATE chat_active_turns SET data=?1 WHERE session_id=?2",
+                    params![serde_json::to_string(&active)?, id],
+                )?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(())
+        })
+        .await
     }
 
     /// Step 1 of Permission CAS: insert `PENDING` row in one `IMMEDIATE` transaction verifying
     /// `Owner.token == owner_token && !stop_requested` and open count `< MAX_PENDING_PERMISSIONS`.
     /// Returns `Ok(true)` if admitted, `Ok(false)` if rejected (caller immediately sends ACP `cancelled`).
     pub(crate) async fn insert_chat_permission(&self, perm: NewPermission) -> Result<bool, String> {
-        self.connection
+        self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let Some(active) = owner(&transaction, &perm.session_id)? else {
@@ -698,7 +662,6 @@ impl Receipts {
                 Ok(true)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Settle the open permissions of the turn `owner_token` still owns (`PENDING`/`SELECTED` ->
@@ -711,19 +674,15 @@ impl Receipts {
     ) -> Result<(), String> {
         let session_id = session_id.clone();
         let owner_token = owner_token.to_owned();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if owner(&transaction, &session_id)?
-                    .is_some_and(|active| active.token == owner_token)
-                {
-                    cleanup_open_permissions(&transaction, &session_id, crate::broker::now())?;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(())
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if owner(&transaction, &session_id)?.is_some_and(|active| active.token == owner_token) {
+                cleanup_open_permissions(&transaction, &session_id, crate::broker::now())?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(())
+        })
+        .await
     }
 
     /// Step 2 of Permission CAS: user selects `option_id` (`PENDING -> SELECTED`), validating
@@ -738,7 +697,7 @@ impl Receipts {
         let session_id = session_id.clone();
         let permission_id = permission_id.to_owned();
         let option_id = option_id.to_owned();
-        self.connection
+        self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let Some(active) = owner(&transaction, &session_id)? else {
@@ -777,7 +736,6 @@ impl Receipts {
                 Ok(updated != 0)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Deliver the person's choice to the agent: claim it (`SELECTED -> DELIVERING`) against the
@@ -801,7 +759,7 @@ impl Receipts {
         let permission_id = permission_id.to_owned();
         let (claimed, claim) = tokio::sync::oneshot::channel::<String>();
         let (wrote, written) = std::sync::mpsc::channel::<bool>();
-        let recorded = self.connection.call(move |db| {
+        let recorded = self.call(move |db| {
             let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(active) = owner(&transaction, &session_id)? else {
                 return Ok::<_, Error>(PermissionDelivery::Cancelled);
@@ -860,7 +818,7 @@ impl Receipts {
             }
         };
         let (recorded, ()) = tokio::join!(recorded, sent);
-        recorded.map_err(|error| error.to_string())
+        recorded
     }
 
     /// Uniform SQLite Stop transaction used across ALL local and remote Stop paths:
@@ -868,7 +826,7 @@ impl Receipts {
     /// rows for the session in one `IMMEDIATE` transaction.
     pub(crate) async fn stop_chat(&self, id: &SessionId, expected: Owner) -> Result<bool, String> {
         let id = id.clone();
-        self.connection
+        self
             .call(move |db| {
                 if !expected.live().map_err(Error::Invalid)? {
                     return Ok(false);
@@ -890,7 +848,6 @@ impl Receipts {
                 Ok::<_, Error>(updated != 0)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Stop by exact owner token (used by local `Chat::stop` / `Chat::close` before firing the
@@ -902,7 +859,7 @@ impl Receipts {
     ) -> Result<bool, String> {
         let id = id.clone();
         let token = token.to_owned();
-        self.connection
+        self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let updated = transaction.execute(
@@ -921,7 +878,6 @@ impl Receipts {
                 Ok::<_, Error>(updated != 0)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn chat_stop_requested(
@@ -931,15 +887,13 @@ impl Receipts {
     ) -> Result<bool, String> {
         let id = id.clone();
         let token = expected.token.clone();
-        self.connection
-            .call(move |db| {
-                Ok::<_, Error>(
-                    owner(db, &id)?
-                        .is_some_and(|current| current.token == token && current.stop_requested),
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            Ok::<_, Error>(
+                owner(db, &id)?
+                    .is_some_and(|current| current.token == token && current.stop_requested),
+            )
+        })
+        .await
     }
 
     /// Whether `expected` still owns the active turn for `id` and no Stop has been requested.
@@ -950,15 +904,13 @@ impl Receipts {
     ) -> Result<bool, String> {
         let id = id.clone();
         let token = expected.token.clone();
-        self.connection
-            .call(move |db| {
-                Ok::<_, Error>(
-                    owner(db, &id)?
-                        .is_some_and(|current| current.token == token && !current.stop_requested),
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            Ok::<_, Error>(
+                owner(db, &id)?
+                    .is_some_and(|current| current.token == token && !current.stop_requested),
+            )
+        })
+        .await
     }
 
     /// Atomically update `acp_binding` with `generation` CAS (initializing if `expected_generation`
@@ -970,21 +922,19 @@ impl Receipts {
         binding: AcpBinding,
     ) -> Result<bool, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut current = saved_chat(&transaction, &id)?;
-                let current_gen = current.acp_binding.as_ref().map(|b| b.generation);
-                if current_gen != expected_generation {
-                    return Ok::<_, Error>(false);
-                }
-                current.acp_binding = Some(binding);
-                save(&transaction, &current)?;
-                transaction.commit()?;
-                Ok(true)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut current = saved_chat(&transaction, &id)?;
+            let current_gen = current.acp_binding.as_ref().map(|b| b.generation);
+            if current_gen != expected_generation {
+                return Ok::<_, Error>(false);
+            }
+            current.acp_binding = Some(binding);
+            save(&transaction, &current)?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Bump `acp_binding.generation` and clear `remote_session_id` + `warm_owner` atomically
@@ -997,56 +947,50 @@ impl Receipts {
         expected: u64,
     ) -> Result<Option<u64>, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut current = saved_chat(&transaction, &id)?;
-                let Some(binding) = current.acp_binding.as_mut() else {
-                    return Ok::<_, Error>(None);
-                };
-                if binding.generation != expected {
-                    return Ok(None);
-                }
-                binding.generation = expected.saturating_add(1);
-                let claimed = binding.generation;
-                save(&transaction, &current)?;
-                transaction.commit()?;
-                Ok(Some(claimed))
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut current = saved_chat(&transaction, &id)?;
+            let Some(binding) = current.acp_binding.as_mut() else {
+                return Ok::<_, Error>(None);
+            };
+            if binding.generation != expected {
+                return Ok(None);
+            }
+            binding.generation = expected.saturating_add(1);
+            let claimed = binding.generation;
+            save(&transaction, &current)?;
+            transaction.commit()?;
+            Ok(Some(claimed))
+        })
+        .await
     }
 
     /// The session's ACP binding as it is stored now.
     pub(crate) async fn acp_binding(&self, id: &SessionId) -> Result<Option<AcpBinding>, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| Ok::<_, Error>(saved_chat(db, &id)?.acp_binding))
+        self.call(move |db| Ok::<_, Error>(saved_chat(db, &id)?.acp_binding))
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn bump_acp_generation(&self, id: &SessionId) -> Result<u64, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut current = saved_chat(&transaction, &id)?;
-                let next_gen = current
-                    .acp_binding
-                    .as_ref()
-                    .map_or(1, |b| b.generation.saturating_add(1));
-                if let Some(binding) = current.acp_binding.as_mut() {
-                    binding.generation = next_gen;
-                    binding.remote_session_id = None;
-                    binding.warm_owner = None;
-                    save(&transaction, &current)?;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(next_gen)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut current = saved_chat(&transaction, &id)?;
+            let next_gen = current
+                .acp_binding
+                .as_ref()
+                .map_or(1, |b| b.generation.saturating_add(1));
+            if let Some(binding) = current.acp_binding.as_mut() {
+                binding.generation = next_gen;
+                binding.remote_session_id = None;
+                binding.warm_owner = None;
+                save(&transaction, &current)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(next_gen)
+        })
+        .await
     }
 
     /// Conditionally invalidate `session/load` eligibility (bump `generation` and clear
@@ -1060,26 +1004,24 @@ impl Receipts {
         current_owner: WarmOwner,
     ) -> Result<bool, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut current = saved_chat(&transaction, &id)?;
-                let mut invalidated = false;
-                if let Some(binding) = current.acp_binding.as_mut()
-                    && binding.generation == expected_generation
-                    && binding.warm_owner == Some(current_owner)
-                {
-                    binding.generation = binding.generation.saturating_add(1);
-                    binding.remote_session_id = None;
-                    binding.warm_owner = None;
-                    save(&transaction, &current)?;
-                    invalidated = true;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(invalidated)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut current = saved_chat(&transaction, &id)?;
+            let mut invalidated = false;
+            if let Some(binding) = current.acp_binding.as_mut()
+                && binding.generation == expected_generation
+                && binding.warm_owner == Some(current_owner)
+            {
+                binding.generation = binding.generation.saturating_add(1);
+                binding.remote_session_id = None;
+                binding.warm_owner = None;
+                save(&transaction, &current)?;
+                invalidated = true;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(invalidated)
+        })
+        .await
     }
 
     /// Conditionally clear `warm_owner = None` only when `generation == expected_generation`
@@ -1091,24 +1033,22 @@ impl Receipts {
         current_owner: WarmOwner,
     ) -> Result<bool, String> {
         let id = id.clone();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut current = saved_chat(&transaction, &id)?;
-                let mut cleared = false;
-                if let Some(binding) = current.acp_binding.as_mut()
-                    && binding.generation == expected_generation
-                    && binding.warm_owner == Some(current_owner)
-                {
-                    binding.warm_owner = None;
-                    save(&transaction, &current)?;
-                    cleared = true;
-                }
-                transaction.commit()?;
-                Ok::<_, Error>(cleared)
-            })
-            .await
-            .map_err(|error| error.to_string())
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut current = saved_chat(&transaction, &id)?;
+            let mut cleared = false;
+            if let Some(binding) = current.acp_binding.as_mut()
+                && binding.generation == expected_generation
+                && binding.warm_owner == Some(current_owner)
+            {
+                binding.warm_owner = None;
+                save(&transaction, &current)?;
+                cleared = true;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(cleared)
+        })
+        .await
     }
 
     /// Settle the turn, clean up remaining permissions (`PENDING`/`SELECTED` -> `CANCELLED`,
@@ -1124,7 +1064,7 @@ impl Receipts {
         let id = id.clone();
         let token = owner.token.clone();
         let settled = settled.cloned();
-        self.connection
+        self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let released = transaction.execute(
@@ -1155,7 +1095,6 @@ impl Receipts {
                 Ok::<_, Error>(released != 0)
             })
             .await
-            .map_err(|error| error.to_string())
     }
 }
 

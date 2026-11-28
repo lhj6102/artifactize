@@ -1,30 +1,33 @@
 //! Chat's append-only per-session conversation.
 mod events;
-use crate::{platform, types::SessionId};
+use crate::types::SessionId;
+use artifactize_chat_client::platform::Owner;
+use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 pub use events::*;
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use std::{
     fs::File,
+    io::{self, Seek, SeekFrom},
     io::{BufRead, BufReader, Write},
-    path::Path,
 };
 
 pub(crate) struct Recorder {
     id: SessionId,
     file: Option<File>,
+    _owner: Owner,
     send: usize,
     inventory: artifactize_provider::secret::Inventory,
     observer: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 impl Recorder {
-    pub(crate) fn chat(
-        state: &Path,
-        path: &Path,
-        id: &crate::types::SessionId,
-        send: usize,
-    ) -> Result<Self, String> {
-        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-        match platform::open_no_follow(std::fs::File::options().read(true).append(true), path) {
+    pub(crate) fn chat(owner: &Owner, id: &SessionId, send: usize) -> Result<Self, String> {
+        use std::io::Read as _;
+        let directory = owner
+            .directory()
+            .create_child(STORE.as_ref())
+            .map_err(string)?;
+        let name = filename(id);
+        match directory.file(name.as_ref(), PinnedFile::OpenOrCreate) {
             Ok(mut file) => {
                 file.lock().map_err(|error| error.to_string())?;
                 let end = file
@@ -49,7 +52,8 @@ impl Recorder {
                         if Event::parse(&bytes[len..]).is_ok() {
                             // Complete final JSONL event missing only its trailing newline:
                             // preserve it cleanly rather than truncating a valid event away.
-                            file.write_all(b"\n")
+                            file.seek(SeekFrom::End(0))
+                                .and_then(|_| file.write_all(b"\n"))
                                 .and_then(|()| file.flush())
                                 .map_err(|error| error.to_string())?;
                         } else {
@@ -62,18 +66,9 @@ impl Recorder {
                 Ok(Self {
                     id: id.clone(),
                     file: Some(file),
+                    _owner: owner.clone(),
                     send,
-                    inventory: crate::inventory(state),
-                    observer: None,
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let file = create(path)?;
-                Ok(Self {
-                    id: id.clone(),
-                    file: Some(file),
-                    send,
-                    inventory: crate::inventory(state),
+                    inventory: crate::inventory(owner.state()),
                     observer: None,
                 })
             }
@@ -156,28 +151,48 @@ fn write_event(file: &mut File, send: Option<usize>, kind: Kind) -> std::io::Res
     let mut line = serde_json::to_vec(&event).expect("session events are JSON");
     line.push(b'\n');
     file.lock()?;
-    let result = file.write_all(&line).and_then(|()| file.flush());
+    let result = file
+        .seek(SeekFrom::End(0))
+        .and_then(|_| file.write_all(&line))
+        .and_then(|()| file.flush());
     let unlocked = file.unlock();
     result.and(unlocked)
 }
 
-/// A new owner-only session file in an owner-only session store.
-fn create(path: &Path) -> Result<File, String> {
-    let directory = path.parent().expect("a session file has a directory");
-    platform::create_private_dir_all(directory).map_err(|e| e.to_string())?;
-    if !platform::is_private_dir(directory).map_err(|e| e.to_string())? {
-        return Err(format!(
-            "{} must have owner-only permissions.",
-            crate::platform::path_text(directory)
-        ));
+const STORE: &str = "chat-sessions";
+
+fn filename(id: &SessionId) -> String {
+    format!("{id}.jsonl")
+}
+
+fn directory(owner: &Owner) -> io::Result<Option<PinnedDir>> {
+    match owner.directory().child(STORE.as_ref()) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let file = platform::open_no_follow(
-        platform::private_options().append(true).create_new(true),
-        path,
-    )
-    .map_err(|e| e.to_string())?;
-    platform::restrict_file(&file).map_err(|e| e.to_string())?;
-    Ok(file)
+}
+
+pub(crate) fn remove(owner: &Owner, id: &SessionId) -> Result<(), String> {
+    if let Some(directory) = directory(owner).map_err(string)? {
+        directory.remove(filename(id).as_ref()).map_err(string)?;
+    }
+    Ok(())
+}
+
+fn open(owner: &Owner, id: &SessionId) -> Result<Option<File>, String> {
+    let Some(directory) = directory(owner).map_err(string)? else {
+        return Ok(None);
+    };
+    match directory.file(filename(id).as_ref(), PinnedFile::Read) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Cannot read Chat conversation {id}: {error}")),
+    }
+}
+
+fn string(error: io::Error) -> String {
+    error.to_string()
 }
 
 pub struct Conversation {
@@ -221,24 +236,11 @@ impl Conversation {
     }
     /// Read a session file; `None` when it does not exist. A last line cut short by a crash
     /// is left out.
-    pub fn load(path: &Path) -> Result<Option<Self>, String> {
-        let file = match platform::open_no_follow(File::options().read(true), path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(format!(
-                    "Cannot read {}: {error}",
-                    crate::platform::path_text(path)
-                ));
-            }
+    pub fn load(owner: &Owner, id: &SessionId) -> Result<Option<Self>, String> {
+        let Some(file) = open(owner, id)? else {
+            return Ok(None);
         };
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err(format!(
-                "{} is not a regular file.",
-                crate::platform::path_text(path)
-            ));
-        }
-        let frames = read_frames(file, path, 0)?;
+        let frames = read_frames(file, id, 0)?;
         let cursor = frames.last().map_or(0, |(offset, _)| *offset);
         Ok(Some(Self {
             events: frames.into_iter().map(|(_, event)| event).collect(),
@@ -458,15 +460,21 @@ impl Conversation {
 
 /// Read only durable, complete JSONL records beyond the replay cursor. A concurrent append or
 /// crash can leave a final partial line; a later read retries from the same committed offset.
-pub(crate) fn after(path: &Path, offset: u64) -> Result<Vec<(u64, Event)>, String> {
-    match platform::open_regular(path) {
-        Ok(file) => read_frames(file, path, offset),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.to_string()),
+pub(crate) fn after(
+    owner: &Owner,
+    id: &SessionId,
+    offset: u64,
+) -> Result<Vec<(u64, Event)>, String> {
+    match open(owner, id)? {
+        Some(file) => read_frames(file, id, offset),
+        None => Ok(Vec::new()),
     }
 }
-fn read_frames(mut file: File, path: &Path, mut offset: u64) -> Result<Vec<(u64, Event)>, String> {
-    use std::io::{Seek, SeekFrom};
+fn read_frames(
+    mut file: File,
+    id: &SessionId,
+    mut offset: u64,
+) -> Result<Vec<(u64, Event)>, String> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(file);
@@ -480,12 +488,8 @@ fn read_frames(mut file: File, path: &Path, mut offset: u64) -> Result<Vec<(u64,
             break;
         }
         offset += read as u64;
-        let event = Event::parse(&line).map_err(|error| {
-            format!(
-                "{} has an invalid conversation record: {error}",
-                platform::path_text(path)
-            )
-        })?;
+        let event = Event::parse(&line)
+            .map_err(|error| format!("Chat conversation {id} has an invalid record: {error}"))?;
         frames.push((offset, event));
     }
     Ok(frames)

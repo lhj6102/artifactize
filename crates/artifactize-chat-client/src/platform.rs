@@ -1,5 +1,9 @@
 //! Chat's local endpoint and literal process launches.
-use artifactize_foundation::platform::{files, paths, private, process, program};
+use artifactize_foundation::platform::{
+    files, paths,
+    private::{self, PinnedDir, PinnedFile},
+    process, program,
+};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -11,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod path_serde;
 pub mod terminal;
+#[cfg(test)]
+mod tests;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -32,6 +38,7 @@ pub struct Owner(Arc<OwnedState>);
 struct OwnedState {
     path: PathBuf,
     principal: String,
+    directory: PinnedDir,
     _lease: std::fs::File,
 }
 
@@ -42,23 +49,25 @@ impl Owner {
             exclusive_path(&path, &paths::canonical_target(&profile)?)?;
         }
         private::create_private_dir_all(&path)?;
-        if !private::is_private_dir(&path)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Chat state must be owner-only",
-            ));
-        }
+        let directory = PinnedDir::open(&path)?;
         let principal = native::user()?;
-        let lease = lock_owner(&path.join("owner.lock"))?;
+        native::lock_state(&directory)?;
+        let lease = lock_owner(&directory)?;
+        directory.file(STATE_MARKER.as_ref(), PinnedFile::OpenOrCreate)?;
         Ok(Self(Arc::new(OwnedState {
             path,
             principal,
+            directory,
             _lease: lease,
         })))
     }
 
     pub fn state(&self) -> &Path {
         &self.0.path
+    }
+
+    pub fn directory(&self) -> &PinnedDir {
+        &self.0.directory
     }
 
     /// Only this state's owner can bind, and the listener itself pins the lease.
@@ -98,7 +107,8 @@ impl Endpoint {
         let path = canonical_key(state);
         let mut hash = Sha256::new();
         hash.update(user.as_bytes());
-        hash.update([0]);
+        const IDENTITY_SEPARATOR: [u8; 1] = [0]; // Domain-separate principal and path.
+        hash.update(IDENTITY_SEPARATOR);
         hash.update(path.as_bytes());
         let identity = hash
             .finalize()
@@ -141,21 +151,38 @@ impl Listener {
 
     pub async fn accept(&mut self) -> io::Result<(Caller, Stream)> {
         loop {
-            let stream = self.socket.accept().await?;
-            match native::peer(&stream, &self.owner.0.principal) {
-                Ok(principal) => {
-                    return Ok((
-                        Caller {
-                            principal,
-                            owner: self.owner.clone(),
-                        },
-                        Box::new(stream),
-                    ));
-                }
+            match self.incoming().await?.authenticate().await {
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
+    }
+
+    /// Accept into a per-client task before authenticating; a silent pipe cannot delay
+    /// accepting other clients. No stream is exposed until the OS peer was verified.
+    pub async fn incoming(&mut self) -> io::Result<Pending> {
+        Ok(Pending {
+            stream: self.socket.accept().await?,
+            owner: self.owner.clone(),
+        })
+    }
+}
+
+pub struct Pending {
+    stream: native::Stream,
+    owner: Owner,
+}
+impl Pending {
+    pub async fn authenticate(self) -> io::Result<(Caller, Stream)> {
+        let (principal, stream) =
+            native::authenticate(self.stream, &self.owner.0.principal).await?;
+        Ok((
+            Caller {
+                principal,
+                owner: self.owner,
+            },
+            stream,
+        ))
     }
 }
 
@@ -181,6 +208,12 @@ pub fn is_absolute(path: &Path) -> bool {
 
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
     std::path::absolute(path)
+}
+
+/// State for SSH's authenticated identity. Login environment overrides used by local
+/// profiles are intentionally not part of this computation.
+pub fn account_profile() -> Result<PathBuf, String> {
+    native::account_profile().map_err(|error| error.to_string())
 }
 
 pub fn default_state() -> Result<PathBuf, String> {
@@ -237,18 +270,12 @@ fn native_profile(path: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         })
 }
 
-fn lock_owner(path: &Path) -> io::Result<std::fs::File> {
-    let file = files::open_no_follow(
-        private::private_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false),
-        path,
-    )?;
-    if !private::is_private_file(&file)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+/// Reserved marker of an owned Chat state directory. Built-in workspace tools do not
+/// enter these directories, including ones owned by a different daemon in a plain folder.
+pub const STATE_MARKER: &str = ".artifactize-chat-store";
+
+fn lock_owner(directory: &PinnedDir) -> io::Result<std::fs::File> {
+    let file = directory.file("owner.lock".as_ref(), PinnedFile::Lease)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -257,6 +284,17 @@ fn lock_owner(path: &Path) -> io::Result<std::fs::File> {
         std::fs::TryLockError::Error(error) => error,
     })?;
     Ok(file)
+}
+
+pub fn installed_daemon() -> Result<PathBuf, String> {
+    let current = current_executable().map_err(|err| err.to_string())?;
+    let folder = current
+        .parent()
+        .ok_or("Chat relay has no installation directory")?;
+    program::resolve_with(&folder.join("artifactize-chat-daemon"), folder, |key| {
+        std::env::var_os(key)
+    })
+    .map_err(|err| err.to_string())
 }
 
 pub fn daemon_executable() -> Result<PathBuf, String> {
@@ -278,8 +316,23 @@ pub fn daemon_executable() -> Result<PathBuf, String> {
 }
 
 pub fn launch_daemon(executable: &Path, state: &Path) -> io::Result<()> {
+    spawn_daemon(executable, state, None)
+}
+
+pub(crate) fn launch_account_daemon(
+    executable: &Path,
+    state: &Path,
+    profile: &Path,
+) -> io::Result<()> {
+    spawn_daemon(executable, state, Some(profile))
+}
+
+fn spawn_daemon(executable: &Path, state: &Path, profile: Option<&Path>) -> io::Result<()> {
     let args = [std::ffi::OsStr::new("__serve"), state.as_os_str()];
     let mut command = process::resolved_command(executable, args)?;
+    if let Some(profile) = profile {
+        command.env("ARTIFACTIZE_STATE_HOME", profile);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -295,23 +348,27 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
     let cwd = files::current_directory().map_err(|error| error.to_string())?;
     let ssh = program::resolve_with(Path::new("ssh"), &cwd, |key| std::env::var_os(key))
         .map_err(|error| format!("Cannot locate OpenSSH: {error}"))?;
-    let mut daemon = std::process::Command::new(ssh);
     // SSH's remote command is one fixed program invocation. Untrusted URL fields are never
     // interpolated into the remote shell, and option parsing stops before the destination.
-    daemon.args(["-T", "-o", "ClearAllForwardings=yes"]);
+    let mut args = ["-T", "-o", "ClearAllForwardings=yes"]
+        .map(std::ffi::OsString::from)
+        .to_vec();
     if let Some(port) = target.port {
-        daemon.arg("-p").arg(port.to_string());
+        args.extend(["-p".into(), port.to_string().into()]);
     }
-    daemon
-        .arg("--")
-        .arg(&target.destination)
-        .args(["artifactize-chat-daemon", "__relay"]);
+    args.extend([
+        "--".into(),
+        (&target.destination).into(),
+        "artifactize-chat-daemon".into(),
+        "__relay".into(),
+    ]);
+    let mut daemon = process::resolved_command(&ssh, args).map_err(|err| err.to_string())?;
     let inventory = artifactize_provider::secret::Inventory::read(None, None);
     daemon.env_clear().envs(
         std::env::vars_os().filter(|(_, value)| !inventory.contains(&value.to_string_lossy())),
     );
-    process::hide_console_window(&mut daemon);
-    let mut child = tokio::process::Command::from(daemon)
+    process::hide_console_window(daemon.as_std_mut());
+    let mut child = daemon
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

@@ -7,12 +7,12 @@ fn state_read_cannot_switch_to_a_replacement_directory() {
     let replacement = root.path().join("replacement");
     let displaced = root.path().join("displaced");
     for (state, contents) in [(&checked, "original"), (&replacement, "replacement")] {
-        Storage::new(Some(state), None, Tokens::Agents)
+        Storage::new(State::Path(Some(state)), None, Tokens::Agents)
             .unwrap()
             .save("agents.json", &contents)
             .unwrap();
     }
-    let storage = Storage::inspect(Some(&checked), None, Tokens::Agents).unwrap();
+    let storage = Storage::inspect(State::Path(Some(&checked)), None, Tokens::Agents).unwrap();
     std::fs::rename(&checked, &displaced).unwrap();
     std::fs::rename(&replacement, &checked).unwrap();
     // The declared pathname no longer denotes the validated directory. Never return the
