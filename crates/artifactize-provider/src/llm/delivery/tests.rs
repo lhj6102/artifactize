@@ -151,6 +151,51 @@ fn summary_deltas_and_completed_items_cannot_reassemble_a_credential() {
 }
 
 #[test]
+fn live_delivery_never_exposes_the_remainder_of_a_key_after_a_kind_switch() {
+    let key = "fixture-cross-kind-stream-key";
+    let (head, tail) = key.split_at(1);
+    let text = (DeliveryKind::Text, Block::text(0));
+    let summary = (DeliveryKind::Summary, Block::summary("fixture", 0));
+    for (from, to) in [(text.clone(), summary.clone()), (summary, text)] {
+        for drain_before_switch in [false, true] {
+            let sink = Sink::with_inventory(Inventory::new([key.to_owned()]));
+            sink.delta(from.0, from.1.clone(), &format!("before {head}"));
+            let mut events = Vec::new();
+            if drain_before_switch {
+                events.extend(sink.take(1, 1));
+            }
+            sink.delta(to.0, to.1.clone(), &format!("{tail} after"));
+            // An interleaved later run may not move ahead of the switch and
+            // disprove the prefix before the second kind is examined.
+            sink.delta(from.0, from.1.clone(), "later");
+            events.extend(sink.take(1, 1));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, from.0);
+            assert_eq!(events[0].text, "before ");
+        }
+    }
+}
+
+#[test]
+fn wire_summary_cannot_overtake_the_text_delta_that_holds_its_prefix() {
+    for kind in ["response.output_text.delta", "response.refusal.delta"] {
+        let sink = Sink::with_inventory(Inventory::new(["fixture-wire-key".to_owned()]));
+        let mut observer = Observer::default();
+        // The tap sees the entire chunk before rig returns the first text delta.
+        let frames = format!(
+            "data: {{\"type\":\"{kind}\",\"delta\":\"visible f\"}}\n\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs\",\"delta\":\"ixture-wire-key\"}}\n\n"
+        );
+        observer.push(frames.as_bytes(), &sink);
+        sink.delta(DeliveryKind::Text, Block::text(0), "visible f");
+        assert!(
+            sink.take(1, 1)
+                .iter()
+                .all(|event| !event.text.contains("ixture-wire-key"))
+        );
+    }
+}
+
+#[test]
 fn completion_does_not_reassemble_credentials_across_delivery_kinds() {
     use rig_core::message::Reasoning;
     let key = "fixture-two-channel-key";

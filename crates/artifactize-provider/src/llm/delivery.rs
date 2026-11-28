@@ -87,7 +87,6 @@ pub struct Delivery {
 struct Pending {
     text: String,
     state: DeliveryState,
-    order: usize,
 }
 struct Summary {
     item: Option<crate::names::ItemId>,
@@ -97,27 +96,75 @@ struct Summary {
 #[derive(Default)]
 struct Buffer {
     inventory: Inventory,
-    scrubbers: BTreeMap<(DeliveryKind, Block), StreamRedactor>,
-    pending: BTreeMap<(DeliveryKind, Block), Pending>,
+    scrubber: Option<StreamRedactor>,
+    pending: Vec<((DeliveryKind, Block), Pending)>,
     summaries: BTreeMap<Block, Summary>,
-    live_text: Option<Block>,
-    live_summary: Option<Block>,
-    live_kind: Option<DeliveryKind>,
-    finished_kind: Option<DeliveryKind>,
-    deferred: bool,
-    dropped: bool,
-    ordinal: usize,
+    live: Live,
 }
+
+#[derive(Default)]
+enum Live {
+    #[default]
+    New,
+    First((DeliveryKind, Block)),
+    Second((DeliveryKind, Block)),
+    Deferred,
+}
+
 impl Buffer {
     fn update_inventory(&mut self, current: Inventory) {
         let mut inventory = self.inventory.clone();
         inventory.merge(current);
         if inventory != self.inventory {
-            let pattern = inventory.stream();
-            for stream in self.scrubbers.values_mut() {
-                stream.update(&pattern);
+            if let Some(stream) = &mut self.scrubber {
+                stream.update(&inventory.stream());
             }
             self.inventory = inventory;
+        }
+    }
+
+    fn scrub_delta(&mut self, key: &(DeliveryKind, Block), text: &str) -> String {
+        if matches!(self.live, Live::Deferred) {
+            return String::new();
+        }
+        let stream = self.scrubber.get_or_insert_with(|| self.inventory.stream());
+        match &self.live {
+            Live::New => self.live = Live::First(key.clone()),
+            Live::First(previous) | Live::Second(previous) if previous == key => {}
+            // Only enter a second channel if there is no undecided suffix it could
+            // complete. Do not resume a skipped block or an already departed channel.
+            Live::First(previous) if previous.0 != key.0 && !stream.has_pending() => {
+                self.live = Live::Second(key.clone());
+            }
+            _ => {
+                self.live = Live::Deferred;
+                return String::new();
+            }
+        }
+        let text = if let Some((prefix, _)) = text.split_once(ESCAPE_MARKERS) {
+            self.live = Live::Deferred;
+            prefix
+        } else {
+            text
+        };
+        stream.push(text)
+    }
+
+    fn skip_delta(&mut self, text: &str) {
+        if matches!(self.live, Live::Deferred) {
+            return;
+        }
+        let stream = self.scrubber.get_or_insert_with(|| self.inventory.stream());
+        // A private block name does not make the following public blocks private.
+        // Skip its text, but only keep streaming if there is no held suffix on
+        // either side of the gap and no ambiguity about the escaping.
+        if stream.has_pending() || text.contains(ESCAPE_MARKERS) {
+            self.live = Live::Deferred;
+        } else {
+            let _ = stream.push(text);
+            if stream.has_pending() {
+                self.live = Live::Deferred;
+            }
         }
     }
 }
@@ -145,46 +192,55 @@ impl Sink {
             return;
         }
         let mut buffer = self.0.lock().unwrap();
+        let key = (kind, block);
         if buffer
             .pending
-            .values()
-            .map(|entry| entry.text.len())
+            .iter()
+            .map(|(_, entry)| entry.text.len())
             .sum::<usize>()
             .saturating_add(text.len())
             > PENDING_BYTES
         {
-            buffer.dropped = true;
+            buffer.live = Live::Deferred;
             return;
         }
-        if buffer.pending.len() >= SUMMARY_PARTS
-            && !buffer.pending.contains_key(&(kind, block.clone()))
+        // Coalesce consecutive deltas only. Joining separate runs of a block would
+        // move characters ahead of a kind switch before they could be scrubbed.
+        if let Some((last_key, last)) = buffer.pending.last_mut()
+            && *last_key == key
+            && last.state == DeliveryState::Delta
         {
-            buffer.dropped = true;
-            return;
+            last.text.push_str(text);
+        } else if buffer.pending.len() < SUMMARY_PARTS {
+            buffer.pending.push((
+                key,
+                Pending {
+                    text: text.to_owned(),
+                    state: DeliveryState::Delta,
+                },
+            ));
+        } else {
+            buffer.live = Live::Deferred;
         }
-        let order = buffer.ordinal;
-        buffer.ordinal = buffer.ordinal.saturating_add(1);
-        let entry = buffer.pending.entry((kind, block)).or_insert(Pending {
-            text: String::new(),
-            state: DeliveryState::Delta,
-            order,
-        });
-        entry.text.push_str(text);
     }
     fn complete(&self, kind: DeliveryKind, block: Block, text: String) {
         let mut buffer = self.0.lock().unwrap();
-        let order = buffer
+        let key = (kind, block);
+        let position = buffer
             .pending
-            .get(&(kind, block.clone()))
-            .map_or(buffer.ordinal, |entry| entry.order);
-        buffer.ordinal = buffer.ordinal.saturating_add(1);
+            .iter()
+            .position(|(pending, _)| *pending == key);
+        buffer.pending.retain(|(pending, _)| *pending != key);
+        let position = position.unwrap_or(buffer.pending.len());
         buffer.pending.insert(
-            (kind, block),
-            Pending {
-                text,
-                state: DeliveryState::Complete,
-                order,
-            },
+            position,
+            (
+                key,
+                Pending {
+                    text,
+                    state: DeliveryState::Complete,
+                },
+            ),
         );
     }
     pub fn ready(&self) -> bool {
@@ -192,8 +248,8 @@ impl Sink {
             .lock()
             .unwrap()
             .pending
-            .values()
-            .map(|entry| entry.text.len())
+            .iter()
+            .map(|(_, entry)| entry.text.len())
             .sum::<usize>()
             >= READY_BYTES
     }
@@ -221,62 +277,24 @@ impl Sink {
         let inventory = current();
         let mut buffer = self.0.lock().unwrap();
         buffer.update_inventory(inventory);
-        let pending = std::mem::take(&mut buffer.pending);
-        let mut ordered = pending.into_iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|(_, entry)| entry.order);
-        ordered
+        std::mem::take(&mut buffer.pending)
             .into_iter()
             .filter_map(|((kind, block), entry)| {
-                let public = public_block(&block, &buffer.inventory)?;
+                let Some(public) = public_block(&block, &buffer.inventory) else {
+                    if entry.state == DeliveryState::Delta {
+                        buffer.skip_delta(&entry.text);
+                    }
+                    return None;
+                };
                 let text = match entry.state {
                     DeliveryState::Delta if !buffer.inventory.is_empty() => {
-                        // Stream the first block of each kind. At the first channel
-                        // transition discard the old redactor's undecided suffix;
-                        // do not resume streaming it alongside the new channel.
-                        if buffer.finished_kind == Some(kind) {
-                            return None;
-                        }
-                        let live = match kind {
-                            DeliveryKind::Text => &mut buffer.live_text,
-                            DeliveryKind::Summary => &mut buffer.live_summary,
-                        };
-                        if live.get_or_insert_with(|| block.clone()) != &block {
-                            return None;
-                        }
-                        if buffer.live_kind != Some(kind) {
-                            buffer.finished_kind = buffer.live_kind.replace(kind);
-                            buffer.scrubbers.clear();
-                            buffer.deferred = false;
-                        }
-                        if buffer.deferred {
-                            return None;
-                        }
-                        let key = (kind, block.clone());
-                        let text = if let Some((prefix, _)) = entry.text.split_once(ESCAPE_MARKERS)
-                        {
-                            buffer.deferred = true;
-                            prefix
-                        } else {
-                            &entry.text
-                        };
-                        if !buffer.scrubbers.contains_key(&key) {
-                            let pattern = buffer.inventory.stream();
-                            buffer.scrubbers.insert(key.clone(), pattern);
-                        }
-                        let text = buffer
-                            .scrubbers
-                            .get_mut(&key)
-                            .expect("registered stream")
-                            .push(text);
+                        let text = buffer.scrub_delta(&(kind, block), &entry.text);
                         if text.is_empty() {
                             return None;
                         }
                         text
                     }
-                    DeliveryState::Complete => {
-                        buffer.scrubbers.remove(&(kind, block.clone()));
-                        buffer.inventory.scrub(&entry.text)
-                    }
+                    DeliveryState::Complete => buffer.inventory.scrub(&entry.text),
                     _ => entry.text,
                 };
                 Some(Delivery {
@@ -296,7 +314,14 @@ impl Sink {
         output: Option<usize>,
         index: usize,
         text: String,
+        after_wire_text: bool,
     ) {
+        // The HTTP tap sees every frame in a chunk before rig normalizes any of its
+        // text deltas. A summary after text can therefore overtake its credential
+        // prefix at the sink. Wait for the joined final response in that case.
+        if after_wire_text {
+            self.0.lock().unwrap().live = Live::Deferred;
+        }
         let Some(identity) = item
             .as_ref()
             .map(|id| format!("item-{id}"))
@@ -325,8 +350,6 @@ impl Sink {
                     })
                     .text
                     .push_str(&text);
-            } else {
-                buffer.dropped = true;
             }
         }
         self.push(DeliveryKind::Summary, block, &text);
@@ -594,13 +617,19 @@ struct Observer {
     framer: SseFramer,
     discarding: bool,
     previous: u8,
+    saw_text: bool,
 }
 /// Tagged allowlist avoids even allocating unrelated raw thought/unknown payload fields.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-enum SummaryFrame {
+enum DisplayFrame {
+    #[serde(
+        rename = "response.output_text.delta",
+        alias = "response.refusal.delta"
+    )]
+    Text,
     #[serde(rename = "response.reasoning_summary_text.delta")]
-    Delta {
+    Summary {
         output_index: Option<usize>,
         item_id: Option<crate::names::ItemId>,
         summary_index: Option<usize>,
@@ -631,17 +660,26 @@ impl Observer {
                 continue;
             }
             for frame in self.framer.push(chunk) {
-                if let Ok(SummaryFrame::Delta {
-                    output_index,
-                    item_id,
-                    summary_index,
-                    delta,
-                }) = serde_json::from_str(&frame.data)
-                {
-                    sink.summary(item_id, output_index, summary_index.unwrap_or(0), delta);
+                match serde_json::from_str(&frame.data) {
+                    Ok(DisplayFrame::Text) => self.saw_text = true,
+                    Ok(DisplayFrame::Summary {
+                        output_index,
+                        item_id,
+                        summary_index,
+                        delta,
+                    }) => sink.summary(
+                        item_id,
+                        output_index,
+                        summary_index.unwrap_or(0),
+                        delta,
+                        self.saw_text,
+                    ),
+                    _ => {}
                 }
             }
             if self.framer.pending() > FRAME_BYTES {
+                // We no longer know whether observed text and summaries are adjacent.
+                sink.0.lock().unwrap().live = Live::Deferred;
                 self.framer = SseFramer::new();
                 self.discarding = true;
                 self.previous = chunk.last().copied().unwrap_or_default();
