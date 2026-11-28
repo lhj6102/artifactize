@@ -249,8 +249,10 @@ fn parse_lookup(body: &[u8]) -> Result<Lookup, ApiError> {
 }
 
 #[cfg(test)]
+#[path = "server/tests/lookup_identity.rs"]
 mod lookup_identity_tests;
 #[cfg(test)]
+#[path = "server/tests/lookup.rs"]
 mod lookup_tests;
 
 async fn lookup(

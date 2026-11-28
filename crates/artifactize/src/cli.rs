@@ -6,16 +6,19 @@ use cache::CacheCommand;
 mod config;
 use config::ConfigCommand;
 #[cfg(test)]
+#[path = "cli/tests/defaults.rs"]
 mod defaults_tests;
 mod dispatch;
 mod follow;
 use follow::Follow;
 mod graph;
 #[cfg(test)]
+#[path = "cli/tests/identity.rs"]
 mod identity_tests;
 mod interactive;
 mod maintenance;
 #[cfg(test)]
+#[path = "cli/tests/monitor.rs"]
 mod monitor_tests;
 mod plugin;
 mod provider;

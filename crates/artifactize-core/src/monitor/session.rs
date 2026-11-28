@@ -97,10 +97,6 @@ impl Live {
         self.invalidate();
         true
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn expanded(&self, id: crate::agent::session::transcript::BlockId) -> bool {
-        self.expanded.contains(&id)
-    }
     pub fn toggle(&mut self, id: crate::agent::session::transcript::BlockId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
@@ -222,3 +218,6 @@ impl Live {
         )
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod tests;

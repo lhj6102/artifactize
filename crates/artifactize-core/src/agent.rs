@@ -15,8 +15,6 @@ use rig_core::{
     message::{ImageMediaType, Message, ToolCall, ToolResultContent},
 };
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::json;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -309,28 +307,6 @@ impl harness::Io for ReviewSink<'_> {
                 .collect(),
         }
     }
-}
-
-#[cfg(test)]
-async fn review(
-    client: &Client,
-    config: &RepoConfig,
-    eval: &Eval,
-    output: &Path,
-    recorder: &mut Recorder,
-    cancellation: CancellationToken,
-    tools: &crate::tools::sessions::Sessions,
-) -> Review {
-    run_review(
-        ReviewBackend::Http(client),
-        config,
-        eval,
-        output,
-        recorder,
-        cancellation,
-        tools,
-    )
-    .await
 }
 
 struct TurnHandler<'a, 'r> {

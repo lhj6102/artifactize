@@ -1,4 +1,4 @@
-#[path = "artifactsum_tests.rs"]
+#[path = "tests/artifactsum.rs"]
 mod artifactsum_tests;
 
 use std::{collections::BTreeMap, fs, path::Path};

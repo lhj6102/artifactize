@@ -1,5 +1,5 @@
 //! A saved Human request as the screens and stores read it, for the unit tests of both crates.
-use crate::store::RequestView;
+use artifactize_core::store::RequestView;
 use serde_json::{Value, json};
 
 pub(crate) fn request(eval: &str, status: &str, extra: Value) -> RequestView {
