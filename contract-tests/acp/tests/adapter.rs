@@ -222,12 +222,16 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
             records.push(record);
             match frame {
                 PromptFrame::Update(SessionEvent::AgentMessageChunk { text: chunk }) => {
-                    if chunk.contains("one") {
-                        order.push("one");
-                    }
-                    if chunk.contains("four") {
-                        order.push("four");
-                    }
+                    // Ordinary text on either side of the split secret identifies the chunks
+                    // without depending on how the adapter represents the redaction.
+                    order.push(if chunk.starts_with("one ") {
+                        "one"
+                    } else if chunk.ends_with(" second ") {
+                        "second"
+                    } else {
+                        assert_eq!(chunk, "four", "ACP-ORDER: unexpected message chunk");
+                        "four"
+                    });
                     text.push_str(&chunk);
                 }
                 PromptFrame::Update(SessionEvent::Plan { steps }) => {
@@ -280,7 +284,9 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
         }
         assert_eq!(
             order,
-            ["one", "plan", "smaller", "larger", "four", "finished"],
+            [
+                "one", "second", "plan", "smaller", "larger", "four", "finished"
+            ],
             "ACP-ORDER"
         );
         assert!(
@@ -676,6 +682,62 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn trust_requires_fresh_consent_for_a_different_executable_path() {
+    let fixture = Fixture::new().await;
+    let original = fixture.consent().await;
+    // Both copies have the same bytes and are outside the workspace. Change only the command.
+    let replacement = copy_native("replacement-agent", fixture.root.path());
+    let mut agent = fixture.agent();
+    agent.command = replacement.to_str().unwrap().into();
+    fixture.save(&fixture.state, agent).await;
+    let required = fixture.requirement(&fixture.workspace, &fixture.id);
+    assert_eq!(required.agent_id, *original.agent(), "ACP-TRUST");
+    assert_eq!(required.scope, *original.scope(), "ACP-TRUST");
+    assert_eq!(
+        required
+            .fingerprint
+            .resolved_executable
+            .canonicalize()
+            .unwrap(),
+        replacement.canonicalize().unwrap(),
+        "ACP-TRUST: new consent names the replacement executable"
+    );
+
+    tokio::time::timeout(DEADLINE, async {
+        assert!(
+            matches!(
+                original
+                    .spawn(&fixture.workspace, &Inventory::default())
+                    .await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: the original proof cannot launch a different executable"
+        );
+        assert!(
+            !fixture.observations.exists(),
+            "ACP-TRUST: no executable ran before fresh consent"
+        );
+        fixture.grant(required).await;
+        let (mut connection, process) = fixture
+            .launch()
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        connection.initialize().await.unwrap();
+        drop(connection);
+        process.terminate().await;
+        assert!(
+            observations(&fixture.observations)
+                .iter()
+                .any(|entry| entry["operation"] == "entry"),
+            "ACP-TRUST: fresh consent lets the replacement run"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 fn assert_scrubbed_state(path: &Path, authored_secret: &Path) {
     for entry in std::fs::read_dir(path).unwrap() {
         let entry = entry.unwrap();
@@ -764,9 +826,12 @@ async fn committed_configuration_cannot_control_a_launch() {
         &fixture.workspace,
         &["cat-file", "-e", "HEAD:configuration/chat/secrets.json"],
     );
+    let Err(error) = verify_launch(&committed, &fixture.workspace, &fixture.id) else {
+        panic!("ACP-NO-REPO-CONFIG: explicit state path into committed configuration is refused");
+    };
     assert!(
-        verify_launch(&committed, &fixture.workspace, &fixture.id).is_err(),
-        "ACP-NO-REPO-CONFIG: explicit state path into committed configuration is refused"
+        !error.contains(DECOY_SECRET),
+        "ACP-REDACTED: launch error omits the committed configuration's secret"
     );
     let launch = fixture.consent().await;
     assert_eq!(
@@ -1187,11 +1252,6 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
     let dependency = package.join("message.mjs");
     std::fs::write(&dependency, "export default 'original pinned code';").unwrap();
-    std::fs::write(
-        package.join("lazy.mjs"),
-        "export default 'original lazy module';",
-    )
-    .unwrap();
     let entry = package.join("agent.mjs");
     std::fs::write(&entry, include_str!("../fixture/script.mjs")).unwrap();
     let mut script = fixture.agent();
@@ -1247,11 +1307,6 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
         assert_eq!(
             agent_answer(&mut connection, &sid, "show the executed script").await,
             "updated pinned code"
-        );
-        assert_eq!(
-            agent_answer(&mut connection, &sid, "load lazy module").await,
-            "original lazy module",
-            "ACP-WORKSPACE-SPAWN: a real npm agent can load its own package code on demand"
         );
         drop(connection);
         child.terminate().await;

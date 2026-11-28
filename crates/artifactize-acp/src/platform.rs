@@ -75,8 +75,7 @@ fn native_state_directory(path: impl Fn(&str) -> Option<PathBuf>) -> Option<Path
         })
 }
 
-/// Chat, provider credentials and the caller's data live in sibling directories.
-pub fn chat_state(profile: &Path) -> Result<PathBuf, String> {
+fn default_agent_state(profile: &Path) -> Result<PathBuf, String> {
     let mut name = profile
         .file_name()
         .ok_or("State requires a named directory.")?
@@ -89,7 +88,7 @@ pub(crate) fn state_dir(state: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(state) = state {
         return paths::canonical_target(state).map_err(|error| error.to_string());
     }
-    chat_state(&profile_directory().ok_or("Could not locate user state directory.")?)
+    default_agent_state(&profile_directory().ok_or("Could not locate user state directory.")?)
 }
 
 pub fn credentials(profile: Option<&Path>) -> Option<artifactize_provider::auth::Location> {

@@ -10,8 +10,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::platform;
 use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 
-/// A state location already pinned by the service that owns it. The path is for display
-/// and for locating separately managed provider credentials, not for opening Chat records.
+/// A state location already pinned by its owner. The path is for display and locating provider
+/// credentials; ACP records are opened relative to the pinned directory.
 #[derive(Clone)]
 pub struct PinnedState {
     path: PathBuf,

@@ -89,14 +89,14 @@ async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shad
             .iter()
             .any(|value| value == "top-secret-value-999")
     );
-    assert!(is_chat_agent("my-acp", Some(&state), Some(&worktree)));
+    assert!(is_acp_agent("my-acp", Some(&state), Some(&worktree)));
 
     assert!(
         remove_custom_agent(Some(&state), Some(&worktree), &saved.id)
             .await
             .unwrap()
     );
-    assert!(!is_chat_agent("my-acp", Some(&state), Some(&worktree)));
+    assert!(!is_acp_agent("my-acp", Some(&state), Some(&worktree)));
 }
 
 #[tokio::test]

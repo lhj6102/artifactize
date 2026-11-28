@@ -177,10 +177,9 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
 }
 
 fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {
-    prose("one ");
     let (left, right) = secret.split_at(secret.len() / 2);
-    prose(left);
-    prose(right);
+    prose(&format!("one {left}"));
+    prose(&format!("{right} second "));
     update(
         json!({"sessionUpdate":"plan","entries":[{"content":format!("two {secret}"),"priority":"high","status":"completed"}]}),
     );

@@ -26,7 +26,8 @@ pub use crate::wire::{
     reconcile_non_mode_options,
 };
 
-/// Pre-checked ACP launch context verified BEFORE a Chat turn is accepted into JSONL.
+/// An ACP agent launch with a checked executable and workspace consent. Both are checked again
+/// before spawning or reusing an agent process.
 #[derive(Clone)]
 pub struct VerifiedAcpLaunch {
     state: PathBuf,
@@ -145,8 +146,8 @@ impl VerifiedAcpLaunch {
     }
 }
 
-/// Verify executable resolution, direct SHA-256 hashing, and explicit Workspace Trust consent
-/// before accepting a turn into JSONL or spawning an ACP process in `worktree`.
+/// Resolve and fingerprint the executable, then check explicit consent to run the ACP agent in
+/// `worktree`. Missing or outdated consent returns a [`TrustRequirement`] without spawning.
 pub fn verify_launch(
     state: &Path,
     worktree: &Path,
@@ -422,8 +423,7 @@ impl AgentProcess {
         self.stderr.await.expect("ACP stderr reader task")
     }
 }
-/// The agent's options as the Chat view and the transcript may hold them: every name, value and
-/// description it sent redacted.
+/// Redact and bound agent-advertised option text before exposing it to a caller.
 pub fn redact_options(options: &[ConfigOption], redactor: &StreamRedactor) -> Vec<ConfigOption> {
     let safe = |text: &str| bound_text(&redactor.redact_all(text), PERMISSION_DETAIL_BYTES).0;
     options

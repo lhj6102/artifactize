@@ -130,7 +130,7 @@ impl LiveChild {
     }
 }
 
-/// An isolated agent invocation retains the same pinned image and staged code as Chat.
+/// An isolated agent invocation retains its pinned image and staged code.
 pub(crate) struct IsolatedChild {
     child: Child,
     _image: Lease,

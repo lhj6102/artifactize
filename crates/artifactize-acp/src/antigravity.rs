@@ -122,7 +122,7 @@ pub async fn models(repo: Option<&std::path::Path>) -> Result<Vec<ListedModel>, 
         AgentAvailability::Ready { models, .. } => Ok(models),
         AgentAvailability::Missing { reason } => Err(reason),
         AgentAvailability::NotSetUp { reason, .. } => Err(format!(
-            "Antigravity needs your Google sign-in. {reason} Run `artifactize login antigravity` or use Settings → Chat Agents."
+            "Antigravity needs your Google sign-in. {reason} Sign in with the Antigravity CLI."
         )),
         AgentAvailability::TooOld { reason, .. } => Err(reason),
         AgentAvailability::Failed { error, .. } => Err(error),

@@ -1,8 +1,8 @@
-//! 3-tier ACP Chat agent catalog: built-in presets, official ACP Registry pinned installs,
-//! and machine-local custom ACP agents (`$STATE/chat/agents.json` + `$STATE/chat/secrets.json`).
+//! ACP agent catalog: built-in presets, pinned ACP Registry installs, and machine-local agents.
 //!
-//! Never loads ACP commands, arguments or environment from repository-committed files.
-//! All status, version and model probes run exclusively in empty private tempdirs.
+//! The host builds the command, arguments, and environment from sources outside the repository.
+//! Any workspace files an agent reads after it starts are not inputs to that launch configuration.
+//! Status, version, and model probes run exclusively in empty private temporary directories.
 
 use artifactize_foundation::platform::executable::Executable;
 use artifactize_provider::llm::models::ListedModel;
@@ -96,7 +96,7 @@ pub struct Preset {
     pub login_action: &'static str,
 }
 
-/// Built-in 3-OS ACP Chat presets.
+/// Built-in ACP agent presets.
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "antigravity",
@@ -110,8 +110,8 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install the Antigravity CLI (`agy`), then sign in via `artifactize-chat login antigravity` or Settings → Chat Agents.",
-        login_action: "artifactize-chat login antigravity",
+        install_hint: "Install the Antigravity CLI (`agy`), then sign in with your Google account.",
+        login_action: "agy acp --login",
     },
     Preset {
         id: "claude-acp",
@@ -124,8 +124,8 @@ pub const PRESETS: &[Preset] = &[
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs Claude Code's native harness via ACP in the worktree; may read repository `.claude/` settings and hooks on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install `claude-agent-acp` (or install from Settings → Chat Agents → Browse Registry) and sign in with `claude auth login`.",
+        native_sandbox_note: "Runs Claude Code's native harness via ACP in the worktree. After launch, Claude Code itself may read repository `.claude/` settings and hooks. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        install_hint: "Install `claude-agent-acp` directly or from the ACP Registry, then sign in with `claude auth login`.",
         login_action: "claude auth login",
     },
     Preset {
@@ -140,7 +140,7 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Codex's native harness via ACP in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install `codex-acp` (or install from Settings → Chat Agents → Browse Registry) and sign in with Codex.",
+        install_hint: "Install `codex-acp` directly or from the ACP Registry, then sign in with `codex login`.",
         login_action: "codex login",
     },
     Preset {
@@ -154,7 +154,7 @@ pub const PRESETS: &[Preset] = &[
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs Gemini CLI natively via ACP in the worktree; may read `.gemini/settings.json` on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        native_sandbox_note: "Runs Gemini CLI natively via ACP in the worktree. After launch, Gemini CLI itself may read `.gemini/settings.json` in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         install_hint: "Install Gemini CLI (`gemini`) and complete its login in a terminal.",
         login_action: "gemini",
     },
@@ -169,7 +169,7 @@ pub const PRESETS: &[Preset] = &[
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs OpenCode natively via ACP in the worktree; may read `opencode.json` on startup. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        native_sandbox_note: "Runs OpenCode natively via ACP in the worktree. After launch, OpenCode itself may read `opencode.json` in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         install_hint: "Install OpenCode (`opencode`) and configure its credentials.",
         login_action: "opencode auth login",
     },
@@ -229,8 +229,7 @@ pub fn is_builtin_preset(id: &str) -> bool {
 }
 
 /// Whether `name` matches a built-in ACP preset or a saved machine-local ACP agent.
-/// Used by eval routing to give a targeted diagnostic when an unknown backend is a Chat agent.
-pub fn is_chat_agent(name: &str, state: Option<&Path>, repo: Option<&Path>) -> bool {
+pub fn is_acp_agent(name: &str, state: Option<&Path>, repo: Option<&Path>) -> bool {
     if is_builtin_preset(name) {
         return true;
     }
@@ -284,7 +283,7 @@ pub struct RegistryEntry {
     pub spec: RegistryInstallSpec,
 }
 
-/// Tier of an ACP Chat agent in the catalog.
+/// Tier of an ACP agent in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentTier {
@@ -293,7 +292,7 @@ pub enum AgentTier {
     Custom,
 }
 
-/// A machine-local custom or Registry-installed ACP agent saved in `$STATE/chat/agents.json`.
+/// A machine-local custom or Registry-installed ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomAgent {
@@ -304,7 +303,7 @@ pub struct CustomAgent {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Secret env variable names whose values live in `$STATE/chat/secrets.json` (never echoed here).
+    /// Secret environment variable names; their values are stored separately.
     #[serde(default)]
     pub secret_env_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,7 +312,7 @@ pub struct CustomAgent {
     pub entrypoint_sha256: Option<String>,
 }
 
-/// A secret env value redacted in `Debug` and stored separately in `$STATE/chat/secrets.json`.
+/// A separately stored secret environment value redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SecretEnvValue(String);
@@ -397,10 +396,9 @@ impl AgentSpec {
         }
     }
 
-    /// Build the child environment following the #145 env contract uniformly across probe,
-    /// login, Chat, and resume. Relative `PATH` entries and denylisted auth keys are stripped
-    /// after applying custom/secret overrides so custom env cannot re-introduce them
-    /// (`C-TRUST-BEFORE-WORKTREE`).
+    /// Build the child environment for probes, sign-in, and workspace sessions.
+    /// Relative `PATH` entries and denylisted auth keys are stripped after applying custom and
+    /// secret overrides so those overrides cannot reintroduce them.
     pub fn build_env(&self, for_worktree: bool) -> BTreeMap<OsString, OsString> {
         let mut env = platform::environment::for_command();
         // A custom configuration can explicitly set a provider key below; the default
@@ -515,7 +513,7 @@ fn is_sensitive_env_name(name: &str) -> bool {
         || upper.ends_with("_CREDENTIALS")
 }
 
-/// Summary of an ACP agent for Settings → Chat Agents and CLI `chat-agent list`.
+/// Summary of an ACP agent in the catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogEntry {
@@ -598,7 +596,7 @@ struct SavedSecrets {
     by_agent: BTreeMap<String, BTreeMap<String, SecretEnvValue>>,
 }
 
-/// List all saved custom and Registry-installed ACP agents in `$STATE/chat/agents.json`.
+/// List all saved custom and Registry-installed ACP agents.
 pub fn list_custom(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
     list_custom_in(State::Path(state), repo)
 }
@@ -661,8 +659,7 @@ pub fn list_catalog_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<Cata
     Ok(entries)
 }
 
-/// Resolve an `AgentId` to its launchable `AgentSpec` (loading secret env values from
-/// `$STATE/chat/secrets.json` when applicable).
+/// Resolve an `AgentId` to its launch configuration, including any separately stored secrets.
 pub fn resolve_spec(
     agent_id: &AgentId,
     state: Option<&Path>,
@@ -686,7 +683,7 @@ pub fn resolve_spec_in(
         .agents
         .into_iter()
         .find(|agent| &agent.id == agent_id)
-        .ok_or_else(|| format!("No ACP Chat agent named {agent_id:?} is configured."))?;
+        .ok_or_else(|| format!("No ACP agent named {agent_id:?} is configured."))?;
     let secret_env = storage
         .read::<SavedSecrets>(SECRETS_FILE)?
         .unwrap_or_default()
@@ -1256,7 +1253,7 @@ async fn run_live_probe(
 
     let version_str = detected_version.map(|v| v.to_string());
     match result {
-        // What the agent advertised reaches Settings and a session's default target: redacted.
+        // Return agent-advertised models and options only after redaction.
         Ok((models, config_options)) => AgentAvailability::Ready {
             executable: executable.to_path_buf(),
             version: version_str,
@@ -1402,7 +1399,7 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
         .collect())
 }
 
-/// Install a pinned ACP Registry entry into `$STATE/chat/runtimes/<agent>/<exact-version>/`
+/// Install a pinned ACP Registry entry into a private, agent- and version-specific directory
 /// after explicit full-spec consent. Checks MSIX constraints, verifies SHA-256, rejects
 /// links that escape the installation (apart from a venv's native interpreter), and defaults to `--ignore-scripts` / `--only-binary=:all:`.
 pub async fn install_registry_agent(
@@ -1442,12 +1439,12 @@ pub async fn install_registry_agent_in(
             spec.exact_version
         ));
     }
-    let chat_storage = Storage::new(state, repo, Tokens::Agents)?;
+    let agent_storage = Storage::new(state, repo, Tokens::Agents)?;
     let runtimes_root = match state {
-        State::Path(_) => chat_storage.directory.join("runtimes"),
+        State::Path(_) => agent_storage.directory.join("runtimes"),
         State::Pinned(_) => {
             // Native installers and venv launchers require a named final directory. Their
-            // files are installed separately from the daemon's handle-relative Chat store.
+            // files are installed separately from the caller-pinned state directory.
             let state = state.path().expect("pinned ACP state has a display path");
             let mut name = state
                 .file_name()

@@ -1,9 +1,12 @@
-//! Explicit Workspace Trust gate for ACP agents (`$STATE/chat/trust.json`).
+//! Explicit Workspace Trust gate for ACP agents.
 //!
-//! Because ACP agents run with `cwd = session.worktree` and native coding tools, they can read
-//! repository-committed hooks, settings and MCP configs on startup before any permission prompt.
-//! Consent binds `(agent_id, TrustScope, LauncherFingerprint)` and hashes the resolved
-//! executable's bytes directly at the Trust gate before every spawn or warm reuse.
+//! The host builds the launch configuration (command, arguments, and environment) from sources
+//! outside the repository. Once started in the workspace, the agent itself can read local hooks,
+//! settings, and MCP configuration before an ACP permission prompt. Those reads are not host
+//! launch inputs.
+//!
+//! Consent binds `(agent_id, TrustScope, LauncherFingerprint)`. Before every spawn or warm
+//! reuse, the gate hashes the resolved executable's bytes directly to recheck consent.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +25,7 @@ use super::AgentId;
 
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = "trust";
-/// Current schema version of `$STATE/chat/trust.json`.
+/// Current schema version for saved Workspace Trust records.
 const TRUST_SCHEMA_VERSION: u32 = 1;
 
 /// What repository or directory the user explicitly trusted for an ACP agent.
@@ -97,7 +100,7 @@ impl LauncherFingerprint {
         }
     }
 
-    /// Combine with `auth_generation` into the `AcpBinding::runtime_fingerprint` key.
+    /// Fingerprint this launch, its environment, and the native authentication generation.
     pub fn runtime_fingerprint(&self, auth_generation: u64, environment: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(platform::path_text(&self.resolved_executable).as_bytes());
@@ -113,7 +116,7 @@ impl LauncherFingerprint {
     }
 }
 
-/// One persisted consent record in `$STATE/chat/trust.json`.
+/// One persisted Workspace Trust consent record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustRecord {
@@ -188,8 +191,7 @@ pub(crate) fn executable_paths(
 }
 
 /// Refuse a built-in preset's resolved executable `canonical` inside `worktree` or its enclosing
-/// Git worktree root: the repository's own files never run as an agent before Workspace Trust, a
-/// probe included.
+/// Git worktree root, including when locating an executable for a probe.
 pub fn outside_worktree(canonical: &Path, worktree: &Path) -> Result<(), String> {
     let canonical_worktree =
         platform::paths::canonical_target(worktree).map_err(|error| error.to_string())?;
@@ -233,7 +235,7 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// Read all saved trust records from `$STATE/chat/trust.json`.
+/// Read all saved Workspace Trust records.
 pub fn list_trust(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
     list_trust_in(State::Path(state), repo)
 }

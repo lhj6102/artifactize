@@ -111,7 +111,7 @@ pub struct ConfigChoice {
     pub bypass_warning: bool,
 }
 
-/// One typed select `configOption` exposed to Chat and Settings.
+/// One select `configOption` advertised by an ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
@@ -122,7 +122,7 @@ pub struct ConfigOption {
     pub choices: Vec<ConfigChoice>,
 }
 
-/// One user-selected `configOption` pair stored on `ChatTarget::Acp`.
+/// One requested value for an ACP `configOption`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSelection {
@@ -155,7 +155,7 @@ pub struct ToolDiff {
     pub truncated: bool,
 }
 
-/// Lifecycle state of a Chat tool call.
+/// Lifecycle state of an ACP tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolStatus {
