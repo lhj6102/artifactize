@@ -161,6 +161,7 @@ dependencies = [
  "artifactize-foundation",
  "artifactize-provider",
  "jsonschema",
+ "libc",
  "reqwest",
  "semver",
  "serde",

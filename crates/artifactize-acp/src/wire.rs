@@ -374,6 +374,7 @@ pub struct Connection {
     process: Option<(
         artifactize_foundation::platform::process::ChildIdentity,
         Arc<platform::image::Image>,
+        Arc<crate::transport::PromptAuthority>,
     )>,
     permission_ids: std::collections::BTreeSet<RpcId>,
     replaying: Option<LoadPhase>,
@@ -423,12 +424,13 @@ impl Connection {
         }
     }
 
-    pub(crate) fn bind_image(
+    pub(crate) fn bind_process(
         &mut self,
         identity: artifactize_foundation::platform::process::ChildIdentity,
         image: Arc<platform::image::Image>,
+        authority: Arc<crate::transport::PromptAuthority>,
     ) {
-        self.process = Some((identity, image));
+        self.process = Some((identity, image, authority));
     }
 
     /// Snapshot the stdout reader's received-line counter when parking a warm child so any later
@@ -1205,6 +1207,9 @@ impl Connection {
     }
 
     pub async fn start_prompt(&mut self, session_id: &str, text: &str) -> Result<u64, Problem> {
+        if let Some((_, _, authority)) = &self.process {
+            authority.check(&self.redactor)?;
+        }
         self.permission_ids.clear();
         let next_id = self.next_request_id + 1;
         self.last_prompt_id = Some(next_id);
@@ -1485,7 +1490,7 @@ impl Connection {
         if self
             .process
             .as_ref()
-            .is_some_and(|(owner, image)| !image.is_current(*owner))
+            .is_some_and(|(owner, image, _)| !image.is_current(*owner))
         {
             return Err(Problem::Failed(
                 "ACP native executable image no longer matches its admitted process.".into(),

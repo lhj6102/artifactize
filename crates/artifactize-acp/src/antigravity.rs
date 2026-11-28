@@ -148,18 +148,24 @@ pub async fn login_with(
     let spec = antigravity_spec();
     let inventory = crate::catalog::inventory(None);
     let redactor = inventory.stream_with(spec.known_secrets());
-    let executable = crate::trust::resolve_executable(&spec.program, None, false)?;
+    let environment = spec.build_env(true);
     // Verify minimum CLI version in its own isolated empty private tempdir before interactive login.
     let version_dir = crate::workspace::isolated_probe("artifactize-acp-version-", None)
         .map_err(|error| format!("Cannot create Antigravity version check directory: {error}."))?;
-    let version_cmd = process::Command {
-        program: executable.as_os_str().to_owned(),
-        args: vec!["--version".into()],
-        cwd: version_dir.path().to_path_buf(),
-        env: spec.build_env(true),
-        timeout: PROBE_TIMEOUT,
-    };
-    if let Ok(output) = process::run(version_cmd, CancellationToken::new()).await
+    use crate::launcher::Arguments;
+    if let Ok(output) = process::run_isolated(
+        &spec,
+        Arguments::Version {
+            launch: &spec.args,
+            version: &spec.version_args,
+        },
+        version_dir.path(),
+        None,
+        &environment,
+        PROBE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await
         && output.status.success()
         && let Some(ver) = platform::output_text(&output.stdout)
             .split_whitespace()
@@ -174,16 +180,17 @@ pub async fn login_with(
 
     let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", None)
         .map_err(|error| format!("Cannot create Antigravity sign-in directory: {error}."))?;
-    let command = process::Command {
-        program: executable.into_os_string(),
-        args: vec!["acp".into(), "--login".into()],
-        cwd: login_dir.path().to_path_buf(),
-        env: spec.build_env(true),
-        timeout: deadline.saturating_duration_since(Instant::now()),
-    };
-    let mut cli = process::spawn_handoff(&command)
-        .await
-        .map_err(|error| format!("Cannot start Antigravity: {error}."))?;
+    let login_args = ["acp".into(), "--login".into()];
+    let mut cli = process::spawn_isolated(
+        &spec,
+        Arguments::Launch(&login_args),
+        login_dir.path(),
+        None,
+        &environment,
+        process::Invocation::SignIn,
+    )
+    .await
+    .map_err(|error| redactor.redact_all(&format!("Cannot start Antigravity: {error}.")))?;
     let mut input = cli.stdin().take().expect("sign-in stdin is piped");
     let mut output = BufReader::new(cli.stdout().take().expect("sign-in stdout is piped"));
     let mut errors = BufReader::new(cli.stderr().take().expect("sign-in stderr is piped"));

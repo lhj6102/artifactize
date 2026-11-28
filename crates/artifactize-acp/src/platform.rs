@@ -10,6 +10,8 @@ pub(crate) mod launch_source;
 pub mod path_serde;
 pub mod paths;
 pub mod program;
+mod script_parent;
+pub(crate) mod script_stage;
 
 pub use artifactize_foundation::platform::{
     executable::{
@@ -238,4 +240,54 @@ pub fn program_path(command: &str) -> std::io::Result<std::path::PathBuf> {
         return Ok(command.into());
     }
     files::path_from_text(command)
+}
+
+#[cfg(windows)]
+pub(crate) async fn spawn_windowless_verified(
+    command: tokio::process::Command,
+) -> io::Result<Child> {
+    use artifactize_foundation::platform::process;
+    use std::process::Stdio;
+
+    // `Launch` has already pinned the exact native application and directory. The Windows
+    // supervisor's handoff entry takes a resolved command so it can apply CREATE_NO_WINDOW
+    // when it also sets CREATE_SUSPENDED. Do not perform another PATH lookup.
+    let prepared = command.as_std();
+    let mut windowless =
+        process::resolved_command(Path::new(prepared.get_program()), prepared.get_args())?;
+    windowless.env_clear();
+    for (key, value) in prepared
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+    {
+        windowless.env(key, value);
+    }
+    windowless
+        .current_dir(
+            prepared
+                .get_current_dir()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    process::spawn_windowless(windowless).await
+}
+
+#[cfg(unix)]
+pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;
+
+/// Keep absolute interpreter paths in a trusted namespace, even when a caller redirected
+/// its temp directory somewhere other OS users can rename entries.
+pub(crate) fn script_directory(workspace: &Path) -> io::Result<PrivateTempDir> {
+    const PREFIX: &str = "artifactize-acp-script-";
+    let allocate = |parent: PathBuf| {
+        let parent = canonicalize(&parent)?;
+        script_parent::verify(&parent)?;
+        crate::workspace::isolated_probe_in(PREFIX, &parent, Some(workspace))
+            .map_err(io::Error::other)
+    };
+    allocate(temporary_directory())
+        .or_else(|error| std::env::home_dir().map_or(Err(error), allocate))
 }

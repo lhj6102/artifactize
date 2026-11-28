@@ -2,7 +2,7 @@
 use crate::{
     AgentId, ConfigChoice, ConfigOption, Inventory, PinnedState, Problem, State,
     catalog::{self, AgentSpec},
-    launcher::Launcher,
+    launcher::{Arguments, Launcher},
     platform,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
@@ -24,6 +24,7 @@ pub use crate::wire::{
 };
 
 /// Pre-checked ACP launch context verified BEFORE a Chat turn is accepted into JSONL.
+#[derive(Clone)]
 pub struct VerifiedAcpLaunch {
     state: PathBuf,
     pinned: Option<PinnedState>,
@@ -34,6 +35,12 @@ pub struct VerifiedAcpLaunch {
 }
 
 impl VerifiedAcpLaunch {
+    fn state(&self) -> State<'_> {
+        self.pinned
+            .as_ref()
+            .map_or(State::Path(Some(&self.state)), State::Pinned)
+    }
+
     /// Rebuild the native or script launch plan without following a substituted working directory.
     /// A fresh launch carries the staged code and both verified handles to native admission.
     fn open_and_reverify_before_exec(
@@ -49,8 +56,17 @@ impl VerifiedAcpLaunch {
             ))
         })?;
         let identity = repository::identify(worktree);
-        let launcher =
-            launch_plan(&self.spec, worktree, &identity, env, stage).map_err(Problem::Failed)?;
+        let active_spec = catalog::resolve_spec_in(&self.spec.id, self.state(), Some(worktree))
+            .map_err(Problem::Failed)?;
+        let launcher = Launcher::plan(
+            &active_spec,
+            Arguments::Launch(&active_spec.args),
+            worktree,
+            Some(worktree),
+            env,
+            stage,
+        )
+        .map_err(Problem::Failed)?;
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -66,12 +82,8 @@ impl VerifiedAcpLaunch {
                 ),
             })));
         }
-        let state = self
-            .pinned
-            .as_ref()
-            .map_or(State::Path(Some(&self.state)), State::Pinned);
         match trust::check_trust_in(
-            state,
+            self.state(),
             Some(worktree),
             &self.spec.id,
             &self.spec.name,
@@ -81,6 +93,15 @@ impl VerifiedAcpLaunch {
         .map_err(Problem::Failed)?
         {
             Ok(()) if *current == self.fingerprint => {
+                if current.runtime_fingerprint(
+                    catalog::auth_generation(),
+                    &active_spec.environment_digest(),
+                ) != self.runtime_fingerprint
+                {
+                    return Err(Problem::Failed(
+                        "ACP configuration or sign-in changed. Prepare a new agent launch.".into(),
+                    ));
+                }
                 // Confirm the path still resolves to the exact directory handle opened before
                 // computing `TrustScope`, so `fchdir(verified_cwd)` enters the exact verified dir.
                 if !platform::same_directory(&verified_cwd, worktree).unwrap_or(false) {
@@ -133,9 +154,16 @@ pub fn verify_launch_in(
     let spec = catalog::resolve_spec_in(agent_id, state, Some(worktree))?;
     let environment = spec.build_env(true);
     let redactor = Inventory::default().stream_with(spec.known_secrets());
-    let fingerprint = launch_plan(&spec, worktree, &identity, &environment, false)
-        .map_err(|message| redactor.redact_all(&message))?
-        .fingerprint;
+    let fingerprint = Launcher::plan(
+        &spec,
+        Arguments::Launch(&spec.args),
+        worktree,
+        Some(worktree),
+        &environment,
+        false,
+    )
+    .map_err(|message| redactor.redact_all(&message))?
+    .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
     match trust::check_trust_in(
         state,
@@ -167,32 +195,6 @@ pub fn verify_launch_in(
         }
         Err(requirement) => Ok(Err(requirement)),
     }
-}
-
-fn launch_plan(
-    spec: &AgentSpec,
-    worktree: &Path,
-    identity: &repository::Identity,
-    env: &std::collections::BTreeMap<OsString, OsString>,
-    stage: bool,
-) -> Result<Launcher, String> {
-    let (declared, resolved) = trust::executable_paths(
-        &spec.program,
-        Some(worktree),
-        spec.reject_worktree_executable,
-    )?;
-    let excluded = spec
-        .reject_worktree_executable
-        .then(|| identity.worktree_path.as_deref().unwrap_or(worktree));
-    // The loader is the only place the authored command and detected interpreter are combined.
-    Launcher::open(
-        (declared, resolved),
-        &spec.args,
-        worktree,
-        excluded,
-        env,
-        stage,
-    )
 }
 
 impl VerifiedAcpLaunch {
@@ -237,6 +239,7 @@ impl VerifiedAcpLaunch {
             && process.scope == self.scope
             && process.runtime_fingerprint == self.runtime_fingerprint
             && process.workspace == workspace
+            && process.authority.verify_script().is_ok()
             && process.image.matches(process.owner, &mut process.child))
     }
 
@@ -271,6 +274,8 @@ impl VerifiedAcpLaunch {
             })?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
+        let stage = launcher.stage.map(Arc::new);
+        let script = stage.as_deref();
         let launch = Launch {
             path: &launcher.path,
             file: launcher.image,
@@ -288,6 +293,25 @@ impl VerifiedAcpLaunch {
                 let gate = gate.identify().await?;
                 let owner = process::child_identity(gate.pid())?;
                 let registration = register(owner)?;
+                if let Some(script) = script {
+                    script.verify()?;
+                }
+                if trust::check_trust_in(
+                    self.state(),
+                    Some(worktree),
+                    &spec.id,
+                    &spec.name,
+                    &self.scope,
+                    &self.fingerprint,
+                )
+                .map_err(std::io::Error::other)?
+                .is_err()
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "ACP Workspace Trust changed before admission",
+                    ));
+                }
                 gate.admit()?;
                 let mut child = spawning.await.map_err(std::io::Error::other)??;
                 if !image.matches(owner, &mut child) {
@@ -320,7 +344,14 @@ impl VerifiedAcpLaunch {
         let image = Arc::new(image);
         let mut connection =
             Connection::with_redactor(&spec.name, &spec.install_hint, stdout, stdin, redactor);
-        connection.bind_image(owner, image.clone());
+        let authority = Arc::new(PromptAuthority {
+            launch: self.clone(),
+            worktree: worktree.to_owned(),
+            workspace,
+            environment,
+            stage,
+        });
+        connection.bind_process(owner, image.clone(), authority.clone());
         Ok((
             connection,
             AgentProcess {
@@ -333,10 +364,43 @@ impl VerifiedAcpLaunch {
                 image,
                 owner,
                 _lease: lease,
-                _script: launcher.stage,
+                authority,
                 _registration: Box::new(registration),
             },
         ))
+    }
+}
+
+/// Authority bound to the actual child, not provided by a caller that might skip the
+/// current consent check when it already owns a connected session.
+pub(crate) struct PromptAuthority {
+    launch: VerifiedAcpLaunch,
+    worktree: PathBuf,
+    workspace: platform::FileIdentity,
+    environment: std::collections::BTreeMap<OsString, OsString>,
+    stage: Option<Arc<platform::script_stage::Stage>>,
+}
+
+impl PromptAuthority {
+    fn verify_script(&self) -> std::io::Result<()> {
+        self.stage.as_ref().map_or(Ok(()), |stage| stage.verify())
+    }
+
+    pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
+        let (_, directory) = self
+            .launch
+            .open_and_reverify_before_exec(&self.worktree, &self.environment, false)
+            .map_err(|problem| match problem {
+                Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
+                other => other,
+            })?;
+        if platform::file_identity(&directory).ok() != Some(self.workspace) {
+            return Err(Problem::Failed(
+                "ACP worktree no longer matches its admitted process.".into(),
+            ));
+        }
+        self.verify_script()
+            .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))
     }
 }
 
@@ -352,7 +416,7 @@ pub struct AgentProcess {
     owner: process::ChildIdentity,
     _lease: artifactize_foundation::platform::executable::Lease,
     _registration: Box<dyn Send>,
-    _script: Option<platform::PrivateTempDir>,
+    authority: Arc<PromptAuthority>,
 }
 
 impl AgentProcess {

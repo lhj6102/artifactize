@@ -6,26 +6,11 @@ use std::{
     process::Command,
 };
 
-fn observe(operation: &str, detail: Value) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(path) = std::env::var_os("OBSERVATIONS") {
-        let mut file = std::fs::File::options()
-            .append(true)
-            .create(true)
-            .open(path)?;
-        writeln!(
-            file,
-            "{}",
-            json!({
-                "cwd": std::env::current_dir()?,
-                "operation": operation,
-                "detail": detail,
-            })
-        )?;
-    }
-    Ok(())
-}
+mod observe;
+use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    observe("entry", json!("chosen fixture"))?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|argument| argument == "--native-tool") {
         println!("{}", std::env::current_dir()?.display());
@@ -62,7 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
             }
             "session/new" => {
-                observe("models", json!(request["params"]["cwd"]))?;
+                let declared = PathBuf::from(request["params"]["cwd"].as_str().unwrap());
+                let location = std::fs::canonicalize(&declared).unwrap_or(declared);
+                observe("models", json!(location))?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
             }
             "session/prompt" => {
@@ -99,6 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     json!({
                         "args": args,
                         "configured": std::env::var("LAUNCH_CONFIG").ok(),
+                        "secretOrigin": match secret.as_str() {
+                            "explicit-contract-secret-880fd" => "user state",
+                            "decoy-contract-secret-00469" => "repository",
+                            _ => "unset or unknown",
+                        },
                         "nativeToolCwd": native_tool,
                         "absolutePath": std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).all(|entry| entry.is_absolute())),
                     }),
