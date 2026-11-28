@@ -58,7 +58,7 @@ async fn a_cleaned_group_no_longer_owns_a_signal_target() {
 #[tokio::test]
 async fn disconnect_before_identity_publication_cancels_and_reaps_native_child() {
     let mut command = fixture_exit();
-    let mut checkpoint = BeforeIdentity::hold(&mut command);
+    let mut checkpoint = BeforeIdentity::hold(&mut command.command);
     let (gate, spawning) = spawn_gated(command).unwrap();
     let pid = checkpoint.pid().await;
     // The native child exists, but it cannot publish its PID to the gate until
@@ -80,7 +80,7 @@ async fn disconnect_before_identity_publication_cancels_and_reaps_native_child()
 #[tokio::test]
 async fn native_death_before_identity_publication_closes_pid_observation_and_reaps() {
     let mut command = fixture_exit();
-    let mut checkpoint = BeforeIdentity::hold(&mut command);
+    let mut checkpoint = BeforeIdentity::hold(&mut command.command);
     let (gate, spawning) = spawn_gated(command).unwrap();
     let pid = checkpoint.pid().await;
     kill_owned(pid);
@@ -173,13 +173,16 @@ impl BeforeIdentity {
 #[test]
 fn exit_successfully() {}
 
-fn fixture_exit() -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
+fn fixture_exit() -> ResolvedCommand {
+    let mut command = super::super::resolved_command(
+        &std::env::current_exe().unwrap(),
+        [
             "--exact",
             "platform::process::unix::tests::exit_successfully",
-        ])
+        ],
+    )
+    .unwrap();
+    command
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -210,7 +213,7 @@ fn wait_for_zombie(pid: u32) {
 
 #[tokio::test]
 async fn changing_the_selected_image_while_admission_waits_prevents_exec() {
-    use crate::platform::process::{resolve_with, spawn_resolved_gated};
+    use crate::platform::process::resolve_with;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let fixture = tempfile::tempdir().unwrap();
@@ -225,7 +228,7 @@ async fn changing_the_selected_image_while_admission_waits_prevents_exec() {
         .current_dir(fixture.path())
         .env_clear()
         .stdin(Stdio::null());
-    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let (gate, spawning) = spawn_gated(command).unwrap();
     let gate = gate.identify().await.unwrap();
     fs::write(&path, b"#!/bin/sh\nprintf replaced > marker\n").unwrap();
     gate.admit().unwrap();
@@ -285,7 +288,11 @@ async fn native_env_script_keeps_its_path_arguments_cwd_and_environment() {
         .env_clear()
         .env("PATH", search)
         .env("FIXTURE_VALUE", "literal environment");
-    let mut child = spawn_now(command).await.unwrap();
+    let (gate, spawning) = spawn_gated(command).unwrap();
+    let gate = gate.identify().await.unwrap();
+    assert!(!cwd.join("receipt").exists());
+    gate.admit().unwrap();
+    let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait().await.unwrap().success());
     child.cleanup().await.unwrap();
     assert_eq!(
@@ -341,7 +348,7 @@ async fn native_scripts_refuse_unprotected_interpreters_at_selection_and_after_t
             .current_dir(fixture.path())
             .env_clear()
             .env("PATH", &search);
-        let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+        let (gate, spawning) = spawn_gated(command).unwrap();
         let gate = gate.identify().await.unwrap();
         protect(SHARED);
         gate.admit().unwrap();
@@ -371,13 +378,67 @@ async fn native_nested_shebang_checks_the_last_interpreters_identity() {
     script_at(&script, &format!("#!{}\n", interpreter.display()));
     let program = resolve_with(&script, fixture.path(), |_| None).unwrap();
     let command = program.command(std::iter::empty::<&str>()).unwrap();
-    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let (gate, spawning) = spawn_gated(command).unwrap();
     let gate = gate.identify().await.unwrap();
     fs::rename(&final_shell, fixture.path().join("formerly-selected")).unwrap();
     fs::copy("/bin/sh", &final_shell).unwrap();
     gate.admit().unwrap();
     assert_eq!(
         spawning.await.unwrap().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+// The Linux kernel opens the original PT_INTERP spelling, not our canonical path.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_elf_rechecks_the_loaders_alias_directory_after_admission() {
+    use crate::platform::executable::unix::interpreter::elf;
+    use crate::platform::process::resolved_command;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let current = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let Some(loader) = elf::loader(&current).unwrap() else {
+        // A statically linked test executable has no native loader to exercise.
+        return;
+    };
+    let dir = fixture.path().join("aliases");
+    fs::create_dir(&dir).unwrap();
+    let alias = dir.join("fixture-loader");
+    std::os::unix::fs::symlink(&loader.path, &alias).unwrap();
+    let image = fixture.path().join("program");
+    let mut executable = fs::File::create(&image).unwrap();
+    io::copy(
+        &mut loader.bound_image(&current, &alias).unwrap(),
+        &mut executable,
+    )
+    .unwrap();
+    drop(executable);
+    const OWNER_ONLY: u32 = 0o700;
+    const SHARED: u32 = 0o777;
+    fs::set_permissions(&image, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(OWNER_ONLY)).unwrap();
+    let resolve = || {
+        resolved_command(
+            &image,
+            [
+                "--exact",
+                "platform::process::unix::tests::exit_successfully",
+            ],
+        )
+    };
+
+    let (gate, spawning) = spawn_gated(resolve().unwrap()).unwrap();
+    let gate = gate.identify().await.unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(SHARED)).unwrap();
+    gate.admit().unwrap();
+    assert_eq!(
+        spawning.await.unwrap().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        resolve().err().unwrap().kind(),
         io::ErrorKind::PermissionDenied
     );
 }

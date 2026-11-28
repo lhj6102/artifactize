@@ -2,7 +2,6 @@
 use std::{
     fs::File,
     io::{self, Seek, SeekFrom},
-    os::fd::RawFd,
     path::PathBuf,
 };
 
@@ -17,8 +16,7 @@ pub(super) struct Image {
 }
 
 pub(super) struct Images {
-    #[cfg(target_os = "linux")]
-    scripts: Vec<File>,
+    scripts: Vec<Image>,
     #[cfg(not(target_os = "linux"))]
     directory: crate::platform::private::PrivateTempDir,
     #[cfg(not(target_os = "linux"))]
@@ -38,6 +36,7 @@ impl Images {
         let directory =
             super::private_tempdir_in("artifactize-verified-", &super::staging_parent()?)?;
         Ok(Self {
+            scripts: Vec::new(),
             directory,
             count: 0,
         })
@@ -83,29 +82,15 @@ impl Images {
         })
     }
 
-    pub fn retain_script(&mut self, file: File) {
-        #[cfg(target_os = "linux")]
-        self.scripts.push(file);
-        #[cfg(not(target_os = "linux"))]
-        drop(file); // The protected directory lease already owns its script paths.
+    pub fn retain_script(&mut self, script: Image) {
+        self.scripts.push(script);
     }
 
-    pub fn script_fds(&self) -> Vec<RawFd> {
-        #[cfg(target_os = "linux")]
-        return self
-            .scripts
-            .iter()
-            .map(std::os::fd::AsRawFd::as_raw_fd)
-            .collect();
-        #[cfg(not(target_os = "linux"))]
-        Vec::new()
-    }
-
-    pub fn finish(self) -> (Lease, Vec<File>) {
+    pub fn finish(self) -> (Lease, Vec<Image>) {
         #[cfg(target_os = "linux")]
         return (Lease::default(), self.scripts);
         #[cfg(not(target_os = "linux"))]
-        (Lease::staged(self.directory), Vec::new())
+        (Lease::staged(self.directory), self.scripts)
     }
 }
 
@@ -142,41 +127,42 @@ fn check_proc_path(file: &File, path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) struct StagedPath {
+pub(super) struct ImagePath {
     path: std::ffi::CString,
-    fd: RawFd,
+    expected: rustix::fs::Stat,
 }
 
-#[cfg(target_os = "macos")]
-impl StagedPath {
+impl ImagePath {
     pub fn new(image: &Image) -> io::Result<Self> {
-        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        use std::os::unix::ffi::OsStrExt;
         Ok(Self {
             path: std::ffi::CString::new(image.path.as_os_str().as_bytes())?,
-            fd: image.file.as_raw_fd(),
+            expected: rustix::fs::fstat(&image.file)?,
         })
     }
 
-    /// Recheck the expected inode in the child; trusted staging ancestors and
-    /// owner-only access protect the name from replacement by other OS users.
+    /// Recheck the exact name in the child after admission, using only native syscalls.
+    /// The verified file is a sealed descriptor on Linux and a private pathname on macOS.
     pub fn check(&self) -> io::Result<()> {
-        use std::mem::MaybeUninit;
-        let mut expected = MaybeUninit::<libc::stat>::uninit();
-        let mut actual = MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: the path is a live C string, the fd is held by Prepared and
-        // each output buffer is read only after its call initializes it.
-        let (expected, actual) = unsafe {
-            if libc::fstat(self.fd, expected.as_mut_ptr()) != 0
-                || libc::lstat(self.path.as_ptr(), actual.as_mut_ptr()) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            (expected.assume_init(), actual.assume_init())
-        };
-        if expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        use rustix::fs::{AtFlags, CWD, statat};
+
+        #[cfg(target_os = "linux")]
+        let flags = AtFlags::empty(); // Resolve the native descriptor link.
+        #[cfg(target_os = "macos")]
+        let flags = AtFlags::SYMLINK_NOFOLLOW;
+        let expected = &self.expected;
+        let actual = statat(CWD, self.path.as_c_str(), flags)?;
+        if expected.st_dev == actual.st_dev
+            && expected.st_ino == actual.st_ino
+            && expected.st_size == actual.st_size
+            && expected.st_mtime == actual.st_mtime
+            && expected.st_mtime_nsec == actual.st_mtime_nsec
+            && expected.st_ctime == actual.st_ctime
+            && expected.st_ctime_nsec == actual.st_ctime_nsec
+        {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
         }
-        Ok(())
     }
 }

@@ -9,11 +9,11 @@ use std::{
     path::Path,
 };
 
+use super::process::ResolvedCommand;
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
 
 #[cfg(not(target_os = "linux"))]
-use super::private::PrivateTempDir;
+use {super::private::PrivateTempDir, std::sync::Arc};
 
 #[cfg(unix)]
 pub(super) mod unix;
@@ -93,15 +93,14 @@ pub struct Launch<'a> {
 }
 
 /// Owns the staged image or pinned script paths until the child exits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Lease {
-    _kind: LeaseKind,
+    #[cfg(not(target_os = "linux"))]
+    kind: Option<Arc<LeaseKind>>,
 }
 
-#[derive(Default)]
+#[cfg(not(target_os = "linux"))]
 enum LeaseKind {
-    #[default]
-    None,
     #[cfg(not(target_os = "linux"))]
     Staged {
         #[cfg(windows)]
@@ -116,40 +115,40 @@ impl Lease {
     #[cfg(not(target_os = "linux"))]
     fn staged(directory: PrivateTempDir, #[cfg(windows)] guards: Vec<File>) -> Self {
         Self {
-            _kind: LeaseKind::Staged {
+            kind: Some(Arc::new(LeaseKind::Staged {
                 #[cfg(windows)]
                 _guards: guards,
                 _directory: directory,
-            },
+            })),
         }
     }
 
     #[cfg(windows)]
     fn pinned(files: Vec<File>) -> Self {
         Self {
-            _kind: LeaseKind::Pinned { _files: files },
+            kind: Some(Arc::new(LeaseKind::Pinned { _files: files })),
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn has_resources(&self) -> bool {
-        !matches!(self._kind, LeaseKind::None)
+        self.kind.is_some()
     }
 }
 
 struct Prepared {
-    command: Command,
+    command: ResolvedCommand,
     lease: Lease,
-    until_spawn: Vec<File>,
-    #[cfg(windows)]
-    image: Option<os::ImageView>,
 }
 
 impl Launch<'_> {
     /// Spawn the verified image through the caller's native process supervisor. The supervisor
     /// must spawn the supplied command (not resolve a new one) before returning. Keep the
     /// returned lease until the child exits, including when it is a script.
-    pub async fn spawn_with<C, F>(self, spawn: impl FnOnce(Command) -> F) -> io::Result<(C, Lease)>
+    pub async fn spawn_with<C, F>(
+        self,
+        spawn: impl FnOnce(ResolvedCommand) -> F,
+    ) -> io::Result<(C, Lease)>
     where
         F: Future<Output = io::Result<C>>,
     {
@@ -160,18 +159,8 @@ impl Launch<'_> {
             ));
         }
         let digest = parse_digest(self.sha256)?;
-        let Prepared {
-            command,
-            lease,
-            until_spawn,
-            #[cfg(windows)]
-            image,
-        } = os::prepare(self, digest)?;
-        let child = spawn(command).await;
-        drop(until_spawn);
-        #[cfg(windows)]
-        drop(image);
-        Ok((child?, lease))
+        let Prepared { command, lease } = os::prepare(self, digest)?;
+        Ok((spawn(command).await?, lease))
     }
 }
 

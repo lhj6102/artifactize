@@ -64,7 +64,7 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
 
 #[tokio::test]
 async fn native_spawn_refuses_an_ancestor_that_gained_an_acl_grant_while_held() {
-    use crate::platform::process::{resolved_command, spawn_resolved_gated};
+    use crate::platform::process::{resolved_command, spawn_gated};
     use std::fs;
 
     let root = tempfile::tempdir().unwrap();
@@ -75,7 +75,7 @@ async fn native_spawn_refuses_an_ancestor_that_gained_an_acl_grant_while_held() 
     const OWNER_EXECUTABLE: u32 = 0o700;
     fs::set_permissions(&path, fs::Permissions::from_mode(OWNER_EXECUTABLE)).unwrap();
     let command = resolved_command(&path, std::iter::empty::<&str>()).unwrap();
-    let (gate, spawning) = spawn_resolved_gated(command).unwrap();
+    let (gate, spawning) = spawn_gated(command).unwrap();
     let gate = gate.identify().await.unwrap();
     apply_acl(
         &File::open(dir).unwrap(),

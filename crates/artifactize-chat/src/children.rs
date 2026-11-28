@@ -83,9 +83,11 @@ pub(crate) async fn spawn_plugin(
     args: &[String],
     environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> io::Result<ChildLease> {
-    let mut command = tokio::process::Command::new(path);
+    let program = process::resolve_with(path, workspace, |name| {
+        environment.get(std::ffi::OsStr::new(name)).cloned()
+    })?;
+    let mut command = program.command(args)?;
     command
-        .args(args)
         .current_dir(workspace)
         .env_clear()
         .envs(environment)
@@ -102,7 +104,7 @@ pub(crate) async fn spawn_plugin(
 
 async fn admit(
     owner: &Owner,
-    command: tokio::process::Command,
+    command: process::ResolvedCommand,
 ) -> io::Result<(Child, Registration)> {
     let (gate, spawning) = process::spawn_gated(command)?;
     let gate = gate.identify().await?;

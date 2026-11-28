@@ -52,7 +52,7 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
             args: &[receipts.clone().into_os_string()],
             environment: &environment,
         }
-        .spawn_with(async |mut command| command.spawn())
+        .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
         let pid = child.id().unwrap();

@@ -33,7 +33,7 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
         command
     };
 
-    let (gate, spawning) = spawn_resolved_gated(command()).unwrap();
+    let (gate, spawning) = spawn_gated(command()).unwrap();
     let gate = gate.identify().await.unwrap();
     let pid = gate.pid();
     assert!(process_start_time(pid).is_ok());
@@ -46,7 +46,7 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
     );
     assert!(!marker.exists());
 
-    let (gate, spawning) = spawn_resolved_gated(command()).unwrap();
+    let (gate, spawning) = spawn_gated(command()).unwrap();
     gate.identify().await.unwrap().admit().unwrap();
     assert!(
         spawning
@@ -89,10 +89,14 @@ fn descendant_address() -> std::net::SocketAddr {
 #[ignore = "launched only by the descendant cleanup fixture"]
 #[tokio::test]
 async fn descendant_leader() {
-    let mut command = descendant_command(DESCENDANT_LEAF, descendant_address());
+    let command = descendant_command(DESCENDANT_LEAF, descendant_address());
     // Unix job control can put the leaf in a subordinate group of the same session.
     #[cfg(unix)]
-    command.process_group(0);
+    let command = {
+        let mut command = command;
+        command.command.process_group(0);
+        command
+    };
     let child = command.spawn().unwrap();
     // Intentionally orphan the child to exercise cleanup after the leader exits.
     drop(child);
@@ -153,7 +157,7 @@ async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
 async fn descendant_breakaway_is_denied() {
     use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
     let mut command = descendant_command(DESCENDANT_LEAF, descendant_address());
-    command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+    command.command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
     match command.spawn() {
         Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
         Ok(mut child) => {
@@ -209,7 +213,7 @@ async fn an_ordinary_batch_launch_rejects_a_unc_working_directory() {
 // Windows opening without write/delete sharing can prevent even this user's changes.
 #[cfg(windows)]
 #[tokio::test]
-async fn a_selected_program_cannot_be_changed_or_renamed_until_spawn() {
+async fn a_selected_program_cannot_be_changed_or_renamed_before_admission() {
     use std::fs;
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path().join("fixture.exe");
@@ -228,7 +232,13 @@ async fn a_selected_program_cannot_be_changed_or_renamed_until_spawn() {
         .current_dir(fixture.path())
         .env_clear()
         .stdin(Stdio::null());
-    let mut child = spawn_now(command).await.unwrap();
+    let (gate, spawning) = spawn_gated(command).unwrap();
+    let gate = gate.identify().await.unwrap();
+    assert!(!fixture.path().join("marker").exists());
+    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+    assert!(fs::rename(&path, fixture.path().join("replacement.exe")).is_err());
+    gate.admit().unwrap();
+    let mut child = spawning.await.unwrap().unwrap();
     assert!(child.wait().await.unwrap().success());
     assert!(fixture.path().join("marker").is_file());
 }

@@ -242,7 +242,7 @@ pub fn program_path(command: &str) -> std::io::Result<std::path::PathBuf> {
     files::path_from_text(command)
 }
 
-pub(crate) use artifactize_foundation::platform::process::spawn_prepared_windowless as spawn_windowless_verified;
+pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;
 
 /// Keep absolute interpreter paths in a trusted namespace, even when a caller redirected
 /// its temp directory somewhere other OS users can rename entries.

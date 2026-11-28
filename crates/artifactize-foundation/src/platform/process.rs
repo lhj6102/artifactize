@@ -3,18 +3,85 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     path::Path,
+    process::Stdio,
     time::Duration,
 };
-use tokio::time::sleep;
+use tokio::{process::Command, time::sleep};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
+use unix as native;
+#[cfg(unix)]
 pub use unix::*;
 #[cfg(windows)]
+use windows as native;
+#[cfg(windows)]
 pub use windows::*;
+
+/// A native command bound to its admitted executable and any interpreters.
+/// Configure the launch without exposing a mutable command that could replace the image.
+pub struct ResolvedCommand {
+    command: Command,
+    binding: self::native::Binding,
+}
+
+impl ResolvedCommand {
+    pub fn as_std(&self) -> &std::process::Command {
+        self.command.as_std()
+    }
+
+    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.command.current_dir(dir);
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.command.env_clear();
+        self
+    }
+
+    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
+        self.command.env(key, value);
+        self
+    }
+
+    pub fn envs<K, V>(&mut self, vars: impl IntoIterator<Item = (K, V)>) -> &mut Self
+    where
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.command.envs(vars);
+        self
+    }
+
+    pub fn stdin(&mut self, config: impl Into<Stdio>) -> &mut Self {
+        self.command.stdin(config);
+        self
+    }
+
+    pub fn stdout(&mut self, config: impl Into<Stdio>) -> &mut Self {
+        self.command.stdout(config);
+        self
+    }
+
+    pub fn stderr(&mut self, config: impl Into<Stdio>) -> &mut Self {
+        self.command.stderr(config);
+        self
+    }
+
+    pub fn kill_on_drop(&mut self, enabled: bool) -> &mut Self {
+        self.command.kill_on_drop(enabled);
+        self
+    }
+
+    pub fn hide_console_window(&mut self) -> &mut Self {
+        hide_console_window(self.command.as_std_mut());
+        self
+    }
+}
 
 /// Select and bind the executable and any script interpreters using the child's lookup
 /// environment. A writable or replaceable first match is an error, not permission

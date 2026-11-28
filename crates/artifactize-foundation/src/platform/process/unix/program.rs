@@ -4,16 +4,18 @@ use std::{
     ffi::{CString, OsStr, OsString},
     fs::File,
     io,
-    ops::{Deref, DerefMut},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
-use rustix::fs::{Access, AtFlags, CWD, FileType, Stat, accessat, fstat, lstat};
+use rustix::fs::{Access, AtFlags, CWD, FileType, Stat, accessat, fstat, lstat, stat};
 
-use crate::platform::executable::unix::interpreter::{launch_source, protected_mode, shebang};
+use crate::platform::executable::unix::interpreter::{
+    self, launch_source, protected_mode, shebang,
+};
 use tokio::process::Command;
+
+use super::ResolvedCommand;
 
 /// Selected native images, with open inodes and a resolved interpreter chain.
 pub struct Program {
@@ -85,7 +87,16 @@ impl Program {
             argv0 = name;
             images.push(image);
         }
-        let check = Check(images);
+        let native = &images.last().expect("the native image is held").file;
+        #[cfg(target_os = "linux")]
+        let loader = interpreter::elf::loader(native)?
+            .map(|loader| Loader::open(&loader.path))
+            .transpose()?;
+        #[cfg(target_os = "macos")]
+        let loader = interpreter::macho::loader_path(native)?
+            .map(Loader::open)
+            .transpose()?;
+        let check = Check { images, loader };
         check.verify()?;
         Ok(Self {
             path: path.to_owned(),
@@ -119,20 +130,24 @@ impl Program {
         let mut command = Command::new(self.executable);
         // Multicall binaries (including toolchain shims) select a mode from argv[0].
         command.arg0(self.argv0).args(self.arguments).args(args);
-        let check = Arc::new(self.check);
-        let immediate = check.clone();
-        // SAFETY: the child check uses native stat/ACL syscalls, preallocated paths,
-        // stack data and integer comparisons. The open files pin each inode.
-        unsafe { command.pre_exec(move || immediate.verify()) };
-        Ok(ResolvedCommand { command, check })
+        Ok(ResolvedCommand::native(command, move || {
+            self.check.verify()
+        }))
     }
 }
 
-pub(super) struct Check(Vec<Image>);
+struct Check {
+    images: Vec<Image>,
+    loader: Option<Loader>,
+}
 
 impl Check {
-    pub(super) fn verify(&self) -> io::Result<()> {
-        self.0.iter().try_for_each(Image::verify)
+    fn verify(&self) -> io::Result<()> {
+        self.images.iter().try_for_each(Image::verify)?;
+        if let Some(loader) = &self.loader {
+            loader.verify()?;
+        }
+        Ok(())
     }
 }
 
@@ -146,35 +161,31 @@ struct Image {
 impl Image {
     fn open(path: &Path) -> io::Result<(PathBuf, Self)> {
         let (canonical, file) = launch_source(path)?;
+        let image = Self::pinned(&canonical, file)?;
+        Ok((canonical, image))
+    }
+
+    fn pinned(canonical: &Path, file: File) -> io::Result<Self> {
         let stat = fstat(&file)?;
-        let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes());
         let mut parents = canonical
             .ancestors()
             .skip(1)
-            .map(c_path)
+            .map(native_path)
             .collect::<Result<Vec<_>, _>>()?;
         parents.reverse();
-        Ok((
-            canonical.clone(),
-            Self {
-                path: c_path(&canonical)?,
-                parents,
-                file,
-                stat,
-            },
-        ))
+        Ok(Self {
+            path: native_path(canonical)?,
+            parents,
+            file,
+            stat,
+        })
     }
 
     fn verify(&self) -> io::Result<()> {
         // A protected name must stay protected, including across an admission wait.
         // Walk from the root, rejecting any replaced directory that is not protected.
         for parent in &self.parents {
-            let stat = lstat(parent.as_c_str())?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-                || !protected(parent, &stat, true)?
-            {
-                return Err(io::Error::from_raw_os_error(libc::EACCES));
-            }
+            verify_directory(parent)?;
         }
         let actual = lstat(self.path.as_c_str())?;
         let expected = &self.stat;
@@ -199,6 +210,84 @@ impl Image {
     }
 }
 
+struct Loader {
+    path: CString,
+    image: Image,
+    components: Vec<LoaderComponent>,
+}
+
+enum LoaderComponent {
+    Directory(CString),
+    Link(CString, Stat),
+}
+
+impl Loader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut components = Vec::new();
+        let (canonical, file) = interpreter::launch_loader(path, |path, link| {
+            let path = native_path(path)?;
+            components.push(if link {
+                let stat = lstat(path.as_c_str())?;
+                LoaderComponent::Link(path, stat)
+            } else {
+                LoaderComponent::Directory(path)
+            });
+            Ok(())
+        })?;
+        // A Linux loader is loaded as a native ELF image, not another dispatch.
+        #[cfg(target_os = "linux")]
+        if interpreter::elf::loader(&file)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported nested ELF loader",
+            ));
+        }
+        Ok(Self {
+            path: native_path(path)?,
+            image: Image::pinned(&canonical, file)?,
+            components,
+        })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.image.verify()?;
+        for component in &self.components {
+            match component {
+                LoaderComponent::Directory(path) => verify_directory(path)?,
+                LoaderComponent::Link(path, expected) => {
+                    let actual = lstat(path.as_c_str())?;
+                    if FileType::from_raw_mode(actual.st_mode) != FileType::Symlink
+                        || actual.st_dev != expected.st_dev
+                        || actual.st_ino != expected.st_ino
+                        || actual.st_uid != expected.st_uid
+                    {
+                        return Err(io::Error::from_raw_os_error(libc::EACCES));
+                    }
+                }
+            }
+        }
+        let actual = stat(self.path.as_c_str())?;
+        if actual.st_dev != self.image.stat.st_dev || actual.st_ino != self.image.stat.st_ino {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        Ok(())
+    }
+}
+
+fn native_path(path: &Path) -> io::Result<CString> {
+    Ok(CString::new(path.as_os_str().as_bytes())?)
+}
+
+fn verify_directory(path: &std::ffi::CStr) -> io::Result<()> {
+    let stat = lstat(path)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || !protected(path, &stat, true)?
+    {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    Ok(())
+}
+
 fn protected(
     #[cfg_attr(
         target_os = "linux",
@@ -218,30 +307,4 @@ fn protected(
     return crate::platform::private::macos::path_has_no_grants(path);
     #[cfg(target_os = "linux")]
     Ok(true)
-}
-
-/// A command whose native exec checks the admitted image even if it is spawned directly.
-pub struct ResolvedCommand {
-    command: Command,
-    check: Arc<Check>,
-}
-
-impl ResolvedCommand {
-    pub(super) fn into_parts(self) -> (Command, Arc<Check>) {
-        (self.command, self.check)
-    }
-}
-
-impl Deref for ResolvedCommand {
-    type Target = Command;
-
-    fn deref(&self) -> &Self::Target {
-        &self.command
-    }
-}
-
-impl DerefMut for ResolvedCommand {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.command
-    }
 }

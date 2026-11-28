@@ -1,7 +1,7 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
 use super::super::private::{create_private_file, private_tempdir_in};
-use super::{Launch, Prepared};
+use super::{Launch, Prepared, ResolvedCommand};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -107,7 +107,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
                 .into_iter()
                 .chain([staged.path.clone().into_os_string()]),
         );
-        images.retain_script(staged.file);
+        images.retain_script(staged);
         staged = images.stage(&mut interpreter_file)?;
         original = interpreter;
     }
@@ -127,7 +127,7 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
             images.stage_from(&mut loader.bound_image(&staged.file, &image.path)?)?;
         super::verify_image(&mut rewritten.file, expected)?;
         staged = rewritten;
-        Some(image.file)
+        Some(image)
     } else {
         None
     };
@@ -143,39 +143,41 @@ pub(super) fn prepare(launch: Launch<'_>, digest: super::DigestBytes) -> io::Res
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let script_fds = images.script_fds();
-    #[cfg(target_os = "macos")]
-    let staged_path = image::StagedPath::new(&staged)?;
-    // SAFETY: fchdir, fcntl and Darwin's identity check use only async-signal-safe
-    // syscalls. Prepared owns the cwd and path-addressed image descriptors
-    // until exec succeeds.
-    unsafe {
-        command.pre_exec(move || {
+    let (lease, scripts) = images.finish();
+    #[cfg(target_os = "linux")]
+    let script_fds: Vec<_> = scripts
+        .iter()
+        .map(|script| script.file.as_raw_fd())
+        .collect();
+    let checked = scripts.iter().chain([&staged]);
+    #[cfg(target_os = "linux")]
+    let checked = checked.chain(loader.iter());
+    let paths = checked
+        .map(image::ImagePath::new)
+        .collect::<io::Result<Vec<_>>>()?;
+    let guards = (lease.clone(), directory, staged, scripts, loader);
+    let mut command = Command::from(command);
+    command.kill_on_drop(true);
+    let command = ResolvedCommand::native(command, move || {
+        // Keep these descriptors (including the working directory) and any private
+        // stage live even if a supervisor hands off or cancels the spawn future.
+        let _guards = &guards;
+        paths.iter().try_for_each(image::ImagePath::check)?;
+        // SAFETY: fchdir and fcntl take live descriptors owned by the binding.
+        unsafe {
             if libc::fchdir(cwd_fd) == -1 {
                 return Err(io::Error::last_os_error());
             }
-            #[cfg(target_os = "macos")]
-            staged_path.check()?;
+            #[cfg(target_os = "linux")]
             for &fd in &script_fds {
                 if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
             }
-            Ok(())
-        });
-    }
-    let mut command = Command::from(command);
-    command.kill_on_drop(true);
-    let (lease, scripts) = images.finish();
-    Ok(Prepared {
-        command,
-        lease,
-        until_spawn: vec![directory, staged.file]
-            .into_iter()
-            .chain(scripts)
-            .chain(loader)
-            .collect(),
-    })
+        }
+        Ok(())
+    });
+    Ok(Prepared { command, lease })
 }
 
 #[cfg(not(target_os = "linux"))]

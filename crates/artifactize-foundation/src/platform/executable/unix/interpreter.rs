@@ -15,14 +15,24 @@ pub(in crate::platform) mod shebang;
 const MAX_LINKS: usize = 40;
 
 pub(super) fn trusted(path: &Path) -> io::Result<(PathBuf, File)> {
-    protected(path, Parents::Private)
+    protected(path, Parents::Private, |_, _| Ok(()))
 }
 
 /// A native launch keeps its original image on disk (e.g. programs locating resources
 /// next to themselves). In a sticky directory such as the system temp directory,
 /// other users can add their own names but cannot replace an entry owned by us or root.
 pub(in crate::platform) fn launch_source(path: &Path) -> io::Result<(PathBuf, File)> {
-    protected(path, Parents::Sticky)
+    protected(path, Parents::Sticky, |_, _| Ok(()))
+}
+
+/// Unlike a script interpreter we invoke ourselves, a native loader's name is
+/// opened by the kernel as written in the image. Observe its original lookup
+/// components so callers can recheck them without allocating after fork.
+pub(in crate::platform) fn launch_loader(
+    path: &Path,
+    visit: impl FnMut(&Path, bool) -> io::Result<()>,
+) -> io::Result<(PathBuf, File)> {
+    protected(path, Parents::Sticky, visit)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,7 +41,11 @@ enum Parents {
     Sticky,
 }
 
-fn protected(path: &Path, parents: Parents) -> io::Result<(PathBuf, File)> {
+fn protected(
+    path: &Path,
+    parents: Parents,
+    mut visit: impl FnMut(&Path, bool) -> io::Result<()>,
+) -> io::Result<(PathBuf, File)> {
     if !path.is_absolute() {
         return Err(unprotected());
     }
@@ -63,6 +77,7 @@ fn protected(path: &Path, parents: Parents) -> io::Result<(PathBuf, File)> {
                     if links > MAX_LINKS {
                         return Err(unprotected());
                     }
+                    visit(&next, true)?;
                     for component in components(&fs::read_link(next)?).into_iter().rev() {
                         pending.push_front(component);
                     }
@@ -86,6 +101,7 @@ fn protected(path: &Path, parents: Parents) -> io::Result<(PathBuf, File)> {
                     return Ok((next, file));
                 } else {
                     check_directory(&super::open_verified_directory(&next)?, parents)?;
+                    visit(&next, false)?;
                     prefix = next;
                 }
             }
@@ -190,6 +206,6 @@ fn open_without_magic_links(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) mod elf;
+pub(in crate::platform) mod elf;
 #[cfg(target_os = "macos")]
-pub(super) mod macho;
+pub(in crate::platform) mod macho;

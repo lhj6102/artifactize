@@ -3665,10 +3665,15 @@ pub async fn assert_self_test_success(command: &mut tokio::process::Command) {
 
 // The Windows Base process seam requires a resolved native command.
 #[cfg(windows)]
-fn native_self_test(name: &str) -> artifactize_foundation::platform::process::ResolvedCommand {
+fn native_self_test(
+    name: &str,
+    flags: &[&str],
+) -> artifactize_foundation::platform::process::ResolvedCommand {
     artifactize_foundation::platform::process::resolved_command(
         &std::env::current_exe().unwrap(),
-        ["--exact", name, "--nocapture"],
+        ["--exact", name, "--nocapture"]
+            .into_iter()
+            .chain(flags.iter().copied()),
     )
     .unwrap()
 }
@@ -3679,7 +3684,7 @@ fn native_self_test(name: &str) -> artifactize_foundation::platform::process::Re
 pub fn windows_marker(
     directory: &Path,
 ) -> artifactize_foundation::platform::process::ResolvedCommand {
-    let mut command = native_self_test("platform::windows::process::tests::marker_probe");
+    let mut command = native_self_test("platform::windows::process::tests::marker_probe", &[]);
     command
         .env("ARTIFACTIZE_MARKER_PROBE", "1")
         .current_dir(directory)
@@ -3739,9 +3744,11 @@ pub fn windows_job_without_breakaway() -> std::os::windows::io::OwnedHandle {
 /// An inert child controlled by the parent's stdin; no scheduler/timing assumption.
 #[cfg(windows)]
 pub fn stdin_waiter() -> artifactize_foundation::platform::process::ResolvedCommand {
-    let mut command = native_self_test("platform::windows::process::tests::stdin_waiter_probe");
+    let mut command = native_self_test(
+        "platform::windows::process::tests::stdin_waiter_probe",
+        &["--ignored"],
+    );
     command
-        .arg("--ignored")
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

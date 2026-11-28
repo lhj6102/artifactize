@@ -153,12 +153,7 @@ impl Program {
             ancestors.push(image);
             let mut command = Command::new(canonical);
             command.args(args);
-            return Ok(ResolvedCommand::native(
-                command,
-                Lease::default(),
-                false,
-                ancestors,
-            ));
+            return ResolvedCommand::native(command, Lease::default(), false, ancestors, None);
         }
         let args = args
             .into_iter()
@@ -167,26 +162,28 @@ impl Program {
         if is_batch(&canonical) {
             ancestors.push(image);
             let (command, interpreter_guards) = batch::command(&canonical, &args)?;
-            return Ok(ResolvedCommand::native(
+            return ResolvedCommand::native(
                 command,
                 Lease::pinned(ancestors),
                 true,
                 interpreter_guards,
-            ));
+                None,
+            );
         }
         let (command, stage, staged_guards) = stage_native(image, &args, None)?;
-        Ok(ResolvedCommand::native(
+        ResolvedCommand::native(
             command,
             Lease::staged(stage, staged_guards),
             false,
             Vec::new(),
-        ))
+            None,
+        )
     }
 }
 
 /// Keep a native executable image section live until the loader takes its own reference.
 /// This protects the file contents without changing application-relative DLL lookups.
-pub(super) struct ImageView(MEMORY_MAPPED_VIEW_ADDRESS);
+pub(in crate::platform) struct ImageView(MEMORY_MAPPED_VIEW_ADDRESS);
 
 // SAFETY: a mapped view belongs to the process, not its creating thread. The address is
 // never dereferenced and only this owner calls UnmapViewOfFile on it.
@@ -301,12 +298,14 @@ pub(super) fn prepare(launch: Launch<'_>, digest: DigestBytes) -> io::Result<Pre
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok(Prepared {
+    let command = super::ResolvedCommand::native(
         command,
-        lease,
+        lease.clone(),
+        is_batch(&path),
         until_spawn,
         image,
-    })
+    )?;
+    Ok(Prepared { command, lease })
 }
 
 fn stage_native(

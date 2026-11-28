@@ -18,7 +18,13 @@ const FAT_ENTRY: u64 = 20;
 /// Require the table to fit the smallest kernel image activator page.
 const FAT_TABLE_LIMIT: u64 = 4096;
 
-pub(in super::super) fn loader(file: &File) -> io::Result<Option<File>> {
+pub(in crate::platform::executable::unix) fn loader(file: &File) -> io::Result<Option<File>> {
+    loader_path(file)?
+        .map(|path| super::trusted(path).map(|(_, file)| file))
+        .transpose()
+}
+
+pub(in crate::platform) fn loader_path(file: &File) -> io::Result<Option<&'static Path>> {
     let len = file.metadata()?.len();
     let mut start = [0; FAT_HEADER as usize];
     file.read_exact_at(&mut start, 0)?;
@@ -46,9 +52,7 @@ pub(in super::super) fn loader(file: &File) -> io::Result<Option<File>> {
         }
         _ => return Err(invalid()),
     };
-    needs_dyld
-        .then(|| super::trusted(Path::new(SYSTEM_LOADER)).map(|(_, file)| file))
-        .transpose()
+    Ok(needs_dyld.then(|| Path::new(SYSTEM_LOADER)))
 }
 
 fn slice_loader(file: &File, offset: u64, len: u64) -> io::Result<bool> {

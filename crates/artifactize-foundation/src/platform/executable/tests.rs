@@ -94,7 +94,7 @@ async fn launch_uses_the_verified_bytes_cwd_and_environment() {
     let path = fixture.native_image();
     let (child, _stage) = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
-        .spawn_with(async |mut command| command.spawn())
+        .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
@@ -118,13 +118,25 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     let fixture = Fixture::new();
     fixture.script("sibling.txt", "verified script\r\n");
     let path = fixture.script("verified.cmd", "@type \"%~dp0sibling.txt\"\r\n");
-    let (child, lease) = fixture
+    use tokio::io::AsyncReadExt;
+
+    let (mut child, lease) = fixture
         .launch(&path, &fixture_digest(&path), &[])
-        .spawn_with(async |mut command| command.spawn())
+        .spawn_with(crate::platform::process::spawn_now)
         .await
         .unwrap();
     assert!(std::fs::remove_file(&path).is_err());
-    assert_child(child, "verified script").await;
+    let mut output = String::new();
+    child
+        .stdout()
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .await
+        .unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert!(output.contains("verified script"));
+    drop(child);
     drop(lease);
     std::fs::remove_file(&path).unwrap();
 }
@@ -139,7 +151,7 @@ async fn extensionless_launch_uses_only_the_verified_image() {
     fixture.script("verified.exe", "not the program");
     let (child, _stage) = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
-        .spawn_with(async |mut command| command.spawn())
+        .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
@@ -158,7 +170,7 @@ async fn verified_windows_image_excludes_writers_and_keeps_its_application_direc
 
     let (child, _lease) = fixture
         .launch(&path, &digest, &fixture.args)
-        .spawn_with(async |mut command| {
+        .spawn_with(async |command| {
             let program = Path::new(command.as_std().get_program());
             assert_eq!(canonicalize(program)?, canonicalize(&path)?);
             assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
@@ -177,7 +189,7 @@ async fn editing_the_source_after_staging_cannot_change_the_launched_image() {
     let path = fixture.copy_program("verified");
     let (child, _stage) = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
-        .spawn_with(async |mut staged| {
+        .spawn_with(async |staged| {
             std::fs::write(&path, b"changed bytes").unwrap();
             staged.spawn()
         })
@@ -197,7 +209,7 @@ async fn a_verified_script_passes_its_arguments_to_the_protected_interpreter() {
     );
     let (child, _stage) = fixture
         .launch(&script, &fixture_digest(&script), &["literal value".into()])
-        .spawn_with(async |mut command| command.spawn())
+        .spawn_with(async |command| command.spawn())
         .await
         .unwrap();
     assert_child(child, "script argument: literal value").await;
@@ -229,11 +241,14 @@ async fn launch_rejects_a_changed_staged_path() {
     let path = fixture.test_binary();
     let result = fixture
         .launch(&path, &fixture_digest(&path), &fixture.args)
-        .spawn_with(async |mut command| {
-            let staged = Path::new(command.as_std().get_program());
-            std::fs::remove_file(staged).unwrap();
-            std::fs::copy(&path, staged).unwrap();
-            command.spawn()
+        .spawn_with(async |command| {
+            let staged = command.as_std().get_program().to_owned();
+            let (gate, spawning) = crate::platform::process::spawn_gated(command)?;
+            let gate = gate.identify().await?;
+            std::fs::remove_file(&staged).unwrap();
+            std::fs::copy(&path, &staged).unwrap();
+            gate.admit()?;
+            spawning.await.unwrap()
         })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));

@@ -23,8 +23,8 @@ use windows_sys::Win32::{
 
 pub(crate) use artifactize_foundation::platform::private::user_identity;
 pub(crate) use artifactize_foundation::platform::process::{
-    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached,
-    spawn_resolved_gated as spawn_gated, spawn_run, spawn_watched,
+    Child, hide_console_window, kill_saved_group, kill_saved_session, spawn_detached, spawn_gated,
+    spawn_run, spawn_watched,
 };
 pub(crate) use security::private_pipe;
 

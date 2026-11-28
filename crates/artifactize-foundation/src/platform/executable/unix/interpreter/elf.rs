@@ -25,7 +25,7 @@ const PROGRAM_HEADER: usize = 56;
 /// The kernel rejects zero or oversized tables before opening any loader.
 const MAX_TABLE_BYTES: u64 = 65_536;
 
-pub(in super::super) struct Loader {
+pub(in crate::platform) struct Loader {
     pub path: PathBuf,
     entry: u64,
 }
@@ -86,7 +86,7 @@ impl Read for Segment<'_> {
     }
 }
 
-pub(in super::super) fn loader(file: &File) -> io::Result<Option<Loader>> {
+pub(in crate::platform) fn loader(file: &File) -> io::Result<Option<Loader>> {
     let mut header = [0; ELF_HEADER];
     file.read_exact_at(&mut header, 0)?;
     // Reject competing ABI or binfmt interpretations (including ELF32 compat

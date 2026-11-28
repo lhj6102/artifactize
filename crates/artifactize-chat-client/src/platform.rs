@@ -367,12 +367,13 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
     daemon.env_clear().envs(
         std::env::vars_os().filter(|(_, value)| !inventory.contains(&value.to_string_lossy())),
     );
-    process::hide_console_window(daemon.as_std_mut());
-    let mut child = daemon
+    daemon
+        .hide_console_window()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    let mut child = daemon
         .spawn()
         .map_err(|error| format!("Cannot start OpenSSH: {error}"))?;
     let stdin = child.stdin.take().expect("SSH stdin is piped");
