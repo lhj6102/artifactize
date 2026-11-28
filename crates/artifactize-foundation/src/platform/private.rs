@@ -6,10 +6,12 @@ mod directory;
 pub use directory::{PrivateTempDir, private_named_dir, private_tempdir_in};
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
+mod pinned;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+pub use pinned::{PinnedDir, PinnedFile, open_workspace_file};
 
 #[cfg(unix)]
 pub use unix::*;

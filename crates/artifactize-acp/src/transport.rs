@@ -1,6 +1,6 @@
 //! Typed, trust-checked ACP sessions.
 use crate::{
-    AgentId, ConfigChoice, ConfigOption, Inventory, Problem,
+    AgentId, ConfigChoice, ConfigOption, Inventory, PinnedState, Problem, State,
     catalog::{self, AgentSpec},
     launcher::Launcher,
     platform,
@@ -26,6 +26,7 @@ pub use crate::wire::{
 /// Pre-checked ACP launch context verified BEFORE a Chat turn is accepted into JSONL.
 pub struct VerifiedAcpLaunch {
     state: PathBuf,
+    pinned: Option<PinnedState>,
     scope: TrustScope,
     spec: AgentSpec,
     fingerprint: LauncherFingerprint,
@@ -65,8 +66,12 @@ impl VerifiedAcpLaunch {
                 ),
             })));
         }
-        match trust::check_trust(
-            Some(&self.state),
+        let state = self
+            .pinned
+            .as_ref()
+            .map_or(State::Path(Some(&self.state)), State::Pinned);
+        match trust::check_trust_in(
+            state,
             Some(worktree),
             &self.spec.id,
             &self.spec.name,
@@ -116,16 +121,24 @@ pub fn verify_launch(
     worktree: &Path,
     agent_id: &AgentId,
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
+    verify_launch_in(State::Path(Some(state)), worktree, agent_id)
+}
+
+pub fn verify_launch_in(
+    state: State<'_>,
+    worktree: &Path,
+    agent_id: &AgentId,
+) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
     let identity = repository::identify(worktree);
-    let spec = catalog::resolve_spec(agent_id, Some(state), Some(worktree))?;
+    let spec = catalog::resolve_spec_in(agent_id, state, Some(worktree))?;
     let environment = spec.build_env(true);
     let redactor = Inventory::default().stream_with(spec.known_secrets());
     let fingerprint = launch_plan(&spec, worktree, &identity, &environment, false)
         .map_err(|message| redactor.redact_all(&message))?
         .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
-    match trust::check_trust(
-        Some(state),
+    match trust::check_trust_in(
+        state,
         Some(worktree),
         &spec.id,
         &spec.name,
@@ -138,7 +151,14 @@ pub fn verify_launch(
             let runtime_fingerprint = fingerprint
                 .runtime_fingerprint(catalog::auth_generation(), &spec.environment_digest());
             Ok(Ok(VerifiedAcpLaunch {
-                state: state.to_path_buf(),
+                state: state
+                    .path()
+                    .ok_or("ACP launch requires a state path")?
+                    .to_path_buf(),
+                pinned: match state {
+                    State::Pinned(state) => Some(state.clone()),
+                    State::Path(_) => None,
+                },
                 scope,
                 spec,
                 fingerprint,
@@ -188,6 +208,10 @@ impl VerifiedAcpLaunch {
     pub fn supports_same_child_load(&self) -> bool {
         self.spec.supports_same_child_load
     }
+    pub fn scope(&self) -> &TrustScope {
+        &self.scope
+    }
+
     pub fn fingerprint(&self) -> &LauncherFingerprint {
         &self.fingerprint
     }

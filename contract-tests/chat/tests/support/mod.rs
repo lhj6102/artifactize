@@ -21,11 +21,12 @@ pub const LIMIT: Duration = Duration::from_secs(25);
 const READY_CHECK: Duration = Duration::from_millis(25);
 pub const AMBIENT_SECRET: &str = "contract-ungranted-b6c88a7f";
 pub const AGENT_SECRET: &str = "contract-agent-only-af7832bd";
+pub const GEMINI_SECRET: &str = "gemini-contract-secret";
 pub const PLUGIN_SECRET: &str = "contract-plugin-only-b4bfda25";
 
 pub fn scrubbed(text: &str) {
     assert!(
-        [AMBIENT_SECRET, AGENT_SECRET, PLUGIN_SECRET]
+        [AMBIENT_SECRET, AGENT_SECRET, PLUGIN_SECRET, GEMINI_SECRET]
             .into_iter()
             .all(|secret| !text.contains(secret)),
         "CD-SCRUBBED: managed credential in public output"
@@ -89,6 +90,7 @@ pub fn daemon(state: &Path) -> Command {
         .arg(state)
         .env("OPENAI_API_KEY", AMBIENT_SECRET)
         .env("ANTHROPIC_API_KEY", PLUGIN_SECRET)
+        .env("GEMINI_API_KEY", GEMINI_SECRET)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -116,17 +118,25 @@ impl Fixture {
         Self::start_as(tempfile::tempdir().unwrap(), "verify", provider).await
     }
     pub async fn start_as(root: tempfile::TempDir, profile: &str, provider: Option<&str>) -> Self {
+        Self::start_prepared(root, profile, |command, _, _| {
+            if let Some(endpoint) = provider {
+                command.env("ARTIFACTIZE_GEMINI_BASE_URL", endpoint);
+            }
+        })
+        .await
+    }
+    pub async fn start_prepared(
+        root: tempfile::TempDir,
+        profile: &str,
+        prepare: impl FnOnce(&mut Command, &Path, &Path),
+    ) -> Self {
         let worktree = root.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let state = root.path().join(format!("{profile}.chat"));
         let log = root.path().join("daemon.log");
         let observations = root.path().join("mock-observations.jsonl");
         let mut daemon = daemon(&state);
-        if let Some(endpoint) = provider {
-            daemon
-                .env("ARTIFACTIZE_GEMINI_BASE_URL", endpoint)
-                .env("GEMINI_API_KEY", "gemini-contract-secret");
-        }
+        prepare(&mut daemon, root.path(), &state);
         let mut child = logged(&mut daemon, &log).spawn().unwrap();
         let endpoint = await_daemon(&log, &mut child).await;
         let client = Client::local(state.clone());
@@ -143,7 +153,10 @@ impl Fixture {
     }
     pub async fn restart(&mut self) {
         self.daemon.kill().await.unwrap();
-        scrubbed(&std::fs::read_to_string(&self.log).unwrap());
+        self.start_again().await;
+    }
+    pub async fn start_again(&mut self) {
+        self.assert_logs_scrubbed();
         self.daemon = logged(&mut daemon(&self.state), &self.log).spawn().unwrap();
         self.endpoint = await_daemon(&self.log, &mut self.daemon).await;
     }
@@ -192,13 +205,54 @@ impl Fixture {
         .await
         .expect("saved turn settlement watchdog")
     }
+    pub async fn assert_live_clients_use_daemon(&self, id: &SessionId, decoy: &[u8]) {
+        // Leave the live database handle untouched, but make its old name resolve to a
+        // different, valid Chat catalog. Opening the name directly no longer gives the
+        // correct answer, even on systems without an access-notification facility.
+        let database = self.state.join("sessions.sqlite3");
+        let moved = self.state.join("daemon-owned.sqlite3");
+        std::fs::rename(&database, &moved).unwrap();
+        seed_private_file(&database, decoy);
+        #[cfg(target_os = "linux")] // Audit even discarded reads of the decoy on Linux.
+        let access = observe_reads(&database);
+        let reply = self
+            .client
+            .call(Request::Sessions {
+                worktree: None,
+                query: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Sessions(sessions) if sessions.len() == 1 && &sessions[0].id == id),
+            "CD-OWN-STORE: the live library client sees the daemon's catalog, not the valid disk decoy"
+        );
+        let actual = cli_json(self.cli().args(["--json", "ls"]).output().await.unwrap());
+        assert_eq!(actual["data"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            actual["data"][0]["id"],
+            id.as_str(),
+            "CD-OWN-STORE: CLI also sees the live authoritative catalog"
+        );
+        #[cfg(target_os = "linux")]
+        access.assert_unread();
+        assert_eq!(
+            std::fs::read(&database).unwrap(),
+            decoy,
+            "no client updated the decoy records"
+        );
+        std::fs::remove_file(&database).unwrap();
+        std::fs::rename(&moved, &database).unwrap();
+    }
+
     pub async fn assert_offline_clients_refuse(mut self, id: &SessionId) {
-        self.daemon.kill().await.unwrap();
+        shutdown(&mut self.daemon).await;
         let saved = snapshot(&self.state);
         assert!(
             !saved.is_empty(),
             "CD-OWN-STORE: meaningful files remain after stopping Chat"
         );
+        #[cfg(target_os = "linux")] // inotify observes native open/read attempts on Linux.
         let access: Vec<_> = saved.keys().map(|path| observe_reads(path)).collect();
         let offline =
             Client::local_with_daemon(self.state.clone(), self.root.path().join("missing-daemon"));
@@ -207,26 +261,12 @@ impl Fixture {
                 .call(Request::Read { id: id.clone() })
                 .await
                 .is_err(),
-            "CD-OWN-STORE: a library client cannot read conversation files without the daemon"
+            "CD-OWN-STORE: no offline library replay from valid state files"
         );
-        let bin = self.root.path().join("offline-bin");
-        std::fs::create_dir(&bin).unwrap();
-        let cli = bin.join(executable_name("artifactize-chat"));
-        std::fs::copy(&binaries().cli, &cli).unwrap();
-        std::fs::copy(
-            native_fixture(),
-            bin.join(executable_name("artifactize-chat-daemon")),
-        )
-        .unwrap();
         let output = tokio::time::timeout(
             LIMIT,
-            Command::new(cli)
-                .env_remove("CHAT_FIXTURE_DAEMON")
-                .env_remove("CHAT_FIXTURE_LEASE")
-                .arg("--state-dir")
-                .arg(&self.state)
+            offline_cli(self.root.path(), &self.state)
                 .args(["logs", id.as_str()])
-                .kill_on_drop(true)
                 .output(),
         )
         .await
@@ -234,45 +274,27 @@ impl Fixture {
         .unwrap();
         assert!(
             !output.status.success(),
-            "CD-OWN-STORE: CLI also refuses when only files remain"
+            "CD-OWN-STORE: no offline CLI replay from valid state files"
         );
+        #[cfg(target_os = "linux")] // Same behavioral contract runs above on macOS and Windows.
         for watch in access {
             watch.assert_unread();
         }
         assert_eq!(
             saved,
             snapshot(&self.state),
-            "CD-OWN-STORE: neither offline client writes the store"
+            "CD-OWN-STORE: no offline client changed state"
         );
     }
-    pub fn cli_remote(&self, remote_profile: &Path) -> Command {
+    pub fn cli_remote(&self, remote_endpoint: &Path) -> Command {
         let mut command = Command::new(&binaries().cli);
         command
             .args(["--host", "ssh://fixture-user@fixture-host"])
-            .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
-            .env("CHAT_FIXTURE_SSH_PROFILE", remote_profile)
+            .env("CHAT_FIXTURE_SSH_PEER", remote_endpoint)
             .env("ARTIFACTIZE_STATE_HOME", self.root.path().join("verify"))
             .env("PATH", prepend_to_path(self.root.path()))
             .kill_on_drop(true);
         command
-    }
-    pub fn saved_text(&self, text: &str) -> Option<()> {
-        fn contains(directory: &Path, text: &str) -> bool {
-            std::fs::read_dir(directory)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| {
-                    entry.file_type().is_ok_and(|kind| {
-                        (kind.is_dir() && contains(&entry.path(), text))
-                            || (kind.is_file()
-                                && std::fs::read(entry.path()).is_ok_and(|data| {
-                                    String::from_utf8_lossy(&data).contains(text)
-                                }))
-                    })
-                })
-        }
-        contains(&self.state, text).then_some(())
     }
     pub fn observations(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.observations)
@@ -396,6 +418,45 @@ impl Drop for Fixture {
     }
 }
 
+fn offline_cli(root: &Path, state: &Path) -> Command {
+    let bin = root.join("offline-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let cli = bin.join(executable_name("artifactize-chat"));
+    std::fs::copy(&binaries().cli, &cli).unwrap();
+    std::fs::copy(
+        native_fixture(),
+        bin.join(executable_name("artifactize-chat-daemon")),
+    )
+    .unwrap();
+    let mut command = Command::new(cli);
+    command
+        .env_remove("CHAT_FIXTURE_DAEMON")
+        .env_remove("CHAT_FIXTURE_LEASE")
+        .arg("--state-dir")
+        .arg(state)
+        .kill_on_drop(true);
+    command
+}
+
+pub fn real_ssh_relay(root: &Path, canary: &Path) -> Command {
+    let install = root.join("relay");
+    std::fs::create_dir_all(&install).unwrap();
+    let relay = install.join(executable_name("ssh-relay"));
+    std::fs::copy(&binaries().daemon, &relay).unwrap();
+    // An account probe must not bootstrap a real user's store. This owned fixture executable
+    // only records a launch request if the account endpoint is not already reachable.
+    std::fs::copy(
+        native_fixture(),
+        install.join(executable_name("artifactize-chat-daemon")),
+    )
+    .unwrap();
+    let mut command = Command::new(relay);
+    command
+        .env("CHAT_FIXTURE_BOOTSTRAP", canary)
+        .kill_on_drop(true);
+    command
+}
+
 pub fn logged<'a>(command: &'a mut Command, log: &Path) -> &'a mut Command {
     let file = std::fs::File::create(log).unwrap();
     command.stdout(file.try_clone().unwrap()).stderr(file)
@@ -447,7 +508,7 @@ pub fn cli_json(output: std::process::Output) -> Value {
     serde_json::from_str(&cli_stdout(output)).unwrap()
 }
 
-fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+pub fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
@@ -484,10 +545,12 @@ pub fn prepend_to_path(dir: &Path) -> std::ffi::OsString {
 }
 
 pub async fn next(attachment: &mut Attachment) -> Follow {
-    tokio::time::timeout(LIMIT, attachment.next())
+    let event = tokio::time::timeout(LIMIT, attachment.next())
         .await
         .expect("follow watchdog")
-        .expect("follow stream remains open")
+        .expect("follow stream remains open");
+    scrubbed(&serde_json::to_string(&event).unwrap());
+    event
 }
 pub async fn live_turn(
     attachment: &mut Attachment,

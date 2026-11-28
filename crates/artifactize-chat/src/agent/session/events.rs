@@ -67,6 +67,10 @@ pub enum Kind {
 pub struct AcpToolCallEvent {
     pub call_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
     #[serde(default)]
     pub title: String,
     pub tool_kind: crate::chat::ToolKind,
@@ -175,10 +179,20 @@ pub struct MessageEvent {
     pub is_error: Vec<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_tools: Vec<PluginTool>,
     // The complete message stays on the wire for replay; only the safe, known targets
     // are exposed to the transcript. The key is the position in the assistant message.
     #[serde(skip)]
     targets: BTreeMap<usize, BuiltinTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTool {
+    pub index: usize,
+    pub plugin_name: String,
+    pub tool_name: String,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +206,8 @@ struct MessageWire {
     #[serde(default)]
     is_error: Vec<bool>,
     question: Option<String>,
+    #[serde(default)]
+    plugin_tools: Vec<PluginTool>,
 }
 
 impl From<MessageWire> for MessageEvent {
@@ -203,6 +219,7 @@ impl From<MessageWire> for MessageEvent {
             wire.is_error,
             wire.question,
         )
+        .with_plugin_tools(wire.plugin_tools)
     }
 }
 
@@ -234,6 +251,21 @@ impl MessageEvent {
             is_error,
             question,
             targets,
+            plugin_tools: Vec::new(),
+        }
+    }
+
+    pub fn with_plugin_tools(mut self, tools: Vec<PluginTool>) -> Self {
+        self.plugin_tools = tools;
+        self
+    }
+
+    pub fn tool_identity(&self, index: usize, name: &str) -> (Option<String>, Option<String>) {
+        match self.plugin_tools.iter().find(|tool| tool.index == index) {
+            Some(tool) => (Some(tool.plugin_name.clone()), Some(tool.tool_name.clone())),
+            // The unsplit legacy provider name is still useful as a display label, but
+            // only newly recorded calls can identify an MCP server unambiguously.
+            None => (None, Some(name.to_owned())),
         }
     }
 

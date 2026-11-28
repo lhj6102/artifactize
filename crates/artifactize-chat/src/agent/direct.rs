@@ -2,7 +2,10 @@
 use std::{borrow::Cow, path::Path, time::Duration};
 
 use artifactize_provider::llm::driver;
-use rig_core::{completion::CompletionRequest, message::Message};
+use rig_core::{
+    completion::{CompletionRequest, ToolDefinition},
+    message::{AssistantContent, Message},
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +65,11 @@ pub(crate) async fn turn(
     selection: &DirectSelection,
     state: &Path,
     tools: &Tools<'_>,
-    (plugins, plugin_turn): (&crate::plugins::Catalog, &crate::plugins::Turn),
+    (plugins, plugin_turn, skills): (
+        &crate::plugins::Catalog,
+        &crate::plugins::Turn,
+        &crate::plugins::Skills,
+    ),
     prompt: Prompt,
     recorder: &mut Recorder,
     cancellation: &CancellationToken,
@@ -74,6 +81,16 @@ pub(crate) async fn turn(
     request = request.preamble(prompt.system.into_owned());
     request.tools = tools.list();
     request.tools.extend(plugins.definitions());
+    request.tools.extend(skills.definition().map(|tool| {
+        ToolDefinition {
+            name: tool.name.into_owned(),
+            description: tool
+                .description
+                .map(|value| value.into_owned())
+                .unwrap_or_default(),
+            parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+        }
+    }));
     request.additional_params = Some(Client::parameters_unchecked(
         client.api(),
         selection.effort.as_deref(),
@@ -96,6 +113,7 @@ pub(crate) async fn turn(
         inventory: &inventory,
         plugins,
         plugin_turn,
+        skills,
     };
     match driver
         .run(&mut request, driver::Tools::Offered, &mut handler)
@@ -119,6 +137,7 @@ struct Handler<'a> {
     inventory: &'a Inventory,
     plugins: &'a crate::plugins::Catalog,
     plugin_turn: &'a crate::plugins::Turn,
+    skills: &'a crate::plugins::Skills,
 }
 
 impl driver::Handler for Handler<'_> {
@@ -144,14 +163,32 @@ impl driver::Handler for Handler<'_> {
                     text: self.inventory.scrub(&delivery.text),
                 }));
             }
-            driver::Event::Output { turn, response } => self.recorder.message(
-                turn,
-                &Message::Assistant {
-                    id: response.message_id.clone(),
-                    content: response.choice.clone(),
-                },
-                false,
-            ),
+            driver::Event::Output { turn, response } => {
+                let identities = response
+                    .choice
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, part)| {
+                        let AssistantContent::ToolCall(call) = part else {
+                            return None;
+                        };
+                        self.plugins.identity(index, &call.function.name)
+                    })
+                    .collect();
+                self.recorder.event(Kind::Message(
+                    session::MessageEvent::new(
+                        turn,
+                        Message::Assistant {
+                            id: response.message_id.clone(),
+                            content: response.choice.clone(),
+                        },
+                        false,
+                        Vec::new(),
+                        None,
+                    )
+                    .with_plugin_tools(identities),
+                ));
+            }
             driver::Event::Tool {
                 turn,
                 result,
@@ -193,6 +230,9 @@ impl driver::Handler for Handler<'_> {
         }
         let name = call.function.name.as_str();
         let invoke = async {
+            if name == crate::plugins::LOAD_SKILL {
+                return self.skills.load(arguments, self.inventory);
+            }
             if let Some(result) = self
                 .plugins
                 .call(self.plugin_turn, name, arguments.clone())

@@ -297,6 +297,37 @@ pub async fn connect_local(
     state: &Path,
     executable: Option<&Path>,
 ) -> Result<platform::Stream, Error> {
+    connect_or_start(state, || {
+        let discovered;
+        let executable = if let Some(executable) = executable {
+            executable
+        } else {
+            discovered = platform::daemon_executable().map_err(Error::Refused)?;
+            &discovered
+        };
+        platform::launch_daemon(executable, state)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Used by the fixed SSH command, never by a caller-selected local profile.
+#[doc(hidden)]
+pub async fn connect_account() -> Result<platform::Stream, Error> {
+    let profile = platform::account_profile().map_err(Error::Refused)?;
+    let state = platform::state_beside(&profile).map_err(Error::Refused)?;
+    connect_or_start(&state, || {
+        let executable = platform::installed_daemon().map_err(Error::Refused)?;
+        platform::launch_account_daemon(&executable, &state, &profile)?;
+        Ok(())
+    })
+    .await
+}
+
+async fn connect_or_start(
+    state: &Path,
+    start: impl FnOnce() -> Result<(), Error>,
+) -> Result<platform::Stream, Error> {
     let endpoint = platform::Endpoint::for_state(state)?;
     let retryable =
         |error: &io::Error| not_running(error) || error.kind() == io::ErrorKind::WouldBlock;
@@ -305,14 +336,7 @@ pub async fn connect_local(
         Err(error) if retryable(&error) => {}
         Err(error) => return Err(error.into()),
     }
-    let discovered;
-    let executable = if let Some(executable) = executable {
-        executable
-    } else {
-        discovered = platform::daemon_executable().map_err(Error::Refused)?;
-        &discovered
-    };
-    platform::launch_daemon(executable, state)?;
+    start()?;
     tokio::time::timeout(READY_LIMIT, async {
         loop {
             match endpoint.connect().await {

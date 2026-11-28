@@ -1,13 +1,21 @@
 //! Durable MCP Task polling. No polling loop belongs to a UI, a provider call waiter or a
 //! transient agent process. On reboot, polling resumes, never the originating turn.
 use super::{EXCHANGE_LIMIT, Host, Turn, links, read_file, sanitize, save_file, string};
-use crate::{agent::session::Kind, platform, types::SessionId};
+use crate::{agent::session::Kind, types::SessionId};
 use artifactize_chat_client::{Task, TaskStatus, settings::Plugin};
+use artifactize_foundation::platform::private::PinnedDir;
 use rmcp::model::{
     self, CallToolResult, GetTaskParams, InputRequest, TaskPayload, UpdateTaskParams,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 const DEFAULT_POLL: Duration = Duration::from_secs(1);
 const MIN_POLL: Duration = Duration::from_millis(100);
@@ -54,42 +62,48 @@ pub(crate) async fn start(
         native: sanitize(&inventory, created.task)?,
         shown,
     };
-    let directory = turn.state.join(STORE);
-    platform::create_private_dir_all(&directory).map_err(string)?;
-    let path = directory.join(format!("{}.json", saved.shown.id));
-    save_file(&path, &saved).map_err(string)?;
+    let directory = turn
+        .owner
+        .directory()
+        .create_child(STORE.as_ref())
+        .map_err(string)?;
+    let name = OsString::from(format!("{}.json", saved.shown.id));
+    save_file(&directory, &name, &saved).map_err(string)?;
     turn.append(Kind::Task(saved.shown.clone()))?;
     let turn = turn.clone();
     let active = turn.active.clone();
     active
-        .spawn(poll(turn, path, saved, Some(host)))
+        .spawn(poll(turn, directory, name, saved, Some(host)))
         .await
         .map_err(string)?
 }
 
 pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
     let state = chat.state();
-    let directory = state.join(STORE);
-    let handle = match platform::open_directory(&directory) {
+    let owner = chat.owner();
+    let directory = match owner.directory().child(STORE.as_ref()) {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut records = Vec::new();
-    for entry in platform::read_dir(&handle)? {
-        let path = directory.join(entry?.file_name());
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+    for name in directory.entries()? {
+        if Path::new(&name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("json")
+        {
             continue;
         }
-        let Some(saved) = read_file::<Saved>(&path)? else {
+        let Some(saved) = read_file::<Saved>(&directory, &name)? else {
             continue;
         };
-        records.push((path, saved));
+        records.push((name, saved));
     }
     let mut pending = Vec::new();
-    for (path, saved) in records {
+    for (name, saved) in records {
         let turn = Turn {
-            owner: chat.owner().map_err(io::Error::other)?.clone(),
+            owner: owner.clone(),
             state: state.to_owned(),
             workspace: saved.workspace.clone(),
             session: saved.session.clone(),
@@ -102,14 +116,15 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
         // by task id, so a crash between the two commits does not lose a Task status.
         let _ = turn.append(Kind::Task(saved.shown.clone()));
         if saved.native.status.is_terminal() {
-            platform::paths::remove_regular(&path)?;
+            directory.remove(&name)?;
         } else {
-            pending.push((turn, path, saved));
+            pending.push((turn, name, saved));
         }
     }
-    for (turn, path, saved) in pending {
+    for (turn, name, saved) in pending {
+        let directory = directory.clone();
         chat.plugins_active.spawn(async move {
-            let _ = poll(turn, path, saved, None).await;
+            let _ = poll(turn, directory, name, saved, None).await;
         });
     }
     Ok(())
@@ -117,20 +132,22 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
 
 async fn poll(
     turn: Turn,
-    path: PathBuf,
+    directory: PinnedDir,
+    name: OsString,
     saved: Saved,
     host: Option<Arc<Host>>,
 ) -> Result<CallToolResult, String> {
     let stop = turn.shutdown.clone();
     tokio::select! {
         () = stop.cancelled() => Err("Chat daemon stopped; the next daemon will continue following the MCP Task.".into()),
-        result = drive(turn, path, saved, host) => result,
+        result = drive(turn, directory, name, saved, host) => result,
     }
 }
 
 async fn drive(
     turn: Turn,
-    path: PathBuf,
+    directory: PinnedDir,
+    name: OsString,
     mut saved: Saved,
     mut host: Option<Arc<Host>>,
 ) -> Result<CallToolResult, String> {
@@ -266,7 +283,7 @@ async fn drive(
         let shown = sanitize(&next, shown)?;
         if shown != saved.shown {
             saved.shown = shown;
-            save_file(&path, &saved).map_err(string)?;
+            save_file(&directory, &name, &saved).map_err(string)?;
             turn.append(Kind::Task(saved.shown.clone()))?;
         }
         if let Some(finished) = finished {
@@ -278,10 +295,10 @@ async fn drive(
         saved.shown.status = TaskStatus::Failed;
         saved.shown.message = result.as_ref().err().cloned();
         saved.shown = sanitize(&crate::inventory(&turn.state), saved.shown)?;
-        save_file(&path, &saved).map_err(string)?;
+        save_file(&directory, &name, &saved).map_err(string)?;
         turn.append(Kind::Task(saved.shown.clone()))?;
     }
-    platform::paths::remove_regular(&path).map_err(string)?;
+    directory.remove(&name).map_err(string)?;
     let inventory = crate::inventory(&turn.state);
     if let Err(error) = &mut result {
         *error = inventory.scrub(error);

@@ -51,7 +51,7 @@ pub async fn serve(state: PathBuf) -> Result<(), String> {
 
 async fn serve_owned(state: &Path) -> Result<(), String> {
     let owner = Chat::take_owner(state)?;
-    crate::children::recover(owner.state()).map_err(string)?;
+    crate::children::recover(&owner).map_err(string)?;
     let chat = Chat::at(owner.clone());
     chat.reconcile_interrupted().await?;
     let daemon = Arc::new(Daemon {
@@ -60,6 +60,7 @@ async fn serve_owned(state: &Path) -> Result<(), String> {
         shutdown: CancellationToken::new(),
         logins: tokio_util::task::TaskTracker::new(),
     });
+    let stop = ipc::terminal::shutdown_listener().map_err(string)?;
     let mut listener = owner.listen().map_err(string)?;
     crate::plugins::recover(&daemon.chat).map_err(string)?;
     let endpoint = ipc::path_text(listener.address());
@@ -68,15 +69,22 @@ async fn serve_owned(state: &Path) -> Result<(), String> {
         crate::inventory(owner.state()).scrub(&endpoint)
     );
     let mut clients = JoinSet::new();
-    let stop = ipc::terminal::shutdown();
     tokio::pin!(stop);
     let result = loop {
         tokio::select! {
             result = &mut stop => break result.map_err(string),
-            peer = listener.accept() => match peer {
-                Ok((caller, stream)) => {
+            peer = listener.incoming() => match peer {
+                Ok(pending) => {
                     let daemon = daemon.clone();
-                    clients.spawn(async move { let _ = daemon.handle(&caller, stream).await; });
+                    clients.spawn(async move {
+                        let peer = tokio::select! {
+                            peer = tokio::time::timeout(LOCAL_HELLO_LIMIT, pending.authenticate()) => peer,
+                            _ = daemon.shutdown.cancelled() => return,
+                        };
+                        if let Ok(Ok((caller, stream))) = peer {
+                            let _ = daemon.handle(&caller, stream).await;
+                        }
+                    });
                 }
                 Err(error) => break Err(string(error)),
             },
@@ -105,11 +113,7 @@ pub async fn plugin_relay(state: &Path, token: String) -> Result<(), String> {
 }
 
 pub async fn relay() -> Result<(), String> {
-    let state = ipc::default_state()?;
-    let executable = ipc::current_executable().map_err(string)?;
-    let mut daemon = client::connect_local(&state, Some(&executable))
-        .await
-        .map_err(string)?;
+    let mut daemon = client::connect_account().await.map_err(string)?;
     let mut input = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
     tokio::io::copy_bidirectional(&mut input, &mut daemon)
         .await
@@ -156,7 +160,7 @@ impl Daemon {
                 }
             }
             Request::PluginPipe { token } => {
-                return crate::plugins::relay::serve(stream, &token, &self.shutdown).await;
+                return crate::plugins::relay::serve(stream, caller, &token, &self.shutdown).await;
             }
             request => request,
         };
@@ -214,7 +218,7 @@ impl Daemon {
 
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
         let chat = &self.chat;
-        let state = Some(chat.state());
+        let state = artifactize_acp::State::Pinned(chat.acp_state());
         let optional_place =
             |place: Option<client::Place>| place.map(cast::<_, crate::branches::Place>).transpose();
         let optional_target =
@@ -308,9 +312,9 @@ impl Daemon {
                 chat.respond_permission(&parse_id(&id)?, &request, &choice)
                     .await?,
             ),
-            Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
+            Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog_in(state, None)?)?),
             Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
-                catalog::probe_agent(&cast(agent)?, state, None, refresh).await,
+                catalog::probe_agent_in(&cast(agent)?, state, None, refresh).await,
             )?),
             Request::AgentSave {
                 agent,
@@ -324,23 +328,33 @@ impl Daemon {
                     })
                     .collect::<Result<_, _>>()?;
                 Reply::CustomAgent(cast(
-                    catalog::save_custom_agent(state, None, cast(agent)?, secrets, &remove_secrets)
-                        .await?,
+                    catalog::save_custom_agent_in(
+                        state,
+                        None,
+                        cast(agent)?,
+                        secrets,
+                        &remove_secrets,
+                    )
+                    .await?,
                 )?)
             }
             Request::AgentRemove { agent } => {
-                Reply::Flag(catalog::remove_custom_agent(state, None, &cast(agent)?).await?)
+                Reply::Flag(catalog::remove_custom_agent_in(state, None, &cast(agent)?).await?)
             }
             Request::Registry => Reply::Registry(cast(catalog::discover_registry().await?)?),
             Request::Install { spec } => Reply::CustomAgent(cast(
-                catalog::install_registry_agent(state, None, cast(spec)?).await?,
+                catalog::install_registry_agent_in(state, None, cast(spec)?).await?,
             )?),
             Request::TrustList => Reply::TrustList(cast(chat.list_trust()?)?),
             Request::TrustCheck { agent, workspace } => {
                 let id = cast(agent)?;
-                let state = chat.state().to_path_buf();
+                let state = chat.acp_state().clone();
                 match crate::task::blocking(move || {
-                    artifactize_acp::transport::verify_launch(&state, &workspace, &id)
+                    artifactize_acp::transport::verify_launch_in(
+                        artifactize_acp::State::Pinned(&state),
+                        &workspace,
+                        &id,
+                    )
                 })
                 .await??
                 {
@@ -390,9 +404,9 @@ impl Daemon {
                 Reply::Accepted
             }
             Request::PluginPipe { .. } => unreachable!("MCP plugin pipe owns its stream"),
-            Request::Plugins => Reply::Plugins(crate::plugins::load(chat.state())?),
+            Request::Plugins => Reply::Plugins(crate::plugins::load(chat.owner())?),
             Request::ConfigurePlugins { plugins } => {
-                crate::plugins::save(chat.state(), &plugins)?;
+                crate::plugins::save(chat.owner(), &plugins)?;
                 Reply::Accepted
             }
         })

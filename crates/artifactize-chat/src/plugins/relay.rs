@@ -1,6 +1,6 @@
 //! Generic stdio MCP relays for ACP hosts. The daemon remains the MCP client and owns
 //! Task polling. Capabilities are single-turn and do not grant arbitrary plugin access.
-use super::{EXCHANGE_LIMIT, Host, Turn, invoke, string};
+use super::{EXCHANGE_LIMIT, Host, Skills, Turn, invoke, skills, string};
 use artifactize_acp::transport::McpServer;
 use artifactize_chat_client::{
     Reply, Request,
@@ -24,9 +24,15 @@ fn routes() -> &'static Mutex<BTreeMap<String, Route>> {
 #[derive(Clone)]
 struct Route {
     turn: Turn,
-    plugin: Plugin,
+    source: Source,
     cancel: CancellationToken,
 }
+#[derive(Clone)]
+enum Source {
+    Plugin(Plugin),
+    Skills(Skills),
+}
+
 pub(crate) struct Relays {
     pub servers: Vec<McpServer>,
     tokens: Vec<String>,
@@ -36,6 +42,7 @@ impl Relays {
     pub(crate) fn prepare(
         turn: &Turn,
         plugins: &[Plugin],
+        skills: &Skills,
         cancel: &CancellationToken,
     ) -> Result<Self, String> {
         let mut this = Self {
@@ -43,25 +50,32 @@ impl Relays {
             tokens: Vec::new(),
             cancel: cancel.child_token(),
         };
-        if plugins.is_empty() {
+        if plugins.is_empty() && skills.is_empty() {
             return Ok(this);
         }
         // ACP arguments are Unicode. Carry the reversible path encoding as data; the relay
         // decodes it back to the native path before it asks the OS for an endpoint.
         let state = artifactize_chat_client::platform::path_text(&turn.state);
         let command = artifactize_chat_client::platform::daemon_executable()?;
-        for plugin in plugins {
+        let sources = plugins
+            .iter()
+            .map(|plugin| (plugin.name.clone(), Source::Plugin(plugin.clone())))
+            .chain(
+                (!skills.is_empty())
+                    .then(|| (skills::SERVER.into(), Source::Skills(skills.clone()))),
+            );
+        for (name, source) in sources {
             let token = crate::agent::uuid()?;
             routes().lock().expect("Chat plugin routes").insert(
                 token.clone(),
                 Route {
                     turn: turn.clone(),
-                    plugin: plugin.clone(),
+                    source,
                     cancel: this.cancel.child_token(),
                 },
             );
             this.servers.push(McpServer {
-                name: plugin.name.clone(),
+                name,
                 command: command.clone(),
                 args: vec!["__plugin".into(), state.clone(), token.clone()],
                 env: Vec::new(),
@@ -86,6 +100,7 @@ impl Drop for Relays {
 
 pub(crate) async fn serve(
     mut stream: artifactize_chat_client::platform::Stream,
+    caller: &artifactize_chat_client::platform::Caller,
     token: &str,
     shutdown: &CancellationToken,
 ) -> io::Result<()> {
@@ -94,26 +109,36 @@ pub(crate) async fn serve(
         .expect("Chat plugin routes")
         .get(token)
         .cloned();
-    let Some(route) = route.filter(|route| !route.cancel.is_cancelled()) else {
+    let Some(route) = route
+        .filter(|route| !route.cancel.is_cancelled() && route.turn.owner.authorize(caller).is_ok())
+    else {
         return wire::write(
             &mut stream,
             &Reply::Failed("This ACP turn no longer admits MCP calls.".into()),
         )
         .await;
     };
-    let connected = tokio::select! {
-        connected = Host::connect(&route.turn, &route.plugin) => connected,
-        _ = route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
-        _ = shutdown.cancelled() => return Ok(()),
-    };
-    let host = match connected {
-        Ok(host) => Arc::new(host),
-        Err(error) => {
-            return wire::write(
-                &mut stream,
-                &Reply::Failed(crate::inventory(&route.turn.state).scrub(&error)),
-            )
-            .await;
+    let tools = match &route.source {
+        Source::Skills(skills) => Tools::Skills(skills.clone()),
+        Source::Plugin(plugin) => {
+            let connected = tokio::select! {
+                connected = Host::connect(&route.turn, plugin) => connected,
+                _ = route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
+                _ = shutdown.cancelled() => return Ok(()),
+            };
+            match connected {
+                Ok(host) => Tools::Plugin {
+                    plugin: plugin.clone(),
+                    host: Arc::new(host),
+                },
+                Err(error) => {
+                    return wire::write(
+                        &mut stream,
+                        &Reply::Failed(crate::inventory(&route.turn.state).scrub(&error)),
+                    )
+                    .await;
+                }
+            }
         }
     };
     tokio::select! {
@@ -128,7 +153,7 @@ pub(crate) async fn serve(
     };
     let (read, write) = tokio::io::split(stream);
     let service = tokio::select! {
-        result = (Server { route, host }).serve_with_ct((read, write), cancel.clone()) => result.map_err(io::Error::other)?,
+        result = (Server { route, tools }).serve_with_ct((read, write), cancel.clone()) => result.map_err(io::Error::other)?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let waiting = service.waiting();
@@ -145,7 +170,11 @@ pub(crate) async fn serve(
 
 struct Server {
     route: Route,
-    host: Arc<Host>,
+    tools: Tools,
+}
+enum Tools {
+    Plugin { plugin: Plugin, host: Arc<Host> },
+    Skills(Skills),
 }
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -156,7 +185,15 @@ impl ServerHandler for Server {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let result = tokio::time::timeout(EXCHANGE_LIMIT, self.host.service.list_tools(request))
+        let host = match &self.tools {
+            Tools::Skills(skills) => {
+                return Ok(ListToolsResult::with_all_items(
+                    skills.definition().into_iter().collect(),
+                ));
+            }
+            Tools::Plugin { host, .. } => host,
+        };
+        let result = tokio::time::timeout(EXCHANGE_LIMIT, host.service.list_tools(request))
             .await
             .map_err(|_| rmcp::ErrorData::internal_error("MCP plugin listing timed out.", None))?
             .map_err(|_| {
@@ -171,16 +208,87 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let result = tokio::select! {
-            result = invoke(&self.route.turn, self.host.clone(), &self.route.plugin, request) => result,
-            _ = self.route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
+        let turn = &self.route.turn;
+        let inventory = crate::inventory(&turn.state);
+        let result = match &self.tools {
+            Tools::Skills(skills)
+                if request.name == super::LOAD_SKILL && !self.route.cancel.is_cancelled() =>
+            {
+                Ok(skills.call(request.arguments, &inventory))
+            }
+            Tools::Plugin { plugin, host } => tokio::select! {
+                result = invoke_plugin(turn, host.clone(), plugin, request) => result,
+                _ = self.route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
+            },
+            _ => Err("No such Chat skill tool is available.".into()),
         };
         Ok(CallToolResponse::Complete(result.unwrap_or_else(|error| {
-            CallToolResult::error(vec![ContentBlock::text(
-                crate::inventory(&self.route.turn.state).scrub(&error),
-            )])
+            CallToolResult::error(vec![ContentBlock::text(inventory.scrub(&error))])
         })))
     }
+}
+
+// ACP tool-call titles are opaque and do not reliably identify the MCP server. The daemon
+// records identity at the actual relay call instead of trying to correlate human labels.
+async fn invoke_plugin(
+    turn: &Turn,
+    host: Arc<Host>,
+    plugin: &Plugin,
+    request: CallToolRequestParams,
+) -> Result<CallToolResult, String> {
+    use crate::{
+        acp::ToolStatus,
+        agent::session::{AcpToolCallEvent, AcpToolUpdateEvent, Kind},
+        chat::ToolKind,
+    };
+    let call_id = crate::agent::uuid()?;
+    let name = request.name.to_string();
+    let combined = format!("{}__{name}", plugin.name);
+    turn.append(Kind::AcpToolCall(AcpToolCallEvent {
+        call_id: call_id.clone(),
+        name: combined.clone(),
+        plugin_name: Some(plugin.name.clone()),
+        tool_name: Some(name.clone()),
+        title: String::new(),
+        tool_kind: ToolKind::Other,
+        status: ToolStatus::Running,
+        summary: combined,
+        arguments: serde_json::to_string(&request.arguments).map_err(string)?,
+        locations: Vec::new(),
+        output: None,
+        diff: None,
+        output_truncated: false,
+    }))?;
+    let result = invoke(turn, host, plugin, request).await;
+    let (failed, output) = match &result {
+        Ok(result) => (
+            result.is_error == Some(true),
+            serde_json::to_string(result).map_err(string)?,
+        ),
+        Err(error) => (true, error.clone()),
+    };
+    let (output, output_truncated) = artifactize_acp::transport::bound_text(
+        &output,
+        artifactize_acp::transport::TOOL_OUTPUT_BYTES,
+    );
+    turn.append(Kind::AcpToolUpdate(AcpToolUpdateEvent {
+        call_id,
+        title: None,
+        tool_kind: None,
+        status: Some(if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        }),
+        summary: None,
+        locations: None,
+        output: Some(output),
+        diff: None,
+        output_truncated,
+        failed: Some(failed),
+        exit_code: None,
+    }))?;
+    result
 }
 
 pub(crate) async fn stdio(state: &Path, token: String) -> Result<(), String> {
