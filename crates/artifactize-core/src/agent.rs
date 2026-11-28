@@ -103,7 +103,7 @@ pub async fn execute(
     )
     .and_then(|route| match route {
         llm::Route::ClaudeAgent => Ok(None),
-        llm::Route::Http(route) => Client::at(route, model, state, &config.root).map(Some),
+        llm::Route::Http(route) => Client::at(*route, model, state, &config.root).map(Some),
     });
     match client {
         Ok(None) => {

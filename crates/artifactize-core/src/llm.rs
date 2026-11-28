@@ -46,7 +46,7 @@ pub(crate) fn codex_location(
 /// Where a provider's requests go: its API, its root and its key.
 pub(crate) enum Route {
     ClaudeAgent,
-    Http(HttpRoute),
+    Http(Box<HttpRoute>),
 }
 
 /// Reject unregistered eval backends before admitting an execution.
@@ -75,6 +75,7 @@ pub(crate) fn route(
     };
     let location = crate::auth::credential_location(state, repo, Tokens::Providers);
     HttpRoute::resolve(&direct, location.as_ref().map_err(String::as_str), purpose)?
+        .map(Box::new)
         .map(Route::Http)
         .ok_or_else(|| Failure::new(Code::Authentication, backend.not_registered()))
 }
@@ -97,7 +98,7 @@ impl Client {
         repo: &Path,
     ) -> Result<Self, Failure> {
         match route(backend, Some(state), Some(repo), "for this Agent backend")? {
-            Route::Http(route) => Self::at(route, model, state, repo),
+            Route::Http(route) => Self::at(*route, model, state, repo),
             Route::ClaudeAgent => Err(Failure::new(
                 Code::AgentError,
                 "Unsupported client backend: claude-agent runs reviews through Claude Code.",
