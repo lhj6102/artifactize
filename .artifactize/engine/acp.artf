@@ -7,6 +7,7 @@ artf acp-adapter = rust-crate!(
   review = {
     eval review-invariants : strict = {
       title = "The ACP adapter upholds its review invariants"
+      red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-acp-adapter}. Trace production code of
         @{artf self} for ACP-TRUST-IDENTITY on fresh and reused processes, ACP-CONFIG-SOURCES

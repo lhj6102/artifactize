@@ -7,6 +7,7 @@ artf chat-daemon = rust-crate!(
   review = {
     eval review-invariants : strict = {
       title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
         and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
@@ -32,6 +33,7 @@ artf chat-client = rust-crate!(
   review = {
     eval review-invariants : strict = {
       title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
         and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
@@ -57,6 +59,7 @@ artf chat-cli = rust-crate!(
   review = {
     eval review-invariants : strict = {
       title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
         and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}

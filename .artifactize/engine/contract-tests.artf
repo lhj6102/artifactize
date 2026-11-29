@@ -3,6 +3,7 @@ artf base-contract-tests = rust-test-code!(
   extra_evals = {
     eval covers-guarantees : strict = {
       title = "Base contract tests cover exactly the Base guarantees"
+      red_at = "P1"
       instruction = """
         Read @{artf spec-foundation-provider} and the tests of @{artf self}, not implementation.
         For each Guarantee, find a test through a declared seam and a plausible violation
@@ -20,6 +21,7 @@ artf verify-contract-tests = rust-test-code!(
   extra_evals = {
     eval covers-guarantees : strict = {
       title = "Verify contract tests cover exactly the Verify guarantees"
+      red_at = "P1"
       instruction = """
         Read @{artf spec-verify-engine}, @{artf spec-verify-library}, @{artf spec-verify-cli},
         @{artf spec-verify-mcp} and the tests of @{artf self}, not implementation. For each
@@ -39,6 +41,7 @@ artf acp-contract-tests = rust-test-code!(
   extra_evals = {
     eval covers-guarantees : strict = {
       title = "ACP contract tests cover exactly the ACP guarantees"
+      red_at = "P1"
       instruction = """
         Read @{artf spec-acp-adapter} and the tests of @{artf self}, not implementation.
         For each Guarantee, find a test through a declared seam and a plausible violation
@@ -57,6 +60,7 @@ artf chat-contract-tests = rust-test-code!(
   extra_evals = {
     eval covers-guarantees : strict = {
       title = "Chat contract tests cover exactly the Chat guarantees"
+      red_at = "P1"
       instruction = """
         Read @{artf spec-chat-daemon}, @{artf spec-chat-client} and the tests of @{artf self},
         not implementation. For each Guarantee, find a test through a declared seam and a
