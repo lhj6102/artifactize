@@ -1,7 +1,7 @@
 use super::*;
 use rig_core::{
     completion::ToolDefinition,
-    message::{LocalCallId, ToolFunction},
+    message::{AdditionalParams, LocalCallId, Text, ToolFunction, ToolName},
     providers::openai::OpenAIConfig,
     test_utils::SequencedHttpClient,
 };
@@ -223,4 +223,39 @@ async fn rotated_keys_are_removed_from_failures_unavailable_replies_and_tool_eve
         })
         .await;
     }
+}
+
+#[test]
+fn tool_events_cannot_rejoin_text_and_structured_result_parts() {
+    let inventory = Inventory::new(["abcdefgh".into()]);
+    let call = ToolCall::new(
+        LocalCallId::new().into(),
+        ToolFunction::new(ToolName::new("fixture").unwrap(), json!({})),
+    );
+    let mut results = [
+        call.result(vec![
+            ToolResultContent::Text(Text {
+                text: "abc".into(),
+                additional_params: AdditionalParams::from_entries([(
+                    "unrendered",
+                    json!("annotation"),
+                )]),
+            }),
+            ToolResultContent::json(json!(["d", "ef"])),
+        ]),
+        call.result(vec![ToolResultContent::text("gh")]),
+    ];
+    scrub_results(&inventory, &mut results).unwrap();
+    let mut joined = String::new();
+    for part in results.iter().flat_map(|result| &result.content) {
+        if let Some(text) = part.as_text() {
+            joined.push_str(text);
+        }
+        if let Some(value) = part.as_json() {
+            for item in value.as_array().unwrap() {
+                joined.push_str(item.as_str().unwrap());
+            }
+        }
+    }
+    assert!(!joined.contains("abcdefgh"));
 }

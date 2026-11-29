@@ -1,4 +1,7 @@
 //! Streaming, attempt evidence, budgets, and the review turn's retry lifecycle.
+#[cfg(test)]
+mod tests;
+
 use super::*;
 
 impl Client {
@@ -141,7 +144,16 @@ impl Client {
             let result = result
                 .and_then(|response| {
                     validate_response(&response, context.model)?;
-                    protect_response(response, &inventory).map_err(Classified::from)
+                    let mut response = protect_response(response, &inventory)?;
+                    if sink.output_overlaps(&response.choice, &inventory) {
+                        if response.choice.iter().any(|item| {
+                            matches!(item, rig_core::message::AssistantContent::ToolCall(_))
+                        }) {
+                            return Err(protected_tool_call().into());
+                        }
+                        withhold_non_calls(&mut response.choice);
+                    }
+                    Ok(response)
                 })
                 .map_err(|mut error| {
                     error.message = inventory.scrub(&error.message);
@@ -274,19 +286,13 @@ fn protect_response(
     mut response: CompletionResponse,
     inventory: &Inventory,
 ) -> Result<CompletionResponse, Failure> {
+    use super::protection::{Protection, protection};
     use rig_core::message::AssistantContent;
-    let invalid = || {
-        Failure::new(
-            Code::ProviderError,
-            "Provider response contained a protected credential in a tool call.",
-        )
-    };
-    use delivery::Protection;
-    let protection = delivery::protection(&response.choice, inventory);
-    if protection == Protection::RejectCall {
-        return Err(invalid());
+    let policy = protection(&response.choice, inventory);
+    if policy == Protection::RejectCall {
+        return Err(protected_tool_call());
     }
-    let crossed = protection == Protection::WithholdDisplay;
+    let crossed = policy == Protection::WithholdDisplay;
     inventory.scrub_joined(
         &mut response
             .choice
@@ -297,36 +303,19 @@ fn protect_response(
             })
             .collect::<Vec<_>>(),
     );
-    // Reasoning seals must not be edited for replay, but separate reasoning items
-    // can spell one credential. Withhold those items together when any do.
-    let summaries: String = response
-        .choice
-        .iter()
-        .filter_map(|item| match item {
-            AssistantContent::Reasoning(sealed) => sealed.open(sealed.issuer()),
-            _ => None,
-        })
-        .flat_map(|reasoning| reasoning.content.iter())
-        .filter_map(|part| match part {
-            rig_core::message::ReasoningContent::Summary(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let protected_reasoning =
-        crossed || protection == Protection::WithholdReasoning || inventory.contains(&summaries);
     for item in &mut response.choice {
         match item {
             AssistantContent::ToolCall(call) => {
-                let mut wire = serde_json::to_value(&*call).map_err(|_| invalid())?;
+                let mut wire = serde_json::to_value(&*call).map_err(|_| protected_tool_call())?;
                 if inventory.scrub_json(&mut wire) {
-                    return Err(invalid());
+                    return Err(protected_tool_call());
                 }
             }
             AssistantContent::Text(text) => {
                 if crossed {
                     text.text.clear();
-                }
-                if let Some(parameters) = text.additional_params.take() {
+                    text.additional_params = None;
+                } else if let Some(parameters) = text.additional_params.take() {
                     let mut value = parameters.into_value();
                     inventory.scrub_json(&mut value);
                     let Value::Object(fields) = value else {
@@ -336,14 +325,23 @@ fn protect_response(
                 }
             }
             other => {
-                let split_summary =
-                    protected_reasoning && matches!(other, AssistantContent::Reasoning(_));
+                let protected_reasoning = policy == Protection::WithholdReasoning
+                    && matches!(other, AssistantContent::Reasoning(_));
                 // Altering opaque replay/signature data would make the replay invalid.
-                let mut wire = serde_json::to_value(&*other).map_err(|_| invalid())?;
-                if split_summary || inventory.scrub_json(&mut wire) {
-                    *other = AssistantContent::text(inventory.scrub(crate::secret::REDACTED));
+                let mut wire = serde_json::to_value(&*other).map_err(|_| protected_tool_call())?;
+                if crossed || protected_reasoning || inventory.scrub_json(&mut wire) {
+                    *other = AssistantContent::text("");
                 }
             }
+        }
+    }
+    // Dropping opaque content or scrubbing an escape can bring its neighbors together.
+    // Do not let a newly adjacent spelling escape the final output/replay boundary.
+    match protection(&response.choice, inventory) {
+        Protection::RejectCall => return Err(protected_tool_call()),
+        Protection::ScrubSeparately => {}
+        Protection::WithholdDisplay | Protection::WithholdReasoning => {
+            withhold_non_calls(&mut response.choice);
         }
     }
     for id in [
@@ -364,6 +362,22 @@ fn protect_response(
     }
     inventory
         .scrub_typed(&mut response.usage)
-        .map_err(|_| invalid())?;
+        .map_err(|_| protected_tool_call())?;
     Ok(response)
+}
+
+fn withhold_non_calls(choice: &mut [rig_core::message::AssistantContent]) {
+    use rig_core::message::AssistantContent;
+    for item in choice {
+        if !matches!(item, AssistantContent::ToolCall(_)) {
+            *item = AssistantContent::text("");
+        }
+    }
+}
+
+fn protected_tool_call() -> Failure {
+    Failure::new(
+        Code::ProviderError,
+        "Provider response contained a protected credential in a tool call.",
+    )
 }

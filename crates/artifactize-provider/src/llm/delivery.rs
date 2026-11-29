@@ -2,6 +2,7 @@
 //! errors, backpressure and retry decisions remain rig's; private reasoning never reaches UI.
 #[cfg(test)]
 mod tests;
+use super::protection::{Protection, follows_published, protection};
 use crate::secret::{ESCAPE_MARKERS, Inventory, StreamRedactor};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -100,6 +101,34 @@ struct Buffer {
     pending: Vec<((DeliveryKind, Block), Pending)>,
     summaries: BTreeMap<Block, Summary>,
     live: Live,
+    published: Published,
+    finalized: Published,
+}
+
+#[derive(Default)]
+struct Published {
+    ordered: String,
+    text: String,
+    summary: String,
+}
+
+impl Published {
+    fn tail(&mut self, kind: DeliveryKind) -> &mut String {
+        match kind {
+            DeliveryKind::Text => &mut self.text,
+            DeliveryKind::Summary => &mut self.summary,
+        }
+    }
+
+    fn remember(&mut self, inventory: &Inventory, kind: DeliveryKind, text: &str) {
+        inventory.remember_tail(&mut self.ordered, text);
+        inventory.remember_tail(self.tail(kind), text);
+    }
+
+    fn append(&mut self, kind: DeliveryKind, text: &str) {
+        self.ordered.push_str(text);
+        self.tail(kind).push_str(text);
+    }
 }
 
 #[derive(Default)]
@@ -165,6 +194,77 @@ impl Buffer {
             if stream.has_pending() {
                 self.live = Live::Deferred;
             }
+        }
+    }
+
+    fn protect_delivery(&mut self, events: &mut [Delivery]) {
+        if self.inventory.is_empty() {
+            return;
+        }
+        for event in events
+            .iter()
+            .filter(|event| event.state == DeliveryState::Delta)
+        {
+            self.published
+                .remember(&self.inventory, event.kind, &event.text);
+        }
+        let mut complete = events
+            .iter_mut()
+            .filter(|event| event.state == DeliveryState::Complete)
+            .collect::<Vec<_>>();
+        if complete.is_empty() {
+            return;
+        }
+        // Consumers may append all completions in order, or maintain one stream per kind.
+        let kinds = [DeliveryKind::Text, DeliveryKind::Summary];
+        for kind in kinds {
+            self.inventory.scrub_joined(
+                &mut complete
+                    .iter_mut()
+                    .filter(|event| event.kind == kind)
+                    .map(|event| &mut event.text)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        self.inventory.scrub_joined(
+            &mut complete
+                .iter_mut()
+                .map(|event| &mut event.text)
+                .collect::<Vec<_>>(),
+        );
+        let unsafe_after = |tail: &str, finalized: &str, kind: Option<DeliveryKind>| {
+            let mut following = String::new();
+            for event in &complete {
+                if kind.is_none_or(|kind| event.kind == kind) {
+                    following.push_str(&event.text);
+                }
+            }
+            self.inventory.contains(&format!("{tail}{following}"))
+                || (!finalized.is_empty()
+                    && self
+                        .inventory
+                        .contains(&format!("{tail}{finalized}{following}")))
+        };
+        // A completion can repeat earlier content. Even a clean completion cannot
+        // be appended if its start would finish a secret at a published tail.
+        if unsafe_after(&self.published.ordered, &self.finalized.ordered, None)
+            || unsafe_after(
+                &self.published.text,
+                &self.finalized.text,
+                Some(DeliveryKind::Text),
+            )
+            || unsafe_after(
+                &self.published.summary,
+                &self.finalized.summary,
+                Some(DeliveryKind::Summary),
+            )
+        {
+            for event in &mut complete {
+                event.text.clear();
+            }
+        }
+        for event in complete {
+            self.finalized.append(event.kind, &event.text);
         }
     }
 }
@@ -277,7 +377,7 @@ impl Sink {
         let inventory = current();
         let mut buffer = self.0.lock().unwrap();
         buffer.update_inventory(inventory);
-        std::mem::take(&mut buffer.pending)
+        let mut events = std::mem::take(&mut buffer.pending)
             .into_iter()
             .filter_map(|((kind, block), entry)| {
                 let Some(public) = public_block(&block, &buffer.inventory) else {
@@ -287,6 +387,12 @@ impl Sink {
                     return None;
                 };
                 let text = match entry.state {
+                    DeliveryState::Complete if !buffer.inventory.is_empty() => {
+                        // After publishing completed content, wait for the next
+                        // completion to check text that may follow or repeat it.
+                        buffer.live = Live::Deferred;
+                        entry.text
+                    }
                     DeliveryState::Delta if !buffer.inventory.is_empty() => {
                         let text = buffer.scrub_delta(&(kind, block), &entry.text);
                         if text.is_empty() {
@@ -294,7 +400,6 @@ impl Sink {
                         }
                         text
                     }
-                    DeliveryState::Complete => buffer.inventory.scrub(&entry.text),
                     _ => entry.text,
                 };
                 Some(Delivery {
@@ -306,7 +411,9 @@ impl Sink {
                     state: entry.state,
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        buffer.protect_delivery(&mut events);
+        events
     }
     fn summary(
         &self,
@@ -354,52 +461,20 @@ impl Sink {
         }
         self.push(DeliveryKind::Summary, block, &text);
     }
-    fn final_summaries(&self, choice: &[AssistantContent], inventory: &Inventory, crossed: bool) {
-        let mut entries = Vec::new();
-        for (part, content) in choice.iter().enumerate() {
-            let AssistantContent::Reasoning(sealed) = content else {
-                continue;
-            };
-            let Some(reasoning) = sealed.open(sealed.issuer()) else {
-                continue;
-            };
-            for (index, text) in reasoning
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    ReasoningContent::Summary(text) => Some(text),
-                    _ => None,
-                })
-                .enumerate()
-            {
-                // Match the recorded item identity or the exact original text, before scrubbing.
-                let block = self
-                    .0
-                    .lock()
-                    .unwrap()
-                    .summaries
-                    .iter()
-                    .find(|(_, entry)| {
-                        entry.index == index
-                            && (reasoning.id.as_ref().is_some_and(|id| {
-                                entry.item.as_ref().is_some_and(|item| item == id)
-                            }) || entry.text == *text)
-                    })
-                    .map(|(block, _)| block.clone())
-                    .unwrap_or_else(|| Block::summary(&format!("final-{part}"), index));
-                entries.push((block, text.clone()));
-            }
-        }
-        // A model can spread a credential across reasoning items as well as their parts.
-        // Complete the logical summary stream only after all items are available together.
-        inventory.scrub_joined(&mut entries.iter_mut().map(|(_, text)| text).collect::<Vec<_>>());
-        for (block, text) in entries {
-            self.complete(
-                DeliveryKind::Summary,
-                block,
-                if crossed { String::new() } else { text },
-            );
-        }
+    fn summary_block(&self, part: usize, id: Option<&String>, index: usize, text: &str) -> Block {
+        // Match the recorded item identity or the exact original text, before scrubbing.
+        self.0
+            .lock()
+            .unwrap()
+            .summaries
+            .iter()
+            .find(|(_, entry)| {
+                entry.index == index
+                    && (id.is_some_and(|id| entry.item.as_ref().is_some_and(|item| item == id))
+                        || entry.text == text)
+            })
+            .map(|(block, _)| block.clone())
+            .unwrap_or_else(|| Block::summary(&format!("final-{part}"), index))
     }
 
     pub(super) fn normalized(&self, item: &Item<StreamEvent>) {
@@ -412,35 +487,71 @@ impl Sink {
         }
     }
 
+    pub(super) fn output_overlaps(
+        &self,
+        choice: &[AssistantContent],
+        inventory: &Inventory,
+    ) -> bool {
+        if inventory.is_empty() {
+            return false;
+        }
+        let buffer = self.0.lock().unwrap();
+        let Published {
+            ordered,
+            text,
+            summary,
+        } = &buffer.published;
+        let finalized = &buffer.finalized;
+        follows_published(choice, inventory, ordered, text, summary)
+            || (!finalized.ordered.is_empty()
+                && follows_published(
+                    choice,
+                    inventory,
+                    &format!("{ordered}{}", finalized.ordered),
+                    &format!("{text}{}", finalized.text),
+                    &format!("{summary}{}", finalized.summary),
+                ))
+    }
+
     pub(super) fn final_response(&self, choice: &[AssistantContent], inventory: &Inventory) {
+        self.0.lock().unwrap().update_inventory(inventory.clone());
         let crossed = match protection(choice, inventory) {
             Protection::RejectCall => return,
             Protection::WithholdDisplay => true,
             Protection::WithholdReasoning | Protection::ScrubSeparately => false,
         };
-        let mut text = choice
-            .iter()
-            .map(|content| match content {
-                AssistantContent::Text(text) => Some(text.text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        inventory.scrub_joined(
-            &mut text
-                .iter_mut()
-                .filter_map(Option::as_mut)
-                .collect::<Vec<_>>(),
-        );
-        for (index, text) in text.into_iter().enumerate() {
-            if let Some(text) = text {
-                self.complete(
-                    DeliveryKind::Text,
-                    Block::text(index),
-                    if crossed { String::new() } else { text },
-                );
+        let visible = |text: &str| {
+            if crossed {
+                String::new()
+            } else {
+                text.to_owned()
+            }
+        };
+        for (part, content) in choice.iter().enumerate() {
+            match content {
+                AssistantContent::Text(text) => {
+                    self.complete(DeliveryKind::Text, Block::text(part), visible(&text.text));
+                }
+                AssistantContent::Reasoning(sealed) => {
+                    let Some(reasoning) = sealed.open(sealed.issuer()) else {
+                        continue;
+                    };
+                    for (index, text) in reasoning
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ReasoningContent::Summary(text) => Some(text),
+                            _ => None,
+                        })
+                        .enumerate()
+                    {
+                        let block = self.summary_block(part, reasoning.id.as_ref(), index, text);
+                        self.complete(DeliveryKind::Summary, block, visible(text));
+                    }
+                }
+                _ => {}
             }
         }
-        self.final_summaries(choice, inventory, crossed);
     }
 }
 
@@ -462,110 +573,6 @@ fn public_block(block: &Block, inventory: &Inventory) -> Option<Block> {
     // The rendered block name combines the item's fields; checking them separately
     // would miss a credential whose spelling straddles the separator.
     (!inventory.contains(&clean.to_string())).then_some(clean)
-}
-
-/// Redacting each channel alone is insufficient when one credential spans them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Protection {
-    ScrubSeparately,
-    WithholdDisplay,
-    WithholdReasoning,
-    RejectCall,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Channel {
-    Text,
-    Reasoning,
-    Arguments,
-}
-
-/// Inspect the normalized response before any complete delivery, output event, transcript,
-/// or tool invocation can expose pieces that are harmless when scrubbed separately.
-pub(super) fn protection(choice: &[AssistantContent], inventory: &Inventory) -> Protection {
-    use Channel::{Arguments, Reasoning, Text};
-    if inventory.is_empty() {
-        return Protection::ScrubSeparately;
-    }
-    let mut parts = Vec::new();
-    for item in choice {
-        let mut part = String::new();
-        let channel = match item {
-            AssistantContent::Text(text) => {
-                parts.push((Text, std::borrow::Cow::Borrowed(text.text.as_str())));
-                continue;
-            }
-            AssistantContent::Reasoning(sealed) => {
-                if let Some(reasoning) = sealed.open(sealed.issuer()) {
-                    for contents in &reasoning.content {
-                        let text = match contents {
-                            ReasoningContent::Summary(text)
-                            | ReasoningContent::Text { text, .. } => text,
-                            // The consumer receives the sealed replay payload too.
-                            ReasoningContent::Encrypted(data)
-                            | ReasoningContent::Redacted { data } => data,
-                        };
-                        part.push_str(text);
-                    }
-                }
-                Reasoning
-            }
-            AssistantContent::ToolCall(call) => {
-                crate::secret::append_scalar_values(&call.function.arguments, &mut part);
-                Arguments
-            }
-            AssistantContent::Image(_) => continue,
-        };
-        parts.push((channel, std::borrow::Cow::Owned(part)));
-    }
-    let joined = |channels: &[Channel]| -> String {
-        parts
-            .iter()
-            .filter(|(kind, _)| channels.contains(kind))
-            .map(|(_, part)| part.as_ref())
-            .collect()
-    };
-    let text = joined(&[Text]);
-    let reasoning = joined(&[Reasoning]);
-    let args = joined(&[Arguments]);
-    let mixed = |a: &str, b: &str, channels: &[Channel]| {
-        !a.is_empty()
-            && !b.is_empty()
-            && (inventory.contains(&joined(channels))
-                || inventory.contains(&format!("{a}{b}"))
-                || inventory.contains(&format!("{b}{a}")))
-    };
-    // Readers may preserve item order or collect each kind separately.
-    let crosses_all = || {
-        !text.is_empty()
-            && !reasoning.is_empty()
-            && (inventory.contains(&joined(&[Text, Reasoning, Arguments]))
-                || [
-                    [&text, &reasoning, &args],
-                    [&text, &args, &reasoning],
-                    [&reasoning, &text, &args],
-                    [&reasoning, &args, &text],
-                    [&args, &text, &reasoning],
-                    [&args, &reasoning, &text],
-                ]
-                .into_iter()
-                .any(|items| inventory.contains(&format!("{}{}{}", items[0], items[1], items[2]))))
-    };
-    if !args.is_empty()
-        && (inventory.contains(&args)
-            || mixed(&args, &text, &[Arguments, Text])
-            || mixed(&args, &reasoning, &[Arguments, Reasoning])
-            || crosses_all())
-    {
-        return Protection::RejectCall;
-    }
-    if mixed(&text, &reasoning, &[Text, Reasoning]) {
-        Protection::WithholdDisplay
-    } else if inventory.contains(&reasoning) {
-        Protection::WithholdReasoning
-    } else {
-        Protection::ScrubSeparately
-    }
 }
 
 #[derive(Clone)]
