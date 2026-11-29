@@ -234,7 +234,7 @@ export const scenarios: Scenario[] = [
       const shown = await app.settings.chatAgent("Antigravity");
       assert.ok(shown.chatAgents.some((agent) => agent.name === "Browse Registry"), "Chat Agents offers Browse Registry");
       assert.ok(shown.chatAgents.some((agent) => agent.name === "Custom agent"), "Chat Agents offers Custom agent");
-      assert.match(shown.text, /Login kept by Antigravity CLI.*Serves Chat only/);
+      assert.match(shown.text, /Login kept by Antigravity CLI.*Serves Chat only.*Isolation Runs natively in the worktree/);
       await status((text) => text === "agy not found", "Antigravity CLI not installed");
       renameSync(staged, installed);
       await app.settings.button("Check again");

@@ -244,6 +244,23 @@
     overflow-wrap: anywhere;
     user-select: text;
   }
+  /* One row per model (Providers' and Chat Agents' Models): its name in ink, its ID beside it. */
+  .settings :global(.models) {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .settings :global(.models li) {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-height: var(--row);
+    overflow-wrap: anywhere;
+  }
+  .settings :global(.models code) {
+    color: var(--ink-2);
+    font: var(--text-small) var(--mono);
+  }
   .settings :global(.warn) {
     color: var(--yellow);
   }
