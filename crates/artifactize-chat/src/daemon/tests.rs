@@ -34,7 +34,8 @@ fn workspace(root: &Path) -> PathBuf {
 async fn idle_exit_retires_endpoint_and_releases_lease_for_a_successor() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("chat");
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let profile = root.path().join("verify-profile");
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     time::pause();
     let serving = daemon.run(listener, IDLE, pending());
     tokio::pin!(serving);
@@ -47,7 +48,7 @@ async fn idle_exit_retires_endpoint_and_releases_lease_for_a_successor() {
 
     let client = Client::local(state.clone());
     assert!(client.call_if_running(sessions()).await.unwrap().is_none());
-    let (successor, listener) = Daemon::open(&state).await.unwrap();
+    let (successor, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     let stop = CancellationToken::new();
     let serving = successor.run(listener, IDLE_LIMIT, stop_on(&stop));
     tokio::pin!(serving);
@@ -63,7 +64,8 @@ async fn idle_exit_retires_endpoint_and_releases_lease_for_a_successor() {
 async fn connected_client_at_idle_deadline_is_served() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("chat");
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let profile = root.path().join("verify-profile");
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     // Connect while the listener is live but before it can poll acceptance. With an
     // already-due idle timer, an available connection gets admitted ahead of shutdown.
     let mut stream = ipc::Endpoint::for_state(&state)
@@ -96,7 +98,8 @@ async fn connected_client_at_idle_deadline_is_served() {
 async fn removed_state_retires_the_daemon_even_with_a_client_attached() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("chat");
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let profile = root.path().join("verify-profile");
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     let client = Client::local(state.clone());
     let session = daemon
         .chat
@@ -143,6 +146,7 @@ async fn removed_state_retires_the_daemon_even_with_a_client_attached() {
 async fn running_turn_outlives_the_idle_limit_after_its_client_disconnects() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("chat");
+    let profile = root.path().join("verify-profile");
     let provider = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let name: crate::config::CustomBackendName = "idle-test".parse().unwrap();
     save_custom(
@@ -162,7 +166,7 @@ async fn running_turn_outlives_the_idle_limit_after_its_client_disconnects() {
     let (arrived, waiting) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let provider = tokio::spawn(gemini_fixture(provider, arrived, released));
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     let stop = CancellationToken::new();
     let serving = daemon.run(listener, IDLE, stop_on(&stop));
     tokio::pin!(serving);
@@ -235,7 +239,8 @@ async fn running_turn_outlives_the_idle_limit_after_its_client_disconnects() {
 async fn recovered_mcp_task_keeps_daemon_alive_without_a_turn_or_a_client() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("chat");
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let profile = root.path().join("verify-profile");
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     let session = daemon
         .chat
         .create_for_branch(&workspace(root.path()), None, None)
@@ -290,7 +295,7 @@ async fn recovered_mcp_task_keeps_daemon_alive_without_a_turn_or_a_client() {
         .await
         .unwrap();
 
-    let (daemon, listener) = Daemon::open(&state).await.unwrap();
+    let (daemon, listener) = Daemon::open(&state, Some(&profile)).await.unwrap();
     let stop = CancellationToken::new();
     let serving = daemon.run(listener, IDLE, stop_on(&stop));
     tokio::pin!(serving);
