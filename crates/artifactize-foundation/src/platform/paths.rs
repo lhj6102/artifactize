@@ -66,7 +66,9 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
             Component::CurDir => {}
             Component::ParentDir => {
                 #[cfg(unix)]
-                require_directory(&resolved)?;
+                // The kernel must be able to walk through this directory before
+                // stepping up, even when the remainder is an uncreated suffix.
+                resolved.join("..").metadata()?;
                 resolved.pop();
             }
             // A Windows prefix alone names a volume device, not a directory.
@@ -107,36 +109,37 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
         }
     }
     #[cfg(unix)]
-    {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
-            require_directory(&resolved)?;
-            if matches!(missing, MissingNames::Literal) {
-                if !resolved.as_os_str().as_encoded_bytes().ends_with(b"/") {
-                    resolved.as_mut_os_string().push("/");
-                }
-                if bytes.ends_with(b"/.") {
-                    resolved.as_mut_os_string().push(".");
-                }
-            }
-        }
-    }
+    return finish(path, resolved, missing);
     #[cfg(windows)]
     if verbatim && let Some(plain) = super::files::plain(&resolved) {
         return Ok(plain);
     }
+    #[cfg(windows)]
     Ok(resolved)
 }
 
-/// A slash, `/.` or `/..` cannot follow an existing non-directory on Unix.
+/// Keep the native directory requirement of trailing separators and `/.` without
+/// rejecting a directory that has yet to be created.
 #[cfg(unix)]
-fn require_directory(path: &Path) -> io::Result<()> {
-    match path.metadata() {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+fn finish(path: &Path, resolved: PathBuf, missing: MissingNames) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (terminal, has_suffix) = super::files::terminal_component(path);
+    if !has_suffix {
+        return Ok(resolved);
     }
+    let suffix = &path.as_os_str().as_bytes()[terminal.as_os_str().len()..];
+    let mut qualified = resolved.clone();
+    qualified.as_mut_os_string().push(OsStr::from_bytes(suffix));
+    if let Err(error) = qualified.metadata()
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    Ok(match missing {
+        MissingNames::Canonical => resolved,
+        MissingNames::Literal => qualified,
+    })
 }
 
 /// How to key a new directory entry when the native spelling is not yet on disk.
@@ -217,7 +220,7 @@ fn push_name(path: &mut PathBuf, name: &OsStr) {
 
 /// Compare opened identities when both exist, or their resolved location keys otherwise.
 pub fn paths_equal(left: &Path, right: &Path) -> bool {
-    if left == right {
+    if left.as_os_str() == right.as_os_str() {
         return true;
     }
     let identity = |path: &Path| {

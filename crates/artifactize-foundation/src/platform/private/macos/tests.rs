@@ -94,3 +94,18 @@ async fn ordinary_spawn_allows_an_ancestor_that_gained_an_acl_grant_while_held()
     assert!(child.wait().await.unwrap().success());
     child.cleanup().await.unwrap();
 }
+
+#[test]
+fn recursive_creation_tightens_an_existing_directory_with_a_macos_acl() {
+    let parent = tempfile::tempdir().unwrap();
+    let legacy = parent.path().join("legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    apply_inheritable_grant(&File::open(&legacy).unwrap());
+    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!is_private_dir(&legacy).unwrap());
+    create_private_dir_all(&legacy).unwrap();
+    assert!(is_private_dir(&legacy).unwrap());
+    let descendant = legacy.join("ordinary child");
+    std::fs::create_dir(&descendant).unwrap();
+    assert!(has_no_grants(&File::open(descendant).unwrap()).unwrap());
+}

@@ -33,34 +33,8 @@ pub(super) fn child(parent: &File, name: &OsStr, create: bool) -> io::Result<Fil
 // require read access to the entry, then restore permissions on that exact inode.
 #[cfg(target_os = "linux")]
 fn restore_directory_access(parent: &File, name: &OsStr) -> io::Result<()> {
-    use rustix::fs::{PROC_SUPER_MAGIC, chmodat, fchmod, fstatfs, open};
-    use std::os::fd::AsRawFd;
-
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match openat(parent, name, OFlags::RDONLY | flags, Mode::empty()) {
-        Ok(directory) => return Ok(fchmod(directory, PRIVATE_DIR)?),
-        Err(rustix::io::Errno::ACCESS) => {}
-        Err(error) => return Err(error.into()),
-    }
-    let pinned = openat(parent, name, OFlags::PATH | flags, Mode::empty())?;
-    // Procfs's descriptor link gives chmodat access to the same inode held by
-    // O_PATH, even if the entry's pathname changed. This works on kernels
-    // that cannot set permissions on an O_PATH file descriptor directly.
-    let fds = open(
-        "/proc/self/fd",
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    if fstatfs(&fds)?.f_type != PROC_SUPER_MAGIC {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    chmodat(
-        fds,
-        pinned.as_raw_fd().to_string(),
-        PRIVATE_DIR,
-        AtFlags::empty(),
-    )?;
-    Ok(())
+    let directory = super::super::unix::open_directory_for_mode(parent, name.as_ref())?;
+    super::super::unix::restrict_directory_handle(&directory)
 }
 
 #[cfg(target_os = "macos")]
@@ -73,9 +47,7 @@ fn restore_directory_access(parent: &File, name: &OsStr) -> io::Result<()> {
         Mode::empty(),
     )?
     .into();
-    super::super::macos::clear_acl(&pinned)?;
-    rustix::fs::fchmod(&pinned, PRIVATE_DIR)?;
-    Ok(())
+    super::super::unix::restrict_directory_handle(&pinned)
 }
 
 pub(super) fn file(parent: &File, name: &OsStr, mode: PinnedFile) -> io::Result<File> {
