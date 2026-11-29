@@ -260,21 +260,4 @@
   .label {
     color: var(--ink-2);
   }
-  /* One row per model: its name in ink, its ID beside it. */
-  .models {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-  .models li {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    min-height: var(--row);
-    overflow-wrap: anywhere;
-  }
-  .models code {
-    color: var(--ink-2);
-    font: var(--text-small) var(--mono);
-  }
 </style>

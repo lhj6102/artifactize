@@ -4,6 +4,9 @@
   import Section from "../shell/Section.svelte";
   import { getSettingsState } from "./settings-state.svelte";
 
+  /** The preset's native isolation facts, as every Chat agent's setup shows them (D-SET-9). */
+  let { isolation }: { isolation: string } = $props();
+
   const s = getSettingsState();
   const status = $derived(s.antigravity);
   const signingIn = $derived(s.antigravityAttempt !== null);
@@ -54,6 +57,8 @@
     <dd>Antigravity CLI</dd>
     <dt>Serves</dt>
     <dd>Chat only</dd>
+    <dt>Isolation</dt>
+    <dd>{isolation}</dd>
   </dl>
   {#if signingIn}
     <div class="row">
