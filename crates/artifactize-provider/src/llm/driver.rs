@@ -14,7 +14,9 @@ use rig_core::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{Attempt, Client, Code, Failure, ModelId, Turn, delivery::Delivery};
+use crate::secret::{Inventory, append_scalar_values};
+
+use super::{Attempt, Client, Code, Failure, ModelId, Turn, delivery::Delivery, protection};
 
 pub const NO_CALLABLE_TOOL: &str = "Provider ended with tool calls but supplied no callable tool.";
 pub const TOKEN_BUDGET: &str = "Provider token budget exceeded.";
@@ -308,11 +310,9 @@ impl<'a> Driver<'a> {
         let name = call.function.name.as_str();
         if request.tools.iter().any(|tool| tool.name == name) {
             let mut checked = call.clone();
-            if self
-                .client
-                .inventory()
-                .scrub_typed(&mut checked)
-                .unwrap_or(true)
+            let inventory = self.client.inventory();
+            if protection::protected_arguments(&call.function.arguments, &inventory)
+                || inventory.scrub_typed(&mut checked).unwrap_or(true)
             {
                 return Err(Failure::new(
                     Code::ProviderError,
@@ -348,9 +348,17 @@ impl<'a> Driver<'a> {
 }
 
 fn scrub_results(
-    inventory: &crate::secret::Inventory,
+    inventory: &Inventory,
     results: &mut [ToolResult],
 ) -> Result<(), serde_json::Error> {
+    if inventory.is_empty() {
+        return Ok(());
+    }
+    if joined_results_contain_secret(inventory, results) {
+        for result in &mut *results {
+            result.content = vec![ToolResultContent::text("")];
+        }
+    }
     inventory.scrub_joined(
         &mut results
             .iter_mut()
@@ -361,10 +369,58 @@ fn scrub_results(
             })
             .collect::<Vec<_>>(),
     );
-    for result in results {
+    for result in &mut *results {
         inventory.scrub_typed(result)?;
     }
+    if joined_results_contain_secret(inventory, results) {
+        for result in results {
+            result.content = vec![ToolResultContent::text("")];
+        }
+    }
     Ok(())
+}
+
+fn joined_results_contain_secret(inventory: &Inventory, results: &[ToolResult]) -> bool {
+    let items = results.iter().flat_map(|result| &result.content);
+    // A text-only batch goes through the line-preserving text scrubber. When a
+    // spelling crosses structured content, don't rewrite its values as prose.
+    if items.clone().all(
+        |item| matches!(item, ToolResultContent::Text(text) if text.additional_params.is_none()),
+    ) {
+        return false;
+    }
+    let mut ordered = String::new();
+    let mut payload = String::new();
+    let mut structured = String::new();
+    for item in items {
+        let start = payload.len();
+        let params = match item {
+            ToolResultContent::Text(text) => {
+                payload.push_str(&text.text);
+                text.additional_params.as_ref()
+            }
+            ToolResultContent::Image(image) => {
+                let text = protection::image_text(image);
+                payload.push_str(text);
+                structured.push_str(text);
+                image.additional_params.as_ref()
+            }
+            ToolResultContent::Json { value } => {
+                append_scalar_values(value, &mut payload);
+                structured.push_str(&payload[start..]);
+                None
+            }
+        };
+        ordered.push_str(&payload[start..]);
+        if let Some(params) = params {
+            let start = structured.len();
+            for value in params.as_map().values() {
+                append_scalar_values(value, &mut structured);
+            }
+            ordered.push_str(&structured[start..]);
+        }
+    }
+    inventory.contains(&ordered) || inventory.contains(&payload) || inventory.contains(&structured)
 }
 
 pub fn text(response: &CompletionResponse) -> String {

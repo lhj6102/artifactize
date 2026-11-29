@@ -278,3 +278,87 @@ fn delivery_never_exports_provider_indices_containing_a_numeric_credential() {
     );
     assert_eq!(sink.take(1, 1)[0].text, "ordinary summary");
 }
+
+#[test]
+fn interleaved_deltas_and_completions_do_not_rejoin_a_literal_or_escaped_key() {
+    use rig_core::message::Reasoning;
+
+    const KEY: &str = "abcdefgh";
+    let inventory = Inventory::new([KEY.into()]);
+    for (head, middle, tail, spelling) in [
+        ("ab", "def", "gh", KEY),
+        ("a%", "63def", "gh", "a%62%63defgh"),
+    ] {
+        let head_end = if head == "ab" { "c" } else { "62%" };
+        let sink = Sink::with_inventory(inventory.clone());
+        let text_block = Block::text(0);
+        let lead = format!("ordinary prefix {head}");
+        sink.delta(DeliveryKind::Text, text_block.clone(), &lead);
+        let mut events = sink.take(1, 1);
+        sink.delta(DeliveryKind::Text, text_block, head_end);
+        events.extend(sink.take(1, 1));
+        sink.delta(DeliveryKind::Summary, Block::summary("fixture", 0), middle);
+        events.extend(sink.take(1, 1));
+        sink.delta(DeliveryKind::Text, Block::text(2), tail);
+        events.extend(sink.take(1, 1));
+        assert_eq!(events[0].text, "ordinary prefix ");
+        sink.final_response(
+            &[
+                AssistantContent::text(format!("{lead}{head_end}")),
+                AssistantContent::Reasoning(
+                    Reasoning {
+                        id: None,
+                        content: vec![
+                            ReasoningContent::Summary(middle.into()),
+                            ReasoningContent::Encrypted("not part of the public view".into()),
+                        ],
+                    }
+                    .sealed("fixture"),
+                ),
+                AssistantContent::text(tail),
+            ],
+            &inventory,
+        );
+        events.extend(sink.take(1, 1));
+        let delivered: String = events.into_iter().map(|event| event.text).collect();
+        assert!(!delivered.contains(KEY));
+        assert!(!delivered.contains(spelling));
+    }
+}
+
+#[test]
+fn a_completion_does_not_finish_a_secret_at_the_end_of_a_published_delta() {
+    let inventory = Inventory::new(["abcdefgh".into()]);
+    let sink = Sink::with_inventory(inventory.clone());
+    // The held final `a` disproves a match from `abc` in the original text,
+    // but an append-only consumer has not received that final `a`.
+    sink.delta(DeliveryKind::Text, Block::text(0), "defghabca");
+    let mut events = sink.take(1, 1);
+    assert_eq!(events[0].text, "defghabc");
+    sink.final_response(&[AssistantContent::text("defghabca")], &inventory);
+    events.extend(sink.take(1, 1));
+    let delivered: String = events.into_iter().map(|event| event.text).collect();
+    assert!(!delivered.contains("abcdefgh"));
+}
+
+#[test]
+fn completed_events_from_separate_drains_cannot_finish_an_escaped_key() {
+    let inventory = Inventory::new(["abcdefgh".into()]);
+    let sink = Sink::with_inventory(inventory);
+    sink.finished(DeliveryKind::Text, Block::text(0), "a%".into());
+    let mut events = sink.take(1, 1);
+    assert_eq!(events[0].text, "a%");
+    sink.finished(
+        DeliveryKind::Summary,
+        Block::summary("fixture", 0),
+        "62cdefgh".into(),
+    );
+    events.extend(sink.take(1, 1));
+    assert!(
+        events
+            .iter()
+            .all(|event| event.state == DeliveryState::Complete)
+    );
+    let delivered: String = events.into_iter().map(|event| event.text).collect();
+    assert!(!delivered.contains("a%62cdefgh"));
+}

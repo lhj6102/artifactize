@@ -151,6 +151,26 @@ impl Inventory {
         clean
     }
 
+    /// Keep only the suffix of previously published, unescaped text that could
+    /// overlap a known secret with the next publication.
+    pub(crate) fn remember_tail(&self, tail: &mut String, text: &str) {
+        let max = self.values.iter().map(String::len).max().unwrap_or(0);
+        let limit = max.saturating_sub(1);
+        let suffix = |text: &str| {
+            let mut start = text.len().saturating_sub(limit);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            start
+        };
+        let start = suffix(text);
+        if start != 0 {
+            tail.clear();
+        }
+        tail.push_str(&text[start..]);
+        tail.drain(..suffix(tail));
+    }
+
     /// Scrub text items as one display stream, retaining their order and item count.
     pub(crate) fn scrub_joined(&self, parts: &mut [&mut String]) {
         if parts.is_empty() || self.is_empty() {

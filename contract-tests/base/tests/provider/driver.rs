@@ -26,7 +26,7 @@ use artifactize_provider::{
     secret::Inventory,
 };
 
-use rig_core::message::AssistantContent;
+use rig_core::message::{AssistantContent, ReasoningContent};
 
 use super::{
     ACCESS_TOKEN, ANTHROPIC_KEY, Endpoint, OPENAI_KEY, REFRESH_TOKEN, Reply, child_root,
@@ -58,7 +58,9 @@ pub(super) struct Caller {
     attempts: Vec<serde_json::Value>,
     output: Vec<serde_json::Value>,
     output_arguments: Vec<serde_json::Value>,
+    ordered_output: Vec<String>,
     delivery: Vec<String>,
+    ordered_delivery: String,
     incoming_history: Vec<serde_json::Value>,
     batches: Vec<serde_json::Value>,
     rotate: Option<std::path::PathBuf>,
@@ -77,13 +79,17 @@ impl Handler for Caller {
             Event::Attempt(attempt) => self.attempts.push(serde_json::to_value(attempt).unwrap()),
             Event::Output { response, .. } => {
                 self.output.push(serde_json::to_value(response).unwrap());
+                self.ordered_output.push(display_text(&response.choice));
                 self.output_arguments
                     .extend(response.choice.iter().filter_map(|item| match item {
                         AssistantContent::ToolCall(call) => Some(call.function.arguments.clone()),
                         _ => None,
                     }));
             }
-            Event::Delivery(delivery) => self.delivery.push(format!("{delivery:?}")),
+            Event::Delivery(delivery) => {
+                self.delivery.push(format!("{delivery:?}"));
+                self.ordered_delivery.push_str(&delivery.text);
+            }
             Event::Tool { result, failed, .. } => {
                 self.results.push(serde_json::to_value(result).unwrap());
                 self.failures.push(*failed);
@@ -816,6 +822,127 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
                 }
             }
         });
+    });
+}
+
+fn display_text(choice: &[AssistantContent]) -> String {
+    let mut joined = String::new();
+    for item in choice {
+        match item {
+            AssistantContent::Text(text) => joined.push_str(&text.text),
+            AssistantContent::Reasoning(sealed) => {
+                for part in &sealed.open(sealed.issuer()).unwrap().content {
+                    if let ReasoningContent::Summary(text) = part {
+                        joined.push_str(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    joined
+}
+
+fn interleaved_response(head: &str, summary: &str, tail: &str) -> Reply {
+    use serde_json::json;
+    let message = |id, text| {
+        json!({
+            "id": id, "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    };
+    let reasoning = json!({
+        "type": "reasoning", "id": "rs_fixture",
+        "summary": [{"type": "summary_text", "text": summary}],
+        "encrypted_content": "opaque provider replay data",
+    });
+    let text_delta = |index, id, delta| {
+        json!({
+            "type": "response.output_text.delta", "output_index": index,
+            "item_id": id, "content_index": 0, "delta": delta,
+        })
+    };
+    let events = [
+        text_delta(0, "msg_head", head),
+        json!({"type":"response.reasoning_summary_text.delta", "output_index": 1,
+            "item_id": "rs_fixture", "summary_index": 0, "delta": summary}),
+        json!({"type":"response.output_item.done", "output_index": 1, "item": reasoning}),
+        text_delta(2, "msg_tail", tail),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_fixture", "object": "response", "created_at": 1,
+                "model": MODEL, "status": "completed",
+                "output": [message("msg_head", head), reasoning, message("msg_tail", tail)],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        }),
+    ];
+    let body = events
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut event)| {
+            event["sequence_number"] = json!(index);
+            format!("data: {event}\n\n")
+        })
+        .collect::<String>();
+    Reply::sse(body)
+}
+
+#[test]
+pub(super) fn prv_scrub_interleaved_text_and_summaries_do_not_disclose_a_key() {
+    scenario(|root| {
+        const KEY: &str = "abcdefgh";
+        const ESCAPED: &str = "a%62cdefgh";
+        let endpoint = Endpoint::new([
+            interleaved_response("abc", "def", "gh"),
+            interleaved_response("a%", "62cdef", "gh"),
+            interleaved_response("before ", "ordinary summary", " after"),
+            interleaved_response("defgh", "a", "bc"),
+        ]);
+        run(async {
+            let location = location(root);
+            providers::save_custom(
+                &location,
+                "fixture-responses".parse().unwrap(),
+                Custom::Endpoint {
+                    api: EndpointApi::OpenaiResponses,
+                    url: endpoint.root().parse().unwrap(),
+                    key: None,
+                },
+                KeyChange::Set(KEY.parse().unwrap()),
+            )
+            .await
+            .unwrap();
+            let (client, model) = connect_route(&location, "fixture-responses");
+            for case in ["literal", "escaped", "ordinary", "repeated"] {
+                let mut caller = Caller::default();
+                let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
+                    panic!("expected final model output");
+                };
+                let answer = display_text(&answer.choice);
+                assert_eq!(caller.ordered_output, std::slice::from_ref(&answer));
+                let transcript = format!("{}{answer}", caller.ordered_delivery);
+                assert!(!transcript.contains(KEY), "literal credential in {case}");
+                assert!(
+                    !transcript.contains(ESCAPED),
+                    "escaped credential in {case}"
+                );
+                if case == "ordinary" {
+                    assert_eq!(answer, "before ordinary summary after");
+                    assert!(caller.ordered_delivery.contains(&answer));
+                }
+                if case == "repeated" {
+                    assert!(caller.ordered_delivery.contains("defghabc"));
+                }
+            }
+        });
+        let requests = endpoint.finish();
+        assert_eq!(requests.len(), 4);
+        for request in requests {
+            assert_eq!(request.method_path(), ("POST", "/responses"));
+            assert_eq!(request.header("authorization"), Some("Bearer abcdefgh"));
+        }
     });
 }
 
