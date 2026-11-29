@@ -5,6 +5,7 @@ artf graph-engine : files & definitions = {
 
   eval connects : standard = {
     title = "The declarations implement the workspace's evaluation graph spec"
+    red_at = "P1"
     instruction = """
       Read @{artf spec-eval-graph} and the definitions in @{artf self}. Use the graph tool
       for the expanded relations: `a -> b [input eval=b/x name=a]` means b/x reads a.
