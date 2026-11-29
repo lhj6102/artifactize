@@ -320,11 +320,18 @@ export class ChatModeState {
     ) {
       return;
     }
-    const id = view.session.id;
+    await this.#submit(view.session.id, view.session.worktree);
+  }
+
+  /** Send what session `id`'s composer holds; the library decides whether the session takes it.
+   * Trust's retry comes here past `send`'s checks of the shown session: the library held the
+   * session while it checked the launcher, so a read from then may still say a turn runs. */
+  async #submit(id: string, worktree: string): Promise<void> {
     const composer = this.composer(id);
     if (!composer) return;
     const text = composer.shown;
     if (text.trim() === "" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
+    const view = this.view?.session.id === id ? this.view : null;
     this.sending.set(id, true);
     this.rejected.delete(id);
     const finish = composer.begin();
@@ -334,7 +341,7 @@ export class ChatModeState {
         finish(false);
         this.trustPrompt = {
           sessionId: id,
-          worktree: view.session.worktree,
+          worktree,
           requirement: outcome.requirement,
           busy: false,
           error: null,
@@ -342,7 +349,7 @@ export class ChatModeState {
         return;
       }
       finish(true);
-      if (view.session.view === "graph") this.replies.set(id, { at: view.turns.length, folded: false });
+      if (view?.session.view === "graph") this.replies.set(id, { at: view.turns.length, folded: false });
       if (this.selected === id) {
         this.error = null;
         await this.read();
@@ -372,7 +379,7 @@ export class ChatModeState {
       );
       this.trustPrompt = null;
       if (this.selected === prompt.sessionId) {
-        await this.send();
+        await this.#submit(prompt.sessionId, prompt.worktree);
       }
     } catch (failure) {
       if (this.trustPrompt?.sessionId === prompt.sessionId) {
