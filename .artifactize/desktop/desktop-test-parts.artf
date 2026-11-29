@@ -5,7 +5,7 @@ artf! desktop-test-part(paths) : files = {
   eval follows-test-rules : standard = {
     title = "The desktop automation harness and integration tests follow the test rules"
     red_at = "P1"
-    instruction = "Read the TEST- rules and M-TAUTOLOGICAL-TESTS of @{artf rules-code-style}. Review the automation harness or Rust integration test files and test helpers in @{artf self}. Other parts have their own reviews: do not duplicate them. Check M-TAUTOLOGICAL-TESTS and every TEST- rule as @{artf rules-code-style} states them. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
+    instruction = "Read the TEST- rules and M-TAUTOLOGICAL-TESTS of @{artf rules-code-style}. Review the automation harness or Rust integration test files and test helpers in @{artf self}. Follow shared fixtures, harness imports, generated bindings and build declarations into @{artf desktop-test-review-context} and @{artf desktop-ui-runtime-inputs} for context only. Other parts have their own reviews: do not duplicate them. Check M-TAUTOLOGICAL-TESTS and every TEST- rule as @{artf rules-code-style} states them. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
   }
 }
 
@@ -17,5 +17,15 @@ artf desktop-test-fixtures = desktop-test-part!(paths = ["tests/support"])
 artf desktop-release-config : files = {
   path = "crates/artifactize-desktop/"
   select = ["Cargo.toml", "build.rs", "capabilities", "capabilities-e2e", "tauri.bundle.json", "tauri.conf.json"]
+  basis = true
+}
+
+// The shared bootstrap is a runtime input, not another review of the harness or E2E code.
+artf desktop-ui-runtime-inputs : files = {
+  path = "crates/artifactize-desktop/"
+  select = [
+    "harness/with-ui-deps.mts", "ui/e2e/build.ts", "ui/e2e/platform.ts", "ui/e2e/portable.ts",
+    "ui/package.json", "ui/pnpm-lock.yaml", "ui/pnpm-workspace.yaml", "ui/patches",
+  ]
   basis = true
 }

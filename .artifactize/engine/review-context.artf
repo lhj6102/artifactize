@@ -1,0 +1,23 @@
+// Module resolution is wider than a review part. Basis inputs let a reviewer follow
+// references without assigning a second review owner or gating it on a sibling's verdict.
+artf split-rust-review-source : files = {
+  path = "crates/"
+  select = [
+    "artifactize-core/Cargo.toml", "artifactize-core/src", "artifactize-core/tests/support",
+    "artifactize-chat/Cargo.toml", "artifactize-chat/src",
+  ]
+  basis = true
+}
+
+// Internal tests share cfg(test) modules, integration support, checked-in fixtures and
+// executable declarations across the Core and CLI parts (and across their crates).
+artf verify-test-review-context : files = {
+  path = "./"
+  select = [
+    "Cargo.toml", "crates/artifactize-core/Cargo.toml", "crates/artifactize-core/src",
+    "crates/artifactize-core/tests/fixtures", "crates/artifactize-core/tests/support",
+    "crates/artifactize/Cargo.toml", "crates/artifactize/src", "crates/artifactize/tests/support",
+    "crates/artifactize/publish.mjs", "examples", "harness/hey-arti",
+  ]
+  basis = true
+}

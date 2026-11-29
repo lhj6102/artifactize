@@ -16,7 +16,7 @@ import type {} from "@wdio/tauri-service";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { PNG } from "pngjs";
+import { createRequire } from "node:module";
 import { homedir, release } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path";
@@ -25,6 +25,7 @@ import { callWindow, makeDirectory, nativePath, newDirectory, readTextIfExists, 
 const WINDOWS = process.platform === "win32";
 const MACOS = process.platform === "darwin";
 const LINUX = process.platform === "linux";
+const requireModule = createRequire(import.meta.url);
 
 /** The modifier of the app's primary shortcuts as a person on this OS presses it. */
 export const primaryModifier: "Meta" | "Control" = MACOS ? "Meta" : "Control";
@@ -857,6 +858,8 @@ export function xwdPng(frame: Buffer): Uint8Array {
   const littleEndian = frame.readUInt32BE(28) === 0;
   const masks = [56, 60, 64].map((offset) => frame.readUInt32BE(offset));
   const shifts = masks.map((mask) => 31 - Math.clz32(mask & -mask));
+  // Loading the platform layer must work before the UI dependencies are installed.
+  const { PNG } = requireModule("pngjs") as typeof import("pngjs");
   const image = new PNG({ width, height });
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const offset = start + y * stride + x * 4;
