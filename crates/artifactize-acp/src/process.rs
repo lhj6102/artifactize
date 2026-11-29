@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::AgentSpec,
-    launcher::{Arguments, Launcher},
+    launcher::{Arguments, Launcher, Sources},
     platform::{self, image::Image, script_stage::Stage},
     redactor::StreamRedactor,
     task::blocking,
@@ -60,8 +60,8 @@ fn installer_command(command: &Install) -> io::Result<process::ResolvedCommand> 
     let program = process::resolve_with(Path::new(name), &command.cwd, |key| {
         platform::environment::lookup(&env, key).map(ToOwned::to_owned)
     })?;
-    if !platform::launch_source::outside_repository(program.path())?
-        || !platform::launch_source::outside_repository(program.canonical_path())?
+    if platform::launch_source::repository_root(program.path())?.is_some()
+        || platform::launch_source::repository_root(program.canonical_path())?.is_some()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -261,15 +261,9 @@ where
                         version,
                     }
                 });
-        let launcher = Launcher::plan(
-            &spec,
-            arguments,
-            &probe_path,
-            worktree.as_deref(),
-            &env,
-            true,
-        )
-        .map_err(io::Error::other)?;
+        let sources = Sources::discover(worktree.as_deref())?;
+        let launcher = Launcher::plan(&spec, arguments, &probe_path, &sources, &env, true)
+            .map_err(io::Error::other)?;
         Ok::<_, io::Error>((
             launcher.executable,
             launcher.args,

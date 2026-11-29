@@ -156,65 +156,6 @@ impl Default for SavedTrust {
     }
 }
 
-/// Resolve an ACP program from an empty private tempdir (never from `worktree`) and, for
-/// built-in presets, reject executables located inside `worktree`.
-pub fn resolve_executable(
-    program: &str,
-    worktree: Option<&Path>,
-    reject_inside_worktree: bool,
-) -> Result<PathBuf, String> {
-    executable_paths(program, worktree, reject_inside_worktree).map(|(_, canonical)| canonical)
-}
-
-/// Return both native lookup spelling (needed for virtualenv layout) and its canonical target.
-pub(crate) fn executable_paths(
-    program: &str,
-    worktree: Option<&Path>,
-    reject_inside_worktree: bool,
-) -> Result<(PathBuf, PathBuf), String> {
-    let probe_dir = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
-        .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
-    let program_path = platform::program_path(program)
-        .map_err(|error| format!("Invalid ACP program path {program:?}: {error}."))?;
-    let resolved = platform::program::resolve(&program_path, probe_dir.path())
-        .map_err(|error| format!("Cannot find ACP executable {program:?}: {error}."))?;
-    let canonical = platform::canonicalize(&resolved).map_err(|error| {
-        format!(
-            "Cannot canonicalize ACP executable {}: {error}.",
-            platform::path_text(&resolved)
-        )
-    })?;
-    if reject_inside_worktree && let Some(worktree) = worktree {
-        outside_worktree(&canonical, worktree)?;
-    }
-    Ok((resolved, canonical))
-}
-
-/// Refuse a built-in preset's resolved executable `canonical` inside `worktree` or its enclosing
-/// Git worktree root, including when locating an executable for a probe.
-pub fn outside_worktree(canonical: &Path, worktree: &Path) -> Result<(), String> {
-    let canonical_worktree =
-        platform::paths::canonical_target(worktree).map_err(|error| error.to_string())?;
-    if platform::is_within(canonical, &canonical_worktree) {
-        return Err(format!(
-            "Refusing to launch built-in ACP preset executable {} located inside the workspace {}.",
-            platform::path_text(canonical),
-            platform::path_text(&canonical_worktree),
-        ));
-    }
-    if let Some(root) = repository::identify(&canonical_worktree).worktree_path {
-        let canonical_root = platform::paths::canonical_target(&root).unwrap_or(root);
-        if platform::is_within(canonical, &canonical_root) {
-            return Err(format!(
-                "Refusing to launch built-in ACP preset executable {} located inside the workspace {}.",
-                platform::path_text(canonical),
-                platform::path_text(&canonical_root),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Pure deterministic digest over an argument vector.
 pub fn hash_args(args: &[String]) -> String {
     let mut hasher = Sha256::new();

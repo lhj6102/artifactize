@@ -1233,7 +1233,8 @@ impl Chat {
         let agent_id = agent_id.clone();
         let requested_agent = agent_id.clone();
         let (name, scope, fingerprint) = crate::task::blocking(move || {
-            let verified = verify_launch(&state, &worktree, &requested_agent)?;
+            let verified = verify_launch(&state, &worktree, &requested_agent)
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>(match verified {
                 Ok(launch) => (
                     launch.name().to_owned(),
@@ -1454,6 +1455,7 @@ impl Chat {
                         let agent_id = agent.clone();
                         let trust_result = crate::task::blocking(move || {
                             verify_launch(&state, &worktree, &agent_id)
+                                .map_err(|error| error.to_string())
                         })
                         .await
                         .map_err(SendError::Failed)?

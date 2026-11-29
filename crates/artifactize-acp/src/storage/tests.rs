@@ -55,6 +55,77 @@ fn pinned_state_rejects_a_repository_above_its_immediate_parent() {
         let Err(error) = Storage::inspect(&state, repo, Tokens::Agents) else {
             panic!("repository-sourced ACP state was accepted");
         };
-        assert!(error.contains("inside the repository"), "{error}");
+        let expected = if repo == Some(checkout.as_path()) {
+            "inside the workspace"
+        } else {
+            "inside the repository"
+        };
+        assert!(error.contains(expected), "{error}");
     }
+}
+
+// Creating directory symlinks on Windows can require privileges the test suite does not have.
+#[cfg(unix)]
+#[test]
+fn a_repository_link_cannot_select_machine_local_agent_state() {
+    let base = crate::test_os::tempdir();
+    let checkout = base.path().join("checkout");
+    let state = base.path().join("state");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let record = "agents.json";
+    Storage::new(&State::at(&state), None, Tokens::Agents)
+        .unwrap()
+        .save(record, &"machine-local agent")
+        .unwrap();
+    let repository_link = checkout.join("config");
+    crate::test_os::link_file(&state, &repository_link);
+    let outside_link = base.path().join("profile");
+    crate::test_os::link_file(&repository_link, &outside_link);
+    let Err(error) = Storage::inspect(&State::at(&outside_link), None, Tokens::Agents) else {
+        panic!("repository-selected ACP state was accepted");
+    };
+    assert!(error.contains("inside the repository"), "{error}");
+}
+
+#[tokio::test]
+async fn custom_configuration_cannot_come_from_separate_git_metadata() {
+    use crate::{catalog, transport::verify_launch};
+
+    let base = crate::test_os::tempdir();
+    let workspace = base.path().join("worktree");
+    let metadata = base.path().join("git-metadata");
+    std::fs::create_dir(&workspace).unwrap();
+    crate::test_os::git(
+        &workspace,
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            metadata.to_str().unwrap(),
+        ],
+    );
+    let state = State::at(&metadata.join("state"));
+    let id: crate::AgentId = "custom-agent".parse().unwrap();
+    catalog::save_custom_agent(
+        &state,
+        None,
+        catalog::CustomAgent {
+            id: id.clone(),
+            name: "Custom agent".into(),
+            command: "unused-outside-command".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            secret_env_keys: Vec::new(),
+            registry: None,
+            entrypoint_sha256: None,
+        },
+        Default::default(),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        verify_launch(&state, &workspace, &id),
+        Err(LaunchError::RepositorySource(message)) if message.contains("git-metadata")
+    ));
 }

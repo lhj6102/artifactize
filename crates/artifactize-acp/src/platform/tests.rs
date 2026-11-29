@@ -40,6 +40,21 @@ pub fn write_shell_fixture(path: &Path, text: &str) {
 }
 
 #[cfg(unix)]
+pub fn link_file(source: &Path, link: &Path) {
+    std::os::unix::fs::symlink(source, link).unwrap();
+}
+
+#[cfg(unix)]
+pub fn write_environment_shim(path: &Path) {
+    std::fs::write(
+        path,
+        "#!/bin/sh\nexec \"$TEST_PROGRAM\" \"$TEST_ENTRY\" \"$@\"\n",
+    )
+    .unwrap();
+    make_executable(path);
+}
+
+#[cfg(unix)]
 pub fn non_unicode_path() -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::OsStr::from_bytes(b"notes-\xff").into()

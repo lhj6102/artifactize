@@ -1,8 +1,8 @@
 //! Typed, trust-checked ACP sessions.
 use crate::{
-    AgentId, ConfigChoice, ConfigOption, Inventory, Problem, State,
+    AgentId, ConfigChoice, ConfigOption, Inventory, LaunchError, Problem, State,
     catalog::{self, AgentSpec},
-    launcher::{Arguments, Launcher},
+    launcher::{Arguments, Launcher, Sources},
     platform,
     process::LiveChild,
     task::blocking,
@@ -58,23 +58,35 @@ impl VerifiedAcpLaunch {
             ))
         })?;
         let identity = repository::identify(worktree);
-        let active_spec = catalog::resolve_spec(&self.spec.id, &self.state, Some(worktree))
-            .map_err(Problem::Failed)?;
+        let sources = Sources::new(Some(worktree), &identity)
+            .map_err(|error| Problem::Failed(error.to_string()))?;
+        let active_spec = catalog::resolve_spec_with_sources(
+            &self.spec.id,
+            &self.state,
+            Some(worktree),
+            Some(&sources),
+        )
+        .map_err(|error| launch_problem(error, &self.redactor(inventory)))?;
         let redactor = inventory.stream_with(
             self.spec
                 .known_secrets()
                 .into_iter()
                 .chain(active_spec.known_secrets()),
         );
+        let environment_digest = active_spec.environment_digest();
+        // A reconfigured agent cannot use the old proof. Still validate the new declaration
+        // with its own environment so an invalid source never produces a trust offer.
+        let updated_env = (environment_digest != self.spec.environment_digest())
+            .then(|| active_spec.managed_env(inventory));
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
             worktree,
-            Some(worktree),
-            env,
+            &sources,
+            updated_env.as_ref().unwrap_or(env),
             stage,
         )
-        .map_err(|message| Problem::Failed(redactor.redact_all(&message)))?;
+        .map_err(|error| launch_problem(error, &redactor))?;
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -101,10 +113,8 @@ impl VerifiedAcpLaunch {
         .map_err(Problem::Failed)?
         {
             Ok(()) if *current == self.fingerprint => {
-                if current.runtime_fingerprint(
-                    catalog::auth_generation(),
-                    &active_spec.environment_digest(),
-                ) != self.runtime_fingerprint
+                if current.runtime_fingerprint(catalog::auth_generation(), &environment_digest)
+                    != self.runtime_fingerprint
                 {
                     return Err(Problem::Failed(
                         "ACP configuration or sign-in changed. Prepare a new agent launch.".into(),
@@ -143,26 +153,37 @@ impl VerifiedAcpLaunch {
     }
 }
 
+fn launch_problem(error: LaunchError, redactor: &StreamRedactor) -> Problem {
+    match error.redacted(redactor) {
+        LaunchError::RepositorySource(message) => Problem::LaunchRefused(message),
+        LaunchError::Other(message) => Problem::Failed(message),
+    }
+}
+
 /// Resolve and fingerprint the executable, then check explicit consent to run the ACP agent in
 /// `worktree`. Missing or outdated consent returns a [`TrustRequirement`] without spawning.
+/// A component from the workspace or its repository returns [`LaunchError::RepositorySource`].
 pub fn verify_launch(
     state: &State,
     worktree: &Path,
     agent_id: &AgentId,
-) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
+) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
     let identity = repository::identify(worktree);
-    let spec = catalog::resolve_spec(agent_id, state, Some(worktree))?;
-    let environment = spec.build_env(true);
-    let redactor = state.inventory().stream_with(spec.known_secrets());
+    let sources = Sources::new(Some(worktree), &identity)?;
+    let inventory = state.inventory();
+    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), Some(&sources))
+        .map_err(|error| error.redacted(&inventory.stream()))?;
+    let environment = spec.managed_env(&inventory);
+    let redactor = inventory.stream_with(spec.known_secrets());
     let fingerprint = Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
         worktree,
-        Some(worktree),
+        &sources,
         &environment,
         false,
     )
-    .map_err(|message| redactor.redact_all(&message))?
+    .map_err(|error| error.redacted(&redactor))?
     .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
     match trust::check_trust(
@@ -224,8 +245,8 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
-        let env = self.spec.build_env(true);
         let inventory = self.state.inventory();
+        let env = self.spec.managed_env(&inventory);
         let (_, directory) =
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)

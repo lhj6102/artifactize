@@ -145,6 +145,7 @@ async fn launch_plan_errors_are_scrubbed_with_the_explicit_profile() {
             .err()
             .expect("the configured program does not exist"),
     ] {
+        let error = error.to_string();
         assert!(error.contains("missing-program"), "{error}");
         assert!(
             !error.contains(MANAGED),

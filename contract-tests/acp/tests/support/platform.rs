@@ -69,6 +69,15 @@ pub fn write_npm_shim(bin: &Path, name: &str) -> PathBuf {
     shim
 }
 
+/// Place the Node image in the fixture's unrelated toolchain checkout.
+pub fn install_node(source: &Path, directory: &Path) -> PathBuf {
+    let runtime = directory.join(executable_name("node"));
+    std::fs::copy(source, &runtime).unwrap();
+    #[cfg(unix)]
+    make_executable(&runtime);
+    runtime
+}
+
 pub fn python_runtime() -> String {
     #[cfg(unix)]
     let name = "python3";
