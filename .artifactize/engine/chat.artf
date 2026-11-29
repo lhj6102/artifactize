@@ -1,20 +1,25 @@
-artf chat-daemon = rust-crate!(
+artf chat-daemon = rust-crate-whole!(
   package = "artifactize-chat",
   contract = "chat",
   contract_artifact = chat-contract-tests,
   contract_builds_with = [base-foundation, base-provider, acp-adapter, chat-client, chat-cli],
-  role = standard,
-  review = {
+  parts = [chat-daemon-turns, chat-daemon-service],
+  extra_evals = {
+    // Check that each file in the review layer is assigned to exactly one checklist part.
     eval review-invariants : strict = {
       title = "The crate preserves the Chat domain's review invariants"
       red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
-        and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
+        and its clients in @{artf spec-chat-client}. Trace only production code from @{artf chat-daemon-turns} through @{artf chat-daemon-service}
         for paths that violate CD-OWNERSHIP-EXCLUSIVE or CD-CALLER-BOUND. In particular, do not
         require a client to reimplement either obligation of the daemon. Each issue names
         the clause and the violating path. Boundary and Guarantee clauses have their own checks.
       """
+    }
+
+    eval review-partition : runtime(command = "node", args = ["@{path review-inputs}", "check", "rust-production", "chat-daemon", "follows-style", "follows-platform"], timeout_ms = 30000) = {
+      title = "Every file in the review layer belongs to exactly one checklist part"
     }
   },
 )
@@ -74,4 +79,20 @@ artf chat-cli = rust-crate!(
 artf chat-cli-internal-tests = rust-internal-tests!(
   package = "artifactize-chat-cli", implementation = chat-cli,
   builds_with = [base-foundation, base-provider, chat-client], role = standard,
+)
+
+artf chat-daemon-turns = rust-production-part!(
+  package = "artifactize-chat", role = standard, review = {}, paths = [
+    "src/acp", "src/acp.rs", "src/acp_state.rs", "src/agent",
+    "src/agent.rs", "src/chat", "src/chat.rs", "src/llm.rs",
+  ],
+)
+
+artf chat-daemon-service = rust-production-part!(
+  package = "artifactize-chat", role = standard, review = {}, paths = [
+    "Cargo.toml", "src/bin", "src/branches.rs", "src/children.rs",
+    "src/daemon", "src/daemon.rs", "src/lib.rs", "src/plugins",
+    "src/plugins.rs", "src/store", "src/store.rs", "src/task.rs",
+    "src/types", "src/types.rs", "src/workspace.rs",
+  ],
 )

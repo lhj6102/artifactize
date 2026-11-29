@@ -1,0 +1,2 @@
+// Project-owned helpers for test-only and aggregate build fingerprints, and review coverage.
+artf review-inputs = { path = "harness/review-inputs.mjs", basis = true }

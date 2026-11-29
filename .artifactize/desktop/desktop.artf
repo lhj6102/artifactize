@@ -89,7 +89,10 @@ tool app = {
 // The app runs headless for the whole review. start builds a candidate into its own
 // session (or snapshots an explicitly prepared one); it never consumes shared Cargo output names.
 artf desktop : app = {
-  parts = [desktop-backend, desktop-design, desktop-e2e-rules, desktop-ui, desktop-ux-features]
+  parts = [
+    desktop-backend, desktop-design, desktop-e2e-rules, desktop-ui, desktop-ux-features,
+    desktop-test-harness, desktop-test-cases, desktop-test-fixtures, desktop-release-config,
+  ]
   path = "crates/artifactize-desktop/"
 
   // Build the frontend input and check every Rust target of the desktop crate with the
@@ -102,9 +105,8 @@ artf desktop : app = {
     ]
   }
 
-  // Check the formatting of the Rust files desktop owns directly: its build script, its
-  // integration tests with their helpers, and the tests' Run worker. The backend's sources are
-  // checked by desktop-backend.
+  // Check the release build script, the integration tests with their helpers, and the
+  // tests' Run worker. The backend's sources are checked by desktop-backend.
   eval fmt : runtime(
       command = "rustfmt",
       args = [
@@ -122,12 +124,6 @@ artf desktop : app = {
     title = "The Rust formatting check passes"
   }
 
-  eval follows-test-rules : standard = {
-    title = "The desktop automation harness and integration tests follow the test rules"
-    red_at = "P1"
-    instruction = "Read the TEST- rules and M-TAUTOLOGICAL-TESTS of @{artf rules-code-style}. Review the automation harness owned by @{artf desktop} (harness/) and its Rust integration tests (tests/). The tests of @{artf desktop-ui} and @{artf desktop-e2e} have their own reviews: do not duplicate them. Check M-TAUTOLOGICAL-TESTS and every TEST- rule as @{artf rules-code-style} states them. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
-  }
-
   // Run eslint over the TypeScript automation harness directly owned by desktop, then type-
   // check it.
   eval lint : runtime(command = "pnpm", args = ["lint"], timeout_ms = 600000) = {
@@ -137,7 +133,24 @@ artf desktop : app = {
   eval release-excludes-test-build : standard = {
     title = "The release app compiles in none of the E2E test build's WebdriverIO plugins"
     red_at = "P1"
-    instruction = "Read E2E-TEST-BUILD-ONLY of the end-to-end rules @{artf desktop-e2e-rules}, which names the WebdriverIO plugins (their Rust crates, capability permissions and the frontend import) that only the E2E test build may get. The release app, its default capabilities and its frontend bundle contain none of them. Read how @{artf desktop} assembles its app: Cargo.toml (features and optional dependencies), build.rs, the capability files and tauri*.json; src/ where it registers plugins, in its part @{artf desktop-backend}; and the frontend entry and build configuration in its part @{artf desktop-ui}. Check the release app, built with the default Cargo features and the default frontend build, against that; how the suite selects the test build is judged by desktop-e2e-infra/follows-rules."
+    instruction = """
+      Read E2E-TEST-BUILD-ONLY of @{artf desktop-e2e-rules}, which names the WebdriverIO
+      plugins (Rust crates, capability permissions and frontend import) only E2E may get.
+      Trace the default Cargo features, build script, capabilities and Tauri configuration in
+      @{artf desktop-release-config}, their plugin registration in @{artf desktop-backend-entry},
+      and the default frontend build and entry in @{artf desktop-ui-entry}. None of the
+      plugins may enter the release app, its default capabilities or its frontend bundle.
+      How the suite selects the test build is judged by desktop-e2e-infra/follows-rules.
+    """
+  }
+
+  // Reject both unassigned files and duplicate checklist owners.
+  eval review-partition : runtime(
+    command = "node",
+    args = ["@{path review-inputs}", "check", "desktop-tests", "desktop", "follows-test-rules"],
+    timeout_ms = 30000,
+  ) = {
+    title = "Every file in the review layer belongs to exactly one checklist part"
   }
 
   // Run the Point test and build the test app, Verify CLI (including its MCP server) and

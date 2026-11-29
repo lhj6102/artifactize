@@ -6,9 +6,45 @@ artf media-capture-lifecycle : files = {
 }
 
 // Media observes the Desktop it records, without gating captures on the Desktop's
-// wiring reviews of either stack. Keep the same source inputs.
-artf media-desktop-capture-source : files = {
+// wiring reviews of either stack. This is only a build fingerprint; the required Agent
+// tool lists source entries without reading their contents.
+tool capture-build = {
+  agent entries = builtin(op = "list", args = ["src"])
+}
+
+artf media-desktop-capture-source : capture-build = {
   basis = true
   path = "crates/artifactize-desktop/"
   select = ["src", "ui"]
+}
+
+// The capture scripts' visible interface: command-line launch and the Svelte markup that
+// publishes the ARIA and data selectors they wait on, not the app's domain implementation.
+artf media-desktop-capture-seam : files = {
+  basis = true
+  path = "crates/artifactize-desktop/"
+  select = [
+    "src/launch.rs", "src/main.rs", "ui/src/App.svelte",
+    "ui/src/chat/ChatMode.svelte", "ui/src/chat/CurrentView.svelte",
+    "ui/src/monitor/ArtifactNode.svelte", "ui/src/monitor/DetailPane.svelte",
+    "ui/src/monitor/GraphStage.svelte", "ui/src/monitor/GraphTools.svelte",
+    "ui/src/monitor/GraphView.svelte", "ui/src/monitor/Monitor.svelte",
+    "ui/src/monitor/Navigator.svelte", "ui/src/monitor/Neighbours.svelte", "ui/src/monitor/Pane.svelte",
+    "ui/src/monitor/RecordDetail.svelte", "ui/src/monitor/RunView.svelte", "ui/src/monitor/SourceGraph.svelte",
+    "ui/src/monitor/Timeline.svelte", "ui/src/monitor/WholeNode.svelte",
+    "ui/src/review/DecisionBar.svelte", "ui/src/review/HumanDetail.svelte",
+    "ui/src/review/Issues.svelte", "ui/src/review/IssuesBox.svelte",
+    "ui/src/review/ReviewMode.svelte", "ui/src/review/ToolLog.svelte",
+    "ui/src/shell/BottomBar.svelte",
+  ]
+}
+
+artf media-capture-drivers : files = {
+  basis = true
+  path = "crates/artifactize-desktop/ui/e2e/"
+  select = [
+    "build.ts", "portable.ts", "platform.ts", "input.ts", "keys.ts",
+    "fixtures/declarations.ts", "fixtures/owned.ts", "fixtures/repo.ts",
+    "views/chat.ts", "views/graph.ts", "views/wait.ts",
+  ]
 }

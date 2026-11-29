@@ -1,0 +1,233 @@
+artf! desktop-ui-part(paths, design) : files = {
+  path = "crates/artifactize-desktop/ui/"
+  select = paths
+
+  eval follows-frontend-style : standard = {
+    title = "The desktop UI follows the frontend checklist"
+    red_at = "P1"
+    instruction = "Read the checklist @{artf rules-frontend-style} and the TEST- rules of @{artf rules-code-style}. Then review the Svelte and TypeScript, and build configuration if present, of @{artf self} against every frontend item, and its tests and test helpers against every TEST- rule. Do not review the generated bindings or end-to-end tests. What the UI's eslint configuration (eslint.config.js) checks mechanically is the lint eval's and is not reviewed again here. For U-LIBRARY-OWNS, read the roles in @{artf spec-desktop-shell} and the flows owned by @{artf spec-verify-library}, @{artf spec-verify-mcp} and @{artf spec-chat-client}; the UI uses the app's view model and never implements those flows or private formats. Tool paths are relative to the Artifact, for example src/main.ts. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
+  }
+
+  ...design
+}
+
+artf desktop-ui-entry = desktop-ui-part!(
+  paths = [
+    "src/App.svelte", "src/TestHost.svelte", "src/app.css", "src/main.ts",
+    "src/test-host.ts", "src/tokens.css", "eslint.config.js", "index.html",
+    "lint", "package.json", "patches", "pnpm-workspace.yaml",
+    "svelte.config.js", "tsconfig.json", "vite.config.ts",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-chat}, @{artf desktop-design-monitor}, @{artf desktop-design-current},
+        @{artf desktop-design-detail}, @{artf desktop-design-review}, @{artf desktop-design-viewers},
+        @{artf desktop-design-settings}, @{artf desktop-design-overlays}.
+        For window entries and shared styles, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-shell = desktop-ui-part!(
+  paths = [
+    "src/shell", "src/pet", "src/ipc/ActivityHost.svelte", "src/ipc/ActivityReader.svelte",
+    "src/ipc/activity-context.test.ts", "src/ipc/activity.svelte.ts", "src/ipc/activity.test.ts", "src/ipc/activity.ts",
+    "src/ipc/client.test.ts", "src/ipc/client.ts", "src/ipc/coalesced.test.ts", "src/ipc/coalesced.ts",
+    "src/ipc/jobs.svelte.ts",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-chat}, @{artf desktop-design-monitor}, @{artf desktop-design-current},
+        @{artf desktop-design-detail}, @{artf desktop-design-review}, @{artf desktop-design-viewers},
+        @{artf desktop-design-settings}, @{artf desktop-design-overlays}.
+        For shell controls, overlays and common hosts, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-chat = desktop-ui-part!(
+  paths = [
+    "src/chat",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-chat}, @{artf desktop-design-current}, @{artf desktop-design-overlays}.
+        For the Chat conversation, Pane, composer, and session views, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-verify = desktop-ui-part!(
+  paths = [
+    "src/monitor/ArtifactStar.svelte", "src/monitor/ArtifactTools.svelte", "src/monitor/ArtifactTools.test.ts",
+    "src/monitor/Definition.svelte", "src/monitor/DetailPane.svelte", "src/monitor/DetailPane.test.ts",
+    "src/monitor/EvalReview.svelte", "src/monitor/Monitor.svelte", "src/monitor/Monitor.test.ts",
+    "src/monitor/Pane.svelte", "src/monitor/RecordDetail.svelte", "src/monitor/RecordDetail.test.ts",
+    "src/monitor/ResultEntries.svelte", "src/monitor/RunView.svelte", "src/monitor/Timeline.svelte",
+    "src/monitor/Transcript.svelte", "src/monitor/Transcript.test.ts", "src/monitor/artifact-star-state.svelte.ts",
+    "src/monitor/artifact-tools.svelte.ts", "src/monitor/browse.svelte.ts", "src/monitor/browse.test.ts",
+    "src/monitor/catalog.fixture.ts", "src/monitor/definitions.svelte.ts", "src/monitor/detail-pane-state.svelte.ts",
+    "src/monitor/detail-width.test.ts", "src/monitor/detail-width.ts", "src/monitor/fixtures.ts",
+    "src/monitor/monitor-state.svelte.ts", "src/monitor/transcript-state.svelte.ts",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-monitor}, @{artf desktop-design-current}, @{artf desktop-design-detail},
+        @{artf desktop-design-chat}, @{artf desktop-design-overlays}.
+        For the Verify Pane, the Main views and the Detail / result panels, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-graph = desktop-ui-part!(
+  paths = [
+    "src/monitor/ArtifactNode.svelte", "src/monitor/GraphFind.svelte", "src/monitor/GraphStage.svelte",
+    "src/monitor/GraphTools.svelte", "src/monitor/GraphView.camera.test.ts", "src/monitor/GraphView.minimize.test.ts",
+    "src/monitor/GraphView.svelte", "src/monitor/Navigator.svelte", "src/monitor/Neighbours.svelte",
+    "src/monitor/SourceGraph.svelte", "src/monitor/SourceGraph.test.ts", "src/monitor/WholeNode.svelte",
+    "src/monitor/camera.ts", "src/monitor/graph-find-state.svelte.ts", "src/monitor/graph-view-state.svelte.ts",
+    "src/monitor/graph-workspace.svelte.ts", "src/monitor/graph.test.ts", "src/monitor/graph.ts",
+    "src/monitor/layout.test.ts", "src/monitor/layout.ts", "src/monitor/neighbours-state.svelte.ts",
+    "src/monitor/parts.ts", "src/monitor/scene.test.ts", "src/monitor/scene.ts",
+    "src/monitor/source-graph-state.svelte.ts",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-monitor}, @{artf desktop-design-current}, @{artf desktop-design-detail},
+        @{artf desktop-design-chat}, @{artf desktop-design-overlays}.
+        For the graph viewport, tools, nodes, edges, overlays and Neighbours shared by Verify, Current, Chat and Detail, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-review = desktop-ui-part!(
+  paths = [
+    "src/review",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-review}, @{artf desktop-design-overlays}.
+        For the Human review windows, conversation and review controls, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-viewers = desktop-ui-part!(
+  paths = [
+    "src/viewers",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-viewers}, @{artf desktop-design-overlays}.
+        For the Artifact Viewer windows and controls, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)
+
+artf desktop-ui-settings = desktop-ui-part!(
+  paths = [
+    "src/settings",
+  ],
+  design = {
+    eval follows-design : standard = {
+      title = "The components follow the applicable design screen and system rules"
+      red_at = "P1"
+      instruction = """
+        Read D-SYS-* and the token roles in index.html of @{artf desktop-design} and the applicable
+        rules and figures in these screens (drawn with mock.css):
+        @{artf desktop-design-settings}, @{artf desktop-design-overlays}.
+        For the Settings windows and controls, trace each applicable D- rule to the Svelte or CSS
+        of @{artf self} that renders it. Judge the named surfaces, lines, tokens, sizes within
+        the stated tolerances, element anatomy and order, selection, hover, focus, and what the rule
+        says to avoid. Apply the visible-way and optional shortcut rule in @{artf desktop-ux-features}.
+        Equivalent markup is fine. Trace token usage, not token parity (checked at desktop-ui).
+        Judge appearance and arrangement, not behaviour. Each issue cites the rule or journey and
+        the concrete code that contradicts it; do not invent requirements or repeat other parts' checks.
+      """
+    }
+  },
+)

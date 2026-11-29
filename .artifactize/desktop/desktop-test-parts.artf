@@ -1,0 +1,21 @@
+artf! desktop-test-part(paths) : files = {
+  path = "crates/artifactize-desktop/"
+  select = paths
+
+  eval follows-test-rules : standard = {
+    title = "The desktop automation harness and integration tests follow the test rules"
+    red_at = "P1"
+    instruction = "Read the TEST- rules and M-TAUTOLOGICAL-TESTS of @{artf rules-code-style}. Review the automation harness or Rust integration test files and test helpers in @{artf self}. Other parts have their own reviews: do not duplicate them. Check M-TAUTOLOGICAL-TESTS and every TEST- rule as @{artf rules-code-style} states them. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
+  }
+}
+
+artf desktop-test-harness = desktop-test-part!(paths = ["harness"])
+artf desktop-test-cases = desktop-test-part!(paths = ["tests/bindings.rs", "tests/commands.rs", "tests/settings.rs"])
+artf desktop-test-fixtures = desktop-test-part!(paths = ["tests/support"])
+
+// The release check traces these build inputs into the platform and frontend entry points.
+artf desktop-release-config : files = {
+  path = "crates/artifactize-desktop/"
+  select = ["Cargo.toml", "build.rs", "capabilities", "capabilities-e2e", "tauri.bundle.json", "tauri.conf.json"]
+  basis = true
+}

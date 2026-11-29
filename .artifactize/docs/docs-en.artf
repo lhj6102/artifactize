@@ -36,23 +36,63 @@ artf docs-en : files = {
     """
   }
 
-  eval matches-engine : standard = {
-    title = "The documentation accurately covers the core workflow, tools, and CLI without dumping internal bounds"
+  eval matches-declarations : standard = {
+    title = "The documentation accurately covers declarations, composition and reuse"
     red_at = "P1"
     instruction = """
-      Review @{artf docs-en} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} for declarations, fingerprints, reuse and how evals get their tools; @{artf spec-verify-library} for graph and status, Run and review flows, and the team review store; @{artf spec-verify-cli} for CLI submission, observation and outcomes; and @{artf spec-verify-mcp} where the CLI and MCP share Run references or reports. Use @{artf verify-contract-tests} for concrete released behavior of those seams.
-      Only for exact public behavior not stated by the seams or exercised by the contract tests, consult the crate that exposes it: @{artf engine-core} for declaration keys, syntax and custom tool session behavior; @{artf engine-tools} for the built-in tool options; and @{artf engine-cli} for CLI commands, flags and defaults not otherwise covered.
-      Check two things:
-      1. No contradiction: every declaration key, command, flag, default, exit code and workflow behavior stated in @{artf docs-en} agrees with the applicable evidence.
-      2. Core user tasks are covered: installing, declaring Artifacts and evals (.artf) with parts and references, running verify and status, fingerprints and reuse, built-in and custom tools (including tool sessions and artifactize-tools), team review store and CI, and the CLI command reference.
+      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} and @{artf spec-verify-library}, with concrete behaviour in @{artf verify-contract-tests}. For exact public syntax, keys, defaults or observable reuse semantics the seams and tests do not state, consult the surface in @{artf docs-verify-declaration-surface}, not its internal algorithms or limits.
+      Every documented declaration key, syntax, default and observable result must agree with the evidence. Cover declaring Artifacts and evals in .artf, parts, references, fingerprints and reuse.
 
-      IMPORTANT — What must NOT be required:
-      - Do NOT require internal validation bounds (such as maximum string or byte lengths, integer ceilings, file or directory entry traversal caps, schema byte limits, character set grammars, or Unicode surrogate counting), exact error message strings, or edge-case refusal/fallback conditions. Omitting those bounds and edge cases is NEVER a mismatch.
-      - Do NOT require legacy upgrade notes for historical versions (such as 0.5, 0.9, 0.11, or 0.16); only `config migrate` for moving declarations into `.artifactize/` belongs in the docs.
-      - How artifactize implements behavior internally (process groups, signals, SQLite journals, transactions, recovery, locking) and the Rust library API are not user-facing. Documentation of them is a mismatch whose fix is to remove it.
+      Do not require internal validation bounds (string or byte lengths, integer ceilings,
+      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
+      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
+      Do not require historical upgrade notes; only config migrate for moving declarations
+      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
+      SQLite journals, transactions, recovery, locking) and the Rust library API are not
+      user-facing; documenting them in this subject is a mismatch.
 
-      Use the file tools and keep paths Artifact-relative.
-      Each statement in @{artf docs-en} that contradicts the applicable evidence above, each core user task above that is not covered, and each internal implementation detail is an issue. Fix the docs, not the code.
+      Use Artifact-relative paths. Each contradiction, missing core user task and internal
+      detail in this subject is an issue. Fix the docs, not the code.
+    """
+  }
+
+  eval matches-tools : standard = {
+    title = "The documentation accurately covers built-in and custom tools"
+    red_at = "P1"
+    instruction = """
+      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} and the observable tool behaviour in @{artf verify-contract-tests}. For exact public options and protocol details not stated there, consult only the declarations, input schemas, CLI options and externally observable lifecycle of @{artf docs-verify-tool-surface}.
+      Every documented tool or session option, default, result and workflow must agree with the evidence. Cover built-in tools and toolsets, custom tools, sessions, and the standalone artifactize-tools interface.
+
+      Do not require internal validation bounds (string or byte lengths, integer ceilings,
+      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
+      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
+      Do not require historical upgrade notes; only config migrate for moving declarations
+      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
+      SQLite journals, transactions, recovery, locking) and the Rust library API are not
+      user-facing; documenting them in this subject is a mismatch.
+
+      Use Artifact-relative paths. Each contradiction, missing core user task and internal
+      detail in this subject is an issue. Fix the docs, not the code.
+    """
+  }
+
+  eval matches-engine : standard = {
+    title = "The documentation accurately covers the core workflow and CLI"
+    red_at = "P1"
+    instruction = """
+      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-library} for graph and status, Run and Review flows, and the team review store; @{artf spec-verify-cli} for CLI submission, observation and outcomes; and @{artf spec-verify-mcp} where CLI and MCP share Run references or reports. Use @{artf verify-contract-tests} for concrete released behaviour and the public CLI command table and options in @{artf engine-cli} only for commands, flags and defaults not otherwise covered.
+      Every documented command, flag, default, exit code and workflow behaviour must agree with the evidence. Cover installing, running verify and status, the team review store and CI, and the CLI command reference.
+
+      Do not require internal validation bounds (string or byte lengths, integer ceilings,
+      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
+      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
+      Do not require historical upgrade notes; only config migrate for moving declarations
+      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
+      SQLite journals, transactions, recovery, locking) and the Rust library API are not
+      user-facing; documenting them in this subject is a mismatch.
+
+      Use Artifact-relative paths. Each contradiction, missing core user task and internal
+      detail in this subject is an issue. Fix the docs, not the code.
     """
   }
 
@@ -60,7 +100,7 @@ artf docs-en : files = {
     title = "The documentation accurately covers the desktop app"
     red_at = "P1"
     instruction = """
-      Review @{artf docs-en} against @{artf desktop-ux-features} and @{artf desktop-design}, starting from src/SUMMARY.md. For the shell's shared Verify and Review behavior, follow @{artf spec-desktop-shell} and @{artf spec-verify-library}; use @{artf spec-verify-cli} for CLI shortcuts and @{artf spec-verify-mcp} for observing Runs submitted through MCP, with concrete behavior in @{artf verify-contract-tests}.
+      Review @{artf docs-en} against @{artf desktop-ux-features} and the user-facing design: @{artf desktop-design}, @{artf desktop-design-chat}, @{artf desktop-design-current}, @{artf desktop-design-detail}, @{artf desktop-design-monitor}, @{artf desktop-design-overlays}, @{artf desktop-design-review}, @{artf desktop-design-settings} and @{artf desktop-design-viewers}. Start from src/SUMMARY.md. For the shell's shared Verify and Review behavior, follow @{artf spec-desktop-shell} and @{artf spec-verify-library}; use @{artf spec-verify-cli} for CLI shortcuts and @{artf spec-verify-mcp} for observing Runs submitted through MCP, with concrete behavior in @{artf verify-contract-tests}.
       Check two things:
       1. No contradiction: every launch mode, flag, pane, view (Run, Current, Detail, Human review, Settings), search syntax, and keyboard/mouse control stated in @{artf docs-en} agrees with the declared user-facing behavior.
       2. Core user tasks are covered: opening and navigating the desktop app (branches, Runs, Current, editing definitions and positions, Detail, waiting Human reviews, Settings).

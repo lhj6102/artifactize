@@ -152,3 +152,133 @@ artf! rust-internal-tests(package, implementation, builds_with = [], role = stri
     deps = [implementation, ...builds_with, engine-cargo-manifest, engine-cargo-lock]
   }
 }
+
+// Large crates use these aspects for review. All selected paths are crate-relative; a
+// module directory automatically includes newly added files. The shared inventory checks
+// on the wholes catch unassigned files and overlapping selectors.
+artf! rust-production-part(package, paths, role = strict,
+  review = {
+    eval review-invariants : strict = {
+      title = "The crate upholds the Verify stack's review invariant"
+      red_at = "P1"
+      instruction = """
+        Read the Review invariants of @{artf spec-verify-engine} and @{artf spec-verify-library}.
+        Review only production code of @{artf self} against each of them that concerns this
+        crate: VE-NO-CHAT-KNOWLEDGE (cite concrete knowledge of a Chat session or store, an
+        ACP catalog or Workspace Trust), VE-ENGINE-OWNS and VE-HARNESS-OWNS (a capability
+        implemented in a crate other than its owner), and LIB-SURFACES-CALL for a surface
+        crate (a flow implemented again, or Verify state read or written outside the
+        library). Boundary and Guarantee clauses have their own checks.
+      """
+    }
+  },
+) : files = {
+  path = "crates/@{param package}/"
+  select = paths
+  fingerprint = { files = paths, ignore = ["/tests/", "src/**/tests.rs", "src/**/tests/"] }
+
+  eval follows-style : role = {
+    title = "The crate's production code follows the code checklist"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-code-style} and review the production Rust code and manifest of
+      @{artf self}. Skip tests/ and every tests.rs and tests/ under src/; TEST- rules and
+      M-TAUTOLOGICAL-TESTS are checked on the test Artifact. Formatting and compiler lints
+      are checked by runtime evals. Each issue names the checklist item and the code that
+      violates it; a preference the checklist does not require is not an issue.
+    """
+  }
+
+  eval follows-platform : role = {
+    title = "The crate's production code follows the platform checklist"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-platform} and review the production Rust code and manifest of
+      @{artf self} against the P- rules. Skip tests/ and every tests.rs and tests/ under
+      src/; the test Artifact has its own platform review. Each issue names the rule and
+      the code that violates it.
+    """
+  }
+
+  ...review
+}
+
+artf! rust-crate-whole(
+  package,
+  contract,
+  contract_artifact,
+  contract_builds_with = [],
+  parts,
+  extra_evals = {},
+) : files = {
+  path = "crates/@{param package}/"
+  parts = parts
+  // An input reference to a whole does not pull its parts into the consumer's reuse key.
+  // Keep this aggregate production-only digest for runtimes that build this crate.
+  fingerprint = script(command = "node", args = ["@{path review-inputs}", "hash", "rust-production"], timeout_ms = 10000)
+
+  // Run the domain's external contract suite, binding only production implementations
+  // and the contract tests, never the crates' private tests.
+  eval contract-pass : runtime(
+    command = "cargo",
+    args = ["test", "--locked", "-p", "contract-tests-@{param contract}"],
+    timeout_ms = 1800000,
+  ) = {
+    title = "The domain's contract tests pass against the built code"
+    deps = [contract_artifact, ...contract_builds_with, engine-cargo-manifest, engine-cargo-lock]
+  }
+
+  ...extra_evals
+}
+
+artf! rust-private-test-part(package, paths, role = strict) : files = {
+  path = "crates/@{param package}/"
+  select = paths
+  fingerprint = script(command = "node", args = ["@{path review-inputs}", "hash", "rust-tests", ...paths], timeout_ms = 10000)
+
+  eval follows-test-rules : role = {
+    title = "The crate's private tests follow the test and platform rules"
+    red_at = "P1"
+    instruction = """
+      Read the TEST- rules and M-TAUTOLOGICAL-TESTS in @{artf rules-code-style}, and the
+      test provisions of @{artf rules-platform}. Review only the tests in @{artf self}:
+      tests/ at the root and every tests.rs and tests/ under src/. Each issue names the rule
+      and the test that violates it. Do not impose a scenario or assertion the rules do not
+      require.
+    """
+  }
+}
+
+artf! rust-tests-whole(package, implementation, builds_with = [], parts, extra_evals) : files = {
+  path = "crates/@{param package}/"
+  parts = parts
+  fingerprint = script(command = "node", args = ["@{path review-inputs}", "hash", "rust-tests"], timeout_ms = 10000)
+
+  // cargo fmt checks every Rust source in the crate, including its private tests.
+  eval fmt : runtime(command = "cargo", args = ["fmt", "--check", "-p", "@{param package}"], timeout_ms = 60000) = {
+    title = "The Rust formatting check passes"
+    deps = [implementation, engine-cargo-manifest, engine-cargo-lock]
+  }
+
+  // Clippy checks all targets, including tests, with warnings treated as errors.
+  eval clippy : runtime(
+    command = "cargo",
+    args = ["clippy", "--locked", "-p", "@{param package}", "--all-targets", "--", "-D", "warnings"],
+    timeout_ms = 1800000,
+  ) = {
+    title = "Clippy passes for every Rust target"
+    deps = [implementation, ...builds_with, engine-cargo-manifest, engine-cargo-lock]
+  }
+
+  // Run the crate's own tests, not the domain's contract suite.
+  eval tests : runtime(
+    command = "cargo",
+    args = ["test", "--locked", "-p", "@{param package}"],
+    timeout_ms = 1800000,
+  ) = {
+    title = "The crate's own Rust tests pass"
+    deps = [implementation, ...builds_with, engine-cargo-manifest, engine-cargo-lock]
+  }
+
+  ...extra_evals
+}

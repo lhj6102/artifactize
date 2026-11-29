@@ -1,0 +1,37 @@
+// Exact public syntax and flags not stated by the seam specs. Documentation reviews use
+// the declaration forms and observable behaviour, not implementation mechanics.
+artf docs-verify-declaration-surface : files = {
+  path = "./"
+  select = [
+    "crates/artifactize-core/src/config.rs",
+    "crates/artifactize-core/src/config/authored_target.rs",
+    "crates/artifactize-core/src/config/discovery.rs",
+    "crates/artifactize-core/src/config/lang.rs",
+    "crates/artifactize-core/src/config/lang",
+    "crates/artifactize-core/src/config/profile.rs",
+    "crates/artifactize-core/src/config/workspace.rs",
+    "crates/artifactize-core/src/graph/schedule.rs",
+    "crates/artifactize-core/src/scope.rs",
+    "crates/artifactize-core/src/cache/content.rs",
+    "crates/artifactize-core/src/cache/key.rs",
+    "crates/artifactize-tools/src/artf/lexer.rs",
+  ]
+  basis = true
+}
+
+artf docs-verify-tool-surface : files = {
+  path = "./"
+  select = [
+    "crates/artifactize-core/src/config/tools.rs",
+    "crates/artifactize-core/src/tools.rs",
+    "crates/artifactize-core/src/tools/sessions.rs",
+    "crates/artifactize-core/src/tools/sessions",
+    "crates/artifactize-tools/src/builtin.rs",
+    "crates/artifactize-tools/src/builtin",
+    "crates/artifactize-tools/src/cli.rs",
+    "crates/artifactize-tools/src/scope.rs",
+    "crates/artifactize-tools/src/scope",
+    "crates/artifactize-tools/src/schema.rs",
+  ]
+  basis = true
+}
