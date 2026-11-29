@@ -98,9 +98,9 @@ try {
 artf virtualization-probe = {
   path = "./"
 
+  // Writes a new AppData file to measure packaged child-process redirection.
   eval appdata : runtime(command = "powershell.exe", args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "write-appdata.ps1"]) = {
     title = "Measure packaged child AppData writes"
-    instruction = "Write a new AppData file to measure packaged child-process redirection."
   }
 }
 '@)

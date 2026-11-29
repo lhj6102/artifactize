@@ -115,45 +115,6 @@ fn set_directory_mode(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// From the root down, prove that no other unprivileged user can rename or replace
-/// any component on which pathname access depends. A trusted sticky directory
-/// (such as the system scratch directory) protects trusted owners' entries.
-pub(super) fn require_safe_parent(parent: &Path) -> io::Result<()> {
-    const SHARED_WRITE: u32 = 0o022;
-    const STICKY: u32 = 0o1000;
-    let ancestors = parent.ancestors().collect::<Vec<_>>();
-    let user = rustix::process::geteuid().as_raw();
-    let unsafe_parent = || {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "private scratch path has an ancestor another user can replace or modify",
-        )
-    };
-    for path in ancestors.into_iter().rev() {
-        #[cfg(target_os = "macos")]
-        let opened = macos::open_directory_for_acl(path)?;
-        #[cfg(target_os = "macos")]
-        let metadata = opened.metadata()?;
-        #[cfg(not(target_os = "macos"))]
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        if metadata.uid() != user && metadata.uid() != 0 {
-            return Err(unsafe_parent());
-        }
-        #[cfg(target_os = "macos")]
-        if !macos::has_no_mutation_grants(&opened)? {
-            return Err(unsafe_parent());
-        }
-        let mode = metadata.mode();
-        if mode & SHARED_WRITE != 0 && mode & STICKY == 0 {
-            return Err(unsafe_parent());
-        }
-    }
-    Ok(())
-}
-
 /// Whether a directory is owned by the current user and has owner-only access.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     let (path, _) = super::super::files::terminal_component(path);

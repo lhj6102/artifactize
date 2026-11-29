@@ -13,8 +13,8 @@ Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-p
 
 - **FND-NO-DOMAIN**: `foundation` knows no LLM, ACP, `.artf`, Chat or Verify concept.
 - **FND-SPAWN**: a spawn runs the executable the caller resolved, in the working directory and with the environment the caller gave, and nothing else. An ordinary spawn does not require that the executable or its path be protected from other users.
-- **FND-PROBE**: the isolation probe gives a working directory that is empty, private to the current user and outside every workspace, and removes it afterwards.
-- **FND-PRIVATE**: a private file or directory is readable and writable only by the current operating-system user, on every supported system.
+- **FND-PROBE**: the isolation probe gives a working directory that is empty, private to the current user and outside every workspace, and removes it afterwards. As with FND-PRIVATE, another operating-system user who can rename entries in its ancestor directories is outside this guarantee.
+- **FND-PRIVATE**: a private file or directory is readable and writable only by the current operating-system user, on every supported system. Protecting its ancestor directories from other operating-system users is not part of this guarantee.
 - **FND-PATHS**: one path names one place: two spellings of the same location normalize to the same value on every supported system.
 
 ## Review invariants

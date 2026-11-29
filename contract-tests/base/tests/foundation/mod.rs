@@ -263,7 +263,7 @@ fn private_files_payload() {
     fs::create_dir(&shared).unwrap();
     platform::share(&shared);
 
-    platform::assert_scratch_is_not_replaceable(&shared);
+    platform::assert_scratch_under_shared_parent(&shared);
     platform::share_scratch(&shared);
     let temporary = temp_in(&shared);
     platform::assert_owner_only(temporary.path());
