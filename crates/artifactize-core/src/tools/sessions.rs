@@ -264,7 +264,7 @@ async fn supervise(
 ) -> Result<(), String> {
     // Once a supervisor may admit a process, only confirmed cleanup may delete
     // its journal. Panic or an unexpected return must not invoke TempDir::drop.
-    let path = directory.keep();
+    let path = directory.keep().map_err(|error| error.to_string())?;
     let mut cleanup = supervise_inner(
         start,
         stop,

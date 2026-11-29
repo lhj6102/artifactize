@@ -59,6 +59,17 @@ fn acl_grants_are_rejected_and_do_not_survive_private_creation_or_restriction() 
     assert!(is_private_dir(temporary.path()).unwrap());
 }
 
+#[test]
+fn mutation_acl_blocks_a_scratch_lease() {
+    let parent = tempfile::tempdir().unwrap();
+    apply_acl(
+        &File::open(parent.path()).unwrap(),
+        c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::allow:delete_child\n",
+    );
+    let result = private_tempdir_in("acl-", parent.path());
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}
+
 #[tokio::test]
 async fn ordinary_spawn_allows_an_ancestor_that_gained_an_acl_grant_while_held() {
     use crate::platform::process::{resolved_command, spawn_gated};

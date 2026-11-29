@@ -87,7 +87,7 @@ pub(crate) async fn reserve(
             .to_str()
             .expect("generated run directory names are ASCII")
             .to_owned();
-        let _ = directory.keep();
+        directory.keep().map_err(|e| e.to_string())?;
         let run = Run {
             modes: options.modes.clone(),
             control: Some(crate::runs::Control::starting()?),

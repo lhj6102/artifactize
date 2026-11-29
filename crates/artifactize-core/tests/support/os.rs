@@ -3070,6 +3070,22 @@ pub fn temp_root() -> std::path::PathBuf {
     canonical(&std::env::temp_dir())
 }
 
+/// The persistent scratch seam needs a parent that remains protected after handle release.
+/// Windows users can configure a shared temporary directory, unlike their profile root.
+#[cfg(windows)]
+pub fn persistent_scratch_fixture() -> tempfile::TempDir {
+    tempdir_in(
+        &std::env::home_dir().expect("Windows user profile"),
+        "persistent-scratch-",
+    )
+}
+
+// A normal Unix temporary root protects the fixture's name with the sticky bit.
+#[cfg(unix)]
+pub fn persistent_scratch_fixture() -> tempfile::TempDir {
+    tempdir()
+}
+
 /// Atomically reserve a named fixture under an explicitly chosen physical parent.
 pub fn tempdir_in(parent: &Path, prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()

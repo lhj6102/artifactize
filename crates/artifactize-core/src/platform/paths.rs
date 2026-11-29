@@ -24,7 +24,7 @@ pub(crate) fn target_is_dir(path: &Path) -> bool {
     path.is_dir()
 }
 
-pub(crate) use artifactize_foundation::platform::paths::canonical_target;
+pub(crate) use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
 
 /// Whether a prospective directory can be reused, without following links or resolving
 /// another spelling on case-insensitive filesystems. Refuse case variants on all volumes so
@@ -425,7 +425,7 @@ pub(crate) fn ipc_identity(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Relative path below an ancestor, using volume identity for alias-equivalent ancestor names.
 pub(crate) fn relative_beneath(path: &Path, root: &Path) -> Option<PathBuf> {
-    let path = canonical_target(path).unwrap_or_else(|_| path.to_owned());
+    let path = resolve_target(path).unwrap_or_else(|_| path.to_owned());
     let root = canonical_target(root).unwrap_or_else(|_| root.to_owned());
     let ancestor = path
         .ancestors()

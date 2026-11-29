@@ -16,8 +16,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
-        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -26,16 +26,18 @@ use windows_sys::Win32::{
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
         },
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-        GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+        GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
         TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileIdInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx, GetFileType, READ_CONTROL, ReOpenFile, WRITE_DAC,
+        WRITE_OWNER,
     },
     System::{
         SystemServices::{
@@ -200,10 +202,20 @@ fn restrict(handle: HANDLE, directory: bool) -> io::Result<()> {
 }
 
 /// The closest Windows reading of Unix's "no group or other bits": the owner is the current
-/// user, or Administrators or SYSTEM, who can take ownership of anything anyway; and every
+/// user or a privileged system principal; and every
 /// ACE that can grant access now or on a descendant names the current user. Deny ACEs
 /// grant nothing; unfamiliar ACEs fail closed, as does a NULL DACL.
 fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
+    protected_acl(handle, Protection::OwnerOnly)
+}
+
+#[derive(Clone, Copy)]
+enum Protection {
+    OwnerOnly,
+    PersistentPath,
+}
+
+fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor = ptr::null_mut();
@@ -227,13 +239,7 @@ fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
     let _descriptor = Local(descriptor);
     let user = current_user()?;
     let user = user.sid();
-    // SAFETY: valid SIDs from GetSecurityInfo and the token.
-    let owned = unsafe {
-        EqualSid(owner, user) != 0
-            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-            || IsWellKnownSid(owner, WinLocalSystemSid) != 0
-    };
-    if !owned || dacl.is_null() {
+    if !trusted_sid(owner, user) || dacl.is_null() {
         return Ok(false);
     }
     let mut size = ACL_SIZE_INFORMATION::default();
@@ -259,10 +265,30 @@ fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
         let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
         match u32::from(header.AceType) {
             ACCESS_ALLOWED_ACE_TYPE => {
-                // SAFETY: an ACCESS_ALLOWED_ACE's SID starts at its SidStart field.
-                let sid = unsafe { &raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart };
-                // SAFETY: both are valid SIDs.
-                if unsafe { EqualSid(sid.cast(), user) } == 0 {
+                // SAFETY: this type has the access mask and a valid SID starting at SidStart.
+                let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                let sid = ptr::from_ref(&allowed.SidStart).cast_mut().cast();
+                // SAFETY: both SIDs remain live throughout the comparison.
+                let current_user = unsafe { EqualSid(sid, user) } != 0;
+                let permitted = match protection {
+                    Protection::OwnerOnly => current_user,
+                    Protection::PersistentPath => {
+                        // The child and each ancestor are checked separately, so a grant
+                        // that applies only upon inheritance cannot change this directory.
+                        const REPLACE: u32 = DELETE
+                            | FILE_DELETE_CHILD
+                            | WRITE_DAC
+                            | WRITE_OWNER
+                            | FILE_WRITE_ATTRIBUTES
+                            | FILE_WRITE_EA
+                            | GENERIC_WRITE
+                            | GENERIC_ALL;
+                        u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                            || allowed.Mask & REPLACE == 0
+                            || trusted_sid(sid, user)
+                    }
+                };
+                if !permitted {
                     return Ok(false);
                 }
             }
@@ -274,6 +300,30 @@ fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn trusted_sid(sid: PSID, user: PSID) -> bool {
+    #[repr(C)]
+    struct ServiceSid {
+        header: [u8; 8],
+        subauthorities: [u32; 6],
+    }
+    // NT SERVICE\TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)
+    // owns the system volume root on standard Windows installations.
+    const TRUSTED_INSTALLER: ServiceSid = ServiceSid {
+        header: [1, 6, 0, 0, 0, 0, 0, 5],
+        subauthorities: [
+            80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
+        ],
+    };
+    // SAFETY: the input SIDs come from live native queries, and the constant has the
+    // Windows SID revision, authority and count followed by six aligned subauthorities.
+    unsafe {
+        EqualSid(sid, user) != 0
+            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            || EqualSid(sid, ptr::from_ref(&TRUSTED_INSTALLER).cast_mut().cast()) != 0
+    }
 }
 
 /// A protected DACL with one ACE granting the current user full control. A directory's ACE
@@ -430,15 +480,73 @@ pub fn is_owner_only(file: &File) -> io::Result<bool> {
     owner_only_handle(file.as_raw_handle())
 }
 
+/// Walk from the volume root without following reparse points. Keep every directory open
+/// without delete sharing so an ancestor cannot be renamed while a scratch name is in use.
+pub(super) fn pin_scratch_parent(path: &Path) -> io::Result<Vec<File>> {
+    let ancestors = path.ancestors().collect::<Vec<_>>();
+    ancestors
+        .into_iter()
+        .rev()
+        .map(|path| {
+            let file = super::super::files::open_no_follow(
+                OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
+                path,
+            )?;
+            if !file.metadata()?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(file)
+        })
+        .collect()
+}
+
+/// A lease can be detached only if its pathname will remain safe without the guards.
+pub(super) fn require_persistent_parent(guards: &[File]) -> io::Result<()> {
+    for directory in guards {
+        if !protected_acl(directory.as_raw_handle(), Protection::PersistentPath)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot keep private scratch under an ancestor another user can replace or modify",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn empty_scratch(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    retry_removal(|| {
+        for child in std::fs::read_dir(path)? {
+            let child = child?;
+            let kind = child.file_type()?;
+            if kind.is_symlink_dir() {
+                std::fs::remove_dir(child.path())?;
+            } else if kind.is_dir() {
+                std::fs::remove_dir_all(child.path())?;
+            } else {
+                std::fs::remove_file(child.path())?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Removal never traverses junctions. On Windows a process or a closing Job may
 /// still own handles, so retry transient sharing failures within a fixed bound.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    retry_removal(|| std::fs::remove_dir_all(path))
+}
+
+fn retry_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     const RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     // Closing handles often clears the conflict quickly; a short sleep yields without spinning.
     const SHARING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
     let deadline = std::time::Instant::now() + RECOVERY_TIMEOUT;
     loop {
-        match std::fs::remove_dir_all(path) {
+        match remove() {
             Err(error)
                 if error.raw_os_error().is_some_and(|code| {
                     code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32

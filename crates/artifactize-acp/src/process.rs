@@ -1,7 +1,5 @@
 //! Owned bounded probes and native sign-in processes.
-use artifactize_foundation::platform::process::{
-    self, Child, ChildIdentity, ProcessOutcome, ResolvedCommand,
-};
+use artifactize_foundation::platform::process::{self, Child, ChildIdentity, ProcessOutcome};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -26,7 +24,9 @@ use crate::{
     task::blocking,
     wire::IsolatedConnection,
 };
-use artifactize_foundation::platform::executable::{Executable, Launch, Lease, OpenedExecutable};
+use artifactize_foundation::platform::executable::{
+    Admission, Console, Executable, Launch, OpenedExecutable,
+};
 pub use process::terminate;
 
 /// Installation runs host package managers, not an ACP launch declaration. Keep that
@@ -89,29 +89,22 @@ pub(crate) struct LiveChild {
 }
 
 impl LiveChild {
-    pub async fn spawn<R, F>(
-        command: ResolvedCommand,
-        before_admit: impl FnOnce(ChildIdentity) -> F,
-    ) -> io::Result<(Child, Self, R)>
-    where
-        F: Future<Output = io::Result<R>>,
-    {
-        let image = Image::for_command(Path::new(command.as_std().get_program()))?;
-        let (gate, spawning) = process::spawn_gated(command)?;
-        let gate = gate.identify().await?;
-        let owner = process::child_identity(gate.pid())?;
-        let registration = before_admit(owner).await?;
-        gate.admit()?;
-        let mut child = spawning.await.map_err(io::Error::other)??;
-        let live = Self { image, owner };
-        if !matches!(child.try_wait_leader(), Ok(None)) || live.check().is_err() {
-            let _ = terminate(&mut child).await;
+    pub fn identify(admission: Admission) -> io::Result<Self> {
+        Ok(Self {
+            image: Image::for_command(&admission.image)?,
+            owner: admission.identity,
+        })
+    }
+
+    pub async fn validate(&self, child: &mut Child) -> io::Result<()> {
+        if !matches!(child.try_wait_leader(), Ok(None)) || self.check().is_err() {
+            let _ = terminate(child).await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "ACP process did not start with the admitted executable image",
             ));
         }
-        Ok((child, live, registration))
+        Ok(())
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -137,7 +130,6 @@ impl LiveChild {
 /// An isolated agent invocation retains its pinned image and staged code.
 pub(crate) struct IsolatedChild {
     child: Child,
-    _image: Lease,
     script: Option<Arc<Stage>>,
 }
 
@@ -181,19 +173,9 @@ pub(crate) async fn spawn_isolated(
         environment,
         match invocation {
             Invocation::Probe => NativeAdmission::Probe,
-            Invocation::SignIn => NativeAdmission::Attest,
+            Invocation::SignIn => NativeAdmission::SignIn,
         },
-        |command| async move {
-            let child = match invocation {
-                Invocation::Probe => {
-                    let (gate, spawning) = process::spawn_gated(command)?;
-                    gate.identify().await?.admit()?;
-                    spawning.await.map_err(io::Error::other)??
-                }
-                Invocation::SignIn => platform::spawn_windowless_verified(command).await?,
-            };
-            Ok((child, ()))
-        },
+        async |_| Ok(()),
     )
     .await?;
     Ok(child)
@@ -220,10 +202,12 @@ impl IsolatedAuthority {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum NativeAdmission {
     /// No user consent or expected digest: bind the selected native image without hashing it.
     Probe,
     Attest,
+    SignIn,
 }
 
 pub(crate) async fn spawn_isolated_acp(
@@ -243,12 +227,10 @@ pub(crate) async fn spawn_isolated_acp(
         worktree,
         environment,
         admission,
-        |command| async move {
-            let (child, live, ()) = LiveChild::spawn(command, async |_| Ok(())).await?;
-            Ok((child, live))
-        },
+        async |admission| LiveChild::identify(admission),
     )
     .await?;
+    live.validate(&mut child).await?;
     let authority = IsolatedAuthority {
         live,
         script: child.script.clone(),
@@ -267,10 +249,10 @@ async fn spawn_isolated_with<T, F>(
     worktree: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
     admission: NativeAdmission,
-    spawn: impl FnOnce(ResolvedCommand) -> F,
+    before_admit: impl FnOnce(Admission) -> F,
 ) -> io::Result<(IsolatedChild, T)>
 where
-    F: Future<Output = io::Result<(Child, T)>>,
+    F: Future<Output = io::Result<T>>,
 {
     enum LaunchImage {
         Native(OpenedExecutable),
@@ -328,13 +310,17 @@ where
     })
     .await??;
     let script = stage.as_ref();
-    let spawn = |command| async move {
+    let registered = |admission| async move {
         if let Some(script) = script {
             Stage::verify_async(script).await?;
         }
-        spawn(command).await
+        before_admit(admission).await
     };
-    let ((child, binding), image) = match executable {
+    let console = match admission {
+        NativeAdmission::SignIn => Console::Hidden,
+        _ => Console::Inherit,
+    };
+    let (child, binding) = match executable {
         LaunchImage::Native(executable) => {
             Launch {
                 executable,
@@ -343,7 +329,7 @@ where
                 args: &args,
                 environment,
             }
-            .spawn_native_with(spawn)
+            .spawn_native_registered(console, registered)
             .await?
         }
         LaunchImage::Attested(executable) => {
@@ -354,14 +340,13 @@ where
                 args: &args,
                 environment,
             }
-            .spawn_with(spawn)
+            .spawn_registered(console, registered)
             .await?
         }
     };
     Ok((
         IsolatedChild {
             child,
-            _image: image,
             script: stage,
         },
         binding,

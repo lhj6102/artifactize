@@ -119,7 +119,14 @@ pub(crate) fn isolated_probe_in(
     parent: &Path,
     workspace: Option<&Path>,
 ) -> Result<crate::platform::PrivateTempDir, artifactize_foundation::platform::probe::Error> {
-    artifactize_foundation::platform::probe::directory(prefix, parent, workspace, |ancestor| {
-        crate::platform::entry_exists(&ancestor.join(".git"))
-    })
+    use artifactize_foundation::platform::probe::{Markers, directory};
+    directory(
+        prefix,
+        parent,
+        workspace.as_slice(),
+        &Markers {
+            names: &[".git"],
+            suffixes: &[],
+        },
+    )
 }

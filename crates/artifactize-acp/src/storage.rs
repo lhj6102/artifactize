@@ -186,7 +186,7 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let root = platform::paths::canonical_target(&state.root).map_err(|err| err.to_string())?;
+        let root = platform::paths::resolve_target(&state.root).map_err(|err| err.to_string())?;
         if let Some(directory) = &state.directory {
             return Self::owned(root, directory, repo, tokens, create);
         }
@@ -199,7 +199,7 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let directory = platform::paths::canonical_target(directory).map_err(|e| e.to_string())?;
+        let directory = platform::paths::resolve_target(directory).map_err(|e| e.to_string())?;
         let checked = CheckedDirectory::open(&directory, repo, tokens)?;
         let checked = if create && checked.directory.is_none() {
             platform::create_private_dir_all(&directory).map_err(|e| e.to_string())?;

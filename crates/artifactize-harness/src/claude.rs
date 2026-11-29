@@ -164,7 +164,7 @@ pub struct Host<'a> {
     pub environment: Environment,
     pub temporary_parent: &'a Path,
     pub workspace: Option<&'a Path>,
-    pub is_project: fn(&Path) -> std::io::Result<bool>,
+    pub markers: probe::Markers<'a>,
 }
 
 impl Host<'_> {
@@ -172,8 +172,8 @@ impl Host<'_> {
         probe::directory(
             prefix,
             self.temporary_parent,
-            self.workspace,
-            self.is_project,
+            self.workspace.as_slice(),
+            &self.markers,
         )
     }
 }

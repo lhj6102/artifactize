@@ -51,10 +51,9 @@ pub(crate) fn recover(owner: &Owner) -> io::Result<()> {
     Ok(())
 }
 
-/// Keep the death record, and any verified-image lease, for the life of the native child.
+/// Keep the death record for the life of the native child.
 pub(crate) struct ChildLease {
     pub child: Child,
-    _image: Option<executable::Lease>,
     _registration: Registration,
 }
 
@@ -62,10 +61,13 @@ pub(crate) async fn spawn_verified(
     owner: &Owner,
     launch: executable::Launch<'_>,
 ) -> io::Result<ChildLease> {
-    let ((child, registration), image) = launch.spawn_with(|command| admit(owner, command)).await?;
+    let (child, registration) = launch
+        .spawn_registered(executable::Console::Inherit, async |admission| {
+            Registration::new(owner, admission.identity)
+        })
+        .await?;
     Ok(ChildLease {
         child,
-        _image: Some(image),
         _registration: registration,
     })
 }
@@ -91,7 +93,6 @@ pub(crate) async fn spawn_plugin(
     let (child, registration) = admit(owner, command).await?;
     Ok(ChildLease {
         child,
-        _image: None,
         _registration: registration,
     })
 }

@@ -1,5 +1,7 @@
 use super::canonical_target;
 
+// Only verbatim Windows syntax distinguishes the trailing-dot fixture name.
+#[cfg(windows)]
 #[test]
 fn verbatim_components_are_not_reparsed_as_plain_win32_names() {
     let root = tempfile::tempdir().unwrap();
@@ -15,5 +17,20 @@ fn verbatim_components_are_not_reparsed_as_plain_win32_names() {
     assert_eq!(
         std::fs::read(canonical_target(&plain).unwrap()).unwrap(),
         b"plain"
+    );
+}
+
+#[test]
+fn missing_suffix_uses_the_existing_ancestors_native_case_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let present = root.path().join("Existing");
+    std::fs::create_dir(&present).unwrap();
+    let alternate = root.path().join("EXISTING");
+    // Observe the real filesystem, without assuming a policy from the host OS.
+    let insensitive = alternate.is_dir();
+    assert_eq!(
+        canonical_target(&present.join("NewDirectory/NéwFile")).unwrap()
+            == canonical_target(&present.join("NEWDIRECTORY/NÉWFILE")).unwrap(),
+        insensitive,
     );
 }

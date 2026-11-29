@@ -260,3 +260,36 @@ pub fn user_environment(command: &mut std::process::Command, home: &Path) {
 pub fn user_environment(command: &mut std::process::Command, home: &Path) {
     command.env("USERPROFILE", home);
 }
+
+// Unix sticky directories allow untrusted create, but deny replacing another user's entry.
+#[cfg(unix)]
+pub fn share_scratch(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o1777)).unwrap();
+}
+
+// Windows accepts writable scratch parents by denying delete sharing at native creation.
+#[cfg(windows)]
+pub use share as share_scratch;
+
+// Unix cannot pin the pathname against a user with write permission on a non-sticky parent.
+#[cfg(unix)]
+pub fn assert_scratch_is_not_replaceable(parent: &Path) {
+    use artifactize_foundation::platform::private::private_tempdir_in;
+    let result = private_tempdir_in("protected-", parent);
+    assert!(matches!(result, Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied));
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+}
+
+// Windows deny-delete sharing applies even to an owner who could otherwise rename it.
+#[cfg(windows)]
+pub fn assert_scratch_is_not_replaceable(parent: &Path) {
+    let lease = super::temp_in(parent);
+    let name = lease.path().to_owned();
+    let sibling = parent.with_extension("old");
+    assert!(fs::rename(parent, &sibling).is_err());
+    assert!(fs::rename(&name, parent.join("replaced")).is_err());
+    fs::write(name.join("record"), "protected output").unwrap();
+    lease.close().unwrap();
+    assert!(!name.exists());
+}

@@ -22,6 +22,8 @@ use unix as native;
 mod windows;
 #[cfg(windows)]
 use windows as native;
+#[cfg(windows)]
+pub(super) use windows::create_scratch;
 
 #[derive(Clone, Debug)]
 pub struct PinnedDir(Arc<File>);

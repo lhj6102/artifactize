@@ -73,22 +73,33 @@ impl Fixture {
     }
 }
 
-async fn assert_child(child: tokio::process::Child, marker: &str) {
-    let output = child.wait_with_output().await.unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(marker),
-        "{output:?}"
+async fn assert_child(mut child: Child, marker: &str) {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout().take().unwrap();
+    let mut stderr = child.stderr().take().unwrap();
+    let mut output = String::new();
+    let mut diagnostic = String::new();
+    let (out, err) = tokio::join!(
+        stdout.read_to_string(&mut output),
+        stderr.read_to_string(&mut diagnostic)
     );
+    out.unwrap();
+    err.unwrap();
+    assert!(
+        child.wait().await.unwrap().success(),
+        "{output}\n{diagnostic}"
+    );
+    assert!(output.contains(marker), "{output}\n{diagnostic}");
+    child.cleanup().await.unwrap();
 }
 
 #[tokio::test]
 async fn launch_uses_the_verified_bytes_cwd_and_environment() {
     let fixture = Fixture::new();
     let path = fixture.native_image();
-    let (child, _stage) = fixture
+    let child = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with(async |command| command.spawn())
+        .spawn()
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
@@ -105,7 +116,9 @@ async fn native_binding_does_not_admit_a_script() {
     let executable = OpenedExecutable::from_file(&path, open_executable(&path).unwrap()).unwrap();
     let result = fixture
         .launch(executable, &[])
-        .spawn_native_with::<(), _>(async |_| panic!("a script reached native admission"))
+        .spawn_native_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a script reached native admission")
+        })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
 }
@@ -127,7 +140,9 @@ async fn modified_bytes_never_reach_spawn() {
         .unwrap();
     let result = fixture
         .launch(executable, &[])
-        .spawn_with::<(), _>(async |_| panic!("a changed executable reached spawn"))
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a changed executable reached spawn")
+        })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
@@ -141,9 +156,9 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     let path = fixture.script("verified.cmd", "@type \"%~dp0sibling.txt\"\r\n");
     use tokio::io::AsyncReadExt;
 
-    let (mut child, lease) = fixture
+    let mut child = fixture
         .launch(Executable::open(&path).unwrap(), &[])
-        .spawn_with(crate::platform::process::spawn_now)
+        .spawn()
         .await
         .unwrap();
     assert!(std::fs::remove_file(&path).is_err());
@@ -158,7 +173,6 @@ async fn verified_batch_path_is_pinned_for_the_launch_lease() {
     assert!(child.wait().await.unwrap().success());
     assert!(output.contains("verified script"));
     drop(child);
-    drop(lease);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -170,9 +184,9 @@ async fn extensionless_launch_uses_only_the_verified_image() {
     let fixture = Fixture::new();
     let path = fixture.copy_program("verified");
     fixture.script("verified.exe", "not the program");
-    let (child, _stage) = fixture
+    let child = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with(async |command| command.spawn())
+        .spawn()
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
@@ -188,13 +202,12 @@ async fn verified_windows_image_excludes_writers_and_keeps_its_application_direc
     assert!(Executable::open(&path).is_err());
     drop(writer);
 
-    let (child, _lease) = fixture
+    let (child, ()) = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with(async |command| {
-            let program = Path::new(command.as_std().get_program());
-            assert_eq!(canonicalize(program)?, canonicalize(&path)?);
+        .spawn_registered(Console::Inherit, async |admission| {
+            assert_eq!(canonicalize(&admission.image)?, canonicalize(&path)?);
             assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
-            command.spawn()
+            Ok(())
         })
         .await
         .unwrap();
@@ -207,11 +220,11 @@ async fn verified_windows_image_excludes_writers_and_keeps_its_application_direc
 async fn editing_the_source_after_staging_cannot_change_the_launched_image() {
     let fixture = Fixture::new();
     let path = fixture.copy_program("verified");
-    let (child, _stage) = fixture
+    let (child, ()) = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with(async |staged| {
+        .spawn_registered(Console::Inherit, async |_| {
             std::fs::write(&path, b"changed bytes").unwrap();
-            staged.spawn()
+            Ok(())
         })
         .await
         .unwrap();
@@ -227,12 +240,12 @@ async fn a_verified_script_passes_its_arguments_to_the_protected_interpreter() {
         "script",
         "#!/bin/sh\nprintf 'script argument: %s\\n' \"$1\"\n",
     );
-    let (child, _stage) = fixture
+    let child = fixture
         .launch(
             Executable::open(&script).unwrap(),
             &["literal value".into()],
         )
-        .spawn_with(async |command| command.spawn())
+        .spawn()
         .await
         .unwrap();
     assert_child(child, "script argument: literal value").await;
@@ -251,7 +264,9 @@ async fn a_verified_script_cannot_delegate_to_a_shared_interpreter_directory() {
     let script = fixture.script("script", &format!("#!{}\n", interpreter.display()));
     let result = fixture
         .launch(Executable::open(&script).unwrap(), &[])
-        .spawn_with::<(), _>(async |_| panic!("a shared interpreter reached spawn"))
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a shared interpreter reached spawn")
+        })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
@@ -264,14 +279,11 @@ async fn launch_rejects_a_changed_staged_path() {
     let path = fixture.test_binary();
     let result = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with(async |command| {
-            let staged = command.as_std().get_program().to_owned();
-            let (gate, spawning) = crate::platform::process::spawn_gated(command)?;
-            let gate = gate.identify().await?;
+        .spawn_registered(Console::Inherit, async |admission| {
+            let staged = admission.image;
             std::fs::remove_file(&staged).unwrap();
             std::fs::copy(&path, &staged).unwrap();
-            gate.admit()?;
-            spawning.await.unwrap()
+            Ok(())
         })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
@@ -293,7 +305,9 @@ async fn launch_rejects_an_elf_with_a_non_native_class() {
         .unwrap();
     let result = fixture
         .launch(Executable::open(&path).unwrap(), &fixture.args)
-        .spawn_with::<(), _>(async |_| panic!("a non-native ELF class reached spawn"))
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a non-native ELF class reached spawn")
+        })
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
 }
@@ -311,7 +325,9 @@ async fn a_script_cannot_delegate_its_interpreter_to_a_procfs_descriptor() {
     );
     let result = fixture
         .launch(Executable::open(&script).unwrap(), &[])
-        .spawn_with::<(), _>(async |_| panic!("an interpreter from procfs reached spawn"))
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("an interpreter from procfs reached spawn")
+        })
         .await;
     assert!(result.is_err());
 }

@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::platform::executable::{Launch, Lease, open_executable, same_file, windows::ImageView};
+use crate::platform::executable::{Console, Lease, open_executable, same_file, windows::ImageView};
 
 use super::ResolvedCommand;
 use tokio::{
@@ -446,13 +446,21 @@ fn spawn_gated_with(
     Ok((gate, spawning))
 }
 
-/// Spawn the verified file with the stack's process-group/admission lifecycle.
-pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
-    let (mut spawned, lease) = launch
-        .spawn_with(|command| async { admitted(spawn_gated(command)?).await })
-        .await?;
-    spawned._verified = Some(lease);
-    Ok(spawned)
+pub(in crate::platform) fn spawn_for_admission(
+    command: ResolvedCommand,
+    console: Console,
+) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    let flags = match console {
+        Console::Inherit => 0,
+        Console::Hidden => CREATE_NO_WINDOW,
+    };
+    spawn_gated_with(command, flags)
+}
+
+impl Child {
+    pub(in crate::platform) fn retain_image(&mut self, lease: Lease) {
+        self._verified = Some(lease);
+    }
 }
 
 /// Spawn `command` as [`spawn_gated`] does and admit it at once: it joins its job before it

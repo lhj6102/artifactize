@@ -49,9 +49,9 @@ struct OwnedState {
 impl Owner {
     /// Acquire ownership of a Chat state directory disjoint from the caller's profile, if known.
     pub fn take(state: &Path, profile: Option<&Path>) -> io::Result<Self> {
-        let path = paths::canonical_target(state)?;
+        let path = paths::resolve_target(state)?;
         if let Some(profile) = profile {
-            exclusive_path(&path, &paths::canonical_target(profile)?)?;
+            exclusive_path(&path, profile)?;
         }
         let principal = native::user()?;
         private::create_private_dir_all(&path)?;
@@ -291,15 +291,16 @@ pub fn state_beside(profile: &Path) -> Result<PathBuf, String> {
         .ok_or("State requires a named directory.")?
         .to_owned();
     name.push(".chat");
-    let rooted = paths::canonical_target(profile).map_err(|error| error.to_string())?;
-    let state = paths::canonical_target(&profile.with_file_name(name))
-        .map_err(|error| error.to_string())?;
-    exclusive_path(&state, &rooted).map_err(|error| error.to_string())?;
+    let state =
+        paths::resolve_target(&profile.with_file_name(name)).map_err(|error| error.to_string())?;
+    exclusive_path(&state, profile).map_err(|error| error.to_string())?;
     Ok(state)
 }
 
 fn exclusive_path(state: &Path, profile: &Path) -> io::Result<()> {
-    if paths::is_within(state, profile) || paths::is_within(profile, state) {
+    let state = paths::canonical_target(state)?;
+    let profile = paths::canonical_target(profile)?;
+    if paths::is_within(&state, &profile) || paths::is_within(&profile, &state) {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Chat state must resolve outside the profile directory.",

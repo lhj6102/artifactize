@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::process::ResolvedCommand;
+use super::process::{self, Child, ChildIdentity, ResolvedCommand};
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_os = "linux"))]
@@ -141,7 +141,7 @@ pub struct Launch<'a, E = Executable> {
 
 /// Owns the staged image or pinned script paths until the child exits.
 #[derive(Clone, Default)]
-pub struct Lease {
+pub(super) struct Lease {
     #[cfg(not(target_os = "linux"))]
     kind: Option<Arc<LeaseKind>>,
 }
@@ -188,16 +188,39 @@ struct Prepared {
     lease: Lease,
 }
 
+/// Identity of the inert child created by foundation and the native image it will run.
+/// This record cannot change the launch or admit the child.
+pub struct Admission {
+    pub identity: ChildIdentity,
+    pub image: PathBuf,
+}
+
+/// Whether to show the native console when admitting a verified child.
+#[derive(Clone, Copy, Default)]
+pub enum Console {
+    #[default]
+    Inherit,
+    Hidden,
+}
+
 impl Launch<'_> {
-    /// Spawn the verified image through the caller's native process supervisor. The supervisor
-    /// must spawn the supplied command (not resolve a new one) before returning. Keep the
-    /// returned lease until the child exits, including when it is a script.
-    pub async fn spawn_with<C, F>(
+    /// Spawn the verified image under native supervision, with its lease attached to the child.
+    pub async fn spawn(self) -> io::Result<Child> {
+        let (child, ()) = self
+            .spawn_registered(Console::Inherit, async |_| Ok(()))
+            .await?;
+        Ok(child)
+    }
+
+    /// Spawn the verified image, letting the caller observe or veto admission before any
+    /// program code runs. The callback cannot change the executable or supply a child.
+    pub async fn spawn_registered<R, F>(
         self,
-        spawn: impl FnOnce(ResolvedCommand) -> F,
-    ) -> io::Result<(C, Lease)>
+        console: Console,
+        before_admit: impl FnOnce(Admission) -> F,
+    ) -> io::Result<(Child, R)>
     where
-        F: Future<Output = io::Result<C>>,
+        F: Future<Output = io::Result<R>>,
     {
         let Executable { image, digest } = self.executable;
         Launch {
@@ -207,31 +230,33 @@ impl Launch<'_> {
             args: self.args,
             environment: self.environment,
         }
-        .spawn_prepared(Some(digest), spawn)
+        .spawn_prepared(Some(digest), console, before_admit)
         .await
     }
 }
 
 impl Launch<'_, OpenedExecutable> {
-    /// Bind the selected native image for a launch with no consent or digest to check.
-    /// This does not admit scripts or substitute a newly resolved file.
-    pub async fn spawn_native_with<C, F>(
+    /// Bind the selected native image without a digest. Unlike the verified launch this
+    /// does not admit scripts. The callback can only observe or veto the same native child.
+    pub async fn spawn_native_registered<R, F>(
         self,
-        spawn: impl FnOnce(ResolvedCommand) -> F,
-    ) -> io::Result<(C, Lease)>
+        console: Console,
+        before_admit: impl FnOnce(Admission) -> F,
+    ) -> io::Result<(Child, R)>
     where
-        F: Future<Output = io::Result<C>>,
+        F: Future<Output = io::Result<R>>,
     {
-        self.spawn_prepared(None, spawn).await
+        self.spawn_prepared(None, console, before_admit).await
     }
 
-    async fn spawn_prepared<C, F>(
+    async fn spawn_prepared<R, F>(
         self,
         digest: Option<DigestBytes>,
-        spawn: impl FnOnce(ResolvedCommand) -> F,
-    ) -> io::Result<(C, Lease)>
+        console: Console,
+        before_admit: impl FnOnce(Admission) -> F,
+    ) -> io::Result<(Child, R)>
     where
-        F: Future<Output = io::Result<C>>,
+        F: Future<Output = io::Result<R>>,
     {
         if !self.cwd.is_absolute() {
             return Err(io::Error::new(
@@ -268,7 +293,31 @@ impl Launch<'_, OpenedExecutable> {
             }
             io::Error::other(error)
         })??;
-        Ok((spawn(command).await?, lease))
+        let image = PathBuf::from(command.as_std().get_program());
+        let (gate, spawning) = process::spawn_for_admission(command, console)?;
+        let admitted = async {
+            let gate = gate.identify().await?;
+            let admission = Admission {
+                identity: process::child_identity(gate.pid())?,
+                image,
+            };
+            let registration = before_admit(admission).await?;
+            gate.admit()?;
+            Ok::<_, io::Error>(registration)
+        }
+        .await;
+        let registration = match admitted {
+            Ok(registration) => registration,
+            Err(error) => {
+                // The gate was dropped without admission. Reap the inert child before
+                // returning the veto or native error, keeping the image pinned until then.
+                let _ = spawning.await;
+                return Err(error);
+            }
+        };
+        let mut child = spawning.await.map_err(io::Error::other)??;
+        child.retain_image(lease);
+        Ok((child, registration))
     }
 }
 

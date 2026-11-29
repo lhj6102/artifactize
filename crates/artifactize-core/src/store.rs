@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{platform, workspace::canonical_target};
+use crate::platform;
 
 mod blocked;
 pub mod definitions;
@@ -168,7 +168,7 @@ pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         Some(path) => path.to_path_buf(),
         None => state_home().map_err(|e| e.to_string())?,
     };
-    canonical_target(&path).map_err(|e| e.to_string())
+    crate::platform::paths::resolve_target(&path).map_err(|e| e.to_string())
 }
 
 /// SQLite `user_version`; schema 9 keeps a Run's definitions in their own row, written once,

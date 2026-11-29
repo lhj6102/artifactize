@@ -13,6 +13,8 @@ pub(crate) const ARTIFACT_MARKERS: [&str; 4] = [
     ".artifactizeignore",
 ];
 
+pub(crate) const ARTIFACT_SUFFIX: &str = ".artf";
+
 fn has_marker(path: &Path) -> io::Result<bool> {
     match crate::platform::marker_metadata(path) {
         Ok(_) => Ok(true),
@@ -38,7 +40,11 @@ pub(crate) fn has_artifact_marker(path: &Path) -> io::Result<bool> {
 
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries {
-            if entry?.file_name().as_encoded_bytes().ends_with(b".artf") {
+            if entry?
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(ARTIFACT_SUFFIX.as_bytes())
+            {
                 return Ok(true);
             }
         }
@@ -84,7 +90,7 @@ pub(crate) fn outside_artifact_workspaces(output: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn prepare_directory(path: &Path, workspace: &Path) -> io::Result<PathBuf> {
-    let path = canonical_target(path)?;
+    let path = crate::platform::paths::resolve_target(path)?;
     outside_workspace(workspace, &path)?;
     crate::platform::create_private_dir_all(&path)?;
     let path = crate::platform::canonicalize(&path)?;

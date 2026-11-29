@@ -9,7 +9,10 @@ use crate::{
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
 };
-use artifactize_foundation::platform::{executable::Launch, process};
+use artifactize_foundation::platform::{
+    executable::{Console, Launch},
+    process,
+};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -281,31 +284,30 @@ impl VerifiedAcpLaunch {
             args: &launcher.args,
             environment: &environment,
         };
-        let ((mut child, live, registration), lease) = launch
-            .spawn_with(|command| {
-                LiveChild::spawn(command, async |owner| {
-                    let registration = register(owner)?;
-                    if let Some(script) = script {
-                        platform::script_stage::Stage::verify_async(script).await?;
-                    }
-                    if trust::check_trust(
-                        &self.state,
-                        Some(worktree),
-                        &spec.id,
-                        &spec.name,
-                        &self.scope,
-                        &self.fingerprint,
-                    )
-                    .map_err(std::io::Error::other)?
-                    .is_err()
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "ACP Workspace Trust changed before admission",
-                        ));
-                    }
-                    Ok(registration)
-                })
+        let (mut child, (live, registration)) = launch
+            .spawn_registered(Console::Inherit, async |admission| {
+                let registration = register(admission.identity)?;
+                let live = LiveChild::identify(admission)?;
+                if let Some(script) = script {
+                    platform::script_stage::Stage::verify_async(script).await?;
+                }
+                if trust::check_trust(
+                    &self.state,
+                    Some(worktree),
+                    &spec.id,
+                    &spec.name,
+                    &self.scope,
+                    &self.fingerprint,
+                )
+                .map_err(std::io::Error::other)?
+                .is_err()
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "ACP Workspace Trust changed before admission",
+                    ));
+                }
+                Ok((live, registration))
             })
             .await
             .map_err(|error| {
@@ -313,6 +315,9 @@ impl VerifiedAcpLaunch {
                     redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)),
                 )
             })?;
+        live.validate(&mut child).await.map_err(|error| {
+            Problem::Failed(redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))
+        })?;
         let stdout = child.stdout().take().expect("ACP stdout is piped");
         let stdin = child.stdin().take().expect("ACP stdin is piped");
         let mut stderr = child.stderr().take().expect("ACP stderr is piped");
@@ -340,7 +345,6 @@ impl VerifiedAcpLaunch {
             AgentProcess {
                 child,
                 stderr,
-                _lease: lease,
                 authority,
                 _registration: Box::new(registration),
             },
@@ -394,7 +398,6 @@ impl WorkspaceAuthority {
 pub struct AgentProcess {
     child: process::Child,
     stderr: tokio::task::JoinHandle<String>,
-    _lease: artifactize_foundation::platform::executable::Lease,
     _registration: Box<dyn Send>,
     authority: Arc<WorkspaceAuthority>,
 }

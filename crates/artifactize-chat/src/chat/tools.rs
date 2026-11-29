@@ -215,7 +215,7 @@ fn target(root: &Path, text: &str) -> Result<PathBuf, String> {
             "Tool path must be relative to the workspace without parent components.".into(),
         );
     }
-    let path = crate::workspace::canonical_target(&root.join(relative)).map_err(text_error)?;
+    let path = platform::paths::resolve_target(&root.join(relative)).map_err(text_error)?;
     if !platform::is_within(&path, root) {
         return Err("Tool path leaves the workspace.".into());
     }
