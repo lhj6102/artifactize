@@ -38,7 +38,8 @@ fn agent_environment_drops_runtime_startup_overrides_even_when_explicit() {
 #[tokio::test]
 async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shadowing() {
     let root = crate::test_os::tempdir();
-    let state = root.path().join("state");
+    let state_root = root.path().join("state");
+    let state = State::at(&state_root);
     let worktree = root.path().join("work");
     std::fs::create_dir_all(&worktree).unwrap();
 
@@ -53,7 +54,7 @@ async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shad
         entrypoint_sha256: None,
     };
     assert!(
-        save_custom_agent(Some(&state), Some(&worktree), shadow, BTreeMap::new(), &[])
+        save_custom_agent(&state, Some(&worktree), shadow, BTreeMap::new(), &[])
             .await
             .is_err()
     );
@@ -73,48 +74,54 @@ async fn custom_agent_roundtrip_stores_secrets_separately_and_blocks_preset_shad
         "MY_SECRET".into(),
         SecretEnvValue::parse("top-secret-value-999").unwrap(),
     );
-    let saved = save_custom_agent(Some(&state), Some(&worktree), custom, secrets, &[])
+    let saved = save_custom_agent(&state, Some(&worktree), custom, secrets, &[])
         .await
         .unwrap();
     assert_eq!(saved.secret_env_keys, vec!["MY_SECRET".to_owned()]);
 
     // agents.json must never contain the secret value.
-    let agents_json = std::fs::read_to_string(state.join("chat/agents.json")).unwrap();
+    let agents_json = std::fs::read_to_string(state_root.join("acp/agents.json")).unwrap();
     assert!(!agents_json.contains("top-secret-value-999"));
     assert!(agents_json.contains("MY_SECRET"));
 
-    let spec = resolve_spec(&saved.id, Some(&state), Some(&worktree)).unwrap();
+    let spec = resolve_spec(&saved.id, &state, Some(&worktree)).unwrap();
     assert!(
         spec.known_secrets()
             .iter()
             .any(|value| value == "top-secret-value-999")
     );
-    assert!(is_acp_agent("my-acp", Some(&state), Some(&worktree)));
+    assert!(is_acp_agent("my-acp", &state, Some(&worktree)));
 
     assert!(
-        remove_custom_agent(Some(&state), Some(&worktree), &saved.id)
+        remove_custom_agent(&state, Some(&worktree), &saved.id)
             .await
             .unwrap()
     );
-    assert!(!is_acp_agent("my-acp", Some(&state), Some(&worktree)));
+    assert!(!is_acp_agent("my-acp", &state, Some(&worktree)));
 }
 
 #[tokio::test]
 async fn launch_plan_errors_are_scrubbed_with_the_explicit_profile() {
-    use artifactize_provider::{auth::providers::save_key, names::HttpProvider};
+    use artifactize_provider::{
+        auth::{Location, providers::save_key},
+        names::HttpProvider,
+    };
 
     const MANAGED: &str = "managed-provider-test-value";
     let root = crate::test_os::tempdir();
-    let state = root.path().join("profile.chat");
+    let state = root.path().join("arbitrary-host-state");
     let worktree = root.path().join("work");
     std::fs::create_dir(&worktree).unwrap();
-    let location = platform::credentials(Some(&root.path().join("profile"))).unwrap();
+    let location = Location::beside(&root.path().join("unrelated-credentials-profile")).unwrap();
+    platform::create_private_dir_all(&state).unwrap();
+    let directory = platform::private::PinnedDir::open(&state).unwrap();
+    let state = State::pinned(&state, &directory).with_credentials(Some(location.clone()));
     save_key(&location, HttpProvider::Anthropic, MANAGED.parse().unwrap())
         .await
         .unwrap();
     let id: AgentId = "test-agent".parse().unwrap();
     save_custom_agent(
-        Some(&state),
+        &state,
         Some(&worktree),
         CustomAgent {
             id: id.clone(),
@@ -131,11 +138,10 @@ async fn launch_plan_errors_are_scrubbed_with_the_explicit_profile() {
     )
     .await
     .unwrap();
-    let state = State::Path(Some(&state));
-    let spec = resolve_spec_in(&id, state, Some(&worktree)).unwrap();
+    let spec = resolve_spec(&id, &state, Some(&worktree)).unwrap();
     for error in [
-        compute_launcher_fingerprint_in(&spec, &worktree, state).unwrap_err(),
-        crate::transport::verify_launch_in(state, &worktree, &id)
+        compute_launcher_fingerprint(&spec, &worktree, &state).unwrap_err(),
+        crate::transport::verify_launch(&state, &worktree, &id)
             .err()
             .expect("the configured program does not exist"),
     ] {

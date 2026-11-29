@@ -49,59 +49,6 @@ pub fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     String::from_utf8_lossy(bytes).as_ref().into()
 }
 
-pub fn profile_directory() -> Option<PathBuf> {
-    let path = |name: &str| {
-        environment::var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    path("ARTIFACTIZE_STATE_HOME")
-        .or_else(|| path("XDG_STATE_HOME").map(|dir| dir.join("artifactize")))
-        .or_else(|| native_state_directory(path))
-}
-
-#[cfg(unix)]
-fn native_state_directory(path: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    path("HOME").map(|home| home.join(".local/state/artifactize"))
-}
-#[cfg(windows)]
-fn native_state_directory(path: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    path("LOCALAPPDATA")
-        .map(|dir| dir.join("artifactize"))
-        .or_else(|| {
-            path("HOME")
-                .or_else(|| path("USERPROFILE"))
-                .map(|dir| dir.join(".local/state/artifactize"))
-        })
-}
-
-fn default_agent_state(profile: &Path) -> Result<PathBuf, String> {
-    let mut name = profile
-        .file_name()
-        .ok_or("State requires a named directory.")?
-        .to_owned();
-    name.push(".chat");
-    paths::canonical_target(&profile.with_file_name(name)).map_err(|error| error.to_string())
-}
-
-pub(crate) fn state_dir(state: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(state) = state {
-        return paths::canonical_target(state).map_err(|error| error.to_string());
-    }
-    default_agent_state(&profile_directory().ok_or("Could not locate user state directory.")?)
-}
-
-pub fn credentials(profile: Option<&Path>) -> Option<artifactize_provider::auth::Location> {
-    let fallback;
-    let profile = if let Some(profile) = profile {
-        profile
-    } else {
-        fallback = profile_directory()?;
-        &fallback
-    };
-    artifactize_provider::auth::Location::beside(profile).ok()
-}
-
 pub fn temporary_directory() -> PathBuf {
     std::env::temp_dir()
 }

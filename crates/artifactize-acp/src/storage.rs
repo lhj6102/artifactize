@@ -5,47 +5,56 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
+use artifactize_provider::auth::Location;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::platform;
-use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
+use crate::{Inventory, platform};
 
-/// A state location already pinned by its owner. The path is for display and locating provider
-/// credentials; ACP records are opened relative to the pinned directory.
+/// A host-supplied root for ACP records and an independent credential source for redaction.
 #[derive(Clone)]
-pub struct PinnedState {
-    path: PathBuf,
-    directory: PinnedDir,
+pub struct State {
+    root: PathBuf,
+    directory: Option<PinnedDir>,
+    credentials: Option<Location>,
 }
 
-impl PinnedState {
-    pub fn new(path: &Path, directory: &PinnedDir) -> Self {
+impl State {
+    pub fn at(root: &Path) -> Self {
         Self {
-            path: path.to_owned(),
-            directory: directory.clone(),
+            root: root.to_owned(),
+            directory: None,
+            credentials: None,
         }
+    }
+
+    /// Preserve the private directory capability already held by the host.
+    pub fn pinned(root: &Path, directory: &PinnedDir) -> Self {
+        Self {
+            directory: Some(directory.clone()),
+            ..Self::at(root)
+        }
+    }
+
+    pub fn with_credentials(mut self, credentials: Option<Location>) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub(crate) fn inventory(&self) -> Inventory {
+        let location = self.credentials.as_ref();
+        Inventory::read(location, location)
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum State<'a> {
-    Path(Option<&'a Path>),
-    Pinned(&'a PinnedState),
-}
-impl<'a> State<'a> {
-    pub(crate) fn path(self) -> Option<&'a Path> {
-        match self {
-            Self::Path(path) => path,
-            Self::Pinned(state) => Some(&state.path),
-        }
-    }
-}
+/// Private ACP records within the root supplied by the host.
+const RECORDS_DIR: &str = "acp";
 
 /// Allow complete token envelopes while bounding memory for malformed credential
 /// files, consistently for application-owned storage and read-only Codex imports.
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
 
-/// Whose private state a storage holds, which names its directory and refusal message.
+/// Which records a storage operation is accessing, for refusal messages.
 #[derive(Clone, Copy)]
 pub(crate) enum Tokens {
     Trust,
@@ -53,18 +62,10 @@ pub(crate) enum Tokens {
     Secrets,
 }
 
-impl Tokens {
-    fn folder(self) -> &'static str {
-        match self {
-            Self::Trust | Self::Agents | Self::Secrets => "chat",
-        }
-    }
-}
-
 /// Owner-only state. Reads use the exact directory checked for repository ancestry, never
 /// a second pathname lookup. A missing state directory is an empty read-only snapshot.
 pub(crate) struct Storage {
-    pub directory: PathBuf,
+    directory: PathBuf,
     checked: CheckedDirectory,
 }
 
@@ -165,25 +166,40 @@ fn check_marker(dir: &File) -> Result<(), Option<io::Error>> {
 }
 
 impl Storage {
-    pub fn new(state: State<'_>, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
+    pub fn runtime_root(path: &Path, repo: Option<&Path>) -> Result<PathBuf, String> {
+        let storage = Self::open_path(path, repo, Tokens::Agents, true)?;
+        storage.check_path()?;
+        Ok(storage.directory)
+    }
+
+    pub fn new(state: &State, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
         Self::open(state, repo, tokens, true)
     }
 
-    pub fn inspect(state: State<'_>, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
+    pub fn inspect(state: &State, repo: Option<&Path>, tokens: Tokens) -> Result<Self, String> {
         Self::open(state, repo, tokens, false)
     }
 
     fn open(
-        state: State<'_>,
+        state: &State,
         repo: Option<&Path>,
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        if let State::Pinned(state) = state {
-            return Self::owned(state, repo, tokens, create);
+        let root = platform::paths::canonical_target(&state.root).map_err(|err| err.to_string())?;
+        if let Some(directory) = &state.directory {
+            return Self::owned(root, directory, repo, tokens, create);
         }
-        let directory = platform::state_dir(state.path())?.join(tokens.folder());
-        let directory = platform::paths::canonical_target(&directory).map_err(|e| e.to_string())?;
+        Self::open_path(&root.join(RECORDS_DIR), repo, tokens, create)
+    }
+
+    fn open_path(
+        directory: &Path,
+        repo: Option<&Path>,
+        tokens: Tokens,
+        create: bool,
+    ) -> Result<Self, String> {
+        let directory = platform::paths::canonical_target(directory).map_err(|e| e.to_string())?;
         let checked = CheckedDirectory::open(&directory, repo, tokens)?;
         let checked = if create && checked.directory.is_none() {
             platform::create_private_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -199,18 +215,17 @@ impl Storage {
     }
 
     fn owned(
-        state: &PinnedState,
+        path: PathBuf,
+        parent: &PinnedDir,
         repo: Option<&Path>,
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let path = platform::paths::canonical_target(&state.path).map_err(|err| err.to_string())?;
         let mut checked = CheckedDirectory::open(&path, repo, tokens)?;
         let root = checked
             .directory
             .take()
             .ok_or("Pinned ACP state is missing.")?;
-        let parent = &state.directory;
         let identity =
             |dir: &PinnedDir| platform::file_identity(dir.handle()).map_err(|err| err.to_string());
         if identity(&root)? != identity(parent)? {
@@ -219,7 +234,7 @@ impl Storage {
         checked
             .ancestors
             .push(root.handle().try_clone().map_err(|err| err.to_string())?);
-        let name = OsStr::new(tokens.folder());
+        let name = OsStr::new(RECORDS_DIR);
         let directory = match if create {
             parent.create_child(name)
         } else {
