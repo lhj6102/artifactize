@@ -10,11 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
-        Some("agent" | "acp") => agent(),
-        Some("--version") => {
-            println!("agy 1.5.1");
-            Ok(())
-        }
+        Some("agent") => agent(),
         Some("__serve") => launch_daemon(PathBuf::from(&arguments[1])),
         Some("mcp") => plugin(
             PathBuf::from(&arguments[1]),
@@ -93,18 +89,11 @@ fn agent() -> Result<()> {
             continue;
         }
         match request["method"].as_str() {
-            Some("initialize") => {
-                if let Some(gate) = std::env::var_os("MOCK_PROBE_GATE") {
-                    let gate = PathBuf::from(gate);
-                    std::fs::write(gate.with_extension("started"), [])?;
-                    wait_for_file(&gate);
-                }
-                answer(
-                    &mut output,
-                    &request,
-                    json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                )?;
-            }
+            Some("initialize") => answer(
+                &mut output,
+                &request,
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+            )?,
             Some("session/new" | "session/load") => {
                 servers = request["params"]["mcpServers"]
                     .as_array()

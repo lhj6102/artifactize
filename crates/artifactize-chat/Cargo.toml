@@ -12,6 +12,11 @@ publish = false
 name = "artifactize-chat-daemon"
 path = "src/bin/daemon.rs"
 
+[[test]]
+name = "daemon_probe"
+# The test executable also runs as the native ACP fixture when invoked with ACP arguments.
+harness = false
+
 [dependencies]
 artifactize-acp.workspace = true
 artifactize-chat-client.workspace = true
