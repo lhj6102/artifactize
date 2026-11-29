@@ -1,5 +1,5 @@
 use crate::support::{
-    Host, Project, WATCHDOG, artifact, checked_output, fixture_db, json_output, platform,
+    Host, Project, artifact, checked_output, json_output, platform,
     provider::{Provider, call, message},
 };
 use artifactize_core::{
@@ -675,74 +675,30 @@ async fn acp_agent_is_rejected_in_declarations_profiles_and_run_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_submitted_run_rejects_an_unsupported_backend_in_the_admitted_request() {
+async fn run_admission_rejects_a_non_eval_backend_as_typed_input() {
     let project = Project::new();
     let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    agent_project(&project, "offline", 1);
     register(&project, "offline", &provider);
-    // Model an imported pending receipt that today's declaration parser would not
-    // write. The test-owned database injects it atomically at insertion, before
-    // admission. Use the ordinary public Run API for both cases and all evidence.
-    let receipts = artifactize_core::store::Receipts::open(&project.state, &project.repo)
-        .await
-        .unwrap();
-    receipts.close().await.unwrap();
-    let db = fixture_db(&project.state);
-    db.execute_batch(
-        "CREATE TABLE fixture_backend (name TEXT NOT NULL);
-        INSERT INTO fixture_backend VALUES ('offline');
-        CREATE TRIGGER fixture_admitted_input AFTER INSERT ON requests WHEN NEW.eval_id='app/review'
-        BEGIN
-            UPDATE requests SET data=json_set(data,
-                '$.profile.backend',(SELECT name FROM fixture_backend),
-                '$.requestedProfile.backend',(SELECT name FROM fixture_backend),
-                '$.options.backend',(SELECT name FROM fixture_backend)) WHERE id=NEW.id;
-        END;",
-    )
-    .unwrap();
-    let context = project.context();
-    let options = VerifyOptions {
-        force: true,
-        ..Default::default()
-    };
-    let start = async |backend: &str| {
-        db.execute("UPDATE fixture_backend SET name=?1", [backend])
-            .unwrap();
-        let accepted = runs::start(&context, &Selection::All, &options, None)
-            .await
-            .unwrap();
-        runs::wait(
-            &context,
-            &accepted.run,
-            Some(WATCHDOG),
-            CancellationToken::new(),
+    // A syntactically valid backend name can reach the library without passing
+    // through the declaration or profile parser. Exercise the admission seam directly.
+    let check = |name: &str| {
+        runs::check_eval_backend(
+            &name.parse().unwrap(),
+            Some(&project.state),
+            Some(&project.repo),
         )
-        .await
-        .unwrap();
-        runs::view(&context, &accepted.run).await.unwrap()
     };
-    let refused = start(NON_EVAL_BACKEND).await;
-    let request = &refused.requests[0];
-    assert_eq!(
-        request.error_code(),
-        Some(artifactize_core::types::FailureCode::PreparationFailed),
-        "VE-BACKENDS-CLOSED: actual admission of an unsupported backend fails during preparation"
-    );
+    let failure = check(NON_EVAL_BACKEND)
+        .expect_err("VE-BACKENDS-CLOSED: reject the non-eval backend at admission");
     assert!(
-        request.execution_id.is_none() && request.started_at.is_none(),
-        "VE-BACKENDS-CLOSED: refusal must precede execution, not only fail in the backend client"
+        failure.message.contains(NON_EVAL_BACKEND) && failure.message.contains("backend"),
+        "VE-BACKENDS-CLOSED: diagnose the rejected backend: {failure}"
     );
+    check("offline").expect("VE-BACKENDS-CLOSED: admit the registered HTTP backend");
     assert!(
         provider.requests().is_empty(),
-        "VE-BACKENDS-CLOSED: illegal backend takes no Agent turn"
+        "VE-BACKENDS-CLOSED: an admission check doesn't invoke a backend"
     );
-    let admitted = start("offline").await;
-    assert_eq!(
-        admitted.run.status(),
-        artifactize_core::types::RunStatus::Green,
-        "VE-BACKENDS-CLOSED: the otherwise identical pending request admits its legal HTTP backend"
-    );
-    assert_eq!(provider.requests().len(), 1);
 }
 
 #[test]

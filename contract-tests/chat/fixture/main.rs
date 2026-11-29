@@ -203,21 +203,39 @@ fn agent() -> Result<()> {
                         chunk(&mut output, &tool)?;
                     }
                 }
-                if prompt.ends_with("disconnected fixture") {
+                let detached = prompt.ends_with("disconnected fixture");
+                if detached {
                     let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
                     record(&mut observations, json!({"role":"waiting-for-gate"}))?;
                     wait_for_file(&gate.with_extension("disconnected"));
-                    // Force a live update on the abandoned attachment before allowing completion.
+                    // A large live update exercises the abandoned attachment. Follow the
+                    // notification with a JSON-RPC probe on the same ordered ACP stream:
+                    // the fixture must see an actual peer reply, not just a successful write.
                     tool_block(
                         &mut output,
                         "detached-progress",
                         0,
                         &"still running ".repeat(6_000),
                     )?;
-                    record(&mut observations, json!({"role":"detached-progress"}))?;
+                    const PROBE: &str = "detached-probe";
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":PROBE,"method":"_contract/detached_progress","params":{}}),
+                    )?;
+                    loop {
+                        let reply =
+                            receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+                                .ok_or("Detached agent lost its ACP peer before the probe reply")?;
+                        if reply["id"] == PROBE && reply.get("method").is_none() {
+                            record(
+                                &mut observations,
+                                json!({"role":"detached-progress-reply","code":reply["error"]["code"]}),
+                            )?;
+                            break;
+                        }
+                    }
                     wait_for_file(&gate);
                     chunk(&mut output, "progress after every client disconnected")?;
-                    record(&mut observations, json!({"role":"finished-detached"}))?;
                 }
                 if prompt.ends_with("backpressure fixture") {
                     // Larger than a native local stream's defaults; it makes an unread replay
@@ -247,6 +265,9 @@ fn agent() -> Result<()> {
                 }
                 chunk(&mut output, "finish.")?;
                 answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                if detached {
+                    record(&mut observations, json!({"role":"finished-detached"}))?;
+                }
             }
             _ => {}
         }

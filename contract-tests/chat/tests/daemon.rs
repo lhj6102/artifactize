@@ -107,7 +107,6 @@ async fn cd_survives_clients_and_stays_alive_until_a_detached_turn_finishes() {
     let session = fixture.session(Some(target)).await;
     detached_turn(
         &fixture.client,
-        &fixture.state,
         fixture.root.path(),
         &fixture.observations,
         &session.id,
@@ -117,13 +116,15 @@ async fn cd_survives_clients_and_stays_alive_until_a_detached_turn_finishes() {
 
 async fn detached_turn(
     client: &artifactize_chat_client::Client,
-    state: &std::path::Path,
     root: &std::path::Path,
     observations: &std::path::Path,
     id: &artifactize_chat_client::SessionId,
 ) {
     let mut attached = client.attach(id.clone()).await.unwrap();
-    assert!(matches!(next(&mut attached).await, Follow::Replay { .. }));
+    assert!(
+        matches!(next(&mut attached).await, Follow::Replay { .. }),
+        "CC-ATTACH: establish a subscriber before starting the detached turn"
+    );
     let sent = client
         .call(Request::Send {
             id: id.clone(),
@@ -132,7 +133,10 @@ async fn detached_turn(
         })
         .await
         .unwrap();
-    assert!(matches!(sent, Reply::Accepted));
+    assert!(
+        matches!(sent, Reply::Accepted),
+        "CD-SURVIVES-CLIENTS: start the turn before disconnecting"
+    );
     observed(&mut attached, |event| matches!(event, Follow::Change { item: Item::User { text }, .. } if text == "disconnected fixture")).await;
     let saw = |role| {
         support::Observations::read(observations)
@@ -140,8 +144,6 @@ async fn detached_turn(
             .find(|row| row["role"] == role)
     };
     support::wait_for(|| saw("waiting-for-gate")).await;
-    let transcript = state.join("chat-sessions").join(format!("{id}.jsonl"));
-    let previous = transcript.metadata().unwrap().len();
     drop(attached);
     let gate = root.join("release-agent");
     std::fs::write(
@@ -149,15 +151,30 @@ async fn detached_turn(
         "progress with no clients",
     )
     .unwrap();
-    support::wait_for(|| saw("detached-progress")).await;
-    // Wait for a real daemon-side effect while the turn is still held and no client can
-    // reconnect. The live update makes a dropped subscriber observable before the final release.
-    support::wait_for(|| (transcript.metadata().ok()?.len() > previous).then_some(())).await;
+    // The agent received a reply to a request sent after its live update on the
+    // same ACP stream. The final gate stays closed, and no Chat client reconnects.
+    let progress = support::wait_for(|| saw("detached-progress-reply")).await;
+    assert_eq!(
+        progress["code"], -32601,
+        "CD-SURVIVES-CLIENTS / CD-LIFECYCLE: the daemon answered the detached agent's probe"
+    );
     std::fs::write(gate, "allow the detached turn to end").unwrap();
     support::wait_for(|| saw("finished-detached")).await;
     let saved = support::settled(client, id).await;
-    assert_eq!(saved.turns[0].state, TurnState::Completed);
-    assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("progress after every client disconnected"))));
+    let turn = &saved.turns[0];
+    assert_eq!(
+        turn.state,
+        TurnState::Completed,
+        "CD-SURVIVES-CLIENTS / CD-LIFECYCLE: the detached turn completed"
+    );
+    assert!(
+        turn.blocks.iter().any(|block| matches!(block, Block::Tool { title: Some(title), .. } if title == "detached-progress-0")),
+        "CD-SURVIVES-CLIENTS: the update before release remains in the conversation"
+    );
+    assert!(
+        turn.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("progress after every client disconnected"))),
+        "CD-SURVIVES-CLIENTS: the conversation also includes the end of the detached turn"
+    );
 }
 
 #[tokio::test]
@@ -1389,11 +1406,17 @@ async fn cd_versions_reads_the_committed_release_store_without_losing_sessions_o
         serde_json::from_str(include_str!("../fixture/store-v1/expected.json")).unwrap();
     let mut fixture = Fixture::start().await;
     support::shutdown(&mut fixture.daemon).await;
-    // The stopped fixture daemon supplied an owner-only directory, including the native
-    // inherited DACL on Windows. No application storage implementation writes the fixture.
-    let db = fixture.state.join("sessions.sqlite3");
-    std::fs::remove_file(&db).unwrap();
-    support::seed_private_file(&db, GOLDEN_DB);
+    // Retain the stopped daemon's owner-only directory (including its native DACL
+    // on Windows), but discard all current-format files before seeding the release.
+    for entry in std::fs::read_dir(&fixture.state).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::remove_dir_all(entry.path()).unwrap();
+        } else {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    support::seed_private_file(&fixture.state.join("sessions.sqlite3"), GOLDEN_DB);
     let transcripts = fixture.state.join("chat-sessions");
     support::seed_private_folder(&transcripts);
     support::seed_private_file(&transcripts.join(format!("{GOLDEN_ID}.jsonl")), GOLDEN_TURN);
@@ -1495,7 +1518,7 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
     else {
         panic!("CD-LIFECYCLE: the first client started a working daemon");
     };
-    detached_turn(&live, &state, root.path(), &observations, &session.id).await;
+    detached_turn(&live, root.path(), &observations, &session.id).await;
     std::fs::remove_file(&lease).unwrap();
     support::wait_for(|| lease.with_extension("retired").is_file().then_some(())).await;
 }
@@ -1503,22 +1526,19 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
 #[tokio::test]
 async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_daemon() {
     const VERIFY_DB: &[u8] = include_bytes!("../fixture/verify-run.sqlite3");
-    const DECOY_DB: &[u8] = include_bytes!("../fixture/store-v1/sessions.sqlite3");
-    const DECOY_TURN: &str = include_str!(
-        "../fixture/store-v1/chat-sessions/chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a.jsonl"
-    );
     let root = tempfile::tempdir().unwrap();
     let verify_state = root.path().join("verify");
     support::seed_private_folder(&verify_state);
     let verify_db = verify_state.join("state.sqlite");
     support::seed_private_file(&verify_db, VERIFY_DB);
     let provider = support::provider::Provider::start_for_store_audit().await;
-    let fixture = Fixture::start_prepared(root, "verify", |command, _, _| {
+    let configure = |command: &mut tokio::process::Command| {
         command
             .env("ARTIFACTIZE_STATE_HOME", &verify_state)
             .env("ARTIFACTIZE_GEMINI_BASE_URL", &provider.endpoint);
-    })
-    .await;
+    };
+    let mut fixture =
+        Fixture::start_prepared(root, "verify", |command, _, _| configure(command)).await;
     #[cfg(target_os = "linux")] // The same scenario additionally audits file opens on Linux.
     let verify_access = support::observe_reads(&verify_db);
     tokio::time::timeout(
@@ -1541,10 +1561,24 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
             effort: None,
         }))
         .await;
-    fixture.post(&session.id, prompt).await;
+    let decoy_prompt = "stored before the checkpoint";
+    fixture.post(&session.id, decoy_prompt).await;
     assert_eq!(
         fixture.settled(&session.id).await.turns[0].state,
-        TurnState::Completed
+        TurnState::Completed,
+        "CD-OWN-STORE: the checkpoint includes a real conversation with the same session ID"
+    );
+    support::shutdown(&mut fixture.daemon).await;
+    let decoy = fixture.root.path().join("decoy-checkpoint");
+    support::copy_store(&fixture.state, &decoy);
+    fixture.start_again_with(configure).await;
+
+    let daemon_only = fixture.session(None).await;
+    fixture.post(&session.id, prompt).await;
+    assert_eq!(
+        fixture.settled(&session.id).await.turns[1].state,
+        TurnState::Completed,
+        "CD-OWN-STORE: the daemon adds a turn absent from the checkpoint"
     );
     let shown = support::cli_stdout(
         fixture
@@ -1563,12 +1597,8 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
         1,
         "CD-OWN-STORE: Chat created nothing in the Verify profile"
     );
-    let decoy = DECOY_TURN.replace(
-        "chat-9c86c5c7-5d7c-40aa-a37e-c7dfb1bdec0a",
-        session.id.as_str(),
-    );
     fixture
-        .assert_live_clients_use_daemon(&session.id, prompt, DECOY_DB, decoy.as_bytes())
+        .assert_live_clients_use_daemon(&session.id, prompt, &daemon_only.id, &decoy)
         .await;
     fixture.assert_offline_clients_refuse(&session.id).await;
 }

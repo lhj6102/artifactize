@@ -2,7 +2,7 @@
 use crate::{
     agent::register,
     support::{
-        Host, Project, fixture_db,
+        Host, Project, WATCHDOG,
         provider::{Provider, message},
     },
 };
@@ -70,7 +70,12 @@ impl RecordedState {
         // Relocate the fixture before any product read. Do not insert any rows or
         // write a current-schema serialization: remapping paths must not mask an
         // unreadable release record or a migration that drops data.
-        let mut db = fixture_db(&project.state);
+        let mut db = rusqlite::Connection::open_with_flags(
+            project.state.join("state.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.busy_timeout(WATCHDOG).unwrap();
         let tx = db.transaction().unwrap();
         tx.execute(
             "UPDATE runs SET repo=?1 WHERE repo='@fixture-repo@'",
