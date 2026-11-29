@@ -507,7 +507,9 @@ function convertJson(text: string): string {
     const profile = item.profile;
     const kept = profile.kind === "agent"
       ? { kind: "agent", backend: profile.backend, model: profile.model }
-      : profile.kind === "runtime" ? { kind: "runtime", command: profile.command, args: profile.args ?? [] } : { kind: "human" };
+      : profile.kind === "runtime" ? { kind: "runtime", command: profile.command, args: profile.args ?? [] }
+      // Kept as a dependency so the reference rewrite in checkout() keeps what it waits for.
+      : profile.kind === "dependency" ? { kind: "dependency", depends_on: profile.depends_on ?? [] } : { kind: "human" };
     const fields = Object.entries(kept).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(", ");
     const instruction = Object.entries(old.mounts ?? {})
       .reduce((text, [alias, artifact]) => text.replaceAll(`{${alias}}`, `{${artifact}}`), item.payload?.instruction ?? item.title);
