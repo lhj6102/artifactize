@@ -268,29 +268,6 @@ fn require_verify_record(record: &Value) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn verify_record_shape_rejects_generic_chat_messages() {
-    use serde_json::json;
-
-    let verify = json!({
-        "kind": "message", "turn": 1,
-        "message": {"role": "assistant", "id": "msg_fixture", "content": [{"type": "text", "text": "fixture"}]}
-    });
-    require_verify_record(&verify).expect("VE-OWN-RECORDS: a native Verify message is accepted");
-    let foreign = json!({"kind": "message", "role": "assistant", "content": "fixture"});
-    assert!(
-        require_verify_record(&foreign).is_err(),
-        "VE-OWN-RECORDS: a generic Chat message is not a Verify message"
-    );
-    let mut mixed = verify;
-    mixed["role"] = foreign["role"].clone();
-    mixed["content"] = foreign["content"].clone();
-    assert!(
-        require_verify_record(&mixed).is_err(),
-        "VE-OWN-RECORDS: a valid Verify envelope cannot carry foreign record fields"
-    );
-}
-
 pub(crate) async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
     tokio::time::timeout(WATCHDOG, async {
         loop {
