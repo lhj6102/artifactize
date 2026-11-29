@@ -6,8 +6,14 @@ use std::{fs, path::Path};
 async fn inspection_never_pages_output_if_credentials_cannot_be_read() {
     let root = crate::test_os::tempdir();
     let repo = root.path().join("repo");
-    fs::create_dir(&repo).unwrap();
-    fs::write(repo.join("index.artf"), r#"artf fixture = { path = "." }"#).unwrap();
+    let definitions = repo.join(".artifactize");
+    fs::create_dir_all(&definitions).unwrap();
+    fs::create_dir(repo.join("input")).unwrap();
+    fs::write(
+        definitions.join("fixture.artf"),
+        r#"artf fixture = { path = "input" }"#,
+    )
+    .unwrap();
     assert!(inspect::config_check(&repo).unwrap().ok);
     let state = root.path().join("state");
     let provider = root.path().join("state.provider");

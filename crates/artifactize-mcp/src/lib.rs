@@ -54,10 +54,12 @@ impl Server {
                     .map(Into::into);
             }
         };
-        secrets.merge(
+        let Ok(project_secrets) =
             artifactize_core::auth::managed_secrets(Some(context.state()), Some(context.repo()))
-                .map_err(response::credential_inventory_error)?,
-        );
+        else {
+            return inventory_refused();
+        };
+        secrets.merge(project_secrets);
         if secrets.scrub_json(&mut arguments.clone()) {
             return refused(secrets);
         }
@@ -125,21 +127,19 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let mut secrets = self
-            .resolver
-            .secrets()
-            .map_err(response::credential_inventory_error)?;
+        let Ok(mut secrets) = self.resolver.secrets() else {
+            return inventory_refused();
+        };
         let arguments = request.arguments.unwrap_or_default();
         if let Some(project) = arguments
             .get("project")
             .and_then(serde_json::Value::as_str)
             .and_then(artifactize_core::platform::absolute_folder)
         {
-            secrets.merge(
-                self.resolver
-                    .project_secrets(&project)
-                    .map_err(response::credential_inventory_error)?,
-            );
+            let Ok(project_secrets) = self.resolver.project_secrets(&project) else {
+                return inventory_refused();
+            };
+            secrets.merge(project_secrets);
         }
         let payload = serde_json::Value::Object(arguments.clone());
         if secrets.scrub_json(&mut payload.clone()) || secrets.contains(&request.name) {
@@ -174,6 +174,11 @@ impl ServerHandler for Server {
     ) -> Result<(), ErrorData> {
         self.tasks.update(&request.task_id).await
     }
+}
+
+fn inventory_refused() -> Result<CallToolResponse, ErrorData> {
+    // Only the static refusal crosses this boundary; no arguments, paths or output do.
+    encode::<Output>(Err(Error::CredentialInventory), &ManagedSecrets::default()).map(Into::into)
 }
 
 fn refused(secrets: &ManagedSecrets) -> Result<CallToolResponse, ErrorData> {
