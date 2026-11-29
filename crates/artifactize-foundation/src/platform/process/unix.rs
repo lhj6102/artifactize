@@ -75,20 +75,16 @@ enum Group {
     Released,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Scope {
     Session,
-    // The child must remain discoverable in its owner's session after an owner crash.
-    Group,
+    Owner(Arc<Owner>),
 }
 
-impl Scope {
-    fn membership(self) -> fn(Pid) -> io::Result<Option<Pid>> {
-        match self {
-            Self::Session => native_session,
-            Self::Group => native_group,
-        }
-    }
+struct Owner {
+    tree: tree::Descendants,
+    #[cfg(target_os = "linux")]
+    reaper: reaper::Reaper,
 }
 
 use super::ProcessOutcome;
@@ -112,8 +108,8 @@ impl Child {
         &mut self.child().stderr
     }
 
-    /// Observe the leader's exit without reaping it. The zombie reserves its process
-    /// group ID until cleanup has finished signalling and observing its descendants.
+    /// Observe the workload leader's exit without surrendering its scope. The
+    /// native child reserves the session ID or anchors the descendant tree.
     pub async fn wait(&mut self) -> io::Result<ProcessOutcome> {
         self.wait_leader().await
     }
@@ -121,6 +117,10 @@ impl Child {
     pub async fn wait_leader(&mut self) -> io::Result<ProcessOutcome> {
         // Repeated checks register for SIGCHLD first, so a fast exit cannot lose its wakeup.
         drop(self.child().stdin.take());
+        #[cfg(target_os = "linux")]
+        if let Scope::Owner(owner) = &self.scope {
+            return owner.reaper.wait().await;
+        }
         let mut exited = signal(SignalKind::child())?;
         loop {
             if let Some(status) = self.try_wait_leader()? {
@@ -133,6 +133,10 @@ impl Child {
     pub fn try_wait_leader(&mut self) -> io::Result<Option<ProcessOutcome>> {
         use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
+        #[cfg(target_os = "linux")]
+        if let Scope::Owner(owner) = &self.scope {
+            return owner.reaper.try_wait();
+        }
         let Some(pid) = self.child().id() else {
             return self
                 .child()
@@ -169,7 +173,7 @@ impl Child {
     /// Ask the process and its children to stop with SIGTERM.
     pub fn interrupt(&self) -> io::Result<()> {
         if let Group::Owned(group) = self.group {
-            signal_scope(group, self.scope, Signal::TERM)
+            signal_scope(group, &self.scope, Signal::TERM)
         } else {
             Ok(())
         }
@@ -178,31 +182,47 @@ impl Child {
     /// Stop the process and its children; an already exited member is not an error.
     pub fn kill(&mut self) -> io::Result<()> {
         if let Group::Owned(group) = self.group {
-            signal_scope(group, self.scope, Signal::KILL)?;
+            signal_scope(group, &self.scope, Signal::KILL)?;
             // No later wait, cleanup or Drop may signal this numeric PGID again.
             self.group = Group::Signalled(group);
         }
         Ok(())
     }
 
-    /// Stop the leader and descendants and wait for termination. An owned Unix
-    /// session includes subordinate groups, even after the leader exits.
+    /// Stop the leader and wait for its owned scope to drain. An owned Unix
+    /// session includes subordinate groups, even after the leader exits. For work
+    /// in the owner's session, see [`spawn_in_owner_session`] for OS guarantees.
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
-        self.wait_leader().await?;
         if let Group::Signalled(group) = self.group {
-            let scope = self.scope;
+            let scope = self.scope.clone();
             tokio::task::spawn_blocking(move || finish_scope(group, scope))
                 .await
                 .map_err(io::Error::other)??;
             self.group = Group::Released;
         }
-        self.child().wait().await.map(ProcessOutcome::from_native)
+        let outcome = self.wait_leader().await?;
+        let native = self.child().wait().await?;
+        if cfg!(target_os = "linux") && matches!(self.scope, Scope::Owner(_)) && !native.success() {
+            return Err(io::Error::other(
+                "the process reaper exited before draining its children",
+            ));
+        }
+        Ok(outcome)
     }
 
-    /// Let what the child left running in its group, such as a browser it opened, go on:
-    /// dropping this kills nothing.
+    /// Let the workload and its descendants go on, for example a browser it opened.
     pub fn release(mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.scope, Scope::Owner(_))
+            && let Group::Owned(reaper) = self.group
+        {
+            // This PID belongs to the reaper, not to the program being released.
+            vanished(
+                rustix::process::kill_process(native_pid(reaper.pid.get())?, Signal::KILL)
+                    .map_err(io::Error::from),
+            )?;
+        }
         self.group = Group::Released;
         #[cfg(target_os = "macos")]
         if self.verified.as_ref().is_some_and(Lease::has_resources) {
@@ -266,18 +286,28 @@ fn vanished<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn wait_empty(group: super::ChildIdentity, scope: Scope) -> io::Result<()> {
+fn wait_empty(group: super::ChildIdentity, scope: &Scope) -> io::Result<()> {
     use std::time::{Duration, Instant};
-    // Like Windows Job cleanup, wait for forced termination to take effect, not for
-    // unrelated parents to reap zombies. Bound a descendant stuck inside the kernel.
+    // Like Windows Job cleanup, wait for forced termination to take effect. Bound
+    // a descendant stuck inside the kernel.
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
     const CHECK_INTERVAL: Duration = Duration::from_millis(10);
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     loop {
         // A descendant can fork while earlier members are receiving signals.
-        // Rescan until every process in the scope is terminal, without sending
-        // another signal to the group's numeric ID.
-        if !signal_members(group, scope.membership(), Signal::KILL)? {
+        // Rescan without sending another signal to a numeric process group.
+        let live = match scope {
+            Scope::Session => signal_members(group, native_session, Signal::KILL)?,
+            Scope::Owner(owner) => {
+                let found = owner.tree.signal(group, Signal::KILL)?;
+                #[cfg(target_os = "linux")]
+                // The dedicated reaper only exits after waitpid reports no children.
+                // In particular, nobody was missed while being reparented between scans.
+                let found = found || super::is_alive(Some(group))?;
+                found
+            }
+        };
+        if !live {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -356,9 +386,11 @@ fn process_group_exited(pgid: u32) -> io::Result<bool> {
 }
 
 fn finish_scope(group: super::ChildIdentity, scope: Scope) -> io::Result<()> {
-    wait_empty(group, scope)?;
+    wait_empty(group, &scope)?;
     #[cfg(target_os = "linux")]
-    subreaper::reap_adopted(group.pid, scope.membership())?;
+    if matches!(scope, Scope::Session) {
+        subreaper::reap_adopted(group.pid, native_session)?;
+    }
     Ok(())
 }
 
@@ -372,7 +404,7 @@ impl Drop for Child {
             // the owned scope, including if a cleanup future was cancelled.
             let mut child = self.child.take().expect("drop owns the native child");
             let lease = self.verified.take();
-            let scope = self.scope;
+            let scope = self.scope.clone();
             runtime.spawn_blocking(move || {
                 let _lease = lease;
                 let _ = finish_scope(group, scope);
@@ -386,7 +418,7 @@ impl Drop for Child {
 pub fn spawn_gated(
     mut command: ResolvedCommand,
 ) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
-    configure_scope(&mut command.command, Scope::Session)?;
+    configure_session(&mut command.command)?;
     spawn(command)
 }
 
@@ -404,19 +436,37 @@ impl Child {
 }
 
 /// Spawn a supervised command in its own session, running at once.
-pub async fn spawn_now(command: ResolvedCommand) -> io::Result<Child> {
-    spawn_immediate(command, Scope::Session).await
+pub async fn spawn_now(mut command: ResolvedCommand) -> io::Result<Child> {
+    configure_session(&mut command.command)?;
+    own(command.spawn()?, Scope::Session).await
 }
 
-/// Start work whose owner recovers the entire current session on restart. Such
-/// a child still has a private process group for ordinary supervision.
+/// Keep the workload in its owner's session for crash recovery, but signal only
+/// the launched tree during normal supervision. On Linux a dedicated subreaper
+/// retains and reaps orphans, including after a group/session change or leader
+/// exit. On macOS ancestry and previously observed process identities are used:
+/// an orphan reparented before it can be observed is no longer identifiable.
 pub async fn spawn_in_owner_session(command: ResolvedCommand) -> io::Result<Child> {
-    spawn_immediate(command, Scope::Group).await
+    #[cfg(target_os = "linux")]
+    let (child, reaper) = reaper::Reaper::spawn(command)?;
+    #[cfg(target_os = "macos")]
+    let child = {
+        let mut command = command;
+        command.command.process_group(0).kill_on_drop(false);
+        command.spawn()?
+    };
+    own(
+        child,
+        Scope::Owner(Arc::new(Owner {
+            tree: tree::Descendants::default(),
+            #[cfg(target_os = "linux")]
+            reaper,
+        })),
+    )
+    .await
 }
 
-async fn spawn_immediate(mut command: ResolvedCommand, scope: Scope) -> io::Result<Child> {
-    configure_scope(&mut command.command, scope)?;
-    let mut child = command.spawn()?;
+async fn own(mut child: tokio::process::Child, scope: Scope) -> io::Result<Child> {
     let pid = child.id().expect("a newly spawned child has a PID");
     match super::child_identity(pid) {
         Ok(identity) => Ok(Child {
@@ -426,23 +476,25 @@ async fn spawn_immediate(mut command: ResolvedCommand, scope: Scope) -> io::Resu
             verified: None,
         }),
         Err(error) => {
-            let _ = signal_leader_and_group(super::ProcessId::new(pid), Signal::KILL);
+            match scope {
+                Scope::Session => {
+                    let _ = signal_leader_and_group(super::ProcessId::new(pid), Signal::KILL);
+                }
+                Scope::Owner(_) => {
+                    let _ = child.start_kill();
+                }
+            }
             let _ = child.wait().await;
             Err(error)
         }
     }
 }
 
-fn configure_scope(command: &mut Command, scope: Scope) -> io::Result<()> {
+fn configure_session(command: &mut Command) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     subreaper::enable()?;
     command.kill_on_drop(false);
-    match scope {
-        Scope::Group => {
-            command.process_group(0);
-        }
-        Scope::Session => start_session(command),
-    }
+    start_session(command);
     Ok(())
 }
 
@@ -502,14 +554,21 @@ pub fn hide_console_window(_command: &mut std::process::Command) {}
 #[cfg(not(target_os = "macos"))]
 const START_TIME_AFTER_NAME: usize = 22 - 3;
 
+#[cfg(not(target_os = "macos"))]
+struct ProcessStat {
+    state: ProcessState,
+    parent: Option<Pid>,
+    start: u64,
+}
+
 /// Field 22 of /proc/PID/stat: the start time in clock ticks since boot.
 #[cfg(not(target_os = "macos"))]
 pub fn process_start_time(pid: u32) -> io::Result<u64> {
-    process_stat(pid).map(|(_, start)| start)
+    process_stat(pid).map(|stat| stat.start)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn process_stat(pid: u32) -> io::Result<(ProcessState, u64)> {
+fn process_stat(pid: u32) -> io::Result<ProcessStat> {
     // A process that exits between opening its stat file and reading it answers ESRCH:
     // it is gone, as when the file no longer exists.
     let stat = std::fs::read(format!("/proc/{pid}/stat")).map_err(|error| {
@@ -529,7 +588,7 @@ enum ProcessState {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn parse_process_stat(stat: &[u8]) -> io::Result<(ProcessState, u64)> {
+fn parse_process_stat(stat: &[u8]) -> io::Result<ProcessStat> {
     // comm is arbitrary bytes, possibly containing parentheses. Only the fields after
     // its final ')' have an ASCII grammar; never decode the name as UTF-8.
     let end = stat
@@ -549,8 +608,12 @@ fn parse_process_stat(stat: &[u8]) -> io::Result<(ProcessState, u64)> {
             ));
         }
     };
+    let parent = fields
+        .next()
+        .and_then(|field| std::str::from_utf8(field).ok()?.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid parent process ID"))?;
     let start = fields
-        .nth(START_TIME_AFTER_NAME - 1)
+        .nth(START_TIME_AFTER_NAME - 2)
         .and_then(|field| std::str::from_utf8(field).ok()?.parse().ok())
         .ok_or_else(|| {
             io::Error::new(
@@ -558,17 +621,21 @@ fn parse_process_stat(stat: &[u8]) -> io::Result<(ProcessState, u64)> {
                 "invalid child process start time",
             )
         })?;
-    Ok((state, start))
+    Ok(ProcessStat {
+        state,
+        parent: Pid::from_raw(parent),
+        start,
+    })
 }
 
 /// An unreaped zombie still has an identity, but cannot own live execution.
 #[cfg(not(target_os = "macos"))]
 pub fn running_process_start_time(pid: u32) -> io::Result<u64> {
-    let (state, start) = process_stat(pid)?;
-    if matches!(state, ProcessState::Exited) {
+    let stat = process_stat(pid)?;
+    if matches!(stat.state, ProcessState::Exited) {
         Err(io::ErrorKind::NotFound.into())
     } else {
-        Ok(start)
+        Ok(stat.start)
     }
 }
 
@@ -805,25 +872,36 @@ pub fn kill_saved_group(leader: super::ChildIdentity) -> io::Result<()> {
     kill_saved_session(leader)
 }
 
-fn signal_scope(leader: super::ChildIdentity, scope: Scope, signal: Signal) -> io::Result<()> {
-    signal_leader_and_group(leader.pid, signal)?;
-    if matches!(scope, Scope::Session) {
-        let group = native_pid(leader.pid.get())?;
-        signal_members(
-            leader,
-            |pid| {
-                // The original group already received the signal; do not send its
-                // members a second interrupt. Cleanup rescans all remaining members.
-                let session = native_session(pid)?;
-                if session == Some(group) && native_group(pid)? != Some(group) {
-                    Ok(session)
-                } else {
-                    Ok(None)
-                }
-            },
-            signal,
-        )?;
+fn signal_scope(leader: super::ChildIdentity, scope: &Scope, signal: Signal) -> io::Result<()> {
+    if let Scope::Owner(owner) = scope {
+        owner.tree.signal(leader, signal)?;
+        #[cfg(target_os = "macos")]
+        if super::is_alive(Some(leader))? {
+            // Discover descendants before the signal can orphan them. The leader is
+            // still our native child, whose unreaped PID cannot have been reused.
+            vanished(
+                rustix::process::kill_process(native_pid(leader.pid.get())?, signal)
+                    .map_err(io::Error::from),
+            )?;
+        }
+        return Ok(());
     }
+    signal_leader_and_group(leader.pid, signal)?;
+    let group = native_pid(leader.pid.get())?;
+    signal_members(
+        leader,
+        |pid| {
+            // The original group already received the signal; do not send its
+            // members a second interrupt. Cleanup rescans all remaining members.
+            let session = native_session(pid)?;
+            if session == Some(group) && native_group(pid)? != Some(group) {
+                Ok(session)
+            } else {
+                Ok(None)
+            }
+        },
+        signal,
+    )?;
     Ok(())
 }
 
@@ -963,7 +1041,10 @@ fn signal_owned_group(group: super::ProcessId, signal: Signal) -> io::Result<()>
 
 mod descriptors;
 #[cfg(target_os = "linux")]
+mod reaper;
+#[cfg(target_os = "linux")]
 mod subreaper;
+mod tree;
 
 // Observe actual OS-boundary signal attempts, not private Child fields.
 fn signal_group(pgid: Pid, signal: Signal) -> Result<(), Errno> {

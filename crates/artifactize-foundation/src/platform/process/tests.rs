@@ -64,6 +64,8 @@ async fn parent_disconnect_before_admission_prevents_exec_and_reaps() {
 // Bound a failed fixture without making the asserted state depend on scheduling.
 const FIXTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 const DESCENDANT_ADDRESS: &str = "FOUNDATION_DESCENDANT_ADDRESS";
+const HOLD_LEADER: &str = "FOUNDATION_HOLD_LEADER";
+const NEW_SESSION: &str = "FOUNDATION_NEW_SESSION";
 const DESCENDANT_LEADER: &str = "platform::process::tests::descendant_leader";
 const DESCENDANT_LEAF: &str = "platform::process::tests::descendant_leaf";
 
@@ -93,15 +95,31 @@ fn descendant_address() -> std::net::SocketAddr {
 #[tokio::test]
 async fn descendant_leader() {
     let command = descendant_command(DESCENDANT_LEAF, descendant_address());
-    // Unix job control can put the leaf in a subordinate group of the same session.
+    // Unix allows a leaf to choose another group, or a different session entirely.
     #[cfg(unix)]
     let command = {
         let mut command = command;
-        command.command.process_group(0);
+        if std::env::var_os(NEW_SESSION).is_some() {
+            // SAFETY: the fixture child only calls async-signal-safe setsid before exec.
+            unsafe {
+                command.command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        } else {
+            command.command.process_group(0);
+        }
         command
     };
-    let child = command.spawn().unwrap();
-    // Intentionally orphan the child to exercise cleanup after the leader exits.
+    let mut child = command.spawn().unwrap();
+    if std::env::var_os(HOLD_LEADER).is_some() {
+        child.wait().await.unwrap();
+    }
+    // Otherwise intentionally orphan the child to exercise cleanup after leader exit.
     drop(child);
 }
 
@@ -121,14 +139,93 @@ fn descendant_leaf() {
 
 #[tokio::test]
 async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
-    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+    let listener = listen().await;
+    let mut child = spawn_now(descendant_command(
+        DESCENDANT_LEADER,
+        listener.local_addr().unwrap(),
+    ))
+    .await
+    .unwrap();
+    let (mut connection, descendant) = accept_leaf(&listener).await;
+    assert!(child.wait_leader().await.unwrap().success());
+    assert!(is_alive(Some(descendant)).unwrap());
+    assert!(child.cleanup().await.unwrap().success());
+    assert_leaf_stopped(&mut connection, descendant).await;
+}
+
+#[tokio::test]
+async fn owner_cleanup_follows_regrouped_descendants_not_neighboring_work() {
+    // The same API is a Job on Windows. The fixture's setsid branch applies only to Unix.
+    for separate_session in [false, true] {
+        let listener = listen().await;
+        let address = listener.local_addr().unwrap();
+        let mut command = descendant_command(DESCENDANT_LEADER, address);
+        command.env(HOLD_LEADER, "yes");
+        if separate_session {
+            command.env(NEW_SESSION, "yes");
+        }
+        let mut child = spawn_in_owner_session(command).await.unwrap();
+        let (mut connection, descendant) = accept_leaf(&listener).await;
+        assert!(is_alive(Some(descendant)).unwrap());
+
+        let mut neighbor = descendant_command(DESCENDANT_LEAF, address);
+        neighbor.kill_on_drop(true).hide_console_window();
+        let mut neighbor = neighbor.spawn().unwrap();
+        let (neighbor_connection, neighbor_id) = accept_leaf(&listener).await;
+        child.cleanup().await.unwrap();
+        assert_leaf_stopped(&mut connection, descendant).await;
+        assert!(is_alive(Some(neighbor_id)).unwrap());
+        drop(neighbor_connection);
+        assert!(neighbor.wait().await.unwrap().success());
+    }
+}
+
+// Darwin cannot identify a descendant already reparented to init after it changes groups.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn owner_cleanup_retains_a_new_session_after_leader_exit() {
+    use tokio::time::timeout;
+
+    let listener = listen().await;
+    let mut command = descendant_command(DESCENDANT_LEADER, listener.local_addr().unwrap());
+    command.env(NEW_SESSION, "yes");
+    #[cfg(target_os = "linux")]
+    command.stdout(Stdio::piped());
+    let mut child = spawn_in_owner_session(command).await.unwrap();
+    let (mut connection, descendant) = accept_leaf(&listener).await;
+    assert!(
+        timeout(FIXTURE_DEADLINE, child.wait_leader())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    // Check the dedicated Linux reaper does not hold the workload's output pipe.
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::AsyncReadExt;
+        let mut output = Vec::new();
+        timeout(
+            FIXTURE_DEADLINE,
+            child.stdout().as_mut().unwrap().read_to_end(&mut output),
+        )
         .await
+        .unwrap()
         .unwrap();
-    let address = listener.local_addr().unwrap();
-    let mut child = spawn_now(descendant_command(DESCENDANT_LEADER, address))
+    }
+    assert!(is_alive(Some(descendant)).unwrap());
+    assert!(child.cleanup().await.unwrap().success());
+    assert_leaf_stopped(&mut connection, descendant).await;
+}
+
+async fn listen() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn accept_leaf(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, ChildIdentity) {
+    use tokio::{io::AsyncReadExt, time::timeout};
     let (mut connection, _) = timeout(FIXTURE_DEADLINE, listener.accept())
         .await
         .unwrap()
@@ -138,11 +235,12 @@ async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
         .await
         .unwrap()
         .unwrap();
-    let pid = u32::from_ne_bytes(pid);
-    let descendant = child_identity(pid).unwrap();
-    assert!(child.wait_leader().await.unwrap().success());
-    assert!(is_alive(Some(descendant)).unwrap());
-    assert!(child.cleanup().await.unwrap().success());
+    let descendant = child_identity(u32::from_ne_bytes(pid)).unwrap();
+    (connection, descendant)
+}
+
+async fn assert_leaf_stopped(connection: &mut tokio::net::TcpStream, descendant: ChildIdentity) {
+    use tokio::{io::AsyncReadExt, time::timeout};
     assert!(!is_alive(Some(descendant)).unwrap());
     // Terminating a process may close the connection cleanly or reset it.
     match timeout(FIXTURE_DEADLINE, connection.read(&mut [0]))
@@ -153,10 +251,10 @@ async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
         result => panic!("terminated descendant left its connection open: {result:?}"),
     }
-    // Linux adopts orphaned group members rather than leaving their zombies to init.
+    // Linux can reap adopted descendants itself rather than leaving zombies to init.
     #[cfg(target_os = "linux")]
     assert_eq!(
-        process_start_time(pid).unwrap_err().kind(),
+        process_start_time(descendant.pid.get()).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
 }
