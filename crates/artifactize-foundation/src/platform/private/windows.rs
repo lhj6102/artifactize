@@ -25,19 +25,20 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
         },
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-        GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+        INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFileType, READ_CONTROL, ReOpenFile, WRITE_DAC,
-        WRITE_OWNER,
+        FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, READ_CONTROL,
+        ReOpenFile, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         SystemServices::{
@@ -47,25 +48,6 @@ use windows_sys::Win32::{
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
-
-/// Create a directory and its missing parents, each owner-only from the start; existing
-/// ones keep their DACL.
-pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    match create_private_dir(path) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) if path.is_dir() => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    match path.parent() {
-        Some(parent) => create_private_dir_all(parent)?,
-        None => return Err(io::Error::other("failed to create whole tree")),
-    }
-    match create_private_dir(path) {
-        Err(_) if path.is_dir() => Ok(()),
-        result => result,
-    }
-}
 
 /// Create one directory with an owner-only DACL that new files and subdirectories inherit.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -83,19 +65,46 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether only the current user can use a directory; see `is_owner_only`.
+/// Change the existing directory only through a handle that refuses reparse points.
+pub(super) fn restrict_directory(path: &Path) -> io::Result<()> {
+    let directory = open_directory_security(path, READ_CONTROL | WRITE_DAC)?;
+    if !directory.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let handle = directory.as_raw_handle();
+    let acl = SecurityDescriptor::read(handle)?;
+    let current_user = current_user()?;
+    let user = current_user.sid();
+    if !acl.is_owned_by(user) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory must belong to the current user",
+        ));
+    }
+    if !acl.is_private_directory(user)? {
+        restrict(handle, true)?;
+    }
+    Ok(())
+}
+
+/// Whether a directory belongs to the current user and grants access only to that user.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
-    let directory = match super::super::files::open_no_follow(
-        OpenOptions::new()
-            .access_mode(READ_CONTROL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
-        path,
-    ) {
+    let directory = match open_directory_security(path, READ_CONTROL) {
         Ok(file) => file,
         Err(error) if super::super::files::is_link_refusal(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(directory.metadata()?.is_dir() && owner_only_handle(directory.as_raw_handle())?)
+    if !directory.metadata()?.is_dir() {
+        return Ok(false);
+    }
+    let acl = SecurityDescriptor::read(directory.as_raw_handle())?;
+    let current_user = current_user()?;
+    let user = current_user.sid();
+    Ok(acl.is_owned_by(user) && acl.is_private_directory(user)?)
+}
+
+fn open_directory_security(path: &Path, access: u32) -> io::Result<File> {
+    super::super::files::open_no_follow(OpenOptions::new().access_mode(access), path)
 }
 
 /// Whether an open file is a regular, single-link disk file that only the current user can
@@ -215,33 +224,79 @@ enum Protection {
     PersistentPath,
 }
 
-fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
-    let mut owner: PSID = ptr::null_mut();
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: an open handle with READ_CONTROL; the out pointers point into `descriptor`,
-    // which is freed only after the last use below.
-    let error = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if error != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(error as i32));
+struct SecurityDescriptor {
+    owner: PSID,
+    dacl: *mut ACL,
+    descriptor: Local,
+}
+
+impl SecurityDescriptor {
+    fn read(handle: HANDLE) -> io::Result<Self> {
+        let mut owner: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: the open handle has READ_CONTROL; the pointers remain live through the
+        // query. `owner` and `dacl` borrow the returned, owned security descriptor.
+        let error = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if error != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(Self {
+            owner,
+            dacl,
+            descriptor: Local(descriptor),
+        })
     }
-    let _descriptor = Local(descriptor);
-    let user = current_user()?;
-    let user = user.sid();
-    if !trusted_sid(owner, user) || dacl.is_null() {
-        return Ok(false);
+
+    fn is_owned_by(&self, user: PSID) -> bool {
+        // SAFETY: the SIDs borrow a live security descriptor and process token.
+        unsafe { EqualSid(self.owner, user) != 0 }
     }
+
+    fn is_private_directory(&self, user: PSID) -> io::Result<bool> {
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: the descriptor is live and its out parameters have the correct types.
+        if unsafe { GetSecurityDescriptorControl(self.descriptor.0, &mut control, &mut revision) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if control & SE_DACL_PROTECTED == 0 || self.dacl.is_null() {
+            return Ok(false);
+        }
+        // Accept the owner-only template without rewriting it. Also check the grant's
+        // rights: a protected but empty DACL should not leave the owner locked out.
+        if ace_count(self.dacl)? != 1 {
+            return Ok(false);
+        }
+        let ace = access_entry(self.dacl, 0)?;
+        // SAFETY: every ACE starts with this header and the descriptor is live.
+        let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || u32::from(header.AceFlags) != OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        {
+            return Ok(false);
+        }
+        // SAFETY: this allow ACE has the access mask and a SID at SidStart.
+        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid = ptr::from_ref(&allowed.SidStart).cast_mut().cast();
+        // SAFETY: both SIDs remain live throughout the comparison.
+        Ok(allowed.Mask == FILE_ALL_ACCESS && unsafe { EqualSid(sid, user) != 0 })
+    }
+}
+
+fn ace_count(dacl: *mut ACL) -> io::Result<u32> {
     let mut size = ACL_SIZE_INFORMATION::default();
     // SAFETY: a valid ACL and an output buffer of the size passed.
     if unsafe {
@@ -255,12 +310,27 @@ fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    for index in 0..size.AceCount {
-        let mut ace: *mut c_void = ptr::null_mut();
-        // SAFETY: the index is below the ACL's ACE count.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+    Ok(size.AceCount)
+}
+
+fn access_entry(dacl: *mut ACL, index: u32) -> io::Result<*mut c_void> {
+    let mut ace = ptr::null_mut();
+    // SAFETY: the ACL is live and the index is below its ACE count.
+    if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ace)
+}
+
+fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
+    let acl = SecurityDescriptor::read(handle)?;
+    let user = current_user()?;
+    let user = user.sid();
+    if !trusted_sid(acl.owner, user) || acl.dacl.is_null() {
+        return Ok(false);
+    }
+    for index in 0..ace_count(acl.dacl)? {
+        let ace = access_entry(acl.dacl, index)?;
         // SAFETY: every ACE starts with an ACE_HEADER.
         let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
         match u32::from(header.AceType) {

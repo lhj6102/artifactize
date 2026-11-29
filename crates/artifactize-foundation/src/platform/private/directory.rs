@@ -3,6 +3,38 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Create an owner-only directory and its missing parents. An existing directory
+/// is made private only if it belongs to the current user; existing parents are untouched.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let result = match super::create_private_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or(error)?;
+            match parent.metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    create_private_dir_all(parent)?;
+                }
+                Err(error) => return Err(error),
+            }
+            super::create_private_dir(path)
+        }
+        result => result,
+    };
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(unix)]
+            return super::unix::restrict_directory(path);
+            #[cfg(windows)]
+            super::windows::restrict_directory(path)
+        }
+        result => result,
+    }
+}
+
 pub(in crate::platform) struct ScratchParent {
     path: PathBuf,
     #[cfg(windows)]

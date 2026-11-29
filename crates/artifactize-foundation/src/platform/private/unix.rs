@@ -21,45 +21,98 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 pub const PRIVATE_DIRECTORY: &str = "owner-only (mode 0700)";
 pub const PRIVATE_FILE: &str = "readable by their owner only (mode 0600)";
 
-/// The permission bits of a mode, without the file type and set-id bits, so a file can be
-/// compared with [`PRIVATE_FILE_MODE`] exactly.
+/// The access bits of a mode, excluding the file type and special mode bits.
 const PERMISSION_BITS: u32 = 0o777;
-
-/// Create each missing component with all owner permissions and no inherited grants.
-/// Existing parents are untouched.
-pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    match create_private_dir(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
-            return Ok(());
-        }
-        result => return result,
-    }
-    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
-    create_private_dir_all(parent.ok_or(io::ErrorKind::NotFound)?)?;
-    match create_private_dir(path) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
-        result => result,
-    }
-}
+/// Include special bits when restoring an existing directory to exactly 0700.
+const DIRECTORY_MODE_BITS: u32 = 0o7777;
 
 /// Create one directory as exactly 0700, whatever the umask.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    {
-        macos::create_dir(path, PRIVATE_DIR_MODE as libc::mode_t)?;
-        let directory = macos::open_directory_for_acl(path)?;
-        if directory.metadata()?.uid() != rustix::process::geteuid().as_raw() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+    macos::create_dir(path, PRIVATE_DIR_MODE as libc::mode_t)?;
+    #[cfg(target_os = "linux")]
+    DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path)?;
+    restrict_directory(path)
+}
+
+/// Open without following a final link before checking the owner or changing permissions.
+pub(super) fn restrict_directory(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let directory = macos::open_directory_for_acl(path)?;
+    #[cfg(target_os = "linux")]
+    let directory = {
+        let (path, _) = super::super::files::terminal_component(path);
+        open_directory_for_mode(rustix::fs::CWD, path)?
+    };
+    restrict_directory_handle(&directory)
+}
+
+pub(super) fn restrict_directory_handle(directory: &File) -> io::Result<()> {
+    let metadata = directory.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory must belong to the current user",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if !macos::has_no_grants(directory)? {
+        macos::clear_acl(directory)?;
+    }
+    if metadata.mode() & DIRECTORY_MODE_BITS != PRIVATE_DIR_MODE {
+        #[cfg(target_os = "macos")]
         directory.set_permissions(Permissions::from_mode(PRIVATE_DIR_MODE))?;
-        macos::require_no_grants(&directory)
+        #[cfg(target_os = "linux")]
+        set_directory_mode(directory)?;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        DirBuilder::new().mode(PRIVATE_DIR_MODE).create(path)?;
-        fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_directory_for_mode(
+    parent: impl std::os::fd::AsFd,
+    path: &Path,
+) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(&parent, path, OFlags::RDONLY | flags, Mode::empty()) {
+        Ok(directory) => Ok(directory.into()),
+        // A directory with no read bit still needs to be repairable by its owner.
+        Err(rustix::io::Errno::ACCESS) => {
+            Ok(openat(parent, path, OFlags::PATH | flags, Mode::empty())?.into())
+        }
+        Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn set_directory_mode(directory: &File) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, PROC_SUPER_MAGIC, chmodat, fchmod, fstatfs, open};
+    use std::os::fd::AsRawFd;
+
+    match fchmod(directory, Mode::RWXU) {
+        Ok(()) => return Ok(()),
+        Err(rustix::io::Errno::BADF) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // fchmod rejects O_PATH handles. A procfs descriptor link reaches the same
+    // inode without looking up the original pathname again, including on old kernels.
+    let fds = open(
+        "/proc/self/fd",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if fstatfs(&fds)?.f_type != PROC_SUPER_MAGIC {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    chmodat(
+        fds,
+        directory.as_raw_fd().to_string(),
+        Mode::RWXU,
+        AtFlags::empty(),
+    )?;
+    Ok(())
 }
 
 /// From the root down, prove that no other unprivileged user can rename or replace
@@ -101,11 +154,14 @@ pub(super) fn require_safe_parent(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a directory grants nothing to its group or others.
+/// Whether a directory is owned by the current user and has owner-only access.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     let (path, _) = super::super::files::terminal_component(path);
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || !owner_only_mode(&metadata, rustix::process::geteuid().as_raw()) {
+    if !metadata.is_dir()
+        || metadata.mode() & DIRECTORY_MODE_BITS != PRIVATE_DIR_MODE
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
         return Ok(false);
     }
     #[cfg(target_os = "macos")]
