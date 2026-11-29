@@ -1,14 +1,15 @@
 // REVIEW_TIER chooses the reviewers of both roles: `cheap` for fast, repeated verifies while the
-// work still changes; `heavy` for the large final review; unset, the everyday reviewers.
+// work still changes; `heavy` for the large final review, the same reviewers as unset (the
+// everyday ones).
 // Profiles control execution, not the criteria or reuse keys.
 profile strict : agent = match REVIEW_TIER {
   default => { backend = "codex", model = "gpt-6.2-sol", reasoning = "high" },
   cheap => { backend = "codex", model = "gpt-6-luna", reasoning = "max" },
-  heavy => { backend = "codex", model = "gpt-6.2-sol", reasoning = "xhigh" },
+  heavy => { backend = "codex", model = "gpt-6.2-sol", reasoning = "high" },
 }
 
 profile standard : agent = match REVIEW_TIER {
   default => { backend = "codex", model = "gpt-6-luna", reasoning = "max" },
   cheap => { backend = "codex", model = "gpt-6-luna", reasoning = "max" },
-  heavy => { backend = "codex", model = "gpt-6.2-sol", reasoning = "high" },
+  heavy => { backend = "codex", model = "gpt-6-luna", reasoning = "max" },
 }
