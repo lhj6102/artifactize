@@ -1,0 +1,110 @@
+//! Durable process registrations published before a daemon-owned program can execute.
+use artifactize_chat_client::platform::Owner;
+use artifactize_foundation::platform::private::PinnedDir;
+use artifactize_foundation::platform::{
+    executable,
+    process::{self, Child, ChildIdentity},
+};
+use std::{ffi::OsString, io, path::Path, process::Stdio};
+
+pub(crate) struct Registration {
+    directory: PinnedDir,
+    name: OsString,
+    _owner: Owner,
+}
+impl Registration {
+    pub(crate) fn new(owner: &Owner, identity: ChildIdentity) -> io::Result<Self> {
+        let directory = owner.directory().create_child("children".as_ref())?;
+        let name = OsString::from(format!("{}-{}.json", identity.pid, identity.start_time));
+        super::plugins::save_file(&directory, &name, &identity)?;
+        Ok(Self {
+            directory,
+            name,
+            _owner: owner.clone(),
+        })
+    }
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Live ownership kills the group before reaping. A second numeric signal here
+        // would race reuse after that ownership ended; recovery is only for crashes.
+        let _ = self.directory.remove(&self.name);
+    }
+}
+
+pub(crate) fn recover(owner: &Owner) -> io::Result<()> {
+    let directory = match owner.directory().child("children".as_ref()) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for name in directory.entries()? {
+        if Path::new(&name).extension() != Some("json".as_ref()) {
+            continue;
+        }
+        let Some(identity) = super::plugins::read_file::<ChildIdentity>(&directory, &name)? else {
+            continue;
+        };
+        process::kill_saved_group(identity)?;
+        directory.remove(&name)?;
+    }
+    Ok(())
+}
+
+/// Keep the death record for the life of the native child.
+pub(crate) struct ChildLease {
+    pub child: Child,
+    _registration: Registration,
+}
+
+pub(crate) async fn spawn_verified(
+    owner: &Owner,
+    launch: executable::Launch<'_>,
+) -> io::Result<ChildLease> {
+    let (child, registration) = launch
+        .spawn_registered(executable::Console::Inherit, async |admission| {
+            Registration::new(owner, admission.identity)
+        })
+        .await?;
+    Ok(ChildLease {
+        child,
+        _registration: registration,
+    })
+}
+
+/// Owner-configured MCP servers run from their installed location so they can open adjacent
+/// resources and launch themselves again. They still use the same gated crash registration.
+pub(crate) async fn spawn_plugin(
+    owner: &Owner,
+    path: &Path,
+    workspace: &Path,
+    args: &[String],
+    environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> io::Result<ChildLease> {
+    let environment = crate::platform::environment::for_child(environment);
+    let mut command = process::resolved_command(path, args)?;
+    command
+        .current_dir(workspace)
+        .env_clear()
+        .envs(environment.iter())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, registration) = admit(owner, command).await?;
+    Ok(ChildLease {
+        child,
+        _registration: registration,
+    })
+}
+
+async fn admit(
+    owner: &Owner,
+    command: process::ResolvedCommand,
+) -> io::Result<(Child, Registration)> {
+    let (gate, spawning) = process::spawn_gated(command)?;
+    let gate = gate.identify().await?;
+    let registration = Registration::new(owner, process::child_identity(gate.pid())?)?;
+    gate.admit()?;
+    let child = spawning.await.map_err(io::Error::other)??;
+    Ok((child, registration))
+}

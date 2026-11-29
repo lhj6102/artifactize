@@ -1,6 +1,7 @@
 //! One subscribed observer, independent of execution and Eval kind.
 use super::{Activity, Context};
 use crate::{
+    changes::Change,
     store::{self, Request, Run, RunView},
     types::{FailureCode, RequestStatus, RunId, RunStatus, Timestamp},
 };
@@ -125,11 +126,6 @@ pub(super) fn state(run: &Run, requests: &[std::sync::Arc<Request>]) -> State {
     )
 }
 
-/// Project the current verdict from a saved snapshot without reconciling or loading a CLI.
-pub(crate) fn saved_state(view: &RunView) -> State {
-    state(&view.run, &view.requests)
-}
-
 pub async fn view(context: &Context, id: &RunId) -> Result<RunView, String> {
     let view = store::read_run(&context.state, id).await?;
     if !crate::platform::paths_equal(&view.run.repo_path, &context.repo) {
@@ -176,8 +172,9 @@ pub async fn reconcile_interrupted(state: &std::path::Path, id: &RunId) -> Resul
     Ok(!settled.run.status().is_open())
 }
 
-/// The optional bound covers registration and all reads. At its deadline return the last
-/// authoritative snapshot; cancellation disposes only this observer, never the Run.
+/// The optional bound covers following changes. At its deadline return the last
+/// snapshot (or read one if the bound expired before the first read). Cancelling
+/// disposes only this observer, never the Run.
 pub async fn wait(
     context: &Context,
     id: &RunId,
@@ -195,9 +192,46 @@ pub async fn wait_observing(
     cancellation: CancellationToken,
     mut observe: impl FnMut(&RunObservation),
 ) -> Result<RunObservation, String> {
+    wait_until(context, id, bound, cancellation, |snapshot, _| {
+        observe(snapshot);
+        snapshot.state.is_terminal()
+    })
+    .await
+}
+
+/// Wait for an update to this Run (ignoring clock-only changes), or for settlement.
+pub async fn wait_for_change(
+    context: &Context,
+    id: &RunId,
+    bound: Duration,
+    cancellation: CancellationToken,
+) -> Result<RunObservation, String> {
+    let mut initial = None;
+    wait_until(
+        context,
+        id,
+        Some(bound),
+        cancellation,
+        |snapshot, change| {
+            let signature = (snapshot.state, snapshot.counts.clone());
+            snapshot.state.is_terminal()
+                || matches!(change, Some(Change::RunInvalidated(changed)) if changed == id)
+                || initial.get_or_insert_with(|| signature.clone()) != &signature
+        },
+    )
+    .await
+}
+
+async fn wait_until(
+    context: &Context,
+    id: &RunId,
+    bound: Option<Duration>,
+    cancellation: CancellationToken,
+    mut stop: impl FnMut(&RunObservation, Option<&Change>) -> bool,
+) -> Result<RunObservation, String> {
     if bound.is_some_and(|bound| bound.is_zero()) {
         let snapshot = status(context, id).await?;
-        observe(&snapshot);
+        stop(&snapshot, None);
         return Ok(snapshot);
     }
     let deadline = bound
@@ -213,15 +247,15 @@ pub async fn wait_observing(
         let observing = async {
             let changes =
                 subscription.insert(crate::changes::Subscription::new(&context.state).await);
+            let mut change = None;
             loop {
                 let current = status(context, id).await?;
-                let ended = current.state.is_terminal();
-                observe(&current);
+                let ended = stop(&current, change.as_ref());
                 last = Some(current);
                 if ended {
                     return Ok::<(), String>(());
                 }
-                changes.next_reconciled().await;
+                change = Some(changes.next_reconciled().await);
             }
         };
         tokio::pin!(observing);
@@ -238,9 +272,14 @@ pub async fn wait_observing(
         None => Ok(()),
     };
     match (result, closed) {
-        (Ok(()), Ok(())) => {
-            last.ok_or_else(|| "State unavailable within the observation bound.".into())
-        }
+        (Ok(()), Ok(())) => match last {
+            Some(snapshot) => Ok(snapshot),
+            None => {
+                let snapshot = status(context, id).await?;
+                stop(&snapshot, None);
+                Ok(snapshot)
+            }
+        },
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(error), Err(close)) => Err(format!(
             "{error}; closing observation subscription: {close}"
@@ -249,36 +288,4 @@ pub async fn wait_observing(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[tokio::test]
-    async fn an_unrepresentable_wait_bound_is_an_input_error() {
-        let scratch = crate::test_os::tempdir();
-        let context = Context::new(scratch.path(), Some(scratch.path()), Path::new("")).unwrap();
-        let error = wait(
-            &context,
-            &"run-missing".parse().unwrap(),
-            Some(Duration::MAX),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "Run observation bound is too large.");
-    }
-
-    #[test]
-    fn core_durations_keep_the_existing_integer_second_wire_values() {
-        let observed = RunObservation {
-            run: "run-wire".parse().unwrap(),
-            state: State::Running,
-            counts: Counts::default(),
-            elapsed: Duration::from_millis(1250),
-            next_check: Duration::from_secs(30),
-        };
-        let wire = serde_json::to_value(observed).unwrap();
-        assert_eq!(wire["elapsed"], 1);
-        assert_eq!(wire["next_check"], 30);
-    }
-}
+mod tests;

@@ -1,0 +1,66 @@
+// Each contract-pass runs the same Verify suite, which builds these peers. This creates a
+// reference component inside Verify, not a dependency on the other stack.
+artf engine-harness = rust-crate!(
+  package = "artifactize-harness",
+  contract = "verify",
+  contract_artifact = verify-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, engine-core, engine-tools, engine-mcp, engine-cli],
+)
+
+artf engine-harness-internal-tests = rust-internal-tests!(
+  package = "artifactize-harness", implementation = engine-harness, builds_with = [base-foundation, base-provider],
+)
+
+artf engine-core = rust-crate!(
+  package = "artifactize-core",
+  contract = "verify",
+  contract_artifact = verify-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, engine-harness, engine-tools, engine-mcp, engine-cli],
+)
+
+artf engine-core-internal-tests = rust-internal-tests!(
+  package = "artifactize-core", implementation = engine-core,
+  builds_with = [base-foundation, base-provider, engine-harness, engine-tools],
+)
+
+artf engine-tools = rust-crate!(
+  package = "artifactize-tools",
+  contract = "verify",
+  contract_artifact = verify-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-mcp, engine-cli],
+)
+
+artf engine-tools-internal-tests = rust-internal-tests!(
+  package = "artifactize-tools", implementation = engine-tools, builds_with = [base-foundation],
+)
+
+artf engine-mcp = rust-crate!(
+  package = "artifactize-mcp",
+  contract = "verify",
+  contract_artifact = verify-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-cli],
+)
+
+artf engine-mcp-internal-tests = rust-internal-tests!(
+  package = "artifactize-mcp", implementation = engine-mcp,
+  builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools],
+)
+
+artf engine-cli = rust-crate!(
+  package = "artifactize",
+  contract = "verify",
+  contract_artifact = verify-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp],
+  extra_evals = {
+    // Dry-run the published Verify packages from the current candidate, without uploading.
+    eval publish : runtime(command = "node", args = ["publish.mjs"], timeout_ms = 1800000) = {
+      title = "The CLI packages and builds as its release publishes it"
+      deps = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp, engine-cargo-manifest, engine-cargo-lock]
+    }
+  },
+)
+
+artf engine-cli-internal-tests = rust-internal-tests!(
+  package = "artifactize", implementation = engine-cli,
+  builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp],
+)

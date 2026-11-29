@@ -3,7 +3,6 @@
 use std::{
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
     ptr,
 };
 
@@ -23,18 +22,26 @@ use windows_sys::Win32::{
 mod desktop;
 pub(crate) use desktop::open_desktop;
 
-/// An extensionless program name is tried with each `PATHEXT` suffix.
-pub(crate) const USES_PATHEXT: bool = true;
-
-/// Windows has no execute bit; any regular file is a lookup candidate, including batch shims.
-pub(crate) fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| metadata.is_file())
+/// Arm console interrupt, break and close events now, before spawning a child.
+pub(crate) fn stop_requested() -> io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let mut interrupt = ctrl_c()?;
+    let mut brk = ctrl_break()?;
+    let mut close = ctrl_close()?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = brk.recv() => {},
+            _ = close.recv() => {},
+        }
+    })
 }
 
 /// A started program in a kill-on-close Job Object, so that its children die with it.
 pub(crate) struct Tree {
-    pub(crate) child: tokio::process::Child,
+    // Close the job first if the caller drops without waiting.
     job: Option<OwnedHandle>,
+    child: tokio::process::Child,
 }
 
 /// Start `command` suspended, put it in a new kill-on-close job, then let it run: every
@@ -150,16 +157,22 @@ fn resume(child: &SuspendedChild) -> io::Result<()> {
 }
 
 impl Tree {
-    /// Close the job, which kills every process still in it.
-    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
-        self.job.take();
-        Ok(())
+    pub(crate) fn take_output(
+        &mut self,
+    ) -> (tokio::process::ChildStdout, tokio::process::ChildStderr) {
+        (
+            self.child.stdout.take().expect("piped stdout"),
+            self.child.stderr.take().expect("piped stderr"),
+        )
     }
-}
 
-impl Drop for Tree {
-    fn drop(&mut self) {
-        // Closing the job cannot fail; the result only matches the Unix tree's.
-        let _ = self.kill();
+    pub(crate) async fn exited(&mut self) -> io::Result<()> {
+        self.child.wait().await.map(|_| ())
+    }
+
+    pub(crate) async fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        // Closing the job kills the descendants even if the direct child has exited.
+        self.job.take();
+        self.child.wait().await
     }
 }

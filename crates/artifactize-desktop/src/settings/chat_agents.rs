@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use artifactize_core::acp::{
-    AgentId,
-    catalog::{self, AgentAvailability, AgentTier, CustomAgent, DistributionKind, SecretEnvValue},
+use artifactize_chat_client::{
+    AgentId, Reply, Request,
+    settings::{self as catalog, AgentAvailability, AgentTier, CustomAgent, DistributionKind},
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -172,7 +172,7 @@ impl From<catalog::CatalogEntry> for ChatAgentCatalogEntry {
             args: entry.args,
             env: entry.env,
             secret_env_keys: entry.secret_env_keys,
-            mcp_stdio: entry.mcp_stdio,
+            mcp_stdio: true,
             can_disable_project_config: entry.can_disable_project_config,
             native_sandbox_note: entry.native_sandbox_note,
             login_action: entry.login_action,
@@ -300,6 +300,10 @@ pub struct ChatCustomAgentInput {
     #[serde(default)]
     pub remove_secret_keys: Vec<String>,
     #[serde(default = "default_true")]
+    #[expect(
+        dead_code,
+        reason = "Older frontend clients still send this retired option"
+    )]
     pub mcp_stdio: bool,
 }
 
@@ -307,18 +311,44 @@ fn default_true() -> bool {
     true
 }
 
-fn location(app: &App) -> (Option<&std::path::Path>, Option<&std::path::Path>) {
-    (Some(&app.launch.state), app.launch.settings_repo())
+/// The catalog as Chat lists it.
+async fn list(app: &App) -> Result<Vec<catalog::CatalogEntry>, Failure> {
+    match app
+        .chat
+        .call(Request::Catalog)
+        .await
+        .map_err(Failure::Setting)?
+    {
+        Reply::AgentCatalog(entries) => Ok(entries),
+        _ => Err(Failure::Setting(crate::chat::unexpected())),
+    }
+}
+
+/// The agent `id` as the catalog lists it after a change Chat accepted.
+async fn listed(
+    app: &App,
+    id: &AgentId,
+    change: Request,
+) -> Result<ChatAgentCatalogEntry, Failure> {
+    match app.chat.call(change).await.map_err(Failure::Setting)? {
+        Reply::CustomAgent(_) => {}
+        _ => return Err(Failure::Setting(crate::chat::unexpected())),
+    }
+    list(app)
+        .await?
+        .into_iter()
+        .find(|entry| &entry.id == id)
+        .map(Into::into)
+        .ok_or_else(|| Failure::Setting(format!("Saved ACP agent {id} is not listed.")))
 }
 
 /// List all built-in ACP presets, Registry-installed, and custom ACP Chat agents.
 #[tauri::command]
 #[specta::specta]
-pub fn chat_agents_list(app: tauri::State<'_, App>) -> Result<Vec<ChatAgentCatalogEntry>, Failure> {
-    let (state, repo) = location(&app);
-    catalog::list_catalog(state, repo)
-        .map(|entries| entries.into_iter().map(Into::into).collect())
-        .map_err(Failure::Setting)
+pub async fn chat_agents_list(
+    app: tauri::State<'_, App>,
+) -> Result<Vec<ChatAgentCatalogEntry>, Failure> {
+    Ok(list(&app).await?.into_iter().map(Into::into).collect())
 }
 
 /// Probe one ACP Chat agent strictly inside an empty private tempdir.
@@ -329,9 +359,16 @@ pub async fn chat_agent_probe(
     agent: String,
     refresh: bool,
 ) -> Result<ChatAgentAvailability, Failure> {
-    let id: AgentId = agent.parse().map_err(Failure::Invalid)?;
-    let (state, repo) = location(&app);
-    Ok(catalog::probe_agent(&id, state, repo, refresh).await.into())
+    let agent: AgentId = agent.parse().map_err(Failure::Invalid)?;
+    match app
+        .chat
+        .call(Request::Probe { agent, refresh })
+        .await
+        .map_err(Failure::Setting)?
+    {
+        Reply::AgentAvailability(availability) => Ok((*availability).into()),
+        _ => Err(Failure::Setting(crate::chat::unexpected())),
+    }
 }
 
 /// Save or update a machine-local custom ACP Chat agent and its write-only secrets.
@@ -350,8 +387,7 @@ pub async fn chat_agent_custom_save(
                 "Secret environment variable name cannot be empty.".into(),
             ));
         }
-        let parsed = SecretEnvValue::parse(&value).map_err(Failure::Invalid)?;
-        secrets.insert(key, parsed);
+        secrets.insert(key, value);
     }
     let agent = CustomAgent {
         id: id.clone(),
@@ -360,20 +396,15 @@ pub async fn chat_agent_custom_save(
         args: input.args,
         env: input.env,
         secret_env_keys: Vec::new(),
-        mcp_stdio: input.mcp_stdio,
         registry: None,
         entrypoint_sha256: None,
     };
-    let (state, repo) = location(&app);
-    catalog::save_custom_agent(state, repo, agent, secrets, &input.remove_secret_keys)
-        .await
-        .map_err(Failure::Setting)?;
-    let entries = catalog::list_catalog(state, repo).map_err(Failure::Setting)?;
-    entries
-        .into_iter()
-        .find(|entry| entry.id == id)
-        .map(Into::into)
-        .ok_or_else(|| Failure::Setting(format!("Saved custom ACP agent {id} not found.")))
+    let change = Request::AgentSave {
+        agent: Box::new(agent),
+        secrets,
+        remove_secrets: input.remove_secret_keys,
+    };
+    listed(&app, &id, change).await
 }
 
 /// Remove a custom or Registry-installed ACP Chat agent and its stored secrets.
@@ -383,21 +414,33 @@ pub async fn chat_agent_custom_remove(
     app: tauri::State<'_, App>,
     agent: String,
 ) -> Result<bool, Failure> {
-    let id: AgentId = agent.parse().map_err(Failure::Invalid)?;
-    let (state, repo) = location(&app);
-    catalog::remove_custom_agent(state, repo, &id)
+    let agent: AgentId = agent.parse().map_err(Failure::Invalid)?;
+    match app
+        .chat
+        .call(Request::AgentRemove { agent })
         .await
-        .map_err(Failure::Setting)
+        .map_err(Failure::Setting)?
+    {
+        Reply::Flag(removed) => Ok(removed),
+        _ => Err(Failure::Setting(crate::chat::unexpected())),
+    }
 }
 
 /// Discover official ACP Registry entries (discovery-only; never executes anything).
 #[tauri::command]
 #[specta::specta]
-pub async fn chat_agent_registry_list() -> Result<Vec<ChatRegistryEntry>, Failure> {
-    catalog::discover_registry()
+pub async fn chat_agent_registry_list(
+    app: tauri::State<'_, App>,
+) -> Result<Vec<ChatRegistryEntry>, Failure> {
+    match app
+        .chat
+        .call(Request::Registry)
         .await
-        .map(|entries| entries.into_iter().map(Into::into).collect())
-        .map_err(Failure::Account)
+        .map_err(Failure::Account)?
+    {
+        Reply::Registry(entries) => Ok(entries.into_iter().map(Into::into).collect()),
+        _ => Err(Failure::Account(crate::chat::unexpected())),
+    }
 }
 
 /// Install a pinned official ACP Registry entry after explicit user consent.
@@ -409,14 +452,8 @@ pub async fn chat_agent_registry_install(
 ) -> Result<ChatAgentCatalogEntry, Failure> {
     let spec: catalog::RegistryInstallSpec = spec.try_into()?;
     let id = spec.registry_id.clone();
-    let (state, repo) = location(&app);
-    catalog::install_registry_agent(state, repo, spec)
-        .await
-        .map_err(Failure::Setting)?;
-    let entries = catalog::list_catalog(state, repo).map_err(Failure::Setting)?;
-    entries
-        .into_iter()
-        .find(|entry| entry.id == id)
-        .map(Into::into)
-        .ok_or_else(|| Failure::Setting(format!("Installed Registry ACP agent {id} not found.")))
+    let change = Request::Install {
+        spec: Box::new(spec),
+    };
+    listed(&app, &id, change).await
 }

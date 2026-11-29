@@ -1,0 +1,197 @@
+//! Native agent and tool fixture. Inputs and observations use only the subprocess seam.
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, Write},
+    path::PathBuf,
+    process::Command,
+};
+
+mod observe;
+use observe::observe;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    observe("entry", json!("chosen fixture"))?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|argument| argument == "--native-tool") {
+        println!("{}", std::env::current_dir()?.display());
+        return Ok(());
+    }
+    if args.iter().any(|argument| argument == "--login") {
+        println!(
+            "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+        );
+        std::io::stdout().flush()?;
+        let mut code = String::new();
+        std::io::stdin().read_line(&mut code)?;
+        observe("login", json!(code.trim()))?;
+        if code.trim() != "contract-native-code" {
+            return Err("fixture received the wrong code".into());
+        }
+        return Ok(());
+    }
+    if args.iter().any(|argument| argument == "--version") {
+        observe("version", json!(args))?;
+        println!("contract-agent 2.0.0");
+        return Ok(());
+    }
+    let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line?)?;
+        if request["jsonrpc"] != "2.0" {
+            return Err("expected JSON-RPC 2.0 on every ACP frame".into());
+        }
+        let Some(method) = request["method"].as_str() else {
+            continue;
+        };
+        let result = match method {
+            "initialize" => {
+                assert_eq!(request["params"]["protocolVersion"], 1);
+                observe("status", json!(args))?;
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
+            }
+            "session/new" => {
+                let declared = PathBuf::from(
+                    request["params"]["cwd"]
+                        .as_str()
+                        .ok_or("missing session/new cwd")?,
+                );
+                let location = std::fs::canonicalize(&declared).unwrap_or(declared);
+                observe("session/new", json!(location))?;
+                json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
+            }
+            "session/prompt" => {
+                let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if let Some(count) = prompt.strip_prefix("fail ") {
+                    let count: usize = count.parse()?;
+                    eprint!("{}", "x".repeat(count));
+                    eprintln!("fixture stderr: {secret}");
+                    std::io::stderr().flush()?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code": -32001, "message": format!("fixture RPC error: {secret} {}", "x".repeat(count)),
+                            "data": {"opaque-rpc-data": {"nested": secret}},
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                let native_tool = if let Some(tool) = std::env::var_os("FIXTURE_TOOL") {
+                    let output = Command::new(tool).arg("--native-tool").output()?;
+                    output
+                        .status
+                        .success()
+                        .then(|| String::from_utf8(output.stdout))
+                        .transpose()?
+                        .map(|text| PathBuf::from(text.trim()))
+                } else {
+                    None
+                };
+                observe(
+                    "prompt",
+                    json!({
+                        "args": args,
+                        "configured": std::env::var("LAUNCH_CONFIG").ok(),
+                        "secretOrigin": match secret.as_str() {
+                            "explicit-contract-secret-880fd" => "user state",
+                            "decoy-contract-secret-00469" => "repository",
+                            _ => "unset or unknown",
+                        },
+                        "nativeToolCwd": native_tool,
+                        "path": std::env::var("PATH").ok(),
+                    }),
+                )?;
+                let update = |update| {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}})
+                    )
+                };
+                let prose = |text: &str| {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+                    )
+                };
+                if let Some(count) = prompt.strip_prefix("wide ") {
+                    wide_events(&update, secret.as_str(), count.parse()?);
+                } else if prompt == "nothing in the repository configures ACP" {
+                    prose("independent conversation");
+                } else {
+                    ordered_events(&update, &prose, &secret);
+                }
+                json!({"stopReason":"end_turn"})
+            }
+            _ => continue,
+        };
+        println!(
+            "{}",
+            json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+        );
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
+    let wide = format!("fixture {secret} {}", "x".repeat(count));
+    for kind in ["agent_message_chunk", "agent_thought_chunk"] {
+        update(json!({"sessionUpdate":kind,"content":{"type":"text","text":wide}}));
+    }
+    update(
+        json!({"sessionUpdate":"plan","entries":[{"content":wide,"priority":wide,"status":"pending"}]}),
+    );
+    for kind in ["tool_call", "tool_call_update"] {
+        update(json!({
+            "sessionUpdate":kind, "toolCallId":wide,
+            "title":wide, "kind":"edit", "status":"completed",
+            "locations":[{"path":wide, "line":2}],
+            "content":[
+                {"type":"content", "content":{"type":"text", "text":wide}},
+                {"type":"diff", "path":wide, "oldText":wide, "newText":wide}
+            ],
+        }));
+    }
+    update(
+        json!({"sessionUpdate":"config_option_update", "configOptions":[
+            {"type":"select", "id":format!("fixture {secret}"), "name":"secret id", "currentValue":"hidden"},
+            {"type":"select", "id":"x".repeat(count), "name":"wide id", "currentValue":"hidden"},
+            {"type":"select", "id":"mode", "name":wide, "currentValue":wide,
+             "options":[{"value":secret,"name":"secret value"},
+                        {"value":"x".repeat(count),"name":"wide value"},
+                        {"value":"visible","name":wide,"description":wide}]}
+        ]}),
+    );
+    println!(
+        "{}",
+        json!({
+            "jsonrpc":"2.0", "id":wide, "method":"session/request_permission",
+            "params":{"sessionId":"fixture",
+                "toolCall":{"title":wide,"kind":"edit",
+                    "locations":[{"path":format!("fixture/{secret}/permission"),"line":3}],
+                    "rawInput":{"description":wide}
+                },
+                "options":[{"optionId":secret,"name":"secret permission choice","kind":"allow_once"},
+                           {"optionId":"x".repeat(count),"name":"wide permission choice","kind":"allow_once"},
+                           {"optionId":"no","name":wide,"kind":"reject_once"}]
+            },
+        })
+    );
+    // Keep an update after the permission request so deferring permissions to turn end is observable.
+    update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
+}
+
+fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {
+    let (left, right) = secret.split_at(secret.len() / 2);
+    prose(&format!("one {left}"));
+    prose(&format!("{right} second "));
+    update(
+        json!({"sessionUpdate":"plan","entries":[{"content":format!("two {secret}"),"priority":"high","status":"completed"}]}),
+    );
+    for (call_id, count) in [("smaller", 2 * 1024 * 1024), ("larger", 4 * 1024 * 1024)] {
+        let output = format!("tool detail {secret} {}", "x".repeat(count));
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":call_id,"title":"three","kind":"read","status":"completed", "locations":[{"path":"source.rs","line":7}], "unparsedFixtureField":"opaque-wire-only-field", "content":[{"type":"content","content":{"type":"text","text":output}}]}),
+        );
+    }
+    prose("four");
+}

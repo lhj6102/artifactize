@@ -1,6 +1,6 @@
 # 데스크톱 앱 {#desktop-app}
 
-데스크톱 앱(`artifactize-desktop`)은 CLI 및 MCP 서버와 같은 로컬 상태를 사용합니다. Run의 진행 상황, 리뷰 상태, 워크트리 목록은 새로고침하지 않아도 갱신됩니다. 아래쪽 막대는 어느 화면에서나 같은 자리에 있습니다. 왼쪽 로고를 클릭하면 명령 팔레트가 열리고, 가운데 **Chat**, **Verify**, **Review**로 화면을 전환합니다. 오른쪽에서는 **Settings**를 엽니다. 화면을 전환해도 각 화면의 선택 항목, 스크롤 위치, 열어 둔 패널, 입력 내용은 그대로 남습니다. **Review**는 현재 필터와 상관없이 아직 담당자가 없는 Human 리뷰 수를 보여 줍니다.
+데스크톱 앱(`artifactize-desktop`)은 `artifactize` 및 MCP 서버와 같은 Verify·Review 상태를 사용합니다. Run의 진행 상황, 리뷰 상태, 워크트리 목록은 새로고침하지 않아도 갱신됩니다. 아래쪽 막대는 어느 화면에서나 같은 자리에 있습니다. 왼쪽 로고를 클릭하면 명령 팔레트가 열리고, 가운데 **Chat**, **Verify**, **Review**로 화면을 전환합니다. 오른쪽에서는 **Settings**를 엽니다. 화면을 전환해도 각 화면의 선택 항목, 스크롤 위치, 열어 둔 패널, 입력 내용은 그대로 남습니다. **Review**는 현재 필터와 상관없이 아직 담당자가 없는 Human 리뷰 수를 보여 줍니다.
 
 ## 앱 열기 {#open-the-app}
 
@@ -17,23 +17,78 @@ artifactize review [REQUEST_ID] [--repo PATH | --all] [--reviewer NAME]  # Revie
 
 `graph --repo PATH`는 PATH 브랜치에서 아직 작업할 수 있는 가장 최근 세션을 Chat의 **Graph** 보기로 엽니다. 작업할 수 있는 세션이 없으면 가장 최근에 저장된 세션을 열고 그 이유를 보여 줍니다. 브랜치에 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
 
-로고를 클릭하거나 `Ctrl+K`를 눌러 명령 팔레트를 엽니다. **Show or hide the Pane**(`Ctrl+B`)으로 Pane을 숨기거나 표시합니다. **Open a request by ID**로 요청을 바로 열 수 있습니다. **Keyboard shortcuts**에서는 단축키를 확인합니다. Verify 명령은 Verify 화면을 열었을 때만 팔레트에 표시됩니다. Pane 옆 구분선을 드래그해 Pane 너비를, **Detail** 왼쪽 가장자리를 드래그해 Detail 너비를 조절합니다. 이 앱에서 맡은 리뷰가 남아 있는 상태로 종료하면 **Stay** 또는 **Release and quit**을 선택할 수 있습니다. 앱은 자신이 맡은 리뷰만 해제합니다. 담당을 해제했다가 CLI에서 다시 맡은 리뷰는 앱을 종료해도 담당이 유지됩니다. 담당을 해제해도 초안은 남습니다. 종료할 때 진행 중인 Chat 응답도 중단합니다.
+로고를 클릭하거나 `Ctrl+K`를 눌러 명령 팔레트를 엽니다. **Show or hide the Pane**(`Ctrl+B`)으로 Pane을 숨기거나 표시합니다. **Open a request by ID**로 요청을 바로 열 수 있습니다. **Keyboard shortcuts**에서는 단축키를 확인합니다. Verify 명령은 Verify 화면을 열었을 때만 팔레트에 표시됩니다. Pane 옆 구분선을 드래그해 Pane 너비를, **Detail** 왼쪽 가장자리를 드래그해 Detail 너비를 조절합니다. 이 앱에서 맡은 리뷰가 남아 있는 상태로 종료하면 **Stay** 또는 **Release and quit**을 선택할 수 있습니다. 앱은 자신이 맡은 리뷰만 해제합니다. 담당을 해제했다가 CLI에서 다시 맡은 리뷰는 앱을 종료해도 담당이 유지됩니다. 담당을 해제해도 초안은 남습니다.
 
 ## Chat: 에이전트와 작업하기 {#chat}
 
-Chat 세션, 도구, 대화 기록은 Artifactize에서 관리합니다. Chat에서 Google 계정을 쓰려면 [Antigravity를 연결하세요](../getting-started/install.md#antigravity-for-chat-only). 세션은 처음 연 브랜치에 속하며, 그 워크트리에서 터미널을 열었을 때와 같은 환경을 사용합니다. 같은 워크트리에서 다른 브랜치로 바꾸면 Chat은 메시지를 보내거나 도구를 쓸 수 없는 이유를 알려 줍니다. 그 워크트리에서 원래 브랜치로 돌아가면 세션을 이어서 쓸 수 있습니다. 모델과 상관없이 도구는 같습니다. 파일을 읽고, 목록을 보거나 찾고, 내용을 검색하고, 파일을 쓰고 수정할 수 있습니다. 명령 실행도 할 수 있습니다. Verify 도구로 Run을 시작하거나 진행 상황을 확인하고 취소할 수도 있습니다. 선언과 저장한 결과도 읽을 수 있습니다. Chat은 도구를 호출할 때마다 사용자에게 승인을 요청하지 않습니다.
+Chat 세션은 해당 브랜치의 워크트리에서 작업합니다. 그곳에서 다른 브랜치로 전환했다면 원래 브랜치로 돌아가거나 **Move**로 작업할 체크아웃을 바꾸세요. ACP 코딩 에이전트는 자체 도구를 사용합니다. 프로바이더에 직접 연결한 모델은 Chat의 파일 작업 및 명령 실행 도구를 사용합니다. Chat에서 Verify를 쓰려면 [Artifactize MCP 플러그인](#connect-chat-to-verify)이 필요합니다.
 
-1. **New chat**을 클릭하고 활성 브랜치를 고릅니다. **Model**에는 해당 브랜치에서 마지막으로 쓴 모델을 아직 사용할 수 있으면 그 모델을, 그렇지 않으면 연결된 프로바이더가 제공하는 첫 모델을 기본으로 표시합니다. 모델 없이도 **Create**를 눌러 세션을 만들고 **Graph**에서 Current를 열 수 있습니다. 메시지를 보내려면 먼저 입력란에서 모델을 고르세요. Pane 맨 위에 **New chat**이 있고, 아래에는 프로젝트와 브랜치별로 세션을 묶어 최신순으로 표시합니다. 첫 메시지를 보내면 세션 제목이 생깁니다. 앱을 다시 열어도 세션과 대화 내용은 남아 있습니다.
-2. 입력란 왼쪽 아래의 선택 메뉴에는 현재 모델이 표시됩니다. 메뉴를 열면 프로바이더별로 모델을 고를 수 있습니다. 프로바이더 연결이 필요하면 **Connect provider**를 눌러 **Settings → Providers**를 엽니다. 이후 답변에 쓸 모델을 바꿔도 Chat의 작업 방식은 그대로입니다.
-3. 모델을 고른 뒤 메시지를 입력하고 **Send**를 클릭하거나 Enter를 누릅니다. Shift+Enter는 줄을 바꿉니다. 에이전트의 답변이 진행되는 대로 표시됩니다. 도구는 호출마다 한 줄씩 어떤 작업을 어디에 했는지 보여 줍니다. 실패하면 이유가 나옵니다. **Stop**을 클릭하거나 입력란에서 Esc를 누르면 응답과 실행 중인 도구를 중단합니다. 대화 기록은 그대로 남고 Verify가 이미 접수한 Run은 계속 진행합니다. 응답을 받는 동안 쓴 글은 입력란에 남습니다. 응답이 끝난 뒤 **Send**를 눌러 보내세요. 응답이 중단되거나 실패해도 입력란을 계속 쓸 수 있습니다.
+1. **New chat**을 클릭하고 활성 브랜치를 고르세요. 해당 브랜치에서 마지막으로 쓴 대상이 아직 사용 가능하면 그대로 제안합니다. 그렇지 않으면 사용 가능한 모델이나 에이전트를 선택합니다. 아무 대상도 고르지 않고 **Create**를 누른 뒤 **Graph**에서 Current를 열 수 있습니다. 메시지를 보내기 전에는 입력란에서 대상을 고르세요. Pane에는 프로젝트별로 세션이 묶여 최신순으로 표시되고, 각 줄에 브랜치가 나옵니다. 첫 메시지를 보내면 세션 제목이 생깁니다.
+2. 입력란 아래의 선택 메뉴를 열면 다음 답변에 사용할 Chat 에이전트나 프로바이더 모델을 고를 수 있습니다. **Manage chat agents**를 누르면 **Settings → Chat Agents**로, **Connect provider**를 누르면 **Settings → Providers**로 이동합니다.
+3. 메시지를 쓰고 **Send**를 클릭하거나 Enter를 누르세요. Shift+Enter로 줄을 바꿉니다. ACP 에이전트에 대해 **Trust workspace**가 열리면 에이전트, 신뢰 범위, 실행 파일을 확인한 뒤 **Trust and continue**를 누르세요. 답변은 생성되는 대로 표시됩니다. 권한 요청이 나오면 대화에서 응답하세요. **Stop**을 클릭하거나 입력란에서 Esc를 누르면 작업을 중단합니다. 대화 기록은 그대로 남고 Verify가 이미 접수한 Run도 계속 실행됩니다.
 4. 세션을 **Graph**로 바꾸면 그 브랜치의 Current가 보입니다. 현재 워크트리의 선언과 다음 verify에서 예상되는 결과를 보여 주며 `artifactize status`와 비슷합니다. **Refresh**를 클릭하면 다시 확인하고, [선언을 읽을](#read-definitions-in-current) 때도 Current를 사용합니다. 입력란이 그래프 위에 떠 있어서 그래프를 보면서 에이전트에게 메시지를 쓸 수 있습니다.
-5. 에이전트에게 작업을 검증해 달라고 요청하세요. 접수한 Run마다 대화에 Run ID, 현재 상태, 실패 항목이나 사람이 확인할 항목이 표시됩니다. 원하는 Run의 **Open in Verify**를 클릭하세요. Verify에서는 Run 헤더 맨 앞에 **Chat · {session title}**이 나옵니다. 이 링크를 누르면 세션이 열리고 해당 Run 카드로 바로 이동합니다.
+5. MCP 플러그인을 연결했다면 에이전트에게 작업을 검증해 달라고 요청하세요. Run ID를 보관해 두고 **Verify**에서 해당 Run을 확인합니다. 남은 승인 요청은 담당자가 **Review**에서 처리하도록 넘기세요.
 
 ### Current에서 선언 읽기 {#read-definitions-in-current}
 
 Current는 프로젝트를 [`.artf` 코드](../reference/declarations.md)가 선언한 그대로 자동 배치해 그립니다. 코드를 읽기만 하고 바꾸지는 않습니다. Artifact, parts, 입력을 바꾸려면 Chat이든 다른 곳이든 파일을 고친 뒤 **Refresh**로 결과를 확인하세요.
 
 Artifact Detail의 **Definition**에는 Artifact가 바인딩된 곳(파일과 줄)과, 매크로로 만든 Artifact라면 그 매크로가 나옵니다. **Path**(대상이 없으면 옆에 빨간 글씨로 알려 줌), 누르면 그 part의 Detail이 열리는 **Parts**, 조합한 toolset을 보여 주는 **Tools**도 있습니다. **Source**를 펼치면 Artifact를 바인딩하는 코드를 줄 번호와 함께 읽을 수 있습니다. 매크로로 만든 Artifact라면 **Authored**에서 작성한 호출을, **Expanded**에서 모든 매개변수를 채워 펼친 선언을 봅니다. `artifactize config expand`가 출력하는 내용과 같습니다.
+
+## 터미널에서 Chat 사용하기 {#chat-from-the-terminal}
+
+작업 공간에서 에이전트와 대화하려면 `artifactize` 대신 `artifactize-chat`을 사용하세요. 소스에서 설치할 때는 저장소 루트에서 두 프로그램을 설치합니다.
+
+```sh
+cargo install --path crates/artifactize-chat --locked
+cargo install --path crates/artifactize-chat-cli --locked
+```
+
+Chat은 필요할 때 자동으로 시작합니다. 대화 기록은 Verify 상태와 별도로 보관합니다. 모델에 직접 연결하려면 [Codex나 API 키를 쓰는 프로바이더를 연결하세요](../getting-started/install.md#2-connect-ai-backends-optional). ACP를 쓰려면 코딩 에이전트를 설치한 뒤 `--agent`로 선택하세요. `artifactize-chat doctor`는 Chat 에이전트 목록과 Workspace Trust 기록을 보여 줍니다. 에이전트를 실행하지는 않습니다.
+
+```sh
+artifactize-chat run . "Summarize this project" --detach
+artifactize-chat ls
+artifactize-chat attach SESSION
+artifactize-chat send SESSION "What should I look at next?"
+artifactize-chat logs SESSION
+```
+
+`SESSION`에는 `run`이나 `ls`에서 확인한 세션 ID를 넣으세요. 첫 답변을 실시간으로 보려면 `--detach`를 빼세요. `attach`는 저장된 대화를 보여 준 뒤 새 내용도 이어서 표시합니다. `logs`는 저장된 대화만 읽습니다. `attach`로 대화를 보는 중에 후속 메시지를 보내려면 현재 작업이 끝난 뒤 다른 터미널에서 보내세요. Ctrl+C를 누르면 터미널에서 보는 것만 멈춥니다. 연결한 클라이언트가 하나도 없어도 에이전트는 계속 작업합니다. 진행 중인 작업 자체를 멈추려면 `artifactize-chat stop SESSION`을 실행하세요.
+
+다른 컴퓨터에서 Chat을 쓰려면 원격 계정의 `PATH`에 `artifactize-chat-daemon`을 추가하고 평소처럼 SSH로 접속하세요.
+
+```sh
+artifactize-chat --host ssh://developer@build.example ls
+```
+
+다른 Chat 명령에도 같은 `--host`를 넘기세요. 작업 공간은 원격 컴퓨터의 절대 경로로 지정합니다. 에이전트, 플러그인, 대화 기록은 그 컴퓨터에서 로그인한 계정의 것을 사용합니다. 전체 명령은 [Chat CLI 레퍼런스](../reference/cli-and-mcp.md#chat-cli)를 참고하세요.
+
+### Chat에서 Antigravity 사용하기 {#use-antigravity-in-chat}
+
+Chat을 실행하는 컴퓨터에 Google의 Antigravity CLI(`agy` 1.5.1 이상)를 설치하고 `PATH`에 추가하세요. Google 계정으로 이미 로그인했다면 Chat에서 바로 사용할 수 있습니다. 로그인하지 않았다면 `artifactize-chat login antigravity`를 실행하세요. Google 링크를 열고 받은 코드를 터미널에 붙여 넣습니다. 로그인 정보는 Antigravity가 따로 보관합니다. 모델 목록은 `artifactize-chat models antigravity`로 확인하고, 에이전트를 선택할 때 `--agent antigravity`를 넘기세요. 로그아웃하려면 `artifactize-chat logout antigravity`를 실행합니다. Agent eval에서는 API 키를 쓰는 `gemini` 백엔드를 사용하세요.
+
+### ACP 에이전트 신뢰 확인 {#workspace-trust}
+
+Chat에서 ACP 에이전트를 실행하기 전에 해당 프로젝트에서 그 실행 파일을 신뢰하는지 확인합니다. 실행 파일이 바뀌면 다시 확인합니다. 터미널에서는 `artifactize-chat chat-agent trust check AGENT WORKSPACE`를 실행하세요. 응답에 `kind: "trustRequired"`가 나오면 에이전트, 신뢰 범위, 실행 파일을 살펴보고 `data` 객체를 `trust.json`에 저장합니다. 내용을 확인하고 신뢰할 수 있을 때만 `artifactize-chat chat-agent trust grant WORKSPACE trust.json`을 실행한 뒤 메시지를 보내세요.
+
+### Chat을 Verify에 연결하기 {#connect-chat-to-verify}
+
+Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artifactize MCP 서버](../reference/cli-and-mcp.md#mcp-stdio-server)를 플러그인으로 사용합니다. 터미널에서 설정하려면 `chat-plugins.json`의 JSON 배열에 다음 항목을 추가하세요. 예시 경로는 Chat을 실행하는 컴퓨터에 설치한 `artifactize`의 절대 경로로 바꾸세요.
+
+```json
+[
+  {
+    "name": "artifactize",
+    "command": "/absolute/path/to/artifactize",
+    "args": ["mcp"]
+  }
+]
+```
+
+`artifactize-chat plugins --configure chat-plugins.json`을 실행하면 Chat 계정의 플러그인 목록 전체를 바꿉니다. 계속 쓸 항목은 배열에 그대로 남겨 두세요. 저장된 목록은 `artifactize-chat plugins`로 확인합니다. 이 설정은 Claude Code나 Codex의 플러그인 목록에는 영향을 주지 않습니다.
+
+에이전트에게 작업을 검증해 달라고 요청하세요. Task가 완료됐다고 해서 Run이 통과한 것은 아닙니다. 에이전트가 알려 준 Run ID를 기록하고 해당 Run을 제출한 환경에서 Verify 또는 `artifactize run show RUN_ID`로 결과를 확인합니다. Chat에서 진행 중인 작업과 MCP Task는 Run과 별개입니다. 대화를 끝내거나 Task를 취소해도 Run은 계속 실행됩니다. Run이 `YELLOW`로 끝나면 남은 승인 요청은 Chat이 아닌 **Review**에서 처리하세요.
 
 ## Verify: 브랜치와 타임라인 {#pane}
 
@@ -42,7 +97,7 @@ Artifact Detail의 **Definition**에는 Artifact가 바인딩된 곳(파일과 �
 
 ## Verify: Run, Detail {#current}
 
-- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 결과, 실패하거나 대기 중인 eval, Run을 시작한 곳(CLI, MCP 클라이언트, Chat 세션)을 확인할 수 있습니다. **Open in Chat**을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
+- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 결과, 실패하거나 대기 중인 eval, Run을 시작한 곳(CLI 또는 MCP 클라이언트)을 확인할 수 있습니다. **Open in Chat**을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
 - **Artifact Graph와 Detail**: **Find**로 Artifact, eval, 즐겨찾기로 이동합니다. 배경을 드래그해 화면을 옮기고, 스크롤로 확대·축소합니다. **Fit View**로 그래프 전체를 화면에 맞춥니다. 일부가 화면 밖에 있으면 **Navigator**가 나타납니다. 노드를 클릭하면 오른쪽에 **Detail**이 열립니다. eval을 클릭하면 요약과 Agent 대화 기록 또는 Runtime 로그를 확인할 수 있습니다. Artifact 탭에는 eval, 인접 Artifact, Human 도구가 나옵니다. 리뷰를 맡지 않고도 현재 워크트리에서 그 도구를 실행할 수 있습니다.
 - **Human 리뷰 링크**: Run의 Artifact Detail에서 대기 중인 Human eval을 **Claim to review**로 맡거나 **Release claim**으로 담당을 해제합니다. **Open in Review**를 누르면 Review에서 해당 요청을 엽니다. 두 화면에서 같은 담당 상태와 초안을 사용합니다.
 
@@ -65,6 +120,7 @@ Artifact Detail의 **Definition**에는 Artifact가 바인딩된 곳(파일과 �
 
 ## Settings {#settings}
 
-- **Providers**에서는 내장 또는 사용자 지정 프로바이더를 연결하고 사용 가능한 모델을 확인합니다. Chat은 선택한 프로바이더와 모델을 사용합니다. Agent eval의 프로바이더와 모델은 프로필에 선언합니다.
+- **Providers**에서는 내장 또는 사용자 지정 프로바이더를 연결하고 사용 가능한 모델을 확인합니다. Chat에서 프로바이더에 직접 연결할 모델을 고를 수 있습니다. Agent eval의 백엔드와 모델은 프로필에 선언합니다.
+- **Chat Agents**에서는 ACP 코딩 에이전트와 Workspace Trust를 관리합니다. **Antigravity**를 선택하면 로그인과 로그아웃을 하거나 모델 목록을 확인할 수 있습니다.
 - **Remote**에서는 [팀 리뷰 저장소](team-and-ci.md)에 로그인하고, 상태를 확인하고, 업로드할 결과를 미리 보거나 업로드합니다.
 - **Limits**에서는 앞으로 실행할 Run에 적용할 승인 요청 대기 시간을 설정합니다. Settings 헤더에는 리뷰어 이름이 표시됩니다. Microsoft Store 설치 버전을 제외하면(Store에서 직접 업데이트함) 새 정식 버전이 나왔을 때 업데이트 방법을 여는 알림도 함께 표시됩니다. Artifactize가 직접 업데이트를 다운로드하거나 설치하지는 않습니다.

@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -18,21 +18,17 @@ pub(crate) enum Tokens {
     Codex,
     Remote,
     Providers,
-    ChatTrust,
-    ChatAgents,
-    ChatSecrets,
 }
 
 impl Tokens {
     fn folder(self) -> &'static str {
         match self {
             Self::Codex | Self::Remote | Self::Providers => "auth",
-            Self::ChatTrust | Self::ChatAgents | Self::ChatSecrets => "chat",
         }
     }
 }
 
-/// `$STATE/auth` or `$STATE/chat` (canonical) and the repository enclosing it, if any:
+/// `$STATE/auth` (canonical) and the repository enclosing it, if any:
 /// private state is never stored inside a git work tree, an artifactize workspace or `--repo`.
 pub(crate) struct Location {
     pub directory: PathBuf,
@@ -40,18 +36,17 @@ pub(crate) struct Location {
 }
 
 impl Location {
-    pub fn find(state: Option<&Path>, repo: Option<&Path>) -> Result<Self, String> {
-        Self::find_in(state, repo, "auth")
-    }
-
     pub fn find_in(
         state: Option<&Path>,
         repo: Option<&Path>,
         folder: &str,
     ) -> Result<Self, String> {
-        let directory = crate::store::state_dir(state)?.join(folder);
+        Self::at(crate::store::state_dir(state)?.join(folder), repo)
+    }
+
+    pub fn at(directory: PathBuf, repo: Option<&Path>) -> Result<Self, String> {
         let directory =
-            crate::workspace::canonical_target(&directory).map_err(|e| e.to_string())?;
+            platform::paths::resolve_target(&directory).map_err(|error| error.to_string())?;
         let mut marked = None;
         for ancestor in directory.ancestors() {
             let kind =
@@ -74,7 +69,7 @@ impl Location {
             (None, Some(repo)) => {
                 let repo = platform::canonicalize(repo).map_err(|e| e.to_string())?;
                 let repo = match repo.parent() {
-                    Some(parent) if repo.is_file() => parent.to_owned(),
+                    Some(parent) if platform::paths::target_is_file(&repo) => parent.to_owned(),
                     _ => repo,
                 };
                 platform::is_within(&directory, &repo).then_some(("reviewed repository", repo))
@@ -102,9 +97,6 @@ impl Location {
                 Some("ARTIFACTIZE_REMOTE_TOKEN"),
             ),
             Tokens::Providers => ("Provider key storage", "tokens", None),
-            Tokens::ChatTrust => ("Chat workspace trust storage", "private state", None),
-            Tokens::ChatAgents => ("Chat agent configuration storage", "private state", None),
-            Tokens::ChatSecrets => ("Chat agent secret storage", "private state", None),
         };
         Some(format!(
             "{storage} {} is inside the {kind} {}; artifactize keeps {noun} outside repositories. Use a state directory outside it{}.",
@@ -115,7 +107,7 @@ impl Location {
     }
 }
 
-/// An owner-only directory under `$STATE/auth/` or `$STATE/chat/` of 0600, single-link,
+/// An owner-only directory under `$STATE/auth/` of 0600, single-link,
 /// no-follow files, replaced atomically. On Windows, owner-only means a protected DACL for the
 /// current user.
 pub(crate) struct Storage {
@@ -164,30 +156,6 @@ impl Storage {
             ));
         }
         Ok(Self { directory })
-    }
-
-    /// Hold `<name>.lock` until the returned file drops, serializing credential
-    /// refreshes across processes.
-    pub async fn lock(&self, name: &str) -> Result<File, String> {
-        let file = platform::open_no_follow(
-            platform::private_options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false),
-            &self.directory.join(format!("{name}.lock")),
-        )
-        .map_err(|e| e.to_string())?;
-        check_private_file(&file)?;
-        loop {
-            match platform::paths::try_lock(&file) {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) => {
-                    tokio::time::sleep(platform::FILE_LOCK_RETRY_INTERVAL).await
-                }
-                Err(TryLockError::Error(error)) => return Err(error.to_string()),
-            }
-        }
     }
 
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {

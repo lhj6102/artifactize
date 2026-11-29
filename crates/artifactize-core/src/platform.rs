@@ -39,21 +39,21 @@ use unix as os;
 #[cfg(windows)]
 use windows as os;
 
+pub(crate) use artifactize_foundation::platform::private::{
+    FileIdentity, PRIVATE_DIRECTORY, PRIVATE_FILE, PrivateTempDir, create_private_dir,
+    create_private_dir_all, file_identity, is_owner_only, is_private_dir, is_private_file,
+    private_named_dir, private_options, private_tempdir_in, remove_tree, restrict_file, sync_dir,
+};
 pub(crate) use detached::{DetachedChild, spawn_detached, spawn_run, spawn_watched};
 pub use hidden_input::{SecretInput, secret_input, stdin_is_terminal};
 pub use os::HiddenInput;
 pub use os::stop_requested;
 pub(crate) use os::{
-    CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, PrivateTempDir, TEMP_VARIABLES,
-    USER_VARIABLES, create_private_dir, create_private_dir_all, file_identity, hide_console_window,
-    home_directory, host_name, ipc, is_owner_only, is_private_dir, is_private_file,
-    kill_saved_group, kill_saved_session, open_verified_executable, open_verified_worktree,
-    path_from_bytes, private_named_dir, private_options, private_tempdir_in, process_start_time,
-    release_free_memory, remove_tree, resolve_system_aliases, restrict_executable_file,
-    restrict_file, running_process_start_time, same_directory, same_file, spawn_gated, spawn_now,
-    spawn_verified, spawn_windowless, sync_dir, transient_file_access, venv_bin_dir,
+    CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
+    hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
+    path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
+    transient_file_access,
 };
-pub(crate) use os::{PRIVATE_DIRECTORY, PRIVATE_FILE};
 
 /// A share in a large read's memory, such as an opened Run's: everyone who keeps part of the
 /// read keeps a share, declared after what it keeps so that it is dropped last. When the last
@@ -79,14 +79,6 @@ impl Drop for Release {
     fn drop(&mut self) {
         release_free_memory();
     }
-}
-
-/// A file's identity on its volume. Two open files with equal identities are the same file,
-/// whatever paths reached them; a replaced file gets a new identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct FileIdentity {
-    volume: u64,
-    index: u64,
 }
 
 pub use artifactize_tools::launch::{ProcessEnd, ProcessOutcome};
@@ -143,19 +135,7 @@ pub fn open_regular_input(path: &std::path::Path) -> std::io::Result<Option<std:
     Ok(file.metadata()?.is_file().then_some(file))
 }
 
-/// Open an existing regular file for reading without following a link in its last
-/// component (on Windows, any reparse point), and check what was opened.
-pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let file = open_no_follow(std::fs::OpenOptions::new().read(true), path)?;
-    if file.metadata()?.is_file() {
-        Ok(file)
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ))
-    }
-}
+pub use artifactize_foundation::platform::files::open_regular;
 
 /// The civil day on this machine at `instant`, using its offset at that instant (including
 /// daylight-saving changes). If the system cannot describe it, use the UTC date.
@@ -326,126 +306,30 @@ pub(crate) fn serialize_paths<S: serde::Serializer>(
         .serialize(serializer)
 }
 
-/// Normalize an external path reported by an ACP agent so stored and displayed paths always
-/// use `/` separators on every OS (`P-PATHS`).
-pub(crate) fn normalize_external_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    path_text(std::path::Path::new(trimmed)).replace('\\', "/")
-}
-
-/// Official ACP Registry platform key for the current OS and CPU architecture (`P-ONE-LAYER`).
-pub(crate) fn registry_platform() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-aarch64",
-        ("macos", "x86_64") => "darwin-x86_64",
-        ("linux", "aarch64") => "linux-aarch64",
-        ("linux", "x86_64") => "linux-x86_64",
-        ("windows", "aarch64") => "windows-aarch64",
-        ("windows", "x86_64") => "windows-x86_64",
-        _ => "unknown",
-    }
-}
-
-/// Write an owner-only executable binary atomically into `target_dir` through the platform layer
-/// (`P-FILES`), setting execute permissions on Unix and owner-only DACL on Windows.
-pub(crate) fn install_executable(
-    target_dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(target_dir)?;
-    restrict_executable_file(file.as_file())?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    let final_path = target_dir.join(name);
-    paths::replace_open_file(file, &final_path)?;
-    sync_dir(target_dir)?;
-    Ok(final_path)
-}
-
 #[cfg(test)]
+#[path = "platform/tests/process.rs"]
 mod process_tests;
 #[cfg(test)]
 pub(crate) use process_tests::pipe_grace_armed;
 
 #[cfg(test)]
-mod program_tests {
-    #[test]
-    fn a_declared_program_is_written_with_forward_slashes() {
-        assert_eq!(super::program_text("pnpm"), "pnpm");
-        assert_eq!(super::program_text("tools/run.sh"), "tools/run.sh");
-        // Windows interprets backslashes as separators; Unix permits them in filenames.
-        #[cfg(windows)]
-        assert_eq!(super::program_text(r"tools\run.cmd"), "tools/run.cmd");
-    }
-}
+#[path = "platform/tests/program.rs"]
+mod program_tests;
 
 #[cfg(test)]
-mod private_directory_tests {
-    use super::*;
-
-    #[test]
-    fn kept_temporary_directory_transfers_cleanup_responsibility() {
-        let parent = crate::test_os::tempdir();
-        let directory = private_tempdir_in("kept-", parent.path()).unwrap();
-        let path = directory.keep();
-        assert!(path.is_dir());
-        assert!(is_private_dir(&path).unwrap());
-        remove_tree(&path).unwrap();
-        assert!(!path.exists());
-    }
-}
+#[path = "platform/tests/private_directory.rs"]
+mod private_directory_tests;
 
 #[cfg(test)]
-mod state_directory_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn state_home_precedence_and_empty_values() {
-        let artifactize = PathBuf::from("custom/state");
-        let state = PathBuf::from("state");
-        let home = PathBuf::from("reviewer");
-        assert_eq!(
-            resolve_state_directory(
-                Some(artifactize.clone()),
-                Some(state.clone()),
-                Some(home.clone())
-            ),
-            Some(artifactize)
-        );
-        assert_eq!(
-            resolve_state_directory(None, Some(state.clone()), Some(home.clone())),
-            Some(state.join("artifactize"))
-        );
-        assert_eq!(
-            resolve_state_directory(None, None, Some(home.clone())),
-            Some(home.join(".local/state/artifactize"))
-        );
-        let empty = Some(PathBuf::new());
-        assert_eq!(
-            resolve_state_directory(empty.clone(), empty.clone(), Some(home.clone())),
-            Some(home.join(".local/state/artifactize"))
-        );
-        assert_eq!(
-            resolve_state_directory(empty.clone(), empty.clone(), empty),
-            None
-        );
-        assert_eq!(resolve_state_directory(None, None, None), None);
-    }
-}
+#[path = "platform/tests/state_directory.rs"]
+mod state_directory_tests;
 
 mod console;
 pub use console::pause_after_help;
 
 mod interaction;
 pub use interaction::paths_equal;
-pub(crate) use interaction::{is_within, label, private_anonymous_file};
+pub(crate) use interaction::{is_within, private_anonymous_file};
 
 /// Whether an entry exists without following links (including dangling links).
 pub(crate) fn entry_exists(path: &std::path::Path) -> std::io::Result<bool> {
@@ -476,40 +360,5 @@ pub(crate) fn marker_metadata(path: &std::path::Path) -> std::io::Result<std::fs
 }
 
 #[cfg(test)]
-pub(crate) fn successful_outcome() -> ProcessOutcome {
-    ProcessOutcome::from_native(std::process::ExitStatus::default())
-}
-
-#[cfg(test)]
-mod stop_tests {
-    use super::*;
-    use std::{path::PathBuf, time::Duration};
-
-    const READY: &str = "ARTIFACTIZE_TEST_STOP_PROBE_READY";
-    const WATCHDOG: Duration = Duration::from_secs(15);
-
-    #[tokio::test]
-    async fn a_terminal_interrupt_completes_stop_requested() {
-        let root = crate::test_os::tempdir();
-        let ready = root.path().join("ready");
-        let mut child = crate::test_os::test_command(
-            "platform::stop_tests::terminal_interrupt_probe",
-            &[(READY, ready.clone().into_os_string())],
-        );
-        crate::test_os::new_group(&mut child);
-        let mut child = crate::test_os::spawn_test(&mut tokio::process::Command::from(child));
-        crate::test_os::wait_until(WATCHDOG, || ready.is_file());
-        crate::test_os::interrupt(child.id());
-        assert!(child.wait().await.success());
-    }
-
-    #[tokio::test]
-    async fn terminal_interrupt_probe() {
-        let Some(ready) = crate::test_os::environment_variable(READY) else {
-            return;
-        };
-        let stop = stop_requested().unwrap();
-        std::fs::write(PathBuf::from(ready), "subscribed").unwrap();
-        stop.await;
-    }
-}
+#[path = "platform/tests/stop.rs"]
+mod stop_tests;

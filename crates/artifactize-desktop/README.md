@@ -1,6 +1,8 @@
 # artifactize-desktop
 
-The desktop app (Tauri 2 and Svelte 5) over the `artifactize` library.
+The desktop app (Tauri 2 and Svelte 5) over the `artifactize` library and the Chat client. Its
+install brings the Chat daemon and the `artifactize` command beside the app; Chat runs in the
+daemon, with the command's MCP server and the Artifactize skills as its plugin.
 
 ## Try this branch's app
 
@@ -8,8 +10,10 @@ In the `desktop` Artifact's Detail, run the **app** Human tool. It builds this t
 production frontend and desktop app (without WebDriver), then opens this worktree's branch
 on your display with your own artifactize state and complete environment. Build output streams
 to the Tool log. Closing the app removes its private build output; it never writes `ui/dist`
-or the workspace's `target/`. The CLI and `artifactize-tools` are built beside the app, without
-registering or replacing commands in your installation.
+or the workspace's `target/`. The CLI, `artifactize-tools` and the Chat daemon are built beside
+the app, without registering or replacing commands in your installation. The app gets a Chat of
+its own in the build folder (its sessions, daemon and plugin configuration), so your Chat never
+names this build; closing the app stops that daemon and removes the folder.
 
 Install the UI dependencies once from the workspace root before using the tool:
 
@@ -29,7 +33,7 @@ launcher is forwarded to the app; cleanup waits for it to exit.
 
 ## Automated tests
 
-`pnpm e2e` in `ui/` builds the CLI and the test app into invocation-owned output and runs
+`pnpm e2e` in `ui/` builds the CLI, the Chat daemon and the test app into invocation-owned output and runs
 WebdriverIO with `@wdio/tauri-service` and its embedded WebDriver provider. The `e2e` Cargo
 feature, separate test capabilities and matching frontend build include the WebDriver plugins;
 the normal app and production frontend do not. No external Tauri or WebKit WebDriver is needed.

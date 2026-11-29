@@ -1,0 +1,274 @@
+//! Cursor-based replay preserves recorder order even when a client is slow to read.
+use super::{Daemon, cast, view};
+use crate::{
+    agent::session::{self, Answer, DeliveryKind, Kind},
+    types::SessionId,
+};
+use artifactize_chat_client::{self as client, Follow, Item, Reply};
+use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
+use std::io;
+use tokio::io::AsyncWrite;
+
+pub(super) async fn follow(
+    daemon: &Daemon,
+    output: &mut (impl AsyncWrite + Unpin),
+    id: &SessionId,
+) -> io::Result<()> {
+    let changed = daemon.chat.changed.notified();
+    tokio::pin!(changed);
+    changed.as_mut().enable();
+    let (saved, mut cursor) = match daemon.chat.open_snapshot(id).await {
+        Ok(saved) => saved,
+        Err(error) => return daemon.write(output, Reply::Failed(error)).await,
+    };
+    let replay = view(saved).map_err(io::Error::other)?;
+    let mut previous = state_key(&replay.session, &replay.live_config_options)?;
+    write_pages(daemon, output, replay, cursor).await?;
+    let owner = daemon.chat.owner();
+    loop {
+        (&mut changed).await;
+        changed.set(daemon.chat.changed.notified());
+        changed.as_mut().enable();
+        let saved = match daemon.chat.open_snapshot(id).await {
+            Ok((saved, _)) => saved,
+            Err(error) if error.starts_with("No Chat session") => {
+                return daemon
+                    .write(output, Reply::Follow(Box::new(Follow::Removed)))
+                    .await;
+            }
+            Err(error) => return daemon.write(output, Reply::Failed(error)).await,
+        };
+        let changes = session::after(owner, id, cursor).map_err(io::Error::other)?;
+        for (offset, event) in changes {
+            let turn = event.send.unwrap_or(0);
+            for item in items(event.kind).map_err(io::Error::other)? {
+                daemon
+                    .write(
+                        output,
+                        Reply::Follow(Box::new(Follow::Change {
+                            sequence: offset,
+                            turn,
+                            item,
+                        })),
+                    )
+                    .await?;
+            }
+            cursor = offset;
+        }
+        let session = super::session(saved.session).map_err(io::Error::other)?;
+        let live_config_options: Vec<client::ConfigOption> =
+            cast(saved.live_config_options).map_err(io::Error::other)?;
+        let next = state_key(&session, &live_config_options)?;
+        if next != previous {
+            previous = next;
+            daemon
+                .write(
+                    output,
+                    Reply::Follow(Box::new(Follow::State {
+                        session: Box::new(session),
+                        live_config_options,
+                    })),
+                )
+                .await?;
+        }
+    }
+}
+
+pub(super) async fn write_pages(
+    daemon: &Daemon,
+    output: &mut (impl AsyncWrite + Unpin),
+    replay: client::View,
+    cursor: u64,
+) -> io::Result<()> {
+    daemon
+        .write(
+            output,
+            Reply::ReplayStart {
+                session: Box::new(replay.session),
+                live_config_options: replay.live_config_options,
+                handoff_from: replay.handoff_from,
+                cursor,
+            },
+        )
+        .await?;
+    for turn in replay.turns {
+        daemon
+            .write(output, Reply::ReplayTurn(Box::new(turn)))
+            .await?;
+    }
+    daemon.write(output, Reply::ReplayEnd).await
+}
+
+fn state_key(session: &client::Session, options: &[client::ConfigOption]) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(&(session, options)).map_err(io::Error::other)
+}
+
+fn items(kind: Kind) -> Result<Vec<Item>, String> {
+    use client::{Block, ToolStatus, TurnState};
+    let block = |block| Item::Block {
+        block: Box::new(block),
+    };
+    Ok(match kind {
+        Kind::Send(send) => vec![Item::User {
+            text: send.text.unwrap_or_default(),
+        }],
+        Kind::Answer(answer) => vec![Item::TurnEnded {
+            state: match answer {
+                Answer::Completed(_) => TurnState::Completed,
+                Answer::Failed {
+                    code: Some(artifactize_provider::llm::Code::Cancelled),
+                    ..
+                } => TurnState::Stopped,
+                Answer::Failed { message, .. } => TurnState::Failed {
+                    message: message.unwrap_or_default(),
+                },
+                Answer::Empty => TurnState::Interrupted,
+            },
+        }],
+        Kind::Delivery(delivery) => vec![Item::TextDelta {
+            text: delivery.text,
+            thought: delivery.kind == DeliveryKind::Summary,
+        }],
+        Kind::AcpPlan(plan) => vec![block(Block::Plan {
+            steps: cast(plan.steps)?,
+        })],
+        Kind::AcpPermission(permission) => vec![block(Block::Permission {
+            permission_id: permission.permission_id,
+            title: permission.title,
+            tool_kind: cast(permission.tool_kind)?,
+            summary: permission.summary,
+            detail: permission.detail,
+            options: cast(permission.options)?,
+            status: cast(permission.status)?,
+            selected_option_id: permission.selected_option_id,
+        })],
+        Kind::AcpToolCall(call) => {
+            let status: ToolStatus = cast(call.status)?;
+            vec![block(Block::Tool {
+                call_id: Some(call.call_id),
+                name: call.name,
+                plugin_name: call.plugin_name,
+                tool_name: call.tool_name,
+                title: (!call.title.is_empty()).then_some(call.title),
+                arguments: call.arguments,
+                tool_kind: cast(call.tool_kind)?,
+                status,
+                summary: call.summary,
+                locations: cast(call.locations)?,
+                diff: cast(call.diff)?,
+                result: call.output.map(|output| client::ToolResult {
+                    output,
+                    failed: Some(status == ToolStatus::Failed),
+                    exit_code: None,
+                    omitted_lines: 0,
+                    output_truncated: call.output_truncated,
+                }),
+            })]
+        }
+        Kind::AcpToolUpdate(call) => vec![block(Block::Tool {
+            call_id: Some(call.call_id),
+            name: String::new(),
+            plugin_name: None,
+            tool_name: None,
+            title: call.title,
+            arguments: String::new(),
+            tool_kind: cast::<_, Option<client::ToolKind>>(call.tool_kind)?
+                .unwrap_or(client::ToolKind::Other),
+            status: cast::<_, Option<ToolStatus>>(call.status)?.unwrap_or(ToolStatus::Running),
+            summary: call.summary.unwrap_or_default(),
+            locations: cast(call.locations.unwrap_or_default())?,
+            diff: cast(call.diff)?,
+            result: call.output.map(|output| client::ToolResult {
+                output,
+                failed: call.failed,
+                exit_code: call.exit_code,
+                omitted_lines: 0,
+                output_truncated: call.output_truncated,
+            }),
+        })],
+        Kind::Handoff(data) => vec![block(Block::Handoff {
+            from: data.from,
+            to: data.to,
+            summary: data.summary,
+        })],
+        Kind::Notice { text } => vec![block(Block::Notice { text })],
+        Kind::Links { links } => vec![block(Block::Links { links })],
+        Kind::Task(task) => vec![block(Block::Task { task })],
+        Kind::Message(message) | Kind::ToolOutcome(message) => match message.message() {
+            Message::Assistant { content, .. } => content
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| match item {
+                    AssistantContent::ToolCall(call) => {
+                        let (plugin_name, tool_name) =
+                            message.tool_identity(index, &call.function.name);
+                        Some(block(Block::Tool {
+                            call_id: Some(call.id.to_string()),
+                            name: call.function.name.to_string(),
+                            plugin_name,
+                            tool_name,
+                            title: None,
+                            arguments: String::new(),
+                            result: None,
+                            tool_kind: client::ToolKind::Other,
+                            status: ToolStatus::Running,
+                            summary: call.function.name.to_string(),
+                            locations: Vec::new(),
+                            diff: None,
+                        }))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Message::User { content } => content
+                .iter()
+                .filter_map(|part| match part {
+                    UserContent::ToolResult(result) => Some(result),
+                    _ => None,
+                })
+                .enumerate()
+                .map(|(index, result)| {
+                    let output = result
+                        .content
+                        .iter()
+                        .filter_map(|content| match content {
+                            ToolResultContent::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let (output, output_truncated) = artifactize_acp::transport::bound_text(
+                        &output,
+                        artifactize_acp::transport::TOOL_OUTPUT_BYTES,
+                    );
+                    let failed = message.is_error.get(index).copied();
+                    block(Block::Tool {
+                        call_id: Some(result.call.wire().to_string()),
+                        name: String::new(),
+                        plugin_name: None,
+                        tool_name: None,
+                        title: None,
+                        arguments: String::new(),
+                        result: Some(client::ToolResult {
+                            output,
+                            failed,
+                            exit_code: None,
+                            omitted_lines: 0,
+                            output_truncated,
+                        }),
+                        tool_kind: client::ToolKind::Other,
+                        status: if failed == Some(true) {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Completed
+                        },
+                        summary: String::new(),
+                        locations: Vec::new(),
+                        diff: None,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+    })
+}

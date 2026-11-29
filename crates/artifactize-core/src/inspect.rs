@@ -51,11 +51,27 @@ pub async fn request_list(
     repo: Option<&Path>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<Value>, String> {
-    let views = crate::store::read_requests_for_run(state, run.cloned(), repo).await?;
-    Ok(views
+    let views = requests(state, run, repo).await?;
+    Ok(request_list_output(&views, now))
+}
+
+/// Read saved requests through one selection for all output projections.
+pub async fn requests(
+    state: &Path,
+    run: Option<&crate::types::RunId>,
+    repo: Option<&Path>,
+) -> Result<Vec<crate::store::RequestView>, String> {
+    crate::store::read_requests_for_run(state, run.cloned(), repo).await
+}
+
+pub fn request_list_output(
+    views: &[crate::store::RequestView],
+    now: time::OffsetDateTime,
+) -> Vec<Value> {
+    views
         .iter()
         .map(|view| crate::query::request_output(view, now))
-        .collect())
+        .collect()
 }
 
 pub async fn remote_status(state: Option<&Path>, repo: Option<&Path>) -> Result<Value, String> {

@@ -67,9 +67,6 @@ pub fn library_worker() -> OwnedExecutable {
         .expect("own the fixture worker executable")
 }
 
-#[cfg(unix)]
-pub type BeforeIdentity = checkpoints::BeforeIdentity;
-
 #[cfg(windows)]
 pub fn process_in_job(
     child: &tokio::process::Child,
@@ -667,7 +664,7 @@ pub fn waiting_program(directory: &Path) -> String {
 /// `hold FILE` starts a child that blocks until it is killed, appends the child's process id
 /// and waits for it, `spawn FILE` starts such a child, appends its process id and goes on
 /// without waiting, `start` starts such a child, prints its process id and goes on without
-/// waiting, `leave FILE` (Unix only) starts such a child in a process group of its own that
+/// waiting, `leave FILE` (Unix only) starts such a child in a session of its own that
 /// keeps this program's stdout and stderr, appends its process id and goes on, `child` runs the remaining steps in a child process and waits for it, `block`
 /// blocks until it is killed, `fill COUNT BYTE ECOUNT EBYTE` writes COUNT copies of the byte
 /// BYTE to stdout and ECOUNT of EBYTE to stderr at the same time, `cwd` prints the working
@@ -789,12 +786,14 @@ fn run(steps: Vec<String>) {
             #[cfg(unix)]
             "leave" => {
                 use std::os::unix::process::CommandExt;
-                let child = UnrecordedChild(Some(std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg("block")
-                    .process_group(0)
-                    .spawn()
-                    .unwrap()));
-                child.record(&next(&mut steps));
+                unsafe extern "C" { fn setsid() -> i32; }
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.arg("block");
+                // SAFETY: the child calls only async-signal-safe setsid before exec.
+                unsafe { command.pre_exec(|| {
+                    if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+                }); }
+                UnrecordedChild(Some(command.spawn().unwrap())).record(&next(&mut steps));
             }
             "start-marked" => {
                 let child = blocking_child().record(&next(&mut steps));
@@ -1000,13 +999,6 @@ pub fn is_terminal(stream: &impl std::io::IsTerminal) -> bool {
     stream.is_terminal()
 }
 
-/// Wait for an owned standard child without consuming its caller's cleanup/output owner.
-/// The watchdog bounds failure only; completion is observed from the child itself.
-pub fn wait_child(child: &mut std::process::Child, what: &str) {
-    const EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
-    wait_child_for(child, EXIT_BOUND).unwrap_or_else(|error| panic!("{what}: {error}"));
-}
-
 /// Observe and reap a child within a failure bound; callers can release it on error.
 pub fn wait_child_for(
     child: &mut std::process::Child,
@@ -1032,6 +1024,16 @@ pub fn wait_child_for(
 /// Wait for a spawned `child` to end within the usual patience; a child that does not is killed
 /// and the test fails naming `what`.
 pub fn finish(child: std::process::Child, what: &str) -> std::process::Output {
+    const EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    finish_within(child, what, EXIT_BOUND)
+}
+
+/// Wait for an owned fixture with its own watchdog, then collect its output.
+pub fn finish_within(
+    child: std::process::Child,
+    what: &str,
+    bound: std::time::Duration,
+) -> std::process::Output {
     // Reap even if polling fails or the deadline panics; Child's own Drop does neither.
     struct Reap(Option<std::process::Child>);
     impl Drop for Reap {
@@ -1043,7 +1045,8 @@ pub fn finish(child: std::process::Child, what: &str) -> std::process::Output {
         }
     }
     let mut child = Reap(Some(child));
-    wait_child(child.0.as_mut().unwrap(), what);
+    wait_child_for(child.0.as_mut().unwrap(), bound)
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
     child.0.take().unwrap().wait_with_output().unwrap()
 }
 
@@ -3067,6 +3070,22 @@ pub fn temp_root() -> std::path::PathBuf {
     canonical(&std::env::temp_dir())
 }
 
+/// The persistent scratch seam needs a parent that remains protected after handle release.
+/// Windows users can configure a shared temporary directory, unlike their profile root.
+#[cfg(windows)]
+pub fn persistent_scratch_fixture() -> tempfile::TempDir {
+    tempdir_in(
+        &std::env::home_dir().expect("Windows user profile"),
+        "persistent-scratch-",
+    )
+}
+
+// A normal Unix temporary root protects the fixture's name with the sticky bit.
+#[cfg(unix)]
+pub fn persistent_scratch_fixture() -> tempfile::TempDir {
+    tempdir()
+}
+
 /// Atomically reserve a named fixture under an explicitly chosen physical parent.
 pub fn tempdir_in(parent: &Path, prefix: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -3660,11 +3679,28 @@ pub async fn assert_self_test_success(command: &mut tokio::process::Command) {
     );
 }
 
+// The Windows Base process seam requires a resolved native command.
+#[cfg(windows)]
+fn native_self_test(
+    name: &str,
+    flags: &[&str],
+) -> artifactize_foundation::platform::process::ResolvedCommand {
+    artifactize_foundation::platform::process::resolved_command(
+        &std::env::current_exe().unwrap(),
+        ["--exact", name, "--nocapture"]
+            .into_iter()
+            .chain(flags.iter().copied()),
+    )
+    .unwrap()
+}
+
 /// Windows process fixture that emits a marker when admitted, or exits with a given code.
 /// Both are this library test binary's own probes, given literal arguments; no shell runs.
 #[cfg(windows)]
-pub fn windows_marker(directory: &Path) -> tokio::process::Command {
-    let mut command = self_test("platform::windows::process::tests::marker_probe");
+pub fn windows_marker(
+    directory: &Path,
+) -> artifactize_foundation::platform::process::ResolvedCommand {
+    let mut command = native_self_test("platform::windows::process::tests::marker_probe", &[]);
     command
         .env("ARTIFACTIZE_MARKER_PROBE", "1")
         .current_dir(directory)
@@ -3722,10 +3758,13 @@ pub fn windows_job_without_breakaway() -> std::os::windows::io::OwnedHandle {
 }
 
 /// An inert child controlled by the parent's stdin; no scheduler/timing assumption.
-pub fn stdin_waiter() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(python_program());
+#[cfg(windows)]
+pub fn stdin_waiter() -> artifactize_foundation::platform::process::ResolvedCommand {
+    let mut command = native_self_test(
+        "platform::windows::process::tests::stdin_waiter_probe",
+        &["--ignored"],
+    );
     command
-        .args(["-c", "import sys; sys.stdin.buffer.read()"])
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

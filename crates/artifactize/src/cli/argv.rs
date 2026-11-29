@@ -20,6 +20,7 @@ pub(super) enum Invocation {
     },
     Tool(artifactize_tools::cli::Tool),
     Desktop(Launch),
+    MonitorJson(Scope),
 }
 
 pub(super) struct Parsed {
@@ -151,10 +152,17 @@ pub(super) fn parse_args(args: &[OsString]) -> Result<Parsed, ParseError> {
         .and_then(|state| state.resolve(cli.state_dir));
     let invalid = |message| ParseError::InvalidOptions { message, json };
     let invocation = match cli.command {
-        Some(CommandArgs::Monitor { all, path }) => Invocation::Desktop(Launch {
-            scope: Scope::from_args(all, path, repo).map_err(invalid)?,
-            screen: Screen::Monitor,
-        }),
+        Some(CommandArgs::Monitor { all, path }) => {
+            let scope = Scope::from_args(all, path, repo).map_err(invalid)?;
+            if json {
+                Invocation::MonitorJson(scope)
+            } else {
+                Invocation::Desktop(Launch {
+                    scope,
+                    screen: Screen::Monitor,
+                })
+            }
+        }
         Some(CommandArgs::Review {
             request,
             all,

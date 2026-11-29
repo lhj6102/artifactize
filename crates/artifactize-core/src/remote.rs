@@ -266,23 +266,6 @@ pub(crate) fn valid_hash(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-#[cfg(test)]
-#[test]
-fn sha256_hash_wire_format_keeps_exact_width_and_lowercase() {
-    // SHA-256's published wire width is independent of the implementation's limit.
-    assert!(valid_hash(
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    ));
-    for hash in [
-        "a".repeat(63),
-        "a".repeat(65),
-        "A".repeat(64),
-        "g".repeat(64),
-    ] {
-        assert!(!valid_hash(&hash), "{hash}");
-    }
-}
-
 /// A producer's session reference, if any, names its conversation in bounded, printable
 /// fields. It is a pointer back to the producing machine; no conversation is ever published.
 fn valid_session(producer: Option<&Producer>) -> bool {
@@ -290,3 +273,6 @@ fn valid_session(producer: Option<&Producer>) -> bool {
         .and_then(|producer| producer.session.as_ref())
         .is_none_or(crate::agent::session::SessionRef::valid)
 }
+
+#[cfg(test)]
+mod tests;

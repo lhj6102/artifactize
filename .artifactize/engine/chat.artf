@@ -1,0 +1,77 @@
+artf chat-daemon = rust-crate!(
+  package = "artifactize-chat",
+  contract = "chat",
+  contract_artifact = chat-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, acp-adapter, chat-client, chat-cli],
+  role = standard,
+  review = {
+    eval review-invariants : strict = {
+      title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
+      instruction = """
+        Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
+        and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
+        for paths that violate CD-OWNERSHIP-EXCLUSIVE or CD-CALLER-BOUND. In particular, do not
+        require a client to reimplement either obligation of the daemon. Each issue names
+        the clause and the violating path. Boundary and Guarantee clauses have their own checks.
+      """
+    }
+  },
+)
+
+artf chat-daemon-internal-tests = rust-internal-tests!(
+  package = "artifactize-chat", implementation = chat-daemon,
+  builds_with = [base-foundation, base-provider, acp-adapter, chat-client], role = standard,
+)
+
+artf chat-client = rust-crate!(
+  package = "artifactize-chat-client",
+  contract = "chat",
+  contract_artifact = chat-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, acp-adapter, chat-daemon, chat-cli],
+  role = standard,
+  review = {
+    eval review-invariants : strict = {
+      title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
+      instruction = """
+        Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
+        and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
+        for paths that violate CD-OWNERSHIP-EXCLUSIVE or CD-CALLER-BOUND. In particular, do not
+        require a client to reimplement either obligation of the daemon. Each issue names
+        the clause and the violating path. Boundary and Guarantee clauses have their own checks.
+      """
+    }
+  },
+)
+
+artf chat-client-internal-tests = rust-internal-tests!(
+  package = "artifactize-chat-client", implementation = chat-client,
+  builds_with = [base-foundation, base-provider], role = standard,
+)
+
+artf chat-cli = rust-crate!(
+  package = "artifactize-chat-cli",
+  contract = "chat",
+  contract_artifact = chat-contract-tests,
+  contract_builds_with = [base-foundation, base-provider, acp-adapter, chat-daemon, chat-client],
+  role = standard,
+  review = {
+    eval review-invariants : strict = {
+      title = "The crate preserves the Chat domain's review invariants"
+      red_at = "P1"
+      instruction = """
+        Read the Review invariants of @{artf spec-chat-daemon} and the roles of the daemon
+        and its clients in @{artf spec-chat-client}. Trace only production code of @{artf self}
+        for paths that violate CD-OWNERSHIP-EXCLUSIVE or CD-CALLER-BOUND. In particular, do not
+        require a client to reimplement either obligation of the daemon. Each issue names
+        the clause and the violating path. Boundary and Guarantee clauses have their own checks.
+      """
+    }
+  },
+)
+
+artf chat-cli-internal-tests = rust-internal-tests!(
+  package = "artifactize-chat-cli", implementation = chat-cli,
+  builds_with = [base-foundation, base-provider, chat-client], role = standard,
+)

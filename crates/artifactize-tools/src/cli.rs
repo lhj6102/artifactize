@@ -84,16 +84,26 @@ fn logical(path: &Path) -> Result<builtin::LogicalPath, String> {
 
 async fn execute(tool: Tool) -> Result<(), String> {
     let root = crate::files::current_directory().map_err(|error| error.to_string())?;
-    execute_in(tool, &root, async |target| {
-        crate::opener::open(&target).await
+    let stop = crate::platform::stop_requested().map_err(|error| error.to_string())?;
+    let cancellation = CancellationToken::new();
+    let interrupt = cancellation.clone();
+    let watcher = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        stop.await;
+        interrupt.cancel();
+    }));
+    let result = execute_in(tool, &root, &cancellation, async |target, cancellation| {
+        crate::opener::open_cancellable(&target, cancellation).await
     })
-    .await
+    .await;
+    drop(watcher);
+    result
 }
 
 async fn execute_in(
     tool: Tool,
     root: &Path,
-    open: impl AsyncFnOnce(OsString) -> io::Result<()>,
+    cancellation: &CancellationToken,
+    open: impl AsyncFnOnce(OsString, &CancellationToken) -> io::Result<()>,
 ) -> Result<(), String> {
     let owner = ArtifactId::new("cwd").expect("static identifier");
     let scope = Scope {
@@ -109,7 +119,6 @@ async fn execute_in(
             },
         )]),
     };
-    let cancellation = CancellationToken::new();
     enum Invocation {
         Fixed(Result<FixedInput, String>),
         Dynamic(builtin::Input),
@@ -147,20 +156,15 @@ async fn execute_in(
                     .map_err(|error| error.to_string())?
                     .into_os_string()
             };
-            return open(target).await.map_err(|error| error.to_string());
+            return open(target, cancellation)
+                .await
+                .map_err(|error| error.to_string());
         }
     };
     let result = match invocation {
         Invocation::Fixed(Err(error)) => ToolResult::error(error),
         Invocation::Fixed(Ok(input)) => {
-            // An interrupt of the CLI cancels the launch, which stops and reaps its process
-            // group or job before the CLI exits.
-            let interrupt = cancellation.clone();
-            let watch = tokio::spawn(async move {
-                crate::platform::interrupted().await;
-                interrupt.cancel();
-            });
-            let result = builtin::fixed::execute(
+            builtin::fixed::execute(
                 input,
                 builtin::Context {
                     root,
@@ -168,13 +172,25 @@ async fn execute_in(
                     owner: &owner,
                     launcher: &crate::launch::Standalone,
                 },
-                &cancellation,
+                cancellation,
             )
-            .await;
-            watch.abort();
-            result
+            .await
         }
-        Invocation::Dynamic(input) => builtin::call(input, root, &scope, &owner, &cancellation),
+        Invocation::Dynamic(input) => {
+            // Keep the terminal listener live even during a large synchronous file scan.
+            let root = root.to_owned();
+            let cancellation = cancellation.child_token();
+            let _cancel_on_drop = cancellation.clone().drop_guard();
+            match tokio::task::spawn_blocking(move || {
+                builtin::call(input, &root, &scope, &owner, &cancellation)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
     };
     let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr().lock());
     for content in result.content() {
@@ -198,48 +214,4 @@ async fn execute_in(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn scoped_cli_open_records_exactly_one_absolute_target() {
-        let root = crate::test_os::tempdir();
-        let root = crate::files::canonicalize(root.path()).unwrap();
-        let file = crate::test_os::opener_input(&root);
-        let cli = Cli::try_parse_from([
-            "artifactize-tools",
-            "open",
-            file.file_name().unwrap().to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut targets = Vec::new();
-        // Both platforms execute the real CLI resolution; the native handoff alone is replaced.
-        execute_in(cli.command, &root, async |target| {
-            targets.push(PathBuf::from(target));
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert!(crate::files::is_absolute(&file));
-        assert_eq!(targets, [file]);
-    }
-
-    #[tokio::test]
-    async fn scoped_cli_open_refuses_links_and_escapes_without_a_handoff() {
-        let fixture = crate::test_os::tempdir();
-        let root = fixture.path().join("scope");
-        std::fs::create_dir(&root).unwrap();
-        let outside = crate::test_os::opener_input(fixture.path());
-        let relative_escape = Path::new("..").join(outside.file_name().unwrap());
-        crate::test_os::symlink_file(&outside, root.join("link.md"));
-        for target in [Path::new("link.md"), &relative_escape, &outside] {
-            let cli = Cli::try_parse_from(["artifactize-tools", "open", target.to_str().unwrap()])
-                .unwrap();
-            let outcome = execute_in(cli.command, &root, async |_| {
-                panic!("rejected path reached the desktop handoff")
-            })
-            .await;
-            assert!(outcome.is_err(), "{target:?} was not rejected");
-        }
-    }
-}
+mod tests;

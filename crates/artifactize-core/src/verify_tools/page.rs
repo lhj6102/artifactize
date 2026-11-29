@@ -115,6 +115,17 @@ impl Query {
         }
     }
 
+    pub(super) fn is_initial(&self) -> bool {
+        matches!(self.position, Position::Initial(_))
+    }
+
+    pub(super) fn refreshed(mut self) -> Self {
+        if let Position::Initial(as_of) = &mut self.position {
+            *as_of = OffsetDateTime::now_utc();
+        }
+        self
+    }
+
     pub(super) fn as_of(&self) -> OffsetDateTime {
         match &self.position {
             Position::Initial(as_of) => *as_of,

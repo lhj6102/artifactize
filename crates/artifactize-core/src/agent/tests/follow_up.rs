@@ -61,14 +61,14 @@ async fn run(
     )
 }
 fn fake(http: SequencedHttpClient) -> Client {
-    Client::Openai(
+    Client(artifactize_provider::llm::Client::from_openai(
         Box::new(
             OpenAIConfig::new("fake-only-key")
                 .connect(http)
                 .responses("exact-model"),
         ),
         "fake-only-key".into(),
-    )
+    ))
 }
 
 #[tokio::test]

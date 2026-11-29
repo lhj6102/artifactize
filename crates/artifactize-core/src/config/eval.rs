@@ -59,34 +59,7 @@ impl std::fmt::Display for LocalEvalId {
     }
 }
 
-/// An issue's priority: P0 is the most important and P3 the least. artifactize defines only
-/// their order; the evaluator assigns them by its own judgement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Priority {
-    P0,
-    P1,
-    P2,
-    P3,
-}
-
-impl Priority {
-    pub const ALL: [Self; 4] = [Self::P0, Self::P1, Self::P2, Self::P3];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::P0 => "P0",
-            Self::P1 => "P1",
-            Self::P2 => "P2",
-            Self::P3 => "P3",
-        }
-    }
-}
-
-impl std::fmt::Display for Priority {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use artifactize_harness::verdict::Priority;
 
 /// Who a tool serves: a reviewing model or a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -236,8 +209,7 @@ impl EvalDeclaration {
     pub fn red_at(&self) -> Option<Priority> {
         self.body.red_at
     }
-    #[cfg(test)]
-    pub(crate) fn profile_mut(&mut self) -> &mut Profile {
-        &mut self.body.profile
-    }
 }
+
+#[cfg(test)]
+mod tests;

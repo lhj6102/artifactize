@@ -1,15 +1,13 @@
 //! The complete public tool surface; deliberately no credential or Human actions.
 use super::{
-    input::{DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, MIN_SCOPE_IDS, RUN_LIST_LIMIT, SCOPE_IDS},
+    input::{MAX_WAIT_SECONDS, MIN_SCOPE_IDS, RUN_LIST_LIMIT, SCOPE_IDS},
     tool::{PluginTool, ReadTool, ToolId, VerifyTool},
 };
-use crate::{
-    inspect::DEFAULT_LOG_TAIL_LINES, runs::RESULT_PAGE_SIZE, types::MAX_RUN_COMMENT_CHARS,
-};
+use crate::{inspect::DEFAULT_LOG_TAIL_LINES, types::MAX_RUN_COMMENT_CHARS};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
-/// One tool's protocol-neutral wire contract, shared by MCP and Chat.
+/// One tool's protocol-neutral wire contract, used for MCP discovery.
 pub struct Tool {
     pub name: &'static str,
     pub description: Cow<'static, str>,
@@ -72,35 +70,9 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             VerifyTool::Start,
-            "Submit a durable Run; acceptance is not approval. Same caller key returns the same attempt. A comment, a short note on what you are working on, is shown to people with the Run and changes nothing it does. Speculation defaults off; concurrency is unlimited unless jobs is explicitly given; backend limits still apply. Sign-offs the Run selected never hold up other evals (one outside the scope does, and the Run ends incomplete until the scope includes it): the Run stays waiting_human while one is claimed or its idle grace runs, then ends yellow when only sign-offs remain, which is not full approval.",
+            "Submit a durable Run and return its reference; acceptance is not approval. A request key retries the same attempt in this project; different arguments for the same key are refused. A comment, a short note on what you are working on, is shown to people with the Run and changes nothing it does. Speculation defaults off; concurrency is unlimited unless jobs is explicitly given; backend limits still apply. Sign-offs the Run selected never hold up other evals (one outside the scope does, and the Run ends incomplete until the scope includes it): the Run stays waiting_human while one is claimed or its idle grace runs, then ends yellow when only sign-offs remain, which is not full approval.",
             object!({"scope":scope,"jobs":{"type":"integer","minimum":1,"maximum":u32::MAX},"request_key":{"type":"string","pattern":format!("^[A-Za-z0-9._:-]{{1,{REQUEST_KEY_CHARS}}}$")},"comment":{"type":"string","minLength":1,"maxLength":MAX_RUN_COMMENT_CHARS},"speculate":{"type":"boolean","default":false}}),
             &["scope"],
-        ),
-        tool(
-            VerifyTool::Status,
-            "Compact saved Run state and counts.",
-            object!({"run":string}),
-            &["run"],
-        ),
-        tool(
-            VerifyTool::Wait,
-            "Observe Run end or bound, equally for all eval kinds. Disconnect/cancellation only drops this observer.",
-            object!({"run":string,"seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":DEFAULT_WAIT_SECONDS}}),
-            &["run"],
-        ),
-        tool(
-            VerifyTool::Watch,
-            "Subscribe for this bounded call: progress notifications carry JSON update/eval_result/outcome events when the client supplies _meta.progressToken. Reattachment replays saved results. Returns compact observation; only outcome/verify_result is final validation. No conversation injection or background subscription.",
-            object!({"run":string}),
-            &["run"],
-        ),
-        tool(
-            VerifyTool::Result,
-            format!(
-                "Terminal verdict and at most {RESULT_PAGE_SIZE} concise findings; follow next_cursor. Active Runs return ready:false."
-            ),
-            object!({"run":string,"cursor":string}),
-            &["run"],
         ),
         tool(
             VerifyTool::Cancel,
@@ -154,8 +126,8 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             ReadTool::Run,
-            "Read saved Run audit, same JSON as CLI run show.",
-            object!({"run":string}),
+            "Read saved Run audit, same JSON as CLI run show. With seconds greater than 0, wait up to that bound for a change or settlement before reading. Cancelling the read never cancels the Run.",
+            object!({"run":string,"seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0}}),
             &["run"],
         ),
         tool(
@@ -190,7 +162,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             ReadTool::Models,
-            "List models available from the named backend: a built-in provider (codex, claude-agent, antigravity, openai, anthropic, gemini) or a custom provider set up on this machine.",
+            "List models available from the named built-in or configured custom Verify backend.",
             object!({"provider":{"type":"string","pattern":format!("^[A-Za-z0-9][A-Za-z0-9_-]{{0,{}}}$", BACKEND_NAME_CHARS - 1)}}),
             &["provider"],
         ),
@@ -270,8 +242,7 @@ fn annotations(id: ToolId) -> Hints {
         ),
         ToolId::Read(Read::Status) => (Effect::Mutating(Mutation::NonIdempotent), Reach::Closed),
         ToolId::Read(Read::Models | Read::Remote) => (Effect::ReadOnly, Reach::Open),
-        ToolId::Verify(Verify::Status | Verify::Wait | Verify::Watch | Verify::Result)
-        | ToolId::Read(
+        ToolId::Read(
             Read::Graph
             | Read::Logs
             | Read::Config

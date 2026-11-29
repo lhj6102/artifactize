@@ -1,0 +1,317 @@
+//! Antigravity's native Google sign-in, built on top of the unified ACP layer.
+//! URLs and a single pasted code are relayed to the official CLI; its credentials and vendor
+//! files never pass through Artifactize.
+
+use artifactize_foundation::platform::text::{ProgramLineError, ProgramLines};
+use artifactize_provider::llm::models::ListedModel;
+use std::{path::PathBuf, time::Duration};
+
+use tokio::{
+    io::{AsyncRead, AsyncWriteExt, BufReader},
+    sync::oneshot,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    AgentId, Inventory, Problem,
+    catalog::{
+        ANTIGRAVITY_MINIMUM, AgentAvailability, AgentSpec, PROBE_TIMEOUT, bump_auth_generation,
+        invalidate_probe_cache, logout_spec, preset_by_id, probe_spec,
+    },
+    platform, process,
+};
+
+/// A person may need to confirm the account in a browser before pasting the code.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Enough room for a Google authorization URL or a full callback URL, not unbounded output.
+const LOGIN_LINE_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Missing,
+    TooOld { error: String },
+    SignedOut,
+    SignedIn { account: Option<String> },
+    Quota { error: String },
+    RateLimited { error: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub path: Option<PathBuf>,
+    pub version: Option<semver::Version>,
+    pub required_version: semver::Version,
+    pub state: State,
+}
+
+fn antigravity_spec() -> AgentSpec {
+    AgentSpec::from_preset(preset_by_id("antigravity").expect("antigravity preset exists"))
+}
+
+fn antigravity_id() -> AgentId {
+    "antigravity".parse().expect("antigravity id is valid")
+}
+
+/// Probe Antigravity in an empty private tempdir without authenticating or sending a prompt.
+pub async fn status(inventory: &Inventory) -> Status {
+    let spec = antigravity_spec();
+    match probe_spec(&spec, None, true, inventory).await {
+        AgentAvailability::Ready {
+            executable,
+            version,
+            ..
+        } => Status {
+            path: Some(executable),
+            version: version.and_then(|v| semver::Version::parse(&v).ok()),
+            required_version: ANTIGRAVITY_MINIMUM,
+            state: State::SignedIn { account: None },
+        },
+        AgentAvailability::Missing { .. } => Status {
+            path: None,
+            version: None,
+            required_version: ANTIGRAVITY_MINIMUM,
+            state: State::Missing,
+        },
+        AgentAvailability::TooOld {
+            executable,
+            version,
+            reason,
+            ..
+        } => Status {
+            path: Some(executable),
+            version: semver::Version::parse(&version).ok(),
+            required_version: ANTIGRAVITY_MINIMUM,
+            state: State::TooOld { error: reason },
+        },
+        AgentAvailability::NotSetUp {
+            executable,
+            version,
+            ..
+        } => Status {
+            path: executable,
+            version: version.and_then(|v| semver::Version::parse(&v).ok()),
+            required_version: ANTIGRAVITY_MINIMUM,
+            state: State::SignedOut,
+        },
+        AgentAvailability::Failed {
+            executable,
+            version,
+            error,
+        } => {
+            let state = match Problem::classify_text("Antigravity", "", &error) {
+                Some(Problem::Quota { .. }) => State::Quota { error },
+                Some(Problem::RateLimit { .. }) => State::RateLimited { error },
+                Some(Problem::SignedOut { .. }) => State::SignedOut,
+                _ => State::Failed { error },
+            };
+            Status {
+                path: executable,
+                version: version.and_then(|v| semver::Version::parse(&v).ok()),
+                required_version: ANTIGRAVITY_MINIMUM,
+                state,
+            }
+        }
+    }
+}
+
+/// The models Antigravity offers, probed as for `repo`: an executable inside it is never run.
+pub async fn models(
+    repo: Option<&std::path::Path>,
+    inventory: &Inventory,
+) -> Result<Vec<ListedModel>, String> {
+    let spec = antigravity_spec();
+    match probe_spec(&spec, repo, true, inventory).await {
+        AgentAvailability::Ready { models, .. } => Ok(models),
+        AgentAvailability::Missing { reason } => Err(reason),
+        AgentAvailability::NotSetUp { reason, .. } => Err(format!(
+            "Antigravity needs your Google sign-in. {reason} Sign in with the Antigravity CLI."
+        )),
+        AgentAvailability::TooOld { reason, .. } => Err(reason),
+        AgentAvailability::Failed { error, .. } => Err(error),
+    }
+}
+
+pub async fn logout(inventory: &Inventory) -> Result<(), String> {
+    logout_spec(&antigravity_spec(), inventory).await
+}
+
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub url: url::Url,
+}
+
+/// Run the native manual sign-in with a URL relay and a one-time stdin paste. Dropping the
+/// future stops the owned CLI; finishing successfully leaves its native login in place.
+pub async fn login_with(
+    pasted: oneshot::Receiver<String>,
+    inventory: &Inventory,
+    show: impl FnOnce(&Prompt),
+) -> Result<(), String> {
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let spec = antigravity_spec();
+    let redactor = inventory.stream_with(spec.known_secrets());
+    let environment = spec.build_env(true);
+    // Verify minimum CLI version in its own isolated empty private tempdir before interactive login.
+    let version_dir = crate::workspace::isolated_probe("artifactize-acp-version-", None)
+        .map_err(|error| format!("Cannot create Antigravity version check directory: {error}."))?;
+    use crate::launcher::Arguments;
+    if let Ok(output) = process::run_isolated(
+        &spec,
+        Arguments::Version {
+            launch: &spec.args,
+            version: &spec.version_args,
+        },
+        version_dir.path(),
+        None,
+        &environment,
+        PROBE_TIMEOUT,
+        CancellationToken::new(),
+    )
+    .await
+        && output.status.success()
+        && let Some(ver) = platform::output_text(&output.stdout)
+            .split_whitespace()
+            .find_map(|word| semver::Version::parse(word.trim_start_matches('v')).ok())
+        && ver < ANTIGRAVITY_MINIMUM
+    {
+        return Err(format!(
+            "Antigravity CLI {ver} is too old; update `agy` to {ANTIGRAVITY_MINIMUM} or newer."
+        ));
+    }
+    drop(version_dir);
+
+    let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", None)
+        .map_err(|error| format!("Cannot create Antigravity sign-in directory: {error}."))?;
+    let login_args = ["acp".into(), "--login".into()];
+    let mut cli = process::spawn_isolated(
+        &spec,
+        Arguments::Launch(&login_args),
+        login_dir.path(),
+        None,
+        &environment,
+        process::Invocation::SignIn,
+    )
+    .await
+    .map_err(|error| redactor.redact_all(&format!("Cannot start Antigravity: {error}.")))?;
+    let mut input = cli.stdin().take().expect("sign-in stdin is piped");
+    let mut output = ProgramLines::new(
+        BufReader::new(cli.stdout().take().expect("sign-in stdout is piped")),
+        LOGIN_LINE_BYTES,
+    );
+    let mut errors = ProgramLines::new(
+        BufReader::new(cli.stderr().take().expect("sign-in stderr is piped")),
+        LOGIN_LINE_BYTES,
+    );
+    let mut read_output = true;
+    let mut read_errors = true;
+    let sign_in = async {
+        let url = loop {
+            let line = tokio::select! {
+                result = output.next_line(), if read_output => {
+                    let line = result.map_err(prompt_read_error)?;
+                    read_output = line.is_some();
+                    line.as_deref().and_then(sign_in_url)
+                }
+                result = errors.next_line(), if read_errors => {
+                    let line = result.map_err(prompt_read_error)?;
+                    read_errors = line.is_some();
+                    line.as_deref().and_then(sign_in_url)
+                }
+                else => break None,
+            };
+            if line.is_some() {
+                break line;
+            }
+        };
+        if let Some(url) = url {
+            if redactor.redact_all(url.as_str()) != url.as_str()
+                || url
+                    .query_pairs()
+                    .any(|(_, value)| redactor.redact_all(&value) != value)
+            {
+                return Err("Antigravity sent a sign-in URL containing managed credentials.");
+            }
+            show(&Prompt { url });
+            let paste = async {
+                let pasted = pasted
+                    .await
+                    .map_err(|_| "Antigravity sign-in was cancelled.")?;
+                let code = pasted.trim();
+                if code.is_empty()
+                    || code.len() > LOGIN_LINE_BYTES
+                    || code.chars().any(char::is_control)
+                {
+                    return Err("Paste the Antigravity sign-in code on one line.");
+                }
+                let _ = input.write_all(format!("{code}\n").as_bytes()).await;
+                drop(input);
+                std::future::pending::<Result<(), &str>>().await
+            };
+            let exited = finish_login(&mut cli, output.into_inner(), errors.into_inner());
+            tokio::select! {
+                result = exited => result,
+                result = paste => result,
+            }
+        } else {
+            finish_login(&mut cli, output.into_inner(), errors.into_inner()).await
+        }
+    };
+    let result = tokio::time::timeout_at(deadline, sign_in)
+        .await
+        .map_err(|_| "Antigravity sign-in timed out. Start sign-in again.")?;
+    result?;
+    cli.release()
+        .map_err(|_| "Cannot release the finished Antigravity sign-in.".to_owned())?;
+    bump_auth_generation();
+    invalidate_probe_cache(&antigravity_id());
+    Ok(())
+}
+
+async fn finish_login(
+    cli: &mut platform::Child,
+    mut output: impl AsyncRead + Unpin,
+    mut errors: impl AsyncRead + Unpin,
+) -> Result<(), &'static str> {
+    let (mut discard_output, mut discard_errors) = (tokio::io::sink(), tokio::io::sink());
+    let (ended, _, _) = tokio::join!(
+        cli.wait_leader(),
+        tokio::io::copy(&mut output, &mut discard_output),
+        tokio::io::copy(&mut errors, &mut discard_errors)
+    );
+    if ended.is_ok_and(|ended| ended.success()) {
+        Ok(())
+    } else {
+        Err(
+            "Antigravity could not sign in. Start again, or sign in directly in the Antigravity CLI.",
+        )
+    }
+}
+
+fn prompt_read_error(error: ProgramLineError) -> &'static str {
+    match error {
+        ProgramLineError::Read(_) => "Cannot read the Antigravity sign-in prompt.",
+        ProgramLineError::TooLong => "Antigravity wrote an oversized sign-in prompt.",
+    }
+}
+
+fn sign_in_url(text: &str) -> Option<url::Url> {
+    text.split_whitespace()
+        .filter_map(|word| url::Url::parse(word).ok())
+        .find(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("accounts.google.com")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && matches!(url.path(), "/o/oauth2/auth" | "/o/oauth2/v2/auth")
+                && url.query_pairs().any(|(key, value)| {
+                    key == "redirect_uri" && value == "https://antigravity.google/oauth-callback"
+                })
+        })
+}
+
+#[cfg(test)]
+mod tests;

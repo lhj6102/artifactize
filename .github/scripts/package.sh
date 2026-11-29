@@ -6,7 +6,8 @@
 # Reads the release binaries from target/TARGET/release/ (.exe on Windows) and
 # writes to dist/:
 # - artifactize-vVERSION-TARGET.tar.gz (.zip for Windows targets), holding
-#   artifactize-vVERSION-TARGET/ with both binaries (Windows: and artifactize-desktop),
+#   artifactize-vVERSION-TARGET/ with both binaries (Windows: and artifactize-desktop with the
+#   Chat daemon it brings, artifactize-chat-daemon, which this script builds),
 #   LICENSE and README.md;
 # - <archive>.sha256, one line "<hex digest>  <archive>", as sha256sum writes it.
 #
@@ -25,10 +26,14 @@ esac
 mkdir -p dist
 rm -rf "dist/$name"
 mkdir "dist/$name"
-# Windows archives also carry the desktop app: the Store MSIX and later channels take it from here.
+# Windows archives also carry the desktop app and its Chat daemon: the Store MSIX and later
+# channels take them from here.
 bins="artifactize artifactize-tools"
 case $target in
-    *-windows-*) bins="$bins artifactize-desktop" ;;
+    *-windows-*)
+        bins="$bins artifactize-desktop artifactize-chat-daemon"
+        cargo build --release --locked -p artifactize-chat --bin artifactize-chat-daemon --target "$target"
+        ;;
 esac
 for bin in $bins; do
     cp "target/$target/release/$bin$ext" "dist/$name/"

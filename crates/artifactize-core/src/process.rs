@@ -5,10 +5,11 @@ use std::{
     time::Duration,
 };
 
+use artifactize_foundation::platform::process::{ResolvedCommand as NativeCommand, resolve_with};
 use thiserror::Error;
 use tokio::{
     io::AsyncWriteExt,
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,8 +20,8 @@ use crate::{
 
 /// Retain bounded stdout/stderr audit per stream while continuing to drain the pipes.
 pub(crate) const OUTPUT_LIMIT: usize = 128 * 1024;
-/// Give interrupted children one second to exit cooperatively before killing/reaping them.
-const CLEANUP_GRACE: Duration = Duration::from_secs(1);
+pub use artifactize_foundation::platform::process::{ChildIdentity, ProcessId};
+pub(crate) use artifactize_foundation::platform::process::{child_identity, is_alive, terminate};
 
 mod capture;
 pub use capture::{CaptureError, StreamFailure};
@@ -36,65 +37,6 @@ pub struct Command {
     /// The complete child environment, not additions to the parent's environment.
     pub env: BTreeMap<OsString, OsString>,
     pub timeout: Duration,
-}
-
-/// A process id, guaranteed nonzero: every OS reserves 0 for the kernel or an idle
-/// process, never one artifactize spawns or supervises. `#[serde(transparent)]` keeps
-/// the saved and wire representation the same plain integer.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(transparent)]
-pub struct ProcessId(std::num::NonZeroU32);
-
-impl ProcessId {
-    /// `pid` is a real, just-observed OS process id, so it is never 0.
-    pub fn new(pid: u32) -> Self {
-        Self(std::num::NonZeroU32::new(pid).expect("a real process id is never 0"))
-    }
-
-    pub fn get(self) -> u32 {
-        self.0.get()
-    }
-}
-
-impl From<std::num::NonZeroU32> for ProcessId {
-    fn from(pid: std::num::NonZeroU32) -> Self {
-        Self(pid)
-    }
-}
-
-impl std::fmt::Display for ProcessId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl rusqlite::types::ToSql for ProcessId {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(rusqlite::types::ToSqlOutput::from(i64::from(self.0.get())))
-    }
-}
-
-impl rusqlite::types::FromSql for ProcessId {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        let pid = u32::try_from(value.as_i64()?)
-            .map_err(|error| rusqlite::types::FromSqlError::Other(error.into()))?;
-        std::num::NonZeroU32::new(pid).map(Self).ok_or_else(|| {
-            rusqlite::types::FromSqlError::Other(
-                "a saved owner_pid of 0 is not a process id".into(),
-            )
-        })
-    }
-}
-
-/// Process id and start time, captured while the group leader is still inert.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ChildIdentity {
-    pub pid: ProcessId,
-    /// Linux: clock ticks since boot (procfs field 22). macOS: microseconds since the
-    /// epoch (kernel birth timestamp). Windows: 100 ns intervals since 1601.
-    pub start_time: u64,
 }
 
 #[derive(Debug)]
@@ -442,9 +384,8 @@ where
 
 /// Spawn shared by one-shot calls and long-lived tool sessions. With `register` the child is
 /// held before exec until registered; the caller must own this future in a supervisor so
-/// dropping a request cannot abandon admission. Without it the child runs at once: the hold
-/// would protect nothing, and on Unix it costs a `fork`, which slows with this process's
-/// memory.
+/// dropping a request cannot abandon admission. Without it the child runs at once:
+/// there is no registration to wait for.
 pub(crate) async fn spawn_owned<F, R>(
     command: &Command,
     input: bool,
@@ -463,7 +404,9 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let Some(register) = register else {
-        return platform::spawn_now(child).await.map_err(Error::Spawn);
+        return artifactize_foundation::platform::process::spawn_in_owner_session(child)
+            .await
+            .map_err(Error::Spawn);
     };
     let (gate, mut spawning) = platform::spawn_gated(child).map_err(Error::Spawn)?;
     let admission = tokio::select! {
@@ -471,14 +414,14 @@ where
         _ = cancellation.cancelled() => Err(Error::Cancelled),
         _ = sleep_until(deadline) => Err(Error::Timeout),
         result = async {
-            let pid = gate.pid().await?;
-            let child = child_identity(pid).map_err(Error::Registration)?;
+            let gate = gate.identify().await?;
+            let child = child_identity(gate.pid()).map_err(Error::Registration)?;
             register(child).await.map_err(Error::Registration)?;
-            Ok::<_, Error>(())
+            Ok::<_, Error>(gate)
         } => result,
     };
     // Cancellation may have arrived during the callback's final poll.
-    let admission = admission.and_then(|()| {
+    let admission = admission.and_then(|gate| {
         if cancellation.is_cancelled() {
             Err(Error::Cancelled)
         } else if Instant::now() >= deadline {
@@ -487,7 +430,6 @@ where
             gate.admit().map_err(Error::Io)
         }
     });
-    drop(gate);
     let spawned = crate::task::joined((&mut spawning).await)?;
     let mut child = match spawned {
         Ok(child) => child,
@@ -506,17 +448,16 @@ where
     Ok(child)
 }
 
-fn child_command(command: &Command) -> Result<tokio::process::Command, Error> {
+fn child_command(command: &Command) -> Result<NativeCommand, Error> {
     let environment = platform::environment::for_child(&command.env);
-    let program = platform::program::resolve_with(
+    let program = resolve_with(
         std::path::Path::new(&command.program),
         &command.cwd,
         |name| platform::environment::lookup(&environment, name).map(ToOwned::to_owned),
     )
     .map_err(Error::Spawn)?;
-    let mut child = tokio::process::Command::new(program);
+    let mut child = program.command(&command.args).map_err(Error::Spawn)?;
     child
-        .args(&command.args)
         .current_dir(&command.cwd)
         .env_clear()
         .envs(environment.iter());
@@ -530,11 +471,14 @@ fn launch_detached(
     cwd: &std::path::Path,
     run: &mut Run,
 ) -> Result<(), Error> {
-    let program =
-        platform::program::resolve(std::path::Path::new(program), cwd).map_err(Error::Spawn)?;
-    let mut command = tokio::process::Command::new(program);
+    let program = resolve_with(
+        std::path::Path::new(program),
+        cwd,
+        platform::environment::var,
+    )
+    .map_err(Error::Spawn)?;
+    let mut command = program.command(args).map_err(Error::Spawn)?;
     command
-        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(platform::environment::snapshot())
@@ -546,85 +490,6 @@ fn launch_detached(
     run.launched(child.pid());
     child.reap();
     Ok(())
-}
-
-/// A program that hands part of its work to the desktop, such as a sign-in that opens the
-/// browser, with its standard streams piped to this process and no console window. It and
-/// what it starts are stopped when the child drops, also when its owner dies where the
-/// system allows; [`Child::release`] lets what it started go on once it has ended.
-pub(crate) async fn spawn_handoff(command: &Command) -> Result<Child, Error> {
-    let mut child = child_command(command)?;
-    child
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    platform::spawn_windowless(child)
-        .await
-        .map_err(Error::Spawn)
-}
-
-/// Spawn an owned long-lived process (such as a warm ACP agent) from already-opened,
-/// SHA-256-verified executable and directory handles without re-resolving `PATH` or `cwd`
-/// (`C-TRUST-BEFORE-WORKTREE`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Binds verified executable handle, verified worktree directory handle, and child launch parameters atomically"
-)]
-pub(crate) async fn spawn_verified_supervised(
-    path: &std::path::Path,
-    verified_file: std::fs::File,
-    expected_sha256: &str,
-    args: &[OsString],
-    cwd: &std::path::Path,
-    verified_cwd: std::fs::File,
-    env: &BTreeMap<OsString, OsString>,
-    process_cancel: &CancellationToken,
-) -> Result<Child, Error> {
-    if process_cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let environment = platform::environment::for_child(env);
-    let mut spawned = platform::spawn_verified(
-        path,
-        verified_file,
-        expected_sha256,
-        args,
-        cwd,
-        verified_cwd,
-        &environment,
-    )
-    .await
-    .map_err(Error::Spawn)?;
-    if process_cancel.is_cancelled() {
-        let _ = terminate(&mut spawned).await;
-        return Err(Error::Cancelled);
-    }
-    Ok(spawned)
-}
-
-/// Spawn an owned long-lived process (such as a warm ACP agent) whose supervision lifetime is
-/// decoupled from individual turn deadlines: only `process_cancel`, EOF, eviction or explicit
-/// termination ends the process tree.
-pub(crate) async fn spawn_supervised(
-    command: &Command,
-    process_cancel: &CancellationToken,
-) -> Result<Child, Error> {
-    if process_cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let mut child = child_command(command)?;
-    child
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut spawned = platform::spawn_now(child).await.map_err(Error::Spawn)?;
-    if process_cancel.is_cancelled() {
-        let _ = terminate(&mut spawned).await;
-        return Err(Error::Cancelled);
-    }
-    Ok(spawned)
 }
 
 /// A desktop handoff whose output a Tool log shows: like [`launch_detached`] it is never
@@ -646,13 +511,19 @@ pub(crate) fn launch_watched(
             Err(error) => Err((error, run)),
         };
     }
-    let program = match platform::program::resolve(std::path::Path::new(program), cwd) {
+    let program = match resolve_with(
+        std::path::Path::new(program),
+        cwd,
+        platform::environment::var,
+    ) {
         Ok(program) => program,
         Err(error) => return Err((Error::Spawn(error), run)),
     };
-    let mut command = tokio::process::Command::new(program);
+    let mut command = match program.command(args) {
+        Ok(command) => command,
+        Err(error) => return Err((Error::Spawn(error), run)),
+    };
     command
-        .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(platform::environment::snapshot())
@@ -688,6 +559,22 @@ pub(crate) fn artifactize_executable() -> Result<std::path::PathBuf, String> {
     platform::program::resolve_near_current("artifactize".as_ref()).map_err(|e| e.to_string())
 }
 
+/// The supervisor and executor append diagnostics to the same Run-local file.
+fn worker_stderr(directory: &std::path::Path) -> std::path::PathBuf {
+    directory.join("worker.stderr")
+}
+
+pub(crate) fn run_worker_diagnostics(state: &std::path::Path, id: &crate::types::RunId) -> String {
+    use std::io::Read;
+    // Operational diagnostics stay bounded independently of authored command output.
+    const DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    if let Ok(log) = platform::open_regular(&worker_stderr(&state.join("runs").join(id.as_str()))) {
+        let _ = log.take(DIAGNOSTIC_BYTES).read_to_end(&mut bytes);
+    }
+    platform::output_lines(&bytes)
+}
+
 /// The internal supervisor and executor have no inherited requester stdio/lifetime.
 #[derive(Clone, Copy)]
 pub(crate) enum RunEntry {
@@ -713,20 +600,22 @@ pub(crate) fn spawn_run(
     }
     let directory = state.join("runs").join(id.as_str());
     let stderr = options
-        .open(directory.join("worker.stderr"))
+        .open(worker_stderr(&directory))
         .map_err(Error::Spawn)?;
-    let program = platform::program::resolve(program, repo).map_err(Error::Spawn)?;
-    let mut command = tokio::process::Command::new(program);
-    command
-        .arg("--repo")
-        .arg(repo)
-        .arg("--state-dir")
-        .arg(state)
-        .arg(match entry {
+    let program = resolve_with(program, repo, platform::environment::var).map_err(Error::Spawn)?;
+    let args = [
+        std::ffi::OsStr::new("--repo"),
+        repo.as_os_str(),
+        std::ffi::OsStr::new("--state-dir"),
+        state.as_os_str(),
+        std::ffi::OsStr::new(match entry {
             RunEntry::Supervisor => "__verify",
             RunEntry::Executor => "__execute",
-        })
-        .arg(id.as_str())
+        }),
+        std::ffi::OsStr::new(id.as_str()),
+    ];
+    let mut command = program.command(args).map_err(Error::Spawn)?;
+    command
         // Internal workers must not pin the repository after publishing a terminal Run.
         // Authored commands still use their declared repository cwd in `spawn_owned`.
         .current_dir(directory)
@@ -749,37 +638,6 @@ pub(crate) fn launch_run(
     let (identity, child) = spawn_run(program, id, repo, state, RunEntry::Supervisor)?;
     child.reap();
     Ok(identity)
-}
-
-pub(crate) fn child_identity(pid: u32) -> io::Result<ChildIdentity> {
-    let start_time = platform::process_start_time(pid)?;
-    Ok(ChildIdentity {
-        pid: ProcessId::new(pid),
-        start_time,
-    })
-}
-
-/// Whether `owner` is both present and still the process it was: absent (no local
-/// owner, such as a result mirrored from a remote review store) is never alive.
-pub(crate) fn is_alive(owner: Option<ChildIdentity>) -> io::Result<bool> {
-    let Some(owner) = owner else {
-        return Ok(false);
-    };
-    match platform::running_process_start_time(owner.pid.get()) {
-        Ok(start_time) => Ok(start_time == owner.start_time),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) async fn terminate(child: &mut Child) -> io::Result<()> {
-    let _ = child.interrupt();
-    tokio::select! {
-        _ = sleep(CLEANUP_GRACE) => {},
-        _ = child.wait() => {},
-    }
-    child.cleanup().await?;
-    Ok(())
 }
 
 /// Runtime logs live with their Run and are pruned with it. The caller owns this

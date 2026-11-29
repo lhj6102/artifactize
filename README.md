@@ -114,11 +114,11 @@ Arti reads your repository, asks what matters to your team, and proposes Artifac
 | **Three kinds of checks** | Combine `runtime` commands (tests, linters), `agent` reviews (LLM judgment with read-only tools), and `human` sign-offs in one workflow. |
 | **Input-based reuse** | Content fingerprints (`artifactsum` by default) track what each check reads; unchanged inputs reuse earlier verdicts across branches, teammates, and CI. |
 | **Durable Runs** | `artifactize verify` runs in the background while agents fix failing checks, and requests human sign-offs only after automated checks pass. |
-| **Desktop app** | Work with the built-in agent in **Chat**, track Runs in **Verify** and read declarations as code on a Current, and claim or complete Human reviews in **Review**. |
+| **Desktop app** | Work with a coding agent or provider model in **Chat**, track Runs in **Verify** and read declarations as code on a Current, and claim or complete Human reviews in **Review**. |
 | **Artifact viewers** | Give an Artifact a type to reuse its review tools. Open files, Markdown, or scoped Artifactize declarations in a dedicated viewer. Use Point in supported viewers to add a location to your review. |
 
 ## Learn more
 
-- [Documentation](https://artifactize.dev/docs/): concepts, guides, examples, and CLI/MCP reference.
+- [Documentation](https://artifactize.dev/docs/): concepts, guides, examples, and CLI/MCP reference, including [Chat from the terminal](https://artifactize.dev/docs/guides/interfaces.html#chat-from-the-terminal).
 - [Community on Discord](https://discord.gg/VswgKkPkS9): questions, ideas, and help.
 - [License](LICENSE): open source under Apache License 2.0.

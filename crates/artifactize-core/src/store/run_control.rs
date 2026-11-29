@@ -80,9 +80,9 @@ impl Receipts {
                     )
                     .optional()?;
                 if let Some((id, saved_hash)) = row {
-                    if key.is_internal_chat() && saved_hash != expected_args_hash {
+                    if expected_args_hash.is_some() && saved_hash != expected_args_hash {
                         return Err(Error::Invalid(
-                            "Conflicting verify_start arguments for the same request_key.".into(),
+                            "Conflicting verify arguments for the same request_key.".into(),
                         ));
                     }
                     return Ok(Some(id));
@@ -108,9 +108,9 @@ impl Receipts {
                     )
                     .optional()?
             {
-                if key.is_internal_chat() && saved_hash != run.request_args_hash {
+                if run.request_args_hash.is_some() && saved_hash != run.request_args_hash {
                     return Err(Error::Invalid(
-                        "Conflicting verify_start arguments for the same request_key.".into(),
+                        "Conflicting verify arguments for the same request_key.".into(),
                     ));
                 }
                 return Ok(id);
@@ -244,7 +244,7 @@ impl Receipts {
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let executions = {
                     let mut statement = transaction.prepare("SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN')")?;
-                    statement.query_map(params![owner.pid, owner.start_time as i64], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
+                    statement.query_map(params![owner.pid.get(), owner.start_time as i64], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
                 };
                 for id in executions {
                     retire_execution(&transaction, &id, code, "Run worker stopped.")?;

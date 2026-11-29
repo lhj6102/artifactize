@@ -1777,9 +1777,11 @@ class HostLifecycleTests(OwnedTestCase):
     # executes shebang fixtures; portable host lifecycle tests above run on every OS.
     @unittest.skipUnless(os.name == "posix", "Native Codex inventory uses POSIX pipe observation and shebang fixtures")
     def test_codex_host_is_joined_and_transcript_preserved_on_success_rpc_error_and_broken_input(self):
-        tool_names = ["verify_start", "verify_status", "verify_wait", "verify_watch", "verify_result", "verify_cancel",
-                      "status", "config_check", "config_graph", "request_logs", "run_list", "run_show", "request_list", "request_show",
-                      "session_show", "tools_check", "doctor", "models", "remote_status", "cache_show"]
+        tool_names = [
+            "cache_show", "config_check", "config_expand", "config_graph", "config_symbols", "doctor", "models",
+            "plugin_add", "plugin_list", "plugin_remove", "remote_status", "request_list", "request_logs",
+            "request_show", "run_cancel", "run_list", "run_show", "session_show", "status", "tools_check", "verify",
+        ]
         # Execute a genuinely renamed candidate through the registered command,
         # with an executable artifactize on PATH that must never be selected.
         self.candidate.write_text(f'#!{sys.executable} -I\nprint("declared-candidate-entrypoint")\n')
@@ -1936,7 +1938,7 @@ for line in sys.stdin:
             if "mcp" in command:
                 return self.response(command)
             settings = json.loads(command[command.index("--settings") + 1])
-            attempted = "mcp__artifactize__verify_start"
+            attempted = "mcp__artifactize__verify"
             matching = [hook for rule in settings["hooks"]["PreToolUse"]
                         if re.fullmatch(rule["matcher"], attempted) for hook in rule["hooks"]]
             self.assertTrue(matching, "mutating MCP call has no denial hook")

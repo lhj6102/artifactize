@@ -1,7 +1,9 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
 #[cfg(test)]
+#[path = "tests/lifetime.rs"]
 mod lifetime_tests;
 mod observe;
+mod reference;
 mod result;
 mod watch;
 mod worker;
@@ -11,13 +13,14 @@ use crate::{
     store::{self, Receipts},
     types::{FailureCode, RequestKey, RunId},
 };
-pub(crate) use observe::saved_state;
 pub use observe::{
-    Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_observing,
+    Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
+    wait_observing,
 };
+pub use reference::{Reference, reference};
 pub use result::{
-    Finding, PAGE_SIZE as RESULT_PAGE_SIZE, ResultCursor, ResultState, RunResultPage, RunVerdict,
-    result,
+    Completion, Finding, PAGE_SIZE as RESULT_PAGE_SIZE, ResultCursor, ResultState, RunResultPage,
+    RunVerdict, Signoff, completion, result,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -144,12 +147,8 @@ impl Control {
 pub enum Origin {
     Cli,
     Mcp,
-    Chat {
-        session_id: crate::types::SessionId,
-        title: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        send: Option<usize>,
-    },
+    #[serde(other)]
+    Unknown,
 }
 
 /// Bound repository/state and trusted executable, resolved once by the interface at startup.
@@ -166,10 +165,6 @@ impl Context {
         &self.repo
     }
 
-    pub(crate) fn executable(&self) -> &Path {
-        &self.executable
-    }
-
     /// The canonical state directory shared by this endpoint and its Run workers.
     pub fn state(&self) -> &Path {
         &self.state
@@ -184,6 +179,22 @@ impl Context {
             origin: Origin::Cli,
         })
     }
+    /// Resolve a Run reference on this state directory, including its owning repository.
+    pub async fn for_run(
+        state: Option<&Path>,
+        id: &RunId,
+        executable: &Path,
+    ) -> Result<Self, String> {
+        let state = crate::store::state_dir(state)?;
+        let repo = crate::store::read_run_repo(&state, id).await?;
+        Self::new(&repo, Some(&state), executable)
+    }
+
+    /// Bounded, best-effort operational diagnostics from the Run's worker.
+    pub fn worker_diagnostics(&self, id: &RunId) -> String {
+        crate::process::run_worker_diagnostics(&self.state, id)
+    }
+
     /// Set the origin for new Runs started in this context, without changing read scope.
     #[must_use]
     pub fn with_origin(self, origin: Origin) -> Self {
@@ -197,6 +208,20 @@ impl Context {
     }
 }
 
+/// Check whether a backend may take an Agent execution in this project and state.
+/// This checks admission, not credentials or provider access; a custom HTTP name
+/// needs a local registration, and an unsupported backend cannot take a slot.
+pub fn check_eval_backend(
+    backend: &crate::config::Backend,
+    state: Option<&Path>,
+    repo: Option<&Path>,
+) -> Result<(), crate::agent::error::Failure> {
+    backend.admit(|name| {
+        let providers = crate::auth::providers::list(state, repo)?;
+        Ok(providers.custom.contains_key(name.as_str()))
+    })
+}
+
 pub async fn start(
     context: &Context,
     selection: &Selection,
@@ -206,7 +231,7 @@ pub async fn start(
     start_with_args_hash(context, selection, options, request_key, None).await
 }
 
-/// Start a Run with an optional canonical `request_args_hash` enforced on internal `chat/*` keys.
+/// Start a Run with an optional attempt-argument fingerprint.
 pub(crate) async fn start_with_args_hash(
     context: &Context,
     selection: &Selection,

@@ -1,0 +1,26 @@
+[package]
+name = "contract-tests-chat"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "chat-contract-fixture"
+path = "fixture/main.rs"
+test = false
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "net", "rt"] }
+
+[dev-dependencies]
+artifactize-chat-client.workspace = true
+serde_json = "1"
+tempfile = "3.27"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

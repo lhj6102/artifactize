@@ -1,0 +1,66 @@
+// Cargo metadata reads the member manifests, not their source. An edit to an edge
+// (including a change in kind, target or optionality) can leave the lockfile unchanged.
+artf boundary-member-manifests = {
+  path = "./"
+  basis = true
+  select = [
+    "crates/artifactize-foundation/Cargo.toml",
+    "crates/artifactize-provider/Cargo.toml",
+    "crates/artifactize-harness/Cargo.toml",
+    "crates/artifactize-core/Cargo.toml",
+    "crates/artifactize-tools/Cargo.toml",
+    "crates/artifactize-mcp/Cargo.toml",
+    "crates/artifactize/Cargo.toml",
+    "crates/artifactize-acp/Cargo.toml",
+    "crates/artifactize-chat/Cargo.toml",
+    "crates/artifactize-chat-client/Cargo.toml",
+    "crates/artifactize-chat-cli/Cargo.toml",
+    "crates/artifactize-desktop/Cargo.toml",
+    "contract-tests/base/Cargo.toml",
+    "contract-tests/verify/Cargo.toml",
+    "contract-tests/acp/Cargo.toml",
+    "contract-tests/chat/Cargo.toml",
+  ]
+}
+
+// Project just the Rust namespace relays from the link seams, not their implementation
+// fingerprints. The non-building boundary eval becomes stale when a seam forwards a
+// workspace dependency's namespace, not when a crate's implementation or tests change.
+artf boundary-public-surface = {
+  path = "./"
+  basis = true
+  select = [
+    "crates/artifactize-foundation/src",
+    "crates/artifactize-provider/src",
+    "crates/artifactize-core/src",
+    "crates/artifactize-tools/src",
+    "crates/artifactize-acp/src",
+    "crates/artifactize-chat-client/src",
+  ]
+  fingerprint = script(
+    command = "node",
+    args = ["@{path workspace-boundary}", "@{path engine-cargo-manifest}", "--fingerprint"],
+    timeout_ms = 10000,
+  )
+}
+
+artf workspace-boundary : files = {
+  path = "contract-tests/boundary.mjs"
+
+  // Check all declared workspace dependency kinds (including dev, build, optional and
+  // target-specific edges), cross-domain link targets, and the namespaces exposed by those
+  // targets. Named compatibility items are not themselves a workspace crate linkage seam.
+  eval allowed-dependencies : runtime(
+    command = "node",
+    args = ["@{path self}", "@{path engine-cargo-manifest}"],
+    timeout_ms = 60000,
+  ) = {
+    title = "Workspace dependencies and exposed namespaces obey every domain boundary"
+    deps = [
+      boundary-member-manifests, boundary-public-surface, spec-foundation, spec-provider,
+      spec-verify-engine, spec-verify-library, spec-verify-mcp, spec-verify-cli,
+      spec-acp-adapter, spec-chat-daemon, spec-chat-client,
+      spec-desktop-shell,
+    ]
+  }
+}

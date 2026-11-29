@@ -20,8 +20,14 @@ name = "artifactize-e2e-observe"
 path = "src/e2e_observe.rs"
 required-features = ["e2e"]
 
+# The desktop tests' own Run worker, which their fixtures launch as the CLI would.
+[[example]]
+name = "artifactize-desktop-test-worker"
+path = "tests/support/run-worker.rs"
+
 [dependencies]
 artifactize-core = { path = "../artifactize-core" }
+artifactize-chat-client.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 artifactize-tools.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -38,8 +44,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
-artifactize-core = { workspace = true, features = ["test-support"] }
-# The CLI tests' shared helpers (tests/support: operating system, fake provider) need these.
+# The tests' own helpers (tests/support: operating system, fake provider, Run fixtures) need these.
 base64 = "0.22"
 sha2 = "0.11"
 toml = "1.1.8"

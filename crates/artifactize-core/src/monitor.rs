@@ -48,6 +48,4 @@ pub fn plain(text: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    pub(crate) use crate::test_request::request;
-}
+pub(crate) mod tests;

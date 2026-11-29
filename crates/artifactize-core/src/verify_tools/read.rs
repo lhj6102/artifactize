@@ -13,11 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) async fn inspect(
     context: &runs::Context,
-    Inspection { read, page }: Inspection,
+    Inspection { read, mut page }: Inspection,
+    cancel: CancellationToken,
 ) -> Result<Page, Error> {
     let repo = context.repo();
     let state = Some(context.state());
-    let as_of = page.as_of();
     let text = match read {
         Read::Status(args) => to_string(
             &project::status(
@@ -57,19 +57,34 @@ pub(super) async fn inspect(
             )
             .await?,
         )?,
-        Read::Run(run) => to_string(&query::run_output(&runs::view(context, &run).await?, as_of))?,
+        Read::Run(show) => {
+            let bound = show.duration();
+            if page.is_initial() && !bound.is_zero() {
+                runs::wait_for_change(context, &show.run, bound, cancel).await?;
+                page = page.refreshed();
+            }
+            to_string(&query::run_output(
+                &runs::view(context, &show.run).await?,
+                page.as_of(),
+            ))?
+        }
         Read::Requests(args) => {
             if let Some(run) = &args.run {
                 runs::view(context, run).await?;
             }
             to_string(
-                &inspect::request_list(context.state(), args.run.as_ref(), Some(repo), as_of)
-                    .await?,
+                &inspect::request_list(
+                    context.state(),
+                    args.run.as_ref(),
+                    Some(repo),
+                    page.as_of(),
+                )
+                .await?,
             )?
         }
         Read::Request(id) => {
             verify_request_project(context, &id).await?;
-            to_string(&inspect::request_show(context.state(), &id, as_of).await?)?
+            to_string(&inspect::request_show(context.state(), &id, page.as_of()).await?)?
         }
         Read::Session(args) => {
             let located = inspect::session::locate(context.state(), &args.reference).await?;
@@ -95,6 +110,15 @@ pub(super) async fn inspect(
             }
         }
     };
+    // Scrub the complete document before cursor offsets are calculated so a credential
+    // split by a page boundary cannot be reconstructed by attaching the pages.
+    let secrets = crate::auth::managed_secrets(state, Some(repo));
+    if !secrets.is_empty() {
+        let mut value = serde_json::from_str(&text)?;
+        if secrets.scrub_json(&mut value) {
+            return page.project(context, &to_string(&value)?);
+        }
+    }
     page.project(context, &text)
 }
 

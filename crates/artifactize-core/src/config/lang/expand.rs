@@ -701,7 +701,17 @@ impl<'a> Expander<'a> {
                 object.insert("kind".into(), json!("runtime"));
                 Value::Object(object)
             }
-            Expr::Call { name, .. } if name.text == "agent" => {
+            Expr::Call { name, args, .. } if name.text == "agent" => {
+                // Inline Agent profiles are not part of the language. If an inline backend
+                // was attempted, diagnose the unsupported backend before suggesting a profile.
+                if let Some(arg) = args.iter().find(|arg| arg.name.text == "backend")
+                    && let Value::String(backend) = self.json(&arg.value, &env, Strings::Plain)?
+                {
+                    backend
+                        .parse::<crate::config::Backend>()
+                        .and_then(|backend| backend.validate_eval())
+                        .map_err(|message| self.error(name.span, message))?;
+                }
                 return Err(self.error(
                     name.span,
                     "An Agent eval names a profile of an `.artfprofiles` file: `profile NAME : agent = { … }`, then `eval ID : NAME`.",

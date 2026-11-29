@@ -160,3 +160,20 @@ fn old_plugins_name_their_namespace_and_declare_a_toolset() {
     assert_eq!(docs.toolsets, ["html"]);
     assert_eq!(docs.views.human_tools.len(), 1);
 }
+
+#[test]
+fn a_legacy_artifact_cannot_become_a_reserved_definition_filename() {
+    let directory = project();
+    let root = directory.path();
+    let old = root.join("docs/index.artf");
+    let declaration = "name = \"COM1\"\n";
+    fs::write(&old, declaration).unwrap();
+
+    let error = migrate(root).unwrap_err();
+    assert!(
+        error.to_string().contains("reserved device name"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(old).unwrap(), declaration);
+    assert!(!root.join(".artifactize").exists());
+}

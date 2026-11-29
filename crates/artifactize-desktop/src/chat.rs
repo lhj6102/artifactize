@@ -1,5 +1,8 @@
-//! Typed IPC over the library's worktree-bound Chat (Direct HTTP + unified ACP).
-use artifactize_core::{acp, chat, config, runs};
+//! Chat through the Chat client seam (DS-CHAT-BY-CLIENT): the app maps the daemon's sessions
+//! and conversations into its own view model (DS-OWN-VIEW), and recognises the Runs a
+//! conversation refers to, which it reads through the Verify library (DS-RUN-REFERENCE).
+use artifactize_chat_client::{self as client, Head, Place, Reply, Request, SessionId};
+use artifactize_core::{config, runs};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -8,6 +11,13 @@ use crate::{
     browse::{BranchKey, PathKey},
     ids::{RunKey, SessionKey},
 };
+
+pub(crate) mod plugin;
+mod run_link;
+mod service;
+
+pub(crate) use crate::browse::RunOrigin;
+pub(crate) use service::{Chat, unexpected};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -18,18 +28,18 @@ pub enum ChatConfigCategory {
     Other,
 }
 
-impl From<acp::ConfigCategory> for ChatConfigCategory {
-    fn from(category: acp::ConfigCategory) -> Self {
+impl From<client::ConfigCategory> for ChatConfigCategory {
+    fn from(category: client::ConfigCategory) -> Self {
         match category {
-            acp::ConfigCategory::Model => Self::Model,
-            acp::ConfigCategory::Mode => Self::Mode,
-            acp::ConfigCategory::ThoughtLevel => Self::ThoughtLevel,
-            acp::ConfigCategory::Other => Self::Other,
+            client::ConfigCategory::Model => Self::Model,
+            client::ConfigCategory::Mode => Self::Mode,
+            client::ConfigCategory::ThoughtLevel => Self::ThoughtLevel,
+            client::ConfigCategory::Other => Self::Other,
         }
     }
 }
 
-impl From<ChatConfigCategory> for acp::ConfigCategory {
+impl From<ChatConfigCategory> for client::ConfigCategory {
     fn from(category: ChatConfigCategory) -> Self {
         match category {
             ChatConfigCategory::Model => Self::Model,
@@ -49,8 +59,8 @@ pub struct ChatConfigChoice {
     pub bypass_warning: bool,
 }
 
-impl From<acp::ConfigChoice> for ChatConfigChoice {
-    fn from(choice: acp::ConfigChoice) -> Self {
+impl From<client::ConfigChoice> for ChatConfigChoice {
+    fn from(choice: client::ConfigChoice) -> Self {
         Self {
             value: choice.value,
             name: choice.name,
@@ -70,8 +80,8 @@ pub struct ChatConfigOption {
     pub choices: Vec<ChatConfigChoice>,
 }
 
-impl From<acp::ConfigOption> for ChatConfigOption {
-    fn from(option: acp::ConfigOption) -> Self {
+impl From<client::ConfigOption> for ChatConfigOption {
+    fn from(option: client::ConfigOption) -> Self {
         Self {
             id: option.id,
             name: option.name,
@@ -91,8 +101,8 @@ pub struct ChatConfigSelection {
     pub category: Option<ChatConfigCategory>,
 }
 
-impl From<acp::ConfigSelection> for ChatConfigSelection {
-    fn from(selection: acp::ConfigSelection) -> Self {
+impl From<client::ConfigSelection> for ChatConfigSelection {
+    fn from(selection: client::ConfigSelection) -> Self {
         Self {
             id: selection.id,
             value: selection.value,
@@ -101,7 +111,7 @@ impl From<acp::ConfigSelection> for ChatConfigSelection {
     }
 }
 
-impl From<ChatConfigSelection> for acp::ConfigSelection {
+impl From<ChatConfigSelection> for client::ConfigSelection {
     fn from(selection: ChatConfigSelection) -> Self {
         Self {
             id: selection.id,
@@ -172,7 +182,7 @@ pub enum ChatTarget {
     },
 }
 
-impl TryFrom<ChatTarget> for chat::ChatTarget {
+impl TryFrom<ChatTarget> for client::Target {
     type Error = Failure;
 
     fn try_from(target: ChatTarget) -> Result<Self, Failure> {
@@ -198,10 +208,10 @@ impl TryFrom<ChatTarget> for chat::ChatTarget {
     }
 }
 
-impl From<chat::ChatTarget> for ChatTarget {
-    fn from(target: chat::ChatTarget) -> Self {
+impl From<client::Target> for ChatTarget {
+    fn from(target: client::Target) -> Self {
         match target {
-            chat::ChatTarget::Direct {
+            client::Target::Direct {
                 backend,
                 model,
                 effort,
@@ -210,30 +220,14 @@ impl From<chat::ChatTarget> for ChatTarget {
                 model: model.to_string(),
                 effort,
             },
-            chat::ChatTarget::Acp { agent, config } => Self::Acp {
+            client::Target::Acp { agent, config } => Self::Acp {
                 agent: agent.to_string(),
                 config: config.into_iter().map(Into::into).collect(),
             },
-            chat::ChatTarget::LegacyClaudeAgent { model, effort } => Self::LegacyClaudeAgent {
+            client::Target::LegacyClaudeAgent { model, effort } => Self::LegacyClaudeAgent {
                 model: model.to_string(),
                 effort,
             },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub enum ChatVerifyBridgeState {
-    NotConnected,
-    Connected,
-}
-
-impl From<acp::VerifyBridgeState> for ChatVerifyBridgeState {
-    fn from(state: acp::VerifyBridgeState) -> Self {
-        match state {
-            acp::VerifyBridgeState::NotConnected => Self::NotConnected,
-            acp::VerifyBridgeState::Connected => Self::Connected,
         }
     }
 }
@@ -288,29 +282,34 @@ pub struct ChatSession {
     pub unseen: bool,
 }
 
-impl From<chat::Session> for ChatSession {
-    fn from(session: chat::Session) -> Self {
-        let label = session.label();
-        let branch_key = BranchKey::new(&session.branch());
-        let outcome = session.outcome().map(Into::into);
-        let unseen = session.unseen();
+impl From<client::Session> for ChatSession {
+    fn from(session: client::Session) -> Self {
+        let label = session.label;
+        let branch_key = branch_key(&session.branch);
+        let outcome = session.outcome.map(Into::into);
+        let unseen = session.unseen;
+        // A retired target stays readable; its session says how to go on.
+        let legacy_migration_notice = matches!(
+            session.target,
+            Some(client::Target::LegacyClaudeAgent { .. })
+        );
         Self {
-            id: session.id.into(),
+            id: session_key(&session.id),
             title: session.title,
             worktree: PathKey::new(&session.worktree),
             project: label.project,
             branch: label.branch,
             branch_key,
             view: match session.view {
-                chat::SessionView::Conversation => ChatSessionView::Conversation,
-                chat::SessionView::Graph => ChatSessionView::Graph,
+                client::SessionView::Conversation => ChatSessionView::Conversation,
+                client::SessionView::Graph => ChatSessionView::Graph,
             },
             unavailable: session.unavailable,
             target: session.target.map(Into::into),
-            created_at: session.created_at.to_string(),
-            updated_at: session.updated_at.to_string(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
             activity: ChatActivity::new(session.running, session.waiting_permission),
-            legacy_migration_notice: session.legacy_migration_notice,
+            legacy_migration_notice,
             outcome,
             unseen,
         }
@@ -327,14 +326,14 @@ pub enum ChatOutcome {
     Interrupted,
 }
 
-impl From<chat::Outcome> for ChatOutcome {
-    fn from(outcome: chat::Outcome) -> Self {
+impl From<client::Outcome> for ChatOutcome {
+    fn from(outcome: client::Outcome) -> Self {
         match outcome {
-            chat::Outcome::Running => Self::Running,
-            chat::Outcome::Completed => Self::Completed,
-            chat::Outcome::Failed => Self::Failed,
-            chat::Outcome::Stopped => Self::Stopped,
-            chat::Outcome::Interrupted => Self::Interrupted,
+            client::Outcome::Running => Self::Running,
+            client::Outcome::Completed => Self::Completed,
+            client::Outcome::Failed => Self::Failed,
+            client::Outcome::Stopped => Self::Stopped,
+            client::Outcome::Interrupted => Self::Interrupted,
         }
     }
 }
@@ -388,18 +387,18 @@ pub enum ChatToolKind {
     Read,
     Edit,
     Command,
+    /// A tool of the Artifactize plugin: it starts, reads or cancels a Run.
     Verify,
     Other,
 }
 
-impl From<chat::ToolKind> for ChatToolKind {
-    fn from(kind: chat::ToolKind) -> Self {
+impl From<client::ToolKind> for ChatToolKind {
+    fn from(kind: client::ToolKind) -> Self {
         match kind {
-            chat::ToolKind::Read => Self::Read,
-            chat::ToolKind::Edit => Self::Edit,
-            chat::ToolKind::Command => Self::Command,
-            chat::ToolKind::Verify => Self::Verify,
-            chat::ToolKind::Other => Self::Other,
+            client::ToolKind::Read => Self::Read,
+            client::ToolKind::Edit => Self::Edit,
+            client::ToolKind::Command => Self::Command,
+            client::ToolKind::Other => Self::Other,
         }
     }
 }
@@ -414,14 +413,14 @@ pub enum ChatToolStatus {
     Cancelled,
 }
 
-impl From<acp::ToolStatus> for ChatToolStatus {
-    fn from(status: acp::ToolStatus) -> Self {
+impl From<client::ToolStatus> for ChatToolStatus {
+    fn from(status: client::ToolStatus) -> Self {
         match status {
-            acp::ToolStatus::Pending => Self::Pending,
-            acp::ToolStatus::Running => Self::Running,
-            acp::ToolStatus::Completed => Self::Completed,
-            acp::ToolStatus::Failed => Self::Failed,
-            acp::ToolStatus::Cancelled => Self::Cancelled,
+            client::ToolStatus::Pending => Self::Pending,
+            client::ToolStatus::Running => Self::Running,
+            client::ToolStatus::Completed => Self::Completed,
+            client::ToolStatus::Failed => Self::Failed,
+            client::ToolStatus::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -433,8 +432,8 @@ pub struct ChatToolLocation {
     pub line: Option<u32>,
 }
 
-impl From<acp::ToolLocation> for ChatToolLocation {
-    fn from(location: acp::ToolLocation) -> Self {
+impl From<client::ToolLocation> for ChatToolLocation {
+    fn from(location: client::ToolLocation) -> Self {
         Self {
             path: location.path,
             line: location.line,
@@ -451,8 +450,8 @@ pub struct ChatToolDiff {
     pub truncated: bool,
 }
 
-impl From<acp::ToolDiff> for ChatToolDiff {
-    fn from(diff: acp::ToolDiff) -> Self {
+impl From<client::ToolDiff> for ChatToolDiff {
+    fn from(diff: client::ToolDiff) -> Self {
         Self {
             path: diff.path,
             old_text: diff.old_text,
@@ -471,13 +470,13 @@ pub enum ChatPlanStepStatus {
     Failed,
 }
 
-impl From<acp::PlanStepStatus> for ChatPlanStepStatus {
-    fn from(status: acp::PlanStepStatus) -> Self {
+impl From<client::PlanStepStatus> for ChatPlanStepStatus {
+    fn from(status: client::PlanStepStatus) -> Self {
         match status {
-            acp::PlanStepStatus::Pending => Self::Pending,
-            acp::PlanStepStatus::InProgress => Self::InProgress,
-            acp::PlanStepStatus::Completed => Self::Completed,
-            acp::PlanStepStatus::Failed => Self::Failed,
+            client::PlanStepStatus::Pending => Self::Pending,
+            client::PlanStepStatus::InProgress => Self::InProgress,
+            client::PlanStepStatus::Completed => Self::Completed,
+            client::PlanStepStatus::Failed => Self::Failed,
         }
     }
 }
@@ -490,8 +489,8 @@ pub struct ChatPlanStep {
     pub priority: Option<String>,
 }
 
-impl From<acp::PlanStep> for ChatPlanStep {
-    fn from(step: acp::PlanStep) -> Self {
+impl From<client::PlanStep> for ChatPlanStep {
+    fn from(step: client::PlanStep) -> Self {
         Self {
             content: step.content,
             status: step.status.into(),
@@ -509,13 +508,13 @@ pub enum ChatPermissionOptionKind {
     RejectAlways,
 }
 
-impl From<acp::PermissionOptionKind> for ChatPermissionOptionKind {
-    fn from(kind: acp::PermissionOptionKind) -> Self {
+impl From<client::PermissionOptionKind> for ChatPermissionOptionKind {
+    fn from(kind: client::PermissionOptionKind) -> Self {
         match kind {
-            acp::PermissionOptionKind::AllowOnce => Self::AllowOnce,
-            acp::PermissionOptionKind::AllowAlways => Self::AllowAlways,
-            acp::PermissionOptionKind::RejectOnce => Self::RejectOnce,
-            acp::PermissionOptionKind::RejectAlways => Self::RejectAlways,
+            client::PermissionOptionKind::AllowOnce => Self::AllowOnce,
+            client::PermissionOptionKind::AllowAlways => Self::AllowAlways,
+            client::PermissionOptionKind::RejectOnce => Self::RejectOnce,
+            client::PermissionOptionKind::RejectAlways => Self::RejectAlways,
         }
     }
 }
@@ -529,8 +528,8 @@ pub struct ChatPermissionOption {
     pub persists_in_agent_settings: bool,
 }
 
-impl From<acp::PermissionOption> for ChatPermissionOption {
-    fn from(option: acp::PermissionOption) -> Self {
+impl From<client::PermissionOption> for ChatPermissionOption {
+    fn from(option: client::PermissionOption) -> Self {
         Self {
             option_id: option.option_id,
             name: option.name,
@@ -551,15 +550,15 @@ pub enum ChatPermissionStatus {
     Expired,
 }
 
-impl From<acp::PermissionStatus> for ChatPermissionStatus {
-    fn from(status: acp::PermissionStatus) -> Self {
+impl From<client::PermissionStatus> for ChatPermissionStatus {
+    fn from(status: client::PermissionStatus) -> Self {
         match status {
-            acp::PermissionStatus::Pending => Self::Pending,
-            acp::PermissionStatus::Selected => Self::Selected,
-            acp::PermissionStatus::Delivering => Self::Delivering,
-            acp::PermissionStatus::Delivered => Self::Delivered,
-            acp::PermissionStatus::Cancelled => Self::Cancelled,
-            acp::PermissionStatus::Expired => Self::Expired,
+            client::PermissionStatus::Pending => Self::Pending,
+            client::PermissionStatus::Selected => Self::Selected,
+            client::PermissionStatus::Delivering => Self::Delivering,
+            client::PermissionStatus::Delivered => Self::Delivered,
+            client::PermissionStatus::Cancelled => Self::Cancelled,
+            client::PermissionStatus::Expired => Self::Expired,
         }
     }
 }
@@ -614,19 +613,22 @@ pub enum ChatBlock {
         to: String,
         summary: String,
     },
+    /// A Run a tool of the conversation refers to (DS-RUN-REFERENCE).
     Run {
         card: ChatRun,
     },
 }
 
-impl From<chat::Block> for ChatBlock {
-    fn from(block: chat::Block) -> Self {
+impl From<client::Block> for ChatBlock {
+    fn from(block: client::Block) -> Self {
         match block {
-            chat::Block::Text { text } => Self::Text { text },
-            chat::Block::Thought { text } => Self::Thought { text },
-            chat::Block::Tool {
+            client::Block::Text { text } => Self::Text { text },
+            client::Block::Thought { text } => Self::Thought { text },
+            client::Block::Tool {
                 call_id,
                 name,
+                plugin_name,
+                tool_name,
                 title,
                 arguments,
                 result,
@@ -647,6 +649,11 @@ impl From<chat::Block> for ChatBlock {
                         )
                     })
                     .unwrap_or_default();
+                let (name, tool_kind) =
+                    match verify_tool(plugin_name.as_deref(), tool_name.as_deref()) {
+                        Some(verify) => (verify.to_owned(), ChatToolKind::Verify),
+                        None => (name, tool_kind.into()),
+                    };
                 Self::Tool {
                     call_id,
                     name,
@@ -654,7 +661,7 @@ impl From<chat::Block> for ChatBlock {
                     arguments,
                     output,
                     failed,
-                    tool_kind: tool_kind.into(),
+                    tool_kind,
                     status: status.into(),
                     summary,
                     exit_code,
@@ -664,10 +671,10 @@ impl From<chat::Block> for ChatBlock {
                     diff: diff.map(Into::into),
                 }
             }
-            chat::Block::Plan { steps } => Self::Plan {
+            client::Block::Plan { steps } => Self::Plan {
                 steps: steps.into_iter().map(Into::into).collect(),
             },
-            chat::Block::Permission {
+            client::Block::Permission {
                 permission_id,
                 title,
                 tool_kind,
@@ -686,16 +693,20 @@ impl From<chat::Block> for ChatBlock {
                 status: status.into(),
                 selected_option_id,
             },
-            chat::Block::Notice { text } => Self::Notice { text },
-            chat::Block::Handoff { from, to, summary } => Self::Handoff { from, to, summary },
-            chat::Block::Run { card } => Self::Run {
-                card: ChatRun {
-                    id: card.id.into(),
-                    state: card.state.map(Into::into),
-                    failed: card.failed.into_iter().map(Into::into).collect(),
-                    waiting: card.waiting.into_iter().map(Into::into).collect(),
-                },
+            client::Block::Notice { text } => Self::Notice { text },
+            client::Block::Task { task } => Self::Notice {
+                text: task
+                    .message
+                    .unwrap_or_else(|| format!("{}: {:?}", task.tool, task.status)),
             },
+            client::Block::Links { links } => Self::Notice {
+                text: links
+                    .into_iter()
+                    .map(|link| link.uri)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            client::Block::Handoff { from, to, summary } => Self::Handoff { from, to, summary },
         }
     }
 }
@@ -711,15 +722,15 @@ pub enum ChatTurnState {
     Failed { message: String },
 }
 
-impl From<chat::TurnState> for ChatTurnState {
-    fn from(state: chat::TurnState) -> Self {
+impl From<client::TurnState> for ChatTurnState {
+    fn from(state: client::TurnState) -> Self {
         match state {
-            chat::TurnState::Running => Self::Running,
-            chat::TurnState::WaitingPermission => Self::WaitingPermission,
-            chat::TurnState::Completed => Self::Completed,
-            chat::TurnState::Stopped => Self::Stopped,
-            chat::TurnState::Interrupted => Self::Interrupted,
-            chat::TurnState::Failed { message } => Self::Failed { message },
+            client::TurnState::Running => Self::Running,
+            client::TurnState::WaitingPermission => Self::WaitingPermission,
+            client::TurnState::Completed => Self::Completed,
+            client::TurnState::Stopped => Self::Stopped,
+            client::TurnState::Interrupted => Self::Interrupted,
+            client::TurnState::Failed { message } => Self::Failed { message },
         }
     }
 }
@@ -739,7 +750,6 @@ pub struct ChatView {
     pub activity: ChatActivity,
     pub turns: Vec<ChatTurn>,
     pub live_config_options: Vec<ChatConfigOption>,
-    pub verify_bridge_state: ChatVerifyBridgeState,
     /// The engine or agent the conversation last ran on, when the session's target is another:
     /// the next message continues there with a Handoff.
     pub handoff_from: Option<String>,
@@ -756,20 +766,20 @@ pub enum ChatTrustScope {
     Directory { canonical_path: PathKey },
 }
 
-impl From<acp::trust::TrustScope> for ChatTrustScope {
-    fn from(scope: acp::trust::TrustScope) -> Self {
+impl From<client::settings::TrustScope> for ChatTrustScope {
+    fn from(scope: client::settings::TrustScope) -> Self {
         match scope {
-            acp::trust::TrustScope::GitRepo { common_dir } => Self::GitRepo {
+            client::settings::TrustScope::GitRepo { common_dir } => Self::GitRepo {
                 common_dir: PathKey::new(&common_dir),
             },
-            acp::trust::TrustScope::Directory { canonical_path } => Self::Directory {
+            client::settings::TrustScope::Directory { canonical_path } => Self::Directory {
                 canonical_path: PathKey::new(&canonical_path),
             },
         }
     }
 }
 
-impl From<ChatTrustScope> for acp::trust::TrustScope {
+impl From<ChatTrustScope> for client::settings::TrustScope {
     fn from(scope: ChatTrustScope) -> Self {
         match scope {
             ChatTrustScope::GitRepo { common_dir } => Self::GitRepo {
@@ -790,7 +800,7 @@ pub struct ChatLauncherFingerprint {
     pub args_hash: String,
 }
 
-impl From<ChatLauncherFingerprint> for acp::trust::LauncherFingerprint {
+impl From<ChatLauncherFingerprint> for client::settings::LauncherFingerprint {
     fn from(fp: ChatLauncherFingerprint) -> Self {
         Self {
             resolved_executable: fp.resolved_executable.to_path(),
@@ -800,8 +810,8 @@ impl From<ChatLauncherFingerprint> for acp::trust::LauncherFingerprint {
     }
 }
 
-impl From<acp::trust::LauncherFingerprint> for ChatLauncherFingerprint {
-    fn from(fp: acp::trust::LauncherFingerprint) -> Self {
+impl From<client::settings::LauncherFingerprint> for ChatLauncherFingerprint {
+    fn from(fp: client::settings::LauncherFingerprint) -> Self {
         Self {
             resolved_executable: PathKey::new(&fp.resolved_executable),
             executable_sha256: fp.executable_sha256,
@@ -823,10 +833,11 @@ pub struct ChatTrustRequirement {
     pub covers_all_worktrees: bool,
 }
 
-impl From<acp::trust::TrustRequirement> for ChatTrustRequirement {
-    fn from(req: acp::trust::TrustRequirement) -> Self {
-        let covers_all_worktrees = matches!(req.scope, acp::trust::TrustScope::GitRepo { .. });
-        let scope_label = req.scope.display_label();
+impl From<client::settings::TrustRequirement> for ChatTrustRequirement {
+    fn from(req: client::settings::TrustRequirement) -> Self {
+        let covers_all_worktrees =
+            matches!(req.scope, client::settings::TrustScope::GitRepo { .. });
+        let scope_label = scope_label(&req.scope);
         Self {
             agent_id: req.agent_id.to_string(),
             agent_name: req.agent_name,
@@ -850,15 +861,15 @@ pub struct ChatTrustRecord {
     pub trusted_at: String,
 }
 
-impl From<acp::trust::TrustRecord> for ChatTrustRecord {
-    fn from(record: acp::trust::TrustRecord) -> Self {
-        let scope_label = record.scope.display_label();
+impl From<client::settings::TrustRecord> for ChatTrustRecord {
+    fn from(record: client::settings::TrustRecord) -> Self {
+        let scope_label = scope_label(&record.scope);
         Self {
             agent_id: record.agent_id.to_string(),
             scope: record.scope.into(),
             scope_label,
             fingerprint: record.fingerprint.into(),
-            trusted_at: record.granted_at.to_string(),
+            trusted_at: record.granted_at,
         }
     }
 }
@@ -882,26 +893,66 @@ pub struct ChatBranch {
     pub workspace: PathKey,
 }
 
+/// The Run tool a call names, by the plugin and tool Chat recorded for it: one of the default
+/// plugin's Verify tools. A call without a recorded plugin is no plugin's tool.
+fn verify_tool(plugin: Option<&str>, tool: Option<&str>) -> Option<&'static str> {
+    if plugin != Some(plugin::NAME) {
+        return None;
+    }
+    ["verify", "run_show", "run_cancel"]
+        .into_iter()
+        .find(|known| Some(*known) == tool)
+}
+
+/// How a trust scope reads in the trust prompt and in Settings.
+fn scope_label(scope: &client::settings::TrustScope) -> String {
+    use artifactize_tools::files::path_text;
+    match scope {
+        client::settings::TrustScope::GitRepo { common_dir } => {
+            format!("Git repository ({})", path_text(common_dir))
+        }
+        client::settings::TrustScope::Directory { canonical_path } => path_text(canonical_path),
+    }
+}
+
 /// Live branches known through Runs, launch, or saved Chat sessions; ignores Verify search.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_branches(app: tauri::State<'_, App>) -> Result<Vec<ChatBranch>, Failure> {
-    let listing = app
+    let Reply::Projects(listing) = app
         .chat
-        .branches(app.launch.repo.as_deref())
+        .call(Request::Projects {
+            launch: app.launch.repo.clone(),
+        })
         .await
-        .map_err(Failure::Read)?;
+        .map_err(Failure::Read)?
+    else {
+        return Err(Failure::Read(service::unexpected()));
+    };
     app.chat_worktrees.watch(&listing.sessions);
-    Ok(listing
+    let mut branches: Vec<_> = listing
         .branches
         .into_iter()
         .map(|branch| ChatBranch {
-            key: BranchKey::new(&branch.place),
+            key: branch_key(&branch.place),
             project: branch.project,
             name: branch.name,
             workspace: PathKey::new(&branch.workspace),
         })
-        .collect())
+        .collect();
+    // Chat knows the launch and its sessions' checkouts; the branches with Runs are Verify's.
+    for branch in app.browse.live() {
+        let key = BranchKey::new(&branch.place);
+        if !branches.iter().any(|listed| listed.key == key) {
+            branches.push(ChatBranch {
+                key,
+                project: branch.project,
+                name: branch.name,
+                workspace: PathKey::new(&branch.workspace),
+            });
+        }
+    }
+    Ok(branches)
 }
 
 /// Read the starting target for a new session. `null` means no agent or provider is ready and
@@ -913,14 +964,18 @@ pub async fn chat_default_target(
     worktree: PathKey,
     branch: Option<BranchKey>,
 ) -> Result<Option<ChatTarget>, Failure> {
-    app.chat
-        .default_target_for(
-            &worktree.to_path(),
-            branch.as_ref().map(BranchKey::to_place).as_ref(),
-        )
+    match app
+        .chat
+        .call(Request::DefaultTarget {
+            workspace: worktree.to_path(),
+            branch: branch.as_ref().map(chat_place),
+        })
         .await
-        .map(|target| target.map(Into::into))
-        .map_err(Failure::Read)
+        .map_err(Failure::Read)?
+    {
+        Reply::DefaultTarget(target) => Ok(target.map(Into::into)),
+        _ => Err(Failure::Read(service::unexpected())),
+    }
 }
 
 /// Create an empty Chat session for the chosen worktree; `null` leaves its target unset.
@@ -932,15 +987,12 @@ pub async fn chat_create(
     branch: Option<BranchKey>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSession, Failure> {
-    app.chat
-        .create_for_branch(
-            &worktree.to_path(),
-            branch.as_ref().map(BranchKey::to_place).as_ref(),
-            selection.map(TryInto::try_into).transpose()?,
-        )
-        .await
-        .map(Into::into)
-        .map_err(Failure::Action)
+    let request = Request::Create {
+        workspace: worktree.to_path(),
+        branch: branch.as_ref().map(chat_place),
+        target: selection.map(TryInto::try_into).transpose()?,
+    };
+    session_reply(&app, request, Failure::Action).await
 }
 
 /// Move a saved Chat to one of the live choices without adding a message.
@@ -952,18 +1004,14 @@ pub async fn chat_set_worktree(
     worktree: String,
 ) -> Result<ChatSession, Failure> {
     let path = artifactize_tools::files::path_from_text(&worktree)
-        .map_err(|_| Failure::Invalid(chat::MoveError::Invalid(worktree).to_string()))?;
-    let session = app
-        .chat
-        .set_worktree(&id.into_inner(), &path, app.launch.repo.as_deref())
-        .await
-        .map_err(|error| match error {
-            chat::MoveError::Invalid(_) => Failure::Invalid(error.to_string()),
-            chat::MoveError::Busy => Failure::Busy(error.to_string()),
-            chat::MoveError::Failed(message) => Failure::Action(message),
-        })?;
-    app.chat_worktrees.watch(std::slice::from_ref(&session));
-    Ok(session.into())
+        .ok()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Failure::Invalid(format!("{worktree:?} is not a checkout to move to.")))?;
+    let request = Request::Move {
+        id: session_id(id),
+        workspace: path,
+    };
+    session_reply(&app, request, Failure::Action).await
 }
 
 /// Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
@@ -975,11 +1023,11 @@ pub async fn chat_set_target(
     id: SessionKey,
     selection: ChatTarget,
 ) -> Result<ChatSession, Failure> {
-    app.chat
-        .set_target(&id.into_inner(), selection.try_into()?)
-        .await
-        .map(Into::into)
-        .map_err(Failure::Action)
+    let request = Request::Choose {
+        id: session_id(id),
+        target: selection.try_into()?,
+    };
+    session_reply(&app, request, Failure::Action).await
 }
 
 /// List saved sessions newest first. `null` applies no worktree or query filter.
@@ -990,15 +1038,19 @@ pub async fn chat_list(
     worktree: Option<PathKey>,
     query: Option<String>,
 ) -> Result<Vec<ChatSession>, Failure> {
-    let worktree = worktree.map(|key| key.to_path());
-    app.chat
-        .list(worktree.as_deref(), query.as_deref())
-        .await
-        .map(|sessions| {
-            app.chat_worktrees.watch(&sessions);
-            sessions.into_iter().map(Into::into).collect()
+    let Reply::Sessions(sessions) = app
+        .chat
+        .call(Request::Sessions {
+            worktree: worktree.map(|key| key.to_path()),
+            query,
         })
-        .map_err(Failure::Read)
+        .await
+        .map_err(Failure::Read)?
+    else {
+        return Err(Failure::Read(service::unexpected()));
+    };
+    app.chat_worktrees.watch(&sessions);
+    Ok(sessions.into_iter().map(Into::into).collect())
 }
 
 /// Navigate to the newest usable Chat of a branch, or its newest saved Chat if none can work.
@@ -1008,11 +1060,21 @@ pub async fn chat_latest_for_branch(
     app: tauri::State<'_, App>,
     branch: BranchKey,
 ) -> Result<Option<ChatSession>, Failure> {
-    app.chat
-        .latest_for_navigation(&branch.to_place())
-        .await
-        .map(|session| session.map(Into::into))
-        .map_err(Failure::Read)
+    latest(
+        &app,
+        Request::Latest {
+            branch: chat_place(&branch),
+        },
+    )
+    .await
+}
+
+/// The newest session a `Latest` or `UnavailableCheckout` request finds.
+pub(crate) async fn latest(app: &App, request: Request) -> Result<Option<ChatSession>, Failure> {
+    match app.chat.call(request).await.map_err(Failure::Read)? {
+        Reply::Latest(session) => Ok(session.map(|session| (*session).into())),
+        _ => Err(Failure::Read(service::unexpected())),
+    }
 }
 
 /// Keep the chosen view for this session without sending a message or reordering Chat.
@@ -1024,14 +1086,14 @@ pub async fn chat_set_view(
     view: ChatSessionView,
 ) -> Result<ChatSession, Failure> {
     let view = match view {
-        ChatSessionView::Conversation => chat::SessionView::Conversation,
-        ChatSessionView::Graph => chat::SessionView::Graph,
+        ChatSessionView::Conversation => client::SessionView::Conversation,
+        ChatSessionView::Graph => client::SessionView::Graph,
     };
-    app.chat
-        .set_view(&id.into_inner(), view)
-        .await
-        .map(Into::into)
-        .map_err(Failure::Action)
+    let request = Request::SetView {
+        id: session_id(id),
+        view,
+    };
+    session_reply(&app, request, Failure::Action).await
 }
 
 /// Acknowledge the latest settled outcome for this machine user.
@@ -1039,45 +1101,85 @@ pub async fn chat_set_view(
 #[specta::specta]
 pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
     app.chat
-        .mark_seen(&id.into_inner())
+        .call(Request::MarkSeen { id: session_id(id) })
         .await
+        .map(|_| ())
         .map_err(Failure::Action)
 }
 
-/// Read a session, its live transcript, permissions, and live ACP configOptions.
+/// Read a session, its conversation with its Run references, and live ACP configOptions,
+/// then follow it while it is shown.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<ChatView, Failure> {
-    let id = id.into_inner();
-    app.chat_stream.opened(&app.chat, &id).await;
-    app.chat
-        .open(&id)
+    let id = session_id(id);
+    let Reply::View(view) = app
+        .chat
+        .call(Request::Read { id: id.clone() })
         .await
-        .map(|view| {
-            app.chat_worktrees
-                .watch(std::slice::from_ref(&view.session));
-            ChatView {
-                session: view.session.into(),
-                activity: ChatActivity::new(view.running, view.waiting_permission),
-                turns: view
-                    .turns
-                    .into_iter()
-                    .map(|turn| ChatTurn {
-                        user: turn.user,
-                        blocks: turn.blocks.into_iter().map(Into::into).collect(),
-                        state: turn.state.into(),
-                    })
-                    .collect(),
-                live_config_options: view
-                    .live_config_options
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-                verify_bridge_state: view.verify_bridge_state.into(),
-                handoff_from: view.handoff_from,
+        .map_err(Failure::Read)?
+    else {
+        return Err(Failure::Read(service::unexpected()));
+    };
+    app.chat.follow(&id);
+    let client::View {
+        session,
+        turns,
+        live_config_options,
+        handoff_from,
+    } = *view;
+    app.chat_worktrees.watch(std::slice::from_ref(&session));
+    let activity = ChatActivity::new(session.running, session.waiting_permission);
+    Ok(ChatView {
+        session: session.into(),
+        activity,
+        turns: conversation(app.chat.verify_state(), turns).await,
+        live_config_options: live_config_options.into_iter().map(Into::into).collect(),
+        handoff_from,
+    })
+}
+
+/// The turns as this app shows them. A Run a block refers to becomes one Run reference where
+/// the conversation first refers to it, read through the Verify library; later references to
+/// the same Run add nothing, and a Task or links with no Run read as a quiet line.
+async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<ChatTurn> {
+    let mut referred = std::collections::BTreeSet::new();
+    let mut shown = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let mut blocks = Vec::with_capacity(turn.blocks.len());
+        for block in turn.blocks {
+            let refers = run_link::runs(&block);
+            let new: Vec<_> = refers
+                .iter()
+                .filter(|run| referred.insert((*run).clone()))
+                .cloned()
+                .collect();
+            match block {
+                client::Block::Links { links } => {
+                    let others: Vec<_> = links
+                        .into_iter()
+                        .filter(|link| run_link::linked(&link.uri).is_none())
+                        .collect();
+                    if !others.is_empty() {
+                        blocks.push(client::Block::Links { links: others }.into());
+                    }
+                }
+                client::Block::Task { .. } if !refers.is_empty() => {}
+                block => blocks.push(block.into()),
             }
-        })
-        .map_err(Failure::Read)
+            for run in new {
+                blocks.push(ChatBlock::Run {
+                    card: run_link::card(state, run).await,
+                });
+            }
+        }
+        shown.push(ChatTurn {
+            user: turn.user,
+            blocks,
+            state: turn.state.into(),
+        });
+    }
+    shown
 }
 
 /// Accept a user message and start its streaming turn, or return `TrustRequired` before
@@ -1090,23 +1192,17 @@ pub async fn chat_send(
     text: String,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSendResult, Failure> {
-    match app
-        .chat
-        .send(
-            &id.into_inner(),
-            text,
-            selection.map(TryInto::try_into).transpose()?,
-        )
-        .await
-    {
-        Ok(()) => Ok(ChatSendResult::Accepted),
-        Err(chat::SendError::TrustRequired(requirement)) => Ok(ChatSendResult::TrustRequired {
+    let request = Request::Send {
+        id: session_id(id),
+        text,
+        target: selection.map(TryInto::try_into).transpose()?,
+    };
+    match app.chat.call(request).await.map_err(Failure::Action)? {
+        Reply::Accepted => Ok(ChatSendResult::Accepted),
+        Reply::TrustRequired(requirement) => Ok(ChatSendResult::TrustRequired {
             requirement: Box::new((*requirement).into()),
         }),
-        Err(error @ chat::SendError::NoModel) => Err(Failure::NoModel(error.to_string())),
-        Err(chat::SendError::LegacyRetired(message)) | Err(chat::SendError::Failed(message)) => {
-            Err(Failure::Action(message))
-        }
+        _ => Err(Failure::Action(service::unexpected())),
     }
 }
 
@@ -1119,10 +1215,12 @@ pub async fn chat_permission_respond(
     permission_id: String,
     option_id: String,
 ) -> Result<bool, Failure> {
-    app.chat
-        .respond_permission(&id.into_inner(), &permission_id, &option_id)
-        .await
-        .map_err(Failure::Action)
+    let request = Request::Permission {
+        id: session_id(id),
+        request: permission_id,
+        choice: option_id,
+    };
+    flag(&app, request).await
 }
 
 /// Record explicit machine-local Workspace Trust for an ACP agent on the `scope` and launcher
@@ -1136,27 +1234,31 @@ pub async fn chat_trust_grant(
     scope: ChatTrustScope,
     fingerprint: ChatLauncherFingerprint,
 ) -> Result<ChatTrustRecord, Failure> {
-    let agent_id: acp::AgentId = agent.parse().map_err(Failure::Invalid)?;
-    app.chat
-        .trust_workspace(
-            &worktree.to_path(),
-            &agent_id,
-            &scope.into(),
-            &fingerprint.into(),
-        )
-        .await
-        .map(Into::into)
-        .map_err(Failure::Action)
+    let request = Request::TrustGrant {
+        agent: agent.parse().map_err(Failure::Invalid)?,
+        workspace: worktree.to_path(),
+        scope: scope.into(),
+        fingerprint: fingerprint.into(),
+    };
+    match app.chat.call(request).await.map_err(Failure::Action)? {
+        Reply::Trusted(record) => Ok((*record).into()),
+        _ => Err(Failure::Action(service::unexpected())),
+    }
 }
 
 /// List all saved machine-local ACP Workspace Trust records.
 #[tauri::command]
 #[specta::specta]
-pub fn chat_trust_list(app: tauri::State<'_, App>) -> Result<Vec<ChatTrustRecord>, Failure> {
-    app.chat
-        .list_trust()
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(Failure::Read)
+pub async fn chat_trust_list(app: tauri::State<'_, App>) -> Result<Vec<ChatTrustRecord>, Failure> {
+    match app
+        .chat
+        .call(Request::TrustList)
+        .await
+        .map_err(Failure::Read)?
+    {
+        Reply::TrustList(rows) => Ok(rows.into_iter().map(Into::into).collect()),
+        _ => Err(Failure::Read(service::unexpected())),
+    }
 }
 
 /// Revoke a saved Workspace Trust record and terminate any matching warm ACP children.
@@ -1167,21 +1269,41 @@ pub async fn chat_trust_revoke(
     agent: String,
     scope: ChatTrustScope,
 ) -> Result<bool, Failure> {
-    let agent_id: acp::AgentId = agent.parse().map_err(Failure::Invalid)?;
-    app.chat
-        .revoke_trust(&agent_id, &scope.into())
-        .await
-        .map_err(Failure::Action)
+    let request = Request::TrustRevoke {
+        agent: agent.parse().map_err(Failure::Invalid)?,
+        scope: scope.into(),
+    };
+    flag(&app, request).await
 }
 
-/// Ask the library to stop the turn, regardless of which process owns it.
+/// Ask Chat to stop the turn, whichever client started it.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_stop(app: tauri::State<'_, App>, id: SessionKey) -> Result<bool, Failure> {
-    app.chat
-        .stop(&id.into_inner())
-        .await
-        .map_err(Failure::Action)
+    flag(&app, Request::Stop { id: session_id(id) }).await
+}
+
+/// A request Chat answers with a session.
+async fn session_reply(
+    app: &App,
+    request: Request,
+    failure: fn(String) -> Failure,
+) -> Result<ChatSession, Failure> {
+    match app.chat.call(request).await.map_err(failure)? {
+        Reply::Session(session) => {
+            app.chat_worktrees.watch(std::slice::from_ref(&session));
+            Ok((*session).into())
+        }
+        _ => Err(failure(service::unexpected())),
+    }
+}
+
+/// A request Chat answers with whether it changed something.
+async fn flag(app: &App, request: Request) -> Result<bool, Failure> {
+    match app.chat.call(request).await.map_err(Failure::Action)? {
+        Reply::Flag(changed) => Ok(changed),
+        _ => Err(Failure::Action(service::unexpected())),
+    }
 }
 
 /// Open an HTTP(S) link from a conversation in the system browser.
@@ -1209,6 +1331,60 @@ async fn open_web_link<O: Future<Output = std::io::Result<()>>>(
         .map_err(|error| Failure::Action(format!("Cannot open link: {error}")))
 }
 
+fn session_id(key: SessionKey) -> SessionId {
+    key.into_inner()
+        .as_str()
+        .parse()
+        .expect("a desktop session key is a Chat ID")
+}
+pub(crate) fn session_key(id: &SessionId) -> SessionKey {
+    id.as_str()
+        .parse::<artifactize_core::types::SessionId>()
+        .expect("a Chat ID is a desktop session key")
+        .into()
+}
+
+pub(crate) fn chat_place(key: &BranchKey) -> Place {
+    match key {
+        BranchKey::Branch { common, branch } => Place::Git {
+            common: common.to_path(),
+            head: Head::Branch(branch.to_string()),
+        },
+        BranchKey::Detached { common, path } => Place::Git {
+            common: common.to_path(),
+            head: Head::Detached(path.to_path()),
+        },
+        BranchKey::Folder { path } => Place::Folder(path.to_path()),
+    }
+}
+
+pub(crate) fn branch_key(place: &Place) -> BranchKey {
+    match place {
+        Place::Git {
+            common,
+            head: Head::Branch(branch),
+        } => match branch.clone().try_into() {
+            Ok(branch) => BranchKey::Branch {
+                common: PathKey::new(common),
+                branch,
+            },
+            Err(_) => BranchKey::Folder {
+                path: PathKey::new(common),
+            },
+        },
+        Place::Git {
+            common,
+            head: Head::Detached(path),
+        } => BranchKey::Detached {
+            common: PathKey::new(common),
+            path: PathKey::new(path),
+        },
+        Place::Folder(path) => BranchKey::Folder {
+            path: PathKey::new(path),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,5 +1408,96 @@ mod tests {
                 Err(Failure::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_default_plugins_run_tools_read_as_verify_tools() {
+        let artifactize = Some(plugin::NAME);
+        assert_eq!(verify_tool(artifactize, Some("verify")), Some("verify"));
+        assert_eq!(verify_tool(artifactize, Some("run_show")), Some("run_show"));
+        assert_eq!(verify_tool(artifactize, Some("status")), None);
+        assert_eq!(verify_tool(Some("other"), Some("verify")), None);
+        // A name alone, even one that looks like the plugin's, identifies no plugin tool.
+        assert_eq!(verify_tool(None, Some("artifactize__verify")), None);
+    }
+
+    #[tokio::test]
+    async fn each_run_shows_once_where_it_is_first_referred_to() {
+        use client::{Block, Link, Task, TaskStatus, Turn, TurnState};
+        let state = tempfile::tempdir().unwrap();
+        let link = |run: &str| Link {
+            uri: format!("artifactize:run/{run}"),
+            label: None,
+        };
+        let task = Block::Task {
+            task: Task {
+                id: "task".into(),
+                tool: "artifactize__verify".into(),
+                status: TaskStatus::Working,
+                message: None,
+                links: vec![link("run-one")],
+                result: None,
+            },
+        };
+        let other = Block::Task {
+            task: Task {
+                id: "other".into(),
+                tool: "other__work".into(),
+                status: TaskStatus::Working,
+                message: Some("Working elsewhere".into()),
+                links: Vec::new(),
+                result: None,
+            },
+        };
+        let links = Block::Links {
+            links: vec![
+                link("run-one"),
+                Link {
+                    uri: "https://example.test/report".into(),
+                    label: None,
+                },
+            ],
+        };
+        let turn = |blocks| Turn {
+            user: "verify".into(),
+            blocks,
+            state: TurnState::Completed,
+        };
+        let shown = conversation(
+            state.path(),
+            vec![
+                turn(vec![task, other, links]),
+                turn(vec![Block::Links {
+                    links: vec![link("run-one"), link("run-two")],
+                }]),
+            ],
+        )
+        .await;
+        let kinds = |turn: &ChatTurn| {
+            turn.blocks
+                .iter()
+                .map(|block| match block {
+                    ChatBlock::Run { card } => format!("run {}", card.id.clone().into_inner()),
+                    ChatBlock::Notice { text } => format!("notice {text}"),
+                    _ => "other".into(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&shown[0]),
+            [
+                "run run-one",
+                "notice Working elsewhere",
+                "notice https://example.test/report"
+            ]
+        );
+        assert_eq!(kinds(&shown[1]), ["run run-two"]);
+        let ChatBlock::Run { card } = &shown[1].blocks[0] else {
+            unreachable!()
+        };
+        assert!(
+            card.state.is_none(),
+            "a Run this state cannot read shows its ID alone"
+        );
     }
 }

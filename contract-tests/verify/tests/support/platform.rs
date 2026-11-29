@@ -1,0 +1,81 @@
+//! Portable fixture process setup with the native implementation in one place.
+use std::{io, process::Command};
+
+pub(crate) fn interruptible(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        static CONSOLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        CONSOLE.get_or_init(|| {
+            use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleCP};
+            // SAFETY: these calls take no arguments. If the CI test process has no
+            // console, give its Ctrl+Break fixture a console to inherit.
+            unsafe {
+                if GetConsoleCP() == 0 {
+                    assert_ne!(AllocConsole(), 0, "allocate the fixture's shared console");
+                }
+            }
+        });
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    command
+}
+
+pub(crate) fn interrupt(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: the caller passes the live CLI subprocess it created.
+    let sent = unsafe { libc::kill(pid as i32, libc::SIGINT) == 0 };
+    #[cfg(windows)]
+    // SAFETY: a nonzero pid identifies only the fixture's own process group.
+    let sent = unsafe {
+        windows_sys::Win32::System::Console::GenerateConsoleCtrlEvent(
+            windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+            pid,
+        ) != 0
+    };
+    if sent {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Observe processes associated with this fixture, including ones started implicitly
+/// by an entry point. Both commands query the local operating system read-only.
+pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
+    #[cfg(unix)]
+    let mut inspect = {
+        let mut ps = Command::new("ps");
+        ps.args(["-ww", "-e", "-o", "pid=", "-o", "args="]);
+        ps
+    };
+    #[cfg(windows)]
+    let mut inspect = {
+        let mut cim = Command::new("powershell.exe");
+        cim.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"]);
+        cim
+    };
+    let output = super::checked_output(&mut inspect);
+    assert!(
+        output.status.success(),
+        "VE-STATE-SHARED: read fixture process inventory: {output:?}"
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            command.contains(tag).then(|| pid.parse().unwrap())
+        })
+        .collect()
+}
+
+pub(crate) fn program_alias(
+    exe: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+) -> std::path::PathBuf {
+    let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(exe, &alias).unwrap();
+    alias
+}

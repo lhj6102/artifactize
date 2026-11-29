@@ -3,9 +3,18 @@
 use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, ptr};
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-/// Hand the target to ShellExecute's default verb on a blocking thread. ShellExecute returns
-/// once it has handed the target off, so there is no wait for the deadline to bound.
-pub(crate) async fn open_desktop(target: &OsStr, _deadline: std::time::Duration) -> io::Result<()> {
+/// Hand off without blocking the async runtime. The native call exposes no owned child or
+/// cancellation handle; stop waiting at the deadline or interrupt, never kill the user's app.
+pub(crate) async fn open_desktop(
+    target: &OsStr,
+    deadline: std::time::Duration,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> io::Result<()> {
+    use crate::platform::process::{handoff_cancelled, handoff_timeout};
+
+    if cancellation.is_cancelled() {
+        return Err(handoff_cancelled());
+    }
     #[cfg(feature = "fixture-opener")]
     if let Some(program) = std::env::var_os("ARTIFACTIZE_E2E_BROWSER_PROGRAM") {
         let node = std::env::var_os("ARTIFACTIZE_E2E_BROWSER_NODE").ok_or_else(|| {
@@ -14,11 +23,10 @@ pub(crate) async fn open_desktop(target: &OsStr, _deadline: std::time::Duration)
                 "the fixture opener requires its declared executable",
             )
         })?;
-        let status = tokio::process::Command::new(node)
-            .arg(program)
-            .arg(target)
-            .status()
-            .await?;
+        let mut command = tokio::process::Command::new(node);
+        command.arg(program).arg(target);
+        let status =
+            crate::platform::process::handoff(&mut command, deadline, cancellation).await?;
         return if status.success() {
             Ok(())
         } else {
@@ -26,10 +34,24 @@ pub(crate) async fn open_desktop(target: &OsStr, _deadline: std::time::Duration)
         };
     }
     let target = target.to_owned();
-    match tokio::task::spawn_blocking(move || shell_execute(&target)).await {
-        Ok(result) => result,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(io::Error::other(error)),
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let pending = cancellation.clone();
+    // A blocked shell callback must not keep runtime shutdown waiting either.
+    std::thread::Builder::new()
+        .name("desktop-handoff".into())
+        .spawn(move || {
+            let _ = send.send(if pending.is_cancelled() {
+                Err(handoff_cancelled())
+            } else {
+                shell_execute(&target)
+            });
+        })?;
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(handoff_cancelled()),
+        result = tokio::time::timeout(deadline, receive) => {
+            result.map_err(|_| handoff_timeout())?.map_err(io::Error::other)?
+        }
     }
 }
 
@@ -77,42 +99,4 @@ fn handoff(target: &OsStr, execute: impl FnOnce(&[u16]) -> isize) -> io::Result<
 // Windows has a ShellExecute handoff, not a Unix opener subprocess. Observe its
 // native argument seam without launching a browser or changing file associations.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn target_is_one_literal_argument() {
-        for target in [
-            "notes with spaces.md",
-            "https://example.invalid/?a=1&b=two words",
-            "한글 문서.md",
-        ] {
-            let mut calls = Vec::new();
-            handoff(OsStr::new(target), |argument| {
-                calls.push(argument.to_vec());
-                33 // ShellExecute's smallest successful handoff value.
-            })
-            .unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].last(), Some(&0));
-            assert_eq!(
-                String::from_utf16(&calls[0][..calls[0].len() - 1]).unwrap(),
-                target
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_target_never_reaches_the_desktop_and_native_errors_are_reported() {
-        let invalid = handoff(OsStr::new("before\0after"), |_| {
-            panic!("NUL reached ShellExecute")
-        });
-        assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert!(
-            handoff(OsStr::new("missing.md"), |_| 2)
-                .unwrap_err()
-                .to_string()
-                .contains("code 2")
-        );
-    }
-}
+mod tests;

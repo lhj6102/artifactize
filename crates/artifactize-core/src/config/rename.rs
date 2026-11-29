@@ -82,17 +82,21 @@ pub fn rename(
         .filter(|artifact| artifact.binding.file == binding_file)
         .count()
         == 1;
-    let moved = (only
+    let moved = if only
         && bound
             .path
             .file_stem()
-            .is_some_and(|stem| stem == old.as_str()))
-    .then(|| {
-        (
-            bound.path.clone(),
-            bound.path.with_file_name(format!("{new}.artf")),
+            .is_some_and(|stem| stem == old.as_str())
+    {
+        let destination = bound.path.with_file_name(format!("{new}.artf"));
+        crate::platform::paths::portable_component(
+            destination.file_name().expect("definition filename"),
         )
-    });
+        .map_err(|error| ConfigError::new(&destination, error))?;
+        Some((bound.path.clone(), destination))
+    } else {
+        None
+    };
     let mut next: BTreeMap<PathBuf, String> = sources.clone();
     next.extend(changed.clone());
     if let Some((from, to)) = &moved {

@@ -159,7 +159,10 @@ pub(super) async fn execute(
         }
         ProviderCommand::Add { name, target } => {
             let (custom, change) = match target {
-                Target::Alias(provider) => (Custom::Alias { provider }, KeyChange::None),
+                Target::Alias(provider) => (
+                    Custom::Alias { provider: provider.try_into().map_err(|_| format!("{provider} uses a native CLI and cannot be aliased by a custom provider."))? },
+                    KeyChange::None,
+                ),
                 Target::Endpoint { api, url, key } => (
                     Custom::Endpoint {
                         api,

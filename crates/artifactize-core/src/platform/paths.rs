@@ -19,28 +19,12 @@ pub(crate) fn target_is_file(path: &Path) -> bool {
     path.is_file()
 }
 
-pub(crate) fn canonical_target(path: &Path) -> io::Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            // A Windows prefix alone, such as `\\?\C:`, names the volume device, not a folder.
-            Component::Prefix(_) | Component::RootDir => resolved.push(component),
-            Component::Normal(_) => {
-                resolved.push(component);
-                match resolved.symlink_metadata() {
-                    Ok(_) => resolved = super::canonicalize(&resolved)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-    }
-    Ok(resolved)
+/// Whether the resolved target is a directory. Missing or unqueryable targets are false.
+pub(crate) fn target_is_dir(path: &Path) -> bool {
+    path.is_dir()
 }
+
+pub(crate) use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
 
 /// Whether a prospective directory can be reused, without following links or resolving
 /// another spelling on case-insensitive filesystems. Refuse case variants on all volumes so
@@ -48,13 +32,14 @@ pub(crate) fn canonical_target(path: &Path) -> io::Result<PathBuf> {
 pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> {
     let parent = super::open_directory(parent)?;
     let name = OsStr::new(name);
+    let wanted_case = case_key(name);
     let mut found = false;
     for entry in super::read_dir(&parent)? {
         let entry = entry?;
         let actual = entry.file_name();
         if actual == name && entry.file_type()? == super::FileKind::Directory {
             found = true;
-        } else if actual.eq_ignore_ascii_case(name) {
+        } else if case_key(&actual) == wanted_case {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "The destination must be a real directory with the exact name.",
@@ -169,27 +154,30 @@ pub(crate) fn absolute_without_links(path: &Path) -> Result<PathBuf, LinkedPath>
 }
 
 /// Definition names are portable filenames even when authored on a permissive volume.
-pub(crate) fn portable_filename(name: &str) -> Result<(), String> {
-    let lower = name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul" | "clock$")
-        || lower
-            .strip_prefix("com")
-            .or_else(|| lower.strip_prefix("lpt"))
-            .is_some_and(|number| {
-                matches!(
+pub(crate) fn portable_stem(name: &str) -> Result<(), String> {
+    let reserved = ["con", "prn", "aux", "nul", "clock$", "conin$", "conout$"]
+        .iter()
+        .any(|device| name.eq_ignore_ascii_case(device));
+    let serial_port = name
+        .split_at_checked("com".len())
+        .is_some_and(|(prefix, number)| {
+            (prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt"))
+                && matches!(
                     number,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
                 )
-            })
-    {
-        Err(format!("Artifact name {name:?} is a reserved device name."))
+        });
+    if reserved || serial_port {
+        Err(format!("File stem {name:?} is a reserved device name."))
     } else {
         Ok(())
     }
 }
 
 fn case_key(name: &OsStr) -> String {
-    name.to_string_lossy().to_lowercase()
+    // NTFS compares uppercased names; a lowercasing key misses pairs such as σ and ς.
+    // Full Unicode casing is conservative on volumes that use narrower mappings.
+    name.to_string_lossy().to_uppercase()
 }
 
 /// Reject a name already held by the destination even on case-sensitive volumes.
@@ -208,56 +196,21 @@ pub(crate) fn conflicting_entry<'a>(
     Ok(None)
 }
 
-/// Open a regular file for replacement without letting native name aliases redirect the write.
-/// If the name is new, refuse a differently cased entry on every filesystem.
-pub(crate) fn open_portable_write(path: &Path) -> io::Result<File> {
-    use artifactize_tools::scope::{OpenError, open_child};
-
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let directory = super::open_directory(parent)?;
-    let mut options = File::options();
-    options.write(true);
-    let original = match open_child(&directory, name) {
-        Ok(file) if file.metadata()?.is_file() => Some(file),
-        Ok(_) => return Err(io::Error::other("Only a regular file can be written.")),
-        Err(OpenError::NotFound) => {
-            if conflicting_entry(parent, std::iter::once(name))?.is_some() {
-                return Err(io::Error::other(
-                    "File path must use the exact directory entry name.",
-                ));
-            }
-            options.create_new(true);
-            None
-        }
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    let opened = super::open_no_follow(&mut options, path)?;
-    if let Some(original) = original
-        && super::file_identity(&original)? != super::file_identity(&opened)?
-    {
-        return Err(io::Error::other(
-            "File changed before it could be opened for writing.",
-        ));
-    }
-    Ok(opened)
-}
-
 /// The checkout must be usable even on a volume with Windows filename restrictions.
-fn portable_component(name: &OsStr) -> io::Result<()> {
+pub(crate) fn portable_component(name: &OsStr) -> io::Result<()> {
     let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
     let text = name
         .to_str()
-        .ok_or_else(|| invalid("Package filenames must be UTF-8."))?;
+        .ok_or_else(|| invalid("Filenames must be UTF-8."))?;
     if text.ends_with([' ', '.'])
         || text.chars().any(|ch| {
             ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
         })
     {
-        return Err(invalid("Package filename is not portable."));
+        return Err(invalid("Filename is not portable."));
     }
     let stem = text.split_once('.').map_or(text, |(stem, _)| stem);
-    portable_filename(stem.trim_end_matches(' '))
+    portable_stem(stem.trim_end_matches(' '))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
@@ -472,7 +425,7 @@ pub(crate) fn ipc_identity(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Relative path below an ancestor, using volume identity for alias-equivalent ancestor names.
 pub(crate) fn relative_beneath(path: &Path, root: &Path) -> Option<PathBuf> {
-    let path = canonical_target(path).unwrap_or_else(|_| path.to_owned());
+    let path = resolve_target(path).unwrap_or_else(|_| path.to_owned());
     let root = canonical_target(root).unwrap_or_else(|_| root.to_owned());
     let ancestor = path
         .ancestors()
@@ -481,10 +434,4 @@ pub(crate) fn relative_beneath(path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-#[test]
-fn windows_superscript_device_names_are_not_portable() {
-    assert!(portable_filename("COM¹").is_err());
-    assert!(portable_filename("lPt²").is_err());
-    assert!(portable_filename("COM³").is_err());
-    assert!(portable_filename("COM⁴").is_ok());
-}
+mod tests;

@@ -1,40 +1,40 @@
-use std::sync::LazyLock;
-
-use serde_json::Value;
+//! Saved review results and the engine's execution result adapter.
 
 use crate::store::AgentIssue;
+use serde_json::Value;
 
-mod issues;
-pub(super) use issues::Issues;
-pub use issues::verdict;
-
-/// Bound the raw model response before parsing; prose/whitespace can exceed the semantic result.
-pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Keep the normalized result bounded in saved receipts, in UTF-16 units for JSON clients.
-const MAX_RESULT_CHARS: usize = 256_000;
-static RESULT_TOO_LARGE: LazyLock<String> =
-    LazyLock::new(|| format!("over_size: normalized result exceeds {MAX_RESULT_CHARS} characters"));
-/// Bound each diagnostic so a model's text cannot dominate the repair prompt.
-const MAX_DIAGNOSTIC_CHARS: usize = 200;
-
-/// Audit and usage live in separate rows; this bounds the persisted semantic result.
-fn bounded_result(value: &Value) -> Result<(), &'static str> {
-    if serde_json::to_string(value)
-        .expect("result is JSON")
-        .encode_utf16()
-        .count()
-        > MAX_RESULT_CHARS
-    {
-        return Err(&RESULT_TOO_LARGE);
-    }
-    Ok(())
+pub fn verdict(
+    issues: &[AgentIssue],
+    red_at: Option<crate::config::Priority>,
+) -> crate::runtime::Verdict {
+    artifactize_harness::verdict::verdict(issues, red_at).into()
 }
 
-fn bounded(text: String) -> String {
-    if text.chars().count() > MAX_DIAGNOSTIC_CHARS {
-        text.chars().take(MAX_DIAGNOSTIC_CHARS).collect::<String>() + "… (truncated)"
-    } else {
-        text
+impl From<artifactize_harness::verdict::Verdict> for crate::runtime::Verdict {
+    fn from(verdict: artifactize_harness::verdict::Verdict) -> Self {
+        match verdict {
+            artifactize_harness::verdict::Verdict::Green => Self::Green,
+            artifactize_harness::verdict::Verdict::Red => Self::Red,
+        }
+    }
+}
+
+impl From<crate::runtime::Verdict> for artifactize_harness::verdict::Verdict {
+    fn from(verdict: crate::runtime::Verdict) -> Self {
+        match verdict {
+            crate::runtime::Verdict::Green => Self::Green,
+            crate::runtime::Verdict::Red => Self::Red,
+        }
+    }
+}
+
+impl From<artifactize_harness::verdict::Judgment> for ValidatedResult {
+    fn from(result: artifactize_harness::verdict::Judgment) -> Self {
+        Self {
+            verdict: result.verdict.into(),
+            issues: result.issues,
+            earlier: Default::default(),
+        }
     }
 }
 
@@ -71,12 +71,7 @@ impl ValidatedResult {
 }
 
 #[cfg(test)]
-impl ValidatedResult {
-    /// The answer as saved before it becomes a typed result: its verdict and issues.
-    pub(crate) fn into_json(self) -> Value {
-        serde_json::json!({"verdict": self.verdict, "issues": self.issues})
-    }
-}
+mod tests;
 
 impl From<ValidatedResult> for crate::store::ExecutionResult {
     fn from(result: ValidatedResult) -> Self {

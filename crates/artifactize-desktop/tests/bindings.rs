@@ -2,7 +2,7 @@
 //! `UPDATE_BINDINGS=1 cargo test -p artifactize-desktop --test bindings`.
 use std::path::Path;
 
-#[path = "../../artifactize-core/tests/support/os.rs"]
+#[path = "support/os.rs"]
 mod os;
 
 #[test]

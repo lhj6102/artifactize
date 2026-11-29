@@ -4,3 +4,11 @@ artf media-capture-lifecycle : files = {
   basis = true
   path = "assets/capture/lifecycle.mts"
 }
+
+// Media observes the Desktop it records, without gating captures on the Desktop's
+// wiring reviews of either stack. Keep the same source inputs.
+artf media-desktop-capture-source : files = {
+  basis = true
+  path = "crates/artifactize-desktop/"
+  select = ["src", "ui"]
+}

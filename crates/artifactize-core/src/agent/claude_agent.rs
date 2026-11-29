@@ -1,199 +1,22 @@
-//! Reviews and follow-ups on the `claude-agent` backend. Claude Code runs the conversation
-//! with the user's own login; artifactize runs every tool call through the eval's registry,
-//! enforces the budgets and the deadline, records the conversation and its live text, and
-//! validates the issues, with the same one format repair as every backend. Claude Code
-//! retries failed requests itself, so nothing here retries.
+//! The engine's session-history adapter for isolated Claude Code follow-ups.
 
-mod conversation;
-mod record;
-#[cfg(test)]
-mod tests;
-
-use std::path::Path;
-
-use rig_core::message::{Message, UserContent};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    process::{ChildStdin, ChildStdout},
-    time::Instant,
-};
+use artifactize_harness::claude;
+use rig_core::message::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Continuation, FOLLOW_UP, Prompt, Review, StartedFollowUp, Toolset, definitions,
+    Continuation, FOLLOW_UP, ReviewSink, StartedFollowUp, definitions,
     error::{Code, Failure},
-    prompt_text,
+    follow_up_limits,
     session::{self, Recorder},
-    verdict::{Issues, ValidatedResult},
 };
 use crate::{
-    config::{Eval, ModelId, Profile, RepoConfig},
-    llm::{
-        self, Api, Attempt, Client,
-        claude_agent::{
-            channel::{self, Running},
-            command::Launch,
-            mcp::Server,
-            with_stderr,
-        },
-    },
-    tools::Registry,
+    config::{Eval, RepoConfig},
+    llm,
 };
-use conversation::Conversation;
 
 /// What Claude Code is told about where it runs, before artifactize's evaluator prompt.
-const HOST_NOTE: &str = "You are running inside artifactize as an Agent eval reviewer, not as a coding assistant. Your only tools are artifactize's Artifact tools (mcp__artifactize__*); there is no shell, file system or network access besides them.\n\n";
-
-/// Run one review on Claude Code.
-pub(super) async fn review(
-    config: &RepoConfig,
-    eval: &Eval,
-    output: &Path,
-    recorder: &mut Recorder,
-    cancellation: CancellationToken,
-    tools: &crate::tools::sessions::Sessions,
-) -> Review {
-    let mut attempts = Vec::new();
-    let result = run_review(
-        config,
-        eval,
-        output,
-        recorder,
-        &cancellation,
-        tools,
-        &mut attempts,
-    )
-    .await;
-    recorder.event(match &result {
-        Ok(result) => session::Kind::End(session::End::Completed(result.clone())),
-        Err(failure) => session::Kind::End(session::End::Failed {
-            code: Some(failure.code),
-            message: Some(failure.message.clone()),
-        }),
-    });
-    Review { result, attempts }
-}
-
-/// The review's budgets and limits, from its profile or a saved session's header.
-struct Limits {
-    deadline: Instant,
-    max_tokens: Option<u64>,
-    max_tool_calls: Option<u64>,
-}
-
-async fn run_review(
-    config: &RepoConfig,
-    eval: &Eval,
-    output: &Path,
-    recorder: &mut Recorder,
-    cancellation: &CancellationToken,
-    tools: &crate::tools::sessions::Sessions,
-    attempts: &mut Vec<Attempt>,
-) -> Result<ValidatedResult, Failure> {
-    let Profile::Agent {
-        backend,
-        model,
-        reasoning,
-        timeout_ms,
-        max_tokens,
-        max_tool_calls,
-    } = eval.declaration.profile()
-    else {
-        unreachable!("Agent executor requires an Agent profile")
-    };
-    let timeout = super::timeout(*timeout_ms)?;
-    let limits = Limits {
-        deadline: Instant::now() + timeout,
-        max_tokens: *max_tokens,
-        max_tool_calls: *max_tool_calls,
-    };
-    let registry = Registry::new(config, &eval.id)?.with_sessions(tools);
-    let issues = Issues::new(eval.declaration.red_at());
-    let Prompt { system, text } = prompt_text(eval, &registry);
-    let effort = reasoning.map(crate::config::Reasoning::as_str);
-    let mut parameters = Client::parameters(Api::ClaudeAgent, effort, recorder.id())?;
-    Client::output_format(Api::ClaudeAgent, &mut parameters, issues.schema.clone());
-    let definitions = definitions(registry.list());
-    recorder.start(session::Header {
-        backend: Some(backend.clone()),
-        model: Some(model.clone()),
-        reasoning: *reasoning,
-        parameters,
-        budgets: Some(session::Budgets {
-            timeout_ms: Some(timeout),
-            max_tool_calls: *max_tool_calls,
-            max_tokens: *max_tokens,
-        }),
-        tools: Some(definitions.clone()),
-        ..session::Header::default()
-    });
-    let system = format!("{HOST_NOTE}{system}");
-    recorder.message(1, &Message::system(system.clone()), false);
-    recorder.message(1, &Message::user(text.clone()), false);
-    let launch = Launch {
-        model: Some(model.as_str()),
-        effort,
-        system: Some(&system),
-        tools: definitions.iter().map(|tool| tool.name.as_str()).collect(),
-        schema: Some(&issues.schema),
-    };
-    let server = Server::new(registry.list());
-    let session = Session {
-        server: &server,
-        registry: Toolset::Review(&registry),
-        output,
-        model,
-        limits,
-        cancellation,
-        recorder,
-        attempts,
-    };
-    let (mut conversation, running) = session.open(&launch).await?;
-    let result = judge(&mut conversation, &text, &issues).await;
-    close(conversation, running, result).await
-}
-
-/// Ask for the issues and validate them, with one format repair: tools are then refused.
-async fn judge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    conversation: &mut Conversation<'_, '_, R, W>,
-    prompt: &str,
-    issues: &Issues,
-) -> Result<ValidatedResult, Failure> {
-    let answer = conversation.ask(prompt).await?;
-    let error = match issues.parse_model(&answer) {
-        Ok(result) => return Ok(result),
-        Err(error) => error,
-    };
-    let repair = Message::user(format!(
-        "Your final response did not match the required schema: {}\nReturn only one JSON object matching the schema.",
-        Issues::repair_detail(error)
-    ));
-    conversation
-        .session
-        .recorder
-        .message(conversation.turn + 1, &repair, true);
-    conversation.tools_open = false;
-    let answer = conversation.ask(&message_text(&repair)).await?;
-    issues.parse_model(&answer).map_err(|error| {
-        Failure::new(
-            Code::InvalidResult,
-            format!("Invalid final Agent result after one format repair: {error}."),
-        )
-    })
-}
-
-fn message_text(message: &Message) -> String {
-    match message {
-        Message::User { content } => content
-            .iter()
-            .filter_map(|part| match part {
-                UserContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect(),
-        _ => String::new(),
-    }
-}
+pub(super) const HOST_NOTE: &str = "You are running inside artifactize as an Agent eval reviewer, not as a coding assistant. Your only tools are artifactize's Artifact tools (mcp__artifactize__*); there is no shell, file system or network access besides them.\n\n";
 
 /// Whether a follow-up continues a review that Claude Code ran.
 pub(super) fn continues(config: &RepoConfig, continuation: &Continuation<'_>) -> bool {
@@ -231,8 +54,6 @@ pub(super) async fn follow_up(
             "The saved session does not name its backend and model.",
         )
     })?;
-    let defaults = session::Budgets::default();
-    let budgets = header.budgets.as_ref().unwrap_or(&defaults);
     let history = continuation
         .conversation
         .history()
@@ -267,11 +88,11 @@ pub(super) async fn follow_up(
     let tools = registry.sessions(continuation.state, None, cancellation.clone());
     let registry = registry.with_sessions(&tools);
     let definitions = definitions(registry.list());
+    let limits = follow_up_limits(continuation.conversation)?;
     recorder.event(session::Kind::Send(session::Send {
         text: Some(message.into()),
         framing: Some(framing),
         files_changed: continuation.files_changed,
-        engine: None,
         tools: Some(
             definitions
                 .iter()
@@ -286,115 +107,33 @@ pub(super) async fn follow_up(
         Vec::new(),
         Some(message.into()),
     )));
-    let launch = Launch {
-        model: Some(model.as_str()),
-        effort: header.reasoning.map(crate::config::Reasoning::as_str),
-        system: Some(&system),
-        tools: definitions.iter().map(|tool| tool.name.as_str()).collect(),
-        schema: None,
-    };
-    let server = Server::new(registry.list());
-    let mut attempts = Vec::new();
-    let session = Session {
-        server: &server,
-        registry: Toolset::Review(&registry),
-        output: continuation.output,
+    let turn = claude::Turn {
         model,
-        limits: Limits {
-            deadline: Instant::now() + super::timeout(budgets.timeout_ms)?,
-            max_tokens: budgets.max_tokens,
-            max_tool_calls: budgets.max_tool_calls,
-        },
+        reasoning: header.reasoning.map(crate::config::Reasoning::as_str),
+        system: &system,
+        prompt: &sent,
+        tools: &definitions,
+        limits,
         cancellation,
+    };
+    let mut attempts = Vec::new();
+    let mut sink = ReviewSink {
+        registry: &registry,
+        output: continuation.output,
         recorder,
         attempts: &mut attempts,
+        header: None,
     };
-    let answer = match session.open(&launch).await {
-        Ok((mut conversation, running)) => {
-            let answer = conversation.ask(&sent).await;
-            close(conversation, running, answer).await
-        }
-        Err(failure) => Err(failure),
-    };
+    let answer = claude::converse(
+        turn,
+        llm::claude_agent::host(&crate::platform::temporary_directory(), Some(&config.root)),
+        &mut sink,
+    )
+    .await;
     let answer = tools
         .close()
         .await
         .map_err(|error| Failure::new(Code::AgentError, error))
         .and(answer);
     Ok(StartedFollowUp { answer, attempts })
-}
-
-/// What one Claude Code session works with.
-struct Session<'a, 'r> {
-    server: &'a Server,
-    registry: Toolset<'a, 'r>,
-    output: &'a Path,
-    model: &'a ModelId,
-    limits: Limits,
-    cancellation: &'a CancellationToken,
-    recorder: &'a mut Recorder,
-    attempts: &'a mut Vec<Attempt>,
-}
-
-/// The conversation of a started Claude Code.
-type Started<'a, 'r> = Conversation<'a, 'r, ChildStdout, ChildStdin>;
-
-impl<'a, 'r> Session<'a, 'r> {
-    /// Start Claude Code and its session. Claude Code runs in an isolated empty private temporary
-    /// directory outside both the reviewed workspace and any Git checkout so it holds nothing of
-    /// the review and reads files only through the offered tools (`C-EVAL-ARTIFACTIZE-DRIVEN`).
-    async fn open(self, launch: &Launch<'_>) -> Result<(Started<'a, 'r>, Running), Failure> {
-        let cwd_dir = crate::platform::private_tempdir_in(
-            "artifactize-claude-",
-            &crate::platform::temporary_directory(),
-        )
-        .map_err(|error| {
-            Failure::new(
-                Code::AgentError,
-                format!("Cannot create isolated directory for claude-agent eval: {error}."),
-            )
-        })?;
-        let workspace_root = self.registry.workspace_root();
-        crate::acp::catalog::check_probe_dir_isolated(cwd_dir.path(), Some(workspace_root))
-            .map_err(|error| {
-                Failure::new(
-                    Code::AgentError,
-                    format!(
-                        "Refusing to launch isolated claude-agent eval inside a workspace: {error}"
-                    ),
-                )
-            })?;
-        let (channel, running) = channel::start(
-            launch,
-            cwd_dir.path(),
-            self.limits.deadline,
-            self.cancellation,
-        )
-        .await?;
-        let running = running.with_tempdir(cwd_dir);
-        let mut conversation = Conversation::new(self, channel);
-        match conversation.initialize().await {
-            Ok(()) => Ok((conversation, running)),
-            Err(failure) => Err(close::<()>(conversation, running, Err(failure))
-                .await
-                .unwrap_err()),
-        }
-    }
-}
-
-/// Stop Claude Code after its conversation ended with `result`. A failure is recorded, and
-/// one that Claude Code explains on stderr carries that text.
-async fn close<T>(
-    mut conversation: Started<'_, '_>,
-    running: Running,
-    result: Result<T, Failure>,
-) -> Result<T, Failure> {
-    if let Err(failure) = &result {
-        conversation.fail(failure);
-    }
-    let stderr = running.stop(conversation.channel).await;
-    result.map_err(|failure| match failure.code {
-        Code::ProviderError | Code::AgentError => with_stderr(failure, &stderr),
-        _ => failure,
-    })
 }

@@ -1,0 +1,25 @@
+artf acp-adapter = rust-crate!(
+  package = "artifactize-acp",
+  contract = "acp",
+  contract_artifact = acp-contract-tests,
+  contract_builds_with = [base-foundation, base-provider],
+  role = standard,
+  review = {
+    eval review-invariants : strict = {
+      title = "The ACP adapter upholds its review invariants"
+      red_at = "P1"
+      instruction = """
+        Read the Review invariants of @{artf spec-acp-adapter}. Trace production code of
+        @{artf self} for ACP-TRUST-IDENTITY on fresh and reused processes, ACP-CONFIG-SOURCES
+        on every configuration source, and ACP-SELF-REPORT at permission and security
+        decisions. Each issue names the clause and the path that violates it. Boundary and
+        Guarantee clauses have their own checks.
+      """
+    }
+  },
+)
+
+artf acp-adapter-internal-tests = rust-internal-tests!(
+  package = "artifactize-acp", implementation = acp-adapter,
+  builds_with = [base-foundation, base-provider], role = standard,
+)

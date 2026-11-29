@@ -399,7 +399,6 @@
               <button
                 type="button"
                 class="button small"
-                class:primary={option.kind === "allow_once"}
                 disabled={busy}
                 onclick={() => void c.respondPermission(sid, perm.permissionId, option.optionId)}
               >

@@ -1,246 +1,92 @@
-//! Exact-model rig backends with explicit API-key or Codex credentials, the custom providers
-//! of this machine, and the loopback-only test endpoint override for offline fake providers.
+//! Adapt Verify credential locations and session records to the harness and HTTP transport.
 
-mod api;
 pub mod claude_agent;
-pub mod codex;
-mod degenerate;
 pub(crate) mod delivery;
-#[cfg(test)]
-mod delivery_tests;
-mod error_body;
 pub mod models;
-pub(crate) mod stdio_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
-mod usage;
 
-use std::{
-    net::IpAddr,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-
-use error_body::Body;
-use futures_util::StreamExt;
-use rig_core::{
-    Model,
-    completion::{CompletionRequest, CompletionResponse, FinishReason},
-    error::ProviderError,
-    observe::{Action, AdapterContext, AdapterEvent, Observation, Subject, Witness},
-    providers::{anthropic, gemini, openai},
-    streaming::{CompletionStream, Item, StreamEvent},
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
-
-pub use api::{Api, EndpointApi};
+use artifactize_provider::{auth::Location, llm as http};
+use rig_core::completion::{CompletionRequest, CompletionResponse};
+use serde_json::Value;
+use std::path::Path;
 
 use crate::{
     agent::error::{Code, Failure},
-    auth::providers::{self, ApiKey, Custom},
-    config::{Backend, ModelId, Provider},
+    auth::storage::Tokens,
+    config::{Backend, HttpProvider, ModelId, Provider},
 };
+pub use artifactize_harness::{
+    api::{Api, EndpointApi},
+    error::Attempt,
+};
+use http::HttpRoute;
+pub use http::codex;
+pub use http::{TestEndpoint, Turn, active_test_endpoint, variable_endpoint, variable_endpoint_in};
 
-/// Attempts per turn: the first and up to two retries.
-const ATTEMPTS: usize = 3;
-/// Start transient retries at 250 ms and double per attempt when the provider
-/// sends no Retry-After; cancellation and the review deadline still bound every wait.
-const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(250);
-/// Bound sanitized provider diagnostics retained in errors and audit records.
-const MAX_DIAGNOSTIC_CHARS: usize = 4096;
-/// Messages requires a per-turn output limit. Allow room for reasoning and verdict text
-/// while bounding one response; this is independent of the review-wide maxTokens budget.
-const ANTHROPIC_OUTPUT_TOKENS: u64 = 16_384;
+pub fn base_url_variable(provider: Provider) -> Option<&'static str> {
+    HttpProvider::try_from(provider)
+        .ok()
+        .map(http::base_url_variable)
+}
+pub fn test_endpoint(provider: Provider) -> Result<Option<TestEndpoint>, String> {
+    match HttpProvider::try_from(provider) {
+        Ok(provider) => http::test_endpoint(provider),
+        Err(_) => Ok(None),
+    }
+}
 
-/// A backend's client for one review. The API-key backends keep the key they send (empty for
-/// an endpoint without one): a provider error may echo it, and every error leaves through the
-/// shared rule for server text.
-pub enum Client {
-    Openai(Box<Model<openai::responses_api::wire::Responses>>, String),
-    Chat(Box<Model<openai::wire::Chat>>, String),
-    Anthropic(Box<Model<anthropic::wire::Messages>>, String),
-    Gemini(Box<Model<gemini::completion::GenerateContent>>, String),
-    Codex(codex::Codex),
+pub(crate) fn codex_location(
+    state: Option<&Path>,
+    repo: Option<&Path>,
+) -> Result<Location, String> {
+    crate::auth::writable_credential_location(state, repo, Tokens::Codex)
 }
 
 /// Where a provider's requests go: its API, its root and its key.
-/// Evals never admit ACP Chat agents (`C-EVAL-ARTIFACTIZE-DRIVEN`).
 pub(crate) enum Route {
     ClaudeAgent,
-    Http(HttpRoute),
+    Http(Box<HttpRoute>),
 }
 
-pub(crate) struct HttpRoute {
-    api: Api,
-    base: url::Url,
-    key: Option<ApiKey>,
-}
-
-/// Resolve `backend` on this machine: a built-in eval/direct provider, or the custom HTTP
-/// provider `state` saved under that name. `purpose` completes a missing-key error; a missing
-/// Reject Chat-only ACP backends before an Agent eval execution is claimed or counted
-/// (`C-EVAL-ARTIFACTIZE-DRIVEN`).
-pub(crate) fn validate_eval_backend(
-    backend: &Backend,
-    state: Option<&Path>,
-    repo: Option<&Path>,
-) -> Result<(), String> {
-    backend.validate_eval()?;
-    if backend.builtin().is_none()
-        && providers::custom(backend, state, repo)?.is_none()
-        && crate::acp::catalog::is_chat_agent(backend.as_str(), state, repo)
-    {
-        return Err(format!(
-            r#""{backend}" is a Chat-only ACP agent, not an eval backend."#
-        ));
-    }
-    Ok(())
-}
-
-/// provider or key is an authentication failure. If an unknown name matches a Chat-only ACP
-/// agent, returns a targeted Chat-only diagnostic.
+/// Resolve a native Claude route or a direct HTTP provider with its credentials.
 pub(crate) fn route(
     backend: &Backend,
     state: Option<&Path>,
     repo: Option<&Path>,
     purpose: &str,
 ) -> Result<Route, Failure> {
-    if let Err(refusal) = backend.validate_eval() {
-        return Err(Failure::from(refusal));
-    }
-    let missing = |message: String| Failure::new(Code::Authentication, message);
-    let provider = match backend.builtin() {
-        Some(provider) => provider,
-        None => match providers::custom(backend, state, repo)? {
-            Some(Custom::Alias { provider }) => provider,
-            Some(Custom::Endpoint { api, url, key }) => {
-                return Ok(Route::Http(HttpRoute {
-                    api: api.into(),
-                    base: url.into_url(),
-                    key,
-                }));
-            }
-            None => {
-                if crate::acp::catalog::is_chat_agent(backend.as_str(), state, repo) {
-                    return Err(missing(format!(
-                        r#""{backend}" is a Chat-only ACP agent, not an eval backend."#
-                    )));
-                }
-                return Err(missing(format!(
-                    "No provider named {backend} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {backend}`."
-                )));
-            }
-        },
+    use artifactize_harness::backend::Selection;
+    let direct = match backend.selection()? {
+        Selection::ClaudeAgent => return Ok(Route::ClaudeAgent),
+        Selection::Http(direct) => direct,
     };
-    if provider == Provider::ClaudeAgent {
-        return Ok(Route::ClaudeAgent);
-    }
-    let key = match providers::key_variable(provider) {
-        Some(variable) => Some(providers::key(provider, state, repo)?.ok_or_else(|| {
-            missing(format!(
-                "{variable} or a saved {provider} key is required {purpose}."
-            ))
-        })?),
-        None => None,
-    };
-    Ok(Route::Http(HttpRoute {
-        api: provider.into(),
-        base: base_url(provider)?,
-        key,
-    }))
+    let location = crate::auth::credential_location(state, repo, Tokens::Providers);
+    HttpRoute::resolve(&direct, location.as_ref().map_err(String::as_str), purpose)?
+        .map(Box::new)
+        .map(Route::Http)
+        .ok_or_else(|| Failure::new(Code::Authentication, backend.not_registered()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Attempt {
-    #[serde(default)]
-    pub turn: usize,
-    #[serde(default)]
-    pub attempt: usize,
-    #[serde(default)]
-    pub usage: usage::Usage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<Code>,
-}
-
-/// A classified provider failure, with the wait the provider asked for, if any.
-struct Classified {
-    code: Code,
-    message: String,
-    retry_after: Option<Duration>,
-    output_failed: bool,
-}
-
-impl From<Classified> for Failure {
-    fn from(classified: Classified) -> Self {
-        Self {
-            output_failed: classified.output_failed,
-            ..Self::new(classified.code, classified.message)
-        }
-    }
-}
-
-impl From<Failure> for Classified {
-    fn from(failure: Failure) -> Self {
-        Self {
-            code: failure.code,
-            message: failure.message,
-            retry_after: None,
-            output_failed: failure.output_failed,
-        }
-    }
-}
-
-// Only counters cross this boundary; prompts, reasoning and raw responses stay transient.
-#[derive(Default)]
-struct ReportedUsage(Mutex<std::collections::BTreeMap<String, u64>>);
-
-impl Witness for ReportedUsage {
-    fn observe(&self, observation: Observation) {
-        if let Action::Adapter { observation } = observation.action
-            && let AdapterEvent::Usage { usage } = observation.event
-        {
-            let mut counters = self.0.lock().unwrap();
-            for (name, value) in [
-                ("inputTokens", usage.input_tokens),
-                ("outputTokens", usage.output_tokens),
-                ("totalTokens", usage.total_tokens),
-                ("cacheReadTokens", usage.cached_input_tokens),
-                ("reasoningTokens", usage.reasoning_tokens),
-            ] {
-                insert_counter(&mut counters, name, value);
-            }
-        }
-    }
-}
-
-fn insert_counter(
-    counters: &mut std::collections::BTreeMap<String, u64>,
-    name: &str,
-    value: Option<u64>,
-) {
-    if let Some(value) = value.filter(|value| *value <= crate::types::MAX_SAFE_JSON_INTEGER) {
-        counters.insert(name.into(), value);
-    }
-}
+pub struct Client(pub(crate) http::Client);
 
 impl Client {
-    /// `state` holds saved keys, custom providers and Codex credentials; `repo` keeps them
-    /// outside the reviewed repository.
+    #[doc(hidden)]
+    pub fn from_openai(
+        model: Box<rig_core::Model<rig_core::providers::openai::responses_api::wire::Responses>>,
+        key: String,
+    ) -> Self {
+        Self(http::Client::from_openai(model, key))
+    }
+
     pub fn new(
         backend: &Backend,
-        model: &crate::config::ModelId,
+        model: &ModelId,
         state: &Path,
         repo: &Path,
     ) -> Result<Self, Failure> {
         match route(backend, Some(state), Some(repo), "for this Agent backend")? {
-            Route::Http(route) => Self::at(route, model, state, repo),
+            Route::Http(route) => Self::at(*route, model, state, repo),
             Route::ClaudeAgent => Err(Failure::new(
                 Code::AgentError,
                 "Unsupported client backend: claude-agent runs reviews through Claude Code.",
@@ -248,496 +94,62 @@ impl Client {
         }
     }
 
-    /// The client of a resolved `route`. Claude Code runs its own conversation, so its
-    /// reviews never reach this ([`claude_agent`]).
     pub(crate) fn at(
-        HttpRoute { api, base, key }: HttpRoute,
-        model: &crate::config::ModelId,
+        route: HttpRoute,
+        model: &ModelId,
         state: &Path,
         repo: &Path,
     ) -> Result<Self, Failure> {
-        if api == Api::Codex {
-            return Ok(Self::Codex(codex::Codex::new(model, base, state, repo)?));
-        }
-        let base = adapter_base(&base);
-        // An endpoint without a key sends an empty one, which keyless servers ignore.
-        let key = key.map(|key| key.expose().to_owned()).unwrap_or_default();
-        let http = delivery::Tap::new(http_client()?);
-        let openai = || {
-            openai::OpenAIConfig::new(key.clone())
-                .with_base_url(base)
-                .connect(http.clone())
-        };
-        Ok(match api {
-            Api::OpenaiResponses => {
-                Self::Openai(Box::new(openai().responses(model.as_str())), key.clone())
-            }
-            Api::OpenaiChat => Self::Chat(Box::new(openai().chat(model.as_str())), key.clone()),
-            Api::Anthropic => Self::Anthropic(
-                Box::new(
-                    anthropic::AnthropicConfig::new(key.clone())
-                        .with_base_url(base)
-                        .connect(http)
-                        .completion(model.as_str()),
-                ),
-                key,
-            ),
-            Api::Gemini => Self::Gemini(
-                Box::new(
-                    gemini::GeminiConfig::new(key.clone())
-                        .with_base_url(base)
-                        .connect(http)
-                        .completion(model.as_str()),
-                ),
-                key,
-            ),
-            Api::Codex | Api::ClaudeAgent => unreachable!("handled above"),
-        })
+        let location =
+            if route.api() == http::Api::Codex && crate::auth::codex::auth_file().is_none() {
+                codex_location(Some(state), Some(repo))
+            } else {
+                crate::auth::credential_location(Some(state), Some(repo), Tokens::Codex)
+            };
+        Ok(Self(http::Client::at(route, model, location)?))
     }
 
-    /// The API this client's requests use.
     pub fn api(&self) -> Api {
-        match self {
-            Self::Openai(..) => Api::OpenaiResponses,
-            Self::Chat(..) => Api::OpenaiChat,
-            Self::Anthropic(..) => Api::Anthropic,
-            Self::Gemini(..) => Api::Gemini,
-            Self::Codex(_) => Api::Codex,
-        }
+        self.0.api().into()
     }
 
-    /// The provider parameters of every request of one review. The Responses backends key
-    /// their prompt cache on the review's `session` id; Anthropic, Gemini and Chat
-    /// Completions cache by prefix alone.
     pub fn parameters(
         api: Api,
         reasoning: Option<&str>,
         session: &crate::types::SessionId,
     ) -> Result<Value, String> {
-        if let Some(reasoning) = reasoning {
-            api.validate_reasoning(reasoning)?;
-        }
-        Ok(Self::chat_parameters(api, reasoning, session))
+        artifactize_harness::api::parameters(api, reasoning, session.as_str())
     }
 
-    // Chat checks the provider's advertised per-model levels before saving a selection.
-    pub(crate) fn chat_parameters(
-        api: Api,
-        reasoning: Option<&str>,
-        session: &crate::types::SessionId,
-    ) -> Value {
-        match api {
-            Api::OpenaiChat => reasoning.map_or(
-                json!({}),
-                |effort| json!({"reasoning_effort":effort, "parallel_tool_calls":false}),
-            ),
-            Api::Gemini => reasoning.map_or(
-                json!({}),
-                |effort| json!({"generationConfig":{"thinkingConfig":{"thinkingLevel":effort}}}),
-            ),
-            Api::OpenaiResponses => {
-                let mut value = json!({
-                    "store":false,
-                    "parallel_tool_calls":false,
-                    "include":["reasoning.encrypted_content"],
-                    "prompt_cache_key":session,
-                });
-                if let Some(reasoning) = reasoning {
-                    value["reasoning"] = json!({"effort":reasoning});
-                }
-                value
-            }
-            Api::Anthropic => reasoning.map_or(
-                json!({}),
-                |effort| json!({"thinking":{"type":"adaptive"}, "output_config":{"effort":effort}}),
-            ),
-            // Claude Code's own options: adaptive thinking with its summaries shown, and the
-            // declared effort.
-            Api::ClaudeAgent => {
-                let mut value = json!({"thinking":"adaptive", "thinkingDisplay":"summarized"});
-                if let Some(effort) = reasoning {
-                    value["effort"] = json!(effort);
-                }
-                value
-            }
-            // rig's Codex contract states store:false and encrypted reasoning itself. The
-            // `session-id` header repeats the cache key (see `codex::envelope`).
-            Api::Codex => {
-                let mut value = json!({"prompt_cache_key":session});
-                if let Some(effort) = reasoning {
-                    value["reasoning"] = json!({"effort":effort, "summary":"auto"});
-                }
-                value
-            }
-        }
-    }
-
-    /// Structured output constrains the final answer only; tool calls keep their contract.
-    /// Merge Anthropic's format with the reasoning effort already in output_config, and
-    /// Gemini's with the thinking level already in generationConfig.
     pub fn output_format(api: Api, parameters: &mut Value, schema: Value) {
-        fn section<'a>(parameters: &'a mut Value, name: &str) -> &'a mut Map<String, Value> {
-            parameters
-                .as_object_mut()
-                .expect("parameters object")
-                .entry(name)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .expect("parameter section object")
-        }
-        match api {
-            Api::OpenaiResponses | Api::Codex => {
-                parameters["text"] = json!({"format":{
-                    "type":"json_schema", "name":"artifactize_verdict", "strict":true,
-                    "schema":schema,
-                }});
-            }
-            Api::OpenaiChat => {
-                parameters["response_format"] = json!({"type":"json_schema", "json_schema":{
-                    "name":"artifactize_verdict", "strict":true, "schema":schema,
-                }});
-            }
-            Api::ClaudeAgent => {
-                parameters["jsonSchema"] = schema;
-            }
-            Api::Anthropic => {
-                section(parameters, "output_config").insert(
-                    "format".into(),
-                    json!({"type":"json_schema", "schema":schema}),
-                );
-            }
-            Api::Gemini => {
-                let config = section(parameters, "generationConfig");
-                config.insert("responseMimeType".into(), json!("application/json"));
-                config.insert("responseJsonSchema".into(), schema);
-            }
-        }
+        artifactize_harness::api::output_format(api, parameters, schema);
     }
 
-    async fn stream(
+    pub async fn turn(
         &self,
-        mut request: CompletionRequest,
-        observed: AdapterContext,
-    ) -> Result<CompletionStream, Classified> {
-        match self {
-            Self::Openai(model, _) => model.stream_observed(request, observed),
-            Self::Chat(model, _) => model.stream_observed(request, observed),
-            Self::Gemini(model, _) => model.stream_observed(request, observed),
-            Self::Anthropic(model, _) => {
-                request.max_tokens = Some(ANTHROPIC_OUTPUT_TOKENS);
-                model.stream_observed(request, observed)
-            }
-            // Each turn reads the credentials afresh, refreshing them when due.
-            Self::Codex(client) => {
-                let model = client.model().await.map_err(|error| Classified {
-                    code: if error.transient {
-                        Code::Transient
-                    } else {
-                        Code::Authentication
-                    },
-                    message: error.message,
-                    retry_after: None,
-                    output_failed: false,
-                })?;
-                model.stream_observed(request, observed)
-            }
-        }
-        .map_err(|error| self.classify(&error, time::OffsetDateTime::now_utc()))
+        request: &CompletionRequest,
+        turn: Turn<'_>,
+        attempts: &mut Vec<Attempt>,
+    ) -> Result<CompletionResponse, Failure> {
+        self.turn_observed(request, turn, attempts, &mut |_| {})
+            .await
     }
 
-    /// The credentials this client sent: its key, or the Codex access tokens of its turns.
-    fn sent(&self) -> Vec<String> {
-        match self {
-            Self::Openai(_, key)
-            | Self::Chat(_, key)
-            | Self::Anthropic(_, key)
-            | Self::Gemini(_, key) => Some(key.clone())
-                .filter(|key| !key.is_empty())
-                .into_iter()
-                .collect(),
-            Self::Codex(client) => client.sent(),
-        }
+    pub async fn turn_observed(
+        &self,
+        request: &CompletionRequest,
+        turn: Turn<'_>,
+        attempts: &mut Vec<Attempt>,
+        observe: &mut impl FnMut(crate::agent::session::Delivery),
+    ) -> Result<CompletionResponse, Failure> {
+        let mut transported = Vec::new();
+        let result = self
+            .0
+            .turn_observed(request, turn, &mut transported, &mut |event| {
+                observe(event.into())
+            })
+            .await;
+        attempts.extend(transported.into_iter().map(Attempt::from));
+        Ok(result?)
     }
-
-    /// The error code of a provider failure, from its status, codes and message. Its message
-    /// is the shared rule's: text holding part of a credential this client sent is withheld
-    /// before it reaches output, delivery events, attempts or saved sessions.
-    fn classify(&self, error: &ProviderError, now: time::OffsetDateTime) -> Classified {
-        let response = error.provider_response();
-        let body = response.and_then(|response| Body::parse(response.body.as_bytes()));
-        let body = body.as_ref();
-        // Relays may already have a machine code and status independently of the reply.
-        let (status, code) = match error {
-            ProviderError::Relayed(report) => (report.http_status, report.code.as_deref()),
-            _ => (
-                response.and_then(|response| response.status.map(|status| status.as_u16())),
-                response
-                    .and_then(|response| response.code.as_deref())
-                    .or_else(|| body.and_then(Body::provider_code)),
-            ),
-        };
-        let http = status.and_then(|status| reqwest::StatusCode::from_u16(status).ok());
-        let fallback = || diagnostic_from(body, error);
-        let text = match self {
-            Self::Codex(_) => {
-                let unix = u64::try_from(now.unix_timestamp())
-                    .ok()
-                    .map(crate::auth::codex::Timestamp::from_seconds);
-                codex::diagnostic_text(http, body, fallback, unix)
-            }
-            _ => fallback(),
-        };
-        let sent = self.sent();
-        let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
-        let message = crate::secret::server_text(&text, &sent, MAX_DIAGNOSTIC_CHARS);
-        // Classified by the whole text (codes and words), never shown.
-        let text = format!("{} {text}", code.unwrap_or_default()).to_lowercase();
-        let any = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
-        let code = if matches!(self, Self::Codex(_))
-            && body.is_some_and(|body| body.usage_limit(http))
-            || any(&["quota", "billing", "credit balance", "usage limit"])
-        {
-            Code::Quota
-        } else if matches!(status, Some(401 | 403))
-            || any(&[
-                "authentication",
-                "unauthorized",
-                "permission",
-                "invalid_api_key",
-                "api key",
-            ])
-        {
-            Code::Authentication
-        } else if status == Some(429) || any(&["rate_limit", "rate limit"]) {
-            Code::RateLimit
-        } else if error.is_retryable()
-            || matches!(self, Self::Openai(..) | Self::Codex(_))
-                && body.and_then(|body| body.codex_fields().code()) == Some("server_is_overloaded")
-            // A server-side failure can clear without changing the request.
-            || http.is_some_and(|status| status.is_server_error())
-            || (status.is_none()
-                && matches!(
-                    code,
-                    // Codex reports overloads inside a successful HTTP stream, without
-                    // an HTTP error status; it is the same retryable provider failure.
-                    Some(
-                        "overloaded_error" | "server_is_overloaded" | "server_error" | "api_error"
-                    )
-                ))
-        {
-            Code::Transient
-        } else {
-            Code::ProviderError
-        };
-        Classified {
-            code,
-            message,
-            retry_after: retry_after(error, now),
-            output_failed: false,
-        }
-    }
-}
-
-mod turn;
-pub use turn::Turn;
-
-/// `retry-after-ms` is read as a count of seconds first, so a thousandth of it is the wait.
-const MILLIS_PER_SECOND: u32 = 1000;
-
-/// The wait a provider asked for: `retry-after-ms`, or `Retry-After` in seconds or as an
-/// HTTP date.
-fn retry_after(error: &ProviderError, now: time::OffsetDateTime) -> Option<Duration> {
-    wait_header(error.provider_response_headers()?, now)
-}
-
-fn wait_header(
-    headers: &rig_core::http_client::HeaderMap,
-    now: time::OffsetDateTime,
-) -> Option<Duration> {
-    let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
-    let seconds = |value: &str| {
-        value
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .and_then(|value| Duration::try_from_secs_f64(value).ok())
-    };
-    if let Some(wait) = header("retry-after-ms").and_then(seconds) {
-        return Some(wait / MILLIS_PER_SECOND);
-    }
-    let value = header("retry-after")?;
-    seconds(value).or_else(|| {
-        let at = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
-            .ok()?;
-        Some(Duration::try_from(at - now).unwrap_or_default())
-    })
-}
-
-/// A provider error as text, cleaned for a terminal but not clipped: callers decide what of
-/// it may be shown ([`crate::secret::server_text`]) before cutting it.
-fn diagnostic_text(error: &ProviderError) -> String {
-    let body = error
-        .provider_response_body()
-        .and_then(|body| Body::parse(body.as_bytes()));
-    diagnostic_from(body.as_ref(), error)
-}
-
-/// A provider's error for a request that carried `secrets` (an API key): the shared rule for
-/// server text, so an echoed key is withheld rather than shown.
-fn diagnostic_hiding(error: &ProviderError, secrets: &[&str]) -> String {
-    crate::secret::server_text(&diagnostic_text(error), secrets, MAX_DIAGNOSTIC_CHARS)
-}
-
-fn diagnostic_from(body: Option<&Body>, error: &ProviderError) -> String {
-    match body.and_then(Body::provider_message) {
-        Some(message) => clean_text(message),
-        None => clean_text(&error.to_string()),
-    }
-}
-
-/// The environment variable that points a built-in provider at a loopback test endpoint;
-/// `None` for Claude Code, which reaches its service itself.
-pub fn base_url_variable(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::Openai => Some("ARTIFACTIZE_OPENAI_BASE_URL"),
-        Provider::Anthropic => Some("ARTIFACTIZE_ANTHROPIC_BASE_URL"),
-        Provider::Gemini => Some("ARTIFACTIZE_GEMINI_BASE_URL"),
-        Provider::Codex => Some("ARTIFACTIZE_CODEX_BASE_URL"),
-        Provider::ClaudeAgent => None,
-    }
-}
-
-/// Every test endpoint variable: the backends' API roots and the Codex sign-in root.
-const TEST_ENDPOINTS: [&str; 5] = [
-    "ARTIFACTIZE_OPENAI_BASE_URL",
-    "ARTIFACTIZE_ANTHROPIC_BASE_URL",
-    "ARTIFACTIZE_GEMINI_BASE_URL",
-    "ARTIFACTIZE_CODEX_BASE_URL",
-    crate::auth::codex::AUTH_URL_VARIABLE,
-];
-
-/// A test endpoint: an http(s) URL on localhost, 127.0.0.0/8 or [::1], without
-/// credentials, a query or a fragment. A test endpoint never leaves the machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestEndpoint(url::Url);
-
-impl TestEndpoint {
-    pub(crate) fn into_url(self) -> url::Url {
-        self.0
-    }
-    /// The endpoint as an API root, the text an SDK or a request path starts from: its URL
-    /// without a trailing slash.
-    pub fn root(&self) -> &str {
-        self.0.as_str().trim_end_matches('/')
-    }
-}
-
-impl std::str::FromStr for TestEndpoint {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        loopback_url(value)
-    }
-}
-
-impl std::fmt::Display for TestEndpoint {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.root())
-    }
-}
-
-impl Serialize for TestEndpoint {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.root())
-    }
-}
-
-/// The loopback test endpoint that replaces the provider's API root, if one is set.
-pub fn test_endpoint(provider: Provider) -> Result<Option<TestEndpoint>, String> {
-    base_url_variable(provider).map_or(Ok(None), variable_endpoint)
-}
-
-/// The loopback test endpoint in `variable`, if set. An empty value is unset; any other
-/// value must be a loopback URL.
-pub fn variable_endpoint(variable: &str) -> Result<Option<TestEndpoint>, String> {
-    variable_endpoint_in(variable, crate::platform::environment::var)
-}
-
-/// [`variable_endpoint`] read from `var` instead of this process's environment.
-pub fn variable_endpoint_in(
-    variable: &str,
-    var: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<Option<TestEndpoint>, String> {
-    let Some(value) = var(variable).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    value
-        .to_str()
-        .ok_or_else(|| "it is not UTF-8".to_owned())
-        .and_then(loopback_url)
-        .map(Some)
-        .map_err(|error| format!("{variable}: {error}."))
-}
-
-/// The first test endpoint variable that is set, valid or not.
-pub fn active_test_endpoint() -> Option<&'static str> {
-    TEST_ENDPOINTS.into_iter().find(|variable| {
-        crate::platform::environment::var(variable).is_some_and(|value| !value.is_empty())
-    })
-}
-
-/// `value` as a [`TestEndpoint`], or why it is not one.
-fn loopback_url(value: &str) -> Result<TestEndpoint, String> {
-    let url = url::Url::parse(value).map_err(|_| "it is not a URL".to_owned())?;
-    let loopback = match url.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
-        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
-        None => false,
-    };
-    if !matches!(url.scheme(), "http" | "https") || !loopback {
-        return Err("a test endpoint must be http(s) on localhost, 127.0.0.0/8 or [::1]".into());
-    }
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("a test endpoint has no credentials, query or fragment".into());
-    }
-    Ok(TestEndpoint(url))
-}
-
-/// The provider's API root: its loopback test endpoint, else the provider's. Claude Code
-/// has none: it reaches its service itself.
-fn base_url(provider: Provider) -> Result<url::Url, String> {
-    if let Some(endpoint) = test_endpoint(provider)? {
-        return Ok(endpoint.0);
-    }
-    let base = match provider {
-        Provider::Openai => "https://api.openai.com/v1",
-        Provider::Anthropic => "https://api.anthropic.com",
-        Provider::Gemini => gemini::BASE_URL,
-        Provider::Codex => codex::BASE_URL,
-        Provider::ClaudeAgent => unreachable!("no HTTP route"),
-    };
-    Ok(url::Url::parse(base).expect("built-in provider base URL"))
-}
-
-/// Rig model listing appends a path starting with `/` to this textual root.
-fn adapter_base(base: &url::Url) -> &str {
-    base.as_str().trim_end_matches('/')
-}
-
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())
-}
-
-/// `message` cleaned for a terminal (escape sequences and control characters), unclipped.
-fn clean_text(message: &str) -> String {
-    String::from_utf8(crate::runtime::clean_output(message.as_bytes()))
-        .expect("clean output is UTF-8")
 }

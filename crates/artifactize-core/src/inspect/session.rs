@@ -106,17 +106,18 @@ pub async fn locate(state: &Path, selector: &Selector) -> Result<Located, String
         }
         Selector::Id(id) => match store::read_request_id(state, id).await {
             Ok(view) => view,
-            Err(_) => store::read_request_by_session(
-                state,
-                crate::types::SessionId::from_bare_request(id),
-            )
-            .await?
-            .ok_or_else(|| {
-                format!(
-                    "No Agent request or session {id} in this state ({}).",
-                    crate::platform::path_text(state)
-                )
-            })?,
+            Err(_) => {
+                let not_found = || {
+                    format!(
+                        "No Agent request or session {id} in this state ({}).",
+                        crate::platform::path_text(state)
+                    )
+                };
+                let session_id = id.as_str().parse().map_err(|_| not_found())?;
+                store::read_request_by_session(state, session_id)
+                    .await?
+                    .ok_or_else(not_found)?
+            }
         },
     };
     let mut reused_by = None;
@@ -148,6 +149,32 @@ pub async fn locate(state: &Path, selector: &Selector) -> Result<Located, String
     })
 }
 
+/// A single inspection result; text and JSON differ only in how they present it.
+pub struct Inspection {
+    pub located: Located,
+    pub body: Body,
+}
+
+pub enum Body {
+    Summary(Box<Summary>),
+    Events(Box<Conversation>),
+}
+
+pub async fn inspect(
+    state: &Path,
+    selector: &Selector,
+    summary: bool,
+) -> Result<Inspection, String> {
+    let located = locate(state, selector).await?;
+    let conversation = located.load()?;
+    let body = if summary {
+        Body::Summary(Box::new(Summary::new(&conversation)))
+    } else {
+        Body::Events(Box::new(conversation))
+    };
+    Ok(Inspection { located, body })
+}
+
 /// The wire shapes of `session show --json`, with the original event bodies untouched.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -168,22 +195,39 @@ pub enum Shown {
     },
 }
 
+impl Inspection {
+    pub fn into_json(self) -> Shown {
+        let reference = self.located.reference.as_ref().map(ToString::to_string);
+        match self.body {
+            Body::Summary(summary) => Shown::Summary {
+                reference,
+                session_id: self.located.id,
+                request_id: self.located.request.request.id.clone(),
+                summary: *summary,
+            },
+            Body::Events(conversation) => Shown::Events {
+                reference,
+                file: conversation.path.clone(),
+                events: conversation.into_original(),
+            },
+        }
+    }
+}
+
 /// Project the same saved events or summary that `session show --json` prints.
 pub async fn show(state: &Path, selector: &Selector, summary: bool) -> Result<Shown, String> {
+    Ok(inspect(state, selector, summary).await?.into_json())
+}
+
+/// Resolve the reference and continue its conversation as one library operation.
+pub async fn send_to(
+    state: &Path,
+    repo: Option<&Path>,
+    selector: &Selector,
+    message: &str,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<(Located, Sent, crate::agent::FollowUp), String> {
     let located = locate(state, selector).await?;
-    let conversation = located.load()?;
-    if summary {
-        Ok(Shown::Summary {
-            reference: located.reference.as_ref().map(ToString::to_string),
-            session_id: located.id,
-            request_id: located.request.request.id.clone(),
-            summary: Summary::new(&conversation),
-        })
-    } else {
-        Ok(Shown::Events {
-            reference: located.reference.as_ref().map(ToString::to_string),
-            file: conversation.path.clone(),
-            events: conversation.into_original(),
-        })
-    }
+    let (sent, answer) = send(state, repo, &located, message, cancellation).await?;
+    Ok((located, sent, answer))
 }

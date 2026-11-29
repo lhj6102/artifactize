@@ -20,6 +20,7 @@ mod ids;
 mod launch;
 mod release;
 mod request;
+mod runtimes;
 mod settings;
 mod status;
 mod tools;
@@ -183,8 +184,7 @@ pub fn export(path: &Path) -> Result<(), String> {
 /// The shared state behind every command, one per app.
 pub struct App {
     pub launch: Launch,
-    chat: artifactize_core::chat::Chat,
-    chat_stream: watch::ChatStream,
+    chat: chat::Chat,
     chat_worktrees: watch::ChatWorktrees,
     browse: browse::Browse,
     human: human::Reviews,
@@ -201,8 +201,7 @@ impl App {
     pub fn new(launch: Launch) -> Self {
         Self {
             browse: browse::Browse::new(launch.repo.clone()),
-            chat: artifactize_core::chat::Chat::discover(launch.state.clone()),
-            chat_stream: watch::ChatStream::default(),
+            chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
             chat_worktrees: watch::ChatWorktrees::default(),
             launch,
             human: human::Reviews::default(),
@@ -229,11 +228,20 @@ impl App {
             },
             Err(error) => error,
         };
-        self.chat
-            .current_worktree(&place)
-            .await
-            .map_err(Failure::Read)?
-            .ok_or(listed_error)
+        let request = artifactize_chat_client::Request::Workspace {
+            branch: crate::chat::chat_place(branch),
+        };
+        // A checkout only Chat knows of: asked for once this app uses Chat.
+        if !self.chat.in_use() {
+            return Err(listed_error);
+        }
+        match self.chat.call(request).await {
+            Ok(artifactize_chat_client::Reply::Workspace(Some(workspace))) => Ok(workspace),
+            Ok(_) => Err(listed_error),
+            Err(error) => Err(Failure::Read(format!(
+                "Chat cannot be reached, so the checkouts only Chat knows are not shown: {error}"
+            ))),
+        }
     }
 
     /// Note the state origin a read found and return the state's generation. A replaced state
@@ -252,16 +260,16 @@ impl App {
     }
 
     /// A closing window cancels running Human tools, Current scans and a Codex sign-in in
-    /// progress, as quitting the terminal UI does; the returned future also waits for Chat
-    /// to record cancellation and release any active turn it owned.
+    /// progress, as quitting the terminal UI does, and stops following Chat; Chat's daemon
+    /// keeps its own sessions.
     pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.human.cancel_all();
-        let chat = self.chat.close();
+        self.chat.close();
         self.viewers.reset();
         let scans = self.currents.stop();
         let sign_ins = self.settings.close();
         async move {
-            tokio::join!(chat, scans, sign_ins);
+            tokio::join!(scans, sign_ins);
         }
     }
 }
@@ -284,6 +292,10 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
             specta.mount_events(app);
             app.state::<App>().viewers.forward(app.handle().clone());
             app.state::<App>().windows.attach(app.handle().clone());
+            let changed = app.handle().clone();
+            app.state::<App>().chat.on_change(move |session| {
+                let _ = tauri_specta::Event::emit(&watch::SessionChanged { session }, &changed);
+            });
             let command_state = state.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) =

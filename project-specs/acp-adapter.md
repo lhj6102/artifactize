@@ -1,0 +1,29 @@
+# Spec: ACP adapter
+
+The one layer that speaks the Agent Client Protocol to coding-agent CLIs, and the gate that
+decides whether such a CLI may run in a workspace.
+
+Packages: `acp` is `artifactize-acp`.
+
+## Boundary
+
+- **ACP-DEPENDS**: of the workspace's crates, `acp` depends only on `foundation` and `provider`.
+
+## Guarantees
+
+- **ACP-OWNS**: `acp` owns the ACP v1 wire, Workspace Trust, the catalog of agents with its probes, each agent CLI's own sign-in and model discovery, and the redaction of what crosses its edge.
+- **ACP-NO-DOMAIN**: `acp` knows no `.artf`, Run, Verify state, Chat store or desktop concept.
+- **ACP-TYPED-EDGE**: a caller receives typed conversation events. No raw ACP message and no unparsed JSON crosses the API, and protocol quirks stay inside.
+- **ACP-ORDER**: events reach the caller in the order the agent sent them, and a turn's end is reported after everything the agent sent before it.
+- **ACP-TRUST**: no agent process starts or is reused in a workspace before the user consented to that agent, that trust scope and that executable. An executable whose content changed asks again.
+- **ACP-PRESET-OUTSIDE**: a built-in agent preset never runs an executable that lies inside the workspace.
+- **ACP-NO-REPO-CONFIG**: an agent's command, arguments and environment never come from a file committed to the repository.
+- **ACP-PROBES-ISOLATED**: status, version and model probes run only in the isolation probe's directory, never in a workspace.
+- **ACP-WORKSPACE-SPAWN**: an agent spawned for a workspace works in that workspace's directory with its own native tools, and its `PATH` holds no relative entry.
+- **ACP-REDACTED**: no declared secret appears in an event, an error or stored output, and output is bounded.
+
+## Review invariants
+
+- **ACP-TRUST-IDENTITY**: the executable the user consented to is the executable that runs, for a fresh start and for a reused process: neither another operating-system user nor a change to the consented files can put different code in its place.
+- **ACP-CONFIG-SOURCES**: every source the host builds an agent's launch configuration (command, arguments, environment) from is outside the repository. What the agent itself reads once it runs in the workspace is the agent's own (ACP-WORKSPACE-SPAWN).
+- **ACP-SELF-REPORT**: nothing an agent reports about itself, such as a tool call's kind or locations, decides a permission or a security check.

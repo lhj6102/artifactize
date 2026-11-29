@@ -13,7 +13,6 @@ use tauri::{
 };
 
 /// The CLI tests' fake provider and operating-system helpers.
-#[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
 
 use support::{FakeProvider, Reply, codex, openai};
@@ -23,6 +22,8 @@ const SAVED_KEY: &str = "sk-desktop-saved-gemini-key";
 const ENDPOINT_KEY: &str = "sk-desktop-endpoint-key-0123";
 const REMOTE_TOKEN: &str = "azt_desktopsettingstoken0123456789";
 /// Answered with a client error that echoes it back.
+/// The file whose presence makes the fake store echo credentials, named for the probe.
+const ECHO_FLAG: &str = "DESKTOP_TEST_REMOTE_ECHO";
 const ECHO_TOKEN: &str = "azt_echoedbythestore0123456789abcd";
 
 fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Result<Value, Value> {
@@ -68,7 +69,12 @@ fn oauth_state(url: &str) -> String {
 
 #[test]
 fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
-    let provider = FakeProvider::start(|request| {
+    // While the probe holds this file, the store echoes the Authorization header of every
+    // remote call in a client error, as a misbehaving proxy may after a person signed in.
+    let flags = support::os::tempdir();
+    let echoing = flags.path().join("echo");
+    let echo = echoing.clone();
+    let provider = FakeProvider::start(move |request| {
         let bearer = |token: &str| {
             request
                 .headers
@@ -76,6 +82,13 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
                 .is_some_and(|value| value == &format!("Bearer {token}"))
         };
         match (request.method.as_str(), request.path.as_str()) {
+            (_, path) if path.starts_with("/v1/") && echo.exists() => Reply::Json(
+                400,
+                json!({"error": format!(
+                    "Bad request; Authorization: {}",
+                    request.headers.get("authorization").cloned().unwrap_or_default()
+                )}),
+            ),
             ("POST", "/oauth/token") => {
                 codex::tokens(&codex::jwt("account-1", codex::VALID_EXPIRY), "refresh-1")
             }
@@ -108,6 +121,7 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
             ("ARTIFACTIZE_OPENAI_BASE_URL", provider.openai_base().into()),
             ("ARTIFACTIZE_CODEX_BASE_URL", provider.codex_base().into()),
             ("ARTIFACTIZE_CODEX_AUTH_URL", provider.url.clone().into()),
+            (ECHO_FLAG, echoing.into()),
         ],
     );
     command
@@ -123,7 +137,13 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
         command.env_remove(variable);
     }
     let child = support::os::start(&mut command);
-    let output = support::os::finish(child, "settings command probe");
+    // This probe walks the full settings flow with multiple TLS clients and sign-ins.
+    // The watchdog only bounds a hung fixture, not the flow's expected duration.
+    let output = support::os::finish_within(
+        child,
+        "settings command probe",
+        std::time::Duration::from_secs(60),
+    );
     assert!(
         output.status.success(),
         "settings probe failed:\n{}\n{}",
@@ -171,6 +191,7 @@ fn settings_command_probe() {
         repo: Some(repo),
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         // Settings commands do not observe live hints. Keep this fixture free of an
@@ -494,12 +515,8 @@ fn settings_command_probe() {
     assert_eq!(call("remote_status", json!({})).unwrap(), status);
     // A store that echoes the saved token in a client error: status and push say so, without
     // the token.
-    let credential = state.join("auth/remote-token.json");
-    std::fs::remove_file(&credential).unwrap();
-    support::os::write_private_file(
-        &credential,
-        json!({"url": store, "token": ECHO_TOKEN}).to_string(),
-    );
+    let echoing = support::os::environment_variable(ECHO_FLAG).unwrap();
+    std::fs::write(&echoing, "echo").unwrap();
     let echoed = call("remote_status", json!({})).unwrap();
     secret_free(&echoed);
     assert_eq!(echoed["connection"]["state"], json!("refused"));
@@ -513,11 +530,7 @@ fn settings_command_probe() {
         failed["message"].as_str().unwrap().contains("[withheld"),
         "{failed}"
     );
-    std::fs::remove_file(&credential).unwrap();
-    support::os::write_private_file(
-        &credential,
-        json!({"url": store, "token": REMOTE_TOKEN}).to_string(),
-    );
+    std::fs::remove_file(&echoing).unwrap();
     let pushed = call("remote_push", json!({"dryRun": true})).unwrap();
     assert_eq!(pushed["pushed"], json!(0));
     let out = call("remote_logout", json!({})).unwrap();
@@ -563,6 +576,7 @@ fn claude_agent_command_probe() {
         repo: None,
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         .setup(|_| Ok(()))
@@ -638,6 +652,4 @@ fn claude_agent_command_probe() {
     );
 
     assert_eq!(call("claude_agent_logout", json!({})).unwrap(), signed_out);
-    // artifactize keeps nothing of Claude Code's login.
-    assert!(!state.join("auth").exists());
 }

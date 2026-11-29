@@ -96,6 +96,21 @@ impl Resolver {
             .cloned()
     }
 
+    pub(super) fn secrets(&self) -> artifactize_core::auth::ManagedSecrets {
+        let state = self
+            .launch
+            .repo
+            .as_ref()
+            .map(runs::Context::state)
+            .or(self.launch.state.as_deref());
+        let repo = self.launch.repo.as_ref().map(runs::Context::repo);
+        artifactize_core::auth::managed_secrets(state, repo)
+    }
+
+    pub(super) fn project_secrets(&self, repo: &Path) -> artifactize_core::auth::ManagedSecrets {
+        artifactize_core::auth::managed_secrets(self.launch.state.as_deref(), Some(repo))
+    }
+
     pub(super) async fn roots_changed(&self) {
         // An in-flight discovery can finish only into the old cell. A later call cannot
         // see its result, and this notification doesn't have to wait for the client.
@@ -126,10 +141,9 @@ async fn root(call: &RequestContext<RoleServer>) -> Result<Option<PathBuf>, Proj
         .map_err(ProjectError::Roots)?;
     listed
         .roots
-        .iter()
-        .find_map(|root| platform::file_uri_path(&root.uri))
-        .map(Some)
-        .ok_or(ProjectError::LocalRootMissing)
+        .first()
+        .map(|root| platform::file_uri_path(&root.uri).ok_or(ProjectError::LocalRootMissing))
+        .transpose()
 }
 
 /// A host without roots starts a plugin's server in the plugin's package, not the project.

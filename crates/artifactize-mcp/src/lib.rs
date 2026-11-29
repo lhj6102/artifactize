@@ -1,10 +1,13 @@
 //! MCP is a bounded transport over the same core operations as the CLI.
 mod resolver;
 mod response;
+mod tasks;
+mod wire;
 
 pub use resolver::Launch;
 
 use artifactize_core::{
+    auth::ManagedSecrets,
     runs,
     verify_tools::{self, Call, Error, Output},
 };
@@ -14,17 +17,22 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::*,
     service::{NotificationContext, RequestContext, ServerInitializeError},
+    transport::async_rw::AsyncRwTransport,
 };
+use serde_json::json;
+use tasks::Tasks;
 
 #[derive(Clone)]
 pub struct Server {
     resolver: Resolver,
+    tasks: Tasks,
 }
 
 impl Server {
     pub fn new(launch: Launch) -> Self {
         Self {
             resolver: Resolver::new(launch),
+            tasks: Tasks::default(),
         }
     }
 
@@ -32,32 +40,41 @@ impl Server {
         &self,
         call: Call,
         transport: RequestContext<RoleServer>,
-    ) -> Result<Output, Error> {
-        let context = self
+        arguments: &serde_json::Value,
+        secrets: &mut ManagedSecrets,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let bound = self
             .resolver
             .context(&transport, call.project.as_deref())
-            .await
-            .map_err(|error| Error::Operation(error.to_string()))?
-            .with_origin(runs::Origin::Mcp);
-        let token = transport.meta.get_progress_token();
-        let mut sequence = 0_u32;
-        call.execute(&context, transport.ct, |event| {
-            sequence += 1;
-            let notification = token.clone().map(|token| {
-                ProgressNotificationParam::new(token, f64::from(sequence))
-                    .with_message(serde_json::to_string(&event).expect("Run event serializes"))
-            });
-            let peer = transport.peer.clone();
-            async move {
-                if let Some(notification) = notification {
-                    peer.notify_progress(notification)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
-                Ok(())
+            .await;
+        let context = match bound {
+            Ok(context) => context.with_origin(runs::Origin::Mcp),
+            Err(error) => {
+                return encode::<Output>(Err(Error::Operation(error.to_string())), secrets)
+                    .map(Into::into);
             }
-        })
-        .await
+        };
+        secrets.merge(artifactize_core::auth::managed_secrets(
+            Some(context.state()),
+            Some(context.repo()),
+        ));
+        if secrets.scrub_json(&mut arguments.clone()) {
+            return refused(secrets);
+        }
+        let tasks_supported = transport
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        let result = call.execute(&context, transport.ct).await;
+        match result {
+            Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
+                self.tasks.create(context, observation.run).await,
+            )),
+            Ok(Output::Observation(observation)) => {
+                encode(Ok(json!({"run": observation.run})), secrets)
+                    .map(|result| response::with_run_link(result, &observation.run).into())
+            }
+            result => encode(result, secrets).map(Into::into),
+        }
     }
 }
 
@@ -79,9 +96,9 @@ fn tools() -> Vec<Tool> {
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tasks().build())
             .with_server_info(Implementation::new("artifactize", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Every tool takes an optional project, the absolute project folder; pass it when a call reports that the host names no project. Runs belong to artifactize, never the MCP connection. Retain the Run ID; use verify_watch with _meta.progressToken for bounded live notifications, or verify_wait rather than short polling. Notifications require client display/queue support, never inject conversation turns. Human sign-offs belong to people. Read tools page the exact CLI JSON as UTF-8 text; append entries.text until next_cursor is null.")
+            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show, optionally waiting a bounded number of seconds. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page the exact CLI JSON as UTF-8 text; append entries.text until next_cursor is null.")
     }
 
     async fn list_tools(
@@ -108,30 +125,74 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let call = Call::parse(
-            &request.name,
-            request.arguments.unwrap_or_default(),
-            time::OffsetDateTime::now_utc(),
-        );
-        let operation = match call {
-            Ok(call) => self.invoke(call, context).await,
-            Err(error) => Err(Error::Arguments(error)),
-        };
-        encode(operation)
+        let mut secrets = self.resolver.secrets();
+        let arguments = request.arguments.unwrap_or_default();
+        if let Some(project) = arguments
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .and_then(artifactize_core::platform::absolute_folder)
+        {
+            secrets.merge(self.resolver.project_secrets(&project));
+        }
+        let payload = serde_json::Value::Object(arguments.clone());
+        if secrets.scrub_json(&mut payload.clone()) || secrets.contains(&request.name) {
+            return refused(&secrets);
+        }
+        match Call::parse(&request.name, arguments, time::OffsetDateTime::now_utc()) {
+            Ok(call) => self.invoke(call, context, &payload, &mut secrets).await,
+            Err(error) => encode::<Output>(Err(Error::Arguments(error)), &secrets).map(Into::into),
+        }
     }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        self.tasks.get(&request.task_id).await
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel(&request.task_id).await
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.update(&request.task_id).await
+    }
+}
+
+fn refused(secrets: &ManagedSecrets) -> Result<CallToolResponse, ErrorData> {
+    encode::<Output>(
+        Err(Error::Operation(
+            "MCP arguments contained a protected credential.".into(),
+        )),
+        secrets,
+    )
+    .map(Into::into)
 }
 
 /// A failure to initialize the stdio server or join its service task.
 #[derive(Debug)]
 pub enum ServeError {
-    Initialize(Box<ServerInitializeError>),
+    Initialize {
+        source: Box<ServerInitializeError>,
+        diagnostic: String,
+    },
     Task(tokio::task::JoinError),
 }
 
 impl std::fmt::Display for ServeError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Initialize(error) => error.fmt(out),
+            Self::Initialize { diagnostic, .. } => out.write_str(diagnostic),
             Self::Task(error) => error.fmt(out),
         }
     }
@@ -140,7 +201,7 @@ impl std::fmt::Display for ServeError {
 impl std::error::Error for ServeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
-            Self::Initialize(error) => error.as_ref(),
+            Self::Initialize { source, .. } => source.as_ref(),
             Self::Task(error) => error,
         })
     }
@@ -158,13 +219,24 @@ pub async fn serve_io(
     reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
 ) -> Result<(), ServeError> {
-    match Server::new(launch).serve((reader, writer)).await {
+    let server = Server::new(launch);
+    let resolver = server.resolver.clone();
+    let transport = wire::Wire {
+        transport: AsyncRwTransport::new_server(reader, writer),
+        resolver: resolver.clone(),
+    };
+    match server.serve(transport).await {
         Ok(service) => {
             service.waiting().await.map_err(ServeError::Task)?;
             Ok(())
         }
         // A modern discovery probe can finish without opening an inline session.
         Err(ServerInitializeError::ConnectionClosed(_)) => Ok(()),
-        Err(error) => Err(ServeError::Initialize(Box::new(error))),
+        Err(error) => Err(ServeError::Initialize {
+            diagnostic: resolver
+                .secrets()
+                .diagnostic(&error.to_string(), response::ERROR_CHARS),
+            source: Box::new(error),
+        }),
     }
 }

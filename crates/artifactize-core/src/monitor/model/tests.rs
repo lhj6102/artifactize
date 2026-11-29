@@ -1,4 +1,4 @@
-use super::{Section, Target, detail};
+use super::{Section, Target, attempt_tokens, detail, duration};
 use crate::{store::RunView, test_request::request};
 use serde_json::json;
 
@@ -201,4 +201,36 @@ fn graph_keeps_its_shape_across_lights_but_not_across_artifacts_parts_or_edges()
         &[("lib", "app")],
         &["app"]
     )));
+}
+
+#[test]
+fn typed_durations_keep_the_display_units_and_clamp_clock_skew() {
+    for (elapsed, expected) in [
+        (time::Duration::seconds(-1), "0s"),
+        (time::Duration::ZERO, "0s"),
+        (time::Duration::milliseconds(59_999), "59s"),
+        (time::Duration::minutes(1), "1m 00s"),
+        (time::Duration::seconds(125), "2m 05s"),
+        (time::Duration::hours(1), "1h 00m"),
+        (time::Duration::minutes(61), "1h 01m"),
+        (time::Duration::days(1), "1d 0h"),
+        (time::Duration::hours(25), "1d 1h"),
+    ] {
+        assert_eq!(duration(elapsed), expected);
+    }
+}
+
+#[test]
+fn attempt_tokens_saturate_on_saved_counts() {
+    let attempt = |tokens: u64| -> crate::llm::Attempt {
+        serde_json::from_value(serde_json::json!({ "usage": { "totalTokens": tokens } }))
+            .expect("a saved attempt")
+    };
+    assert_eq!(attempt_tokens(&[]), None);
+    assert_eq!(attempt_tokens(&[attempt(0)]), None);
+    assert_eq!(attempt_tokens(&[attempt(14), attempt(8)]), Some(22));
+    assert_eq!(
+        attempt_tokens(&[attempt(u64::MAX), attempt(1)]),
+        Some(u64::MAX)
+    );
 }

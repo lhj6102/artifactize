@@ -103,7 +103,7 @@ export async function installChatProvider(owned: Owned, fixture: Fixture): Promi
         output = [{ type: "message", id: "msg_notes", role: "assistant", status: "completed", content: [{ type: "output_text", text: resumed ? CONTINUE_ANSWER : `${CHAT_ANSWER}\n\n${"More release notes.\n\n".repeat(60)}`, annotations: [] }] }];
       } else if (body.includes('"call_id":"read-notes"')) {
         number = 2;
-        output = [call("verify-notes", "verify_start", { scope: { kind: "artifact", artifactId: "docs" } })];
+        output = [call("verify-notes", "artifactize__verify", { scope: { kind: "artifact", artifactId: "docs" } })];
       } else if (body.includes(WORK_PROMPT)) {
         output = [call("read-notes", "read", { path: "release/notes.md" })];
       } else {

@@ -1,7 +1,9 @@
 # CLI and MCP Reference
 
+Use `artifactize` for Verify and Review. Use [`artifactize-chat`](#chat-cli) for Chat.
+
 Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--json` before or after the subcommand:
-- `monitor` and `review` are desktop launch shortcuts and reject `--json`.
+- `monitor` opens the desktop app by default; `monitor --json` prints its live catalog instead. `review` only opens the desktop app and rejects `--json`.
 - `mcp` uses `--repo` and `--state-dir`, and always speaks JSON-RPC on `stdout` with diagnostics on `stderr`.
 - Current-directory built-in tools (`artifactize tools <read|list|glob|grep|section|help|open>` and standalone `artifactize-tools`) always run in the current directory with their own text or JSON output and do not use `--repo`, `--state-dir`, or `--json`.
 
@@ -40,22 +42,22 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `cache list` | `--history` | Lists latest (or all) cached reuse-key records. | `0` |
 | `cache show KEY` | `--history` | Prints cached record JSON for 64-hex `KEY`. | `0` (`4` missing) |
 | `cache rm KEY` | — | Deletes local cache records for `KEY`. | `0` |
-| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent\|antigravity` | Saves/removes API keys (stdin) or signs in/out of Codex, Claude Code or Antigravity. | `0` |
-| `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Manages custom Agent providers in `$STATE/auth/providers.json`. | `0` |
+| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent` | Saves/removes API keys (stdin) or signs in/out of Codex or Claude Code. | `0` |
+| `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Manages custom providers that Agent evals and direct Chat models can use. | `0` |
 | `models PROVIDER` | built-in or custom provider name | Lists available model IDs and display names from the provider. | `0` |
 | `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | Configures and syncs with a team review store (`summary` shares top-level `executionPaths` and omits the full `execution` object including `execution.provenance.repoPath` and `execution.provenance.executionPaths`; `full` includes `execution`). | `0` (`1` not signed in on `status`) |
 | `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | Runs and administers the team review store. | `0` |
-| `doctor` | `--repo PATH` | Checks state directory, schema, limits, credentials, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
+| `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, credentials, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
 | `limits` | `--signoff-idle-grace SECONDS` | Shows or sets limits in `$STATE/limits.json` (shared by Runs using that state directory). | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | Removes scratch output folders of finished `GREEN`/`RED`/`ERROR`/`INCOMPLETE` Runs that have no unsettled requests (omitting `--older-than` prunes all eligible finished Runs regardless of age; `YELLOW` and open Runs are skipped) and trims Agent sessions. | `0` |
-| `monitor [PATH \| --repo PATH \| --all]` | mutually exclusive initial scope selector | Opens the desktop app in **Verify**, with all projects listed or `PATH`'s branch selected. | `0` |
+| `monitor [PATH \| --repo PATH \| --all]` | `--json` | Opens the desktop app in **Verify**. `PATH` or `--repo PATH` selects an initial branch or project folder; `--all` (the default) starts without a selection. With `--json`, prints a snapshot of the live catalog instead of opening the app: `branches` with their Runs, `selected` (or `null`), and `unreadable`. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | Opens **Review** on the newest waiting Human review or on `REQUEST_ID` directly, even outside the filter. | `0` |
 
-`run show` and `run_show` include `origin` for a Run whose source is recorded: `{"kind":"cli"}`, `{"kind":"mcp"}`, or `{"kind":"chat","sessionId":"...","title":"..."}`. See [Chat](../guides/interfaces.md#chat) for navigating between a Run and its conversation.
+`run show` and `run_show` report the source of a new Run in `origin`: `{"kind":"cli"}` or `{"kind":"mcp"}`. A Run submitted through the MCP plugin in Chat also has MCP origin.
 
 ## State, cache, and `limits.json` {#state-cache-and-limits}
 
-All local Runs, cache entries, saved Agent conversations, and Artifactize-saved credentials (`codex`, API keys, custom providers, and remote store tokens; Claude Code and Antigravity keep their own sign-ins) live in one state directory outside any repository: `--state-dir PATH`, else `$ARTIFACTIZE_STATE_HOME`, else `$XDG_STATE_HOME/artifactize`, else `%LOCALAPPDATA%\artifactize` on Windows or `~/.local/state/artifactize` on Linux and macOS (the Microsoft Store package keeps an isolated package-private state). Auth files under `$STATE/auth/` are refused if the state directory lies inside a Git worktree or Artifactize workspace.
+Verify state holds local Runs, cache entries, saved Agent review conversations, and team review store settings. It lives outside any repository: `--state-dir PATH`, else `$ARTIFACTIZE_STATE_HOME`, else `$XDG_STATE_HOME/artifactize`, else `%LOCALAPPDATA%\artifactize` on Windows or `~/.local/state/artifactize` on Linux and macOS (the Microsoft Store package keeps an isolated package-private state). Chat conversations and saved provider credentials are kept separately from Verify state. Claude Code keeps its own sign-in.
 
 Optional `$STATE/limits.json` configures bounds across all Runs sharing that state directory:
 
@@ -76,7 +78,14 @@ Optional `$STATE/limits.json` configures bounds across all Runs sharing that sta
 
 ## MCP stdio server (`artifactize mcp`) {#mcp-stdio-server}
 
-`artifactize mcp` exposes verification and non-interactive inspection tools over stdio. Each tool call resolves its target project from the first available source: (1) the call's optional `project` argument (an absolute project folder), (2) `--repo PATH` on the server command (use `--repo PATH` when registering a project-specific server manually in a host that does not launch in the project folder), (3) the host's first local MCP root, or (4) for a host without MCP roots support, the directory the server started in, unless that is the plugin folder that launched it. When the server has no project from `--repo`, host MCP roots, or an allowed startup directory (for example, Codex starts the installed plugin's server in the plugin folder without `--repo`), pass `project` on every call.
+`artifactize mcp` is the only MCP entry point for Verify, including from Chat. It provides verification, inspection, and plugin tools over stdio. Each call resolves its project in this order:
+
+1. The call’s optional `project` argument, an absolute project folder.
+2. The server’s `--repo PATH`. Use it when registering a project-specific server that starts outside the project.
+3. The host’s first MCP root, which must be a local folder.
+4. If the host supplies no roots, the directory the server started in, except when it starts inside the plugin folder.
+
+If the server cannot resolve a project, pass `project` on every call. For example, Codex starts the installed plugin's server in the plugin folder without `--repo`. A Run keeps the project it started with even if the host later changes its roots.
 
 ### Register the MCP server {#register-the-mcp-server}
 
@@ -89,16 +98,13 @@ codex mcp add artifactize -- artifactize mcp                                    
 
 ### Verification and inspection tools
 
-Every MCP tool accepts an optional `project` argument (absolute project path); inspection tools also accept an optional `cursor` for pagination:
+Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The remaining tools inspect project and review state or manage project plugins. Every tool accepts `project`; inspection tools, including `run_show`, also accept an optional `cursor` for pagination:
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `verify_start` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), optional `request_key`, `comment`, `jobs`, `speculate` | Submits a Run and returns its Run ID and initial state. |
-| `verify_status` | **`run`** | Returns saved Run state, counts, elapsed seconds, and `next_check`. |
-| `verify_wait` | **`run`**, optional `seconds` (0–40, default 30) | Waits for Run settlement or the timeout bound. |
-| `verify_watch` | **`run`** | Follows Run changes for up to 30s; sends `notifications/progress` (`update`, `eval_result`, `outcome`) when the host supplies `_meta.progressToken` in request metadata (use `verify_wait` when the host does not display progress). |
-| `verify_result` | **`run`**, optional `cursor` | Returns final verdict and paged `findings`, one per failing request, each summarizing its issues (`ready: false` while running). |
-| `verify_cancel` | **`run`** | Requests cancellation of an open Run. |
+| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), optional `request_key`, `comment`, `jobs`, `speculate` | Submits a Run and returns its Run ID immediately, in a result or a Task. |
+| `run_show` | **`run`**, optional `seconds` (0–40, default 0) | Reads saved Run JSON, including requests and evidence. A positive `seconds` waits for a change or settlement, up to that bound, before reading. |
+| `run_cancel` | **`run`** | Requests cancellation of an open Run. |
 | `status` | optional `scope` (Selection object, default `{"kind":"all"}`) | Predicts current states and `execute`/`reuse`/`wait`/`blocked` actions. |
 | `config_check` | none | Static validation of `.artifactize/` definitions. |
 | `config_expand` | optional `artifact` | What each Artifact's binding (or one Artifact's) expands to, with where it is bound, as `config expand --json` prints it. |
@@ -109,16 +115,49 @@ Every MCP tool accepts an optional `project` argument (absolute project path); i
 | `config_graph` | optional `scope` (Selection object), `impact` (boolean, default `false`) | Static graph of Artifacts, evals, cycles, and relations (`impact: true` includes downstream consumers). |
 | `request_logs` | **`id`**, optional `stream` (`"stdout"\|"stderr"\|"both"`), `tail`, `start`, `end`, `search` | Reads bounded runtime output lines for request `id`. |
 | `run_list` | optional `limit` (default 20), `offset` (default 0) | Lists saved Runs for this project, newest first. |
-| `run_show` | **`run`** | Full saved Run JSON, including the Run origin. |
 | `request_list` | optional `run` | Lists saved requests for this project (or for `run`). |
 | `request_show` | **`id`** | Full saved request JSON. |
 | `session_show` | **`reference`**, optional `summary` (boolean, default `false`) | Reads a saved Agent review conversation (or summary). |
 | `tools_check` | optional `eval`, or `artifact`, `audience` (`"agent"\|"human"`), `tool` | Static validation of declared review tools. |
-| `doctor` | none | Checks local state, credentials, remote store, desktop app, and latest release. |
+| `doctor` | none | Checks Verify readiness: local state, credentials, remote store, desktop app, and latest release. |
 | `models` | **`provider`** | Lists model IDs for a built-in or custom provider. |
 | `remote_status` | none | Checks remote review store configuration and reachability. |
 | `cache_show` | **`key`**, optional `history` (boolean, default `false`) | Reads cached record(s) for a 64-hex reuse key. |
 
-Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify_start`, `verify_wait`, `verify_result`, `request_show`, and `request_logs` across a verification loop.
+To verify a project, call `verify` with `{"scope":{"kind":"all"}}`. Keep the returned `run` ID: submission is not a verdict, and the Run continues if the host disconnects. Retrying with the same `request_key` and arguments in the same project returns the same Run; the same key with different arguments is refused. Read the Run with `run_show` (for example `{"run":"RUN_ID","seconds":30}` while machine work can still run). Use `request_show` for a saved request's result or `request_logs` for runtime output. Only `run_cancel` cancels the Run.
+
+Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`, with the Run ID in `_meta["dev.artifactize/run"]`. The Task becomes `completed` when the Run settles, whether the outcome is `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, or `ERROR`. The completed result carries `run` and `outcome` (explicit Run cancellation reports `CANCELLED`). `failed` means a JSON-RPC error; `cancelled` means the Task itself was cancelled. Cancelling the Task does not cancel the Run.
+
+MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed Task previews waiting sign-offs in `waiting_signoffs`. To see all of them, or to check without a Task, find the `DEFERRED` or `WAITING_HUMAN` requests with `run_show` or `request_list`.
+
+The server hides managed credentials in results, errors, and logs. Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
 MCP deliberately omits credential login/logout, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
+
+## Chat CLI
+
+`artifactize-chat` manages workspace conversations and ACP agents through `artifactize-chat-daemon`. Install both on the Chat host. For setup and examples, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). Options shared by all commands: `--host ssh://[user@]host[:port]` for remote Chat, `--state-dir PATH` for a separate local Chat state directory (not with `--host`), and `--json` for structured output and follow events as JSON lines.
+
+For `run` and `send`, you can select an ACP coding agent with `--agent AGENT` or a direct model with `--backend BACKEND --model MODEL [--effort EFFORT]`. Without a target, `run` uses the workspace's default if one is available, and `send` keeps the session's current target.
+
+| `artifactize-chat` command | Purpose |
+|---|---|
+| `ls [--worktree PATH] [--query TEXT]` | Lists sessions, optionally filtered by workspace or search. |
+| `run WORKSPACE MESSAGE [--detach]` | Creates a session and sends its first message. Prints the session ID and follows the turn unless detached. |
+| `attach SESSION` | Replays the conversation and follows new activity until you detach. |
+| `send SESSION MESSAGE` | Sends a message; use `attach` to follow its turn. |
+| `logs SESSION` | Reads the saved conversation without following. |
+| `projects` | Lists the discovered projects and worktrees. |
+| `move SESSION WORKSPACE` | Uses a different workspace for future turns, keeping the conversation. |
+| `remove SESSION` | Deletes an idle session and its conversation. |
+| `stop SESSION` | Stops its turn and cancels its pending permission requests. |
+| `permission SESSION REQUEST OPTION` | Answers a pending permission request with one of the offered option IDs. |
+| `chat-agent list` / `chat-agent probe AGENT [--refresh]` | Lists available agent definitions or checks an agent's availability and configuration. |
+| `chat-agent add AGENT COMMAND [--name NAME] [--arg ARG]... [--env NAME=VALUE]...` / `chat-agent remove AGENT` | Registers or removes a custom ACP launcher. |
+| `chat-agent registry` / `chat-agent install DESCRIPTOR` | Lists registry entries or installs the exact agent described by a reviewed JSON descriptor. |
+| `chat-agent trust list` / `chat-agent trust check AGENT WORKSPACE` | Lists Workspace Trust records or checks whether a launcher is trusted in that workspace. |
+| `chat-agent trust grant WORKSPACE REQUIREMENT` / `chat-agent trust revoke AGENT SCOPE` | Grants trust using the reviewed requirement JSON file or revokes trust using a scope JSON file. |
+| `login antigravity` / `logout antigravity` | Signs in to or out of Antigravity on the Chat host. |
+| `models AGENT` | Checks an ACP agent's available models and configuration options. |
+| `doctor` | Shows Chat's agent catalog and Workspace Trust records, without starting an agent. |
+| `plugins [--configure FILE]` | Lists configured Chat plugins or replaces the list from a JSON array. See [Connect Chat to Verify](../guides/interfaces.md#connect-chat-to-verify). |

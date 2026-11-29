@@ -26,6 +26,9 @@ pub struct Launch {
     pub reviewer: artifactize_core::types::ReviewerId,
     /// `review REQUEST_ID`: the request to open first.
     pub request: Option<artifactize_core::types::RequestId>,
+    /// Chat's own state directory when not the one beside `state`: a review tool session keeps
+    /// its Chat, its daemon and its plugin configuration apart from the person's.
+    pub chat_state: Option<PathBuf>,
 }
 
 /// The options as `artifactize monitor` and `artifactize review` take them, with their typed
@@ -47,6 +50,9 @@ struct Args {
     /// Reviewer name (defaults to the signed-in user).
     #[arg(long, global = true, value_name = "NAME")]
     reviewer: Option<artifactize_core::types::ReviewerId>,
+    /// Chat state directory, apart from the one beside the state directory.
+    #[arg(long, global = true, value_name = "PATH", hide = true)]
+    chat_state_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Subcommand)]
@@ -81,6 +87,7 @@ impl Launch {
             all: _,
             state_dir: state,
             reviewer,
+            chat_state_dir: chat_state,
         } = Args::try_parse_from(args).map_err(|error| error.to_string())?;
         let (mode, request) = match screen {
             None | Some(Screen::Monitor) => (Mode::Monitor, None),
@@ -99,6 +106,7 @@ impl Launch {
             repo: artifactize_core::monitor::initial(repo),
             reviewer,
             request,
+            chat_state,
         })
     }
 }
@@ -120,12 +128,14 @@ pub struct LaunchView {
 pub async fn launch(app: tauri::State<'_, App>) -> Result<LaunchView, Failure> {
     let launch = &app.launch;
     let graph_branch = match (launch.mode, launch.repo.as_deref()) {
-        (Mode::Graph, Some(path)) => app
-            .chat
-            .latest_for_unavailable_checkout(path)
-            .await
-            .map_err(Failure::Read)?
-            .map(|session| crate::browse::BranchKey::new(&session.branch())),
+        (Mode::Graph, Some(path)) => crate::chat::latest(
+            app.inner(),
+            artifactize_chat_client::Request::UnavailableCheckout {
+                workspace: path.to_owned(),
+            },
+        )
+        .await?
+        .map(|session| session.branch_key),
         _ => None,
     };
     Ok(LaunchView {
@@ -152,9 +162,31 @@ mod tests {
             repo: Some(repo.clone()),
             reviewer: "alice".parse().unwrap(),
             request: None,
+            chat_state: None,
         };
         assert_eq!(launch.settings_repo(), Some(repo.as_path()));
         std::fs::remove_dir(&repo).unwrap();
         assert_eq!(launch.settings_repo(), None);
+    }
+
+    #[test]
+    fn a_launch_keeps_chat_beside_its_state_unless_it_names_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let parse = |extra: &[&std::ffi::OsStr]| {
+            let mut args = vec![
+                OsString::from("artifactize-desktop"),
+                "--state-dir".into(),
+                state.clone().into(),
+                "--reviewer".into(),
+                "alice".into(),
+            ];
+            args.extend(extra.iter().map(|arg| arg.to_os_string()));
+            Launch::parse(args).unwrap()
+        };
+        assert_eq!(parse(&[]).chat_state, None);
+        let own = root.path().join("tool-chat");
+        let tool = parse(&["--chat-state-dir".as_ref(), own.as_os_str()]);
+        assert_eq!(tool.chat_state, Some(own));
     }
 }

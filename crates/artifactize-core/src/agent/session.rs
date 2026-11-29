@@ -26,16 +26,18 @@ pub mod live;
 mod outcome;
 mod pages;
 #[cfg(test)]
+#[path = "session/tests/pages.rs"]
 mod pages_tests;
 pub mod transcript;
 #[cfg(test)]
+#[path = "session/tests/transcript.rs"]
 mod transcript_tests;
 pub use events::{
-    AcpPermissionEvent, AcpPlanEvent, AcpToolCallEvent, AcpToolUpdateEvent, Answer, Budgets,
-    Delivery, DeliveryKind, DeliveryState, End, Event, HandoffEvent, Header, Kind, MessageEvent,
+    Answer, Budgets, Delivery, DeliveryKind, DeliveryState, End, Event, Header, Kind, MessageEvent,
     Send,
 };
 #[cfg(test)]
+#[path = "session/tests/recorder.rs"]
 mod recorder_tests;
 mod summary;
 
@@ -51,10 +53,6 @@ use std::{
 
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 
 use crate::{platform, store::Request};
 
@@ -212,27 +210,6 @@ impl Recorder {
         }
     }
 
-    /// A session saved below `state` for no Run.
-    #[cfg(test)]
-    pub(crate) fn test(state: &Path, id: &str) -> Self {
-        let id: crate::types::SessionId = id.parse().unwrap();
-        Self {
-            state: Recording::Pending(Box::new(Pending {
-                path: path(state, &id),
-                reference: SessionRef {
-                    producer: "tester@host".parse().unwrap(),
-                    state: "state".parse().unwrap(),
-                    run_id: "run".parse().unwrap(),
-                    request_id: "request".parse().unwrap(),
-                    session_id: id.clone(),
-                },
-                eval_id: None,
-                target: None,
-            })),
-            ..Self::off(&id)
-        }
-    }
-
     /// Append follow-up `send` to the saved conversation at `path` without a new review header.
     pub(crate) fn append(
         state: &Path,
@@ -247,84 +224,6 @@ impl Recorder {
             state: Recording::FollowUp { file, send },
             publisher: crate::changes::Publisher::new(state),
         })
-    }
-
-    /// A Chat uses the same event stream and append framing as a review follow-up. Its
-    /// independent directory is not eligible for review session GC.
-    pub(crate) fn chat(
-        state: &Path,
-        path: &Path,
-        id: &crate::types::SessionId,
-        send: usize,
-    ) -> Result<Self, String> {
-        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-        match platform::open_no_follow(std::fs::File::options().read(true).append(true), path) {
-            Ok(mut file) => {
-                let end = file
-                    .seek(SeekFrom::End(0))
-                    .map_err(|error| error.to_string())?;
-                if end > 0 {
-                    file.seek(SeekFrom::End(-1))
-                        .map_err(|error| error.to_string())?;
-                    let mut last = [0];
-                    file.read_exact(&mut last)
-                        .map_err(|error| error.to_string())?;
-                    if last != *b"\n" {
-                        file.seek(SeekFrom::Start(0))
-                            .map_err(|error| error.to_string())?;
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)
-                            .map_err(|error| error.to_string())?;
-                        let len = bytes
-                            .iter()
-                            .rposition(|&byte| byte == b'\n')
-                            .map_or(0, |at| at + 1);
-                        if Event::parse(&bytes[len..]).is_ok() {
-                            // Complete final JSONL event missing only its trailing newline:
-                            // preserve it cleanly rather than truncating a valid event away.
-                            file.write_all(b"\n")
-                                .and_then(|()| file.flush())
-                                .map_err(|error| error.to_string())?;
-                        } else {
-                            file.set_len(len as u64)
-                                .map_err(|error| error.to_string())?;
-                        }
-                    }
-                }
-                Ok(Self {
-                    id: id.clone(),
-                    state: Recording::FollowUp { file, send },
-                    publisher: crate::changes::Publisher::new(state),
-                })
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut file = create(path)?;
-                write_event(
-                    &mut file,
-                    None,
-                    Kind::Review(Box::new(Header {
-                        version: Some(VERSION),
-                        session_id: Some(id.clone()),
-                        ..Default::default()
-                    })),
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(Self {
-                    id: id.clone(),
-                    state: Recording::FollowUp { file, send },
-                    publisher: crate::changes::Publisher::new(state),
-                })
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    pub(crate) fn check_saved(&self) -> Result<(), String> {
-        if self.active() {
-            Ok(())
-        } else {
-            Err("Could not save the Chat transcript.".into())
-        }
     }
 
     pub fn id(&self) -> &crate::types::SessionId {
@@ -588,14 +487,6 @@ impl Conversation {
         self.original
     }
 
-    #[cfg(test)]
-    pub(crate) fn wire_events(&self) -> Vec<Value> {
-        self.original
-            .iter()
-            .map(|event| serde_json::from_str(event.get()).unwrap())
-            .collect()
-    }
-
     /// How many follow-ups were sent.
     pub fn sends(&self) -> usize {
         self.events
@@ -607,108 +498,25 @@ impl Conversation {
     /// Every message in order, the review's and its follow-ups', ready to send again. Tool
     /// calls anywhere in the history whose turn stopped before answering get an error result
     /// right after that assistant message, preserving any already-recorded `ToolOutcome` results
-    /// so switching from a stopped or interrupted turn to ACP and later back to Direct API never
-    /// drops saved tool outcomes or sends unanswered `ToolCall`s to Anthropic/OpenAI.
+    /// so an interrupted follow-up never drops saved tool outcomes or sends unanswered
+    /// `ToolCall`s to Anthropic/OpenAI.
     pub fn history(&self) -> Result<Vec<Message>, String> {
         enum HistoryEntry {
             Message(Message),
             ToolOutcome(Message),
         }
 
-        let mut raw = Vec::new();
-        let mut in_chat_turn = false;
-        let mut saw_assistant_text_in_turn = false;
-        let mut delivered_in_turn: std::collections::BTreeMap<
-            (usize, usize, crate::types::DeliveryBlock),
-            String,
-        > = std::collections::BTreeMap::new();
-        let flush_delivered = |raw: &mut Vec<HistoryEntry>,
-                               in_chat: bool,
-                               saw: &mut bool,
-                               delivered: &mut std::collections::BTreeMap<
-            (usize, usize, crate::types::DeliveryBlock),
-            String,
-        >| {
-            if in_chat && !*saw && !delivered.is_empty() {
-                let text = delivered
-                    .values()
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.trim().is_empty() {
-                    *saw = true;
-                    raw.push(HistoryEntry::Message(Message::assistant(text)));
-                }
-            }
-            delivered.clear();
-        };
-        for event in &self.events {
-            match &event.kind {
-                Kind::Send(_) => {
-                    flush_delivered(
-                        &mut raw,
-                        in_chat_turn,
-                        &mut saw_assistant_text_in_turn,
-                        &mut delivered_in_turn,
-                    );
-                    in_chat_turn = true;
-                    saw_assistant_text_in_turn = false;
-                }
-                Kind::Delivery(delivery)
-                    if in_chat_turn
-                        && delivery.kind == DeliveryKind::Text
-                        && !delivery.block.is_attempt() =>
-                {
-                    let slot = delivered_in_turn
-                        .entry((delivery.turn, delivery.attempt, delivery.block.clone()))
-                        .or_default();
-                    if delivery.state == DeliveryState::Delta {
-                        slot.push_str(&delivery.text);
-                    } else {
-                        slot.clone_from(&delivery.text);
-                    }
-                }
-                Kind::Message(event) => {
-                    let msg = event.message().clone();
-                    if let Message::Assistant { content, .. } = &msg
-                        && content.iter().any(|part| {
-                            matches!(part, AssistantContent::Text(text) if !text.text.trim().is_empty())
-                        })
-                    {
-                        saw_assistant_text_in_turn = true;
-                    }
-                    raw.push(HistoryEntry::Message(msg));
-                }
+        let raw: Vec<HistoryEntry> = self
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                Kind::Message(event) => Some(HistoryEntry::Message(event.message().clone())),
                 Kind::ToolOutcome(event) => {
-                    raw.push(HistoryEntry::ToolOutcome(event.message().clone()));
+                    Some(HistoryEntry::ToolOutcome(event.message().clone()))
                 }
-                Kind::Answer(Answer::Completed(text))
-                    if !saw_assistant_text_in_turn && !text.trim().is_empty() =>
-                {
-                    // Preserve a completed turn's final prose in Direct history even if earlier
-                    // assistant messages held only tool calls or ACP hit the per-turn display cap.
-                    saw_assistant_text_in_turn = true;
-                    delivered_in_turn.clear();
-                    raw.push(HistoryEntry::Message(Message::assistant(text.clone())));
-                }
-                Kind::Answer(Answer::Failed { .. } | Answer::Empty) => {
-                    flush_delivered(
-                        &mut raw,
-                        in_chat_turn,
-                        &mut saw_assistant_text_in_turn,
-                        &mut delivered_in_turn,
-                    );
-                }
-                _ => {}
-            }
-        }
-        flush_delivered(
-            &mut raw,
-            in_chat_turn,
-            &mut saw_assistant_text_in_turn,
-            &mut delivered_in_turn,
-        );
+                _ => None,
+            })
+            .collect();
         let mut normalized = Vec::with_capacity(raw.len());
         let mut index = 0;
         while index < raw.len() {
@@ -833,211 +641,10 @@ pub async fn lock(state: &Path, id: &crate::types::SessionId) -> Result<File, St
 }
 
 #[cfg(test)]
+#[path = "session/tests/fixtures.rs"]
+mod fixtures;
+#[cfg(test)]
+#[path = "session/tests/live.rs"]
 pub(crate) mod live_tests;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn reference() -> SessionRef {
-        SessionRef {
-            producer: "alice@laptop".parse().unwrap(),
-            state: "6f1c0a52-8d1e-4c43-9a55-31f6a7f2d0e4".parse().unwrap(),
-            run_id: "run-Hq2b9X".parse().unwrap(),
-            request_id: "run-Hq2b9X-3".parse().unwrap(),
-            session_id: "0e8c7c2e-2a49-4b8e-9f7a-5d7a0c3b1f20".parse().unwrap(),
-        }
-    }
-
-    #[test]
-    fn producer_identity_validates_at_the_session_wire_boundary() {
-        let valid = serde_json::to_value(reference()).unwrap();
-        for producer in [
-            String::new(),
-            "bad\nproducer".into(),
-            "x".repeat(201),
-            "é".repeat(101),
-        ] {
-            let mut wire = valid.clone();
-            wire["producer"] = json!(producer);
-            assert!(serde_json::from_value::<SessionRef>(wire).is_err());
-        }
-        for producer in [
-            "name/with/slash@host".to_owned(),
-            "x".repeat(200),
-            "é".repeat(100),
-        ] {
-            let mut wire = valid.clone();
-            wire["producer"] = json!(producer);
-            let reference: SessionRef = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(serde_json::to_value(reference).unwrap(), wire);
-        }
-    }
-
-    #[test]
-    fn references_round_trip_through_their_text_form() {
-        let reference = reference();
-        let text = reference.to_string();
-        assert_eq!(
-            text,
-            "alice@laptop/6f1c0a52-8d1e-4c43-9a55-31f6a7f2d0e4/run-Hq2b9X/run-Hq2b9X-3/0e8c7c2e-2a49-4b8e-9f7a-5d7a0c3b1f20"
-        );
-        assert_eq!(SessionRef::parse(&text), Some(reference));
-        // A producer may hold a slash; the ids never do.
-        let odd = SessionRef {
-            producer: "a/b@host".parse().unwrap(),
-            ..self::reference()
-        };
-        assert_eq!(SessionRef::parse(&odd.to_string()), Some(odd));
-        for text in [
-            "run-Hq2b9X-3",
-            "0e8c7c2e-2a49-4b8e-9f7a-5d7a0c3b1f20",
-            "a/b/c/d",
-            "alice@laptop/state/run/../session",
-            "alice@laptop/state/run/request/",
-            "alice@laptop/st ate/run/request/session",
-        ] {
-            assert_eq!(SessionRef::parse(text), None, "{text}");
-        }
-        assert!("..".parse::<crate::types::SessionId>().is_err());
-        assert!("a/b".parse::<crate::types::SessionId>().is_err());
-    }
-
-    #[test]
-    fn calls_a_stopped_review_never_answered_are_answered_on_replay() {
-        use rig_core::message::{ToolCall, ToolFunction, ToolName};
-        let call = |id: &str| {
-            ToolCall::from_wire(
-                id,
-                ToolFunction::new(ToolName::new("read").unwrap(), json!({})),
-            )
-        };
-        let answer = Message::Assistant {
-            id: None,
-            content: vec![
-                AssistantContent::ToolCall(call("c1")),
-                AssistantContent::ToolCall(call("c2")),
-            ],
-        };
-        let ran = Message::tool_results(vec![
-            call("c1").result(vec![ToolResultContent::text("ran")]),
-        ]);
-        let root = crate::test_os::tempdir();
-        let replay = |messages: &[&Message]| {
-            let events: Vec<Value> = std::iter::once(json!({"kind":"review"}))
-                .chain(
-                    messages
-                        .iter()
-                        .map(|message| json!({"kind":"message","message":message})),
-                )
-                .collect();
-            let path = root.path().join("session.jsonl");
-            let text = events
-                .iter()
-                .map(Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&path, text).unwrap();
-            Conversation::load(&path)
-                .unwrap()
-                .unwrap()
-                .history()
-                .unwrap()
-        };
-        let results = |message: &Message| match message {
-            Message::User { content } => content
-                .iter()
-                .map(|part| match part {
-                    UserContent::ToolResult(result) => {
-                        (result.call.wire().into_owned(), json!(result.content))
-                    }
-                    _ => panic!("only tool results"),
-                })
-                .collect::<Vec<_>>(),
-            _ => panic!("a user message"),
-        };
-        let not_run = json!([
-            {"type":"text","text":"Not run: the review stopped before this tool call completed."},
-        ]);
-        // The budget stopped the second call: it is answered next to the first one's result.
-        let history = replay(&[&answer, &ran]);
-        assert_eq!(history.len(), 2);
-        assert_eq!(
-            results(&history[1]),
-            [
-                ("c1".to_owned(), json!([{"type":"text","text":"ran"}])),
-                ("c2".to_owned(), not_run.clone())
-            ]
-        );
-        // No call ran: every call is answered in a new message.
-        let history = replay(&[&answer]);
-        assert_eq!(history.len(), 2);
-        assert_eq!(
-            results(&history[1]),
-            [
-                ("c1".to_owned(), not_run.clone()),
-                ("c2".to_owned(), not_run)
-            ]
-        );
-    }
-
-    #[test]
-    fn a_session_that_cannot_be_written_is_skipped() {
-        let root = crate::test_os::tempdir();
-        // The store's place is taken by a file, so the session cannot be created.
-        let state = root.path().join("state");
-        std::fs::create_dir(&state).unwrap();
-        std::fs::write(directory(&state), "not a directory").unwrap();
-        let reference = reference();
-        let request = crate::monitor::tests::request(
-            "app/check",
-            "RUNNING",
-            json!({"profile":{"kind":"agent","backend":"openai","model":"fixture"}}),
-        );
-        let saving = Saving {
-            state: state.clone(),
-            state_id: reference.state,
-            producer: reference.producer,
-        };
-        let mut recorder = Recorder::new(Some(&saving), &request.request, &reference.session_id);
-        recorder.start(Header {
-            backend: Some(crate::config::Provider::Openai.into()),
-            ..Header::default()
-        });
-        recorder.message(1, &Message::user("still recorded nowhere"), false);
-        recorder.event(Kind::End(End::default()));
-        assert!(recorder.reference().is_none());
-        assert!(std::fs::metadata(directory(&state)).unwrap().is_file());
-    }
-    #[test]
-    fn jsonl_edges_keep_wire_events_and_reject_invalid_complete_records() {
-        let root = crate::test_os::tempdir();
-        let file = root.path().join("legacy.jsonl");
-        let header = r#"{"kind":"review","version":1,"sessionId":"legacy.session","runId":"run-old","requestId":"run-old-1","backend":"openai","model":"fixture","reasoning":null,"parameters":{"vendor":true},"budgets":{"timeoutMs":1000,"maxToolCalls":null,"maxTokens":null},"tools":[],"unknownSavedField":7,"at":"2026-01-01T00:00:00Z"}"#;
-        let message = r#"{"kind":"message","turn":1,"message":{"role":"user","content":[{"type":"text","text":"hello"}]},"at":"2026-01-01T00:00:01Z"}"#;
-        std::fs::write(&file, format!("{header}\n{message}\n{{\"kind\":")).unwrap();
-        let conversation = Conversation::load(&file).unwrap().unwrap();
-        assert_eq!(conversation.events().len(), 1);
-        assert_eq!(
-            conversation.header().session_id.as_ref().unwrap().as_str(),
-            "legacy.session"
-        );
-        assert_eq!(
-            conversation.header().budgets.as_ref().unwrap().timeout_ms,
-            Some(Duration::from_millis(1000))
-        );
-        assert_eq!(conversation.original[0].get(), header);
-        assert_eq!(conversation.original[1].get(), message);
-        assert_eq!(conversation.history().unwrap().len(), 1);
-        for invalid in [
-            r#"{"kind":"message","message":17}"#,
-            r#"{"kind":"attempt","turn":"bad","attempt":1,"usage":{}}"#,
-            r#"{"kind":"unknown"}"#,
-        ] {
-            std::fs::write(&file, format!("{header}\n{invalid}\n")).unwrap();
-            assert!(Conversation::load(&file).is_err(), "{invalid}");
-        }
-        std::fs::write(&file, header.replace("legacy.session", "../escape")).unwrap();
-        assert!(Conversation::load(&file).is_err());
-    }
-}
+mod tests;

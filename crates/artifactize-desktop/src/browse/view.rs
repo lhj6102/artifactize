@@ -245,6 +245,7 @@ pub struct Attention {
 pub enum RunOrigin {
     Cli,
     Mcp,
+    /// A Chat session whose conversation refers to the Run, found through Chat.
     Chat {
         session_id: crate::ids::SessionKey,
         title: String,
@@ -257,12 +258,7 @@ impl From<&artifactize_core::runs::Origin> for RunOrigin {
         match origin {
             Origin::Cli => Self::Cli,
             Origin::Mcp => Self::Mcp,
-            Origin::Chat {
-                session_id, title, ..
-            } => Self::Chat {
-                session_id: session_id.clone().into(),
-                title: title.clone(),
-            },
+            Origin::Unknown => Self::Mcp,
         }
     }
 }

@@ -35,7 +35,6 @@ pub enum Error {
     Config(ConfigError),
     Operation(String),
     RequestOutsideProject,
-    Timeout,
     Encode(serde_json::Error),
     Cursor(CursorError),
 }
@@ -47,9 +46,6 @@ impl fmt::Display for Error {
             Self::Config(error) => error.fmt(out),
             Self::Operation(message) => out.write_str(message),
             Self::RequestOutsideProject => out.write_str("Request not found in this repository."),
-            Self::Timeout => {
-                out.write_str("State unavailable within the MCP observation deadline.")
-            }
             Self::Encode(error) => error.fmt(out),
             Self::Cursor(error) => error.fmt(out),
         }

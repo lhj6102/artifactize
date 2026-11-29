@@ -985,7 +985,7 @@ async fn retry_after_waits_for_the_declared_virtual_deadline_before_replaying() 
         ),
     ]);
     let captured = transport.clone();
-    let client = Client::Openai(
+    let client = Client::from_openai(
         Box::new(
             OpenAIConfig::new("fixture")
                 .connect(transport)
@@ -1045,7 +1045,7 @@ async fn retry_after_past_deadline_finishes_without_advancing_the_clock() {
         headers,
     )]);
     let captured = transport.clone();
-    let client = Client::Openai(
+    let client = Client::from_openai(
         Box::new(
             OpenAIConfig::new("fixture")
                 .connect(transport)

@@ -2,10 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{platform, workspace::canonical_target};
+use crate::platform;
 
 mod blocked;
-pub(crate) mod chat;
 pub mod definitions;
 mod executions;
 pub(crate) mod history;
@@ -45,7 +44,6 @@ pub use catalog::{
     CatalogRun, Signoff, read_catalog, read_catalog_run, read_open_run_ids, run_checkout,
     viewer_checkout,
 };
-pub(crate) use runs::for_chat_session as read_chat_runs;
 pub use runs::{RunSummary, read_runs, read_scoped_runs};
 pub(crate) mod reader;
 mod removed;
@@ -161,34 +159,8 @@ pub(crate) fn retry_transient_access<T>(
 }
 
 #[cfg(test)]
-mod retry_tests {
-    use std::{cell::Cell, io};
-
-    #[test]
-    fn file_probe_returns_success_and_permanent_errors_without_backoff() {
-        let calls = Cell::new(0);
-        let result = super::retry_transient_access(
-            || {
-                calls.set(calls.get() + 1);
-                Ok(7)
-            },
-            || panic!("successful probes need no backoff"),
-        );
-        assert_eq!(result.unwrap(), 7);
-        assert_eq!(calls.get(), 1);
-
-        let calls = Cell::new(0);
-        let result = super::retry_transient_access(
-            || {
-                calls.set(calls.get() + 1);
-                Err::<(), _>(io::Error::other("permanent probe failure"))
-            },
-            || panic!("permanent errors cannot be retried"),
-        );
-        assert_eq!(result.unwrap_err().to_string(), "permanent probe failure");
-        assert_eq!(calls.get(), 1);
-    }
-}
+#[path = "store/tests/retry.rs"]
+mod retry_tests;
 
 /// Resolve the single state directory without creating it.
 pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -196,14 +168,13 @@ pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         Some(path) => path.to_path_buf(),
         None => state_home().map_err(|e| e.to_string())?,
     };
-    canonical_target(&path).map_err(|e| e.to_string())
+    crate::platform::paths::resolve_target(&path).map_err(|e| e.to_string())
 }
 
 /// SQLite `user_version`; schema 9 keeps a Run's definitions in their own row, written once,
 /// and numbers every change of a Run, request or execution row; schema 10 adds the open
 /// WAITING_HUMAN Run and names a Run that ended with only sign-offs left YELLOW; schema 11
-/// adds review drafts and Chat tables; schema 12 adds `chat_pending_permissions` for ACP
-/// permission CAS; schema 13 saves results as `{ verdict, kind, issues }`. Versions from
+/// adds review drafts; schema 13 saves results as `{ verdict, kind, issues }`. Versions from
 /// schema 6 upgrade additively.
 pub const STATE_SCHEMA_VERSION: u32 = 13;
 
@@ -225,5 +196,5 @@ pub fn state_home() -> Result<PathBuf, StateHomeError> {
 }
 
 #[cfg(test)]
-#[path = "store/file_tests.rs"]
+#[path = "store/tests/file.rs"]
 mod file_tests;

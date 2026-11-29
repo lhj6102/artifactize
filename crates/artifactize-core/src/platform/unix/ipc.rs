@@ -14,7 +14,7 @@ pub(crate) struct Listener {
     listener: UnixListener,
 }
 pub(crate) fn user() -> io::Result<String> {
-    Ok(super::current_user().to_string())
+    artifactize_foundation::platform::private::user_identity()
 }
 pub(crate) fn owned(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.uid().to_string() == user()?)

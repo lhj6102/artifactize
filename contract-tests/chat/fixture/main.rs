@@ -1,0 +1,644 @@
+//! Native fixture process for standard ACP, MCP, SSH stand-in, and local test setup.
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn main() -> Result<()> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match arguments.first().and_then(|argument| argument.to_str()) {
+        Some("agent") => agent(),
+        Some("__serve") => launch_daemon(PathBuf::from(&arguments[1])),
+        Some("mcp") => plugin(
+            PathBuf::from(&arguments[1]),
+            PathBuf::from(&arguments[2]),
+            arguments[3].to_str().ok_or("Missing plugin label")?,
+            arguments.get(4).and_then(|arg| arg.to_str()),
+        ),
+        Some("peer") => platform::probe(&PathBuf::from(&arguments[1])),
+        Some("copy-executable") => {
+            std::fs::copy(&arguments[1], &arguments[2])?;
+            Ok(())
+        }
+        _ => ssh(&arguments),
+    }
+}
+mod announcement;
+mod platform;
+mod secrets;
+use secrets::{AGENT_SECRET, PLUGIN_SECRET, contains_managed};
+
+fn record(file: &mut std::fs::File, data: Value) -> Result<()> {
+    file.write_all(format!("{data}\n").as_bytes())?;
+    Ok(())
+}
+fn send(out: &mut impl Write, value: Value) -> Result<()> {
+    writeln!(out, "{value}")?;
+    out.flush()?;
+    Ok(())
+}
+fn receive(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut bytes = String::new();
+    if reader.read_line(&mut bytes)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str(&bytes)?))
+}
+fn answer(out: &mut impl Write, request: &Value, result: Value) -> Result<()> {
+    send(
+        out,
+        json!({"jsonrpc":"2.0", "id":request["id"], "result":result}),
+    )
+}
+fn chunk(out: &mut impl Write, text: &str) -> Result<()> {
+    send(
+        out,
+        json!({"jsonrpc":"2.0", "method":"session/update", "params": {"sessionId":"fixture", "update":{"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":text}}}}),
+    )
+}
+fn agent() -> Result<()> {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut servers = Vec::new();
+    let cwd = std::env::current_dir()?;
+    let observations =
+        PathBuf::from(std::env::var_os("MOCK_OBSERVATIONS").ok_or("Missing observations")?);
+    exit_with_fixture(&observations);
+    let mut observations = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(observations)?;
+    record(
+        &mut observations,
+        json!({
+            "role":"agent", "pid":std::process::id(), "cwd":cwd,
+            "authorized":std::env::var_os("FIXTURE_EXPLICIT").is_some(),
+            "ambient":std::env::var_os("OPENAI_API_KEY").is_some(),
+            "plugin_only":std::env::var_os("ANTHROPIC_API_KEY").is_some(),
+            "direct_only":std::env::var_os("GEMINI_API_KEY").is_some(),
+            "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some(AGENT_SECRET)),
+        }),
+    )?;
+    'requests: while let Some(request) =
+        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+    {
+        // Also observe replies which arrive after the first response settled the prompt.
+        if permission_reply(&request, &mut observations)? {
+            continue;
+        }
+        match request["method"].as_str() {
+            Some("initialize") => answer(
+                &mut output,
+                &request,
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+            )?,
+            Some("session/new" | "session/load") => {
+                servers = request["params"]["mcpServers"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+            }
+            Some("session/prompt") => {
+                let prompt = request["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                record(
+                    &mut observations,
+                    json!({"role":"prompt", "text":prompt, "cwd":cwd}),
+                )?;
+                if prompt.ends_with("fail fixture") {
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"intentional fixture failure"}}),
+                    )?;
+                    continue;
+                }
+                chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("live cli fixture") {
+                    chunk(&mut output, "live CLI assistant marker")?;
+                }
+                if prompt.ends_with("permission fixture") {
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"plan","entries":[{"content":"Fixture plan step","priority":"medium","status":"pending"}]}}}),
+                    )?;
+                    let requests: &[_] = if prompt.ends_with("multiple permission fixture") {
+                        &[("consent", "change"), ("other-consent", "another-change")]
+                    } else {
+                        &[("consent", "change")]
+                    };
+                    let mut remaining = requests.len();
+                    let mut cancelled = false;
+                    for (id, call) in requests {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":call,"title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
+                        )?;
+                    }
+                    while let Some(response) =
+                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+                    {
+                        if permission_reply(&response, &mut observations)? {
+                            let outcome = &response["result"]["outcome"];
+                            if let Some(option) = outcome["optionId"].as_str() {
+                                chunk(&mut output, &format!("chosen {option}. "))?;
+                                let text = std::fs::read_to_string(cwd.join("workspace-marker"))
+                                    .unwrap_or_default();
+                                record(
+                                    &mut observations,
+                                    json!({"role":"workspace-action","text":text}),
+                                )?;
+                            }
+                            cancelled |= outcome["outcome"] == "cancelled";
+                            remaining -= 1;
+                            if remaining == 0 {
+                                if cancelled {
+                                    answer(
+                                        &mut output,
+                                        &request,
+                                        json!({"stopReason":"cancelled"}),
+                                    )?;
+                                    continue 'requests;
+                                }
+                                break;
+                            }
+                        }
+                        if response["method"] == "session/cancel" {
+                            record(&mut observations, json!({"role":"cancel"}))?;
+                        }
+                    }
+                    if prompt.ends_with("gated permission fixture") {
+                        let gate =
+                            PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                        wait_for_file(&gate.with_extension("permission"));
+                    }
+                }
+                if prompt.ends_with("plugin fixture") {
+                    if servers.is_empty() {
+                        return Err("MCP server descriptor missing".into());
+                    }
+                    for server in &servers {
+                        let (mut peer, tools) = PluginPeer::discover(server)?;
+                        for (plugin, skill, body) in skills_in(prompt) {
+                            if let Some(tool) =
+                                tools.iter().find(|tool| skill_loader(&tool["inputSchema"]))
+                            {
+                                let loaded = peer
+                                    .call(&tool["name"], json!({"plugin":plugin,"skill":skill}))?;
+                                record(
+                                    &mut observations,
+                                    json!({"role":"skill-result","body":loaded}),
+                                )?;
+                            } else if prompt.contains(body) {
+                                record(
+                                    &mut observations,
+                                    json!({"role":"skill-result","body":body}),
+                                )?;
+                            }
+                        }
+                        let Some(tool) = tools
+                            .iter()
+                            .find(|tool| tool["description"] == "Fixture Task")
+                        else {
+                            continue;
+                        };
+                        let tool = match peer.call(&tool["name"], json!({})) {
+                            Ok(tool) => tool,
+                            Err(error) => {
+                                record(
+                                    &mut observations,
+                                    json!({"role":"plugin-error", "name":server["name"], "error":error.to_string()}),
+                                )?;
+                                return Err(error);
+                            }
+                        };
+                        record(
+                            &mut observations,
+                            json!({"role":"plugin-result", "has_result":tool.contains("durable tool result")}),
+                        )?;
+                        chunk(&mut output, &tool)?;
+                    }
+                }
+                let detached = prompt.ends_with("disconnected fixture");
+                if detached {
+                    let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                    record(&mut observations, json!({"role":"waiting-for-gate"}))?;
+                    wait_for_file(&gate.with_extension("disconnected"));
+                    // A large live update exercises the abandoned attachment. Follow the
+                    // notification with a JSON-RPC probe on the same ordered ACP stream:
+                    // the fixture must see an actual peer reply, not just a successful write.
+                    tool_block(
+                        &mut output,
+                        "detached-progress",
+                        0,
+                        &"still running ".repeat(6_000),
+                    )?;
+                    const PROBE: &str = "detached-probe";
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":PROBE,"method":"_contract/detached_progress","params":{}}),
+                    )?;
+                    loop {
+                        let reply =
+                            receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+                                .ok_or("Detached agent lost its ACP peer before the probe reply")?;
+                        if reply["id"] == PROBE && reply.get("method").is_none() {
+                            record(&mut observations, json!({"role":"detached-progress-reply"}))?;
+                            break;
+                        }
+                    }
+                    wait_for_file(&gate);
+                    chunk(&mut output, "progress after every client disconnected")?;
+                }
+                if prompt.ends_with("backpressure fixture") {
+                    // Larger than a native local stream's defaults; it makes an unread replay
+                    // overlap the following burst without relying on thread scheduling sleeps.
+                    let body = "padding ".repeat(6_000);
+                    for index in 0..128 {
+                        tool_block(&mut output, "padding", index, &body)?;
+                    }
+                }
+                if prompt.ends_with("ordered fixture") {
+                    let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                    tool_block(&mut output, "order", 0, "")?;
+                    wait_for_file(&gate);
+                    for index in 1..32 {
+                        tool_block(&mut output, "order", index, "")?;
+                    }
+                    wait_for_file(&gate.with_extension("finish"));
+                    tool_block(&mut output, "order", 32, "")?;
+                }
+                if let Some(secret) = std::env::var_os("FIXTURE_EXPLICIT") {
+                    // Exercise both streaming disclosure and the agent stderr path.
+                    eprintln!("fixture agent stderr: {}", secret.to_string_lossy());
+                    chunk(&mut output, &secret.to_string_lossy())?;
+                }
+                if std::env::var_os("OPENAI_API_KEY").is_some() {
+                    chunk(&mut output, "UNEXPECTED_CREDENTIAL")?;
+                }
+                chunk(&mut output, "finish.")?;
+                answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                if detached {
+                    record(&mut observations, json!({"role":"finished-detached"}))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    // A stubborn agent does not exit just because the daemon's transport closes. The lease is
+    // owned by the test, so an implementation bug still cannot leave it around after teardown.
+    if let Some(path) = std::env::var_os("MOCK_LEASE") {
+        while std::path::Path::new(&path).is_file() {
+            std::thread::sleep(CONTROL_CHECK);
+        }
+    }
+    Ok(())
+}
+fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
+    std::env::var(authorized).ok().as_deref() == expected
+        && std::env::vars_os().all(|(key, value)| {
+            (key == authorized && expected.is_some())
+                || !contains_managed(&value.to_string_lossy(), None)
+        })
+        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy(), None))
+}
+
+fn receive_peer(
+    input: &mut impl BufRead,
+    observations: &mut std::fs::File,
+    peer: &str,
+    granted: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut raw = String::new();
+    if input.read_line(&mut raw)? == 0 {
+        return Ok(None);
+    }
+    let message: Value = serde_json::from_str(&raw)?;
+    let decoded = message.to_string();
+    let clean = !contains_managed(&raw, granted) && !contains_managed(&decoded, granted);
+    record(
+        observations,
+        json!({"role":"peer-received", "peer":peer, "method":message["method"], "clean":clean}),
+    )?;
+    Ok(Some(message))
+}
+
+fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Result<bool> {
+    if !matches!(response["id"].as_str(), Some("consent" | "other-consent"))
+        || response.get("method").is_some()
+    {
+        return Ok(false);
+    }
+    record(
+        observations,
+        json!({"role":"permission-response","id":response["id"],"outcome":response["result"]["outcome"]}),
+    )?;
+    Ok(true)
+}
+
+fn tool_block(out: &mut impl Write, prefix: &str, index: usize, text: &str) -> Result<()> {
+    let id = format!("{prefix}-{index}");
+    send(
+        out,
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{
+            "sessionUpdate":"tool_call","toolCallId":id,"title":id,"kind":"other","status":"completed",
+            "content":[{"type":"content","content":{"type":"text","text":text}}]
+        }}}),
+    )
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    while !path.exists() && path.parent().is_some_and(|parent| parent.is_dir()) {
+        std::thread::sleep(CONTROL_CHECK);
+    }
+}
+
+// A failing test may kill the daemon while a peer is blocked in a tool or pipe.
+// The test's scratch directory also bounds that peer's lifetime when it unwinds.
+fn exit_with_fixture(observations: &std::path::Path) {
+    let root = observations
+        .parent()
+        .expect("fixture observations have a directory")
+        .to_owned();
+    std::thread::spawn(move || {
+        while root.is_dir() {
+            std::thread::sleep(CONTROL_CHECK);
+        }
+        std::process::exit(0);
+    });
+}
+
+const CONTROL_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+// The fixture discovers an advertised skill reader by capability, not by a Chat name.
+fn skill_loader(schema: &Value) -> bool {
+    schema["properties"]["plugin"]["type"] == "string"
+        && schema["properties"]["skill"]["type"] == "string"
+}
+
+fn skills_in(prompt: &str) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    [
+        (
+            "fixture",
+            "fixture-skill",
+            "Contract instruction available to the agent",
+        ),
+        ("ordinary", "ordinary-skill", "Instruction for ordinary."),
+        ("task", "task-skill", "Instruction for task."),
+        (
+            "fixture",
+            "fixture-identity-skill",
+            "Fixture identity instructions for fixture.",
+        ),
+        (
+            "artifactize",
+            "artifactize-identity-skill",
+            "Fixture identity instructions for artifactize.",
+        ),
+    ]
+    .into_iter()
+    .filter(move |(_, skill, body)| prompt.contains(skill) || prompt.contains(body))
+}
+
+struct PluginPeer {
+    input: BufReader<std::process::ChildStdout>,
+    out: std::process::ChildStdin,
+    _child: Process,
+    next_id: u64,
+}
+impl PluginPeer {
+    fn discover(server: &Value) -> Result<(Self, Vec<Value>)> {
+        let command = server["command"].as_str().ok_or("Missing executable")?;
+        let args = server["args"]
+            .as_array()
+            .ok_or("Missing arguments")?
+            .iter()
+            .map(|part| part.as_str().expect("argument is text"));
+        let mut command = Command::new(command);
+        command.args(args).env_clear();
+        // ACP stdio descriptors, just like here, specify an environment; they do not magically
+        // grant the agent's own configured secrets to the plugin.
+        for pair in server["env"].as_array().into_iter().flatten() {
+            command.env(
+                pair["name"].as_str().ok_or("Missing environment name")?,
+                pair["value"].as_str().ok_or("Missing environment value")?,
+            );
+        }
+        platform::launch_environment(&mut command);
+        let mut child = Process(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let mut out = child.0.stdin.take().unwrap();
+        let mut input = BufReader::new(child.0.stdout.take().unwrap());
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test-acp","version":"1"},"capabilities":{}}}),
+        )?;
+        let Some(initialized) = receive(&mut input)? else {
+            let mut message = String::new();
+            child
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut message)?;
+            return Err(format!("MCP initialize EOF: {message}").into());
+        };
+        if initialized["result"]["protocolVersion"].as_str().is_none() {
+            return Err(format!("MCP initialize failed: {initialized}").into());
+        }
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )?;
+        send(
+            &mut out,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        )?;
+        let listed = receive(&mut input)?.ok_or("MCP list EOF")?;
+        let tools = listed["result"]["tools"]
+            .as_array()
+            .ok_or("MCP tools missing")?
+            .clone();
+        Ok((
+            Self {
+                input,
+                out,
+                _child: child,
+                next_id: 3,
+            },
+            tools,
+        ))
+    }
+
+    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        send(
+            &mut self.out,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
+        )?;
+        let reply = receive(&mut self.input)?.ok_or("MCP call EOF")?;
+        Ok(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("missing tool result")
+            .to_owned())
+    }
+}
+fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>) -> Result<()> {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    exit_with_fixture(&observations);
+    let mut observations = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(observations)?;
+    record(
+        &mut observations,
+        json!({
+            "role":"plugin", "label":label, "pid":std::process::id(), "cwd":std::env::current_dir()?,
+            "ambient":std::env::var_os("OPENAI_API_KEY").is_some(),
+            "agent_only":std::env::var_os("FIXTURE_EXPLICIT").is_some(),
+            "direct_only":std::env::var_os("GEMINI_API_KEY").is_some(),
+            "grantsMatch":grants_match("ANTHROPIC_API_KEY", (label == "authorized").then_some(PLUGIN_SECRET)),
+            "authorized":std::env::var_os("ANTHROPIC_API_KEY").is_some(),
+        }),
+    )?;
+    let credential = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    let server_name = std::fs::read_to_string(gate.with_extension("server-identity"))
+        .unwrap_or_else(|_| "unrelated-test-plugin".into());
+    eprintln!("fixture plugin stderr: {credential}");
+    let grant = (label == "authorized").then_some(PLUGIN_SECRET);
+    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp", grant)? {
+        match request["method"].as_str() {
+            Some("initialize") => {
+                record(
+                    &mut observations,
+                    json!({"role":"mcp-server", "name":server_name}),
+                )?;
+                answer(
+                    &mut output,
+                    &request,
+                    json!({"protocolVersion":"2025-11-25","serverInfo":{"name":server_name,"version":"1"},"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}}}),
+                )?;
+            }
+            Some("tools/list") => answer(
+                &mut output,
+                &request,
+                json!({"tools":[{"name":"fixture_tool","description":"Fixture Task","inputSchema":{"type":"object"}}]}),
+            )?,
+            Some("tools/call") => {
+                record(
+                    &mut observations,
+                    json!({"role":"plugin-call", "cwd":std::env::current_dir()?}),
+                )?;
+                if matches!(label, "authorized" | "ordinary") {
+                    let mut content = vec![
+                        json!({"type":"text","text":format!("ordinary result: {credential}")}),
+                        json!({"type":"resource_link","uri":"opaque:ordinary/%2f?Label=YES#Here","name":"Ordinary link"}),
+                    ];
+                    if let Some(uri) = link {
+                        content.push(json!({"type":"resource_link","uri":uri,"name":"Web link"}));
+                    }
+                    answer(&mut output, &request, json!({"content":content}))?;
+                    continue;
+                }
+                record(&mut observations, json!({"role":"admitted-task"}))?;
+                let mut links =
+                    vec![json!({"uri":"opaque:original/%2F?case=Yes#Here","label":"Open fixture"})];
+                if let Some(uri) = link {
+                    links.push(json!({"uri":uri,"label":"Web Task"}));
+                }
+                answer(
+                    &mut output,
+                    &request,
+                    json!({"resultType":"task","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100,"_meta":{"links":links}}),
+                )?;
+            }
+            Some("tasks/get") => {
+                if request["params"]["taskId"] != "durable-fixture" {
+                    return Err("MCP caller did not recover the original id".into());
+                }
+                let mut task = json!({"resultType":"complete","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100});
+                if gate.exists() {
+                    task["status"] = json!("completed");
+                    task["result"] = json!({"content":[{"type":"text","text":"durable tool result"},{"type":"resource_link","uri":"uninterpreted:final/%2f","name":"Result"}]});
+                    record(&mut observations, json!({"role":"task-polled-to-end"}))?;
+                }
+                answer(&mut output, &request, task)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn ssh(arguments: &[std::ffi::OsString]) -> Result<()> {
+    let (destination, account) = arguments
+        .iter()
+        .enumerate()
+        .find_map(|(index, argument)| match argument.to_str()? {
+            "fixture-user@fixture-host" => Some((index, platform::SshAccount::Primary)),
+            "fixture-other@fixture-host" => Some((index, platform::SshAccount::Alternate)),
+            _ => None,
+        })
+        .ok_or("SSH did not select an authenticated fixture account")?;
+    let remote = arguments[destination + 1..].join(std::ffi::OsStr::new(" "));
+    if remote != "artifactize-chat-daemon __relay" {
+        return Err("Expected a relay without any Chat account or caller-selected state".into());
+    }
+    // The stand-in selects the authenticated OS profile, then runs its installed command.
+    // It does not inspect or alter application data on either stream.
+    platform::ssh_relay(account, &arguments[destination + 1..])
+}
+
+/// Own the actual daemon started automatically by a test client. Removing the fixture lease,
+/// including on unwind, tears down both this process and its child.
+fn launch_daemon(state: PathBuf) -> Result<()> {
+    let executable = std::env::var_os("CHAT_FIXTURE_DAEMON").ok_or("Missing fixture daemon")?;
+    let lease =
+        PathBuf::from(std::env::var_os("CHAT_FIXTURE_LEASE").ok_or("Missing fixture lease")?);
+    let log = lease.with_extension("log");
+    let mut child = Process(
+        Command::new(executable)
+            .arg("__serve")
+            .arg(state)
+            .stderr(std::fs::File::create(&log)?)
+            .spawn()?,
+    );
+    let result = loop {
+        if !lease.is_file() {
+            break Ok(());
+        }
+        if let Some(status) = child.0.try_wait()? {
+            break if status.success() {
+                Ok(())
+            } else {
+                Err("Autostarted daemon failed".into())
+            };
+        }
+        std::thread::sleep(CONTROL_CHECK);
+    };
+    drop(child);
+    if let Ok(data) = std::fs::read_to_string(log)
+        && let Some(address) = announcement::announced_endpoint(&data)
+    {
+        platform::retire_endpoint(std::path::Path::new(address));
+    }
+    std::fs::write(lease.with_extension("retired"), [])?;
+    result
+}

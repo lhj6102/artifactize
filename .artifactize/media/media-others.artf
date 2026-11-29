@@ -22,7 +22,7 @@ tool figures = {
 artf media-others : figures = {
   path = "assets/others/"
 
-  eval explains-graph : reviewer = {
+  eval explains-graph : standard = {
     title = "The example graph shows how Artifactize works, the same in every language"
     red_at = "P1"
     instruction = """
@@ -41,7 +41,7 @@ artf media-others : figures = {
     title = "The saved images are what their HTML renders now"
   }
 
-  eval shows-roles : reviewer = {
+  eval shows-roles : standard = {
     title = "The role figure shows people and agents collaborating in three roles, cleanly"
     red_at = "P1"
     instruction = """

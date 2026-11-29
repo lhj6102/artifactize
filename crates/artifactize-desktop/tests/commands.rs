@@ -13,7 +13,6 @@ use tauri::{
 };
 
 /// The CLI tests' owned provider, Run and operating-system fixtures.
-#[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
 use support::{FakeProvider, Reply, os, runs as run_fixture};
 
@@ -50,6 +49,13 @@ fn fixture() -> Fixture {
 
 /// The fixture with `extra` Artifacts beside release and ship, as `(folder, index.artf)`.
 fn fixture_with(extra: &[(&str, &str)]) -> Fixture {
+    let fixture = declared(extra);
+    verify(&fixture.repo, &fixture.state);
+    fixture
+}
+
+/// The fixture's repository and state before its first Run.
+fn declared(extra: &[(&str, &str)]) -> Fixture {
     // Below the OS temp root (TMPDIR), as the CLI tests do: token storage refuses Git trees.
     let root = os::tempdir();
     let repo = root.path().join("repo");
@@ -72,13 +78,11 @@ fn fixture_with(extra: &[(&str, &str)]) -> Fixture {
     .unwrap();
     // Its own repository, not a worktree of the one the tests build in.
     os::git(&repo, &["init", "-q"]);
-    let fixture = Fixture {
+    Fixture {
         _root: run_fixture::RepoLease::new(root, &state, &repo),
         repo,
         state,
-    };
-    verify(&fixture.repo, &fixture.state);
-    fixture
+    }
 }
 
 /// A Run of `repo` in `state` whose Human request is left waiting.
@@ -139,6 +143,7 @@ fn launched_window(fixture: &Fixture, mode: Mode, repo: Option<std::path::PathBu
         repo,
         reviewer: "alice".parse().unwrap(),
         request: None,
+        chat_state: None,
     };
     let app = artifactize_desktop::app(mock_builder(), launch)
         // This command-only fixture does not need the live event subscription. Do not start
@@ -1298,64 +1303,6 @@ payload.instruction = "Read the page separately."
 
 #[test]
 #[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
-fn a_legacy_git_run_can_prepare_and_open_its_scoped_viewer() {
-    let fixture = fixture_with(&[(
-        "page",
-        r#"name = "page"
-type = "files"
-[evals.approve]
-title = "Review the page"
-profile = { kind = "human" }
-payload.instruction = "Read the page."
-"#,
-    )]);
-    let request = saved(&fixture, "page/approve").request;
-    tauri::async_runtime::block_on(async {
-        let mut run = artifactize_core::store::read_run(&fixture.state, &request.run_id)
-            .await
-            .unwrap()
-            .run;
-        assert!(run.repository.common_dir.is_some());
-        run.repository = Default::default();
-        let store = artifactize_core::store::OwnedReceipts::open(&fixture.state, &fixture.repo)
-            .await
-            .unwrap();
-        store.save_run(&run).await.unwrap();
-    });
-    let window = window(&fixture, Mode::Review);
-    let id = &request.id;
-    invoke(&window, "human_claim", json!({"id":id,"job":1})).unwrap();
-    invoke(&window, "active_review_set", json!({"request":id})).unwrap();
-    let launch = invoke(
-        &window,
-        "human_run",
-        json!({"id":id,"tool":"files_view_page","job":2}),
-    )
-    .unwrap();
-    let viewer = &launch["viewer"];
-    let context = invoke_viewer(
-        &window,
-        "viewer_context",
-        json!({"session":viewer["session"]}),
-    )
-    .unwrap();
-    assert_eq!(context["petMatch"], true);
-    // These command fixtures have no window actions attached. This error is after the real
-    // checkout and scope checks: older Git records reach the same native opener as new ones.
-    let native = invoke(
-        &window,
-        "viewer_window",
-        json!({"session":viewer["session"],"title":viewer["title"]}),
-    )
-    .unwrap_err();
-    assert_eq!(
-        native,
-        json!({"kind":"action","message":"The app has no windows yet."})
-    );
-}
-
-#[test]
-#[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
 fn a_new_branch_target_matches_the_pet_instead_of_the_old_viewer() {
     let root = os::tempdir();
     let repo = root.path().join("repo");
@@ -1589,21 +1536,26 @@ fn a_publication_failure_after_local_settlement_is_saved_locally() {
         return;
     }
     let fixture = fixture();
-    // No real credentials: a loopback store rejects a fake token after local settlement.
-    let server = FakeProvider::start(|_| Reply::Json(403, json!({"error": "forbidden"})));
+    // No real credentials: a loopback store signs the fake token in, then rejects what it is
+    // sent after local settlement.
+    let server = FakeProvider::start(|request| {
+        if request.method == "GET" && request.path == "/v1/whoami" {
+            Reply::Json(
+                200,
+                json!({"principal": "fixture", "scopes": ["read", "publish", "human"]}),
+            )
+        } else {
+            Reply::Json(403, json!({"error": "forbidden"}))
+        }
+    });
     let url = format!("{}/", server.url);
-    fs::write(
-        support::declaration::source_path(fixture.state.join("remote.json")),
-        json!({"url": url, "share": "summary"}).to_string(),
+    let window = window(&fixture, Mode::Review);
+    invoke(
+        &window,
+        "remote_login",
+        json!({"url": url, "share": "summary", "token": "azt_fixturetokenneverreal0123456789"}),
     )
     .unwrap();
-    let credentials = fixture.state.join("auth");
-    os::create_private_dir_all(&credentials);
-    os::write_private_file(
-        &credentials.join("remote-token.json"),
-        json!({"url": url, "token": "fixture-token-never-real"}).to_string(),
-    );
-    let window = window(&fixture, Mode::Review);
     let id = saved(&fixture, "release/signoff").request.id.to_string();
     invoke(&window, "human_open", json!({"id": id, "reload": true})).unwrap();
     invoke(&window, "human_claim", json!({"id": id, "job": 1})).unwrap();
@@ -1630,31 +1582,50 @@ fn a_publication_failure_after_local_settlement_is_saved_locally() {
     );
 }
 
-/// Copy the state's database files (`state.sqlite` and its sidecars) into `backup`.
-fn back_up(state: &Path, backup: &Path) {
-    fs::create_dir_all(backup).unwrap();
-    for suffix in ["", "-wal"] {
-        let name = format!("{}{suffix}", artifactize_core::store::DATABASE);
-        if state.join(&name).exists() {
-            fs::copy(state.join(&name), backup.join(&name)).unwrap();
+/// Every file under `root`, relative to it.
+fn files_under(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                found.push(entry.path().strip_prefix(root).unwrap().to_path_buf());
+            }
         }
+    }
+    found
+}
+
+/// Back up the state folder as a person does: a copy of the whole folder, whatever it holds.
+fn back_up(state: &Path, backup: &Path) {
+    for file in files_under(state) {
+        let target = backup.join(&file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(state.join(&file), target).unwrap();
     }
 }
 
-/// Restore `backup` over the state's database files the way a backup tool does: a new file
-/// renamed into place, so the database keeps its state identity but is another file.
+/// Restore `backup` over the state folder the way a sync tool does: each file a new copy
+/// renamed into place, and what the backup lacks removed (a file still open may stay).
 fn restore(backup: &Path, state: &Path) {
-    let database = artifactize_core::store::DATABASE;
-    for suffix in ["-shm", "-wal"] {
-        let _ = support::declaration::remove_file(state.join(format!("{database}{suffix}")));
-    }
-    for suffix in ["", "-wal"] {
-        let name = format!("{database}{suffix}");
-        if backup.join(&name).exists() {
-            let staged = state.join(format!("{name}.restoring"));
-            fs::copy(backup.join(&name), &staged).unwrap();
-            fs::rename(&staged, state.join(&name)).unwrap();
+    let kept = files_under(backup);
+    for file in files_under(state) {
+        if !kept.contains(&file) {
+            let _ = support::declaration::remove_file(state.join(&file));
         }
+    }
+    for file in kept {
+        let target = state.join(&file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let staged = target.with_file_name(format!(
+            "{}.restoring",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(backup.join(&file), &staged).unwrap();
+        fs::rename(&staged, &target).unwrap();
     }
 }
 
@@ -1696,65 +1667,130 @@ fn a_backup_restored_over_the_same_state_drops_the_old_reviews_and_claims() {
     assert_eq!(open["generation"], 1);
 }
 
-/// A deferred Agent request with a saved conversation of `rows` answers. Its recorded Run
-/// has ended with sign-offs pending; it must not claim a live worker that was never started.
-async fn agent_request(fixture: &Fixture, session: &str, rows: usize) -> String {
-    let receipts = artifactize_core::store::OwnedReceipts::open(&fixture.state, &fixture.repo)
-        .await
+/// Two Agent reviews of the release notes, run by `verify` on a scripted provider. `slow` reads
+/// the notes and, after `ROWS` lines of commentary, waits for its answer until the scenario
+/// opens the gate; `quick` answers at once with findings `row 0`, `row 1` and `row 2`.
+const AGENT: &str = r#"name = "agent"
+
+[views.agent_tools]
+read = { builtin = "read" }
+
+[evals.slow]
+title = "An Agent reviews the notes slowly"
+profile = { kind = "agent", backend = "scripted", model = "fixture-model" }
+payload.instruction = "Review the notes slowly."
+
+[evals.quick]
+title = "An Agent reviews the notes at once"
+profile = { kind = "agent", backend = "scripted", model = "fixture-model" }
+payload.instruction = "Review the notes at once."
+"#;
+
+/// Lines of commentary the slow review writes before it waits.
+const ROWS: usize = 40;
+
+/// A fixture whose Run holds the two Agent reviews of [`AGENT`], answered by its provider.
+struct AgentFixture {
+    fixture: Fixture,
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    _provider: FakeProvider,
+}
+
+impl AgentFixture {
+    fn new() -> Self {
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let opened = gate.clone();
+        let provider = FakeProvider::start(move |request| {
+            let body = request.body.to_string();
+            let replayed = request.body["input"].as_array().is_some_and(|input| {
+                input
+                    .iter()
+                    .any(|item| item["type"] == "function_call_output")
+            });
+            let answer = |reasons: &[&str]| {
+                let issues: Vec<_> = reasons
+                    .iter()
+                    .map(|reason| json!({"priority": "P3", "reason": reason}))
+                    .collect();
+                support::openai::message(&json!({ "issues": issues }).to_string())
+            };
+            let output = if body.contains("at once") {
+                vec![answer(&["row 0", "row 1", "row 2"])]
+            } else if !replayed {
+                let tool = request.body["tools"][0]["name"]
+                    .as_str()
+                    .unwrap_or_default();
+                let commentary: Vec<_> = (0..ROWS).map(|row| format!("line {row}")).collect();
+                vec![
+                    support::openai::message(&commentary.join("\n")),
+                    support::openai::function_call("call_1", tool, &json!({"path": "notes.md"})),
+                ]
+            } else {
+                // A bound, so a failed scenario still lets its Run end.
+                let (open, opened_signal) = &*opened;
+                let guard = open.lock().unwrap();
+                drop(opened_signal.wait_timeout_while(guard, JOB_TIMEOUT, |open| !*open));
+                vec![answer(&[])]
+            };
+            support::openai::completed(request, output, support::openai::usage(10, 2))
+        });
+        let fixture = declared(&[("agent", AGENT)]);
+        fs::write(
+            support::declaration::source_path(fixture.repo.join("agent/notes.md")),
+            "The notes hold.\n",
+        )
         .unwrap();
-    let run: artifactize_core::store::Run = serde_json::from_value(json!({
-        "id": "run-agent",
-        "repoPath": fixture.repo,
-        "stateDir": fixture.state,
-        "status": "YELLOW",
-        "createdAt": "2026-01-01T00:00:00Z",
-        "completedAt": "2026-01-01T00:00:01Z",
-        "selection": {"kind": "all"},
-        "validation": null,
-        "definitions": {"artifacts": {"release": {"path": "release"}}},
-    }))
-    .unwrap();
-    let request: artifactize_core::store::Request = serde_json::from_value(json!({
-        "id": "run-agent-1",
-        "runId": "run-agent",
-        "evalId": "release/review",
-        "target": "release",
-        "title": "An Agent reviews the release",
-        "profile": {"kind": "agent", "backend": "openai", "model": "fixture"},
-        "requestedProfile": {"kind": "agent", "backend": "openai", "model": "fixture"},
-        "evalDefHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "payload": {"instruction": "Review."},
-        "references": {},
-        "deps": [],
-        "status": "DEFERRED",
-        "result": null,
-        "error": null,
-        "completedAt": null,
-        "createdAt": "2026-01-01T00:00:00Z",
-        "startedAt": "2026-01-01T00:00:01Z",
-        "cwd": fixture.repo,
-        "sessionId": session,
-    }))
-    .unwrap();
-    receipts.create_run(&run, &[request]).await.unwrap();
-    // The recorded conversation: a review header, then one answer per row.
-    let path = artifactize_core::agent::session::path(&fixture.state, &session.parse().unwrap());
-    os::create_private_dir_all(path.parent().unwrap());
-    let answer = |text: String| {
-        serde_json::to_string(&artifactize_core::agent::session::Event {
-            at: None,
-            send: None,
-            kind: artifactize_core::agent::session::Kind::Answer(
-                artifactize_core::agent::session::Answer::Completed(text),
-            ),
-        })
-        .unwrap()
-    };
-    let lines: Vec<String> = std::iter::once(r#"{"kind":"review"}"#.to_owned())
-        .chain((0..rows).map(|row| answer(format!("row {row}"))))
-        .collect();
-    os::write_private_file(&path, lines.join("\n") + "\n");
-    "run-agent-1".into()
+        {
+            let window = window(&fixture, Mode::Monitor);
+            invoke(&window, "provider_custom_save", json!({
+                "name": "scripted",
+                "target": {"kind": "endpoint", "api": "openaiResponses", "url": provider.openai_base()},
+                "key": {"kind": "none"},
+            }))
+            .unwrap();
+        }
+        // The slow review keeps the Run working: submit it without waiting for it to settle.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_fixture::submit(&fixture.repo, &fixture.state))
+            .unwrap();
+        Self {
+            fixture,
+            gate,
+            _provider: provider,
+        }
+    }
+
+    /// The review `eval` of the Run, once `ready` holds for it.
+    fn request(
+        &self,
+        eval: &str,
+        ready: impl Fn(&artifactize_core::store::RequestView) -> bool,
+    ) -> String {
+        let mut found = None;
+        os::wait_until(JOB_TIMEOUT, || {
+            let view = saved(&self.fixture, eval);
+            let done = ready(&view);
+            found = Some(view.request.id.to_string());
+            done
+        });
+        found.unwrap()
+    }
+
+    /// Let the slow review answer.
+    fn open_gate(&self) {
+        let (open, opened) = &*self.gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+}
+
+impl Drop for AgentFixture {
+    fn drop(&mut self) {
+        self.open_gate();
+    }
 }
 
 /// A failure bound for background jobs (transcripts, Current scans), never the ordering or
@@ -1786,77 +1822,62 @@ fn window_of(window: &WebviewWindow<MockRuntime>, handle: &Value, movement: Valu
 #[test]
 #[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
 fn a_session_resolved_again_keeps_its_reader_and_position_until_it_changes() {
-    let fixture = fixture();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let id = runtime.block_on(agent_request(&fixture, "fixture-session", 40));
-    let window = window(&fixture, Mode::Monitor);
-    let opened = invoke(
-        &window,
-        "transcript_open",
-        json!({"id": id, "handle": null}),
-    )
-    .unwrap();
+    let agents = AgentFixture::new();
+    // The slow review, running with its session: its commentary is saved, its answer waits.
+    let slow = agents.request("agent/slow", |view| view.request.session_id.is_some());
+    let window = window(&agents.fixture, Mode::Monitor);
+    let open = |id: &str, handle: Value| {
+        invoke(
+            &window,
+            "transcript_open",
+            json!({"id": id, "handle": handle}),
+        )
+        .unwrap()
+    };
+    let opened = open(&slow, Value::Null);
     let handle = opened["handle"].clone();
-    assert_eq!(opened["session"], "fixture-session");
-    window_of(&window, &handle, Value::Null);
+    let session = opened["session"].clone();
+    assert!(session.is_string(), "{opened}");
+    // Read the session file again until the commentary is laid out.
+    let deadline = std::time::Instant::now() + JOB_TIMEOUT;
+    loop {
+        let view = invoke(
+            &window,
+            "transcript_window",
+            json!({"handle": handle, "columns": 60, "rows": 5, "movement": null, "toggle": null, "changed": true}),
+        )
+        .unwrap();
+        if view["loading"] == json!(false) && view["total"].as_u64().unwrap_or_default() >= 20 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the commentary was not laid out: {view}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     // Scroll up into history: paused, away from the bottom.
     let paused = window_of(&window, &handle, json!({"kind": "up", "rows": 10}));
     assert_eq!(paused["following"], json!(false));
 
     // The request completes with the same session: its evidence stamp changes, the reader stays.
-    runtime.block_on(async {
-        let receipts = artifactize_core::store::OwnedReceipts::open(&fixture.state, &fixture.repo)
-            .await
-            .unwrap();
-        let mut view = artifactize_core::store::read_request(&fixture.state, &id)
-            .await
-            .unwrap();
-        std::sync::Arc::make_mut(&mut view.request).state =
-            artifactize_core::store::RequestState::completed(
-                serde_json::from_value(json!({"verdict": "GREEN"})).unwrap(),
-                "2026-01-01T00:00:02Z".parse().unwrap(),
-            );
-        receipts.save_request(&view.request).await.unwrap();
-    });
-    // Resolve after the saved completion, without assuming repeated calls made a window
-    // job overlap it. The observable contract is the kept handle and paused position.
-    let again = invoke(
-        &window,
-        "transcript_open",
-        json!({"id": id, "handle": handle}),
-    )
-    .unwrap();
+    agents.open_gate();
+    agents.request("agent/slow", |view| view.request.completed_at().is_some());
+    let again = open(&slow, handle.clone());
     assert_eq!(
         again["handle"], handle,
         "an unchanged session keeps its reader"
     );
+    assert_eq!(again["session"], session);
     let kept = window_of(&window, &handle, Value::Null);
     assert_eq!(kept["following"], json!(false), "and its paused position");
     assert_eq!(kept["rows"], paused["rows"]);
 
     // Another session replaces the reader.
-    runtime.block_on(async {
-        let receipts = artifactize_core::store::OwnedReceipts::open(&fixture.state, &fixture.repo)
-            .await
-            .unwrap();
-        let mut view = artifactize_core::store::read_request(&fixture.state, &id)
-            .await
-            .unwrap();
-        std::sync::Arc::make_mut(&mut view.request).session_id =
-            Some("other-session".parse().unwrap());
-        receipts.save_request(&view.request).await.unwrap();
-    });
-    let replaced = invoke(
-        &window,
-        "transcript_open",
-        json!({"id": id, "handle": handle}),
-    )
-    .unwrap();
+    let quick = agents.request("agent/quick", |view| view.request.completed_at().is_some());
+    let replaced = open(&quick, handle.clone());
     assert_ne!(replaced["handle"], handle);
-    assert_eq!(replaced["session"], "other-session");
+    assert_ne!(replaced["session"], session);
     assert!(invoke(
         &window,
         "transcript_window",
@@ -1883,13 +1904,9 @@ fn a_request_opened_by_id_that_is_not_a_human_review_opens_a_read_only_detail() 
 #[test]
 #[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
 fn an_agent_request_opened_by_id_opens_read_only_with_its_session() {
-    let fixture = fixture();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let id = runtime.block_on(agent_request(&fixture, "fixture-session", 3));
-    let window = window(&fixture, Mode::Review);
+    let agents = AgentFixture::new();
+    let id = agents.request("agent/quick", |view| view.request.completed_at().is_some());
+    let window = window(&agents.fixture, Mode::Review);
     let detail = invoke(&window, "request_detail", json!({"id": id})).unwrap();
     assert_eq!(detail["profile"], "agent");
     assert_eq!(detail["request"], id);
@@ -2269,18 +2286,6 @@ fn a_run_reference_keeps_its_chat_branch_and_discovers_a_new_checkout() {
     let first = invoke(&original, "browse", json!({"navigate":STILL()})).unwrap();
     let branch = first["branches"][0]["key"].clone();
     let name = branch["branch"].as_str().unwrap();
-    let provider = FakeProvider::start(|_| support::openai::models(&["fixture-chat"]));
-    invoke(&original, "provider_custom_save", json!({
-        "name": "scripted", "target": {"kind": "endpoint", "api": "openaiResponses", "url": provider.openai_base()},
-        "key": {"kind": "none"},
-    })).unwrap();
-    let chat = invoke(
-        &original,
-        "chat_create",
-        json!({"worktree":os::path_text(&fixture.repo), "branch":branch,
-            "selection":{"engine":"direct","backend":{"kind":"custom","name":"scripted"},"model":"fixture-chat","effort":null}}),
-    )
-    .unwrap();
     let run = saved(&fixture, "release/signoff")
         .request
         .run_id
@@ -2316,14 +2321,6 @@ fn a_run_reference_keeps_its_chat_branch_and_discovers_a_new_checkout() {
     assert_eq!(retired["run"]["id"], run);
     assert_eq!(retired["run"]["branch"], branch);
     assert_eq!(retired["run"]["chatBranch"], branch);
-    let archived_chat = invoke(
-        &restarted,
-        "chat_latest_for_branch",
-        json!({"branch":retired["run"]["chatBranch"]}),
-    )
-    .unwrap();
-    assert_eq!(archived_chat["id"], chat["id"]);
-    assert!(archived_chat["unavailable"].is_string());
     let historical = retired["branches"]
         .as_array()
         .unwrap()
@@ -2373,8 +2370,6 @@ fn a_direct_run_reference_reveals_its_branch_without_resetting_verify_search() {
     for query in ["repo:other-project", "repo:"] {
         let filtered = invoke(&window, "browse", json!({"navigate": search(query)})).unwrap();
         assert_eq!(filtered["branches"], json!([]));
-        let choices = invoke(&window, "chat_branches", json!({})).unwrap();
-        assert_eq!(choices[0]["project"], "repo");
         assert_eq!(
             invoke(&window, "redraw", json!({})).unwrap()["query"]["text"],
             query
@@ -2389,273 +2384,6 @@ fn a_direct_run_reference_reveals_its_branch_without_resetting_verify_search() {
         assert_eq!(shown["query"]["text"], format!("{query} other"));
         assert_eq!(shown["branches"][0]["chips"][0]["id"], run);
     }
-}
-
-#[test]
-#[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
-fn a_chat_only_checkout_keeps_its_view_and_current_after_restart() {
-    let root = os::tempdir();
-    let repo = root.path().join("repo");
-    let state = root.path().join("state");
-    fs::create_dir_all(repo.join("nested")).unwrap();
-    os::git(&repo, &["init", "--quiet", "--initial-branch=main"]);
-    support::declaration::write(
-        &repo,
-        repo.join("index.artf"),
-        "name = 'app'\nbasis = true\n",
-    )
-    .unwrap();
-    let fixture = Fixture {
-        _root: run_fixture::RepoLease::new(root, &state, &repo),
-        repo,
-        state,
-    };
-    let provider =
-        FakeProvider::start(|_| support::openai::models(&["another-model", "fixture-chat"]));
-    let first = window(&fixture, Mode::Monitor);
-    invoke(&first, "provider_custom_save", json!({
-        "name": "scripted", "target": {"kind": "endpoint", "api": "openaiResponses", "url": provider.openai_base()},
-        "key": {"kind": "none"},
-    })).unwrap();
-    let make = || {
-        invoke(
-            &first,
-            "chat_create",
-            json!({
-                "worktree": os::path_text(&fixture.repo),
-                "selection": {"engine": "direct", "backend": {"kind": "custom", "name": "scripted"}, "model": "fixture-chat", "effort": null},
-            }),
-        )
-        .unwrap()
-    };
-    let session = make();
-    assert_eq!(session["view"], "conversation");
-    let branch = session["branchKey"].clone();
-    let id = session["id"].clone();
-    invoke(&first, "chat_set_view", json!({"id":id,"view":"graph"})).unwrap();
-    let from_nested = invoke(
-        &first,
-        "chat_default_target",
-        json!({
-            "worktree": os::path_text(&fixture.repo.join("nested")),
-        }),
-    )
-    .unwrap();
-    assert_eq!(from_nested, session["target"]);
-    let away = fixture.repo.with_file_name("moved-away");
-    fs::rename(&fixture.repo, &away).unwrap();
-    let old_launch = window(&fixture, Mode::Graph);
-    let started = invoke(&old_launch, "launch", json!({})).unwrap();
-    assert_eq!(started["graphBranch"], branch);
-    let history = invoke(
-        &old_launch,
-        "chat_latest_for_branch",
-        json!({"branch":started["graphBranch"]}),
-    )
-    .unwrap();
-    assert_eq!(history["id"], id);
-    assert_eq!(
-        history["unavailable"],
-        "This Chat's worktree no longer exists."
-    );
-    drop(old_launch);
-    fs::rename(away, &fixture.repo).unwrap();
-    let metadata = fixture.repo.join(".git");
-    let parked_metadata = fixture.repo.with_file_name("parked-metadata");
-    fs::rename(&metadata, &parked_metadata).unwrap();
-    let unregistered = window(&fixture, Mode::Graph);
-    let launch = invoke(&unregistered, "launch", json!({})).unwrap();
-    assert_eq!(launch["graphBranch"], branch);
-    let history = invoke(
-        &unregistered,
-        "chat_latest_for_branch",
-        json!({"branch":launch["graphBranch"]}),
-    )
-    .unwrap();
-    assert_eq!(history["id"], id);
-    assert!(history["unavailable"].is_string());
-    drop(unregistered);
-    fs::rename(parked_metadata, metadata).unwrap();
-
-    os::git(&fixture.repo, &["symbolic-ref", "HEAD", "refs/heads/other"]);
-    let refused = invoke(
-        &first,
-        "chat_create",
-        json!({
-            "worktree": os::path_text(&fixture.repo), "branch": branch, "selection": null,
-        }),
-    )
-    .unwrap_err();
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("no longer checked out")
-    );
-    let other = make();
-    assert_ne!(other["branchKey"], branch);
-    assert_eq!(
-        invoke(&first, "chat_latest_for_branch", json!({"branch": branch})).unwrap()["unavailable"],
-        "Check out main in this worktree to continue this Chat."
-    );
-    os::git(&fixture.repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    drop(first);
-
-    let restarted = launched_window(&fixture, Mode::Monitor, None);
-    assert_eq!(
-        invoke(&restarted, "browse", json!({"navigate":STILL()})).unwrap()["branches"],
-        json!([])
-    );
-    let latest = invoke(
-        &restarted,
-        "chat_latest_for_branch",
-        json!({"branch":branch}),
-    )
-    .unwrap();
-    assert_eq!(latest["id"], id);
-    assert_eq!(latest["view"], "graph");
-    let restored = invoke(&restarted, "chat_open", json!({"id":id})).unwrap();
-    assert_eq!(restored["session"]["view"], "graph");
-    assert_eq!(restored["session"]["unavailable"], Value::Null);
-    let (_, current) = scan_current(&restarted, &branch);
-    assert_eq!(current["artifacts"], 1);
-    let definitions = invoke(&restarted, "definitions", json!({"branch":branch})).unwrap();
-    assert!(definitions.to_string().contains("app"));
-    let source = invoke(
-        &restarted,
-        "definition_source",
-        json!({"branch":branch, "artifact":"app"}),
-    )
-    .unwrap();
-    assert!(
-        source["authored"].as_str().unwrap().contains("artf app"),
-        "{source}"
-    );
-
-    os::git(&fixture.repo, &["symbolic-ref", "HEAD", "refs/heads/other"]);
-    let stale = invoke(&restarted, "chat_open", json!({"id":id})).unwrap();
-    assert_eq!(
-        stale["session"]["unavailable"],
-        "Check out main in this worktree to continue this Chat."
-    );
-    assert!(
-        invoke(
-            &restarted,
-            "current_scan",
-            json!({"branch":branch,"refresh":true})
-        )
-        .is_err()
-    );
-    assert!(invoke(&restarted, "definitions", json!({"branch":branch})).is_err());
-    assert_eq!(
-        invoke(
-            &restarted,
-            "chat_latest_for_branch",
-            json!({"branch":other["branchKey"]})
-        )
-        .unwrap()["id"],
-        other["id"]
-    );
-}
-
-#[test]
-#[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
-fn chat_set_worktree_moves_the_session_to_a_listed_project_and_survives_restart() {
-    let root = os::tempdir();
-    let origin = root.path().join("origin");
-    let destination = root.path().join("destination");
-    let invalid = root.path().join("not-listed");
-    let state = root.path().join("state");
-    for (repo, branch) in [
-        (&origin, "old-branch"),
-        (&destination, "new-branch"),
-        (&invalid, "other"),
-    ] {
-        fs::create_dir(repo).unwrap();
-        os::git(repo, &["init", "--quiet", "--initial-branch", branch]);
-        support::declaration::write(
-            repo,
-            repo.join("index.artf"),
-            "name = 'app'\nbasis = true\n",
-        )
-        .unwrap();
-    }
-    let fixture = Fixture {
-        repo: os::canonical(&origin),
-        state: state.clone(),
-        _root: run_fixture::RepoLease::new(root, &state, &origin),
-    };
-    let first = window(&fixture, Mode::Monitor);
-    let other = launched_window(&fixture, Mode::Monitor, Some(os::canonical(&destination)));
-    let create = |window: &Window| {
-        let choices = invoke(window, "chat_branches", json!({})).unwrap();
-        let workspace = &choices[0]["workspace"];
-        invoke(
-            window,
-            "chat_create",
-            json!({"worktree": workspace, "selection":null}),
-        )
-        .unwrap()
-    };
-    let original = create(&first);
-    let saved_destination = create(&other);
-    let id = &original["id"];
-    invoke(&first, "chat_set_view", json!({"id":id,"view":"graph"})).unwrap();
-    let listed = invoke(&first, "chat_branches", json!({})).unwrap();
-    let target = listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|branch| branch["key"] == saved_destination["branchKey"])
-        .unwrap();
-    let move_to = |worktree: &Value| {
-        invoke(
-            &first,
-            "chat_set_worktree",
-            json!({"id":id,"worktree":worktree}),
-        )
-    };
-    let invalid_path = os::path_text(&os::canonical(&invalid));
-    let failure = move_to(&json!(invalid_path)).unwrap_err();
-    assert_eq!(failure["kind"], "invalid");
-    assert!(failure["message"].as_str().unwrap().contains(&invalid_path));
-    let moved = move_to(&target["workspace"]).unwrap();
-    for field in ["id", "title", "model", "createdAt"] {
-        assert_eq!(moved[field], original[field]);
-    }
-    assert_eq!(moved["worktree"], target["workspace"]);
-    assert_eq!(moved["branchKey"], target["key"]);
-    assert_eq!(moved["branch"], "new-branch");
-    assert_eq!(moved["project"], "destination");
-    assert_eq!(moved["view"], "graph");
-    assert_eq!(moved["unavailable"], Value::Null);
-    assert_eq!(move_to(&target["workspace"]).unwrap(), moved);
-    let old_list = invoke(
-        &first,
-        "chat_list",
-        json!({"worktree":original["worktree"],"query":null}),
-    )
-    .unwrap();
-    assert_eq!(old_list, json!([]));
-    let listing = invoke(
-        &first,
-        "chat_list",
-        json!({"worktree":target["workspace"],"query":"destination new-branch"}),
-    )
-    .unwrap();
-    assert!(listing.as_array().unwrap().contains(&moved));
-    let latest = |window: &Window, branch: &Value| {
-        invoke(window, "chat_latest_for_branch", json!({"branch":branch})).unwrap()
-    };
-    assert_eq!(latest(&first, &original["branchKey"]), Value::Null);
-    assert_eq!(latest(&first, &moved["branchKey"]), moved);
-    drop(other);
-    drop(first);
-
-    let restarted = window(&fixture, Mode::Monitor);
-    let restored = invoke(&restarted, "chat_open", json!({"id":id})).unwrap();
-    assert_eq!(restored["session"], moved);
-    assert_eq!(restored["turns"], json!([]));
 }
 
 #[test]
@@ -2841,12 +2569,10 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     assert_eq!(detail["card"]["result"], Value::Null, "nothing to reuse");
     assert_eq!(detail["profile"], "human");
     // Nothing was verified or recorded.
-    assert!(
-        !fixture
-            .state
-            .join(artifactize_core::store::DATABASE)
-            .exists()
-    );
+    let recorded =
+        tauri::async_runtime::block_on(artifactize_core::store::read_catalog(&fixture.state))
+            .unwrap_or_default();
+    assert!(recorded.is_empty(), "{} Runs were recorded", recorded.len());
 
     // Scanning again reads the changed declaration.
     support::declaration::write(

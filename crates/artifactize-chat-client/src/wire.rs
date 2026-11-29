@@ -1,0 +1,235 @@
+//! Framed request and reply exchange shared only with the daemon.
+use crate::{model::*, settings::*};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{io, path::PathBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Bump the supported range only for an incompatible client/daemon protocol change.
+pub const REVISION: u16 = 1;
+/// Bound allocation on each frame. A full replay is sent in separately paged frames.
+const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Hello {
+    pub minimum: u16,
+    pub maximum: u16,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Welcome {
+    pub minimum: u16,
+    pub maximum: u16,
+    pub revision: Option<u16>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Request {
+    Projects {
+        #[serde(with = "crate::platform::path_serde::option")]
+        launch: Option<PathBuf>,
+    },
+    Sessions {
+        #[serde(with = "crate::platform::path_serde::option")]
+        worktree: Option<PathBuf>,
+        query: Option<String>,
+    },
+    Create {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+        branch: Option<Place>,
+        target: Option<Target>,
+    },
+    Move {
+        id: SessionId,
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+    },
+    Remove {
+        id: SessionId,
+    },
+    Choose {
+        id: SessionId,
+        target: Target,
+    },
+    DefaultTarget {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+        branch: Option<Place>,
+    },
+    SetView {
+        id: SessionId,
+        view: SessionView,
+    },
+    MarkSeen {
+        id: SessionId,
+    },
+    Latest {
+        branch: Place,
+    },
+    UnavailableCheckout {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+    },
+    Workspace {
+        branch: Place,
+    },
+    Read {
+        id: SessionId,
+    },
+    Attach {
+        id: SessionId,
+    },
+    Send {
+        id: SessionId,
+        text: String,
+        target: Option<Target>,
+    },
+    Stop {
+        id: SessionId,
+    },
+    StopAll,
+    Permission {
+        id: SessionId,
+        request: String,
+        choice: String,
+    },
+    Catalog,
+    Probe {
+        agent: AgentId,
+        refresh: bool,
+    },
+    AgentSave {
+        agent: Box<CustomAgent>,
+        secrets: std::collections::BTreeMap<String, String>,
+        remove_secrets: Vec<String>,
+    },
+    AgentRemove {
+        agent: AgentId,
+    },
+    Registry,
+    Install {
+        spec: Box<RegistryInstallSpec>,
+    },
+    TrustList,
+    TrustCheck {
+        agent: AgentId,
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+    },
+    TrustGrant {
+        agent: AgentId,
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+        scope: TrustScope,
+        fingerprint: LauncherFingerprint,
+    },
+    TrustRevoke {
+        agent: AgentId,
+        scope: TrustScope,
+    },
+    AntigravityStatus,
+    AntigravityLogout,
+    AntigravityLoginStart,
+    AntigravityLoginState {
+        id: String,
+    },
+    AntigravityLoginPaste {
+        id: String,
+        code: String,
+    },
+    AntigravityLoginCancel {
+        id: String,
+    },
+    #[doc(hidden)]
+    PluginPipe {
+        token: String,
+    },
+    Plugins,
+    ConfigurePlugins {
+        plugins: Vec<Plugin>,
+    },
+}
+
+impl Request {
+    #[doc(hidden)]
+    pub fn workspace(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::Projects { launch } => launch.as_mut(),
+            Self::Sessions { worktree, .. } => worktree.as_mut(),
+            Self::Create { workspace, .. }
+            | Self::Move { workspace, .. }
+            | Self::DefaultTarget { workspace, .. }
+            | Self::UnavailableCheckout { workspace }
+            | Self::TrustCheck { workspace, .. }
+            | Self::TrustGrant { workspace, .. } => Some(workspace),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "camelCase")]
+pub enum Reply {
+    Failed(String),
+    Accepted,
+    Flag(bool),
+    String(String),
+    Projects(BranchListing),
+    Sessions(Vec<Session>),
+    Session(Box<Session>),
+    Latest(Option<Box<Session>>),
+    Workspace(#[serde(with = "crate::platform::path_serde::option")] Option<PathBuf>),
+    DefaultTarget(Option<Target>),
+    View(Box<View>),
+    Follow(Box<Follow>),
+    ReplayStart {
+        session: Box<Session>,
+        live_config_options: Vec<ConfigOption>,
+        handoff_from: Option<String>,
+        cursor: u64,
+    },
+    ReplayTurn(Box<Turn>),
+    ReplayEnd,
+    TrustRequired(Box<TrustRequirement>),
+    Trusted(Box<TrustRecord>),
+    TrustList(Vec<TrustRecord>),
+    AgentCatalog(Vec<CatalogEntry>),
+    AgentAvailability(Box<AgentAvailability>),
+    CustomAgent(Box<CustomAgent>),
+    Registry(Vec<RegistryEntry>),
+    Antigravity(AntigravityStatus),
+    Login(LoginState),
+    Plugins(Vec<Plugin>),
+}
+
+pub async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
+    let length = stream.read_u32().await?;
+    if length > FRAME_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Oversized Chat message",
+        ));
+    }
+    let mut bytes = vec![0; length as usize];
+    stream.read_exact(&mut bytes).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid Chat message"))
+}
+
+pub async fn write<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let length = u32::try_from(bytes.len())
+        .ok()
+        .filter(|&len| len <= FRAME_LIMIT)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Oversized Chat message"))?;
+    stream.write_u32(length).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await
+}

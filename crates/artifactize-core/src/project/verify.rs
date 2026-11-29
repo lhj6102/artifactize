@@ -87,7 +87,7 @@ pub(crate) async fn reserve(
             .to_str()
             .expect("generated run directory names are ASCII")
             .to_owned();
-        let _ = directory.keep();
+        directory.keep().map_err(|e| e.to_string())?;
         let run = Run {
             modes: options.modes.clone(),
             control: Some(crate::runs::Control::starting()?),
@@ -658,19 +658,4 @@ fn unchanged_declarations(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Error;
-    use crate::types::FailureCode;
-
-    #[test]
-    fn failure_identity_comes_from_the_variant_not_owner_diagnostic_text() {
-        let preparation = Error::Preparation("INPUT_CHANGED: text from a command".into());
-        assert_eq!(preparation.code(), FailureCode::PreparationFailed);
-        let changed = Error::InputChanged("declarations changed after acceptance.".into());
-        assert_eq!(changed.code(), FailureCode::InputChanged);
-        assert_eq!(
-            changed.to_string(),
-            "INPUT_CHANGED: declarations changed after acceptance."
-        );
-    }
-}
+mod tests;

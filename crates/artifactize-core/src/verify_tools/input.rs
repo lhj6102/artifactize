@@ -3,7 +3,7 @@ mod inspect;
 mod verify;
 
 pub(super) use inspect::{Inspection, RUN_LIST_LIMIT, Read};
-pub(super) use verify::{DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, Verify};
+pub(super) use verify::{MAX_WAIT_SECONDS, Verify};
 
 use super::{
     error::ArgumentsError,

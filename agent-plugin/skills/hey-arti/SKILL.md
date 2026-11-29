@@ -137,18 +137,18 @@ name an input it uses, or the edited file is excluded from that input's fingerpr
 (such as through `fingerprint.files`, `fingerprint.ignore`, or `.gitignore`). Propose the
 boundary or fingerprint fix, not an execution option.
 
-**Running verification**: start with `verify_start {scope}` (CLI: pass the matching
-selector to `artifactize verify`, such as `artifactize verify --all --wait` for the whole
-project or `artifactize verify <artifact-or-eval> --wait` for a targeted scope) and keep
-the Run ID; artifactize owns the Run, so ending your turn does not stop it. Follow with
-`verify_watch` when the host shows MCP progress, otherwise `verify_wait`. Once the Run
-settles, `verify_result` returns the Run verdict and paginated summaries of the Run's
-saved requests, and `request_show` reads a request's full saved result fields (or
-`request_logs` for runtime output). Tell the
-user what ran, what was reused, and who needs to act next (`speculate` is an optional
-per-Run choice supplied to `verify_start` or CLI `--speculate` to start downstream machine
-work early; [Runs and Workflows](https://artifactize.dev/docs/concepts/runs.html)
-covers scheduling, unselected obligations, and outcome precedence).
+**Running verification**: submit with `verify` and the agreed `scope` (CLI:
+`artifactize verify --all` for the whole project or `artifactize verify <artifact-or-eval>`
+for a targeted scope). Keep the Run ID, including when it comes in an MCP Task:
+artifactize owns the Run, so ending your turn does not stop it. Read the results with
+`run_show` (CLI: `artifactize run show RUN_ID --json`). While machine work can still run,
+use a bounded read such as `run_show` with `{"run": "RUN_ID", "seconds": 30}`
+(CLI: follow `artifactize run watch RUN_ID`). Use `request_show` for a request's saved
+result or `request_logs` for runtime output. Tell the user what ran, what was reused,
+and who needs to act next. If the outcome is `YELLOW`, stop observing and name the
+sign-offs for a person to answer in Review. Keep the focus on the result the user needs;
+[Runs and Workflows](https://artifactize.dev/docs/concepts/runs.html) covers options
+such as `speculate` (CLI `--speculate`) to start downstream machine work early.
 
 **Explaining a result**
 
@@ -163,9 +163,9 @@ covers scheduling, unselected obligations, and outcome precedence).
   missing program, a provider or schema failure, or `INPUT_CHANGED` when reviewed files
   changed while the check ran), or the Run itself ended `ERROR` (because of a Run-level
   preparation failure such as a failing fingerprint script, or a required eval ending
-  `ERROR` while other evals keep their saved verdicts; an explicit cancellation reports
-  `state: "cancelled"` in `verify_status`/`verify_wait`, `verdict: "CANCELLED"` in
-  `verify_result`, and `status: "ERROR"` with `control.failureCode: "CANCELLED"` in `run_show`).
+  `ERROR` while other evals keep their saved verdicts; an explicit Run cancellation via
+  `run_cancel` appears as `status: "ERROR"` with `control.failureCode: "CANCELLED"` in
+  `run_show`). Cancelling an MCP Task does not cancel the Run.
   Read `run_show` for Run-level failures and `request_show` for a failing request (plus
   `request_logs` when a runtime process ran, or `session_show` when an Agent conversation
   was saved) and fix the cause, not the verdict.

@@ -128,6 +128,7 @@ name = "artifactize"
 version = "0.0.0-dev"
 dependencies = [
  "artifactize-core",
+ "artifactize-foundation",
  "artifactize-mcp",
  "artifactize-tools",
  "axum",
@@ -154,13 +155,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "artifactize-acp"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "jsonschema",
+ "libc",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "artifactize-chat"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-acp",
+ "artifactize-chat-client",
+ "artifactize-foundation",
+ "artifactize-provider",
+ "futures-util",
+ "getrandom 0.4.3",
+ "globset",
+ "rig-core",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rusqlite",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "artifactize-chat-cli"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-chat-client",
+ "artifactize-provider",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "artifactize-chat-client"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "artifactize-core"
 version = "0.0.0-dev"
 dependencies = [
+ "artifactize-foundation",
+ "artifactize-harness",
+ "artifactize-provider",
  "artifactize-tools",
  "axum",
  "base64 0.22.1",
- "bytes",
  "chrono",
  "clap",
  "futures-util",
@@ -171,10 +252,8 @@ dependencies = [
  "jsonschema",
  "libc",
  "petgraph",
- "process-wrap",
  "reqwest",
  "rig-core",
- "rig-reqwest",
  "rusqlite",
  "semver",
  "serde",
@@ -199,6 +278,7 @@ dependencies = [
 name = "artifactize-desktop"
 version = "0.0.0-dev"
 dependencies = [
+ "artifactize-chat-client",
  "artifactize-core",
  "artifactize-tools",
  "base64 0.22.1",
@@ -230,6 +310,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "artifactize-foundation"
+version = "0.0.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "core-foundation-sys",
+ "getrandom 0.4.3",
+ "icu_casemap",
+ "icu_normalizer",
+ "icu_properties",
+ "libc",
+ "rustix",
+ "serde",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "artifactize-harness"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "clap",
+ "jsonschema",
+ "rig-core",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "artifactize-mcp"
 version = "0.0.0-dev"
 dependencies = [
@@ -239,13 +359,40 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "artifactize-provider"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "futures-util",
+ "getrandom 0.4.3",
+ "libc",
+ "reqwest",
+ "rig-core",
+ "rig-reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
  "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "artifactize-tools"
 version = "0.0.0-dev"
 dependencies = [
+ "artifactize-foundation",
  "base64 0.22.1",
  "clap",
  "globset",
@@ -783,6 +930,58 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "contract-tests-acp"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-acp",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "contract-tests-base"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-foundation",
+ "artifactize-provider",
+ "base64 0.22.1",
+ "rig-core",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "contract-tests-chat"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-chat-client",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "contract-tests-verify"
+version = "0.0.0-dev"
+dependencies = [
+ "artifactize-core",
+ "axum",
+ "libc",
+ "rmcp",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "cookie"
@@ -2209,6 +2408,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2edfd120d8445de853cf53a1abec916f638f933a70a6f4bf8f7e2d7b7f884e9"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "059fcda0fc8d33effc6633a8cf0d8a3c17caf7d7c91918fba9918744f501e4e8"
+
+[[package]]
 name = "icu_collections"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2216,6 +2437,7 @@ checksum = "fa68d21081c4a05d5a901a1c62add574c77048b6a1c67be3b50ce0b60d4ca513"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -2230,6 +2452,7 @@ checksum = "d56e28588da92eee5c3201a6eff33fabdd49b62269c8938d4ff050ce4d900deb"
 dependencies = [
  "displaydoc",
  "litemap",
+ "serde",
  "tinystr",
  "writeable",
  "zerovec",
@@ -2284,6 +2507,8 @@ checksum = "d27bbb9d3abbefac45d55f647c9de1d44aafcd1186eb91879afef17c396c3e73"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
+ "serde",
+ "stable_deref_trait",
  "writeable",
  "yoke",
  "zerofrom",
@@ -3491,6 +3716,8 @@ version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
+ "serde_core",
+ "writeable",
  "zerovec",
 ]
 
@@ -3587,6 +3814,8 @@ dependencies = [
  "indexmap 2.14.2",
  "nix",
  "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -3971,16 +4200,19 @@ version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab5023804cbe0304cbe06197ac16e645a0a0d0ffa2953bf735c15c2fa0213350"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "futures",
  "indexmap 2.14.2",
  "pastey",
  "pin-project-lite",
+ "process-wrap",
  "schemars 1.2.2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "uuid",
@@ -5320,6 +5552,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643"
 dependencies = [
  "displaydoc",
+ "serde_core",
  "zerovec",
 ]
 
@@ -5374,6 +5607,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 
@@ -6529,6 +6773,7 @@ dependencies = [
  "displaydoc",
  "yoke",
  "zerofrom",
+ "zerovec",
 ]
 
 [[package]]
@@ -6537,6 +6782,7 @@ version = "0.11.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb0464e17806c1d976d5cba29399c7f08e516e279e2ba493f63123b5fca67dd8"
 dependencies = [
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec-derive",

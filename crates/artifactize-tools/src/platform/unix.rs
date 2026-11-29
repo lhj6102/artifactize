@@ -1,81 +1,121 @@
 //! Unix executable lookup and process groups.
 
-use std::{io, os::unix::fs::PermissionsExt, path::Path};
+use std::io;
 
 mod desktop;
 pub(crate) use desktop::open_desktop;
 
-/// Resolves when the terminal hangs up (`SIGHUP`) or the process is asked to terminate
-/// (`SIGTERM`); a signal whose handler cannot be installed is never awaited.
-pub(crate) async fn hung_up() {
+/// Arm all terminal and termination signals now, before a call can spawn a child.
+pub(crate) fn stop_requested() -> io::Result<impl Future<Output = ()> + Send> {
     use tokio::signal::unix::{SignalKind, signal};
-    async fn delivered(kind: SignalKind) {
-        match signal(kind) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = hangup.recv() => {},
+            _ = terminate.recv() => {},
         }
-    }
-    tokio::select! {
-        () = delivered(SignalKind::hangup()) => {}
-        () = delivered(SignalKind::terminate()) => {}
-    }
-}
-
-/// Unix names programs exactly; extensions carry no meaning for lookup.
-pub(crate) const USES_PATHEXT: bool = false;
-
-/// Any execute bit is the declared-command preflight rule.
-const EXECUTE_BITS: u32 = 0o111;
-
-pub(crate) fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| {
-        metadata.is_file() && metadata.permissions().mode() & EXECUTE_BITS != 0
     })
 }
 
-/// A started program in a process group of its own, so that its children can be killed
-/// with it.
+/// A program and its own process group. Only `reap` may wait on the Tokio child;
+/// until `kill` takes the group, the unreaped child reserves its PID and group ID.
 pub(crate) struct Tree {
-    pub(crate) child: tokio::process::Child,
-    group: Option<GroupId>,
+    child: tokio::process::Child,
+    group: Option<rustix::process::Pid>,
+    exits: tokio::signal::unix::Signal,
 }
-
-/// A process group created by this launcher, never an arbitrary process identifier.
-struct GroupId(rustix::process::Pid);
 
 /// A group ID of zero selects the child's own PID as its new group ID.
 const CHILD_PID_AS_GROUP: i32 = 0;
 
 /// Start `command` as the leader of a new process group.
 pub(crate) fn spawn_tree(command: &mut tokio::process::Command) -> io::Result<Tree> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Subscribe before spawn so an exit between the first probe and recv wakes us.
+    let exits = signal(SignalKind::child())?;
     command.process_group(CHILD_PID_AS_GROUP);
     let child = command.spawn()?;
-    let group = child.id().map(|pid| {
-        let pid = i32::try_from(pid).expect("Unix process IDs fit pid_t");
-        GroupId(rustix::process::Pid::from_raw(pid).expect("a child's process ID is positive"))
-    });
-    Ok(Tree { child, group })
+    let pid = child.id().expect("a child not yet waited on has a PID");
+    let pid = i32::try_from(pid).expect("Unix process IDs fit pid_t");
+    let group = rustix::process::Pid::from_raw(pid).expect("a child's PID is positive");
+    Ok(Tree {
+        child,
+        group: Some(group),
+        exits,
+    })
 }
 
 impl Tree {
-    /// Kill every process left in the group; a group that has already gone is fine, any
-    /// other failure is the caller's.
-    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
-        if let Some(group) = self.group.take() {
-            match rustix::process::kill_process_group(group.0, rustix::process::Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+    pub(crate) fn take_output(
+        &mut self,
+    ) -> (tokio::process::ChildStdout, tokio::process::ChildStderr) {
+        (
+            self.child.stdout.take().expect("piped stdout"),
+            self.child.stderr.take().expect("piped stderr"),
+        )
+    }
+
+    /// Observe the leader's exit without freeing the group's numeric identity.
+    pub(crate) async fn exited(&mut self) -> io::Result<()> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        let group = self.group.expect("exit observation precedes cleanup");
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        loop {
+            match waitid(WaitId::Pid(group), options) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {
+                    self.exits.recv().await.ok_or_else(|| {
+                        io::Error::other("Child exit notifications ended unexpectedly.")
+                    })?;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Kill every remaining process before relinquishing the group's identity.
+    fn kill(&mut self) -> io::Result<()> {
+        if let Some(group) = self.group.take() {
+            kill_group(group)?;
+        }
         Ok(())
+    }
+
+    /// Kill the group before the only wait that consumes the leader's exit status.
+    pub(crate) async fn reap(&mut self) -> io::Result<std::process::ExitStatus> {
+        if let Err(error) = self.kill() {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+            return Err(error);
+        }
+        self.child.wait().await
+    }
+}
+
+fn kill_group(group: rustix::process::Pid) -> io::Result<()> {
+    match rustix::process::kill_process_group(group, rustix::process::Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::PERM) => {
+            use artifactize_foundation::platform::process::{child_identity, kill_saved_group};
+
+            // Darwin may refuse a signal to a zombie-only group. Use Foundation's
+            // fallback while the unreaped leader still reserves the group ID.
+            kill_saved_group(child_identity(group.as_raw_pid() as u32)?)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        // A drop has no caller to report to; the launcher has already killed and reported.
+        // Also handles a dropped future: while `group` is set, Tokio hasn't reaped it.
         let _ = self.kill();
     }
 }

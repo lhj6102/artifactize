@@ -8,8 +8,8 @@ import { BatchLifecycle } from "./batch-lifecycle.ts";
 import { buildFolder, checkE2eApp, cleanup, runStep, stageCandidateBinaries, workspace } from "./build.ts";
 import { own } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
-import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, xwdPng } from "./platform.ts";
-import { exists, nativePath, newDirectory, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
+import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, programPath, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, withPathFirst, writeNodeCommand, xwdPng } from "./platform.ts";
+import { exists, makeDirectory, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
 import { batches } from "./run.ts";
 
 it("batches scenarios in order, at most `size` apps at once, one that runs alone or is started again by itself", () => {
@@ -33,12 +33,21 @@ it("keeps a display frame as PNG without a WebDriver session", () => {
   assert.throws(() => xwdPng(frame.subarray(0, 115)), /truncated/);
 });
 
-it("gives a fixture's programs homes inside it and none of the person's credentials", () => {
+it("gives a fixture's programs homes inside it and none of the person's credentials or Chat agents", () => {
   const root = newDirectory(scratchDirectory(), "desktop-environment-test-");
   const saved = { ...process.env };
   try {
     Object.assign(process.env, { OPENAI_API_KEY: "secret", ARTIFACTIZE_REMOTE: "on", GIT_DIR: "/elsewhere", KEEP_ME: "kept" });
+    // The person's own Antigravity CLI, installed beside another program of theirs.
+    const agents = makeDirectory(nativePath(root, "person-agents"));
+    writeNodeCommand(agents, "agy", "UNUSED");
+    const tools = makeDirectory(nativePath(root, "person-tools"));
+    writeNodeCommand(tools, "tool", "UNUSED");
+    Object.assign(process.env, withPathFirst(process.env, [agents, tools]));
     const env = environment({ root });
+    const folders = programPath(env);
+    assert.ok(!folders.includes(agents), "the folder of the person's agent is off PATH");
+    assert.ok(folders.includes(tools), "the person's other programs stay on PATH");
     assert.equal(env.OPENAI_API_KEY, undefined);
     assert.equal(env.GIT_DIR, undefined);
     assert.equal(env.ARTIFACTIZE_REMOTE, "off");
@@ -250,18 +259,22 @@ it("keeps isolated build targets by default and copies binaries without removing
   const fakeTarget = newDirectory(parent, "fake-target-");
   const builtCli = nativePath(fakeTarget, "cli-bin");
   const builtApp = nativePath(fakeTarget, "app-bin");
+  const builtDaemon = nativePath(fakeTarget, "daemon-bin");
   writeText(builtCli, "cli");
   writeText(builtApp, "app");
+  writeText(builtDaemon, "daemon");
 
-  const candidate = stageCandidateBinaries(shared.root, builtCli, builtApp);
+  const candidate = stageCandidateBinaries(shared.root, builtCli, builtApp, builtDaemon);
   assert.equal(samePath(candidate.cli, builtCli), false);
   assert.equal(samePath(candidate.app, builtApp), false);
+  assert.equal(samePath(parentOf(candidate.daemon), parentOf(candidate.app)), true, "the app finds its daemon beside it");
   assert.equal(samePath(candidate.app, nativePath(shared.root, ".", candidate.app.slice(shared.root.length + 1))), true);
 
   cleanup(candidate.root);
   assert.equal(exists(candidate.root), false);
   assert.equal(exists(builtCli), true);
   assert.equal(exists(builtApp), true);
+  assert.equal(exists(builtDaemon), true);
 });
 
 it("reuses prepared process-tree resources across repeated steps and cleans them up", async () => {

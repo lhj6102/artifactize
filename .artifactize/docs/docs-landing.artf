@@ -11,7 +11,7 @@ artf docs-landing : files & landing-preview = {
   parts = [docs-landing-board]
   path = "website/landing/"
 
-  eval follows-rules : reviewer = {
+  eval follows-rules : standard = {
     title = "The landing page follows the introduction rules"
     red_at = "P1"
     instruction = """
@@ -23,7 +23,7 @@ artf docs-landing : files & landing-preview = {
     """
   }
 
-  eval follows-write-in-korean : reviewer = {
+  eval follows-write-in-korean : standard = {
     title = "The Korean landing page follows the Korean writing rules"
     red_at = "P1"
     instruction = """
@@ -35,7 +35,7 @@ artf docs-landing : files & landing-preview = {
     """
   }
 
-  eval translates-ko : reviewer = {
+  eval translates-ko : standard = {
     title = "The Korean landing page conveys the same content and links as the English one"
     red_at = "P1"
     instruction = """

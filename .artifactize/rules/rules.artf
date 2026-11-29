@@ -23,7 +23,7 @@ artf rules-frontend-style = rule!(file = "DEV-FRONTEND.md")
 artf rules-platform = rule!(
   file = "DEV-PLATFORM.md",
   extra_evals = {
-    eval serves-purpose : reviewer = {
+    eval serves-purpose : standard = {
       title = "Every platform rule serves the checklist's purpose, and none overlap or contradict"
       red_at = "P1"
       instruction = """
@@ -46,12 +46,10 @@ artf rules-platform = rule!(
   },
 )
 
-artf rules-chat-acp = rule!(file = "CHAT-ACP.md")
-
 artf rules-write-in-korean = rule!(
   file = "WRITE-IN-KOREAN.md",
   extra_evals = {
-    eval follows-itself : reviewer = {
+    eval follows-itself : standard = {
       title = "The Korean writing rules follow themselves"
       red_at = "P1"
       instruction = """

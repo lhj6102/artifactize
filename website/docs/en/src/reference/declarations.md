@@ -53,7 +53,7 @@ artf cli = rust-crate!(
 - **Comments** start with `//` and run to the end of the line. Layout and comments carry no meaning.
 - **Strings** are `"…"` on one line, with JSON's escapes (`\"`, `\\`, `\n`, `\t`, `\uXXXX`, …), or `"""…"""` across lines: the line break after the opening quotes, a last line holding only the closing quotes' indentation, and the indentation every line shares are dropped, and a backslash at a line's end joins the next line. Inside a string, `@{…}` is a [slot](#slots); write `@@{` for a literal `@{`. Other braces (`{#id}`, `{"json": true}`, `${HOME}`) are ordinary text. `'''…'''` is a raw string: no escapes and no slots.
 - **Values** are strings, integers, `true`/`false`, lists `[a, b]`, blocks `{ key = value }` (entries separated by line breaks or commas), names (an Artifact, a toolset, a profile, a parameter), calls `name(key = value, …)` and macro calls `name!(key = value, …)`. An optional field is left out rather than given an empty value.
-- **Names** of Artifacts, toolsets, profiles and macros start with a letter and use letters, digits, `-` and `_`. They share one namespace across every file of the project: a name is declared once, as an Artifact, a toolset, a macro or a profile, and is unique ignoring case; avoid Windows device names such as `con` or `nul`. Eval IDs are unique within their Artifact.
+- **Names** start with an ASCII letter and use ASCII letters, digits, `-` and `_`. Toolset names can have dot-separated segments, as in `plugin.checks`. Artifacts, toolsets, macros and profiles share one project-wide namespace: you cannot declare the same name twice. Two Artifact names also cannot differ only in case. Use the declared spelling when referring to a name. Avoid Windows device names such as `con` or `nul` for Artifacts. Eval IDs are unique within their Artifact.
 
 ## Declarations {#declarations}
 
@@ -82,13 +82,13 @@ artf app : files & html = {
 
 | Field | Rules |
 |---|---|
-| `path` | **Required.** Project-root-relative local path using `/` (`"dir/"` or `"./"` for a folder—trailing `/` required—or `"file.ext"` for a single regular file), or a Live URI (for example `"https://example.com"`; unlike the HTTP(S)-only built-in `open` tool, Live targets accept other URI schemes as well). |
-| `: TOOLSETS` | The [toolsets](../guides/tools.md) it composes, joined with `&`: built-in ones (`files`, `markdown`, `artifactize`), an installed [plugin](../guides/viewer-plugins.md)'s, or the project's own `tool` declarations. Two composed tools with one qualified name must be identical. |
+| `path` | **Required.** Project-root-relative local path using `/` (`"dir/"` or `"./"` for a folder—trailing `/` required—or `"file.ext"` for a single regular file), or a Live URI (for example `"https://example.com"`). Live targets accept other URI schemes too; the built-in `open` tool accepts only HTTP(S) URLs when given a URL. |
+| `: TOOLSETS` | The [toolsets](../guides/tools.md) it composes, joined with `&`: built-in ones (`files`, `markdown`, `artifactize`), an installed [plugin](../guides/viewer-plugins.md)'s, or the project's own `tool` declarations. Two composed tools with the same qualified name and audience must be identical. |
 | `select` | Optional list of relative paths inside a folder `path`, defining an **aspect**. Not allowed on file or Live Artifacts. |
 | `parts` | Optional list of Artifact names composing this whole. Cannot contain self-references or cycles. |
 | `basis` | Optional boolean (`true` waives only this Artifact's own reviews; prohibited when it has evals). |
 | `tags` | Optional list of nonblank display strings (shown in `status` and `config graph`). |
-| `fingerprint` | Optional:<br>• **Folder**: omit for default `artifactsum`, `{ files? = [...], ignore? = [...] }` (`files` defaults to `["."]` and `ignore` to `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, or `false`.<br>• **Aspect**: omit for default `artifactsum` over `select`, `{ files = [...], ignore? = [...] }` (`files` required and within `select`), `script(…)`, or `false`.<br>• **File**: omit or `{ files = ["<target-filename>"] }` (no `ignore`), `script(…)`, or `false`.<br>• **Live**: omit (no snapshot), `script(…)`, or `false`.<br>• **Definitions** (a target under `.artifactize/`): omit for the semantic definitions fingerprint.<br>See [Fingerprints and Reuse](../concepts/reuse.md#fingerprints-artifactsum-script-false). |
+| `fingerprint` | Optional:<br>• **Folder**: omit for default `artifactsum`, `{ files? = [...], ignore? = [...] }` (`files` defaults to `["."]` and `ignore` to `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, or `false`.<br>• **Aspect**: omit for default `artifactsum` over `select`, `{ files = [...], ignore? = [...] }` (`files` required and within `select`), `script(…)`, or `false`.<br>• **File**: omit or `{ files = ["<target-filename>"] }` (no `ignore`), `script(…)`, or `false`.<br>• **Live**: omit (no snapshot), `script(…)`, or `false`.<br>• **Definitions** (a folder or file target under `.artifactize/`): omit for the semantic definitions fingerprint.<br>See [Fingerprints and Reuse](../concepts/reuse.md#fingerprints-artifactsum-script-false). |
 | `eval ID …` | Its evals, in the order written ([Eval fields](#eval-fields-evalsid)). `...block` spreads a block of `eval` declarations, such as a macro parameter's. |
 
 ## Eval fields {#eval-fields-evalsid}
@@ -109,12 +109,12 @@ artf app : files & html = {
 
 ## Slots {#slots}
 
-A slot names something inside a string; Artifactize resolves it and records the relation it declares.
+A slot names something inside a string. Only references in the eval itself make another Artifact an [eval input](../concepts/artifacts.md#eval-dependencies).
 
 | Slot | Where | Becomes |
 |---|---|---|
 | `@{artf NAME}` | Agent and Human `instruction`, tool `description` (`@{artf self}` only) | The Artifact's name. Naming another Artifact makes it an input of the eval, and its tools join the review. |
-| `@{path NAME}`, `@{path NAME/sub/path}` | runtime `args`, tool `args` | The absolute path (or Live URI) of the Artifact or a path inside it. A File Artifact's slot takes no `/sub/path`. Naming another Artifact makes it an input. |
+| `@{path NAME}`, `@{path NAME/sub/path}` | runtime `args`, fingerprint script `args`, JSON Agent command `args`, Human tool `args`, session `start`/`stop` command `args` | The absolute path (or Live URI) of the Artifact or a path inside it. A file Artifact’s slot takes no `/sub/path`. Only a slot in the runtime eval’s own `args` adds an eval input. If a review tool reads another Artifact, also name it with `@{artf NAME}` in the eval’s `instruction`. |
 | `@{param NAME}` | inside a macro, in `path` and arguments | The macro parameter's value as text. |
 
 `self` is the Artifact being declared. In a toolset or a macro, `self` is bound late: it is the Artifact that composes the toolset or that the macro makes. A slot naming a missing Artifact or parameter is an error at its line.
@@ -134,10 +134,10 @@ tool review = {
 A toolset declares tools for two audiences, and sessions:
 
 - `agent NAME = builtin(op = "...", args? = [...], description? = "...")` or `command(description, protocol = "json"|"plain", command, args, input_schema?, execution_paths?, timeout_ms?, session?)`: tools an Agent review calls. `args` is required for the `declarations`, `graph`, `help` and `section` builtins and optional for fixed-target `read`/`list`; see [Built-in tools](../guides/tools.md#builtin-tools).
-- `human NAME = builtin(op = "...", args = [...], description?, kind?)` or `command(description, kind = "launch"|"output", command, args, timeout_ms?)` (`timeout_ms` bounds `output` commands and does not apply to `launch`), or, in a plugin with a viewer, `viewer(description = "...")`, which opens its Artifact Viewer in the desktop app.
+- `human NAME = builtin(op = "...", args? = [...], description?, kind?)` or `command(description, kind = "launch"|"output", command, args, timeout_ms?)` (`timeout_ms` bounds `output` commands and does not apply to `launch`), or, in a plugin with a viewer, `viewer(description = "...")`, which opens its Artifact Viewer in the desktop app.
 - `session NAME = session(start = command(command, args, execution_paths?), stop = command(command, args, execution_paths?))`: a harness session that Agent tools bind with `session = "NAME"` (`start` and `stop` take no `timeout_ms`; bound tools declare their own).
 
-A tool's qualified name is `NAMESPACE.TOOL` (`review.coverage`); on an Artifact, a reviewer calls it `NAMESPACE_TOOL_ARTIFACT` with dots as `_` (`review_coverage_spec`). An Artifact gets its tools by composing the toolset (`artf spec : files & review`); an Agent or Human eval reviews with the tools of its own Artifact and of every Artifact its instruction names. Compose a built-in toolset instead of declaring one that repeats it.
+A tool’s qualified name is `NAMESPACE.TOOL` (`review.coverage`). Agent reviewers call it as `NAMESPACE_TOOL_ARTIFACT`, with dots replaced by `_` (`review_coverage_spec`); Human reviewers see the qualified name grouped by Artifact. An Artifact gets its tools by composing the toolset (`artf spec : files & review`); an Agent or Human eval reviews with the tools of its own Artifact and of every Artifact its instruction names. Compose a built-in toolset instead of declaring one that repeats it.
 
 ## Agent profiles {#project-settings}
 
@@ -153,7 +153,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 ```
 
 - **Fields**: a setting takes `backend` and `model`, and optionally `reasoning`, `timeout_ms`, `max_tool_calls` and `max_tokens`, as described in [Agent evals](../concepts/evals.md#agent-evals). Every branch is a complete setting: nothing is inherited from `default`.
-- **Choosing by the environment**: `match VARIABLE { default => { … }, LABEL => { … } }` runs the branch named by the environment variable's value. `default` is required and runs while the variable is unset or empty, or names a label this profile does not have but another profile does. A value that no profile's `match` on that variable names is an error, so a misspelt value never runs silently as `default`. Every branch is checked, the ones the environment does not select included. A Run records the values it read in its saved graph.
+- **Choosing by the environment**: `match VARIABLE { default => { … }, LABEL => { … } }` runs the branch named by the environment variable's value. `default` is required and runs while the variable is unset or empty, or is set to a label declared for that variable by another profile but not this one. If no profile declares that label for the variable, the value is an error. Every branch is checked, even when it is not selected. A Run records the values it read in its saved graph.
 - **Use**: an Agent eval names a profile (`eval review : reviewer = { … }`).
 - **Reuse and fingerprints**: a profile is how an eval runs, not what it judges, so no profile or branch changes an Eval definition hash, reuse key or definitions fingerprint.
 
@@ -171,7 +171,7 @@ Every eval's result has one shape: `{ verdict, kind, issues }`, with `kind` one 
 
 - **Agent**: each issue is `{ priority, reason }`; the verdict comes from `red_at`.
 - **Human**: each issue is `{ reason }`, one thing the Artifact must change. A person answers `GREEN` with no issues, or `RED` with at least one.
-- **Runtime**: `RED` keeps one issue `{ exitCode, reason }`, the end of what the command printed; the full output stays in the attempt's logs (`artifactize request logs REQUEST_ID`). Runtime results also carry `durationMs`.
+- **Runtime**: `RED` keeps one issue `{ exitCode, reason }`, the end of what the command printed; the captured output stays in the attempt's logs (`artifactize request logs REQUEST_ID`). Runtime results also carry `durationMs`.
 
 ## Migrating and renaming definitions {#upgrading-an-in-tree-project}
 

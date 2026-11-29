@@ -102,6 +102,10 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
     let mut written = Vec::new();
     for (file, text) in converted.files {
         let path = definitions.join(&file);
+        for component in file.components() {
+            crate::platform::paths::portable_component(component.as_os_str())
+                .map_err(|error| ConfigError::new(&path, error))?;
+        }
         // An existing file may be taken over only by its own exact name, as an old definition
         // being converted in place; one differing only in case is the same file on some volumes.
         let taken = match (path.parent(), path.file_name()) {

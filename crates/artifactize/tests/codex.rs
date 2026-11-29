@@ -70,12 +70,14 @@ impl Project {
     }
 
     fn credentials(&self) -> PathBuf {
-        self.state.join("auth/codex.json")
+        self.state
+            .with_file_name("state.provider")
+            .join("codex.json")
     }
 
     /// artifactize's own sign-in, as `login codex` saves it.
     fn sign_in(&self, access: &str, expires_at: u64) {
-        let auth = self.state.join("auth");
+        let auth = self.credentials().parent().unwrap().to_path_buf();
         support::os::create_private_dir_all(&auth);
         let credentials = json!({"access_token":access,"refresh_token":"stored-refresh",
             "account_id":"account-1","expires_at":expires_at,"saved_at":1});

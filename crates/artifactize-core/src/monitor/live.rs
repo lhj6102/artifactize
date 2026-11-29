@@ -123,7 +123,7 @@ impl Place {
     pub async fn checked_workspace(&self, workspace: PathBuf) -> Result<PathBuf, String> {
         let place = self.clone();
         crate::task::blocking(move || {
-            if !workspace.is_dir() {
+            if !crate::platform::paths::target_is_dir(&workspace) {
                 return Err("This worktree no longer exists.".into());
             }
             let path =
@@ -162,7 +162,8 @@ impl Project {
 }
 
 /// One Run of a branch as its chip shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Chip {
     pub id: RunId,
     pub status: RunStatus,
@@ -173,7 +174,7 @@ pub struct Chip {
 }
 
 /// A live branch and its Runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Branch {
     pub place: Place,
     /// The project's name: its repository's or folder's.
@@ -182,6 +183,7 @@ pub struct Branch {
     pub name: String,
     /// Where its Current is scanned and its Artifacts' tools run: the worktree (or folder) as it
     /// is now, at the workspace its newest Run used (or the app was started for) within it.
+    #[serde(with = "crate::platform::path_serde")]
     pub workspace: PathBuf,
     /// Its Runs, oldest first.
     pub runs: Vec<Chip>,

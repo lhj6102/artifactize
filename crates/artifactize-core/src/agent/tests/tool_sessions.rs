@@ -86,14 +86,14 @@ async fn owned_review(fixture: &OwnedFixture, cancellation: CancellationToken) -
         ),
         final_openai(),
     ]);
-    let client = Client::Openai(
+    let client = Client(artifactize_provider::llm::Client::from_openai(
         Box::new(
             OpenAIConfig::new("fake-key")
                 .connect(http)
                 .responses("exact-model"),
         ),
         "fake-key".into(),
-    );
+    ));
     let mut recorder = session::Recorder::off(&SESSION.parse().unwrap());
     let result = review(
         &client,

@@ -1,8 +1,8 @@
 // Repositories and state for the scenarios, made only through the real `artifactize` CLI and
 // Git, each in its scenario's own folder with an environment that never reaches the person's.
-import { readCandidate } from "../build.ts";
-import { isolatedEnvironment, portablePath, type Environment } from "../platform.ts";
-import { makeDirectory, nativePath, readTextIfExists, removeTree, runProgram, runProgramAsync, runProgramOk, serveLoopbackHttp, updateDatabase, writeText, type NativePath } from "../portable.ts";
+import { readCandidate, workspace } from "../build.ts";
+import { folderHoldsCommand, isolatedEnvironment, portablePath, stopChatDaemons, withPathFirst, type Environment } from "../platform.ts";
+import { makeDirectory, nativePath, readText, readTextIfExists, removeTree, runProgram, runProgramAsync, runProgramOk, serveLoopbackHttp, updateDatabase, writeText, type NativePath } from "../portable.ts";
 import { check, commandFields, declareArtifact, evalBlock, humanEval, indent, runtimeProfile, type Definition, type Operation, writeProfiles } from "./declarations.ts";
 import type { Owned } from "./owned.ts";
 
@@ -20,8 +20,33 @@ function personal(name: string): boolean {
       "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR"].includes(name);
 }
 
+/** The programs Chat probes on PATH for a ready agent: the `program` of each built-in ACP
+ * preset, read from the product's own catalog so that a preset added there is left out here
+ * too. */
+function chatAgentPrograms(): string[] {
+  const catalog = readText(nativePath(workspace, "crates", "artifactize-acp", "src", "catalog.rs"));
+  const presets = /\bpub const PRESETS: &\[Preset\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";
+  const programs = [...presets.matchAll(/^\s*program: "([^"]+)",$/gm)].map((match) => match[1]);
+  if (!programs.length) throw new Error("found no Chat agent preset in crates/artifactize-acp/src/catalog.rs; the fixtures cannot leave the person's agents out");
+  return programs;
+}
+
+let agentPrograms: string[] | undefined;
+const holdsAgent = new Map<string, boolean>();
+/** Whether `folder` holds a program Chat would take for an agent; each folder is looked at once
+ * per process. */
+function holdsChatAgent(folder: string): boolean {
+  let holds = holdsAgent.get(folder);
+  if (holds === undefined) {
+    agentPrograms ??= chatAgentPrograms();
+    holds = agentPrograms.some((name) => folderHoldsCommand(folder, name));
+    holdsAgent.set(folder, holds);
+  }
+  return holds;
+}
+
 /** The environment the app, the CLI and Git get for `fixture`: the person's own homes,
- * credentials and Git settings replaced by the fixture's. */
+ * credentials, Git settings and Chat agents replaced by the fixture's. */
 export function environment(fixture: Pick<Fixture, "root">): Environment {
   const git = makeDirectory(nativePath(fixture.root, "git"), { private: true });
   const config = nativePath(git, "config");
@@ -30,7 +55,9 @@ export function environment(fixture: Pick<Fixture, "root">): Environment {
     writeText(config, `[user]\nname = Fixture\nemail = fixture@example.invalid\n[core]\nhooksPath = ${JSON.stringify(hooks)}\n[commit]\ngpgSign = false\n[credential]\nhelper =\n`);
   }
   return {
-    ...isolatedEnvironment(fixture.root, personal),
+    // A person's own agent, installed on this machine, never answers a scenario's Chat; a
+    // scenario that needs one puts its stand-in first on PATH.
+    ...withPathFirst(isolatedEnvironment(fixture.root, personal), [], (folder) => !holdsChatAgent(folder)),
     ARTIFACTIZE_REMOTE: "off", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0",
   };
 }
@@ -46,10 +73,12 @@ export function initRepo(fixture: Fixture, repo = fixture.repo): void {
   git(fixture, repo, "init", "-q", "--initial-branch=master", repo);
 }
 
-/** The scenario's fixture: its repository `repo` and its state, whose Runs teardown cancels. */
+/** The scenario's fixture: its repository `repo` and its state, whose Runs teardown cancels
+ * once the Chat daemon the app started beside that state has stopped. */
 export function newFixture(own: Owned): Fixture {
   const fixture = { root: own.root, repo: nativePath(own.root, "repo"), state: nativePath(own.root, "state") };
   own.defer(() => cancelRuns(fixture));
+  own.defer(() => stopChatDaemons(fixture.root));
   return fixture;
 }
 
