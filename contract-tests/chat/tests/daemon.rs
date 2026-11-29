@@ -81,7 +81,7 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
     )
     .await;
     fixture.assert_duplicate_refused().await;
-    let saved = fixture.settled(&session.id).await;
+    let saved = fixture.settled(&session.id, 1).await;
     assert_eq!(
         saved.turns[0].user, "Use the moved workspace.",
         "CD-SINGLE-OWNER: the original owner still serves its conversation after the duplicate attempt"
@@ -164,7 +164,7 @@ async fn detached_turn(
     support::wait_for(|| saw("detached-progress-reply")).await;
     std::fs::write(gate, "allow the detached turn to end").unwrap();
     support::wait_for(|| saw("finished-detached")).await;
-    let saved = support::settled(client, id).await;
+    let saved = support::settled(client, id, 1).await;
     let turn = &saved.turns[0];
     assert_eq!(
         turn.state,
@@ -206,7 +206,7 @@ async fn cd_direct_turn_continues_detached_and_retains_partial_output_after_a_cr
             .iter()
             .any(|block| matches!(block, Block::Text { text } if text.contains(marker)))
     };
-    for (prompt, crash) in [(detached, false), (interrupted, true)] {
+    for (turn_number, prompt, crash) in [(1, detached, false), (2, interrupted, true)] {
         let mut stream = fixture.client.attach(session.id.clone()).await.unwrap();
         next(&mut stream).await;
         fixture.post(&session.id, prompt).await;
@@ -220,6 +220,17 @@ async fn cd_direct_turn_continues_detached_and_retains_partial_output_after_a_cr
                 partial.push_str(&text);
             }
         }
+        if crash {
+            // Live delivery and persistence are separate observations. Read the daemon's
+            // saved view while the provider is still holding this turn open.
+            support::wait_for_view(&fixture.client, &session.id, |view| {
+                view.session.running
+                    && view.turns.get(turn_number - 1).is_some_and(|turn| {
+                        turn.user == prompt && progress(turn, "visible direct progress.")
+                    })
+            })
+            .await;
+        }
         drop(stream);
         if crash {
             fixture.daemon.kill().await.unwrap();
@@ -228,7 +239,7 @@ async fn cd_direct_turn_continues_detached_and_retains_partial_output_after_a_cr
         } else {
             provider.release();
         }
-        let view = fixture.settled(&session.id).await;
+        let view = fixture.settled(&session.id, turn_number).await;
         let turn = view.turns.last().unwrap();
         assert_eq!(turn.user, prompt);
         assert!(
@@ -250,7 +261,7 @@ async fn cd_direct_turn_continues_detached_and_retains_partial_output_after_a_cr
         }
     }
     fixture.post(&session.id, follow_up).await;
-    let view = fixture.settled(&session.id).await;
+    let view = fixture.settled(&session.id, 3).await;
     assert_eq!(view.turns.len(), 3);
     assert_eq!(view.turns[1].state, TurnState::Interrupted);
     assert_eq!(view.turns[2].state, TurnState::Completed);
@@ -376,7 +387,7 @@ async fn check_permission_answers(
         .join("release-agent")
         .with_extension("permission");
     std::fs::write(&gate, "finish the permission turn").unwrap();
-    let saved = fixture.settled(&session.id).await;
+    let saved = fixture.settled(&session.id, 1).await;
     std::fs::remove_file(gate).unwrap();
     assert_eq!(saved.turns[0].state, TurnState::Completed);
     assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Plan { steps } if steps.iter().any(|step| step.content == "Fixture plan step"))),
@@ -401,7 +412,7 @@ async fn check_permission_answers(
         )
     })
     .await;
-    let view = fixture.settled(&session.id).await;
+    let view = fixture.settled(&session.id, 2).await;
     assert!(
         matches!(view.turns[1].state, TurnState::Failed { .. }),
         "CC-TYPED: failure is distinct from completion, Stop or interruption"
@@ -426,7 +437,7 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
     let target = fixture.configure_agent().await;
     let session = fixture.session(Some(target)).await;
     fixture.post(&session.id, "backpressure fixture").await;
-    let baseline = fixture.settled(&session.id).await;
+    let baseline = fixture.settled(&session.id, 1).await;
     assert_eq!(baseline.turns[0].state, TurnState::Completed);
     assert_padding(&baseline.turns[0]);
     let mut first = fixture.client.attach(session.id.clone()).await.unwrap();
@@ -528,7 +539,7 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
         finish(&mut second, &mut live_second)
     );
     assert_eq!(first_idle, second_idle, "CC-MANY-CLIENTS: same final state");
-    let saved = fixture.settled(&session.id).await;
+    let saved = fixture.settled(&session.id, 2).await;
     assert_eq!(saved.turns[1].user, "ordered fixture");
     let authority = view_order(&saved.turns[1]).collect::<Vec<_>>();
     assert_eq!(
@@ -665,7 +676,7 @@ async fn cd_recovery_interrupts_and_reaps_an_agent_and_refuses_its_old_permissio
         let target = fixture.configure_agent().await;
         let idle = fixture.session(Some(target.clone())).await;
         fixture.post(&idle.id, "settled before the crash").await;
-        assert_eq!(fixture.settled(&idle.id).await.turns[0].state, TurnState::Completed);
+        assert_eq!(fixture.settled(&idle.id, 1).await.turns[0].state, TurnState::Completed);
         let session = fixture.session(Some(target)).await;
         let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
         next(&mut attached).await;
@@ -697,7 +708,7 @@ async fn cd_recovery_interrupts_and_reaps_an_agent_and_refuses_its_old_permissio
         let answer = fixture.client.call(Request::Permission { id: session.id.clone(), request: permission_id, choice: "yes".into() }).await;
         assert!(refused_permission(&answer), "CD-PERMISSION-ONCE: healthy successor refuses pre-restart permission");
         fixture.post(&session.id, "explicit recovery follow-up").await;
-        let view = fixture.settled(&session.id).await;
+        let view = fixture.settled(&session.id, 2).await;
         assert_eq!(view.turns.len(), 2);
         assert_eq!(view.turns[0].state, TurnState::Interrupted);
         assert_eq!(view.turns[1].user, "explicit recovery follow-up");
@@ -778,9 +789,8 @@ async fn cd_tasks_finish_without_clients_and_survive_restart_for_both_targets() 
                         && done.links.iter().any(|link| link.uri == "opaque:original/%2F?case=Yes#Here" && link.label.as_deref() == Some("Open fixture"))
                 )
             };
-            support::wait_for_async(|| async {
-                let view = fixture.settled(&session.id).await;
-                view.turns[0].blocks.iter().any(complete).then_some(())
+            support::wait_for_view(&fixture.client, &session.id, |view| {
+                support::turn_settled(view, 1) && view.turns[0].blocks.iter().any(complete)
             })
             .await;
             let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
@@ -808,7 +818,7 @@ async fn cd_tasks_finish_without_clients_and_survive_restart_for_both_targets() 
                     "CD-RECOVERY: following a Task does not resume the interrupted turn"
                 );
                 fixture.post(&session.id, "Continue on request.").await;
-                let after = fixture.settled(&session.id).await;
+                let after = fixture.settled(&session.id, 2).await;
                 assert_eq!(after.turns.len(), 2);
                 assert_eq!(after.turns[1].state, TurnState::Completed);
                 if direct {
@@ -980,7 +990,7 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
                 .iter()
                 .any(|row| row.uri == link.uri && row.label.as_deref() == Some("Web link"))
         );
-        let saved = fixture.settled(&session.id).await;
+        let saved = fixture.settled(&session.id, 1).await;
         support::scrubbed(&serde_json::to_string(&saved).unwrap());
         assert!(
             saved.turns[0]
@@ -1155,7 +1165,7 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
             output.contains(id.as_str()) && output.contains(&format!("{ANSWER}: {ORIGINAL_NOTES}")),
             "CC-CLI: run identifies the direct session and renders its answer"
         );
-        let before = fixture.settled(&id).await;
+        let before = fixture.settled(&id, 1).await;
         assert_direct_turn(&before.turns[0], ORIGINAL_NOTES);
         fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
         (moved, id, before_calls, fixture.observations().len())
@@ -1259,7 +1269,7 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
             delivered.contains(&moved_answer),
             "CD-SCRUBBED: live deltas include the provider answer that carried the canaries"
         );
-        let after = fixture.settled(&id).await;
+        let after = fixture.settled(&id, 2).await;
         assert_direct_turn(&after.turns[1], MOVED_NOTES);
         fixture.assert_plugin_workspace(after_move, &moved);
         support::scrubbed(&serde_json::to_string(&after).unwrap());
@@ -1298,7 +1308,7 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         fixture
             .post(&id, "next turn after the live move workspace-before")
             .await;
-        let returned = fixture.settled(&id).await;
+        let returned = fixture.settled(&id, 3).await;
         assert_direct_turn(&returned.turns[2], ORIGINAL_NOTES);
         fixture.assert_plugin_workspace(counts, &fixture.worktree);
     })
@@ -1315,7 +1325,7 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         let before_calls = fixture.observations().len();
         fixture.post(&acp.id, "before move plugin fixture").await;
         assert_eq!(
-            fixture.settled(&acp.id).await.turns[0].state,
+            fixture.settled(&acp.id, 1).await.turns[0].state,
             TurnState::Completed
         );
         fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
@@ -1339,7 +1349,7 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
     tokio::time::timeout(LIMIT, async {
         fixture.post(&acp.id, "after move plugin fixture").await;
         assert_eq!(
-            fixture.settled(&acp.id).await.turns[1].state,
+            fixture.settled(&acp.id, 2).await.turns[1].state,
             TurnState::Completed
         );
         fixture.assert_plugin_workspace(after_move, &moved);
@@ -1599,7 +1609,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     let list = support::cli_stdout(support::ssh_cli().arg("ls").output().await.unwrap());
     assert!(list.contains(id) && !list.contains(decoy.as_str()));
     support::assert_cli_attach_and_send(support::ssh_cli, id, "first remote CLI prompt").await;
-    support::settled(&remote, &session.id).await;
+    support::settled(&remote, &session.id, 2).await;
     let logs = support::cli_stdout(
         support::ssh_cli()
             .args(["logs", id])
@@ -1863,7 +1873,7 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
     let decoy_prompt = "stored before the checkpoint";
     fixture.post(&session.id, decoy_prompt).await;
     assert_eq!(
-        fixture.settled(&session.id).await.turns[0].state,
+        fixture.settled(&session.id, 1).await.turns[0].state,
         TurnState::Completed,
         "CD-OWN-STORE: the checkpoint includes a real conversation with the same session ID"
     );
@@ -1875,7 +1885,7 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
     let daemon_only = fixture.session(None).await;
     fixture.post(&session.id, prompt).await;
     assert_eq!(
-        fixture.settled(&session.id).await.turns[1].state,
+        fixture.settled(&session.id, 2).await.turns[1].state,
         TurnState::Completed,
         "CD-OWN-STORE: the daemon adds a turn absent from the checkpoint"
     );
@@ -1987,7 +1997,7 @@ async fn cd_no_artifactize_does_not_consult_runs_or_special_case_an_mcp_identity
             fixture
                 .post(&session.id, &format!("{configured} plugin fixture"))
                 .await;
-            let view = fixture.settled(&session.id).await;
+            let view = fixture.settled(&session.id, 1).await;
             assert_eq!(view.turns[0].state, TurnState::Completed);
             assert!(
                 view.turns[0].blocks.iter().any(
@@ -2078,7 +2088,7 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         )
     })
     .await;
-    let saved = fixture.settled(&session.id).await;
+    let saved = fixture.settled(&session.id, 1).await;
     assert_eq!(
         saved.turns[0].state,
         TurnState::Stopped,
@@ -2106,7 +2116,7 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         );
     }
     fixture.post(&session.id, "after the stopped turn").await;
-    fixture.settled(&session.id).await;
+    fixture.settled(&session.id, 2).await;
     let rows = fixture.observations();
     let replies: Vec<_> = rows
         .iter()

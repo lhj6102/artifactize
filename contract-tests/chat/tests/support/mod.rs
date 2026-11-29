@@ -1,6 +1,7 @@
 //! Self-contained native processes for the Chat API contracts.
 use artifactize_chat_client::{
-    AgentId, Attachment, Client, Follow, Reply, Request, Session, SessionId, Target,
+    AgentId, Attachment, Client, Follow, Reply, Request, Session, SessionId, Target, TurnState,
+    View,
     platform::{Endpoint, Listener, Owner},
     settings::CustomAgent,
 };
@@ -26,6 +27,11 @@ pub mod versions;
 
 pub const LIMIT: Duration = Duration::from_secs(25);
 const READY_CHECK: Duration = Duration::from_millis(25);
+const PEER_LEASE: &str = "CHAT_FIXTURE_PEER_LEASE";
+
+fn peer_lease(root: &Path) -> PathBuf {
+    root.join("peers-live")
+}
 
 #[track_caller]
 pub fn scrubbed(text: &str) {
@@ -165,6 +171,9 @@ impl Fixture {
         std::fs::create_dir_all(&worktree).unwrap();
         let log = root.path().join("daemon.log");
         let observations = root.path().join("mock-observations.jsonl");
+        let lease = peer_lease(root.path());
+        std::fs::File::create(&lease).unwrap();
+        daemon.env(PEER_LEASE, lease);
         let mut child = logged(&mut daemon, &log).spawn().unwrap();
         let endpoint = await_daemon(&log, &mut child).await;
         let client = Client::local(state.clone());
@@ -188,10 +197,16 @@ impl Fixture {
         audit.observe_all(&mut duplicate);
         let log = self.root.path().join("duplicate.log");
         let mut child = logged(&mut duplicate, &log).spawn().unwrap();
-        if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
-            child.kill().await.unwrap();
-        }
+        let status = tokio::time::timeout(LIMIT, child.wait())
+            .await
+            .expect("CD-SINGLE-OWNER: the second daemon did not refuse the state")
+            .unwrap();
         let output = std::fs::read_to_string(log).unwrap();
+        assert!(
+            !status.success()
+                && output.contains("A Chat daemon already owns this state directory."),
+            "CD-SINGLE-OWNER: the second daemon must refuse ownership: {status}: {output}"
+        );
         assert!(
             !output.contains(announcement::LISTENING),
             "CD-SINGLE-OWNER: the second daemon may not announce an endpoint: {output}"
@@ -214,6 +229,7 @@ impl Fixture {
     pub async fn start_again_with(&mut self, prepare: impl FnOnce(&mut Command)) {
         self.assert_logs_scrubbed();
         let mut command = daemon(&self.state);
+        command.env(PEER_LEASE, peer_lease(self.root.path()));
         prepare(&mut command);
         self.daemon = logged(&mut command, &self.log).spawn().unwrap();
         self.endpoint = await_daemon(&self.log, &mut self.daemon).await;
@@ -261,11 +277,11 @@ impl Fixture {
         let target = self.configure_agent().await;
         let session = self.session(Some(target)).await;
         self.post(&session.id, prompt).await;
-        self.settled(&session.id).await;
+        self.settled(&session.id, 1).await;
         session
     }
-    pub async fn settled(&self, id: &SessionId) -> artifactize_chat_client::View {
-        settled(&self.client, id).await
+    pub async fn settled(&self, id: &SessionId, turn: usize) -> View {
+        settled(&self.client, id, turn).await
     }
     pub async fn assert_live_clients_use_daemon(
         &self,
@@ -406,7 +422,7 @@ impl Fixture {
             )
         })
         .await;
-        let view = self.settled(id).await;
+        let view = self.settled(id, 3).await;
         let turn = view.turns.last().unwrap();
         assert_eq!(
             turn.user, sent,
@@ -596,7 +612,23 @@ impl Observations {
     }
 }
 
-pub async fn settled(client: &Client, id: &SessionId) -> artifactize_chat_client::View {
+/// Wait for the specified one-based turn, not the idle state from before it was submitted.
+pub async fn settled(client: &Client, id: &SessionId, turn: usize) -> View {
+    wait_for_view(client, id, |view| turn_settled(view, turn)).await
+}
+
+pub fn turn_settled(view: &View, turn: usize) -> bool {
+    !view.session.running
+        && view.turns.len() == turn
+        && view.turns.last().is_some_and(|turn| {
+            !matches!(
+                turn.state,
+                TurnState::Running | TurnState::WaitingPermission
+            )
+        })
+}
+
+pub async fn wait_for_view(client: &Client, id: &SessionId, ready: impl Fn(&View) -> bool) -> View {
     tokio::time::timeout(LIMIT, async {
         loop {
             let Some(Reply::View(view)) = client
@@ -606,14 +638,14 @@ pub async fn settled(client: &Client, id: &SessionId) -> artifactize_chat_client
             else {
                 panic!("read returned no conversation");
             };
-            if !view.session.running {
+            if ready(&view) {
                 return *view;
             }
             tokio::time::sleep(READY_CHECK).await;
         }
     })
     .await
-    .expect("saved turn settlement watchdog")
+    .unwrap_or_else(|_| panic!("saved conversation state watchdog for {id}"))
 }
 
 pub async fn configure_agent_for(
@@ -693,6 +725,8 @@ async fn allow_workspace(client: &Client, agent: &AgentId, workspace: &Path) {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // Signal gated peers before deleting the fixture; on Windows a peer can pin its cwd.
+        let _ = std::fs::remove_file(peer_lease(self.root.path()));
         kill_before_cleanup(&mut self.daemon);
         retire_endpoint(&self.endpoint);
         let _ = remove_fixture_directory(self.root.path());

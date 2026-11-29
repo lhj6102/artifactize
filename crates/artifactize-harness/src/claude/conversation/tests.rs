@@ -265,7 +265,7 @@ where
     let mut io = Observer::default();
     let (ours, theirs) = channel();
     let model: ModelId = MODEL.parse().unwrap();
-    let mut conversation = Conversation::new(
+    let conversation = Conversation::new(
         Session {
             server: mcp::Server::new(&tools),
             tools: &tools,
@@ -277,7 +277,9 @@ where
         ours,
     );
     let (result, ()) = tokio::join!(
-        async {
+        async move {
+            // Close both pipe halves on early return so the scripted peer sees EOF.
+            let mut conversation = conversation;
             let result = match conversation.initialize().await {
                 Ok(()) => run(&mut conversation).await,
                 Err(failure) => Err(failure),
