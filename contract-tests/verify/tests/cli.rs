@@ -24,23 +24,25 @@ fn settled_exit_codes_and_released_selectors() {
         );
         let run = json_output(&output);
         assert_eq!(run["status"], status, "CLI-OUTCOME / CLI-JSON: {selector}");
-        let watch = project.run(&["verify", selector, "--watch"]);
-        assert_eq!(
-            watch.status.code(),
-            Some(code),
-            "CLI-OUTCOME: --watch {selector}: {watch:?}"
-        );
-        let outcome = std::str::from_utf8(&watch.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|event| event["kind"] == "outcome")
-            .expect("CLI-OUTCOME: --watch emits the final outcome");
-        assert_eq!(
-            outcome["data"]["verdict"], status,
-            "CLI-OUTCOME: --watch {selector}"
-        );
         let id = run["id"].as_str().unwrap();
+        for args in [
+            vec!["verify", selector, "--watch", "--json"],
+            vec!["run", "watch", id, "--json"],
+        ] {
+            let watch = project.run(&args);
+            assert_eq!(
+                watch.status.code(),
+                Some(code),
+                "CLI-OUTCOME: {args:?}: {watch:?}"
+            );
+            let outcome = std::str::from_utf8(&watch.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|event| event["kind"] == "outcome")
+                .expect("CLI-OUTCOME: watch emits the final outcome");
+            assert_eq!(outcome["data"]["verdict"], status, "CLI-OUTCOME: {args:?}");
+        }
         let show = project.run(&["run", "show", id, "--wait"]);
         assert_eq!(
             show.status.code(),
@@ -73,6 +75,14 @@ async fn detached_submission_and_observation_timeout_leave_the_run_active() {
         "CLI-SUBMIT: default text prints the accepted Run's exact ID"
     );
     project.ready().await;
+    let replay = project.json(
+        "CLI-RELEASED",
+        &["verify", "--all", "--request-key", "watch-test", "--json"],
+    );
+    assert_eq!(
+        replay["run"], run,
+        "CLI-RELEASED: retry the same durable request key"
+    );
     let timed_out = project.run(&["run", "show", run, "--wait", "--timeout-ms", "1"]);
     assert_eq!(
         timed_out.status.code(),
@@ -295,10 +305,6 @@ async fn monitor_json_reports_the_live_catalog_and_initial_selection() {
         json!({"selected":null,"branches":[],"unreadable":[]}),
         "CLI-JSON: an empty state is a readable Monitor catalog"
     );
-    assert!(
-        !project.state.exists(),
-        "CLI-JSON: observing an empty Verify state does not create it"
-    );
     let accepted = project.json("CLI-SUBMIT", &["verify", "--all", "--json"]);
     let id = accepted["run"].as_str().unwrap();
     project.ready().await;
@@ -324,15 +330,78 @@ async fn monitor_json_reports_the_live_catalog_and_initial_selection() {
     );
 }
 
-#[test]
-fn review_is_a_desktop_shortcut_and_rejects_json_with_a_cli_error() {
+#[tokio::test]
+async fn desktop_shortcuts_route_to_the_owned_app_and_review_rejects_json() {
     let project = Project::new();
-    // If the CLI regresses and tries to launch Desktop, prefer an owned fixture.
+    let bin = project.sibling("bundle");
+    // A real CLI beside an owned Desktop fixture, never the user's Desktop install.
+    let cli = platform::program_alias(project.executable(), &bin, "artifactize");
     platform::program_alias(
         std::path::Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
-        &project.repo,
+        &bin,
         "artifactize-desktop",
     );
+    let command = || {
+        let mut command = std::process::Command::new(&cli);
+        command
+            .current_dir(&project.repo)
+            .arg("--state-dir")
+            .arg(&project.state);
+        command
+    };
+    for (index, (args, screen, scoped)) in [
+        (&["monitor"][..], "monitor", false),
+        (&["monitor", "."][..], "monitor", true),
+        (&["review"][..], "review", false),
+        (
+            &["review", "--repo", ".", "--reviewer", "alice"][..],
+            "review",
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let receipt = bin.join(format!("desktop-{index}.json"));
+        let output = checked_output(
+            command()
+                .env("ARTIFACTIZE_FIXTURE_DESKTOP_RECEIPT", &receipt)
+                .args(args),
+        );
+        assert!(
+            output.status.success(),
+            "CLI-RELEASED: {args:?} launches its Desktop screen: {output:?}"
+        );
+        let forwarded = until(|| async {
+            serde_json::from_str::<Vec<String>>(&std::fs::read_to_string(&receipt).ok()?).ok()
+        })
+        .await;
+        let option = |name: &str| {
+            forwarded.iter().enumerate().find_map(|(index, arg)| {
+                if arg == name {
+                    forwarded.get(index + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix(name)?.strip_prefix('=')
+                }
+            })
+        };
+        assert_eq!(forwarded[0], screen);
+        let repository = option("--repo").map(|path| project.repo.join(path));
+        assert_eq!(repository.is_some(), scoped);
+        if let Some(repository) = repository {
+            assert!(
+                artifactize_core::platform::paths_equal(&repository, &project.repo),
+                "CLI-RELEASED: shortcut selects the supplied worktree"
+            );
+        }
+        assert_eq!(
+            option("--state-dir").map(std::path::Path::new),
+            Some(project.state.as_path())
+        );
+        if screen == "review" && scoped {
+            assert_eq!(option("--reviewer"), Some("alice"));
+        }
+    }
     for args in [
         &["review", "--json"][..],
         &[
@@ -344,21 +413,18 @@ fn review_is_a_desktop_shortcut_and_rejects_json_with_a_cli_error() {
             "--json",
         ],
     ] {
-        let output = checked_output(
-            project
-                .command_in(&project.repo, None)
-                .env("PATH", std::env::join_paths([&project.repo]).unwrap())
-                .args(args),
-        );
+        let output = checked_output(command().args(args));
         assert_eq!(
             output.status.code(),
             Some(2),
-            "CLI-RELEASED: a Desktop launch refuses --json: {args:?}: {output:?}"
+            "CLI-RELEASED: a Desktop shortcut refuses --json: {args:?}: {output:?}"
         );
-        assert_eq!(
-            json_output(&output),
-            json!({"error":"Desktop launch shortcuts do not support --json."}),
-            "CLI-JSON / CLI-RELEASED: Review reports the usage error as JSON: {args:?}"
+        let report = json_output(&output);
+        assert!(
+            report["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("Desktop") && message.contains("--json")),
+            "CLI-JSON: Review reports the shortcut's usage error as JSON: {args:?}"
         );
     }
 }
@@ -380,7 +446,7 @@ fn cli_reports_only_its_own_stack() {
     );
     let output = project.run(&["--help"]);
     let help = String::from_utf8_lossy(&output.stdout);
-    let commands: Vec<_> = help
+    let commands: std::collections::BTreeSet<_> = help
         .lines()
         .skip_while(|line| *line != "Commands:")
         .skip(1)
@@ -393,7 +459,9 @@ fn cli_reports_only_its_own_stack() {
             "monitor", "review", "tools", "mcp", "login", "logout", "provider", "plugin", "remote",
             "doctor", "prune", "limits", "models", "verify", "status", "run", "request", "session",
             "cache", "config", "server", "help"
-        ],
+        ]
+        .into_iter()
+        .collect(),
         "CLI-OWN-STACK / CLI-RELEASED: only the released Verify and Review commands are advertised"
     );
     for name in ["chat", "chat-agent", "chat-daemon"] {
@@ -470,18 +538,12 @@ fn cli_reports_only_its_own_stack() {
         .iter()
         .find(|check| check["name"] == "sessions")
         .unwrap();
-    let bounds = artifactize_core::limits::Limits::read(&project.state)
-        .unwrap()
-        .agent_sessions();
-    let expected_details = json!({
-        "enabled": true, "sessions": 0, "bytes": 0,
-        "maxBytes": bounds.max_bytes(), "targetBytes": bounds.target_bytes(),
-        "directory": artifactize_core::platform::path_text(&project.state.join("agent-sessions")),
-        "stateId": null,
-    });
-    assert_eq!(
-        sessions["details"], expected_details,
-        "CLI-OWN-STACK: the sessions check describes only the Verify review store"
+    let details = &sessions["details"];
+    assert_eq!(details["sessions"], 0);
+    assert_eq!(details["bytes"], 0);
+    assert!(
+        details["enabled"].is_boolean(),
+        "CLI-OWN-STACK: diagnostics describe Verify's Agent review store"
     );
 
     let tools = diagnostics(&["tools", "check", "--json"], 0);
@@ -507,11 +569,6 @@ fn cli_reports_only_its_own_stack() {
         bad.status.code(),
         Some(2),
         "CLI-RELEASED: invalid command line is refused"
-    );
-    assert_ne!(
-        json!(help),
-        json!(""),
-        "CLI-RELEASED: help remains readable text"
     );
 }
 

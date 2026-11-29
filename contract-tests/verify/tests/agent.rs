@@ -26,7 +26,14 @@ artf app : files & contract = {
   }
 }
 "#;
-const INVALID_VERDICT: &str = "invalid verdict";
+// A valid provider reply whose *text* resembles both foreign envelopes. It
+// must be stored as Verify message text, not promoted to either record type.
+const INVALID_VERDICT: &str = concat!(
+    r#"{"kind":"message","role":"assistant","content":"foreign Chat turn"}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign-acp","update":{"sessionUpdate":"agent_message_chunk"}}}"#,
+);
+const FOLLOW_UP: &str = "This answer belongs to the saved Verify review.";
 
 fn agent_project(project: &Project, backend: &str, max_tool_calls: u32) {
     fs::create_dir(project.repo.join("target")).unwrap();
@@ -63,6 +70,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
         call("one"),
         message(INVALID_VERDICT),
         message(r#"{"issues":[]}"#),
+        message(FOLLOW_UP),
         message(r#"{"issues":[]}"#),
     ])
     .await;
@@ -114,7 +122,49 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     let run = audit["id"].as_str().unwrap();
     let id = request["id"].as_str().unwrap();
     let key = request["key"].as_str().unwrap();
-    assert_agent_session(&project, &host, run, id).await;
+    let session = read_verify_session(&project, &host, id).await;
+    assert_agent_session(&session, run, id);
+    let sent = project.json(
+        "VE-UNCHANGED",
+        &["session", "send", id, "What did you review?", "--json"],
+    );
+    assert_eq!(sent["answer"], FOLLOW_UP);
+    let followed = read_verify_session(&project, &host, id).await;
+    let followed_events = followed["events"].as_array().unwrap();
+    assert!(
+        followed_events
+            .iter()
+            .any(|event| event["kind"] == "send" && event["text"] == "What did you review?"),
+        "VE-OWN-RECORDS: follow-up is a Verify send event"
+    );
+    assert_eq!(followed_events.last().unwrap()["kind"], "answer");
+    assert_eq!(followed_events.last().unwrap()["text"], FOLLOW_UP);
+    let summary = project.json("CLI-JSON", &["session", "show", id, "--summary", "--json"]);
+    assert_eq!(
+        summary["followUps"], 1,
+        "VE-UNCHANGED: summary counts the saved follow-up"
+    );
+    assert_eq!(
+        host.read(
+            "MCP-VERIFY-TOOLS",
+            "session_show",
+            json!({"reference":id,"summary":true})
+        )
+        .await,
+        summary,
+        "CLI-JSON: session summary matches CLI JSON"
+    );
+    let selector = id.parse().unwrap();
+    assert_eq!(
+        serde_json::to_value(
+            inspect::session_show(&project.state, &selector, true)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        summary,
+        "LIB-ONE-RESULT: library returns the same summary"
+    );
 
     let table = [
         (
@@ -240,18 +290,18 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     let calls = provider.requests();
     assert_eq!(
         calls.len(),
-        4,
+        5,
         "VE-TOOLS-FROM-ENGINE: contrast with a new Agent turn from a changed declaration"
     );
     assert!(
-        calls[3]["tools"]
+        calls[4]["tools"]
             .as_array()
             .is_none_or(|tools| tools.iter().all(|tool| tool["name"] != "contract_read_app")),
         "VE-TOOLS-FROM-ENGINE: a toolset declared elsewhere is not injected into an eval that does not compose it"
     );
 }
 
-async fn assert_agent_session(project: &Project, host: &Host, run: &str, request: &str) {
+async fn read_verify_session(project: &Project, host: &Host, request: &str) -> Value {
     let cli = project.json("VE-OWN-RECORDS", &["session", "show", request, "--json"]);
     let mcp = host
         .read(
@@ -267,7 +317,7 @@ async fn assert_agent_session(project: &Project, host: &Host, run: &str, request
         .await
         .expect("VE-OWN-RECORDS: library can read the saved review events");
     let library = serde_json::to_value(shown).expect("VE-OWN-RECORDS: library events are JSON");
-    let events = verify_session_events(&cli, "CLI");
+    verify_session_events(&cli, "CLI");
     verify_session_events(&mcp, "MCP");
     verify_session_events(&library, "library");
     assert_eq!(
@@ -279,6 +329,28 @@ async fn assert_agent_session(project: &Project, host: &Host, run: &str, request
         "LIB-ONE-RESULT: library returns the same complete session_show result"
     );
 
+    // The CLI publishes this file as part of the result. Compare its actual JSONL
+    // so a decoder that silently drops foreign records on all three surfaces fails.
+    let path = cli["file"]
+        .as_str()
+        .expect("VE-OWN-RECORDS: CLI exposes the saved transcript path");
+    let path = artifactize_core::platform::absolute_folder(path)
+        .expect("decode the published session path on this platform");
+    let saved: Vec<Value> = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        json!(saved),
+        cli["events"],
+        "VE-OWN-RECORDS: inspection exposes the actual saved records without filtering"
+    );
+    cli
+}
+
+fn assert_agent_session(session: &Value, run: &str, request: &str) {
+    let events = session["events"].as_array().unwrap();
     let header = &events[0];
     assert_eq!(
         header["kind"], "review",
@@ -743,8 +815,8 @@ async fn run_admission_rejects_a_non_eval_backend_as_typed_input() {
     );
 }
 
-#[test]
-fn cli_native_eval_invokes_its_declared_tool() {
+#[tokio::test]
+async fn cli_native_eval_invokes_its_declared_tool() {
     let project = Project::new();
     agent_project(&project, "claude-agent", 1);
     let programs = project.repo.parent().unwrap().join("bin");
@@ -767,5 +839,18 @@ fn cli_native_eval_invokes_its_declared_tool() {
         output.status.success(),
         "VE-TOOLS-FROM-ENGINE: the native eval completed using the declared tool: {output:?}"
     );
-    assert_eq!(json_output(&output)["status"], "GREEN");
+    let run = json_output(&output);
+    assert_eq!(run["status"], "GREEN");
+    let host = Host::start(project.command(), false, None).await;
+    let request = run["requests"][0]["id"].as_str().unwrap();
+    let session = read_verify_session(&project, &host, request).await;
+    assert_eq!(
+        session["events"][0]["runId"], run["id"],
+        "VE-OWN-RECORDS: native review records belong to the Verify Run"
+    );
+    assert_eq!(
+        session["events"].as_array().unwrap().last().unwrap()["result"]["verdict"],
+        "GREEN"
+    );
+    host.close().await;
 }

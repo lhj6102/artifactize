@@ -216,13 +216,18 @@ async fn overlapping_same_key_submissions_share_a_run_and_task_cancel_stays_term
     ordinary.close().await;
 
     let reconnected = Host::start(project.command(), false, None).await;
-    let mut different = verify_args();
-    different["comment"] = json!("a different attempt");
-    assert_eq!(
-        reconnected.result("verify", different).await.is_error,
-        Some(true),
-        "MCP-RETRY: conflicting arguments are refused after reconnect"
-    );
+    for (field, changed) in [
+        ("comment", json!("a different attempt")),
+        ("scope", json!({"kind":"eval","evalId":"app/check"})),
+    ] {
+        let mut different = verify_args();
+        different[field] = changed;
+        assert_eq!(
+            reconnected.result("verify", different).await.is_error,
+            Some(true),
+            "MCP-RETRY: conflicting {field} is refused after reconnect"
+        );
+    }
     assert_eq!(
         reconnected.tool("MCP-RETRY", "verify", verify_args()).await["run"],
         run,
@@ -295,14 +300,28 @@ async fn disconnecting_the_submitting_host_leaves_its_fresh_run_active() {
 #[tokio::test]
 async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
     let project = Project::new();
-    project.gate();
+    project.declare(&format!(
+        "{}{}",
+        artifact("first", &runtime("check", "gate-first")),
+        artifact("held", &runtime("check", "gate"))
+    ));
+    let request = |audit: &Value, eval: &str| {
+        audit["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["evalId"] == eval)
+            .unwrap()["status"]
+            .clone()
+    };
     let host = Host::start(project.command(), false, None).await;
     let run = host.tool("MCP-VERIFY-TOOLS", "verify", verify_args()).await["run"].clone();
     project.ready().await;
+    until(|| async { project.repo.join("ready-first").is_file().then_some(()) }).await;
     let mut wire = Wire::start(project.command(), "not-a-fixture-secret", false).await;
     let held = wire.tool("run_show", json!({"run":run})).await;
     assert_eq!(
-        single_page("MCP-VERIFY-TOOLS", &held)["requests"][0]["status"],
+        request(&single_page("MCP-VERIFY-TOOLS", &held), "first/check"),
         "RUNNING",
         "MCP-VERIFY-TOOLS: the immediate read shows the still-gated request"
     );
@@ -329,16 +348,23 @@ async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
         !wire.has_reply(id),
         "MCP-VERIFY-TOOLS: the longer read must not return a held snapshot immediately"
     );
-    project.release();
+    fs::write(project.repo.join("release-first"), "release").unwrap();
     let changed = single_page("MCP-VERIFY-TOOLS", &wire.reply(id).await);
     assert_eq!(
         changed["id"], run,
         "MCP-VERIFY-TOOLS: the same request observes the original Run"
     );
     assert_eq!(
-        changed["requests"][0]["status"], "GREEN",
+        request(&changed, "first/check"),
+        "GREEN",
         "MCP-VERIFY-TOOLS: the original long read sees the released eval, not the initial snapshot"
     );
+    assert_eq!(request(&changed, "held/check"), "RUNNING");
+    assert_eq!(
+        changed["status"], "RUNNING",
+        "MCP-VERIFY-TOOLS: a change returns before the whole Run settles"
+    );
+    project.release();
     assert_eq!(
         settled(&host, run.as_str().unwrap()).await["status"],
         "GREEN",
@@ -451,6 +477,45 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
             assert_eq!(
                 outcome["waiting_signoffs"][0]["request"], requests[0]["id"],
                 "MCP-SIGNOFFS: identifies the exact waiting request"
+            );
+            let request = waiting["id"].as_str().unwrap();
+            let reviewer = "contract-yellow-reviewer";
+            project.json(
+                "MCP-SIGNOFFS",
+                &[
+                    "request",
+                    "claim",
+                    request,
+                    "--reviewer",
+                    reviewer,
+                    "--json",
+                ],
+            );
+            let answer = project.json(
+                "MCP-SIGNOFFS",
+                &[
+                    "request",
+                    "submit",
+                    request,
+                    "--reviewer",
+                    reviewer,
+                    "--verdict",
+                    "GREEN",
+                    "--json",
+                ],
+            );
+            assert_eq!(
+                answer["result"]["verdict"], "GREEN",
+                "MCP-SIGNOFFS: the exact request is answerable in Review after YELLOW"
+            );
+            let rerun = project.json("VE-UNCHANGED", &["verify", "yellow", "--wait", "--json"]);
+            assert_eq!(
+                rerun["status"], "GREEN",
+                "VE-UNCHANGED: the answered sign-off satisfies the unchanged project"
+            );
+            assert_eq!(
+                rerun["requests"][0]["source"]["requestId"], request,
+                "VE-UNCHANGED: the new Run reuses the exact Human answer"
             );
         }
     }
@@ -629,9 +694,19 @@ async fn project_precedence_and_task_binding_are_stable() {
         Some(&[&project.repo, &alternative]),
     )
     .await;
+    let ordinary = Host::start(
+        project.command_in(&cwd, None),
+        false,
+        Some(&[&project.repo, &alternative]),
+    )
+    .await;
+    let mut ordinary_args = verify_args();
+    ordinary_args["request_key"] = json!("ordinary-original");
+    let ordinary_run = ordinary.tool("MCP-PROJECT", "verify", ordinary_args).await["run"].clone();
     let (admitted, run) = task(&host, verify_args()).await;
     project.ready().await;
     host.change_roots(&[&alternative]).await;
+    ordinary.change_roots(&[&alternative]).await;
     until(|| async {
         let expanded = host.result("config_expand", symbol("alternative")).await;
         (expanded.is_error != Some(true)).then_some(())
@@ -685,6 +760,23 @@ async fn project_precedence_and_task_binding_are_stable() {
         result["structuredContent"]["outcome"], "GREEN",
         "MCP-PROJECT: Task completion stays bound to the original root and outcome"
     );
+    let ordinary_audit = until(|| async {
+        let audit = ordinary
+            .read(
+                "MCP-PROJECT",
+                "run_show",
+                json!({"run":ordinary_run,"project":project.repo}),
+            )
+            .await;
+        (audit["status"] != "RUNNING").then_some(audit)
+    })
+    .await;
+    assert_eq!(
+        ordinary_audit["requests"][0]["evalId"], "app/check",
+        "MCP-PROJECT: ordinary admission keeps its original root too"
+    );
+    assert_eq!(ordinary_audit["status"], "GREEN");
+    ordinary.close().await;
     host.close().await;
     let fallback = Host::start(project.command_in(&cwd, None), false, None).await;
     let submitted = fallback.tool("MCP-PROJECT", "verify", verify_args()).await;
