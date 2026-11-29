@@ -63,3 +63,15 @@ fn verbatim_trailing_separator_survives_path_text() {
         path.as_os_str()
     );
 }
+
+// Windows can present ordinary disk and UNC paths with a redundant verbatim prefix.
+#[cfg(windows)]
+#[test]
+fn path_text_uses_plain_spelling_where_win32_preserves_every_component() {
+    for (native, shown) in [
+        (r"\\?\C:\input\name", "C:/input/name"),
+        (r"\\?\UNC\server\share\input", "//server/share/input"),
+    ] {
+        assert_eq!(native_path_text(Path::new(native)), shown);
+    }
+}

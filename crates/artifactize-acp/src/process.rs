@@ -18,15 +18,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::AgentSpec,
-    launcher::{Arguments, Launcher, Selected},
+    launcher::{Arguments, Launcher},
     platform::{self, image::Image, script_stage::Stage},
     redactor::StreamRedactor,
     task::blocking,
     wire::IsolatedConnection,
 };
-use artifactize_foundation::platform::executable::{
-    Admission, Console, Executable, Launch, OpenedExecutable,
-};
+use artifactize_foundation::platform::executable::{Admission, Console, Launch};
 pub use process::terminate;
 
 /// Installation runs host package managers, not an ACP launch declaration. Keep that
@@ -172,8 +170,8 @@ pub(crate) async fn spawn_isolated(
         worktree,
         environment,
         match invocation {
-            Invocation::Probe => NativeAdmission::Probe,
-            Invocation::SignIn => NativeAdmission::SignIn,
+            Invocation::Probe => Console::Inherit,
+            Invocation::SignIn => Console::Hidden,
         },
         async |_| Ok(()),
     )
@@ -202,21 +200,12 @@ impl IsolatedAuthority {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum NativeAdmission {
-    /// No user consent or expected digest: bind the selected native image without hashing it.
-    Probe,
-    Attest,
-    SignIn,
-}
-
 pub(crate) async fn spawn_isolated_acp(
     spec: &AgentSpec,
     arguments: Arguments<'_>,
     directory: &platform::PrivateTempDir,
     worktree: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
-    admission: NativeAdmission,
     redactor: StreamRedactor,
 ) -> io::Result<(IsolatedChild, IsolatedConnection)> {
     let cwd = directory.path();
@@ -226,7 +215,7 @@ pub(crate) async fn spawn_isolated_acp(
         cwd,
         worktree,
         environment,
-        admission,
+        Console::Inherit,
         async |admission| LiveChild::identify(admission),
     )
     .await?;
@@ -248,17 +237,12 @@ async fn spawn_isolated_with<T, F>(
     cwd: &Path,
     worktree: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
-    admission: NativeAdmission,
+    console: Console,
     before_admit: impl FnOnce(Admission) -> F,
 ) -> io::Result<(IsolatedChild, T)>
 where
     F: Future<Output = io::Result<T>>,
 {
-    enum LaunchImage {
-        Native(OpenedExecutable),
-        Attested(Executable),
-    }
-
     let spec = spec.clone();
     let (launch_args, version_args) = match arguments {
         Arguments::Launch(args) => (args.to_vec(), None),
@@ -277,7 +261,7 @@ where
                         version,
                     }
                 });
-        let selected = Launcher::select(
+        let launcher = Launcher::plan(
             &spec,
             arguments,
             &probe_path,
@@ -286,25 +270,10 @@ where
             true,
         )
         .map_err(io::Error::other)?;
-        let (executable, args, stage) = match (admission, selected) {
-            (NativeAdmission::Probe, Selected::Native { executable, args }) => (
-                LaunchImage::Native(executable),
-                args.iter().map(Into::into).collect(),
-                None,
-            ),
-            (_, selected) => {
-                let launcher = selected.attest().map_err(io::Error::other)?;
-                (
-                    LaunchImage::Attested(launcher.executable),
-                    launcher.args,
-                    launcher.stage.map(Arc::new),
-                )
-            }
-        };
         Ok::<_, io::Error>((
-            executable,
-            args,
-            stage,
+            launcher.executable,
+            launcher.args,
+            launcher.stage.map(Arc::new),
             platform::open_verified_worktree(&probe_path)?,
         ))
     })
@@ -316,34 +285,15 @@ where
         }
         before_admit(admission).await
     };
-    let console = match admission {
-        NativeAdmission::SignIn => Console::Hidden,
-        _ => Console::Inherit,
-    };
-    let (child, binding) = match executable {
-        LaunchImage::Native(executable) => {
-            Launch {
-                executable,
-                cwd,
-                directory,
-                args: &args,
-                environment,
-            }
-            .spawn_native_registered(console, registered)
-            .await?
-        }
-        LaunchImage::Attested(executable) => {
-            Launch {
-                executable,
-                cwd,
-                directory,
-                args: &args,
-                environment,
-            }
-            .spawn_registered(console, registered)
-            .await?
-        }
-    };
+    let (child, binding) = Launch {
+        executable,
+        cwd,
+        directory,
+        args: &args,
+        environment,
+    }
+    .spawn_native_registered(console, registered)
+    .await?;
     Ok((
         IsolatedChild {
             child,

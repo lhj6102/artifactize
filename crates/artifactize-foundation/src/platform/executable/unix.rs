@@ -1,7 +1,7 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
 use super::super::private::{create_private_file, private_tempdir_in};
-use super::{DigestBytes, Launch, OpenedExecutable, Prepared, ResolvedCommand};
+use super::{Executable, ImageKind, Launch, Prepared, ResolvedCommand};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -57,26 +57,32 @@ pub(in crate::platform) mod interpreter;
 /// Bind the working directory by descriptor and every image in the interpreter chain
 /// to bytes protected from replacement. The kernel never opens the source script or
 /// its shebang pathname in the fork-to-exec interval.
-pub(super) fn prepare(
-    launch: Launch<'_, OpenedExecutable>,
-    digest: Option<DigestBytes>,
-) -> io::Result<Prepared> {
+pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepared> {
     let Launch {
-        executable: OpenedExecutable { path, mut file },
+        executable:
+            Executable {
+                path,
+                mut file,
+                digest,
+            },
         cwd,
         directory,
         args,
         environment,
     } = launch;
+    if !same_directory(&directory, cwd)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "verified launch working directory changed before spawn",
+        ));
+    }
     let cwd_fd = directory.as_raw_fd();
     #[cfg(target_os = "linux")]
     let mut images = image::Images::new();
     #[cfg(not(target_os = "linux"))]
     let mut images = image::Images::new()?;
     let mut staged = images.stage(&mut file)?;
-    if let Some(digest) = digest {
-        super::verify_image(&mut staged.file, digest)?;
-    }
+    super::verify_image(&mut staged.file, digest)?;
     let mut original = path;
     let mut args = args.to_vec();
 
@@ -85,7 +91,7 @@ pub(super) fn prepare(
         let Some(script) = shebang::read(&staged.file)? else {
             break;
         };
-        if digest.is_none() {
+        if kind == ImageKind::Native {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "native launch does not accept scripts",
@@ -131,14 +137,10 @@ pub(super) fn prepare(
                 "unsupported nested ELF loader",
             ));
         }
-        let expected = digest
-            .map(|_| super::digest(&mut loader.bound_image(&staged.file, &image.path)?))
-            .transpose()?;
+        let expected = super::digest(&mut loader.bound_image(&staged.file, &image.path)?)?;
         let mut rewritten =
             images.stage_from(&mut loader.bound_image(&staged.file, &image.path)?)?;
-        if let Some(expected) = expected {
-            super::verify_image(&mut rewritten.file, expected)?;
-        }
+        super::verify_image(&mut rewritten.file, expected)?;
         staged = rewritten;
         Some(image)
     } else {

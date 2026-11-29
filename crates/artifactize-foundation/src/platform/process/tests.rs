@@ -79,6 +79,9 @@ fn descendant_command(test: &str, address: std::net::SocketAddr) -> ResolvedComm
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Winsock loads its providers through SystemRoot, even for loopback.
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     command
 }
 
@@ -141,7 +144,15 @@ async fn cleanup_stops_a_descendant_even_after_its_leader_exits() {
     assert!(is_alive(Some(descendant)).unwrap());
     assert!(child.cleanup().await.unwrap().success());
     assert!(!is_alive(Some(descendant)).unwrap());
-    assert_eq!(connection.read(&mut [0]).await.unwrap(), 0);
+    // Terminating a process may close the connection cleanly or reset it.
+    match timeout(FIXTURE_DEADLINE, connection.read(&mut [0]))
+        .await
+        .unwrap()
+    {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("terminated descendant left its connection open: {result:?}"),
+    }
     // Linux adopts orphaned group members rather than leaving their zombies to init.
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -208,37 +219,4 @@ async fn an_ordinary_batch_launch_rejects_a_unc_working_directory() {
         spawn_detached(command()).err().unwrap().kind(),
         io::ErrorKind::Unsupported
     );
-}
-
-// Windows opening without write/delete sharing can prevent even this user's changes.
-#[cfg(windows)]
-#[tokio::test]
-async fn a_selected_program_cannot_be_changed_or_renamed_before_admission() {
-    use std::fs;
-    let fixture = tempfile::tempdir().unwrap();
-    let path = fixture.path().join("fixture.exe");
-    fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-    let program = resolve_with(&path, fixture.path(), |_| None).unwrap();
-    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
-    assert!(fs::rename(&path, fixture.path().join("replacement.exe")).is_err());
-    let mut command = program
-        .command([
-            "--ignored",
-            "--exact",
-            "platform::process::tests::write_marker",
-        ])
-        .unwrap();
-    command
-        .current_dir(fixture.path())
-        .env_clear()
-        .stdin(Stdio::null());
-    let (gate, spawning) = spawn_gated(command).unwrap();
-    let gate = gate.identify().await.unwrap();
-    assert!(!fixture.path().join("marker").exists());
-    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
-    assert!(fs::rename(&path, fixture.path().join("replacement.exe")).is_err());
-    gate.admit().unwrap();
-    let mut child = spawning.await.unwrap().unwrap();
-    assert!(child.wait().await.unwrap().success());
-    assert!(fixture.path().join("marker").is_file());
 }

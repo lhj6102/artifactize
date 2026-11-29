@@ -285,7 +285,7 @@ impl VerifiedAcpLaunch {
             environment: &environment,
         };
         let (mut child, (live, registration)) = launch
-            .spawn_registered(Console::Inherit, async |admission| {
+            .spawn_native_registered(Console::Inherit, async |admission| {
                 let registration = register(admission.identity)?;
                 let live = LiveChild::identify(admission)?;
                 if let Some(script) = script {

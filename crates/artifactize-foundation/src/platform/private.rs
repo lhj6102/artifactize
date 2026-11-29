@@ -51,9 +51,5 @@ fn checked_basename(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn checked_prefix(prefix: &str) -> std::io::Result<()> {
-    checked_basename(&format!("{prefix}{:032x}", 0))
-}
-
 #[cfg(test)]
 mod tests;

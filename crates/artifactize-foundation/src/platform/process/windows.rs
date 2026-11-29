@@ -6,8 +6,7 @@ use std::{
     io, mem,
     os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
-    ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use crate::platform::executable::{Console, Lease, open_executable, same_file, windows::ImageView};
@@ -32,13 +31,6 @@ use windows_sys::Win32::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-            TerminateJobObject,
-        },
         Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
             CREATE_SUSPENDED, DETACHED_PROCESS, GetProcessTimes, OpenProcess, OpenThread,
@@ -47,6 +39,9 @@ use windows_sys::Win32::{
         },
     },
 };
+
+mod job;
+use job::Job;
 
 pub(super) struct Binding {
     identity: Option<Identity>,
@@ -136,10 +131,6 @@ impl ResolvedCommand {
     }
 }
 
-/// Forced job termination uses a nonzero exit code so killed children cannot appear to
-/// have completed successfully; keep the existing generic failure code of one.
-const FORCED_TERMINATION_EXIT_CODE: u32 = 1;
-
 /// Every spawn in this module uses this lock while CreateProcess observes inheritable
 /// handles. In particular, it must not overlap detached stdio suppression and restoration.
 static SPAWN: Mutex<()> = Mutex::new(());
@@ -149,6 +140,7 @@ static SPAWN: Mutex<()> = Mutex::new(());
 pub struct Child {
     child: tokio::process::Child,
     job: Job,
+    terminating: Option<Arc<[OwnedHandle]>>,
     group: super::ProcessId,
     _leader: OwnedHandle,
     released: bool,
@@ -206,16 +198,27 @@ impl Child {
     pub async fn cleanup(&mut self) -> io::Result<ProcessOutcome> {
         self.kill()?;
         let status = self.child.wait().await?;
-        let job = Job(self.job.0.try_clone()?);
-        tokio::task::spawn_blocking(move || job.wait_empty())
-            .await
-            .map_err(join_error)??;
+        let processes = self
+            .terminating
+            .clone()
+            .expect("kill retained process handles");
+        if !processes.is_empty() {
+            tokio::task::spawn_blocking(move || job::wait_for_exit(&processes))
+                .await
+                .map_err(join_error)??;
+        }
         Ok(ProcessOutcome::from_native(status))
     }
 
     /// Terminate every process in the job.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.job.terminate()
+        if self.terminating.is_none() {
+            let processes = self.job.processes_for_cleanup();
+            // Even if obtaining waitable handles failed, still kill the whole Job.
+            self.job.terminate()?;
+            self.terminating = Some(processes?.into());
+        }
+        Ok(())
     }
 
     /// Let what the child left running, such as a browser it opened, go on: the job no longer
@@ -242,111 +245,6 @@ impl Drop for Child {
         if !self.released {
             let _ = self.job.terminate();
         }
-    }
-}
-
-/// A job whose processes all die when its last handle closes, artifactize's included.
-struct Job(OwnedHandle);
-
-impl Job {
-    fn new() -> io::Result<Self> {
-        // SAFETY: no attributes and no name create a private, non-inheritable job.
-        let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: CreateJobObjectW returned a new handle that nothing else owns.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
-        job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
-        Ok(job)
-    }
-
-    /// Set the job's limits to exactly `flags`.
-    fn limit(&self, flags: u32) -> io::Result<()> {
-        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                LimitFlags: flags,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // SAFETY: the information class matches the structure and its size.
-        let ok = unsafe {
-            SetInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                mem::size_of_val(&limits) as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// Closing the job no longer kills its processes.
-    fn keep_on_close(&self) -> io::Result<()> {
-        self.limit(0)
-    }
-
-    fn assign(&self, child: &tokio::process::Child) -> io::Result<()> {
-        let process = child
-            .raw_handle()
-            .expect("a newly spawned child has a process handle");
-        // SAFETY: both handles are open.
-        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn active_processes(&self) -> io::Result<u32> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: the open Job handle and information-class-matching writable
-        // buffer remain valid for the exact supplied buffer size.
-        if unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut info).cast(),
-                mem::size_of_val(&info) as u32,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.ActiveProcesses)
-    }
-
-    fn wait_empty(&self) -> io::Result<()> {
-        // The kernel's termination is asynchronous; cap even cleanup failures.
-        const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        // Jobs expose active-process accounting, not a general empty-Job wait.
-        const ACCOUNTING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
-        let deadline = std::time::Instant::now() + CLEANUP_TIMEOUT;
-        loop {
-            if self.active_processes()? == 0 {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Job descendants did not terminate",
-                ));
-            }
-            std::thread::sleep(ACCOUNTING_INTERVAL);
-        }
-    }
-
-    fn terminate(&self) -> io::Result<()> {
-        // SAFETY: the job handle is open.
-        if unsafe { TerminateJobObject(self.0.as_raw_handle(), FORCED_TERMINATION_EXIT_CODE) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 }
 
@@ -436,6 +334,7 @@ fn spawn_gated_with(
         Ok(Child {
             child,
             job,
+            terminating: None,
             group,
             _leader: leader,
             released: false,

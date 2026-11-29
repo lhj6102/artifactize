@@ -1,10 +1,15 @@
 //! Normalize a location, including a suffix not yet present on disk.
 
 use std::{
+    ffi::{OsStr, OsString},
     io,
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as native;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -78,7 +83,6 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
                         if error.kind() == io::ErrorKind::NotFound
                             && matches!(missing, MissingNames::Canonical) =>
                     {
-                        #[cfg(any(windows, target_os = "macos"))]
                         normalize_missing(&mut resolved, name)?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -96,25 +100,31 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
 
 /// A missing component cannot report its on-disk spelling. Use the closest
 /// existing directory's native case policy for the uncreated suffix.
-#[cfg(any(windows, target_os = "macos"))]
-fn normalize_missing(path: &mut PathBuf, name: &std::ffi::OsStr) -> io::Result<()> {
+fn normalize_missing(path: &mut PathBuf, name: &OsStr) -> io::Result<()> {
     let sensitive = path
         .ancestors()
         .skip(1)
-        .find_map(|parent| match native::case_sensitive(parent) {
+        .find_map(|parent| match directory_case_sensitive(parent) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             result => Some(result),
         })
         .ok_or(io::ErrorKind::NotFound)??;
     if !sensitive {
         path.pop();
-        #[cfg(windows)]
-        let folded = native::fold(name);
-        #[cfg(target_os = "macos")]
-        let folded = native::fold(name)?;
-        push_name(path, &folded);
+        push_name(path, &fold_name(name)?);
     }
     Ok(())
+}
+
+pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
+    native::case_sensitive(path)
+}
+
+pub(super) fn fold_name(name: &OsStr) -> io::Result<OsString> {
+    #[cfg(not(target_os = "macos"))]
+    return Ok(native::fold(name));
+    #[cfg(target_os = "macos")]
+    native::fold(name)
 }
 
 // Unix must resolve a link before stepping up from its target; Windows normalizes
@@ -128,12 +138,12 @@ fn anchor(path: &Path) -> io::Result<(PathBuf, &Path)> {
 }
 
 #[cfg(unix)]
-fn push_name(path: &mut PathBuf, name: &std::ffi::OsStr) {
+fn push_name(path: &mut PathBuf, name: &OsStr) {
     path.push(name);
 }
 
 #[cfg(windows)]
-fn push_name(path: &mut PathBuf, name: &std::ffi::OsStr) {
+fn push_name(path: &mut PathBuf, name: &OsStr) {
     // A normal component of a complete path may look like a drive prefix when
     // reparsed alone (such as the stream name `a:stream`). Append it literally.
     if !path.as_os_str().as_encoded_bytes().ends_with(b"\\") {

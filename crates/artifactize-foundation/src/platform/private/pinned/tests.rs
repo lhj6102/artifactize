@@ -7,11 +7,13 @@ fn a_replaced_path_does_not_redirect_private_operations() {
     let moved = scratch.path().join("moved");
     super::super::create_private_dir(&original).unwrap();
     let dir = PinnedDir::open(&original).unwrap();
-    let child = dir.create_child(OsStr::new("catalog")).unwrap();
+    // Windows will not rename a directory while it has an open descendant.
+    dir.create_child(OsStr::new("catalog")).unwrap();
     std::fs::rename(&original, &moved).unwrap();
     super::super::create_private_dir(&original).unwrap();
     let replacement = PinnedDir::open(&original).unwrap();
     replacement.create_child(OsStr::new("catalog")).unwrap();
+    let child = dir.child(OsStr::new("catalog")).unwrap();
     for content in [b"before".as_slice(), b"after"] {
         child
             .replace(OsStr::new("settings"), |file| file.write_all(content))
