@@ -21,6 +21,11 @@ use windows as native;
 #[cfg(windows)]
 pub use windows::*;
 
+/// Spawn a verified executable with the process group's supervised lifetime.
+pub async fn spawn_verified(launch: super::executable::Launch<'_>) -> io::Result<Child> {
+    launch.spawn().await
+}
+
 /// A launch with a fixed program. Configure it without exposing a mutable command
 /// that could change which program runs. A handle-bound launch also carries native admission
 /// guards; an ordinary pathname launch does not.

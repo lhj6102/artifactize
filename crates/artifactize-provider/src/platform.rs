@@ -11,7 +11,7 @@ pub(crate) mod credential_files;
 pub(crate) mod net;
 pub(crate) use artifactize_foundation::platform::{
     files::{open_no_follow, open_regular, path_from_text, path_text},
-    paths::{canonical_target, is_within, paths_equal},
+    paths::{is_within, paths_equal, resolve_target},
     private::{
         PRIVATE_DIRECTORY, PRIVATE_FILE, create_private_dir_all, create_private_file,
         is_private_dir, is_private_file, remove_tree, sync_dir,

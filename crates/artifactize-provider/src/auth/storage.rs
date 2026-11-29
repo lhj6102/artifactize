@@ -29,14 +29,14 @@ struct Snapshot {
 impl Location {
     /// A private provider directory beside a caller's profile namespace, never within it.
     pub fn beside(namespace: &Path) -> Result<Self, String> {
-        let namespace = platform::canonical_target(namespace).map_err(|error| error.to_string())?;
+        let namespace = platform::resolve_target(namespace).map_err(|error| error.to_string())?;
         let name = namespace
             .file_name()
             .ok_or("Provider storage requires a named directory.")?;
         let mut name = name.to_os_string();
         name.push(".provider");
         let path = namespace.with_file_name(name);
-        let path = platform::canonical_target(&path).map_err(|error| error.to_string())?;
+        let path = platform::resolve_target(&path).map_err(|error| error.to_string())?;
         if platform::is_within(&path, &namespace) {
             return Err("Provider storage cannot resolve into its profile namespace.".into());
         }

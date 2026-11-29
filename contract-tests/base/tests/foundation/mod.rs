@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, env, ffi::OsString, fs, path::Path};
 
 use artifactize_foundation::platform::{
-    executable::{Executable, Launch, open_verified_directory},
-    paths::{canonical_target, paths_equal},
-    private::{create_private_dir, create_private_file, restrict_file},
+    executable::{Console, Executable, Launch, open_verified_directory},
+    paths::{canonical_target, paths_equal, resolve_target},
+    private::{create_private_dir, create_private_dir_all, create_private_file, restrict_file},
     probe,
     process::{self, spawn_now},
     program::resolve_with,
@@ -40,30 +40,55 @@ fn fnd_spawn_runs_only_the_resolved_program_in_the_supplied_context() {
         (OsString::from(SPAWN_PAYLOAD), SPAWN_VALUE.into()),
         ("PATH".into(), decoy_path()),
     ]);
-    let (pid, output) = run(async {
-        let (child, _lease) = Launch {
+    let (pid, stdout) = run(async {
+        use tokio::io::AsyncReadExt;
+        let (mut child, pid) = Launch {
             executable: Executable::open(&path).unwrap(),
             cwd: &cwd,
             directory: open_verified_directory(&cwd).unwrap(),
             args: &[receipts.clone().into_os_string()],
             environment: &environment,
         }
-        .spawn_with(async |command| command.spawn())
+        .spawn_registered(Console::Inherit, async |admission| {
+            assert_eq!(fs::read_dir(&receipts)?.count(), 0);
+            Ok(admission.identity.pid)
+        })
         .await
         .unwrap();
-        let pid = child.id().unwrap();
-        (pid, child.wait_with_output().await.unwrap())
+        let mut stdout = String::new();
+        child
+            .stdout()
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success(), "{stdout}");
+        child.cleanup().await.unwrap();
+        (pid, stdout)
     });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(
-        stdout.contains("selected fixture ran"),
-        "{stdout}\n{stderr}"
-    );
+    assert!(stdout.contains("selected fixture ran"), "{stdout}");
     let launches = || fs::read_dir(&receipts).unwrap().count();
     assert_eq!(launches(), 1);
     assert!(receipts.join(pid.to_string()).is_file());
+
+    run(async {
+        let result = Launch {
+            executable: Executable::open(&path).unwrap(),
+            cwd: &cwd,
+            directory: open_verified_directory(&cwd).unwrap(),
+            args: &[receipts.clone().into_os_string()],
+            environment: &environment,
+        }
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    });
+    assert_eq!(launches(), 1, "the denied image must never execute");
 
     // An ordinary launch accepts a shared executable as well as a shared install prefix.
     platform::share(&bin);
@@ -107,52 +132,48 @@ fn probe_payload() {
     let workspace = root.join("workspace");
     let enclosed = workspace.join("nested");
     let outside = root.join("scratch");
-    fs::create_dir_all(&enclosed).unwrap();
+    create_private_dir_all(&enclosed).unwrap();
     fs::create_dir(&outside).unwrap();
-    platform::share(&outside);
-    let workspace_native = fs::canonicalize(&workspace).unwrap();
+    platform::share_scratch(&outside);
+    let workspace_native = canonical_target(&workspace).unwrap();
+    let other_workspace = root.join("other workspace");
+    create_private_dir(&other_workspace).unwrap();
+    let roots = [other_workspace.as_path(), workspace_native.as_path()];
 
     let aliases = root.join("aliases");
-    fs::create_dir(&aliases).unwrap();
+    create_private_dir(&aliases).unwrap();
     let alias = platform::directory_alias(&enclosed, &aliases.join("workspace"));
-    let classified = |ancestor: &Path| Ok(fs::canonicalize(ancestor)? == workspace_native);
+    let policy = probe::Markers {
+        names: &["workspace-marker"],
+        suffixes: &[".workspace"],
+    };
     for parent in [&enclosed, &alias] {
-        for refused in [
-            probe::directory("probe-", parent, Some(&workspace_native), |_| Ok(false)),
-            probe::directory("probe-", parent, None, classified),
-        ] {
-            assert!(
-                matches!(refused, Err(probe::Error::Enclosed(path)) if path == workspace_native)
-            );
-        }
+        let refused = probe::directory("probe-", parent, &roots, &policy);
+        assert!(matches!(refused, Err(probe::Error::Enclosed(path)) if path == workspace_native));
+        let marker = workspace.join("project.workspace");
+        fs::write(&marker, "workspace marker").unwrap();
+        let refused = probe::directory("probe-", parent, &[], &policy);
+        assert!(matches!(refused, Err(probe::Error::Enclosed(path)) if path == workspace_native));
+        fs::remove_file(marker).unwrap();
 
         // This isolated test process can start the probe from inside the workspace.
         // Both native cwd spellings are the same depth from the outside scratch directory.
         env::set_current_dir(parent).unwrap();
         let relative_scratch = Path::new("..").join("..").join("scratch");
-        let lease = probe::directory(
-            "probe-",
-            &relative_scratch,
-            Some(&workspace_native),
-            classified,
-        )
-        .expect("FND-PROBE: a start inside the workspace can allocate outside it");
-        assert_probe(lease, &[&workspace_native]);
+        let lease = probe::directory("probe-", &relative_scratch, &roots, &policy)
+            .expect("FND-PROBE: a start inside the workspace can allocate outside it");
+        assert_probe(lease, &roots);
     }
     env::set_current_dir(&root).unwrap();
-    if let Ok(lease) = probe::directory(
-        "../workspace/probe-",
-        &outside,
-        Some(&workspace_native),
-        |_| Ok(false),
-    ) {
-        assert_probe(lease, &[&workspace_native]);
-    }
+    let traversal = probe::directory("../workspace/probe-", &outside, &roots, &policy);
+    assert!(
+        matches!(traversal, Err(probe::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
+    );
     assert_eq!(fs::read_dir(&enclosed).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
 
-    let lease = probe::directory("probe-", &outside, Some(&workspace_native), classified).unwrap();
-    assert_probe(lease, &[&workspace_native]);
+    let lease = probe::directory("probe-", &outside, &roots, &policy).unwrap();
+    assert_probe(lease, &roots);
 }
 
 fn assert_probe(
@@ -164,7 +185,7 @@ fn assert_probe(
     assert!(
         workspaces
             .iter()
-            .all(|workspace| !native.starts_with(workspace))
+            .all(|workspace| !native.starts_with(fs::canonicalize(workspace).unwrap()))
     );
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     platform::assert_owner_only(&path);
@@ -197,15 +218,21 @@ fn fnd_no_domain_enclosure_policy_is_the_callers() {
         resolve_with(&program, &parent, |_| None).expect("domain terms are opaque names");
     assert!(paths_equal(&resolved, &program));
 
-    let lease = probe::directory("probe-", &parent, None, |_| Ok(false))
+    let policy = probe::Markers {
+        names: &["another-marker"],
+        suffixes: &[],
+    };
+    let lease = probe::directory("probe-", &parent, &[], &policy)
         .expect("Foundation does not interpret a caller's workspace files");
     assert!(lease.path().is_dir());
-    let refused = probe::directory("probe-", &parent, None, |ancestor| {
-        ancestor.join("custom-enclosure").try_exists()
-    });
-    if let Ok(lease) = refused {
-        assert_probe(lease, &[&fs::canonicalize(root.path()).unwrap()]);
-    }
+    let policy = probe::Markers {
+        names: &["custom-enclosure"],
+        suffixes: &[],
+    };
+    let refused = probe::directory("probe-", &parent, &[], &policy);
+    assert!(
+        matches!(refused, Err(probe::Error::Enclosed(path)) if path == canonical_target(root.path()).unwrap())
+    );
 }
 
 #[test]
@@ -236,6 +263,8 @@ fn private_files_payload() {
     fs::create_dir(&shared).unwrap();
     platform::share(&shared);
 
+    platform::assert_scratch_is_not_replaceable(&shared);
+    platform::share_scratch(&shared);
     let temporary = temp_in(&shared);
     platform::assert_owner_only(temporary.path());
 
@@ -277,9 +306,13 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
         fs::canonicalize(&real).unwrap()
     );
     assert_eq!(canonical_target(&alias).unwrap(), expected);
-    assert_eq!(
-        canonical_target(&alias.join("nested").join("..").join("not created")).unwrap(),
-        expected.join("not created"),
+    let suffix = canonical_target(&alias.join("nested").join("..").join("not created")).unwrap();
+    assert_eq!(suffix.parent(), Some(expected.as_path()));
+    assert!(
+        suffix
+            .file_name()
+            .unwrap()
+            .eq_ignore_ascii_case("not created")
     );
     let separate = root.path().join("separate");
     fs::create_dir(&separate).unwrap();
@@ -293,10 +326,9 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let native = fs::canonicalize(&through_link).unwrap();
     let normalized = canonical_target(&through_link).unwrap();
     assert_eq!(fs::canonicalize(&normalized).unwrap(), native);
-    assert_eq!(
-        canonical_target(&through_link.join("leaf")).unwrap(),
-        normalized.join("leaf")
-    );
+    let suffix = canonical_target(&through_link.join("leaf")).unwrap();
+    assert_eq!(suffix.parent(), Some(normalized.as_path()));
+    assert!(suffix.file_name().unwrap().eq_ignore_ascii_case("leaf"));
     let record = real.join("record");
     fs::write(&record, b"identity").unwrap();
     let record_alias = platform::file_alias(&record, &separate.join("record alias"));
@@ -306,4 +338,15 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
         canonical_target(&record).unwrap()
     );
     assert_ne!(canonical_target(&nested).unwrap(), expected);
+
+    fs::create_dir(real.join("Case policy")).unwrap();
+    let insensitive = real.join("CASE POLICY").is_dir();
+    let authored = alias.join("Uncreated").join("Néw entry");
+    let native_target = resolve_target(&authored).unwrap();
+    assert_eq!(native_target, expected.join("Uncreated").join("Néw entry"));
+    assert_eq!(
+        canonical_target(&authored).unwrap()
+            == canonical_target(&real.join("UNCREATED/NÉW ENTRY")).unwrap(),
+        insensitive,
+    );
 }

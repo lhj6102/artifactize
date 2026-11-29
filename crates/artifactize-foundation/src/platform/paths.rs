@@ -5,7 +5,32 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as native;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as native;
+
+/// A location key: resolve existing aliases and give equivalent missing names one spelling.
 pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
+    normalize(path, MissingNames::Canonical)
+}
+
+/// A path for I/O: resolve existing aliases without changing the spelling a future creation
+/// will write to disk. Use [`canonical_target`] when comparing locations instead.
+pub fn resolve_target(path: &Path) -> io::Result<PathBuf> {
+    normalize(path, MissingNames::Literal)
+}
+
+enum MissingNames {
+    Canonical,
+    Literal,
+}
+
+fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -25,7 +50,17 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
                 resolved.pop();
             }
             // A Windows prefix alone names a volume device, not a directory.
-            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::Prefix(_) => resolved.push(component),
+            Component::RootDir => {
+                resolved.push(component);
+                #[cfg(windows)]
+                if verbatim {
+                    resolved = std::fs::canonicalize(&resolved)?;
+                } else {
+                    resolved = super::files::canonicalize(&resolved)?;
+                }
+            }
+
             Component::Normal(name) => {
                 push_name(&mut resolved, name);
                 match resolved.symlink_metadata() {
@@ -39,6 +74,13 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
                         }
                         resolved = super::files::canonicalize(&resolved)?;
                     }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && matches!(missing, MissingNames::Canonical) =>
+                    {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        normalize_missing(&mut resolved, name)?;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
@@ -50,6 +92,29 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
         return Ok(plain);
     }
     Ok(resolved)
+}
+
+/// A missing component cannot report its on-disk spelling. Use the closest
+/// existing directory's native case policy for the uncreated suffix.
+#[cfg(any(windows, target_os = "macos"))]
+fn normalize_missing(path: &mut PathBuf, name: &std::ffi::OsStr) -> io::Result<()> {
+    let sensitive = path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| match native::case_sensitive(parent) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            result => Some(result),
+        })
+        .ok_or(io::ErrorKind::NotFound)??;
+    if !sensitive {
+        path.pop();
+        #[cfg(windows)]
+        let folded = native::fold(name);
+        #[cfg(target_os = "macos")]
+        let folded = native::fold(name)?;
+        push_name(path, &folded);
+    }
+    Ok(())
 }
 
 // Unix must resolve a link before stepping up from its target; Windows normalizes
@@ -77,8 +142,11 @@ fn push_name(path: &mut PathBuf, name: &std::ffi::OsStr) {
     path.as_mut_os_string().push(name);
 }
 
-/// Compare opened identities, not aliases or spellings. Unavailable paths compare lexically.
+/// Compare opened identities when both exist, or their resolved location keys otherwise.
 pub fn paths_equal(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
     let identity = |path: &Path| {
         super::files::open_directory(path)
             .or_else(|_| {
@@ -88,7 +156,8 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
     };
     match (identity(left), identity(right)) {
         (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
+        _ => canonical_target(left)
+            .is_ok_and(|left| canonical_target(right).is_ok_and(|right| left == right)),
     }
 }
 
@@ -97,6 +166,5 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
     path.ancestors().any(|ancestor| paths_equal(ancestor, root))
 }
 
-// Only verbatim Windows path syntax distinguishes the trailing-dot fixture name.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;

@@ -79,3 +79,14 @@ fn has_inherited_aces(path: &Path) -> bool {
         })
     }
 }
+
+#[test]
+fn a_lease_under_a_replaceable_parent_cannot_transfer_its_path() {
+    let parent = tempfile::tempdir().unwrap();
+    crate::platform::tests::grant_access(parent.path(), "*S-1-1-0:(DC)");
+    let lease = private_tempdir_in("draft-", parent.path()).unwrap();
+    let path = lease.path().to_owned();
+    let result = lease.keep();
+    assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::PermissionDenied));
+    assert!(!path.exists());
+}

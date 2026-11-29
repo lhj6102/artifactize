@@ -660,7 +660,7 @@ impl Chat {
     }
 
     pub(crate) fn take_owner(state: &Path) -> Result<StateOwner, String> {
-        let state = crate::platform::paths::canonical_target(state).map_err(|e| e.to_string())?;
+        let state = crate::platform::paths::resolve_target(state).map_err(|e| e.to_string())?;
         for ancestor in state.ancestors() {
             if crate::platform::entry_exists(&ancestor.join(".git")).map_err(|e| e.to_string())? {
                 return Err("Chat state cannot be placed inside a repository.".into());

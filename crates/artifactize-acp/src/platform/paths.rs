@@ -1,4 +1,4 @@
-pub use artifactize_foundation::platform::paths::canonical_target;
+pub use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -43,7 +43,7 @@ pub fn remove_regular(path: &Path) -> io::Result<()> {
 }
 
 pub fn relative_beneath(path: &Path, root: &Path) -> Option<PathBuf> {
-    let path = canonical_target(path).unwrap_or_else(|_| path.to_owned());
+    let path = resolve_target(path).unwrap_or_else(|_| path.to_owned());
     let root = canonical_target(root).unwrap_or_else(|_| root.to_owned());
     let ancestor = path
         .ancestors()

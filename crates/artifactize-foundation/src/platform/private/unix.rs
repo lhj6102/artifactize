@@ -11,9 +11,6 @@ use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
 #[cfg(target_os = "macos")]
 use super::macos;
 
-#[cfg(not(target_os = "macos"))]
-pub use tempfile::TempDir as PrivateTempDir;
-
 /// Owner-only directory mode (rwx------): only their owner may list or enter them.
 const PRIVATE_DIR_MODE: u32 = 0o700;
 
@@ -65,31 +62,43 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// A new 0700 temporary directory below `parent`.
-#[cfg(not(target_os = "macos"))]
-pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTempDir> {
-    super::checked_prefix(prefix)?;
-    let parent = super::super::paths::canonical_target(parent)?;
-    let directory = tempfile::Builder::new()
-        .prefix(prefix)
-        .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
-        .tempdir_in(parent)?;
-    fs::set_permissions(directory.path(), Permissions::from_mode(PRIVATE_DIR_MODE))?;
-    Ok(directory)
-}
-
-/// A private scratch directory that shares its exact basename with an existing lease.
-#[cfg(not(target_os = "macos"))]
-pub fn private_named_dir(parent: &Path, name: &str) -> io::Result<PrivateTempDir> {
-    super::checked_basename(name)?;
-    let parent = super::super::paths::canonical_target(parent)?;
-    let directory = tempfile::Builder::new()
-        .prefix(name)
-        .rand_bytes(0)
-        .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
-        .tempdir_in(parent)?;
-    fs::set_permissions(directory.path(), Permissions::from_mode(PRIVATE_DIR_MODE))?;
-    Ok(directory)
+/// From the root down, prove that no other unprivileged user can rename or replace
+/// any component on which pathname access depends. A trusted sticky directory
+/// (such as the system scratch directory) protects trusted owners' entries.
+pub(super) fn require_safe_parent(parent: &Path) -> io::Result<()> {
+    const SHARED_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let ancestors = parent.ancestors().collect::<Vec<_>>();
+    let user = rustix::process::geteuid().as_raw();
+    let unsafe_parent = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private scratch path has an ancestor another user can replace or modify",
+        )
+    };
+    for path in ancestors.into_iter().rev() {
+        #[cfg(target_os = "macos")]
+        let opened = macos::open_directory_for_acl(path)?;
+        #[cfg(target_os = "macos")]
+        let metadata = opened.metadata()?;
+        #[cfg(not(target_os = "macos"))]
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        if metadata.uid() != user && metadata.uid() != 0 {
+            return Err(unsafe_parent());
+        }
+        #[cfg(target_os = "macos")]
+        if !macos::has_no_mutation_grants(&opened)? {
+            return Err(unsafe_parent());
+        }
+        let mode = metadata.mode();
+        if mode & SHARED_WRITE != 0 && mode & STICKY == 0 {
+            return Err(unsafe_parent());
+        }
+    }
+    Ok(())
 }
 
 /// Whether a directory grants nothing to its group or others.

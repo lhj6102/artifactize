@@ -36,6 +36,23 @@ use windows_sys::{
     },
 };
 
+/// Atomically create an owner-only directory and deny delete sharing before its name
+/// is exposed. Even a shared parent with FILE_DELETE_CHILD cannot redirect the lease.
+pub(in crate::platform::private) fn create_scratch(
+    parent: &File,
+    name: &OsStr,
+) -> io::Result<File> {
+    open(
+        parent,
+        name,
+        FILE_GENERIC_READ,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE,
+        false,
+        true,
+    )
+}
+
 pub(super) fn child(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
     open(
         parent,

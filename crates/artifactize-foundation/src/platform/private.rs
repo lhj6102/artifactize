@@ -1,8 +1,7 @@
 //! Owner-only files and directories, with native file identity.
 
-#[cfg(any(windows, target_os = "macos"))]
 mod directory;
-#[cfg(any(windows, target_os = "macos"))]
+pub(super) use directory::ScratchParent;
 pub use directory::{PrivateTempDir, private_named_dir, private_tempdir_in};
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
@@ -53,7 +52,6 @@ fn checked_basename(name: &str) -> std::io::Result<()> {
 }
 
 fn checked_prefix(prefix: &str) -> std::io::Result<()> {
-    // Both generators append ASCII alphanumerics. Check using the longer suffix of the two.
     checked_basename(&format!("{prefix}{:032x}", 0))
 }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::Error;
-use crate::{platform, workspace::canonical_target};
+use crate::platform;
 
 pub(super) fn prepare(
     workspace: &Path,
@@ -16,7 +16,7 @@ pub(super) fn prepare(
     if !platform::paths::target_is_dir(&workspace) {
         return Err(io::Error::other("runtime workspace must be a directory").into());
     }
-    let output_root = canonical_target(run_dir)?;
+    let output_root = platform::paths::resolve_target(run_dir)?;
     outside_workspace(&workspace, &output_root)?;
     platform::create_private_dir_all(&output_root)?;
     let output_root = platform::canonicalize(&output_root)?;
@@ -39,7 +39,7 @@ pub(super) fn prepare(
         platform::environment::set(&mut environment, key, root.join(name));
     }
     platform::environment::set_temporary_directory(&mut environment, &root.join("tmp"));
-    Ok((workspace, directory.keep(), environment))
+    Ok((workspace, directory.keep()?, environment))
 }
 
 fn outside_workspace(workspace: &Path, output: &Path) -> Result<(), Error> {

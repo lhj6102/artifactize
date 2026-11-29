@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use crate::platform::executable::{Launch, Lease};
+use crate::platform::executable::{Console, Lease};
 use rustix::{
     io::Errno,
     process::{Pid, Signal, WaitId, WaitIdOptions},
@@ -390,11 +390,17 @@ pub fn spawn_gated(
     spawn(command)
 }
 
-/// Spawn the verified file with the stack's process-group/admission lifecycle.
-pub async fn spawn_verified(launch: Launch<'_>) -> io::Result<Child> {
-    let (mut spawned, lease) = launch.spawn_with(spawn_now).await?;
-    spawned.verified = Some(lease);
-    Ok(spawned)
+pub(in crate::platform) fn spawn_for_admission(
+    command: ResolvedCommand,
+    _console: Console,
+) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
+    spawn_gated(command)
+}
+
+impl Child {
+    pub(in crate::platform) fn retain_image(&mut self, lease: Lease) {
+        self.verified = Some(lease);
+    }
 }
 
 /// Spawn a supervised command in its own session, running at once.

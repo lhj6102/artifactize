@@ -46,7 +46,7 @@ impl Location {
 
     pub fn at(directory: PathBuf, repo: Option<&Path>) -> Result<Self, String> {
         let directory =
-            crate::workspace::canonical_target(&directory).map_err(|error| error.to_string())?;
+            platform::paths::resolve_target(&directory).map_err(|error| error.to_string())?;
         let mut marked = None;
         for ancestor in directory.ancestors() {
             let kind =

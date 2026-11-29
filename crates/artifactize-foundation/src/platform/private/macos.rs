@@ -16,6 +16,7 @@ use std::{
 const ACL_TYPE_EXTENDED: libc::c_uint = 0x100;
 const ACL_FIRST_ENTRY: libc::c_int = 0;
 const ACL_NEXT_ENTRY: libc::c_int = -1;
+const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
 const ACL_EXTENDED_DENY: libc::c_uint = 2;
 
 // Darwin's sys/acl.h uses this flag to block inheritance even for an empty ACL.
@@ -47,6 +48,8 @@ unsafe extern "C" {
     fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_uint) -> *mut c_void;
     fn acl_get_entry(acl: *mut c_void, index: libc::c_int, entry: *mut *mut c_void) -> libc::c_int;
     fn acl_get_tag_type(entry: *mut c_void, tag: *mut libc::c_uint) -> libc::c_int;
+    fn acl_get_permset(entry: *mut c_void, perms: *mut *mut c_void) -> libc::c_int;
+    fn acl_get_perm_np(perms: *mut c_void, perm: libc::c_uint) -> libc::c_int;
     fn acl_free(acl: *mut c_void) -> libc::c_int;
 }
 
@@ -157,7 +160,7 @@ pub(super) fn create_file(path: &Path, mode: libc::mode_t) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub(super) fn open_directory_for_acl(path: &Path) -> io::Result<File> {
+pub(in crate::platform) fn open_directory_for_acl(path: &Path) -> io::Result<File> {
     // O_EVTONLY does not require read permission, even when umask removed it on creation.
     OpenOptions::new()
         .read(true)
@@ -183,6 +186,25 @@ pub(super) fn require_no_grants(file: &File) -> io::Result<()> {
 }
 
 pub(in crate::platform) fn has_no_grants(file: &File) -> io::Result<bool> {
+    acl_has_no_grants(file, None)
+}
+
+pub(super) fn has_no_mutation_grants(file: &File) -> io::Result<bool> {
+    // Darwin sys/acl.h: rights that can change directory entries or bypass other guards.
+    const MUTATION: &[libc::c_uint] = &[
+        1 << 2,  // ACL_ADD_FILE
+        1 << 4,  // ACL_DELETE
+        1 << 5,  // ACL_ADD_SUBDIRECTORY
+        1 << 6,  // ACL_DELETE_CHILD
+        1 << 8,  // ACL_WRITE_ATTRIBUTES
+        1 << 10, // ACL_WRITE_EXTATTRIBUTES
+        1 << 12, // ACL_WRITE_SECURITY
+        1 << 13, // ACL_CHANGE_OWNER
+    ];
+    acl_has_no_grants(file, Some(MUTATION))
+}
+
+fn acl_has_no_grants(file: &File, rights: Option<&[libc::c_uint]>) -> io::Result<bool> {
     let Some(acl) = Acl::for_file(file)? else {
         return Ok(true);
     };
@@ -204,10 +226,22 @@ pub(in crate::platform) fn has_no_grants(file: &File) -> io::Result<bool> {
         if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // Deny entries (e.g. the home folder's deny-delete ACE) cannot grant access. Reject
-        // other entries rather than guessing which users they include or what they inherit.
+        // A deny ACE grants nothing. Unknown types fail closed.
         if tag != ACL_EXTENDED_DENY {
-            return Ok(false);
+            let Some(rights) = rights.filter(|_| tag == ACL_EXTENDED_ALLOW) else {
+                return Ok(false);
+            };
+            let mut perms = ptr::null_mut();
+            // SAFETY: the entry is live and perms is a writable out pointer.
+            status(unsafe { acl_get_permset(entry, &mut perms) })?;
+            for &right in rights {
+                // SAFETY: perms borrows the live entry; each selector is an acl_perm_t.
+                match unsafe { acl_get_perm_np(perms, right) } {
+                    0 => {}
+                    1 => return Ok(false),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
         }
         index = ACL_NEXT_ENTRY;
     }

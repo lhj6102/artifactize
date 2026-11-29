@@ -187,8 +187,6 @@ pub(crate) fn external_path(text: &str) -> io::Result<PathBuf> {
     files::path_from_text(text)
 }
 
-pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;
-
 /// Keep absolute interpreter paths in a trusted namespace, even when a caller redirected
 /// its temp directory somewhere other OS users can rename entries.
 pub(crate) fn script_directory(workspace: &Path) -> io::Result<PrivateTempDir> {
