@@ -78,7 +78,7 @@ fn delivery_checks_rotated_credentials_and_joins_completed_text_items() {
     let key = "rotated-stream-credential";
     let inventory = Inventory::new([key.to_owned()]);
     let (first, last) = key.split_at(key.len() / 2);
-    let sink = Sink::default();
+    let sink = Sink::with_inventory(Inventory::default());
     sink.delta(
         DeliveryKind::Text,
         Block::text(0),
@@ -100,6 +100,59 @@ fn delivery_checks_rotated_credentials_and_joins_completed_text_items() {
         .collect();
     assert!(text.starts_with("before ") && text.ends_with(" after"));
     assert!(!text.contains(key));
+}
+
+#[test]
+fn a_rotation_cannot_finish_a_longer_key_across_published_deltas() {
+    const OLD: &str = "old-key!";
+    const HEAD: &str = "replacement-key-";
+    const MIDDLE: &str = "from-another-";
+    const TAIL: &str = "process";
+    let key = format!("{HEAD}{MIDDLE}{TAIL}");
+    assert!(HEAD.len() > OLD.len());
+    for initial in [Inventory::default(), Inventory::new([OLD.to_owned()])] {
+        let sink = Sink::with_inventory(initial);
+        let block = Block::text(0);
+        sink.delta(DeliveryKind::Text, block.clone(), &format!("before {HEAD}"));
+        let mut events = sink.take(1, 1);
+        assert_eq!(events[0].text, format!("before {HEAD}"));
+
+        let rotated = Inventory::new([key.clone()]);
+        sink.delta(DeliveryKind::Text, block.clone(), MIDDLE);
+        events.extend(sink.take_using(1, 1, || rotated.clone()));
+        sink.delta(DeliveryKind::Text, block, &format!("{TAIL} after"));
+        events.extend(sink.take(1, 1));
+        sink.final_response(
+            &[AssistantContent::text(format!("before {key} after"))],
+            &rotated,
+        );
+        events.extend(sink.take(1, 1));
+        let delivered: String = events.into_iter().map(|event| event.text).collect();
+        assert!(!delivered.contains(&key));
+        assert!(delivered.ends_with(" after"));
+    }
+}
+
+#[test]
+fn first_managed_key_cannot_complete_an_escaped_prefix_already_delivered() {
+    const KEY: &str = "abcdefgh";
+    const HEAD: &str = "%61%62%63%64%65%66";
+    let sink = Sink::with_inventory(Inventory::default());
+    sink.delta(DeliveryKind::Text, Block::text(0), HEAD);
+    let mut events = sink.take(1, 1);
+    assert_eq!(events[0].text, HEAD);
+
+    let rotated = Inventory::new([KEY.to_owned()]);
+    sink.delta(DeliveryKind::Text, Block::text(0), "gh after");
+    events.extend(sink.take_using(1, 1, || rotated.clone()));
+    sink.final_response(
+        &[AssistantContent::text(format!("{HEAD}gh after"))],
+        &rotated,
+    );
+    events.extend(sink.take(1, 1));
+    let delivered: String = events.into_iter().map(|event| event.text).collect();
+    assert!(!rotated.contains(&delivered));
+    assert!(delivered.ends_with(" after"));
 }
 
 #[test]

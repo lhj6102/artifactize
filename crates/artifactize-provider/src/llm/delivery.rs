@@ -27,6 +27,9 @@ pub const CADENCE: Duration = Duration::from_millis(100);
 const FRAME_BYTES: usize = 256 * 1024;
 /// Bound coalesced deltas until the consuming task drains them.
 const PENDING_BYTES: usize = 64 * 1024;
+/// Cap live display, not the response: keep every published delta so a future
+/// credential can be checked against it, regardless of the old inventory's lengths.
+const LIVE_DISPLAY_BYTES: usize = 1024 * 1024;
 /// Ask for a drain once half the bound is pending, so the consumer catches up before
 /// further deltas would be dropped at the full bound.
 const READY_BYTES: usize = PENDING_BYTES / 2;
@@ -96,6 +99,8 @@ struct Summary {
 }
 #[derive(Default)]
 struct Buffer {
+    // A provider-backed sink may acquire credentials even when it starts empty.
+    managed: bool,
     inventory: Inventory,
     scrubber: Option<StreamRedactor>,
     pending: Vec<((DeliveryKind, Block), Pending)>,
@@ -110,24 +115,43 @@ struct Published {
     ordered: String,
     text: String,
     summary: String,
+    has_escapes: bool,
 }
 
 impl Published {
-    fn tail(&mut self, kind: DeliveryKind) -> &mut String {
+    fn append(&mut self, kind: DeliveryKind, text: &str) {
+        self.has_escapes |= text.contains(ESCAPE_MARKERS);
+        self.ordered.push_str(text);
         match kind {
             DeliveryKind::Text => &mut self.text,
             DeliveryKind::Summary => &mut self.summary,
         }
+        .push_str(text);
     }
 
-    fn remember(&mut self, inventory: &Inventory, kind: DeliveryKind, text: &str) {
-        inventory.remember_tail(&mut self.ordered, text);
-        inventory.remember_tail(self.tail(kind), text);
+    fn overlap_tail<'a>(&self, inventory: &Inventory, published: &'a str) -> &'a str {
+        // A delta emitted before there were any known secrets may contain an
+        // escaped spelling whose undecoded length exceeds the known key length.
+        if self.has_escapes {
+            published
+        } else {
+            inventory.overlap_tail(published)
+        }
     }
 
-    fn append(&mut self, kind: DeliveryKind, text: &str) {
-        self.ordered.push_str(text);
-        self.tail(kind).push_str(text);
+    fn overlaps_delta(&self, inventory: &Inventory, kind: DeliveryKind, text: &str) -> bool {
+        if inventory.is_empty() {
+            return false;
+        }
+        let same_kind = match kind {
+            DeliveryKind::Text => &self.text,
+            DeliveryKind::Summary => &self.summary,
+        };
+        let overlaps = |published| {
+            let tail = self.overlap_tail(inventory, published);
+            inventory.contains(&format!("{tail}{text}"))
+        };
+        overlaps(&self.ordered) || (same_kind.len() != self.ordered.len() && overlaps(same_kind))
     }
 }
 
@@ -142,6 +166,9 @@ enum Live {
 
 impl Buffer {
     fn update_inventory(&mut self, current: Inventory) {
+        if !self.managed {
+            return;
+        }
         let mut inventory = self.inventory.clone();
         inventory.merge(current);
         if inventory != self.inventory {
@@ -170,13 +197,30 @@ impl Buffer {
                 return String::new();
             }
         }
-        let text = if let Some((prefix, _)) = text.split_once(ESCAPE_MARKERS) {
+        let text = if !self.inventory.is_empty()
+            && let Some((prefix, _)) = text.split_once(ESCAPE_MARKERS)
+        {
             self.live = Live::Deferred;
             prefix
         } else {
             text
         };
-        stream.push(text)
+        let clean = stream.push(text);
+        if clean.is_empty() {
+            return clean;
+        }
+        // The scrubber can only reconsider pending text after a rotation. Check the
+        // actual published prefix as well, including in each caller-visible channel.
+        if self.published.ordered.len().saturating_add(clean.len()) > LIVE_DISPLAY_BYTES
+            || self
+                .published
+                .overlaps_delta(&self.inventory, key.0, &clean)
+        {
+            self.live = Live::Deferred;
+            return String::new();
+        }
+        self.published.append(key.0, &clean);
+        clean
     }
 
     fn skip_delta(&mut self, text: &str) {
@@ -197,16 +241,9 @@ impl Buffer {
         }
     }
 
-    fn protect_delivery(&mut self, events: &mut [Delivery]) {
-        if self.inventory.is_empty() {
+    fn protect_completions(&mut self, events: &mut [Delivery]) {
+        if !self.managed {
             return;
-        }
-        for event in events
-            .iter()
-            .filter(|event| event.state == DeliveryState::Delta)
-        {
-            self.published
-                .remember(&self.inventory, event.kind, &event.text);
         }
         let mut complete = events
             .iter_mut()
@@ -232,7 +269,11 @@ impl Buffer {
                 .map(|event| &mut event.text)
                 .collect::<Vec<_>>(),
         );
-        let unsafe_after = |tail: &str, finalized: &str, kind: Option<DeliveryKind>| {
+        let unsafe_after = |published: &str, finalized: &str, kind: Option<DeliveryKind>| {
+            if self.inventory.is_empty() {
+                return false;
+            }
+            let tail = self.published.overlap_tail(&self.inventory, published);
             let mut following = String::new();
             for event in &complete {
                 if kind.is_none_or(|kind| event.kind == kind) {
@@ -279,6 +320,7 @@ pub(super) fn register(inventory: Inventory) {
 impl Sink {
     pub(super) fn with_inventory(inventory: Inventory) -> Self {
         Self(Arc::new(Mutex::new(Buffer {
+            managed: true,
             inventory,
             ..Buffer::default()
         })))
@@ -387,13 +429,13 @@ impl Sink {
                     return None;
                 };
                 let text = match entry.state {
-                    DeliveryState::Complete if !buffer.inventory.is_empty() => {
+                    DeliveryState::Complete if buffer.managed => {
                         // After publishing completed content, wait for the next
                         // completion to check text that may follow or repeat it.
                         buffer.live = Live::Deferred;
                         entry.text
                     }
-                    DeliveryState::Delta if !buffer.inventory.is_empty() => {
+                    DeliveryState::Delta if buffer.managed => {
                         let text = buffer.scrub_delta(&(kind, block), &entry.text);
                         if text.is_empty() {
                             return None;
@@ -412,7 +454,7 @@ impl Sink {
                 })
             })
             .collect::<Vec<_>>();
-        buffer.protect_delivery(&mut events);
+        buffer.protect_completions(&mut events);
         events
     }
     fn summary(
@@ -496,11 +538,10 @@ impl Sink {
             return false;
         }
         let buffer = self.0.lock().unwrap();
-        let Published {
-            ordered,
-            text,
-            summary,
-        } = &buffer.published;
+        let published = &buffer.published;
+        let ordered = published.overlap_tail(inventory, &published.ordered);
+        let text = published.overlap_tail(inventory, &published.text);
+        let summary = published.overlap_tail(inventory, &published.summary);
         let finalized = &buffer.finalized;
         follows_published(choice, inventory, ordered, text, summary)
             || (!finalized.ordered.is_empty()
