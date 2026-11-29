@@ -607,12 +607,7 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
 
 #[tokio::test]
 async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
-    let mut fixture = Fixture::new().await;
-    // A nonstandard extension lets Windows pin the running image without also freezing
-    // the source file. This simulates a native agent update while a child remains live.
-    fixture.program = fixture.root.path().join("contract-agent.native");
-    copy_image(&fixture.program, IMAGE);
-    fixture.save(&fixture.state, fixture.agent()).await;
+    let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
     let sibling = make_directory(fixture.root.path().join("sibling"));
     let mut second = fixture.agent();
@@ -713,39 +708,45 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             "ACP-TRUST: revocation applies to a live child"
         );
         assert!(
-            matches!(connection.start_prompt(&session_id, "must not reach the revoked child").await,
-                Err(Problem::TrustRequired(_))),
-            "ACP-TRUST: a retained connection rechecks revoked consent");
+            matches!(
+                connection
+                    .start_prompt(&session_id, "must not reach the revoked child")
+                    .await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: a retained connection rechecks revoked consent"
+        );
         assert!(
             matches!(
-                connection.set_legacy_mode(&session_id, "candidate-mode").await,
+                connection
+                    .set_legacy_mode(&session_id, "candidate-mode")
+                    .await,
                 Err(Problem::TrustRequired(_))
             ),
             "ACP-TRUST: a retained connection cannot change the mode after consent is revoked"
         );
-        fixture.grant(fixture.requirement(&fixture.workspace, &fixture.id)).await;
-        use std::io::Write;
-        std::fs::File::options()
-            .append(true)
-            .open(&fixture.program)
-            .unwrap()
-            .write_all(b"changed executable bytes")
-            .unwrap();
+        // Stop the original child before overwriting the image, which Windows can keep mapped.
+        drop(connection);
+        process.terminate().await;
+        assert_eq!(
+            observations(&fixture.observations)
+                .iter()
+                .filter(|entry| entry["operation"] == "prompt")
+                .count(),
+            1,
+            "ACP-TRUST: only the prompt with current consent reaches the process"
+        );
+        fixture
+            .grant(fixture.requirement(&fixture.workspace, &fixture.id))
+            .await;
+        copy_image(&fixture.program, DECOY_IMAGE);
         let new = fixture.requirement(&fixture.workspace, &fixture.id);
         assert_ne!(
-            new.fingerprint,
-            *launch.fingerprint(),
-            "ACP-TRUST: fresh preparation asks for consent to the replacement"
+            new.fingerprint.executable_sha256,
+            launch.fingerprint().executable_sha256,
+            "ACP-TRUST: changed executable bytes ask for fresh consent"
         );
-        assert!(
-            !matches!(
-                launch.recheck_reuse(&fixture.workspace, &mut process),
-                Ok(true)
-            ),
-            "ACP-TRUST: a live native child cannot be reused after its source image changes"
-        );
-        let count_entries = || observations(&fixture.observations).into_iter().filter(|entry| entry["operation"] == "entry").count();
-        let before = count_entries();
+        let before = observations(&fixture.observations);
         assert!(
             matches!(
                 launch
@@ -755,28 +756,38 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             ),
             "ACP-TRUST: old proof fails after replacement"
         );
-        assert_eq!(count_entries(), before, "ACP-TRUST: a stale proof never starts another process");
         fixture.grant(new).await;
-        assert!(matches!(connection.start_prompt(&session_id, "must not reach the old executable").await, Err(Problem::TrustRequired(_))),
-            "ACP-TRUST: consent to the new image does not authorize a retained connection to the old image");
-        assert_eq!(
-            observations(&fixture.observations)
-                .iter()
-                .filter(|entry| entry["operation"] == "prompt")
-                .count(),
-            1,
-            "ACP-TRUST: only the prompt with current consent reaches the process"
+        assert!(
+            matches!(
+                launch
+                    .spawn(&fixture.workspace, &Inventory::default())
+                    .await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: consent to the replacement does not revive an old launch proof"
         );
-        drop(connection);
-        process.terminate().await;
+        assert_eq!(
+            observations(&fixture.observations),
+            before,
+            "ACP-TRUST: a stale proof never starts another process"
+        );
         let (mut connection, process) = fixture
             .launch()
             .spawn(&fixture.workspace, &Inventory::default())
             .await
-            .unwrap();
-        connection.initialize().await.unwrap();
+            .expect("ACP-TRUST: fresh consent allows the replacement to start");
+        connection
+            .initialize()
+            .await
+            .expect("ACP-TRUST: replacement initializes");
         drop(connection);
         process.terminate().await;
+        assert!(
+            observations(&fixture.observations)[before.len()..]
+                .iter()
+                .any(|entry| entry["operation"] == "entry" && entry["detail"] == "decoy fixture"),
+            "ACP-TRUST: the newly consented executable ran"
+        );
     })
     .await
     .unwrap();
@@ -1373,6 +1384,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             "original pinned code"
         );
         fixture.assert_workspace_spawn(1);
+        // The child uses a separate staged tree, so the installed source is not open.
         std::fs::write(&dependency, "export default 'updated pinned code';").unwrap();
         assert!(
             matches!(
@@ -1388,14 +1400,32 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             ),
             "ACP-TRUST: a changed program cannot reuse a live child without consent"
         );
-        drop(connection);
-        child.terminate().await;
         let updated = fixture.requirement(&fixture.workspace, &fixture.id);
         assert_ne!(
             *launch.fingerprint(),
             updated.fingerprint,
             "ACP-TRUST: package code participates in consent"
         );
+        fixture.grant(updated).await;
+        let updated_launch = fixture.launch();
+        assert!(
+            !matches!(
+                updated_launch.recheck_reuse(&fixture.workspace, &mut child),
+                Ok(true)
+            ),
+            "ACP-TRUST: fresh consent does not authorize reusing the old code"
+        );
+        assert!(
+            matches!(
+                connection
+                    .start_prompt(&opened, "must not reach the old code")
+                    .await,
+                Err(Problem::TrustRequired(_))
+            ),
+            "ACP-TRUST: fresh consent does not authorize a retained connection to the old code"
+        );
+        drop(connection);
+        child.terminate().await;
         let mut shim = fixture.agent();
         let bin = make_directory(modules.join(".bin"));
         shim.command = write_npm_shim(&bin, "agent").to_str().unwrap().into();
