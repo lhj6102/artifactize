@@ -73,20 +73,3 @@ artf chat-contract-tests = rust-test-code!(
     }
   },
 )
-
-// Read-only evidence views of the contract suite, not extra test ownership or checks.
-artf verify-library-contracts : files = {
-  path = "contract-tests/verify/tests/library.rs"
-  basis = true
-}
-
-artf verify-mcp-contracts : files = {
-  path = "contract-tests/verify/tests/mcp.rs"
-  basis = true
-}
-
-artf verify-cli-contracts : files = {
-  path = "contract-tests/verify/tests/"
-  select = ["cli.rs", "cli_json.rs", "cli_policies.rs", "released.rs"]
-  basis = true
-}

@@ -36,63 +36,39 @@ artf docs-en : files = {
     """
   }
 
-  eval matches-declarations : standard = {
-    title = "The documentation accurately covers declarations, composition and reuse"
-    red_at = "P1"
-    instruction = """
-      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} and @{artf spec-verify-library}, with concrete behaviour in @{artf verify-contract-tests}. For exact public syntax, keys, defaults or observable reuse semantics the seams and tests do not state, consult the surface in @{artf docs-verify-declaration-surface}, not its internal algorithms or limits.
-      Every documented declaration key, syntax, default and observable result must agree with the evidence. Cover declaring Artifacts and evals in .artf, parts, references, fingerprints and reuse.
-
-      Do not require internal validation bounds (string or byte lengths, integer ceilings,
-      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
-      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
-      Do not require historical upgrade notes; only config migrate for moving declarations
-      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
-      SQLite journals, transactions, recovery, locking) and the Rust library API are not
-      user-facing; documenting them in this subject is a mismatch.
-
-      Use Artifact-relative paths. Each contradiction, missing core user task and internal
-      detail in this subject is an issue. Fix the docs, not the code.
-    """
-  }
-
-  eval matches-tools : standard = {
-    title = "The documentation accurately covers built-in and custom tools"
-    red_at = "P1"
-    instruction = """
-      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} and the observable tool behaviour in @{artf verify-contract-tests}. For exact public options and protocol details not stated there, consult only the declarations, input schemas, CLI options and externally observable lifecycle of @{artf docs-verify-tool-surface}.
-      Every documented tool or session option, default, result and workflow must agree with the evidence. Cover built-in tools and toolsets, custom tools, sessions, and the standalone artifactize-tools interface.
-
-      Do not require internal validation bounds (string or byte lengths, integer ceilings,
-      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
-      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
-      Do not require historical upgrade notes; only config migrate for moving declarations
-      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
-      SQLite journals, transactions, recovery, locking) and the Rust library API are not
-      user-facing; documenting them in this subject is a mismatch.
-
-      Use Artifact-relative paths. Each contradiction, missing core user task and internal
-      detail in this subject is an issue. Fix the docs, not the code.
-    """
-  }
-
   eval matches-engine : standard = {
-    title = "The documentation accurately covers the core workflow and CLI"
+    title = "The documentation accurately covers the core workflow, tools, and CLI without dumping internal bounds"
     red_at = "P1"
     instruction = """
-      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-library} for graph and status, Run and Review flows, and the team review store; @{artf spec-verify-cli} for CLI submission, observation and outcomes; and @{artf spec-verify-mcp} where CLI and MCP share Run references or reports. Use @{artf verify-contract-tests} for concrete released behaviour and the public CLI command table and options in @{artf engine-cli} only for commands, flags and defaults not otherwise covered.
-      Every documented command, flag, default, exit code and workflow behaviour must agree with the evidence. Cover installing, running verify and status, the team review store and CI, and the CLI command reference.
+      Review @{artf self} starting from src/SUMMARY.md. Use @{artf spec-verify-engine} for declarations,
+      fingerprints, reuse and how evals get their tools; @{artf spec-verify-library} for graph and status,
+      Run and Review flows, and the team review store; @{artf spec-verify-cli} for CLI submission,
+      observation and outcomes; and @{artf spec-verify-mcp} where CLI and MCP share Run references or
+      reports. Use @{artf verify-contract-tests} for concrete released behavior of those seams.
+      For exact public details that the specs and tests do not cover, consult:
+      - @{artf docs-verify-declaration-surface} for declaration syntax, keys, defaults and observable reuse.
+      - @{artf docs-verify-tool-surface} for tool and session declarations, input schemas, public options,
+        protocol and observable lifecycle.
+      - @{artf engine-cli} for the public CLI command table, flags and defaults.
+      Do not use these sources to document their implementation mechanics or internal limits.
 
-      Do not require internal validation bounds (string or byte lengths, integer ceilings,
-      traversal or schema limits, character-set grammars, Unicode surrogate counting), exact
-      error strings, or minor edge-case refusals and fallbacks. Never report their omission.
-      Do not require historical upgrade notes; only config migrate for moving declarations
-      into .artifactize/ belongs in the docs. Internal mechanics (process groups, signals,
-      SQLite journals, transactions, recovery, locking) and the Rust library API are not
-      user-facing; documenting them in this subject is a mismatch.
+      Check two things:
+      1. No contradiction: every documented declaration key, syntax, tool or session option,
+         command, flag, default, exit code, result and workflow behavior agrees with the evidence.
+      2. Core user tasks are covered: installing, declaring Artifacts and evals in .artf with parts and
+         references, running verify and status, fingerprints and reuse, built-in tools and toolsets,
+         custom tools and sessions, the standalone artifactize-tools interface, the team review store and
+         CI, and the CLI command reference.
 
-      Use Artifact-relative paths. Each contradiction, missing core user task and internal
-      detail in this subject is an issue. Fix the docs, not the code.
+      Do not require internal validation bounds (string or byte lengths, integer ceilings, traversal
+      or schema limits, character-set grammars, Unicode surrogate counting), exact error strings,
+      minor edge-case refusals or fallbacks. Do not require historical upgrade notes; the only
+      migration to document is config migrate for moving declarations into .artifactize/. Internal
+      mechanics (process groups, signals, SQLite journals, transactions, recovery, locking) and the
+      Rust library API are not user-facing; documenting them is a mismatch.
+
+      Use Artifact-relative paths. Each contradiction, missing core user task and internal detail
+      in this subject is an issue. Fix the docs, not the code.
     """
   }
 

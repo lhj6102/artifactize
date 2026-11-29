@@ -17,8 +17,9 @@ artf desktop-backend : files = {
     red_at = "P1"
     instruction = """
       Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
-      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-library-contracts} and
-      @{artf verify-mcp-contracts} for concrete behaviour. Trace @{artf desktop-backend-verify}, @{artf desktop-backend-entry}
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-verify} and @{artf desktop-backend-entry}
       for navigation, live Runs and Review updates, claims and drafts, graphs and Details. Follow
       the Verify commands, events and view model through the registered surface.
       Judge only the commands, types, events, windows and mapping at these seams; check that
@@ -34,8 +35,9 @@ artf desktop-backend : files = {
     red_at = "P1"
     instruction = """
       Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
-      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf chat-contract-tests} and
-      @{artf verify-mcp-contracts} for concrete behaviour. Trace @{artf desktop-backend-chat}, @{artf desktop-backend-entry}
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-chat} and @{artf desktop-backend-entry}
       for Chat turns and Run links. Trace the default MCP server registered as a standard plugin
       and how the Chat turn and its Run links map into the app view model.
       Judge only the commands, types, events, windows and mapping at these seams; check that
@@ -51,8 +53,9 @@ artf desktop-backend : files = {
     red_at = "P1"
     instruction = """
       Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
-      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-library-contracts} for concrete
-      behaviour. Trace @{artf desktop-backend-shell}, @{artf desktop-backend-entry}
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-shell} and @{artf desktop-backend-entry}
       for launch modes, shell navigation, viewer scope, Point and Settings. Follow the entry,
       windows and settings commands through to the advertised flow.
       Judge only the commands, types, events, windows and mapping at these seams; check that

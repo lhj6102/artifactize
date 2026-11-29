@@ -6,7 +6,12 @@ artf media-demos-script : files = {
     title = "The script records demos A and B from the real app"
     red_at = "P1"
     instruction = """
-      Read @{artf media-demos-script}, its shared capture lifecycle in @{artf media-capture-lifecycle}, and the app's feature journeys in @{artf desktop-ux-features}. Use @{artf spec-verify-cli} for the CLI it drives, @{artf spec-verify-engine} for released declarations and reuse, and @{artf spec-desktop-shell} and @{artf spec-verify-library} for the same Runs and Current in the desktop app. Use @{artf verify-cli-contracts}, @{artf verify-library-contracts} and the selected capture drivers in @{artf media-capture-drivers} for concrete behavior. Read the exposed launch and selector surface in @{artf media-desktop-capture-seam} only for actual launch and UI selectors the script relies on that these seams and tests do not state.
+      Review @{artf media-demos-script} and its shared capture lifecycle in @{artf media-capture-lifecycle}.
+      Read the app's feature journeys in @{artf desktop-ux-features}. Use @{artf spec-verify-cli} for the CLI it drives,
+      @{artf spec-verify-engine} for released declarations and reuse, and @{artf spec-desktop-shell} and @{artf spec-verify-library} for the same Runs and Current in the desktop app.
+      Use @{artf verify-contract-tests} and the capture drivers in @{artf media-capture-drivers} for
+      concrete behavior. For the launch behavior and UI selectors the script relies on that those
+      seams and tests do not state, consult the public surface in @{artf media-desktop-capture-seam}.
       Judge whether running the script records each demo below from the real desktop app at 1920×1080, with real Runs made through the real CLI and nothing mocked:
 
       A. The review loop, played back fast: an example project goes through four Runs of real verify. Verify is selected in the bottom bar; select each Run from the branch's timeline and show that Run's header and graph (J-BAR, J-BRANCH-RUNS, J-MAIN-RUN, J-GRAPH-COLOURS). Between Runs the script changes the files that just failed, standing in for an AI fixing the code; unchanged work is reused; the last Run is SATISFIED. An overlay names the try (try n/4) and the speed (×8).
