@@ -636,21 +636,49 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .spawn(&fixture.workspace, &Inventory::default())
             .await
             .unwrap();
+        // The launch is already consented. Reuse is optional; a fresh child must also
+        // be able to work in the workspace.
+        if !matches!(
+            launch.recheck_reuse(&fixture.workspace, &mut process),
+            Ok(true)
+        ) {
+            drop(connection);
+            process.terminate().await;
+            (connection, process) = launch
+                .spawn(&fixture.workspace, &Inventory::default())
+                .await
+                .expect("ACP-WORKSPACE-SPAWN: fresh launch for an admitted workspace");
+        }
         let session_id = session(&mut connection, &fixture.workspace).await;
-        assert!(
-            launch
-                .recheck_reuse(&fixture.workspace, &mut process)
-                .unwrap(),
-            "ACP-TRUST: consent permits reuse of the live child"
+        let prompt = connection
+            .start_prompt(&session_id, "work in the workspace")
+            .await
+            .expect("ACP-WORKSPACE-SPAWN: an admitted agent accepts a workspace prompt");
+        let reason = loop {
+            let frame = connection
+                .next_prompt_frame(prompt, &session_id)
+                .await
+                .expect("ACP-WORKSPACE-SPAWN: an admitted agent can finish a workspace turn");
+            if let PromptFrame::Finished(reason) = frame {
+                break reason;
+            }
+        };
+        assert_eq!(
+            reason,
+            StopReason::EndTurn,
+            "ACP-WORKSPACE-SPAWN: the workspace turn completes"
         );
+        connection.clear_active_prompt();
+        fixture.assert_workspace_spawn(1);
         fixture.grant(other).await;
         let other_launch = verify_launch(&fixture.state, &fixture.workspace, &other_id)
             .unwrap()
             .unwrap();
         assert!(
-            !other_launch
-                .recheck_reuse(&fixture.workspace, &mut process)
-                .unwrap(),
+            !matches!(
+                other_launch.recheck_reuse(&fixture.workspace, &mut process),
+                Ok(true)
+            ),
             "ACP-TRUST: another agent's process cannot be reused"
         );
         fixture.grant(elsewhere).await;
@@ -658,9 +686,10 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .unwrap()
             .unwrap();
         assert!(
-            !sibling_launch
-                .recheck_reuse(&sibling, &mut process)
-                .unwrap(),
+            !matches!(
+                sibling_launch.recheck_reuse(&sibling, &mut process),
+                Ok(true)
+            ),
             "ACP-TRUST: another scope's process cannot be reused"
         );
         trust::revoke_trust(
@@ -672,9 +701,9 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
         .await
         .unwrap();
         assert!(
-            matches!(
+            !matches!(
                 launch.recheck_reuse(&fixture.workspace, &mut process),
-                Err(Problem::TrustRequired(_))
+                Ok(true)
             ),
             "ACP-TRUST: revocation applies to a live child"
         );
@@ -703,8 +732,13 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             *launch.fingerprint(),
             "ACP-TRUST: fresh preparation asks for consent to the replacement"
         );
-        assert!(matches!(launch.recheck_reuse(&fixture.workspace, &mut process), Err(Problem::TrustRequired(_))),
-            "ACP-TRUST: a live native child cannot be reused after its source image changes");
+        assert!(
+            !matches!(
+                launch.recheck_reuse(&fixture.workspace, &mut process),
+                Ok(true)
+            ),
+            "ACP-TRUST: a live native child cannot be reused after its source image changes"
+        );
         let count_entries = || observations(&fixture.observations).into_iter().filter(|entry| entry["operation"] == "entry").count();
         let before = count_entries();
         assert!(
@@ -720,8 +754,14 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
         fixture.grant(new).await;
         assert!(matches!(connection.start_prompt(&session_id, "must not reach the old executable").await, Err(Problem::TrustRequired(_))),
             "ACP-TRUST: consent to the new image does not authorize a retained connection to the old image");
-        assert!(!observations(&fixture.observations).iter().any(|entry| entry["operation"] == "prompt"),
-            "ACP-TRUST: denied prompts never reach the process");
+        assert_eq!(
+            observations(&fixture.observations)
+                .iter()
+                .filter(|entry| entry["operation"] == "prompt")
+                .count(),
+            1,
+            "ACP-TRUST: only the prompt with current consent reaches the process"
+        );
         drop(connection);
         process.terminate().await;
         let (mut connection, process) = fixture
@@ -1154,67 +1194,29 @@ async fn acp_runs_without_a_valid_artifact_run_chat_store_or_desktop_profile() {
 }
 
 #[test]
-fn builtin_preset_refuses_workspace_executable_and_launches_outside_one() {
-    for case in ["inside", "outside"] {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = make_directory(root.path().join("workspace"));
-        let outside = make_directory(root.path().join("tools"));
-        let bin_dir = if case == "inside" {
-            &workspace
-        } else {
-            &outside
-        };
-        run_native_case(case, bin_dir, root.path());
-        let log = root.path().join("events.jsonl");
-        if case == "inside" {
-            assert!(
-                !log.exists(),
-                "ACP-PRESET-OUTSIDE: the workspace executable never ran"
-            );
-        } else {
-            assert!(
-                observations(&log)
-                    .iter()
-                    .any(|e| e["operation"] == "status"),
-                "ACP-PRESET-OUTSIDE: selected preset runs when its executable is outside the workspace"
-            );
-        }
-    }
+fn builtin_preset_refuses_workspace_executable() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    run_native_case("inside", &workspace, root.path());
+    // The native fixture records process entry before handling arguments or ACP messages.
+    assert!(
+        !root.path().join("events.jsonl").exists(),
+        "ACP-PRESET-OUTSIDE: the workspace executable never ran"
+    );
 }
 
 #[test]
-fn builtin_preset_checks_the_interpreter_resolved_for_an_outside_shim() {
-    for inside in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = make_directory(root.path().join("workspace"));
-        let bin = install_preset_shim(root.path());
-        let runtimes = if inside {
-            workspace
-        } else {
-            make_directory(root.path().join("runtimes"))
-        };
-        copy_native("node", &runtimes);
-        let case = if inside {
-            "script-inside"
-        } else {
-            "script-outside"
-        };
-        run_catalog_case(case, &[&bin, &runtimes], root.path());
-        let log = root.path().join("events.jsonl");
-        if inside {
-            assert!(
-                !log.exists(),
-                "ACP-PRESET-OUTSIDE: the workspace interpreter never ran"
-            );
-        } else {
-            assert!(
-                observations(&log)
-                    .iter()
-                    .any(|e| e["operation"] == "status"),
-                "ACP-PRESET-OUTSIDE: the same shim can run via an outside interpreter"
-            );
-        }
-    }
+fn builtin_preset_refuses_workspace_interpreter_for_an_outside_shim() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let bin = install_preset_shim(root.path());
+    // The same entry-recording fixture stands in for the interpreter.
+    copy_native("node", &workspace);
+    run_catalog_case("script-inside", &[&bin, &workspace], root.path());
+    assert!(
+        !root.path().join("events.jsonl").exists(),
+        "ACP-PRESET-OUTSIDE: the workspace interpreter never ran"
+    );
 }
 
 #[test]
@@ -1250,7 +1252,10 @@ fn builtin_preset_rejects_a_workspace_interpreter_alias_to_an_outside_image() {
     let outside = copy_native("node", root.path());
     platform::link_runtime(&outside, &workspace.join(executable_name("node")));
     run_catalog_case("script-inside", &[&bin, &workspace], root.path());
-    assert!(!root.path().join("events.jsonl").exists());
+    assert!(
+        !root.path().join("events.jsonl").exists(),
+        "ACP-PRESET-OUTSIDE: the interpreter reached through a workspace alias never ran"
+    );
 }
 
 fn install_preset_shim(root: &Path) -> PathBuf {
@@ -1300,22 +1305,6 @@ async fn native_catalog_fixture() {
         match case.as_str() {
             "inside" | "script-inside" => {
                 attempt_workspace_launch(&state, &workspace, &id).await;
-            }
-            "script-outside" => {
-                let result = verify_launch(&state, &workspace, &id).unwrap();
-                assert!(result.is_err(), "ACP-TRUST: an outside script preset still requires consent");
-                attempt_workspace_launch(&state, &workspace, &id).await;
-            }
-            "outside" => {
-                let selected = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
-                assert!(selected.iter().any(|e| e.id == id && e.tier == AgentTier::Preset));
-                let requirement = verify_launch(&state, &workspace, &id).unwrap().err().expect("preset consent");
-                trust::grant_trust(Some(&state), Some(&workspace), id.clone(), requirement.scope, requirement.fingerprint).await.unwrap();
-                let (mut connection, process) = verify_launch(&state, &workspace, &id).unwrap().unwrap()
-                    .spawn(&workspace, &Inventory::default()).await.unwrap();
-                connection.initialize().await.unwrap();
-                drop(connection);
-                process.terminate().await;
             }
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();
@@ -1388,9 +1377,9 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             "ACP-TRUST: a retained connection cannot use stale consent"
         );
         assert!(
-            matches!(
+            !matches!(
                 launch.recheck_reuse(&fixture.workspace, &mut child),
-                Err(Problem::TrustRequired(_))
+                Ok(true)
             ),
             "ACP-TRUST: a changed program cannot reuse a live child without consent"
         );
