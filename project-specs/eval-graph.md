@@ -10,7 +10,7 @@ This spec itself is proven against the definitions under `.artifactize/`.
 
 | Domain | Crates | Spec |
 | :--- | :--- | :--- |
-| Base | `foundation`, `provider` | [foundation-provider.md](foundation-provider.md) |
+| Base | `foundation`, `provider` | [foundation-provider/](foundation-provider/) |
 | Verify | `verify-harness`, `artifactize-engine`, `artifactize-cli`, `artifactize-mcp`, the agent plugin | [verify-engine/](verify-engine/) |
 | ACP | `acp` | [acp-adapter.md](acp-adapter.md) |
 | Chat | `chat-daemon`, `chat-cli` | [chat-daemon/](chat-daemon/) |
