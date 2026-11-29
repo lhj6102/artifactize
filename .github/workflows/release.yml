@@ -231,8 +231,9 @@ jobs:
         working-directory: dist
         run: |
           # Each bundle here passed its own smoke before it was kept. The universal macOS app
-          # must also have opened on an Intel Mac in this release, or it is not attached.
-          intel=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name | endswith("Open desktop universal-apple-darwin on Intel")) | .conclusion')
+          # must also have opened on an Intel Mac in this release, or it is not attached. Every
+          # platform's Binaries call lists that job; only the macOS call runs it, the rest skip.
+          intel=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | endswith("Open desktop universal-apple-darwin on Intel")) | .conclusion | select(. != "skipped")] | if . == ["success"] then "success" else "missing" end')
           if [ "$intel" != success ]; then
             rm -f ./*-apple-darwin*
           fi
