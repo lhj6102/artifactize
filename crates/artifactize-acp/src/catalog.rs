@@ -652,10 +652,22 @@ pub fn resolve_spec(
     state: &State,
     repo: Option<&Path>,
 ) -> Result<AgentSpec, String> {
+    resolve_spec_with_sources(agent_id, state, repo, None).map_err(|error| error.to_string())
+}
+
+pub(crate) fn resolve_spec_with_sources(
+    agent_id: &AgentId,
+    state: &State,
+    repo: Option<&Path>,
+    sources: Option<&Sources>,
+) -> Result<AgentSpec, LaunchError> {
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
         return Ok(AgentSpec::from_preset(preset));
     }
-    let storage = Storage::inspect(state, repo, Tokens::Agents)?;
+    let storage = match sources {
+        Some(sources) => Storage::inspect_launch(state, repo, sources)?,
+        None => Storage::inspect(state, repo, Tokens::Agents)?,
+    };
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -805,20 +817,24 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let spec = match resolve_spec(agent_id, state, repo) {
+    let inventory = state.inventory();
+    let spec = match Sources::discover(repo)
+        .map_err(LaunchError::from)
+        .and_then(|sources| resolve_spec_with_sources(agent_id, state, repo, Some(&sources)))
+    {
         Ok(spec) => spec,
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: None,
                 version: None,
-                error,
+                error: error.redacted(&inventory.stream()).to_string(),
             };
         }
     };
-    probe_spec(&spec, repo, force_refresh, &state.inventory()).await
+    probe_spec(&spec, repo, force_refresh, &inventory).await
 }
 
-/// Probe `spec` as `probe_agent` does. Launch sources in the workspace or a repository are
+/// Probe `spec` as `probe_agent` does. Launch sources in the workspace or its repository are
 /// refused before anything runs (`ACP-CONFIG-SOURCES`).
 pub async fn probe_spec(
     spec: &AgentSpec,
@@ -865,7 +881,7 @@ async fn probe_unredacted(
             };
         }
     };
-    let resolved = match Sources::new(worktree)
+    let resolved = match Sources::discover(worktree)
         .map_err(LaunchError::from)
         .and_then(|sources| sources.resolve(&declared))
     {
@@ -1757,11 +1773,12 @@ pub fn compute_launcher_fingerprint(
 ) -> Result<LauncherFingerprint, LaunchError> {
     let inventory = state.inventory();
     let redactor = inventory.stream_with(spec.known_secrets());
+    let sources = Sources::discover(Some(worktree))?;
     Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),
         worktree,
-        Some(worktree),
+        &sources,
         &spec.managed_env(&inventory),
         false,
     )

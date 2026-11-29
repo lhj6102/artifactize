@@ -10,14 +10,22 @@ use std::{
 
 type Environment = BTreeMap<OsString, OsString>;
 
-/// A worktree's `.git` can be a directory, a gitfile or even a broken link.
-pub(crate) fn repository_root(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    for ancestor in path.ancestors().skip(1) {
+/// Search from a directory, whose `.git` can be a directory, a gitfile or a broken link.
+pub(crate) fn checkout_root(directory: &Path) -> io::Result<Option<PathBuf>> {
+    for ancestor in directory.ancestors() {
         if super::entry_exists(&ancestor.join(".git"))? {
             return Ok(Some(ancestor.to_owned()));
         }
     }
     Ok(None)
+}
+
+/// Check which checkout owns a file or link declaration without following its final entry.
+pub(crate) fn repository_root(path: &Path) -> io::Result<Option<PathBuf>> {
+    path.parent()
+        .map(checkout_root)
+        .transpose()
+        .map(Option::flatten)
 }
 
 /// Open a canonical source without following a substituted link at any path component.

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::AgentSpec,
-    launcher::{Arguments, Launcher},
+    launcher::{Arguments, Launcher, Sources},
     platform::{self, image::Image, script_stage::Stage},
     redactor::StreamRedactor,
     task::blocking,
@@ -261,15 +261,9 @@ where
                         version,
                     }
                 });
-        let launcher = Launcher::plan(
-            &spec,
-            arguments,
-            &probe_path,
-            worktree.as_deref(),
-            &env,
-            true,
-        )
-        .map_err(io::Error::other)?;
+        let sources = Sources::discover(worktree.as_deref())?;
+        let launcher = Launcher::plan(&spec, arguments, &probe_path, &sources, &env, true)
+            .map_err(io::Error::other)?;
         Ok::<_, io::Error>((
             launcher.executable,
             launcher.args,

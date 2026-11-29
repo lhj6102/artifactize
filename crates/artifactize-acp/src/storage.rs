@@ -9,7 +9,7 @@ use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 use artifactize_provider::auth::Location;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Inventory, launcher::Sources, platform};
+use crate::{Inventory, LaunchError, launcher::Sources, platform, workspace::Identity};
 
 /// A host-supplied root for ACP records and an independent credential source for redaction.
 #[derive(Clone)]
@@ -39,6 +39,14 @@ impl State {
     pub fn with_credentials(mut self, credentials: Option<Location>) -> Self {
         self.credentials = credentials;
         self
+    }
+
+    fn records_path(&self) -> PathBuf {
+        if self.directory.is_some() {
+            self.root.clone()
+        } else {
+            self.root.join(RECORDS_DIR)
+        }
     }
 
     pub(crate) fn inventory(&self) -> Inventory {
@@ -180,6 +188,21 @@ impl Storage {
         Self::open(state, repo, tokens, false)
     }
 
+    pub fn inspect_launch(
+        state: &State,
+        workspace: Option<&Path>,
+        sources: &Sources,
+    ) -> Result<Self, LaunchError> {
+        // Refuse declared sources before reading any state. Check the canonical, pinned directory
+        // as well, including Git metadata stored separately from the worktree.
+        let declared = std::path::absolute(state.records_path())?;
+        sources.check(&declared)?;
+        platform::launch_source::check_aliases(&declared, |alias| sources.check(alias))?;
+        let storage = Self::inspect(state, workspace, Tokens::Agents)?;
+        sources.check(&storage.directory)?;
+        Ok(storage)
+    }
+
     fn open(
         state: &State,
         repo: Option<&Path>,
@@ -195,7 +218,7 @@ impl Storage {
                 create,
             );
         }
-        Self::open_path(&state.root.join(RECORDS_DIR), repo, tokens, create)
+        Self::open_path(&state.records_path(), repo, tokens, create)
     }
 
     fn open_path(
@@ -330,12 +353,20 @@ impl Storage {
 fn resolve_path(path: &Path, workspace: Option<&Path>) -> Result<PathBuf, String> {
     // A repository link is itself a source, even if the state it selects lives outside.
     let declared = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let sources = Sources::new(workspace).map_err(|error| error.to_string())?;
+    let sources =
+        Sources::new(workspace, &Identity::default()).map_err(|error| error.to_string())?;
     sources
         .check(&declared)
         .map_err(|error| error.to_string())?;
-    platform::launch_source::check_aliases(&declared, |alias| sources.check(alias))
-        .map_err(|error| error.to_string())?;
+    platform::launch_source::check_aliases(&declared, |alias| -> io::Result<()> {
+        if let Some(repo) = platform::launch_source::repository_root(alias)? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+                "ACP state link {} is inside the repository {}; state must be outside repositories.",
+                platform::path_text(alias), platform::path_text(&repo)
+            )));
+        }
+        sources.check(alias).map_err(io::Error::other)
+    }).map_err(|error| error.to_string())?;
     platform::paths::resolve_target(&declared).map_err(|error| error.to_string())
 }
 

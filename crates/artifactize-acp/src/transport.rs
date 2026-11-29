@@ -2,7 +2,7 @@
 use crate::{
     AgentId, ConfigChoice, ConfigOption, Inventory, LaunchError, Problem, State,
     catalog::{self, AgentSpec},
-    launcher::{Arguments, Launcher},
+    launcher::{Arguments, Launcher, Sources},
     platform,
     process::LiveChild,
     task::blocking,
@@ -58,8 +58,15 @@ impl VerifiedAcpLaunch {
             ))
         })?;
         let identity = repository::identify(worktree);
-        let active_spec = catalog::resolve_spec(&self.spec.id, &self.state, Some(worktree))
-            .map_err(Problem::Failed)?;
+        let sources = Sources::new(Some(worktree), &identity)
+            .map_err(|error| Problem::Failed(error.to_string()))?;
+        let active_spec = catalog::resolve_spec_with_sources(
+            &self.spec.id,
+            &self.state,
+            Some(worktree),
+            Some(&sources),
+        )
+        .map_err(|error| launch_problem(error, &self.redactor(inventory)))?;
         let redactor = inventory.stream_with(
             self.spec
                 .known_secrets()
@@ -75,14 +82,11 @@ impl VerifiedAcpLaunch {
             &active_spec,
             Arguments::Launch(&active_spec.args),
             worktree,
-            Some(worktree),
+            &sources,
             updated_env.as_ref().unwrap_or(env),
             stage,
         )
-        .map_err(|error| match error.redacted(&redactor) {
-            LaunchError::RepositorySource(message) => Problem::LaunchRefused(message),
-            LaunchError::Other(message) => Problem::Failed(message),
-        })?;
+        .map_err(|error| launch_problem(error, &redactor))?;
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -149,24 +153,33 @@ impl VerifiedAcpLaunch {
     }
 }
 
+fn launch_problem(error: LaunchError, redactor: &StreamRedactor) -> Problem {
+    match error.redacted(redactor) {
+        LaunchError::RepositorySource(message) => Problem::LaunchRefused(message),
+        LaunchError::Other(message) => Problem::Failed(message),
+    }
+}
+
 /// Resolve and fingerprint the executable, then check explicit consent to run the ACP agent in
 /// `worktree`. Missing or outdated consent returns a [`TrustRequirement`] without spawning.
-/// A launcher component from the workspace or a repository returns [`LaunchError::RepositorySource`].
+/// A component from the workspace or its repository returns [`LaunchError::RepositorySource`].
 pub fn verify_launch(
     state: &State,
     worktree: &Path,
     agent_id: &AgentId,
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
     let identity = repository::identify(worktree);
-    let spec = catalog::resolve_spec(agent_id, state, Some(worktree))?;
+    let sources = Sources::new(Some(worktree), &identity)?;
     let inventory = state.inventory();
+    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), Some(&sources))
+        .map_err(|error| error.redacted(&inventory.stream()))?;
     let environment = spec.managed_env(&inventory);
     let redactor = inventory.stream_with(spec.known_secrets());
     let fingerprint = Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
         worktree,
-        Some(worktree),
+        &sources,
         &environment,
         false,
     )

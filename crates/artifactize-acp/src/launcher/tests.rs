@@ -14,11 +14,12 @@ fn custom(program: &Path, args: Vec<String>) -> AgentSpec {
 }
 
 fn assert_refused(spec: &AgentSpec, workspace: &Path, env: &Environment, source: &Path) {
+    let sources = Sources::discover(Some(workspace)).unwrap();
     let Err(LaunchError::RepositorySource(message)) = Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),
         workspace,
-        Some(workspace),
+        &sources,
         env,
         false,
     ) else {
@@ -64,20 +65,20 @@ fn a_native_command_from_the_workspace_or_its_enclosing_checkout_is_refused() {
 }
 
 #[test]
-fn a_node_package_does_not_stage_an_entry_from_a_checkout() {
+fn a_node_package_does_not_stage_an_entry_from_the_sessions_checkout() {
     let base = test_os::tempdir();
     let install = platform::canonicalize(base.path()).unwrap();
     let repo = install.join("checkout");
     let package = repo.join("node_modules").join("agent");
     fs::create_dir_all(&package).unwrap();
-    fs::write(repo.join(".git"), "gitdir: ../linked-worktree").unwrap();
+    test_os::git(&repo, &["init", "--quiet"]);
     fs::write(package.join("package.json"), "{}").unwrap();
     let entry = package.join("agent.mjs");
     fs::write(&entry, "export {};").unwrap();
     let node = test_os::executable_named(&install, "node");
     fs::copy(test_os::current_executable(), &node).unwrap();
     test_os::make_executable(&node);
-    let workspace = install.join("unrelated-workspace");
+    let workspace = repo.join("project");
     fs::create_dir(&workspace).unwrap();
     assert_refused(
         &custom(&node, vec![platform::path_text(&entry)]),
@@ -148,7 +149,7 @@ fn node_and_python_refuse_configuration_linked_from_the_workspace() {
     fs::create_dir_all(&bin).unwrap();
     let entry = package.join("agent.mjs");
     fs::write(&entry, "export {};").unwrap();
-    let sources = Sources::new(Some(&workspace)).unwrap();
+    let sources = Sources::discover(Some(&workspace)).unwrap();
     let manifest = workspace.join("package.json");
     fs::write(&manifest, "{}").unwrap();
     test_os::link_file(&manifest, &package.join("package.json"));
@@ -168,16 +169,70 @@ fn node_and_python_refuse_configuration_linked_from_the_workspace() {
 }
 
 #[test]
-fn node_package_snapshot_refuses_an_enclosed_repository() {
+fn node_package_snapshot_refuses_the_sessions_checkout_but_allows_unrelated_checkouts() {
     let base = test_os::tempdir();
     let package = platform::canonicalize(base.path()).unwrap();
     let repo = package.join("checkout");
-    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("project")).unwrap();
+    test_os::git(&repo, &["init", "--quiet"]);
     fs::write(repo.join("package.json"), "{}").unwrap();
-    let sources = Sources::new(None).unwrap();
+    let outside = package.join("other-workspace");
+    fs::create_dir(&outside).unwrap();
+    let sources = Sources::discover(Some(&outside)).unwrap();
+    Snapshot::new(None, &sources)
+        .tree(&repo, &repo, Path::new("unrelated"))
+        .unwrap();
+
+    let sources = Sources::discover(Some(&repo.join("project"))).unwrap();
     let mut snapshot = Snapshot::new(None, &sources);
     assert!(matches!(
         snapshot.tree(&package, &package, Path::new("package")),
         Err(LaunchError::RepositorySource(_))
     ));
+}
+
+#[test]
+fn the_workspace_git_common_directory_cannot_supply_an_executable() {
+    let base = test_os::tempdir();
+    let base = platform::canonicalize(base.path()).unwrap();
+    let main = base.join("main");
+    let linked = base.join("linked");
+    fs::create_dir(&main).unwrap();
+    test_os::git(&main, &["init", "--quiet"]);
+    test_os::git(
+        &main,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "Initial commit",
+        ],
+    );
+    test_os::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let command = test_os::executable_named(&main.join(".git"), "agent");
+    fs::write(&command, "not an executable image").unwrap();
+    test_os::make_executable(&command);
+    assert_refused(
+        &custom(&command, vec![]),
+        &linked,
+        &Environment::new(),
+        &command,
+    );
 }

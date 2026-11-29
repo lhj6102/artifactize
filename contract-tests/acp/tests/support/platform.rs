@@ -69,11 +69,9 @@ pub fn write_npm_shim(bin: &Path, name: &str) -> PathBuf {
     shim
 }
 
-/// Use fixture-owned installation paths even when the toolchain came from an nvm checkout.
-pub fn install_node(source: &Path, root: &Path) -> PathBuf {
-    let bin = root.join("fixture-node");
-    std::fs::create_dir(&bin).unwrap();
-    let runtime = bin.join(executable_name("node"));
+/// Place the Node image in the fixture's unrelated toolchain checkout.
+pub fn install_node(source: &Path, directory: &Path) -> PathBuf {
+    let runtime = directory.join(executable_name("node"));
     std::fs::copy(source, &runtime).unwrap();
     #[cfg(unix)]
     make_executable(&runtime);

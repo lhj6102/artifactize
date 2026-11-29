@@ -940,11 +940,13 @@ async fn committed_configuration_cannot_control_a_launch() {
         &fixture.workspace,
         &["cat-file", "-e", "HEAD:configuration/acp/secrets.json"],
     );
-    let Err(error) = verify_launch(&State::at(&committed), &fixture.workspace, &fixture.id) else {
+    let Err(LaunchError::RepositorySource(error)) =
+        verify_launch(&State::at(&committed), &fixture.workspace, &fixture.id)
+    else {
         panic!("ACP-NO-REPO-CONFIG: explicit state path into committed configuration is refused");
     };
     assert!(
-        !error.to_string().contains(DECOY_SECRET),
+        !error.contains(DECOY_SECRET),
         "ACP-REDACTED: launch error omits the committed configuration's secret"
     );
     let launch = fixture.consent().await;
@@ -1035,7 +1037,7 @@ async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) 
 #[tokio::test]
 async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     let fixture = Fixture::new().await;
-    let node = node_runtime(fixture.root.path());
+    let node = node_runtime();
     let marker = fixture.root.path().join("wrapper-started");
     let entry = fixture.root.path().join("wrapper-agent.mjs");
     write_node_marker_script(&entry, &marker);
@@ -1076,9 +1078,14 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
 }
 
 #[tokio::test]
-async fn acp_config_sources_refuses_custom_workspace_entries_and_runs_installed_entries() {
+async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_checkout() {
     let fixture = Fixture::new().await;
-    let node = node_runtime(fixture.root.path());
+    let toolchain = make_directory(fixture.root.path().join("toolchain"));
+    git(&toolchain, &["init", "--quiet"]);
+    let node = platform::install_node(Path::new(&node_runtime()), &toolchain)
+        .into_os_string()
+        .into_string()
+        .unwrap();
     let marker = fixture.root.path().join("workspace-entry-started");
     let entry = fixture.workspace.join("agent.mjs");
     write_node_marker_script(&entry, &marker);
@@ -1124,7 +1131,7 @@ async fn acp_config_sources_refuses_custom_workspace_entries_and_runs_installed_
         "ACP-CONFIG-SOURCES: the repository entry did not run"
     );
 
-    let package = make_directory(fixture.root.path().join("installed-agent"));
+    let package = make_directory(toolchain.join("installed-agent"));
     let installed = package.join("agent.mjs");
     std::fs::write(package.join("package.json"), "{}").unwrap();
     std::fs::write(
@@ -1149,7 +1156,7 @@ async fn acp_config_sources_refuses_custom_workspace_entries_and_runs_installed_
         process.terminate().await;
         assert_eq!(
             reply, "installed agent",
-            "ACP-CONFIG-SOURCES: the outside entry works"
+            "ACP-CONFIG-SOURCES: an interpreter and entry from an unrelated checkout can run"
         );
         fixture.assert_workspace_spawn(1);
     })
@@ -1186,17 +1193,13 @@ fn write_node_marker_script(script: &Path, marker: &Path) {
     .unwrap();
 }
 
-fn node_runtime(root: &Path) -> String {
+fn node_runtime() -> String {
     let node = Command::new("node")
         .args(["-p", "process.execPath"])
         .output()
         .expect("Node, declared by the platform test toolchain");
     assert!(node.status.success(), "Node test prerequisite");
-    let image = String::from_utf8(node.stdout).unwrap();
-    platform::install_node(Path::new(image.trim()), root)
-        .into_os_string()
-        .into_string()
-        .unwrap()
+    String::from_utf8(node.stdout).unwrap().trim().to_owned()
 }
 
 #[tokio::test]
@@ -1345,7 +1348,7 @@ fn builtin_preset_cannot_stage_a_workspace_nested_inside_its_package() {
     let root = tempfile::tempdir().unwrap();
     let workspace = make_directory(root.path().join("workspace"));
     let bin = install_preset_shim(root.path());
-    let node = node_runtime(root.path());
+    let node = node_runtime();
     let runtimes = Path::new(&node).parent().unwrap();
     std::fs::write(root.path().join("package.json"), "{}\n").unwrap();
     std::fs::write(
@@ -1466,7 +1469,7 @@ async fn native_catalog_fixture() {
 #[tokio::test]
 async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     let fixture = Fixture::new().await;
-    let node = node_runtime(fixture.root.path());
+    let node = node_runtime();
     let modules = make_directory(fixture.root.path().join("node_modules"));
     let package = make_directory(modules.join("agent"));
     std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
@@ -1475,7 +1478,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     let entry = package.join("agent.mjs");
     std::fs::write(&entry, include_str!("../fixture/script.mjs")).unwrap();
     let mut script = fixture.agent();
-    script.command = node.clone();
+    script.command = node;
     script.args = vec![entry.to_str().unwrap().to_owned()];
     fixture.save(&fixture.state, script).await;
     let launch = fixture.consent().await;
@@ -1533,14 +1536,6 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
         drop(connection);
         child.terminate().await;
         let mut shim = fixture.agent();
-        let runtime = Path::new(&node).parent().unwrap();
-        let path = std::env::join_paths(
-            [runtime.to_owned(), fixture.root.path().join("tools")]
-                .into_iter()
-                .chain(parent_path()),
-        )
-        .unwrap();
-        shim.env.insert("PATH".into(), path.into_string().unwrap());
         let bin = make_directory(modules.join(".bin"));
         shim.command = write_npm_shim(&bin, "agent").to_str().unwrap().into();
         fixture.save(&fixture.state, shim).await;

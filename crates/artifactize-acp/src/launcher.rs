@@ -17,6 +17,7 @@ use crate::{
     platform::{self, launch_source::open_absolute},
     redactor::StreamRedactor,
     trust::{self, LauncherFingerprint},
+    workspace::{self, Identity},
 };
 
 /// Bound the largest recognized text shim; a native executable is streamed separately.
@@ -69,33 +70,50 @@ impl From<io::Error> for LaunchError {
     }
 }
 
-/// Host-read launch inputs are outside both the selected workspace (even without Git)
-/// and Git checkouts. Arguments and environment passed through unread belong to the agent.
+/// Host-read inputs must be outside the selected workspace and its repository. Unrelated
+/// checkouts can provide installed toolchains. Pass-through inputs belong to the agent.
 pub(crate) struct Sources {
     workspace: Option<PathBuf>,
+    repository: Vec<PathBuf>,
 }
 
 impl Sources {
-    pub(crate) fn new(workspace: Option<&Path>) -> io::Result<Self> {
+    pub(crate) fn discover(workspace: Option<&Path>) -> io::Result<Self> {
+        let identity = workspace.map(workspace::identify).unwrap_or_default();
+        Self::new(workspace, &identity)
+    }
+
+    pub(crate) fn new(workspace: Option<&Path>, identity: &Identity) -> io::Result<Self> {
+        let workspace = workspace
+            .map(platform::paths::canonical_target)
+            .transpose()?;
+        let toplevel = match (&identity.worktree_path, &workspace) {
+            (Some(path), _) => Some(path.clone()),
+            // Keep the enclosing checkout excluded even when Git is unavailable.
+            (None, Some(path)) => platform::launch_source::checkout_root(path)?,
+            _ => None,
+        };
+        let repository = toplevel
+            .into_iter()
+            .chain(identity.common_dir.clone())
+            .collect();
         Ok(Self {
-            workspace: workspace
-                .map(platform::paths::canonical_target)
-                .transpose()?,
+            workspace,
+            repository,
         })
     }
 
     pub(crate) fn check(&self, path: &Path) -> Result<(), LaunchError> {
-        let enclosure = match &self.workspace {
-            Some(workspace) if platform::is_within(path, workspace) => {
-                Some(("workspace", workspace.clone()))
-            }
-            _ => platform::launch_source::repository_root(path)?.map(|root| ("repository", root)),
-        };
-        if let Some((kind, root)) = enclosure {
+        let mut roots = self
+            .workspace
+            .iter()
+            .map(|root| ("workspace", root))
+            .chain(self.repository.iter().map(|root| ("repository", root)));
+        if let Some((kind, root)) = roots.find(|(_, root)| platform::is_within(path, root)) {
             return Err(LaunchError::RepositorySource(format!(
-                "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and repository.",
+                "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and its repository.",
                 platform::path_text(path),
-                platform::path_text(&root)
+                platform::path_text(root)
             )));
         }
         Ok(())
@@ -162,11 +180,11 @@ impl Launcher {
         spec: &AgentSpec,
         arguments: Arguments<'_>,
         cwd: &Path,
-        worktree: Option<&Path>,
+        sources: &Sources,
         env: &Environment,
         stage: bool,
     ) -> Result<Self, LaunchError> {
-        let sources = Sources::new(worktree)?;
+        let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
             .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
         let declared = resolve_program(&spec.program, resolution.path(), env)
@@ -176,7 +194,7 @@ impl Launcher {
             (declared, command),
             arguments,
             cwd,
-            &sources,
+            sources,
             env,
             stage.then_some(worktree.unwrap_or(cwd)),
         )
@@ -478,7 +496,7 @@ pub(crate) fn resolve_program(program: &str, cwd: &Path, env: &Environment) -> i
 }
 
 /// The npm install root includes hoisted dependencies; a standalone install opts into
-/// copying local imports by declaring its package root outside repositories.
+/// copying local imports by declaring its package root outside the session's repository.
 fn node_root(entry: &Path, sources: &Sources) -> Result<Option<PathBuf>, LaunchError> {
     let ancestors = entry.ancestors().skip(1);
     if let Some(modules) = ancestors
@@ -580,12 +598,6 @@ impl<'a> Snapshot<'a> {
             .map(|entry| entry.map(|entry| entry.file_name().to_owned()))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| inspect(source, error))?;
-        if names.iter().any(|name| name.eq_ignore_ascii_case(".git")) {
-            return Err(LaunchError::RepositorySource(format!(
-                "ACP launch packages must not contain repositories: {}.",
-                platform::path_text(source)
-            )));
-        }
         names.sort_unstable();
         for name in names {
             self.files += 1;
