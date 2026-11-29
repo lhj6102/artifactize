@@ -257,6 +257,45 @@ it("finds Artifacts and evals by name and brings the opened one to the middle of
   detail.remove();
 });
 
+it("keeps a found Artifact in the middle left of the Detail as the Detail settles to its width, until the camera moves", async () => {
+  const DOCS: Finding = { found: [{ node: "a:docs", tab: null, artifact: "docs", eval: null, glyph: "✓", tone: "green" }], more: 0 };
+  const { app, canvas, rerender, onopen } = await drawn(() => DOCS);
+  // The Detail opens narrower first, then takes its width.
+  let docked = box(1198, 42, 242, 830);
+  const detail = document.createElement("div");
+  detail.tabIndex = -1;
+  detail.getBoundingClientRect = () => docked;
+  fixtureElements.push(detail);
+  document.body.append(detail);
+  app.monitor.panes.detail = detail;
+  onopen.mockImplementation((id: string) => void rerender({ opened: id }));
+  const field = await typeFind(app, "do");
+  await screen.findAllByRole("option");
+  await fireEvent.keyDown(field, { key: "Enter" });
+  expect(onopen).toHaveBeenCalledExactlyOnceWith("a:docs", null);
+  await vi.waitFor(() => expect(camera.setViewport).toHaveBeenCalled());
+  await tick();
+  const middle = (name: string) => (onScreen(name).left + onScreen(name).right) / 2;
+  expect(middle("docs")).toBeCloseTo((CANVAS.left + docked.left) / 2);
+
+  // The Detail reaches its width: docs follows the middle of what shows left of it.
+  docked = DETAIL;
+  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
+  expect(middle("docs")).toBeCloseTo((CANVAS.left + DETAIL.left) / 2);
+  expect((onScreen("docs").top + onScreen("docs").bottom) / 2).toBeCloseTo(CANVAS.top + 32 + (CANVAS.height - 32) / 2);
+
+  // Once the person moved the camera, a Detail changing width leaves it where they put it.
+  viewport = { x: viewport.x - 120, y: viewport.y, zoom: viewport.zoom };
+  const moved = viewport;
+  camera.setViewport.mockClear();
+  docked = box(1100, 42, 340, 830);
+  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
+  docked = DETAIL;
+  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
+  expect(camera.setViewport).not.toHaveBeenCalled();
+  expect(viewport).toEqual(moved);
+});
+
 it("opens a found Artifact on its own tab with a click, keeping a zoom that reads", async () => {
   const { app, onopen } = await drawn(() => PUBLISH);
   viewport = { x: 0, y: 0, zoom: 1.5 };
