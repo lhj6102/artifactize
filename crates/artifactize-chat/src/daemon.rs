@@ -400,6 +400,7 @@ impl Daemon {
                 let state = chat.acp_state().clone();
                 match crate::task::blocking(move || {
                     artifactize_acp::transport::verify_launch(&state, &workspace, &id)
+                        .map_err(|error| error.to_string())
                 })
                 .await??
                 {

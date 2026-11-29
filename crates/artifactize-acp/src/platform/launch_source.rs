@@ -3,19 +3,91 @@
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    fs::File,
+    io,
     path::{Path, PathBuf},
 };
 
 type Environment = BTreeMap<OsString, OsString>;
 
-/// An input that declares an interpreter or its launch flags may not be supplied by a checkout.
-pub(crate) fn outside_repository(path: &Path) -> std::io::Result<bool> {
+/// A worktree's `.git` can be a directory, a gitfile or even a broken link.
+pub(crate) fn repository_root(path: &Path) -> std::io::Result<Option<PathBuf>> {
     for ancestor in path.ancestors().skip(1) {
         if super::entry_exists(&ancestor.join(".git"))? {
-            return Ok(false);
+            return Ok(Some(ancestor.to_owned()));
         }
     }
-    Ok(true)
+    Ok(None)
+}
+
+/// Open a canonical source without following a substituted link at any path component.
+pub(crate) fn open_absolute(path: &Path) -> io::Result<File> {
+    use super::files::{EntryName, open_entry, split_root};
+    let (root, names) = split_root(path).ok_or(io::ErrorKind::InvalidInput)?;
+    names
+        .into_iter()
+        .try_fold(super::open_verified_worktree(root)?, |dir, component| {
+            let name = EntryName::new(component).ok_or(io::ErrorKind::InvalidInput)?;
+            open_entry(&dir, &name)
+        })
+}
+
+/// Visit link declarations as well as the final target: an outside link can name a
+/// repository link which in turn points back outside. A package cannot supply that hop.
+pub(crate) fn check_aliases<E: From<io::Error>>(
+    path: &Path,
+    check: impl Fn(&Path) -> Result<(), E>,
+) -> Result<(), E> {
+    // Refuse unusually indirect paths or a cycle introduced after canonicalization.
+    const MAX_ALIAS_HOPS: usize = 128;
+    let mut remaining = MAX_ALIAS_HOPS;
+    visit_aliases(path, &check, &mut remaining)
+}
+
+fn visit_aliases<E: From<io::Error>>(
+    path: &Path,
+    check: &impl Fn(&Path) -> Result<(), E>,
+    hops: &mut usize,
+) -> Result<(), E> {
+    let prefixes: Vec<_> = path.ancestors().collect();
+    for prefix in prefixes.into_iter().rev() {
+        let Some((parent, name)) = prefix.parent().zip(prefix.file_name()) else {
+            continue;
+        };
+        let metadata = match prefix.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !is_alias(&metadata) {
+            continue;
+        }
+        *hops = hops.checked_sub(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Too many ACP launch path aliases",
+            )
+        })?;
+        let parent = super::canonicalize(parent)?;
+        let link = parent.join(name);
+        check(&link)?;
+        let target = parent.join(super::files::link_target(&link)?);
+        check(&target)?;
+        visit_aliases(&target, check, hops)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_alias(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn is_alias(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// Interpret only plans we run ourselves. No `sh`, `cmd`, `env`, npm, or expansion language

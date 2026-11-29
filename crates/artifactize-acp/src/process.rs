@@ -60,8 +60,8 @@ fn installer_command(command: &Install) -> io::Result<process::ResolvedCommand> 
     let program = process::resolve_with(Path::new(name), &command.cwd, |key| {
         platform::environment::lookup(&env, key).map(ToOwned::to_owned)
     })?;
-    if !platform::launch_source::outside_repository(program.path())?
-        || !platform::launch_source::outside_repository(program.canonical_path())?
+    if platform::launch_source::repository_root(program.path())?.is_some()
+        || platform::launch_source::repository_root(program.canonical_path())?.is_some()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

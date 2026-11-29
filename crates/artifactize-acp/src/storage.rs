@@ -9,7 +9,7 @@ use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 use artifactize_provider::auth::Location;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Inventory, platform};
+use crate::{Inventory, launcher::Sources, platform};
 
 /// A host-supplied root for ACP records and an independent credential source for redaction.
 #[derive(Clone)]
@@ -186,11 +186,16 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let root = platform::paths::resolve_target(&state.root).map_err(|err| err.to_string())?;
         if let Some(directory) = &state.directory {
-            return Self::owned(root, directory, repo, tokens, create);
+            return Self::owned(
+                resolve_path(&state.root, repo)?,
+                directory,
+                repo,
+                tokens,
+                create,
+            );
         }
-        Self::open_path(&root.join(RECORDS_DIR), repo, tokens, create)
+        Self::open_path(&state.root.join(RECORDS_DIR), repo, tokens, create)
     }
 
     fn open_path(
@@ -199,7 +204,7 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
-        let directory = platform::paths::resolve_target(directory).map_err(|e| e.to_string())?;
+        let directory = resolve_path(directory, repo)?;
         let checked = CheckedDirectory::open(&directory, repo, tokens)?;
         let checked = if create && checked.directory.is_none() {
             platform::create_private_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -320,6 +325,18 @@ impl Storage {
             })
             .map_err(|error| error.to_string())
     }
+}
+
+fn resolve_path(path: &Path, workspace: Option<&Path>) -> Result<PathBuf, String> {
+    // A repository link is itself a source, even if the state it selects lives outside.
+    let declared = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let sources = Sources::new(workspace).map_err(|error| error.to_string())?;
+    sources
+        .check(&declared)
+        .map_err(|error| error.to_string())?;
+    platform::launch_source::check_aliases(&declared, |alias| sources.check(alias))
+        .map_err(|error| error.to_string())?;
+    platform::paths::resolve_target(&declared).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

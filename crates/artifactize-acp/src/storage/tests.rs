@@ -55,6 +55,34 @@ fn pinned_state_rejects_a_repository_above_its_immediate_parent() {
         let Err(error) = Storage::inspect(&state, repo, Tokens::Agents) else {
             panic!("repository-sourced ACP state was accepted");
         };
-        assert!(error.contains("inside the repository"), "{error}");
+        let expected = if repo == Some(checkout.as_path()) {
+            "inside the workspace"
+        } else {
+            "inside the repository"
+        };
+        assert!(error.contains(expected), "{error}");
     }
+}
+
+// Creating directory symlinks on Windows can require privileges the test suite does not have.
+#[cfg(unix)]
+#[test]
+fn a_repository_link_cannot_select_machine_local_agent_state() {
+    let base = crate::test_os::tempdir();
+    let checkout = base.path().join("checkout");
+    let state = base.path().join("state");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let record = "agents.json";
+    Storage::new(&State::at(&state), None, Tokens::Agents)
+        .unwrap()
+        .save(record, &"machine-local agent")
+        .unwrap();
+    let repository_link = checkout.join("config");
+    crate::test_os::link_file(&state, &repository_link);
+    let outside_link = base.path().join("profile");
+    crate::test_os::link_file(&repository_link, &outside_link);
+    let Err(error) = Storage::inspect(&State::at(&outside_link), None, Tokens::Agents) else {
+        panic!("repository-selected ACP state was accepted");
+    };
+    assert!(error.contains("inside the repository"), "{error}");
 }

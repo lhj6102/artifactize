@@ -2,7 +2,7 @@
 mod platform;
 
 use artifactize_acp::{
-    AgentId, Inventory, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
+    AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
     catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
     transport::{
         Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
@@ -944,7 +944,7 @@ async fn committed_configuration_cannot_control_a_launch() {
         panic!("ACP-NO-REPO-CONFIG: explicit state path into committed configuration is refused");
     };
     assert!(
-        !error.contains(DECOY_SECRET),
+        !error.to_string().contains(DECOY_SECRET),
         "ACP-REDACTED: launch error omits the committed configuration's secret"
     );
     let launch = fixture.consent().await;
@@ -1035,7 +1035,7 @@ async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) 
 #[tokio::test]
 async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     let fixture = Fixture::new().await;
-    let node = node_runtime();
+    let node = node_runtime(fixture.root.path());
     let marker = fixture.root.path().join("wrapper-started");
     let entry = fixture.root.path().join("wrapper-agent.mjs");
     write_node_marker_script(&entry, &marker);
@@ -1075,6 +1075,106 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn acp_config_sources_refuses_custom_workspace_entries_and_runs_installed_entries() {
+    let fixture = Fixture::new().await;
+    let node = node_runtime(fixture.root.path());
+    let marker = fixture.root.path().join("workspace-entry-started");
+    let entry = fixture.workspace.join("agent.mjs");
+    write_node_marker_script(&entry, &marker);
+    let state = State::at(&fixture.state);
+    let mut agent = fixture.agent();
+    agent.command = node.clone();
+    agent.args = vec![entry.to_str().unwrap().into()];
+    fixture.save(&fixture.state, agent).await;
+    assert!(
+        matches!(
+            verify_launch(&state, &fixture.workspace, &fixture.id),
+            Err(LaunchError::RepositorySource(message)) if message.contains("inside the workspace")
+        ),
+        "ACP-CONFIG-SOURCES: a custom entry in a non-Git workspace is refused before consent"
+    );
+
+    git(&fixture.workspace, &["init", "--quiet"]);
+    git(&fixture.workspace, &["add", "--", "agent.mjs"]);
+    commit(&fixture.workspace, "Commit custom agent entry");
+    let nested = make_directory(fixture.workspace.join("project"));
+    let wrapper = write_node_shim(fixture.root.path());
+    let mut agent = fixture.agent();
+    agent.command = wrapper.to_str().unwrap().into();
+    agent.env.extend([
+        ("FIXTURE_INTERPRETER".into(), node),
+        ("FIXTURE_ENTRY".into(), entry.to_str().unwrap().into()),
+    ]);
+    fixture.save(&fixture.state, agent.clone()).await;
+    assert!(
+        matches!(
+            verify_launch(&state, &nested, &fixture.id),
+            Err(LaunchError::RepositorySource(message)) if message.contains("inside the repository")
+        ),
+        "ACP-CONFIG-SOURCES: an outside shim cannot select an entry from the enclosing repository"
+    );
+    let availability = catalog::probe_agent(&fixture.id, &state, Some(&nested), true).await;
+    assert!(
+        matches!(&availability, AgentAvailability::Failed { error, .. } if error.contains("inside the repository")),
+        "ACP-CONFIG-SOURCES: the same entry is refused in isolated probes: {availability:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "ACP-CONFIG-SOURCES: the repository entry did not run"
+    );
+
+    let package = make_directory(fixture.root.path().join("installed-agent"));
+    let installed = package.join("agent.mjs");
+    std::fs::write(package.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        package.join("message.mjs"),
+        "export default 'installed agent';",
+    )
+    .unwrap();
+    std::fs::write(&installed, include_str!("../fixture/script.mjs")).unwrap();
+    agent
+        .env
+        .insert("FIXTURE_ENTRY".into(), installed.to_str().unwrap().into());
+    fixture.save(&fixture.state, agent.clone()).await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(SCRIPT_DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let reply = agent_answer(&mut connection, &sid, "complete a turn").await;
+        drop(connection);
+        process.terminate().await;
+        assert_eq!(
+            reply, "installed agent",
+            "ACP-CONFIG-SOURCES: the outside entry works"
+        );
+        fixture.assert_workspace_spawn(1);
+    })
+    .await
+    .unwrap();
+    // An existing admission proof cannot authorize a now repository-sourced entry.
+    agent
+        .env
+        .insert("FIXTURE_ENTRY".into(), entry.to_str().unwrap().into());
+    fixture.save(&fixture.state, agent).await;
+    assert!(
+        matches!(
+            launch
+                .spawn(&fixture.workspace, &Inventory::default())
+                .await,
+            Err(Problem::LaunchRefused(_))
+        ),
+        "ACP-CONFIG-SOURCES: source validation is repeated before a consented launch"
+    );
+    assert!(
+        !marker.exists(),
+        "ACP-CONFIG-SOURCES: no repository entry ran during admission"
+    );
+}
+
 fn write_node_marker_script(script: &Path, marker: &Path) {
     let marker = serde_json::to_string(marker.to_str().unwrap()).unwrap();
     std::fs::write(
@@ -1086,13 +1186,17 @@ fn write_node_marker_script(script: &Path, marker: &Path) {
     .unwrap();
 }
 
-fn node_runtime() -> String {
+fn node_runtime(root: &Path) -> String {
     let node = Command::new("node")
         .args(["-p", "process.execPath"])
         .output()
         .expect("Node, declared by the platform test toolchain");
     assert!(node.status.success(), "Node test prerequisite");
-    String::from_utf8(node.stdout).unwrap().trim().to_owned()
+    let image = String::from_utf8(node.stdout).unwrap();
+    platform::install_node(Path::new(image.trim()), root)
+        .into_os_string()
+        .into_string()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1241,7 +1345,7 @@ fn builtin_preset_cannot_stage_a_workspace_nested_inside_its_package() {
     let root = tempfile::tempdir().unwrap();
     let workspace = make_directory(root.path().join("workspace"));
     let bin = install_preset_shim(root.path());
-    let node = node_runtime();
+    let node = node_runtime(root.path());
     let runtimes = Path::new(&node).parent().unwrap();
     std::fs::write(root.path().join("package.json"), "{}\n").unwrap();
     std::fs::write(
@@ -1362,7 +1466,7 @@ async fn native_catalog_fixture() {
 #[tokio::test]
 async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     let fixture = Fixture::new().await;
-    let node = node_runtime();
+    let node = node_runtime(fixture.root.path());
     let modules = make_directory(fixture.root.path().join("node_modules"));
     let package = make_directory(modules.join("agent"));
     std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
@@ -1371,7 +1475,7 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
     let entry = package.join("agent.mjs");
     std::fs::write(&entry, include_str!("../fixture/script.mjs")).unwrap();
     let mut script = fixture.agent();
-    script.command = node;
+    script.command = node.clone();
     script.args = vec![entry.to_str().unwrap().to_owned()];
     fixture.save(&fixture.state, script).await;
     let launch = fixture.consent().await;
@@ -1429,6 +1533,14 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
         drop(connection);
         child.terminate().await;
         let mut shim = fixture.agent();
+        let runtime = Path::new(&node).parent().unwrap();
+        let path = std::env::join_paths(
+            [runtime.to_owned(), fixture.root.path().join("tools")]
+                .into_iter()
+                .chain(parent_path()),
+        )
+        .unwrap();
+        shim.env.insert("PATH".into(), path.into_string().unwrap());
         let bin = make_directory(modules.join(".bin"));
         shim.command = write_npm_shim(&bin, "agent").to_str().unwrap().into();
         fixture.save(&fixture.state, shim).await;

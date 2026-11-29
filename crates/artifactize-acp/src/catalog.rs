@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::State;
+use crate::{LaunchError, State};
 use crate::{
-    launcher::Arguments,
+    launcher::{Arguments, Launcher, Sources, resolve_program},
     platform, process,
     storage::{Storage, Tokens},
 };
@@ -355,7 +355,6 @@ pub struct AgentSpec {
     pub extra_env: BTreeMap<String, String>,
     pub secret_env: BTreeMap<String, SecretEnvValue>,
     pub supports_same_child_load: bool,
-    pub reject_worktree_executable: bool,
     pub native_sandbox_note: String,
     pub can_disable_project_config: bool,
     pub install_hint: String,
@@ -388,7 +387,6 @@ impl AgentSpec {
                 .collect(),
             secret_env: BTreeMap::new(),
             supports_same_child_load: preset.supports_same_child_load,
-            reject_worktree_executable: true,
             native_sandbox_note: preset.native_sandbox_note.to_owned(),
             can_disable_project_config: preset.can_disable_project_config,
             install_hint: preset.install_hint.to_owned(),
@@ -688,7 +686,6 @@ pub fn resolve_spec(
         extra_env: custom.env,
         secret_env,
         supports_same_child_load: true,
-        reject_worktree_executable: false,
         native_sandbox_note: "Custom ACP agent running natively in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).".into(),
         can_disable_project_config: false,
         install_hint: String::new(),
@@ -776,6 +773,7 @@ pub async fn remove_custom_agent(
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCacheKey {
     agent_id: AgentId,
+    worktree: Option<PathBuf>,
     resolved_executable: PathBuf,
     args_hash: String,
     environment: String,
@@ -820,8 +818,8 @@ pub async fn probe_agent(
     probe_spec(&spec, repo, force_refresh, &state.inventory()).await
 }
 
-/// Probe `spec` as `probe_agent` does. With a `worktree`, a built-in preset whose executable
-/// resolves inside it is refused before anything runs (`ACP-PRESET-OUTSIDE`).
+/// Probe `spec` as `probe_agent` does. Launch sources in the workspace or a repository are
+/// refused before anything runs (`ACP-CONFIG-SOURCES`).
 pub async fn probe_spec(
     spec: &AgentSpec,
     worktree: Option<&Path>,
@@ -851,18 +849,9 @@ async fn probe_unredacted(
             };
         }
     };
-    let program_path = match platform::program_path(&spec.program) {
+    let env = spec.managed_env(inventory);
+    let declared = match resolve_program(&spec.program, probe_dir.path(), &env) {
         Ok(path) => path,
-        Err(error) => {
-            return AgentAvailability::Failed {
-                executable: None,
-                version: None,
-                error: format!("Invalid ACP command {:?}: {error}.", spec.program),
-            };
-        }
-    };
-    let resolved = match platform::program::resolve(&program_path, probe_dir.path()) {
-        Ok(path) => platform::canonicalize(&path).unwrap_or(path),
         Err(_) => {
             return AgentAvailability::Missing {
                 reason: if spec.install_hint.is_empty() {
@@ -876,16 +865,19 @@ async fn probe_unredacted(
             };
         }
     };
-    if spec.reject_worktree_executable
-        && let Some(worktree) = worktree
-        && let Err(error) = trust::outside_worktree(&resolved, worktree)
+    let resolved = match Sources::new(worktree)
+        .map_err(LaunchError::from)
+        .and_then(|sources| sources.resolve(&declared))
     {
-        return AgentAvailability::Failed {
-            executable: Some(resolved.clone()),
-            version: None,
-            error,
-        };
-    }
+        Ok(path) => path,
+        Err(error) => {
+            return AgentAvailability::Failed {
+                executable: Some(declared),
+                version: None,
+                error: error.to_string(),
+            };
+        }
+    };
     let mtime_secs = std::fs::metadata(&resolved)
         .ok()
         .and_then(|meta| meta.modified().ok())
@@ -893,6 +885,7 @@ async fn probe_unredacted(
         .map(|duration| duration.as_secs());
     let cache_key = ProbeCacheKey {
         agent_id: spec.id.clone(),
+        worktree: worktree.map(Path::to_owned),
         resolved_executable: resolved.clone(),
         args_hash: trust::hash_args(&spec.args),
         environment: spec.environment_digest(),
@@ -1761,18 +1754,19 @@ pub fn compute_launcher_fingerprint(
     spec: &AgentSpec,
     worktree: &Path,
     state: &State,
-) -> Result<LauncherFingerprint, String> {
-    let redactor = state.inventory().stream_with(spec.known_secrets());
-    crate::launcher::Launcher::plan(
+) -> Result<LauncherFingerprint, LaunchError> {
+    let inventory = state.inventory();
+    let redactor = inventory.stream_with(spec.known_secrets());
+    Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),
         worktree,
         Some(worktree),
-        &spec.build_env(true),
+        &spec.managed_env(&inventory),
         false,
     )
     .map(|launcher| launcher.fingerprint)
-    .map_err(|message| redactor.redact_all(&message))
+    .map_err(|error| error.redacted(&redactor))
 }
 
 #[cfg(test)]

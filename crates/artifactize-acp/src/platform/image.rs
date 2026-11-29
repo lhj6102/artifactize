@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use super::{FileIdentity, file_identity};
+use super::{FileIdentity, file_identity, launch_source::open_absolute};
 
 /// Keep the image identity of the command handed to the native supervisor, not the original
 /// pathname. Linux uses a sealed copy, macOS a private staged copy, and Windows a pinned
@@ -184,39 +184,27 @@ pub(crate) fn python_zip(_: &mut File) -> io::Result<Option<String>> {
 
 /// Do not execute a Windows venv redirector, which would hand off to its base interpreter.
 /// Read its layout once and bind those bytes into the launcher fingerprint.
-pub(crate) fn runtime_image(
+pub(crate) fn runtime_image<E: From<io::Error>>(
     declared: &Path,
     resolved: std::path::PathBuf,
-    check_input: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<(std::path::PathBuf, Vec<u8>)> {
+    resolve_input: impl Fn(&Path) -> Result<std::path::PathBuf, E>,
+) -> Result<(std::path::PathBuf, Vec<u8>), E> {
     let Some(venv) = declared.parent().and_then(Path::parent) else {
         return Ok((resolved, Vec::new()));
     };
     let config = venv.join("pyvenv.cfg");
+    if !super::entry_exists(&config)? {
+        return Ok((resolved, Vec::new()));
+    }
+    let config = resolve_input(&config)?;
     let mut bytes = Vec::new();
-    match super::open_executable(&config) {
-        Ok(file) => {
-            check_input(&config)?;
-            let canonical = super::canonicalize(&config)?;
-            check_input(&canonical)?;
-            if !super::same_file(&file, &canonical)?
-                || !super::launch_source::outside_repository(&config)?
-                || !super::launch_source::outside_repository(&canonical)?
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Python runtime configuration must be outside repositories",
-                ));
-            }
-            // A venv descriptor has only a few text lines, not executable code.
-            const CONFIG_BYTES: u64 = 16 * 1024;
-            file.take(CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > CONFIG_BYTES {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((resolved, bytes)),
-        Err(error) => return Err(error),
+    // A venv descriptor has only a few text lines, not executable code.
+    const CONFIG_BYTES: u64 = 16 * 1024;
+    open_absolute(&config)?
+        .take(CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CONFIG_BYTES {
+        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     }
     if !cfg!(windows) {
         return Ok((resolved, bytes));
@@ -226,13 +214,21 @@ pub(crate) fn runtime_image(
         .lines()
         .filter_map(|line| line.split_once('='))
         .find_map(|(key, value)| (key.trim() == "home").then(|| Path::new(value.trim())))
-        .ok_or(io::ErrorKind::InvalidData)?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Python runtime has no base installation",
+            )
+        })?;
     if !home.is_absolute() {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     }
-    let image = home.join(declared.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    check_input(&image)?;
-    Ok((super::canonicalize(&image)?, bytes))
+    let image = home.join(
+        declared
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+    );
+    Ok((resolve_input(&image)?, bytes))
 }
 
 /// A Windows isolated path descriptor can override the command-line isolation flags and
@@ -269,11 +265,12 @@ pub(crate) struct PythonLibrary {
 
 /// Python under venv/bin or venv/Scripts has a private installation root. Give the staged
 /// entry point those libraries explicitly, instead of invoking site startup from the venv.
-pub(crate) fn python_libraries(
+pub(crate) fn python_libraries<E: From<io::Error>>(
     declared: &Path,
     resolved: &Path,
     configuration: &[u8],
-) -> io::Result<Vec<PythonLibrary>> {
+    resolve_input: impl Fn(&Path) -> Result<std::path::PathBuf, E>,
+) -> Result<Vec<PythonLibrary>, E> {
     let system_site = configuration.is_empty()
         || std::str::from_utf8(configuration)
             .map_err(io::Error::other)?
@@ -290,12 +287,13 @@ pub(crate) fn python_libraries(
     for prefix in prefixes {
         let installation = super::canonicalize(prefix)?;
         for library in site_libraries(&installation)? {
-            let root = super::canonicalize(&library)?;
+            let root = resolve_input(&library)?;
             if !super::is_within(&root, &installation) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Python package directory is outside its installation",
-                ));
+                )
+                .into());
             }
             if !libraries.iter().any(|element| element.root == root) {
                 libraries.push(PythonLibrary {
@@ -333,7 +331,7 @@ fn site_libraries(prefix: &Path) -> io::Result<Vec<std::path::PathBuf>> {
                 for child in ["site-packages", "dist-packages"] {
                     let path = entry.path().join(child);
                     if path.is_dir() {
-                        result.push(super::canonicalize(&path)?);
+                        result.push(path);
                     }
                 }
             }

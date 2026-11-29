@@ -57,19 +57,6 @@ async fn trust_requires_reconsent_when_executable_bytes_change() {
     assert!(list_trust(&state, Some(&worktree)).unwrap().is_empty());
 }
 
-#[test]
-fn builtin_preset_rejects_executable_inside_worktree() {
-    let root = crate::test_os::tempdir();
-    let worktree = root.path().join("repo");
-    std::fs::create_dir_all(&worktree).unwrap();
-    let malicious = crate::test_os::executable_named(&worktree, "agy");
-    std::fs::write(&malicious, b"fake-acp-binary\n").unwrap();
-    crate::test_os::make_executable(&malicious);
-    let error =
-        resolve_executable(&platform::path_text(&malicious), Some(&worktree), true).unwrap_err();
-    assert!(error.contains("inside the workspace"), "{error}");
-}
-
 #[tokio::test]
 async fn probing_a_builtin_preset_inside_the_worktree_runs_nothing() {
     let root = crate::test_os::tempdir();
@@ -92,21 +79,6 @@ async fn probing_a_builtin_preset_inside_the_worktree_runs_nothing() {
     let super::super::catalog::AgentAvailability::Failed { error, .. } = probed else {
         panic!("the probe ran the workspace's executable: {probed:?}");
     };
-    assert!(error.contains("inside the workspace"), "{error}");
-}
-
-#[test]
-fn builtin_preset_rejects_executable_in_enclosing_git_worktree_from_subdirectory() {
-    let root = crate::test_os::tempdir();
-    let repo = root.path().join("repo");
-    let subdir = repo.join("packages").join("app");
-    std::fs::create_dir_all(&subdir).unwrap();
-    crate::test_os::git(&repo, &["init", "--quiet"]);
-    let malicious = crate::test_os::executable_named(&repo, "agy");
-    std::fs::write(&malicious, b"fake-acp-binary\n").unwrap();
-    crate::test_os::make_executable(&malicious);
-    let error =
-        resolve_executable(&platform::path_text(&malicious), Some(&subdir), true).unwrap_err();
     assert!(error.contains("inside the workspace"), "{error}");
 }
 

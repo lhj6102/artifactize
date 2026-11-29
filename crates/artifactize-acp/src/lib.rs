@@ -3,6 +3,7 @@
 pub mod antigravity;
 pub mod catalog;
 mod launcher;
+pub use launcher::LaunchError;
 #[doc(hidden)]
 pub mod platform;
 mod process;
@@ -241,6 +242,7 @@ pub enum Problem {
         agent: String,
     },
     TrustRequired(Box<trust::TrustRequirement>),
+    LaunchRefused(String),
     ModeMismatch {
         requested: String,
         actual: Option<String>,
@@ -350,6 +352,7 @@ impl From<Problem> for Failure {
                     ),
                 },
             ),
+            Problem::LaunchRefused(message) => Self::new(Code::Configuration, message),
             Problem::Failed(message) => Self::new(Code::ProviderError, message),
         }
     }

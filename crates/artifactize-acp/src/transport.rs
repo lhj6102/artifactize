@@ -1,6 +1,6 @@
 //! Typed, trust-checked ACP sessions.
 use crate::{
-    AgentId, ConfigChoice, ConfigOption, Inventory, Problem, State,
+    AgentId, ConfigChoice, ConfigOption, Inventory, LaunchError, Problem, State,
     catalog::{self, AgentSpec},
     launcher::{Arguments, Launcher},
     platform,
@@ -66,15 +66,23 @@ impl VerifiedAcpLaunch {
                 .into_iter()
                 .chain(active_spec.known_secrets()),
         );
+        let environment_digest = active_spec.environment_digest();
+        // A reconfigured agent cannot use the old proof. Still validate the new declaration
+        // with its own environment so an invalid source never produces a trust offer.
+        let updated_env = (environment_digest != self.spec.environment_digest())
+            .then(|| active_spec.managed_env(inventory));
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
             worktree,
             Some(worktree),
-            env,
+            updated_env.as_ref().unwrap_or(env),
             stage,
         )
-        .map_err(|message| Problem::Failed(redactor.redact_all(&message)))?;
+        .map_err(|error| match error.redacted(&redactor) {
+            LaunchError::RepositorySource(message) => Problem::LaunchRefused(message),
+            LaunchError::Other(message) => Problem::Failed(message),
+        })?;
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -101,10 +109,8 @@ impl VerifiedAcpLaunch {
         .map_err(Problem::Failed)?
         {
             Ok(()) if *current == self.fingerprint => {
-                if current.runtime_fingerprint(
-                    catalog::auth_generation(),
-                    &active_spec.environment_digest(),
-                ) != self.runtime_fingerprint
+                if current.runtime_fingerprint(catalog::auth_generation(), &environment_digest)
+                    != self.runtime_fingerprint
                 {
                     return Err(Problem::Failed(
                         "ACP configuration or sign-in changed. Prepare a new agent launch.".into(),
@@ -145,15 +151,17 @@ impl VerifiedAcpLaunch {
 
 /// Resolve and fingerprint the executable, then check explicit consent to run the ACP agent in
 /// `worktree`. Missing or outdated consent returns a [`TrustRequirement`] without spawning.
+/// A launcher component from the workspace or a repository returns [`LaunchError::RepositorySource`].
 pub fn verify_launch(
     state: &State,
     worktree: &Path,
     agent_id: &AgentId,
-) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
+) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
     let identity = repository::identify(worktree);
     let spec = catalog::resolve_spec(agent_id, state, Some(worktree))?;
-    let environment = spec.build_env(true);
-    let redactor = state.inventory().stream_with(spec.known_secrets());
+    let inventory = state.inventory();
+    let environment = spec.managed_env(&inventory);
+    let redactor = inventory.stream_with(spec.known_secrets());
     let fingerprint = Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
@@ -162,7 +170,7 @@ pub fn verify_launch(
         &environment,
         false,
     )
-    .map_err(|message| redactor.redact_all(&message))?
+    .map_err(|error| error.redacted(&redactor))?
     .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
     match trust::check_trust(
@@ -224,8 +232,8 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
-        let env = self.spec.build_env(true);
         let inventory = self.state.inventory();
+        let env = self.spec.managed_env(&inventory);
         let (_, directory) =
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)

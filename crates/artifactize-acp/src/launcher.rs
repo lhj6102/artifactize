@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     catalog::AgentSpec,
-    platform,
+    platform::{self, launch_source::open_absolute},
+    redactor::StreamRedactor,
     trust::{self, LauncherFingerprint},
 };
 
@@ -29,6 +30,91 @@ const PACKAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const UNSUPPORTED: &str = "Cannot pin this ACP launcher. Use a native ACP executable, a Node/Python entry script, or a standard package-manager shim.";
 
 type Environment = BTreeMap<OsString, OsString>;
+
+/// A refused launch source is a configuration error, not a request for Workspace Trust.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error("{0}")]
+    RepositorySource(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl LaunchError {
+    pub(crate) fn redacted(self, redactor: &StreamRedactor) -> Self {
+        match self {
+            Self::RepositorySource(message) => {
+                Self::RepositorySource(redactor.redact_all(&message))
+            }
+            Self::Other(message) => Self::Other(redactor.redact_all(&message)),
+        }
+    }
+}
+
+impl From<String> for LaunchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for LaunchError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+impl From<io::Error> for LaunchError {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+/// Host-read launch inputs are outside both the selected workspace (even without Git)
+/// and Git checkouts. Arguments and environment passed through unread belong to the agent.
+pub(crate) struct Sources {
+    workspace: Option<PathBuf>,
+}
+
+impl Sources {
+    pub(crate) fn new(workspace: Option<&Path>) -> io::Result<Self> {
+        Ok(Self {
+            workspace: workspace
+                .map(platform::paths::canonical_target)
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), LaunchError> {
+        let enclosure = match &self.workspace {
+            Some(workspace) if platform::is_within(path, workspace) => {
+                Some(("workspace", workspace.clone()))
+            }
+            _ => platform::launch_source::repository_root(path)?.map(|root| ("repository", root)),
+        };
+        if let Some((kind, root)) = enclosure {
+            return Err(LaunchError::RepositorySource(format!(
+                "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and repository.",
+                platform::path_text(path),
+                platform::path_text(&root)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check both the declaration (a link can itself select code) and the actual target.
+    pub(crate) fn resolve(&self, path: &Path) -> Result<PathBuf, LaunchError> {
+        self.check(path)?;
+        let resolved = platform::canonicalize(path).map_err(|error| {
+            format!(
+                "Cannot locate ACP launch input {}: {error}.",
+                platform::path_text(path)
+            )
+        })?;
+        self.check(&resolved)?;
+        platform::launch_source::check_aliases(path, |alias| self.check(alias))?;
+        Ok(resolved)
+    }
+}
 
 /// Version probes of an explicitly declared interpreter keep its script operand, but replace
 /// the agent arguments just like a native CLI's version probe.
@@ -79,16 +165,18 @@ impl Launcher {
         worktree: Option<&Path>,
         env: &Environment,
         stage: bool,
-    ) -> Result<Self, String> {
-        let paths =
-            trust::executable_paths(&spec.program, worktree, spec.reject_worktree_executable)?;
-        let excluded = worktree.filter(|_| spec.reject_worktree_executable);
-        let checkout = excluded.and_then(|path| crate::workspace::identify(path).worktree_path);
+    ) -> Result<Self, LaunchError> {
+        let sources = Sources::new(worktree)?;
+        let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
+            .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
+        let declared = resolve_program(&spec.program, resolution.path(), env)
+            .map_err(|error| format!("Cannot find ACP executable {:?}: {error}.", spec.program))?;
+        let command = sources.resolve(&declared)?;
         Self::open(
-            paths,
+            (declared, command),
             arguments,
             cwd,
-            checkout.as_deref().or(excluded),
+            &sources,
             env,
             stage.then_some(worktree.unwrap_or(cwd)),
         )
@@ -98,39 +186,35 @@ impl Launcher {
         (declared, command): (PathBuf, PathBuf),
         arguments: Arguments<'_>,
         cwd: &Path,
-        excluded: Option<&Path>,
+        sources: &Sources,
         env: &Environment,
         stage: Option<&Path>,
-    ) -> Result<Self, String> {
-        check_outside(&declared, excluded)?;
-        check_outside(&command, excluded)?;
-        // A repository symlink can itself declare another native executable.
-        check_alias_source(&declared, &command)?;
-        let wrapper_source = || {
-            check_wrapper_source(&declared)?;
-            check_wrapper_source(&command)
-        };
+    ) -> Result<Self, LaunchError> {
         let args = arguments.cli();
         let mut image = open_image(&command)?;
         if let Some(interpreter) =
             platform::image::python_zip(&mut image).map_err(|error| error.to_string())?
         {
-            wrapper_source()?;
-            let interpreter = resolve_runtime(&interpreter, cwd, env)?;
-            if !matches!(Runtime::from_path(&interpreter), Some(Runtime::Python)) {
+            let interpreter = resolve_program(&interpreter, cwd, env)
+                .map_err(|error| format!("Cannot resolve ACP launcher interpreter: {error}."))?;
+            let runtime_path = sources.resolve(&interpreter)?;
+            if !matches!(
+                runtime_at(&interpreter, &runtime_path),
+                Some(Runtime::Python)
+            ) {
                 return Err(UNSUPPORTED.into());
             }
             return Script {
                 runtime: Runtime::Python,
                 interpreter,
+                runtime_path,
                 entry: command.clone(),
                 shim: None,
                 flags: &[],
             }
-            .open(command, args, excluded, stage);
+            .open(command, args, sources, stage);
         }
-        if let Some(runtime) =
-            Runtime::from_path(&declared).or_else(|| Runtime::from_path(&command))
+        if let Some(runtime) = runtime_at(&declared, &command)
             && platform::image::native(&mut image).map_err(|error| error.to_string())?
         {
             let (flags, rest) = runtime.startup_flags(arguments.interpreter());
@@ -142,11 +226,12 @@ impl Launcher {
             return Script {
                 runtime,
                 interpreter: declared,
+                runtime_path: command.clone(),
                 entry,
                 shim: None,
                 flags,
             }
-            .open(command, arguments.script(args), excluded, stage);
+            .open(command, arguments.script(args), sources, stage);
         }
         if platform::image::native(&mut image).map_err(|error| error.to_string())?
             && !platform::image::batch(&command)
@@ -163,7 +248,6 @@ impl Launcher {
                 stage: None,
             });
         }
-        wrapper_source()?;
         let mut bytes = Vec::new();
         image
             .take(SHIM_BYTES + 1)
@@ -177,16 +261,19 @@ impl Launcher {
             Runtime::from_path(path).is_some()
         })
         .ok_or(UNSUPPORTED)?;
-        let interpreter = resolve_runtime(&interpreter, cwd, env)?;
-        let runtime = Runtime::from_path(&interpreter).ok_or(UNSUPPORTED)?;
+        let interpreter = resolve_program(&interpreter, cwd, env)
+            .map_err(|error| format!("Cannot resolve ACP launcher interpreter: {error}."))?;
+        let runtime_path = sources.resolve(&interpreter)?;
+        let runtime = runtime_at(&interpreter, &runtime_path).ok_or(UNSUPPORTED)?;
         Script {
             runtime,
             interpreter,
+            runtime_path,
             entry,
             shim: Some(bytes),
             flags: &[],
         }
-        .open(command, args, excluded, stage)
+        .open(command, args, sources, stage)
     }
 }
 
@@ -226,6 +313,10 @@ impl Runtime {
     }
 }
 
+fn runtime_at(declared: &Path, resolved: &Path) -> Option<Runtime> {
+    Runtime::from_path(declared).or_else(|| Runtime::from_path(resolved))
+}
+
 pub(crate) fn is_python(path: &Path) -> bool {
     matches!(Runtime::from_path(path), Some(Runtime::Python))
 }
@@ -233,6 +324,7 @@ pub(crate) fn is_python(path: &Path) -> bool {
 struct Script<'a> {
     runtime: Runtime,
     interpreter: PathBuf,
+    runtime_path: PathBuf,
     entry: PathBuf,
     shim: Option<Vec<u8>>,
     flags: &'a [String],
@@ -243,26 +335,18 @@ impl Script<'_> {
         self,
         command: PathBuf,
         args: &[String],
-        excluded: Option<&Path>,
+        sources: &Sources,
         stage: Option<&Path>,
-    ) -> Result<Launcher, String> {
-        let check_outside = |path: &Path| check_outside(path, excluded);
-        check_outside(&self.interpreter)?;
-        let runtime_path = platform::canonicalize(&self.interpreter)
-            .map_err(|error| format!("Cannot locate ACP interpreter: {error}."))?;
-        check_alias_source(&self.interpreter, &runtime_path)?;
+    ) -> Result<Launcher, LaunchError> {
+        let entry = sources.resolve(&self.entry)?;
         let (runtime_path, interpreter_config) = match self.runtime {
-            Runtime::Node => (runtime_path, Vec::new()),
+            Runtime::Node => (self.runtime_path, Vec::new()),
             Runtime::Python => {
-                check_outside(&runtime_path)?;
-                platform::image::runtime_image(&self.interpreter, runtime_path, |path| {
-                    check_outside(path)
-                        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
-                })
-                .map_err(|error| format!("Cannot resolve ACP interpreter image: {error}."))?
+                platform::image::runtime_image(&self.interpreter, self.runtime_path, |path| {
+                    sources.resolve(path)
+                })?
             }
         };
-        check_outside(&runtime_path)?;
         if matches!(self.runtime, Runtime::Python) {
             platform::image::reject_python_path_override(&runtime_path)
                 .map_err(|error| error.to_string())?;
@@ -272,12 +356,8 @@ impl Script<'_> {
             return Err(UNSUPPORTED.into());
         }
         let executable = snapshot(&runtime_path, image)?;
-        check_outside(&self.entry)?;
-        let entry = platform::canonicalize(&self.entry)
-            .map_err(|error| format!("Cannot locate ACP entry script: {error}."))?;
-        check_outside(&entry)?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
-        let mut snapshot = Snapshot::new(draft, &check_outside);
+        let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v2");
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
         snapshot.field(platform::path_text(&runtime_path).as_bytes());
@@ -293,13 +373,7 @@ impl Script<'_> {
         let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
-                let target = if let Some(package) = node_root(&entry).map_err(|error| {
-                    format!(
-                        "Cannot find Node package root for {}: {error}.",
-                        platform::path_text(&entry)
-                    )
-                })? {
-                    check_outside(&package)?;
+                let target = if let Some(package) = node_root(&entry, sources)? {
                     let relative = entry
                         .strip_prefix(&package)
                         .map_err(|error| error.to_string())?;
@@ -326,8 +400,8 @@ impl Script<'_> {
                     &self.interpreter,
                     &runtime_path,
                     &interpreter_config,
-                )
-                .map_err(|error| error.to_string())?;
+                    |path| sources.resolve(path),
+                )?;
                 let installed = libraries
                     .iter()
                     .enumerate()
@@ -336,7 +410,7 @@ impl Script<'_> {
                         snapshot.tree(&library.root, &library.installation, &target)?;
                         Ok(target)
                     })
-                    .collect::<Result<Vec<_>, String>>()?;
+                    .collect::<Result<Vec<_>, LaunchError>>()?;
                 let target = script()?;
                 snapshot.entry(&entry, &target)?;
                 (target, Some(installed))
@@ -379,20 +453,7 @@ impl Script<'_> {
 /// configuration from a virtualenv, system site directory or workspace.
 const PYTHON_ENTRY: &str = "import os, runpy, sys; libs, entry, *args = sys.argv[1:]; sys.path[:0] = [os.path.dirname(entry), *filter(None, libs.split(os.pathsep))]; sys.argv[:] = [entry, *args]; runpy.run_path(entry, run_name='__main__')";
 
-fn check_outside(path: &Path, excluded: Option<&Path>) -> Result<(), String> {
-    if let Some(workspace) = excluded
-        && platform::is_within(path, workspace)
-    {
-        return Err(format!(
-            "Refusing to load built-in ACP preset launch input {} located inside the workspace {}.",
-            platform::path_text(path),
-            platform::path_text(workspace)
-        ));
-    }
-    Ok(())
-}
-
-fn open_image(path: &Path) -> Result<File, String> {
+fn open_image(path: &Path) -> Result<File, LaunchError> {
     let file = open_absolute(path).map_err(|error| {
         format!(
             "Cannot open ACP executable {}: {error}.",
@@ -409,37 +470,16 @@ fn open_image(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn check_alias_source(declared: &Path, resolved: &Path) -> Result<(), String> {
-    if !platform::paths_equal(declared, resolved) {
-        check_wrapper_source(declared)?;
-    }
-    Ok(())
-}
-
-fn check_wrapper_source(path: &Path) -> Result<(), String> {
-    if !platform::launch_source::outside_repository(path).map_err(|error| error.to_string())? {
-        return Err("ACP launch declarations must be stored outside repositories. Configure the interpreter and script explicitly.".into());
-    }
-    Ok(())
-}
-
-fn resolve_runtime(program: &str, cwd: &Path, env: &Environment) -> Result<PathBuf, String> {
-    let path = platform::program_path(program).map_err(|error| error.to_string())?;
-    let resolved = platform::program::resolve_with(&path, cwd, |name| {
+pub(crate) fn resolve_program(program: &str, cwd: &Path, env: &Environment) -> io::Result<PathBuf> {
+    let path = platform::program_path(program)?;
+    platform::program::resolve_with(&path, cwd, |name| {
         platform::environment::lookup(env, name).map(ToOwned::to_owned)
     })
-    .map_err(|error| format!("Cannot resolve ACP launcher interpreter: {error}."))?;
-    // Preserve an absolute virtualenv interpreter spelling until runtime layout is resolved.
-    Ok(resolved)
 }
 
 /// The npm install root includes hoisted dependencies; a standalone install opts into
-/// copying local imports by declaring its package root. A repository entrypoint can be
-/// selected explicitly, but only its own bytes are staged, never its package metadata.
-fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
-    if !platform::launch_source::outside_repository(entry).map_err(|e| e.to_string())? {
-        return Ok(None);
-    }
+/// copying local imports by declaring its package root outside repositories.
+fn node_root(entry: &Path, sources: &Sources) -> Result<Option<PathBuf>, LaunchError> {
     let ancestors = entry.ancestors().skip(1);
     if let Some(modules) = ancestors
         .clone()
@@ -449,7 +489,9 @@ fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(Some(modules.to_owned()));
     }
     for ancestor in ancestors {
-        if platform::entry_exists(&ancestor.join("package.json")).map_err(|e| e.to_string())? {
+        let manifest = ancestor.join("package.json");
+        if platform::entry_exists(&manifest)? {
+            sources.resolve(&manifest)?;
             return Ok(Some(ancestor.to_owned()));
         }
     }
@@ -458,20 +500,17 @@ fn node_root(entry: &Path) -> Result<Option<PathBuf>, String> {
 
 struct Snapshot<'a> {
     draft: Option<platform::script_stage::Draft>,
-    check_outside: &'a dyn Fn(&Path) -> Result<(), String>,
+    sources: &'a Sources,
     files: usize,
     bytes: u64,
     digest: Sha256,
 }
 
 impl<'a> Snapshot<'a> {
-    fn new(
-        draft: Option<platform::script_stage::Draft>,
-        check_outside: &'a dyn Fn(&Path) -> Result<(), String>,
-    ) -> Self {
+    fn new(draft: Option<platform::script_stage::Draft>, sources: &'a Sources) -> Self {
         Self {
             draft,
-            check_outside,
+            sources,
             files: 0,
             bytes: 0,
             digest: Sha256::new(),
@@ -483,8 +522,8 @@ impl<'a> Snapshot<'a> {
         self.digest.update(bytes);
     }
 
-    fn entry(&mut self, path: &Path, target: &Path) -> Result<(), String> {
-        (self.check_outside)(path)?;
+    fn entry(&mut self, path: &Path, target: &Path) -> Result<(), LaunchError> {
+        self.sources.check(path)?;
         let file = open_absolute(path).map_err(|error| error.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err(UNSUPPORTED.into());
@@ -492,9 +531,9 @@ impl<'a> Snapshot<'a> {
         self.copy(file, target)
     }
 
-    fn tree(&mut self, source: &Path, link_root: &Path, target: &Path) -> Result<(), String> {
-        (self.check_outside)(source)?;
-        let directory = platform::open_verified_worktree(source).map_err(|error| {
+    fn tree(&mut self, source: &Path, link_root: &Path, target: &Path) -> Result<(), LaunchError> {
+        self.sources.check(source)?;
+        let directory = open_absolute(source).map_err(|error| {
             format!(
                 "Cannot open ACP launch package directory {}: {error}.",
                 platform::path_text(source)
@@ -511,7 +550,7 @@ impl<'a> Snapshot<'a> {
         source: &Path,
         target: &Path,
         seen: &mut Vec<platform::FileIdentity>,
-    ) -> Result<(), String> {
+    ) -> Result<(), LaunchError> {
         let identity = platform::file_identity(&directory).map_err(|e| e.to_string())?;
         if seen.len() >= PACKAGE_DEPTH {
             return Err("ACP launch package is nested too deeply to pin.".into());
@@ -542,7 +581,10 @@ impl<'a> Snapshot<'a> {
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| inspect(source, error))?;
         if names.iter().any(|name| name.eq_ignore_ascii_case(".git")) {
-            return Err("ACP launch packages must not contain repositories.".into());
+            return Err(LaunchError::RepositorySource(format!(
+                "ACP launch packages must not contain repositories: {}.",
+                platform::path_text(source)
+            )));
         }
         names.sort_unstable();
         for name in names {
@@ -556,27 +598,21 @@ impl<'a> Snapshot<'a> {
             let entry = match platform::files::open_entry(&directory, &component) {
                 Ok(entry) => (entry, next_source),
                 Err(error) if platform::files::is_link_refusal(&error) => {
-                    let canonical =
-                        platform::canonicalize(&next_source).map_err(|error| error.to_string())?;
+                    let canonical = self.sources.resolve(&next_source)?;
                     if !platform::is_within(&canonical, root) {
                         return Err("ACP launch package links outside its pinned root.".into());
                     }
-                    (self.check_outside)(&canonical)?;
-                    // System Python packages may link nonlocal assets under their installed
-                    // prefix (for example locale data). Pin those bytes too, but never pull
-                    // another repository into the install via such a link.
-                    check_wrapper_source(&canonical)?;
                     let opened = open_absolute(&canonical).map_err(|error| error.to_string())?;
                     (opened, canonical)
                 }
-                Err(error) => return Err(inspect(&next_source, error)),
+                Err(error) => return Err(inspect(&next_source, error).into()),
             };
             let (file, source) = entry;
             let kind = file.metadata().map_err(|e| e.to_string())?;
             if kind.is_dir() {
                 // An outside package can enclose the workspace. Check the boundary on descent;
                 // ordinary files inherit their directory's verdict, and links were checked above.
-                (self.check_outside)(&source)?;
+                self.sources.check(&source)?;
                 self.directory(file, root, &source, &next_target, seen)?;
             } else if kind.is_file() {
                 self.copy(file, &next_target)?;
@@ -588,7 +624,7 @@ impl<'a> Snapshot<'a> {
         Ok(())
     }
 
-    fn copy(&mut self, mut file: File, target: &Path) -> Result<(), String> {
+    fn copy(&mut self, mut file: File, target: &Path) -> Result<(), LaunchError> {
         // Hash bytes while copying them without allocating a second package in memory.
         const CHUNK_BYTES: usize = 64 * 1024;
         self.field(b"file");
@@ -635,17 +671,6 @@ fn snapshot(path: &Path, file: File) -> Result<Executable, String> {
             platform::path_text(path)
         )
     })
-}
-
-fn open_absolute(path: &Path) -> io::Result<File> {
-    use platform::files::{EntryName, open_entry, split_root};
-    let (root, names) = split_root(path).ok_or(io::ErrorKind::InvalidInput)?;
-    names
-        .into_iter()
-        .try_fold(platform::open_verified_worktree(root)?, |dir, component| {
-            let name = EntryName::new(component).ok_or(io::ErrorKind::InvalidInput)?;
-            open_entry(&dir, &name)
-        })
 }
 
 #[cfg(test)]

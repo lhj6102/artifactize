@@ -69,6 +69,17 @@ pub fn write_npm_shim(bin: &Path, name: &str) -> PathBuf {
     shim
 }
 
+/// Use fixture-owned installation paths even when the toolchain came from an nvm checkout.
+pub fn install_node(source: &Path, root: &Path) -> PathBuf {
+    let bin = root.join("fixture-node");
+    std::fs::create_dir(&bin).unwrap();
+    let runtime = bin.join(executable_name("node"));
+    std::fs::copy(source, &runtime).unwrap();
+    #[cfg(unix)]
+    make_executable(&runtime);
+    runtime
+}
+
 pub fn python_runtime() -> String {
     #[cfg(unix)]
     let name = "python3";
