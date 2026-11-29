@@ -1,4 +1,4 @@
-//! Native fixture process. It talks only standard ACP, MCP, or an SSH stand-in's argument vector.
+//! Native fixture process for standard ACP, MCP, SSH stand-in, and local test setup.
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -19,6 +19,10 @@ fn main() -> Result<()> {
             arguments.get(4).and_then(|arg| arg.to_str()),
         ),
         Some("peer") => platform::probe(&PathBuf::from(&arguments[1])),
+        Some("copy-executable") => {
+            std::fs::copy(&arguments[1], &arguments[2])?;
+            Ok(())
+        }
         _ => ssh(&arguments),
     }
 }
