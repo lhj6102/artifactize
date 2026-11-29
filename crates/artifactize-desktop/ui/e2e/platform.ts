@@ -128,7 +128,8 @@ export function isolatedEnvironment(root: NativePath, drop: (name: string) => bo
   return { ...env, ...(WINDOWS ? { HOMEDRIVE: drive, HOMEPATH: home.slice(drive.length) } : {}), USER: "alice", USERNAME: "alice", LOGNAME: "alice" };
 }
 
-function programPath(env: Environment): string[] {
+/** The folders of `env`'s PATH, in order. */
+export function programPath(env: Environment): string[] {
   const key = Object.keys(env).find((name) => sameName(name, "PATH"));
   return (key === undefined ? "" : env[key] ?? "").split(delimiter).filter(Boolean);
 }
