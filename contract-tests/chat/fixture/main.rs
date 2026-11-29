@@ -27,6 +27,8 @@ fn main() -> Result<()> {
     }
 }
 mod platform;
+mod secrets;
+use secrets::{AGENT_SECRET, PLUGIN_SECRET, contains_managed};
 
 fn record(file: &mut std::fs::File, data: Value) -> Result<()> {
     file.write_all(format!("{data}\n").as_bytes())?;
@@ -76,7 +78,7 @@ fn agent() -> Result<()> {
             "ambient":std::env::var_os("OPENAI_API_KEY").is_some(),
             "plugin_only":std::env::var_os("ANTHROPIC_API_KEY").is_some(),
             "direct_only":std::env::var_os("GEMINI_API_KEY").is_some(),
-            "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some("contract-agent-only-af7832bd")),
+            "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some(AGENT_SECRET)),
         }),
     )?;
     'requests: while let Some(request) =
@@ -281,28 +283,13 @@ fn agent() -> Result<()> {
     }
     Ok(())
 }
-const AGENT_SECRET: &str = "contract-agent-only-af7832bd";
-const PLUGIN_SECRET: &str = "contract-plugin-only-b4bfda25";
-const MARKERS: [&str; 4] = [
-    "contract-ungranted-b6c88a7f",
-    AGENT_SECRET,
-    PLUGIN_SECRET,
-    "gemini-contract-secret",
-];
-
 fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
     std::env::var(authorized).ok().as_deref() == expected
         && std::env::vars_os().all(|(key, value)| {
             (key == authorized && expected.is_some())
-                || MARKERS
-                    .iter()
-                    .all(|secret| !value.to_string_lossy().contains(secret))
+                || !contains_managed(&value.to_string_lossy(), None)
         })
-        && std::env::args_os().all(|arg| {
-            MARKERS
-                .iter()
-                .all(|secret| !arg.to_string_lossy().contains(secret))
-        })
+        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy(), None))
 }
 
 fn receive_peer(
@@ -317,10 +304,7 @@ fn receive_peer(
     }
     let message: Value = serde_json::from_str(&raw)?;
     let decoded = message.to_string();
-    let clean = MARKERS
-        .into_iter()
-        .filter(|secret| Some(*secret) != granted)
-        .all(|secret| !raw.contains(secret) && !decoded.contains(secret));
+    let clean = !contains_managed(&raw, granted) && !contains_managed(&decoded, granted);
     record(
         observations,
         json!({"role":"peer-received", "peer":peer, "method":message["method"], "clean":clean}),
@@ -504,7 +488,7 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
             "ambient":std::env::var_os("OPENAI_API_KEY").is_some(),
             "agent_only":std::env::var_os("FIXTURE_EXPLICIT").is_some(),
             "direct_only":std::env::var_os("GEMINI_API_KEY").is_some(),
-            "grantsMatch":grants_match("ANTHROPIC_API_KEY", (label == "authorized").then_some("contract-plugin-only-b4bfda25")),
+            "grantsMatch":grants_match("ANTHROPIC_API_KEY", (label == "authorized").then_some(PLUGIN_SECRET)),
             "authorized":std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         }),
     )?;
