@@ -161,7 +161,6 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
                         {"value":"visible","name":wide,"description":wide}]}
         ]}),
     );
-    update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
     println!(
         "{}",
         json!({
@@ -177,6 +176,8 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
             },
         })
     );
+    // Keep an update after the permission request so deferring permissions to turn end is observable.
+    update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
 }
 
 fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {

@@ -379,7 +379,7 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
 }
 
 #[tokio::test]
-async fn public_display_events_scrub_credentials_and_bound_large_fields() {
+async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
     let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
     tokio::time::timeout(DEADLINE, async {
@@ -392,7 +392,7 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
             .start_prompt(&sid, &format!("wide {WIDE_FIELD_BYTES}"))
             .await
             .unwrap();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut order = Vec::new();
         let clipped = |field: &str, text: &str| {
             assert!(
                 text.len() < WIDE_FIELD_BYTES,
@@ -430,16 +430,16 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
             match frame {
                 PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => {
                     bounded("message", &text);
-                    seen.insert("message");
+                    order.push("message");
                 }
                 PromptFrame::Update(SessionEvent::AgentThoughtChunk { text }) => {
                     bounded("thought", &text);
-                    seen.insert("thought");
+                    order.push("thought");
                 }
                 PromptFrame::Update(SessionEvent::Plan { steps }) => {
                     bounded("plan content", &steps[0].content);
                     bounded("plan priority", steps[0].priority.as_deref().unwrap());
-                    seen.insert("plan");
+                    order.push("plan");
                 }
                 PromptFrame::Update(SessionEvent::ToolCall {
                     call_id,
@@ -458,7 +458,7 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
                         &output.unwrap(),
                         &diff.unwrap(),
                     );
-                    seen.insert("tool call");
+                    order.push("tool call");
                 }
                 PromptFrame::Update(SessionEvent::ToolCallUpdate {
                     call_id,
@@ -477,7 +477,7 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
                         &output.unwrap(),
                         &diff.unwrap(),
                     );
-                    seen.insert("tool update");
+                    order.push("tool update");
                 }
                 PromptFrame::Update(SessionEvent::ConfigOptionsUpdated { options }) => {
                     for option in &options {
@@ -499,11 +499,11 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
                         "config choice description",
                         choice.description.as_deref().unwrap(),
                     );
-                    seen.insert("config options");
+                    order.push("config options");
                 }
                 PromptFrame::Update(SessionEvent::ModeChanged { mode_id }) => {
                     bounded("mode ID", &mode_id);
-                    seen.insert("mode");
+                    order.push("mode");
                 }
                 PromptFrame::Permission(request) => {
                     bounded("permission request label", request.rpc_id.label());
@@ -519,24 +519,29 @@ async fn public_display_events_scrub_credentials_and_bound_large_fields() {
                         .find(|option| option.option_id == "no")
                         .unwrap();
                     bounded("permission option name", &choice.name);
-                    seen.insert("permission");
+                    order.push("permission");
                 }
-                PromptFrame::Finished(StopReason::EndTurn) => break,
-                _ => panic!("unexpected event type"),
+                PromptFrame::Finished(StopReason::EndTurn) => {
+                    order.push("finished");
+                    break;
+                }
+                frame => panic!("ACP-ORDER: unexpected prompt frame {frame:?}"),
             }
         }
         assert_eq!(
-            seen.into_iter().collect::<Vec<_>>(),
+            order,
             [
-                "config options",
                 "message",
-                "mode",
-                "permission",
-                "plan",
                 "thought",
+                "plan",
                 "tool call",
-                "tool update"
-            ]
+                "tool update",
+                "config options",
+                "permission",
+                "mode",
+                "finished",
+            ],
+            "ACP-ORDER: events arrive in the agent's order before turn end"
         );
         drop(connection);
         process.terminate().await;
