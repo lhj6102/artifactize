@@ -91,11 +91,15 @@ pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// A name the Win32 layer keeps as is: no trailing dot or space, no reserved character, and
-/// no DOS device name such as `NUL` or `com1.txt`.
 pub(super) fn portable_basename(name: &str) -> bool {
     // Use a common byte limit so a validated generated name fits Unix too.
     const MAX_COMPONENT_BYTES: usize = 255;
+    name.len() <= MAX_COMPONENT_BYTES && ordinary_windows_basename(name)
+}
+
+/// A name the Win32 layer keeps as is: no trailing dot or space, no reserved character, and
+/// no DOS device name such as `NUL` or `com1.txt`.
+fn ordinary_windows_basename(name: &str) -> bool {
     // Win32 recognizes ISO-8859-1 superscript 1, 2 and 3 as DOS COM/LPT digits too.
     const DOS_PORT_DIGITS: &str = "0123456789¹²³";
     let stem = name
@@ -114,7 +118,6 @@ pub(super) fn portable_basename(name: &str) -> bool {
             }),
     };
     !name.is_empty()
-        && name.len() <= MAX_COMPONENT_BYTES
         && !name.ends_with(['.', ' '])
         && !name
             .chars()

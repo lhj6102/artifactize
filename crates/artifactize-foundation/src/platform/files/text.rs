@@ -52,15 +52,30 @@ fn readable(path: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn readable(path: &Path) -> Option<String> {
-    use std::path::{Component, Prefix};
+    use std::path::Component;
 
     let text = path.to_str()?;
     let verbatim = matches!(path.components().next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..)));
+        if prefix.kind().is_verbatim());
+    if verbatim {
+        // A verbatim slash is literal; do not conflate it with an encoded backslash.
+        if text.contains('/') {
+            return None;
+        }
+        // Keep separator spellings a component walk would discard. In particular, an
+        // ordinary path may ignore a trailing separator a verbatim path passes through.
+        if text
+            .strip_prefix(r"\\?\")
+            .is_some_and(|tail| !tail.contains(r"\\"))
+            && let Some(plain) = super::plain(path).as_deref().and_then(Path::to_str)
+            && (!text.ends_with('\\') || plain.ends_with('\\'))
+        {
+            return Some(plain.replace('\\', "/"));
+        }
+        return Some(text.replace('\\', "/"));
+    }
     let display = text.replace('\\', "/");
-    // A verbatim slash is literal; do not conflate it with an encoded backslash.
-    (verbatim && !text.contains('/') || !verbatim && !display.starts_with(VERBATIM))
-        .then_some(display)
+    (!display.starts_with(VERBATIM)).then_some(display)
 }
 
 #[cfg(unix)]
