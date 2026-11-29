@@ -241,20 +241,16 @@ pub async fn viewer_window(
         let prepared = app.viewers.get(session)?;
         let checkout = if let Some(review) = app.viewers.pending_review(session) {
             let state = &app.launch.state;
-            let view = artifactize_core::store::read_request_by_id(
-                state,
-                &review,
-                artifactize_core::store::Shown::Requests,
-            )
-            .await
-            .map_err(Failure::Read)?;
+            let view = artifactize_core::review::request(state, &review)
+                .await
+                .map_err(Failure::Read)?;
             if let Some(reason) =
                 artifactize_core::review::review_refusal(Some(&view), &app.launch.reviewer)
             {
                 return Err(Failure::Action(reason));
             }
             Some(
-                artifactize_core::store::viewer_checkout(state, &view.request.run_id)
+                artifactize_core::viewer::review_checkout(state, &view.request.run_id)
                     .await
                     .map_err(Failure::Read)?,
             )

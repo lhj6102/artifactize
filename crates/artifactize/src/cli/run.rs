@@ -22,12 +22,12 @@ pub(super) async fn list(
     limit: u32,
     offset: u32,
 ) -> Result<u8, String> {
-    let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
+    let state = artifactize_core::state_dir(context.state_dir.as_deref())?;
     let repo = match scope {
         ListScope::Repo => Some(context.repo.unwrap_or_else(|| PathBuf::from("."))),
         ListScope::All => None,
     };
-    let runs = artifactize_core::store::read_runs(&state, repo.as_deref(), limit, offset).await?;
+    let runs = artifactize_core::runs::list(&state, repo.as_deref(), limit, offset).await?;
     if context.json {
         print_json(&runs)?;
     } else {

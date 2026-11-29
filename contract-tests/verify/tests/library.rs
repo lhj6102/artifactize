@@ -7,9 +7,9 @@ use artifactize_core::{
     human, inspect,
     limits::Limits,
     project::{self, VerifyOptions, selection::Selection},
-    query, runs,
+    query, review, runs,
     runtime::Verdict,
-    types::{RequestStatus, RunId, RunStatus},
+    types::{FailureCode, RequestStatus, RunId, RunStatus},
 };
 use serde_json::json;
 use std::{fs, time::Duration};
@@ -378,11 +378,14 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
         view.run.id, run,
         "LIB-RUN-REFERENCE: MCP ref opens in the library"
     );
-    let mut changes = Subscription::new(&project.state).await;
-    // Ignore initial registration. Validate the first subsequently rendered change.
-    tokio::time::timeout(WATCHDOG, changes.next_state())
+    let mut workspace = runs::Follow::new(&project.state).await;
+    let initial = tokio::time::timeout(WATCHDOG, workspace.next())
         .await
         .unwrap();
+    assert!(
+        initial.finished.is_empty(),
+        "an active Run has not completed"
+    );
     let observation = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new());
     let trigger = async {
         let (one, two) = tokio::join!(
@@ -408,22 +411,23 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
         runs::State::Green,
         "LIB-FOLLOW: library observer follows the Run to settlement"
     );
-    let workspace_run = tokio::time::timeout(WATCHDOG, async {
+    let completion = tokio::time::timeout(WATCHDOG, async {
         loop {
-            changes.next_state().await;
-            let snapshot = runs::status(&context, &run).await.unwrap();
-            if snapshot.state == runs::State::Green {
-                break snapshot.run;
+            let update = workspace.next().await;
+            if let Some(completion) = update.finished.into_iter().next() {
+                break completion;
             }
         }
     })
     .await
-    .expect("LIB-FOLLOW: subscription observes worktree's settled state");
+    .expect("LIB-FOLLOW: state-wide observer sees the Run settle");
+    assert_eq!(completion.run, run);
     assert_eq!(
-        workspace_run, run,
-        "LIB-FOLLOW: followed the changed Run in this worktree"
+        completion.place,
+        artifactize_core::monitor::live::Place::Folder(project.repo.clone()),
+        "LIB-FOLLOW: completion identifies the recorded workspace without a selection"
     );
-    changes.close().await.unwrap();
+    workspace.close().await.unwrap();
     let result = runs::view(&context, &run).await.unwrap();
     let cli = project.json("CLI-JSON", &["run", "show", &id]);
     let mcp = first.read("CLI-JSON", "run_show", json!({"run":run})).await;
@@ -642,6 +646,13 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
     })
     .await;
     let id = waiting.requests[0].id.clone();
+    let detail = inspect::request_context(&project.state, &id).await.unwrap();
+    assert_eq!(
+        detail.target,
+        review::Target::from(waiting.requests[0].as_ref())
+    );
+    assert_eq!(detail.run.run.id, run);
+    assert_eq!(detail.requests[0].request.id, id);
     let request = inspect::request_show(&project.state, &id, OffsetDateTime::UNIX_EPOCH)
         .await
         .unwrap();
@@ -684,14 +695,14 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
     tokio::time::timeout(WATCHDOG, async {
         loop {
             changes.next_reconciled().await;
-            let views = inspect::requests(&project.state, Some(&run), Some(&project.repo))
-                .await
-                .unwrap();
-            if views.into_iter().any(|view| {
-                view.request.id == id
-                    && view.request.status().is_human_wait()
-                    && view.claim.is_some_and(|claim| claim.reviewer == reviewer)
-            }) {
+            let review::Review { exact, owner } = review::read(&project.state, &id).await.unwrap();
+            if exact.request.id == id
+                && owner.request.status().is_human_wait()
+                && owner.claim.as_ref() == Some(&claim)
+                && review::claim_is_current(&project.state, &claim)
+                    .await
+                    .unwrap()
+            {
                 break;
             }
         }
@@ -747,6 +758,11 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         released.request_id, id,
         "LIB-OWNS-FLOWS: the same reviewer releases its waiting claim"
     );
+    assert!(
+        !review::claim_is_current(&project.state, &claim)
+            .await
+            .unwrap()
+    );
     let unclaimed = project.json("LIB-FOLLOW", &["request", "show", id.as_str(), "--json"]);
     assert_eq!(unclaimed.get("claim"), Some(&serde_json::Value::Null));
     human::claim_request(&project.state, &id, &reviewer)
@@ -800,6 +816,57 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         id.as_str(),
         "LIB-RUN-REFERENCE: CLI inspection identifies the reviewed library request"
     );
+}
+
+#[tokio::test]
+async fn following_the_state_retires_a_removed_workspaces_signoff_without_a_review_search() {
+    let project = Project::new();
+    project.declare(&artifact(
+        "app",
+        r#"eval sign : human = {
+            title = "Review"
+            instruction = "Read the input."
+        }"#,
+    ));
+    Limits::set_signoff_idle_grace(&project.state, Duration::ZERO).unwrap();
+    let context = project.context();
+    let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let observed = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(observed.state, runs::State::Yellow);
+    let view = runs::view(&context, &run).await.unwrap();
+    let id = &view.requests[0].id;
+    assert!(view.requests[0].status().is_human_wait());
+    let mut follow = runs::Follow::new(&project.state).await;
+    let baseline = tokio::time::timeout(WATCHDOG, follow.next()).await.unwrap();
+    assert!(
+        baseline.finished.is_empty(),
+        "a past completion is not replayed"
+    );
+
+    fs::remove_dir_all(&project.repo).unwrap();
+    let retired = tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let update = follow.next().await;
+            assert!(
+                update.finished.is_empty(),
+                "review retirement did not finish a second Run"
+            );
+            let read = inspect::request(&project.state, id).await.unwrap();
+            if !read.request.status().is_human_wait() {
+                break read.request;
+            }
+        }
+    })
+    .await
+    .expect("LIB-OWNS-FLOWS: removal retires the sign-off while following state alone");
+    assert_eq!(retired.status(), RequestStatus::Error);
+    assert_eq!(retired.error_code(), Some(FailureCode::RepositoryRemoved));
+    follow.close().await.unwrap();
 }
 
 #[tokio::test]

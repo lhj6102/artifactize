@@ -3,9 +3,11 @@
 use crate::ids::TranscriptHandle;
 use crate::{App, Failure};
 use artifactize_core::{
-    agent::session::{document::Move, live, transcript::BlockId},
-    monitor::{EvidenceStamp, session::Live},
-    store,
+    inspect,
+    monitor::{
+        EvidenceStamp,
+        session::{self, BlockId, Live, Mode, Move, Resolution},
+    },
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -85,7 +87,7 @@ pub async fn transcript_open(
     id: crate::ids::RequestKey,
     handle: Option<TranscriptHandle>,
 ) -> Result<Opened, Failure> {
-    let view = store::read_request_id(&app.launch.state, &id.into_inner())
+    let view = inspect::request(&app.launch.state, &id.into_inner())
         .await
         .map_err(Failure::Read)?;
     let stamp = EvidenceStamp::new(&view);
@@ -101,8 +103,8 @@ pub async fn transcript_open(
             session,
         });
     }
-    let resolved = live::resolve(&app.launch.state, &view).await;
-    if let (Some((handle, live, _)), Ok(live::Resolution::Local(source))) = (&current, &resolved) {
+    let resolved = session::resolve(&app.launch.state, &view).await;
+    if let (Some((handle, live, _)), Ok(Resolution::Local(source))) = (&current, &resolved) {
         // The same session keeps its reader, position, follow state and expanded groups, as in
         // the terminal monitor: wait for a window job to finish with it rather than replace it.
         let mut reader = live.lock().await;
@@ -125,7 +127,7 @@ pub async fn transcript_open(
         open.remove(handle);
     }
     Ok(match resolved {
-        Ok(live::Resolution::Local(source)) => {
+        Ok(Resolution::Local(source)) => {
             let handle = TranscriptHandle::allocate(&app.transcripts.next);
             let session = source.reference.session_id.clone().into();
             let live = Live::new(handle.number().into(), source);
@@ -138,7 +140,7 @@ pub async fn transcript_open(
             );
             Opened::Local { handle, session }
         }
-        Ok(live::Resolution::Unavailable(text)) => Opened::Unavailable { text },
+        Ok(Resolution::Unavailable(text)) => Opened::Unavailable { text },
         Err(error) => Opened::Unavailable {
             text: format!("Conversation unavailable: {error}"),
         },
@@ -220,7 +222,7 @@ pub async fn transcript_window(
         top: u32::try_from(live.scroll.top).unwrap_or(u32::MAX),
         total: u32::try_from(live.scroll.total).unwrap_or(u32::MAX),
         status: window.note().map(str::to_owned),
-        following: live.scroll.mode == artifactize_core::agent::session::document::Mode::Following,
+        following: live.scroll.mode == Mode::Following,
         loading: window.loading(),
     })
 }

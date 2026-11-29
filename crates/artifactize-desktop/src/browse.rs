@@ -9,11 +9,12 @@ pub(crate) use view::{NodeKind, RunOrigin, Segment, ShownRun, TreeNode, row};
 use crate::{App, Failure};
 use artifactize_core::{
     changes::{Change, Changed},
+    inspect::RequestView,
     monitor::{
         self, Node, Origin,
-        live::{self, Branch, Loader, Place, Query, Waiting},
+        live::{self, Branch, Loader, Place, Query, Unreadable, Waiting},
     },
-    store::{RequestView, RunView, Unreadable},
+    runs::{self, RunView},
     types::RunId,
 };
 use serde::Deserialize;
@@ -567,7 +568,7 @@ struct Read {
 #[specta::specta]
 pub async fn browse(app: tauri::State<'_, App>, navigate: Navigate) -> Result<BrowseView, Failure> {
     if navigate.resync {
-        crate::watch::reconcile_runs(&app).await;
+        runs::reconcile_open(&app.launch.state).await;
     }
     app.browse.navigate(&app.launch.state, &navigate);
     let read = Read {

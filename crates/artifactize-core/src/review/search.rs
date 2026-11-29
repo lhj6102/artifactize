@@ -666,7 +666,7 @@ pub async fn open(
     query: &Query,
     reviewer: &ReviewerId,
 ) -> Result<Opened, String> {
-    let view = store::read_request_by_id(state, id, query.shown()).await?;
+    let view = super::read::request_with(state, id, query.shown()).await?;
     let repo = store::read_request_repo_by_id(state, id.clone()).await?;
     let mut entry = Entry::new(&view, &repo, reviewer);
     if query.wants_labels() {

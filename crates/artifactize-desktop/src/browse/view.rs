@@ -360,7 +360,7 @@ fn marks(nodes: &[Node], path: &[NodeId]) -> Vec<UpstreamMark> {
 
 /// The row `id` of the Run's tree: the Run's own row, or an Artifact with its eval rows.
 pub(crate) fn row(
-    run: &artifactize_core::store::RunView,
+    run: &artifactize_core::runs::RunView,
     nodes: &[Node],
     id: &NodeId,
     now: OffsetDateTime,

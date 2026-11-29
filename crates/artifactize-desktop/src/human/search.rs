@@ -1,5 +1,9 @@
 //! Review workspace reads, independent of the Verify workspace's browse filters.
-use artifactize_core::{monitor, review::search};
+use artifactize_core::{
+    monitor,
+    review::{self, search},
+    runs,
+};
 use serde::Serialize;
 use specta::Type;
 
@@ -78,11 +82,9 @@ async fn search_page(app: &App, parsed: &search::Query, start: u32) -> Result<Re
     // Observe saved workspaces even if the current filter or a missing directory
     // hides every review from them. Restoring a directory need not update SQLite.
     if start == 0
-        && let Ok(catalog) = artifactize_core::store::read_catalog(&app.launch.state).await
+        && let Ok(workspaces) = runs::workspaces(&app.launch.state).await
     {
-        app.human
-            .searches
-            .watch_workspaces(catalog.into_iter().map(|run| run.repo_path));
+        app.human.searches.watch_workspaces(workspaces);
     }
     let found = search::search(
         &app.launch.state,
@@ -188,13 +190,7 @@ pub async fn human_open_reference(
         .human
         .reads
         .numbered(async {
-            let exact = || {
-                artifactize_core::store::read_request_by_id(
-                    &app.launch.state,
-                    &id,
-                    artifactize_core::store::Shown::Requests,
-                )
-            };
+            let exact = || review::request(&app.launch.state, &id);
             let (exact, reason) = match query {
                 Ok(query) => {
                     match search::open(&app.launch.state, &id, &query, &app.launch.reviewer).await {
@@ -210,7 +206,8 @@ pub async fn human_open_reference(
                     Some("The current filter is incomplete or invalid.".into()),
                 ),
             };
-            Ok::<_, String>((super::resolve(&app, generation, exact).await?, reason))
+            let review = review::resolve(&app.launch.state, exact).await?;
+            Ok::<_, String>((super::ReadReview::new(generation, review), reason))
         })
         .await;
     let (views, outside_reason) = opened.map_err(Failure::Read)?;

@@ -140,7 +140,7 @@ pub struct CardView {
 }
 
 /// A result's issues as one entry: each led by its priority or exit code, or `none`.
-pub fn issue_entries(issues: &[artifactize_core::store::Issue]) -> Vec<ResultEntry> {
+pub fn issue_entries(issues: &[artifactize_core::inspect::Issue]) -> Vec<ResultEntry> {
     let key = "issues".to_owned();
     vec![if issues.is_empty() {
         ResultEntry::Text {
@@ -253,8 +253,8 @@ pub struct DetailView {
 /// The Detail of `node` in Run `run` with its `requests`: the monitor's model, laid out.
 pub fn view(
     state: &std::path::Path,
-    run: &artifactize_core::store::RunView,
-    requests: &[artifactize_core::store::RequestView],
+    run: &artifactize_core::runs::RunView,
+    requests: &[artifactize_core::inspect::RequestView],
     id: &NodeId,
     now: OffsetDateTime,
 ) -> DetailView {
