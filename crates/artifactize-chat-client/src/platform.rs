@@ -46,10 +46,11 @@ struct OwnedState {
 }
 
 impl Owner {
-    pub fn take(state: &Path) -> io::Result<Self> {
+    /// Acquire ownership of a Chat state directory disjoint from the caller's profile, if known.
+    pub fn take(state: &Path, profile: Option<&Path>) -> io::Result<Self> {
         let path = paths::canonical_target(state)?;
-        if let Some(profile) = default_profile() {
-            exclusive_path(&path, &paths::canonical_target(&profile)?)?;
+        if let Some(profile) = profile {
+            exclusive_path(&path, &paths::canonical_target(profile)?)?;
         }
         let principal = native::user()?;
         private::create_private_dir_all(&path)?;
@@ -240,7 +241,8 @@ pub fn default_state() -> Result<PathBuf, String> {
     state_beside(&default_profile().ok_or("Could not locate the user state directory.")?)
 }
 
-fn default_profile() -> Option<PathBuf> {
+/// The local profile selected by the user's environment.
+pub fn default_profile() -> Option<PathBuf> {
     let path = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())

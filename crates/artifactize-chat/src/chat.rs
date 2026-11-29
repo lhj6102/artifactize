@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use artifactize_chat_client::platform::{Caller, Owner as StateOwner};
+use artifactize_chat_client::platform::{Caller, Owner as StateOwner, default_profile};
 use artifactize_provider::auth::providers;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -667,7 +667,7 @@ impl Chat {
                 return Err("Chat state cannot be placed inside a repository.".into());
             }
         }
-        StateOwner::take(&state).map_err(|e| e.to_string())
+        StateOwner::take(&state, default_profile().as_deref()).map_err(|e| e.to_string())
     }
 
     pub(crate) fn owner(&self) -> &StateOwner {

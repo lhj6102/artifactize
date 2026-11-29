@@ -5,7 +5,8 @@ fn workspace_writes_cannot_enter_a_different_daemons_store() {
     let scratch = tempfile::tempdir().unwrap();
     let workspace = platform::canonicalize(scratch.path()).unwrap();
     let state = workspace.join("other-chat");
-    let _other = Owner::take(&state).unwrap();
+    let profile = scratch.path().join("verify-profile");
+    let _other = Owner::take(&state, Some(&profile)).unwrap();
     let note = state.join("conversation");
     std::fs::write(&note, "unchanged").unwrap();
     assert!(
@@ -42,7 +43,8 @@ fn a_descendant_of_another_store_is_not_a_workspace_for_file_tools() {
     let scratch = tempfile::tempdir().unwrap();
     let workspace = platform::canonicalize(scratch.path()).unwrap();
     let state = workspace.join("foreign-chat");
-    let _foreign = Owner::take(&state).unwrap();
+    let profile = scratch.path().join("verify-profile");
+    let _foreign = Owner::take(&state, Some(&profile)).unwrap();
     let transcripts = state.join("chat-sessions");
     std::fs::create_dir(&transcripts).unwrap();
     let note = transcripts.join("conversation");
@@ -78,7 +80,9 @@ async fn direct_commands_run_in_the_workspace() {
         "native command saw workspace",
     )
     .unwrap();
-    let owner = Owner::take(&scratch.path().join("chat-state")).unwrap();
+    let state = scratch.path().join("chat-state");
+    let profile = scratch.path().join("verify-profile");
+    let owner = Owner::take(&state, Some(&profile)).unwrap();
     let inventory = Inventory::read(None, None);
     let tools = Tools::new(&workspace, &owner, &inventory);
     assert!(tools.list().iter().any(|tool| tool.name == "run_command"));
