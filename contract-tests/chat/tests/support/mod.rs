@@ -202,7 +202,7 @@ impl Fixture {
         self.daemon.kill().await.unwrap();
         self.start_again_with(prepare).await;
     }
-    async fn start_again_with(&mut self, prepare: impl FnOnce(&mut Command)) {
+    pub async fn start_again_with(&mut self, prepare: impl FnOnce(&mut Command)) {
         self.assert_logs_scrubbed();
         let mut command = daemon(&self.state);
         prepare(&mut command);
@@ -242,22 +242,15 @@ impl Fixture {
         &self,
         id: &SessionId,
         prompt: &str,
-        decoy_db: &[u8],
-        decoy_turn: &[u8],
+        daemon_only: &SessionId,
+        decoy: &Path,
     ) {
-        // The daemon retains its leased directory. An ordinary open by a client at
-        // the same path sees a different, valid catalog and transcript instead.
-        let database = self.state.join("sessions.sqlite3");
-        let catalog_with_session = std::fs::read(&database).unwrap();
-        let _displaced = DisplacedState::swap(&self.state);
-        let transcripts = self.state.join("chat-sessions");
-        let transcript = transcripts.join(format!("{id}.jsonl"));
-        seed_private_folder(&transcripts);
-        seed_private_file(&database, decoy_db);
-        seed_private_file(&transcript, decoy_turn);
+        // The decoy is an opaque checkpoint made through the daemon before this
+        // turn. It has the same Session ID but not the daemon's later data.
+        let _displaced = DisplacedState::swap(&self.state, decoy);
+        let saved = snapshot(&self.state);
         #[cfg(target_os = "linux")]
-        // Also audit reads that do not affect the reply where inotify exists.
-        let access = [observe_reads(&database), observe_reads(&transcript)];
+        let access: Vec<_> = saved.keys().map(|path| observe_reads(path)).collect();
         let reply = self
             .client
             .call(Request::Sessions {
@@ -267,23 +260,28 @@ impl Fixture {
             .await
             .unwrap();
         assert!(
-            matches!(reply, Reply::Sessions(sessions) if sessions.iter().any(|session| &session.id == id))
+            matches!(reply, Reply::Sessions(sessions) if sessions.iter().any(|session| &session.id == daemon_only)),
+            "CD-OWN-STORE: session listing sees records absent from the checkpoint"
         );
         assert!(
-            matches!(self.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(projects) if projects.sessions.iter().any(|session| &session.id == id))
+            matches!(self.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(projects) if projects.sessions.iter().any(|session| &session.id == daemon_only)),
+            "CD-OWN-STORE: project listing sees records absent from the checkpoint"
         );
         assert!(
-            matches!(self.client.call_if_running(Request::Read { id: id.clone() }).await.unwrap(), Some(Reply::View(view)) if view.turns[0].user == prompt)
+            matches!(self.client.call_if_running(Request::Read { id: id.clone() }).await.unwrap(), Some(Reply::View(view)) if view.turns.last().is_some_and(|turn| turn.user == prompt))
         );
         assert!(
-            matches!(self.client.call(Request::Read { id: id.clone() }).await.unwrap(), Reply::View(view) if view.turns[0].user == prompt)
+            matches!(self.client.call(Request::Read { id: id.clone() }).await.unwrap(), Reply::View(view) if view.turns.last().is_some_and(|turn| turn.user == prompt))
         );
         let mut attachment = self.client.attach(id.clone()).await.unwrap();
         assert!(
-            matches!(next(&mut attachment).await, Follow::Replay { view, .. } if view.turns[0].user == prompt)
+            matches!(next(&mut attachment).await, Follow::Replay { view, .. } if view.turns.last().is_some_and(|turn| turn.user == prompt))
         );
         let listed = cli_stdout(self.cli().arg("ls").output().await.unwrap());
-        assert!(listed.contains(id.as_str()));
+        assert!(
+            listed.contains(daemon_only.as_str()),
+            "CD-OWN-STORE: the CLI lists the daemon-only record"
+        );
         let logged = cli_stdout(
             self.cli()
                 .args(["logs", id.as_str()])
@@ -305,15 +303,17 @@ impl Fixture {
         for watch in access {
             watch.assert_unread();
         }
-        assert_eq!(std::fs::read(&database).unwrap(), decoy_db);
-        assert_eq!(std::fs::read(&transcript).unwrap(), decoy_turn);
-
-        // For the write audit, the decoy catalog must contain the actual session ID so
-        // a direct Move could change its row rather than finding nothing to update.
-        std::fs::write(&database, catalog_with_session).unwrap();
-        let saved = snapshot(&self.state);
-        #[cfg(target_os = "linux")] // inotify can also detect transient writes on Linux.
-        let mutations = [observe_writes(&self.state), observe_writes(&transcripts)];
+        // The corresponding write audit includes a Move/Send for the same ID
+        // in both stores. The decoy must neither change nor gain new files.
+        #[cfg(target_os = "linux")]
+        let mutations: Vec<_> = saved
+            .keys()
+            .flat_map(|path| [path.as_path(), path.parent().unwrap()])
+            .chain([self.state.as_path()])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(observe_writes)
+            .collect();
         let created = self.session(None).await;
         let workspace = self.root.path().join("audited-workspace");
         std::fs::create_dir(&workspace).unwrap();
@@ -348,10 +348,15 @@ impl Fixture {
         })
         .await;
         let view = self.settled(id).await;
-        assert_eq!(view.turns[1].user, sent);
+        let turn = view.turns.last().unwrap();
         assert_eq!(
-            view.turns[1].state,
-            artifactize_chat_client::TurnState::Completed
+            turn.user, sent,
+            "CD-OWN-STORE: the daemon appended the CLI turn"
+        );
+        assert_eq!(
+            turn.state,
+            artifactize_chat_client::TurnState::Completed,
+            "CD-OWN-STORE: the daemon completed the CLI turn"
         );
         assert!(
             matches!(self.client.call(Request::Sessions { worktree: None, query: None }).await.unwrap(),
@@ -494,14 +499,14 @@ struct DisplacedState {
     displaced: PathBuf,
 }
 impl DisplacedState {
-    fn swap(state: &Path) -> Self {
+    fn swap(state: &Path, decoy: &Path) -> Self {
         let displaced = state.with_extension("daemon-owned");
         std::fs::rename(state, &displaced).unwrap();
         let moved = Self {
             state: state.to_owned(),
             displaced,
         };
-        seed_private_folder(state);
+        std::fs::rename(decoy, state).unwrap();
         moved
     }
 }
@@ -693,6 +698,22 @@ pub fn cli_stdout(output: std::process::Output) -> String {
     assert!(output.status.success(), "CLI failed: {stdout} {stderr}");
     stdout
 }
+/// Copy a stopped, test-owned store as an opaque checkpoint; no format or names
+/// from the writer are part of the test setup.
+pub fn copy_store(source: &Path, destination: &Path) {
+    seed_private_folder(destination);
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_store(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 pub fn snapshot(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(directory).unwrap() {

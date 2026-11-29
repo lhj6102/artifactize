@@ -432,25 +432,29 @@ async fn task_read_failure_carries_a_json_rpc_error_not_a_run_outcome() {
         TaskStatus::Working
     );
 
-    // Fixture input: rebind the still-open receipt to another project so a read of
-    // the Task's admitted project fails. No race with caching a terminal Run result,
-    // and no renaming directories containing open database handles on Windows.
-    let changed = project.sibling("outside-task-project");
-    let fixture = crate::support::fixture_db(&project.state);
-    let bind = |path: &std::path::Path| {
-        let path = artifactize_core::platform::path_text(path);
-        fixture
-            .execute(
-                "UPDATE runs SET repo=?1,data=json_set(data,'$.repoPath',?1) WHERE id=?2",
-                rusqlite::params![path, run],
-            )
-            .unwrap();
-    };
-    bind(&changed);
+    // Settle the Run from an ordinary host without polling the Task, then take
+    // the entire fixture state directory offline. The regular file in its place
+    // induces a read error without depending on the files the store contains.
+    let ordinary = Host::start(project.command(), false, None).await;
+    project.release();
+    assert_eq!(
+        settled(&ordinary, &run).await["status"],
+        "GREEN",
+        "MCP-TASK-OUTCOME: the independent Run succeeded"
+    );
+    ordinary.close().await;
+    let parked = project.state.with_extension("parked");
+    // Replacing the directory may wait for the retiring worker's last file handles.
+    until(|| async { fs::rename(&project.state, &parked).ok() }).await;
+    fs::write(
+        &project.state,
+        b"fixture state directory temporarily offline",
+    )
+    .unwrap();
     assert_eq!(
         host.result("run_show", json!({"run":run})).await.is_error,
         Some(true),
-        "MCP-TASK-OUTCOME: same live Run is no longer readable in the admitted project"
+        "MCP-TASK-OUTCOME: the successful Run is temporarily unreadable in the admitted project"
     );
     let detail = task_details(&host, task_id).await;
     let TaskPayload::Failed { error } = detail.payload else {
@@ -462,9 +466,8 @@ async fn task_read_failure_carries_a_json_rpc_error_not_a_run_outcome() {
         error["code"].as_i64().is_some() && error["message"].is_string(),
         "MCP-TASK-OUTCOME: failed embeds a JSON-RPC error object: {error:?}"
     );
-    bind(&project.repo);
-    drop(fixture);
-    project.release();
+    fs::remove_file(&project.state).unwrap();
+    fs::rename(parked, &project.state).unwrap();
     assert_eq!(
         settled(&host, &run).await["status"],
         "GREEN",

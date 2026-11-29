@@ -330,15 +330,3 @@ pub(crate) fn declare_outcomes(project: &Project) {
         &["limits", "--signoff-idle-grace", "0", "--json"],
     );
 }
-
-/// Only fixture setup uses SQL: rebase a frozen release or inject an input that
-/// the public writer will not create. Product observations use the consumer seams.
-pub(crate) fn fixture_db(state: &Path) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open_with_flags(
-        state.join("state.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .unwrap();
-    db.busy_timeout(WATCHDOG).unwrap();
-    db
-}
