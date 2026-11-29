@@ -260,18 +260,28 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     // Re-verify executable hash, Workspace Trust, and live quiescence right before warm reuse
     // or fresh spawn (`C-TRUST-BEFORE-WORKTREE`, `C-ONE-TURN-OWNERSHIP`).
     let (mut child, is_fresh_child) = match child {
-        Some(mut warm) => {
-            let reusable = match input.launch.recheck_reuse(input.worktree, &mut warm.child) {
-                Ok(verified) => verified,
-                Err(problem) => {
+        Some(warm) => {
+            let launch = input.launch.clone();
+            let worktree = input.worktree.to_owned();
+            let checked = crate::task::blocking(move || {
+                let mut warm = warm;
+                let reusable = launch.recheck_reuse(&worktree, &mut warm.child);
+                (warm, reusable)
+            })
+            .await;
+            let failed = |problem: Problem| AcpTurnOutcome {
+                result: Err(problem.into()),
+                resumable: false,
+                generation,
+                warm_owner: None,
+            };
+            let (warm, reusable) = match checked {
+                Ok((warm, Ok(reusable))) => (warm, reusable),
+                Ok((warm, Err(problem))) => {
                     let _ = warm.terminate().await;
-                    return AcpTurnOutcome {
-                        result: Err(problem.into()),
-                        resumable: false,
-                        generation,
-                        warm_owner: None,
-                    };
+                    return failed(problem);
                 }
+                Err(error) => return failed(Problem::Failed(error)),
             };
             if reusable && warm.connection.is_quiescent() {
                 (warm, false)

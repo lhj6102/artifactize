@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use artifactize_foundation::platform::executable::Executable;
+use artifactize_foundation::platform::executable::{Executable, OpenedExecutable};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -71,6 +71,31 @@ pub(crate) struct Launcher {
     pub stage: Option<platform::script_stage::Stage>,
 }
 
+pub(crate) enum Selected<'a> {
+    Native {
+        executable: OpenedExecutable,
+        args: &'a [String],
+    },
+    Script(Launcher),
+}
+
+impl Selected<'_> {
+    pub fn attest(self) -> Result<Launcher, String> {
+        match self {
+            Self::Native { executable, args } => {
+                let executable = executable.snapshot().map_err(|error| error.to_string())?;
+                Ok(Launcher {
+                    fingerprint: LauncherFingerprint::for_image(&executable, args),
+                    executable,
+                    args: args.iter().map(Into::into).collect(),
+                    stage: None,
+                })
+            }
+            Self::Script(launcher) => Ok(launcher),
+        }
+    }
+}
+
 impl Launcher {
     pub fn plan(
         spec: &AgentSpec,
@@ -80,6 +105,17 @@ impl Launcher {
         env: &Environment,
         stage: bool,
     ) -> Result<Self, String> {
+        Self::select(spec, arguments, cwd, worktree, env, stage)?.attest()
+    }
+
+    pub fn select<'a>(
+        spec: &AgentSpec,
+        arguments: Arguments<'a>,
+        cwd: &Path,
+        worktree: Option<&Path>,
+        env: &Environment,
+        stage: bool,
+    ) -> Result<Selected<'a>, String> {
         let paths =
             trust::executable_paths(&spec.program, worktree, spec.reject_worktree_executable)?;
         let excluded = worktree.filter(|_| spec.reject_worktree_executable);
@@ -94,14 +130,14 @@ impl Launcher {
         )
     }
 
-    fn open(
+    fn open<'a>(
         (declared, command): (PathBuf, PathBuf),
-        arguments: Arguments<'_>,
+        arguments: Arguments<'a>,
         cwd: &Path,
         excluded: Option<&Path>,
         env: &Environment,
         stage: Option<&Path>,
-    ) -> Result<Self, String> {
+    ) -> Result<Selected<'a>, String> {
         check_outside(&declared, excluded)?;
         check_outside(&command, excluded)?;
         // A repository symlink can itself declare another native executable.
@@ -127,7 +163,8 @@ impl Launcher {
                 shim: None,
                 flags: &[],
             }
-            .open(command, args, excluded, stage);
+            .open(command, args, excluded, stage)
+            .map(Selected::Script);
         }
         if let Some(runtime) =
             Runtime::from_path(&declared).or_else(|| Runtime::from_path(&command))
@@ -146,7 +183,8 @@ impl Launcher {
                 shim: None,
                 flags,
             }
-            .open(command, arguments.script(args), excluded, stage);
+            .open(command, arguments.script(args), excluded, stage)
+            .map(Selected::Script);
         }
         if platform::image::native(&mut image).map_err(|error| error.to_string())?
             && !platform::image::batch(&command)
@@ -154,14 +192,9 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let executable = snapshot(&command, image)?;
-            let fingerprint = LauncherFingerprint::for_image(&executable, args);
-            return Ok(Self {
-                executable,
-                fingerprint,
-                args: args.iter().map(Into::into).collect(),
-                stage: None,
-            });
+            let executable =
+                OpenedExecutable::from_file(&command, image).map_err(|error| error.to_string())?;
+            return Ok(Selected::Native { executable, args });
         }
         wrapper_source()?;
         let mut bytes = Vec::new();
@@ -187,6 +220,7 @@ impl Launcher {
             flags: &[],
         }
         .open(command, args, excluded, stage)
+        .map(Selected::Script)
     }
 }
 

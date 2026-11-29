@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use sha2::{Digest, Sha256};
@@ -89,6 +90,11 @@ pub(crate) struct Stage {
 impl Stage {
     pub fn path(&self) -> &Path {
         self.directory.path()
+    }
+
+    pub async fn verify_async(stage: &Arc<Self>) -> io::Result<()> {
+        let stage = stage.clone();
+        crate::task::blocking(move || stage.verify()).await?
     }
 
     pub fn verify(&self) -> io::Result<()> {

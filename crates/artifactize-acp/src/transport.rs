@@ -5,6 +5,7 @@ use crate::{
     launcher::{Arguments, Launcher},
     platform,
     process::LiveChild,
+    task::blocking,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
 };
@@ -282,15 +283,21 @@ impl VerifiedAcpLaunch {
             !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
         });
         let redactor = inventory.stream_with(spec.known_secrets());
-        let (launcher, directory) = self
-            .open_and_reverify_before_exec(worktree, &environment, true, &inventory)
-            .map_err(|problem| match problem {
-                Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
-                other => other,
-            })?;
+        let launch = self.clone();
+        let candidate = worktree.to_owned();
+        let env = environment.clone();
+        let (launcher, directory) = blocking(move || {
+            launch.open_and_reverify_before_exec(&candidate, &env, true, &inventory)
+        })
+        .await
+        .map_err(|error| Problem::Failed(error.to_string()))?
+        .map_err(|problem| match problem {
+            Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
+            other => other,
+        })?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        let stage = launcher.stage;
+        let stage = launcher.stage.map(Arc::new);
         let script = stage.as_ref();
         let launch = Launch {
             executable: launcher.executable,
@@ -301,10 +308,10 @@ impl VerifiedAcpLaunch {
         };
         let ((mut child, live, registration), lease) = launch
             .spawn_with(|command| {
-                LiveChild::spawn(command, |owner| {
+                LiveChild::spawn(command, async |owner| {
                     let registration = register(owner)?;
                     if let Some(script) = script {
-                        script.verify()?;
+                        platform::script_stage::Stage::verify_async(script).await?;
                     }
                     if trust::check_trust_in(
                         self.state(),
@@ -373,7 +380,7 @@ pub(crate) struct WorkspaceAuthority {
     worktree: PathBuf,
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
-    stage: Option<platform::script_stage::Stage>,
+    stage: Option<Arc<platform::script_stage::Stage>>,
     live: LiveChild,
 }
 

@@ -152,7 +152,9 @@ impl<'a> Tools<'a> {
             platform::environment::lookup(&environment, name).map(ToOwned::to_owned)
         })
         .map_err(text_error)?;
-        let executable = executable::Executable::open(&path).map_err(text_error)?;
+        let executable = crate::task::blocking(move || executable::Executable::open(&path))
+            .await?
+            .map_err(text_error)?;
         let args: Vec<_> = options.args.iter().map(Into::into).collect();
         let mut child = crate::children::spawn_verified(
             self.owner,

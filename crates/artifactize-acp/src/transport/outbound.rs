@@ -56,9 +56,16 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         let mut bytes = value.to_string().into_bytes();
         bytes.push(b'\n');
         match &self.authority {
-            Authority::Workspace(workspace) => workspace.check(redactor)?,
+            Authority::Workspace(workspace) => {
+                let workspace = workspace.clone();
+                let redact = redactor.clone();
+                crate::task::blocking(move || workspace.check(&redact))
+                    .await
+                    .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;
+            }
             Authority::Isolated(isolated) => isolated
                 .check()
+                .await
                 .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
         }
         before_write()?;
