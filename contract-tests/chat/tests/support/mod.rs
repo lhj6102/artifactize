@@ -16,21 +16,19 @@ use tokio::process::{Child, Command};
 mod platform;
 pub use platform::*;
 pub mod provider;
+#[path = "../../fixture/secrets.rs"]
+mod secrets;
+pub use secrets::{AGENT_SECRET, AMBIENT_SECRET, GEMINI_SECRET, PLUGIN_SECRET, spellings};
 pub mod versions;
 
 pub const LIMIT: Duration = Duration::from_secs(25);
 const READY_CHECK: Duration = Duration::from_millis(25);
-pub const AMBIENT_SECRET: &str = "contract-ungranted-b6c88a7f";
-pub const AGENT_SECRET: &str = "contract-agent-only-af7832bd";
-pub const GEMINI_SECRET: &str = "gemini-contract-secret";
-pub const PLUGIN_SECRET: &str = "contract-plugin-only-b4bfda25";
 
+#[track_caller]
 pub fn scrubbed(text: &str) {
     assert!(
-        [AMBIENT_SECRET, AGENT_SECRET, PLUGIN_SECRET, GEMINI_SECRET]
-            .into_iter()
-            .all(|secret| !text.contains(secret)),
-        "CD-SCRUBBED: managed credential in public output"
+        !secrets::contains_managed(text, None),
+        "CD-SCRUBBED: plain or escaped managed credential in public output"
     );
 }
 
@@ -220,6 +218,40 @@ impl Fixture {
             .env("ARTIFACTIZE_STATE_HOME", fixture_profile(&self.state))
             .kill_on_drop(true);
         command
+    }
+    pub async fn assert_cli_transcript_scrubbed(&self, id: &SessionId, answer: &str) {
+        let logs = cli_stdout(
+            self.cli()
+                .args(["logs", id.as_str()])
+                .output()
+                .await
+                .unwrap(),
+        );
+        assert!(
+            logs.contains(answer),
+            "CC-CLI: logs renders the settled answer"
+        );
+
+        let mut attached = self
+            .cli()
+            .args(["--json", "attach", id.as_str()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stream = tokio::io::BufReader::new(attached.stdout.take().unwrap());
+        let replay = wait_for_text(&mut stream, answer).await;
+        scrubbed(&replay);
+        assert!(
+            matches!(
+                serde_json::from_str::<Follow>(&replay),
+                Ok(Follow::Replay { .. })
+            ),
+            "CC-CLI: attach renders the whole settled replay"
+        );
+        attached.start_kill().unwrap();
+        let output = attached.wait_with_output().await.unwrap();
+        scrubbed(&String::from_utf8_lossy(&output.stderr));
     }
     pub fn cli_default(&self, profile: &Path) -> Command {
         let mut command = Command::new(&binaries().cli);

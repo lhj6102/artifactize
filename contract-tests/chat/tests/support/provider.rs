@@ -1,15 +1,21 @@
 //! A loopback, Gemini-compatible provider supplies independent tool choices.
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::Notify,
 };
 
 pub const SKILL_DESCRIPTION: &str = "Direct fixture skill index entry";
 pub const SKILL_BODY: &str = "Contract instruction available to the direct model";
+pub const ORIGINAL_NOTES: &str = "direct-private-notes-original";
+pub const MOVED_NOTES: &str = "direct-private-notes-moved";
+pub const ANSWER: &str = "both workspace and plugin tool results reached the direct model";
 
 pub struct Provider {
     pub endpoint: String,
+    moved_answer: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Provider {
@@ -21,17 +27,27 @@ impl Provider {
         Self::serve(|_| json!({"text":"Chat fixture reply"})).await
     }
 
+    pub fn release_moved_answer(&self) {
+        self.moved_answer.notify_one();
+    }
+
     async fn serve(reply: fn(&Value) -> Value) -> Self {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let moved_answer = Arc::new(Notify::new());
+        let gate = moved_answer.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                respond(stream, reply).await;
+                respond(stream, reply, &gate).await;
             }
         });
-        Self { endpoint, task }
+        Self {
+            endpoint,
+            moved_answer,
+            task,
+        }
     }
 }
 impl Drop for Provider {
@@ -40,7 +56,7 @@ impl Drop for Provider {
     }
 }
 
-async fn respond(mut stream: TcpStream, reply: fn(&Value) -> Value) {
+async fn respond(mut stream: TcpStream, reply: fn(&Value) -> Value, moved_answer: &Notify) {
     let mut input = BufReader::new(&mut stream);
     let mut line = String::new();
     input.read_line(&mut line).await.unwrap();
@@ -66,6 +82,13 @@ async fn respond(mut stream: TcpStream, reply: fn(&Value) -> Value) {
         let input: Value = serde_json::from_slice(&body).unwrap();
         super::scrubbed(&input.to_string());
         let part = reply(&input);
+        if part["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with(MOVED_NOTES))
+        {
+            // Keep the turn running until the attachment has observed its live state.
+            moved_answer.notified().await;
+        }
         let response = json!({
             "candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP","index":0}],
             "usageMetadata":{"promptTokenCount":6,"candidatesTokenCount":4,"totalTokenCount":10},
@@ -115,9 +138,9 @@ fn workspace_reply(input: &Value) -> Value {
                     text.ends_with("workspace-before") || text.ends_with("workspace-after")
                 })?;
             let notes = if prompt.ends_with("workspace-after") {
-                "direct-private-notes-moved"
+                MOVED_NOTES
             } else {
-                "direct-private-notes-original"
+                ORIGINAL_NOTES
             };
             Some((index, notes))
         })
@@ -128,7 +151,8 @@ fn workspace_reply(input: &Value) -> Value {
             turn.contains(notes) && (system.contains(SKILL_BODY) || turn.contains(SKILL_BODY)),
             "CD-PLUGINS / CD-SESSION-WORKSPACE"
         );
-        json!({"text": format!("both workspace and plugin tool results reached the direct model: {notes} {}", super::GEMINI_SECRET)})
+        let secret = super::spellings(super::GEMINI_SECRET).join(" ");
+        json!({"text": format!("{secret}; {ANSWER}: {notes}")})
     } else if !turn.contains(notes) {
         json!({"functionCall":{"name":"read","args":{"path":"notes.txt"}}})
     } else if system.contains(SKILL_BODY) || turn.contains(SKILL_BODY) {

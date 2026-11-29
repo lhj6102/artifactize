@@ -699,7 +699,10 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
         fixture
             .post(
                 &session.id,
-                &format!("{} plugin fixture", support::AMBIENT_SECRET),
+                &format!(
+                    "{} plugin fixture",
+                    support::spellings(support::AMBIENT_SECRET).join(" ")
+                ),
             )
             .await;
         let mut ordinary = None;
@@ -776,6 +779,7 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
                     && row.label.as_deref() == Some("Result")),
             "CD-TASKS: final links are present on the live terminal update"
         );
+        support::scrubbed(&delivered);
         assert!(
             delivered.contains("durable tool result"),
             "CD-TASKS: the current ACP turn receives the completed MCP result"
@@ -848,29 +852,34 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
 #[tokio::test]
 async fn cc_cli_lists_reads_and_attaches_to_the_same_session() {
     let fixture = Fixture::start().await;
-    let session = fixture
-        .completed_session("conversation via local CLI")
-        .await;
-    let id = session.id.to_string();
-    let output = fixture.cli().args(["ls"]).output().await.unwrap();
+    let artifactize_chat_client::Target::Acp { agent, .. } = fixture.configure_agent().await else {
+        unreachable!()
+    };
+    let prompt = "conversation via local CLI";
+    let answer = "finish.";
+    let run = support::cli_stdout(
+        fixture
+            .cli()
+            .arg("run")
+            .arg(&fixture.worktree)
+            .args([prompt, "--agent", agent.as_str()])
+            .output()
+            .await
+            .unwrap(),
+    );
+    let session = fixture.find_session(prompt).await;
     assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&id),
+        run.contains(session.id.as_str()) && run.contains(answer),
+        "CC-CLI: run identifies the ACP session and renders its answer"
+    );
+    let listed = support::cli_stdout(fixture.cli().arg("ls").output().await.unwrap());
+    assert!(
+        listed.contains(session.id.as_str()),
         "CC-CLI: discovery uses the same daemon as the library"
     );
-    let logs = support::cli_stdout(fixture.cli().args(["logs", &id]).output().await.unwrap());
-    assert!(
-        logs.contains("conversation via local CLI"),
-        "CC-CLI: logs presents the selected transcript"
-    );
-    let mut attached = fixture
-        .cli()
-        .args(["attach", &id])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut messages = tokio::io::BufReader::new(attached.stdout.take().unwrap());
-    support::wait_for_text(&mut messages, "conversation via local CLI").await;
-    attached.kill().await.unwrap();
+    fixture
+        .assert_cli_transcript_scrubbed(&session.id, answer)
+        .await;
 }
 
 fn refused_permission(reply: &Result<Reply, artifactize_chat_client::Error>) -> bool {
@@ -894,19 +903,17 @@ fn changed_block(event: &Follow) -> Option<&Block> {
 
 #[tokio::test]
 async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
+    use support::provider::{ANSWER, MOVED_NOTES, ORIGINAL_NOTES};
+
     let provider = support::provider::Provider::start().await;
     let fixture = Fixture::start_for(Some(&provider.endpoint)).await;
     tokio::time::timeout(LIMIT, async {
         let gate = fixture.root.path().join("finished-direct-task");
         std::fs::write(&gate, "already complete").unwrap();
-        std::fs::write(
-            fixture.worktree.join("notes.txt"),
-            "direct-private-notes-original",
-        )
-        .unwrap();
+        std::fs::write(fixture.worktree.join("notes.txt"), ORIGINAL_NOTES).unwrap();
         let moved = fixture.root.path().join("moved-direct-workspace");
         std::fs::create_dir(&moved).unwrap();
-        std::fs::write(moved.join("notes.txt"), "direct-private-notes-moved").unwrap();
+        std::fs::write(moved.join("notes.txt"), MOVED_NOTES).unwrap();
         let plugin = Plugin {
             name: "fixture__server".into(),
             command: support::native_fixture(),
@@ -952,11 +959,11 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         );
         let id = fixture.find_session("workspace-before").await.id;
         assert!(
-            output.contains(id.as_str()),
-            "CC-CLI: run identifies the new session"
+            output.contains(id.as_str()) && output.contains(&format!("{ANSWER}: {ORIGINAL_NOTES}")),
+            "CC-CLI: run identifies the direct session and renders its answer"
         );
         let before = fixture.settled(&id).await;
-        assert_direct_turn(&before.turns[0], "direct-private-notes-original");
+        assert_direct_turn(&before.turns[0], ORIGINAL_NOTES);
         fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
         let after_move = fixture.observations().len();
 
@@ -971,24 +978,88 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
                 .unwrap(),
             Reply::Session(_)
         ));
-        fixture.post(&id, "workspace-after").await;
+        let mut stream = fixture.client.attach(id.clone()).await.unwrap();
+        // `next` checks every event, including replay and state, not just answer text.
+        let Follow::Replay { view, .. } = next(&mut stream).await else {
+            panic!("CC-ATTACH / CD-SCRUBBED: expected the replay before sending the direct turn");
+        };
+        assert_direct_turn(&view.turns[0], ORIGINAL_NOTES);
+        fixture
+            .post(
+                &id,
+                &format!(
+                    "{} workspace-after",
+                    support::spellings(support::AMBIENT_SECRET).join(" ")
+                ),
+            )
+            .await;
+        let mut delivered = String::new();
+        let mut ended = false;
+        loop {
+            match next(&mut stream).await {
+                Follow::State { session, .. } if session.running => provider.release_moved_answer(),
+                Follow::Change {
+                    item:
+                        Item::TextDelta {
+                            text,
+                            thought: false,
+                        },
+                    ..
+                } => {
+                    delivered.push_str(&text);
+                }
+                Follow::Change {
+                    item: Item::TurnEnded { state },
+                    ..
+                } => {
+                    assert_eq!(
+                        state,
+                        TurnState::Completed,
+                        "CD-SCRUBBED: the direct canary turn reached its answer"
+                    );
+                    ended = true;
+                }
+                Follow::State { session, .. } if ended && !session.running => break,
+                _ => {}
+            }
+        }
+        // Also check what a client reconstructs if a spelling straddles deltas.
+        support::scrubbed(&delivered);
+        let moved_answer = format!("{ANSWER}: {MOVED_NOTES}");
+        assert!(
+            delivered.contains(&moved_answer),
+            "CD-SCRUBBED: live deltas include the provider answer that carried the canaries"
+        );
         let after = fixture.settled(&id).await;
-        assert_direct_turn(&after.turns[1], "direct-private-notes-moved");
+        assert_direct_turn(&after.turns[1], MOVED_NOTES);
         fixture.assert_plugin_workspace(after_move, &moved);
         support::scrubbed(&serde_json::to_string(&after).unwrap());
-        let plugins = fixture
-            .observations()
-            .into_iter()
-            .skip(before_calls)
-            .filter(|row| row["role"] == "plugin")
-            .collect::<Vec<_>>();
+        fixture
+            .assert_cli_transcript_scrubbed(&id, &moved_answer)
+            .await;
+        let rows = fixture.observations();
+        let direct = &rows[before_calls..];
         assert!(
-            !plugins.is_empty()
-                && plugins.iter().all(|row| row["label"] == "unauthorized"
-                    && row["grantsMatch"] == true
-                    && row["direct_only"] == false),
+            direct.iter().any(|row| row["role"] == "plugin")
+                && direct
+                    .iter()
+                    .filter(|row| row["role"] == "plugin")
+                    .all(|row| {
+                        row["label"] == "unauthorized"
+                            && row["grantsMatch"] == true
+                            && row["direct_only"] == false
+                    }),
             "CD-SCRUBBED: Gemini direct turns do not grant the unconfigured plugin credentials"
         );
+        let mut messages = direct
+            .iter()
+            .filter(|row| row["role"] == "peer-received" && row["peer"] == "mcp");
+        assert!(
+            messages.clone().any(|row| row["method"] == "tools/call")
+                && messages.all(|row| row["clean"] == true),
+            "CD-SCRUBBED: every MCP message from the direct turn is checked for managed credentials"
+        );
+        fixture.assert_logs_scrubbed();
 
         let target = fixture.configure_agent().await;
         let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
@@ -1040,7 +1111,7 @@ fn assert_direct_turn(turn: &artifactize_chat_client::Turn, workspace_note: &str
         ),
         "CD-TASKS / CD-TARGETS: same typed Task records as ACP"
     );
-    assert!(turn.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains(workspace_note) && text.contains("both workspace and plugin tool results reached the direct model"))),
+    assert!(turn.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains(workspace_note) && text.contains(support::provider::ANSWER))),
         "CD-SESSION-WORKSPACE / CD-TASKS: the direct model received the active workspace's notes and the plugin result");
     assert!(turn.blocks.iter().any(|block| matches!(block, Block::Tool { result: Some(result), .. } if result.output.contains(workspace_note))),
         "CC-TYPED: the daemon's workspace call and result are not flattened to text");
