@@ -1,12 +1,12 @@
 //! Run references in a conversation (DS-RUN-REFERENCE). The Chat daemon relays the links a
 //! tool returns without reading them; recognising a link to an Artifactize Run is this app's
 //! job, and the Run behind it is read through the Verify library.
-use artifactize_chat_client::Block;
+use artifactize_chat_client::{self as client, Block};
 use artifactize_core::types::RunId;
 use serde_json::Value;
 use std::path::Path;
 
-use super::{ChatRun, ChatRunState};
+use super::{ChatRun, ChatRunState, verify_tool};
 
 /// How `artifactize mcp` names a Run in the links it returns.
 const RUN_LINK: &str = "artifactize:run/";
@@ -19,35 +19,33 @@ pub(super) fn linked(uri: &str) -> Option<RunId> {
 /// The Runs `block` refers to, in order, from relayed links or an MCP result.
 pub(super) fn runs(block: &Block) -> Vec<RunId> {
     let mut found = Vec::new();
-    let mut add = |run| {
+    let add = |run| {
         if !found.contains(&run) {
             found.push(run);
         }
     };
     match block {
-        Block::Task { task } => {
-            task.links
-                .iter()
-                .filter_map(|link| linked(&link.uri))
-                .for_each(&mut add);
-            if let Some(result) = &task.result {
-                add_result_runs(result, add);
-            }
+        Block::Task {
+            task: client::Task { links, .. },
         }
-        Block::Links { links } => links
+        | Block::Links { links } => links
             .iter()
             .filter_map(|link| linked(&link.uri))
             .for_each(add),
         Block::Tool {
+            plugin_name,
+            tool_name,
             result: Some(result),
             ..
-        } => add_result_runs(&result.output, add),
+        } if verify_tool(plugin_name.as_deref(), tool_name.as_deref()).is_some() => {
+            add_result_runs(&result.output, add);
+        }
         _ => {}
     }
     found
 }
 
-/// A Task's result and an ordinary tool result carry the same typed Run reference.
+/// The Artifactize plugin can return a typed Run reference in a Verify tool's result.
 /// A result without a usable typed reference can still link to Runs in its content.
 fn add_result_runs(text: &str, mut add: impl FnMut(RunId)) {
     let Ok(result) = serde_json::from_str::<Value>(text) else {
@@ -98,41 +96,31 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_recognised_in_task_links_and_results_but_not_conversation_text() {
-        let working = Block::Task {
-            task: Task {
-                id: "task".into(),
-                tool: "artifactize__verify".into(),
-                status: TaskStatus::Working,
-                message: None,
-                links: vec![
-                    Link {
-                        uri: "https://example.test/run/elsewhere".into(),
-                        label: None,
-                    },
-                    Link {
-                        uri: "artifactize:run/run-live".into(),
-                        label: Some("Run run-live".into()),
-                    },
-                ],
-                result: None,
-            },
+    fn a_run_is_recognised_in_task_links_but_not_unattributed_output() {
+        let task = Task {
+            id: "task".into(),
+            tool: "verify".into(),
+            status: TaskStatus::Working,
+            message: None,
+            links: vec![
+                Link {
+                    uri: "https://example.test/run/elsewhere".into(),
+                    label: None,
+                },
+                Link {
+                    uri: "artifactize:run/run-live".into(),
+                    label: Some("Run run-live".into()),
+                },
+            ],
+            result: None,
         };
-        assert_eq!(runs(&working), [run("run-live")]);
-        let completed = Block::Task {
-            task: Task {
-                status: TaskStatus::Completed,
-                links: Vec::new(),
-                result: Some(
-                    r#"{"structuredContent":{"run":"run-done","outcome":"GREEN"}}"#.into(),
-                ),
-                ..match working {
-                    Block::Task { task } => task,
-                    _ => unreachable!(),
-                }
-            },
+        assert_eq!(runs(&Block::Task { task: task.clone() }), [run("run-live")]);
+        let completed = Task {
+            status: TaskStatus::Completed,
+            result: Some(r#"{"structuredContent":{"run":"run-not-linked"}}"#.into()),
+            ..task
         };
-        assert_eq!(runs(&completed), [run("run-done")]);
+        assert_eq!(runs(&Block::Task { task: completed }), [run("run-live")]);
         assert!(
             runs(&Block::Text {
                 text: "artifactize:run/run-text".into()
@@ -142,12 +130,12 @@ mod tests {
         assert_eq!(linked("artifactize:run/../escape"), None);
     }
 
-    fn tool(output: &str) -> Block {
+    fn tool_result(plugin: Option<&str>, tool: &str, output: &str) -> Block {
         Block::Tool {
             call_id: None,
             name: "artifactize__verify".into(),
-            plugin_name: Some("artifactize".into()),
-            tool_name: Some("verify".into()),
+            plugin_name: plugin.map(str::to_owned),
+            tool_name: Some(tool.into()),
             title: None,
             arguments: "{}".into(),
             result: Some(ToolResult {
@@ -162,6 +150,22 @@ mod tests {
             summary: String::new(),
             locations: Vec::new(),
             diff: None,
+        }
+    }
+
+    fn tool(output: &str) -> Block {
+        tool_result(Some("artifactize"), "verify", output)
+    }
+
+    #[test]
+    fn only_the_recorded_verify_tools_can_supply_a_typed_run() {
+        let output = r#"{"structuredContent":{"run":"run-unrelated"}}"#;
+        for (plugin, name) in [
+            (Some("other"), "verify"),
+            (Some("artifactize"), "status"),
+            (None, "verify"),
+        ] {
+            assert!(runs(&tool_result(plugin, name, output)).is_empty());
         }
     }
 

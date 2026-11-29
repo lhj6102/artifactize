@@ -1,8 +1,8 @@
 //! The Chat daemon as this app reaches it: through the Chat client seam only
 //! (DS-CHAT-BY-CLIENT). The client starts the bundled daemon when none runs; the app reads no
 //! Chat state of its own and keeps nothing a restart would need.
-use super::{RunOrigin, branch_key, plugin, run_link, session_key};
-use crate::{browse::BranchKey, ids::SessionKey};
+use super::{RunOrigin, plugin, run_link, session_key};
+use crate::ids::SessionKey;
 use artifactize_chat_client::{self as client, Follow, Reply, Request, SessionId};
 use artifactize_core::types::RunId;
 use std::{
@@ -34,7 +34,7 @@ pub(crate) struct Chat {
     notify: OnceLock<Notify>,
     followed: Mutex<Option<(SessionId, tauri::async_runtime::JoinHandle<()>)>>,
     listed: tokio::sync::Mutex<Option<Listed>>,
-    /// Which session a Run was started from, by the sessions of its branch as they were read.
+    /// Which session a Run was started from, by the conversations as they were read.
     origins: Mutex<BTreeMap<RunId, (String, Option<RunOrigin>)>>,
 }
 
@@ -126,9 +126,17 @@ impl Chat {
         Ok(())
     }
 
-    /// Follow the session `id` while it is the one shown: each change the daemon reports is
-    /// announced, so the window reads it again (CC-ATTACH).
-    pub fn follow(&self, id: &SessionId) {
+    /// Read the shown session and follow it. The attachment's replay also invalidates this
+    /// read: a turn may have changed since the snapshot was taken (CC-ATTACH).
+    pub async fn open(&self, id: SessionId) -> Result<client::View, String> {
+        let Reply::View(view) = self.call(Request::Read { id: id.clone() }).await? else {
+            return Err(unexpected());
+        };
+        self.follow(&id);
+        Ok(*view)
+    }
+
+    fn follow(&self, id: &SessionId) {
         let (Ok(client), Some(notify)) = (&self.client, self.notify.get()) else {
             return;
         };
@@ -143,20 +151,16 @@ impl Chat {
         let task = tauri::async_runtime::spawn(async move {
             let id = shown;
             let key = session_key(&id);
-            // The first replay is what the window has just read.
-            let mut replayed = false;
             loop {
                 if let Ok(mut attached) = client.attach(id.clone()).await {
                     while let Ok(change) = attached.next().await {
-                        match change {
-                            Follow::Replay { .. } if !replayed => replayed = true,
-                            Follow::Removed => return notify(key),
-                            _ => notify(key.clone()),
+                        notify(key.clone());
+                        if matches!(change, Follow::Removed) {
+                            return;
                         }
                     }
                 }
                 tokio::time::sleep(REATTACH).await;
-                replayed = true;
             }
         });
         *followed = Some((id.clone(), task));
@@ -224,10 +228,10 @@ impl Chat {
         }
     }
 
-    /// The session the Run `run` of `branch` was started from (J-RUN-ORIGIN): the session of
-    /// the branch whose conversation refers to it. Chat is asked only when it runs.
-    pub async fn run_origin(&self, run: &RunId, branch: &BranchKey) -> Option<RunOrigin> {
-        let Some(Reply::Sessions(sessions)) = self
+    /// The session whose conversation refers to `run`, even if the session has since moved
+    /// to another checkout (J-RUN-ORIGIN). Chat is asked only when it runs.
+    pub async fn run_origin(&self, run: &RunId) -> Option<RunOrigin> {
+        let Some(Reply::Sessions(mut sessions)) = self
             .look_up(Request::Sessions {
                 worktree: None,
                 query: None,
@@ -236,12 +240,8 @@ impl Chat {
         else {
             return self.known_origin(run);
         };
-        let mut candidates: Vec<_> = sessions
-            .into_iter()
-            .filter(|session| &branch_key(&session.branch) == branch)
-            .collect();
-        candidates.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        let stamp = candidates
+        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        let stamp = sessions
             .iter()
             .map(|session| format!("{}@{}", session.id, session.updated_at))
             .collect::<Vec<_>>()
@@ -252,7 +252,7 @@ impl Chat {
             return origin.clone();
         }
         let mut origin = None;
-        for session in candidates {
+        for session in sessions {
             let Some(Reply::View(view)) = self.look_up(Request::Read { id: session.id }).await
             else {
                 continue;
@@ -290,3 +290,6 @@ impl Chat {
 pub(crate) fn unexpected() -> String {
     "The Chat daemon answered with an unexpected reply.".into()
 }
+
+#[cfg(test)]
+mod tests;
