@@ -26,6 +26,7 @@ fn main() -> Result<()> {
         _ => ssh(&arguments),
     }
 }
+mod announcement;
 mod platform;
 mod secrets;
 use secrets::{AGENT_SECRET, PLUGIN_SECRET, contains_managed};
@@ -608,9 +609,7 @@ fn launch_daemon(state: PathBuf) -> Result<()> {
     };
     drop(child);
     if let Ok(data) = std::fs::read_to_string(log)
-        && let Some(address) = data
-            .lines()
-            .find_map(|line| line.strip_prefix("Chat listening on "))
+        && let Some(address) = announcement::announced_endpoint(&data)
     {
         platform::retire_endpoint(std::path::Path::new(address));
     }

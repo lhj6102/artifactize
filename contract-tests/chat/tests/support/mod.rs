@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
+#[path = "../../fixture/announcement.rs"]
+mod announcement;
 mod platform;
 pub use platform::*;
 pub mod provider;
@@ -182,7 +184,7 @@ impl Fixture {
         };
         let output = std::fs::read_to_string(log).unwrap();
         assert!(
-            !output.contains(LISTENING),
+            !output.contains(announcement::LISTENING),
             "CD-SINGLE-OWNER: the second daemon must stop without announcing an endpoint: {status} {output}"
         );
         audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
@@ -689,13 +691,11 @@ pub fn logged<'a>(command: &'a mut Command, log: &Path) -> &'a mut Command {
     command.stdout(file.try_clone().unwrap()).stderr(file)
 }
 
-const LISTENING: &str = "Chat listening on ";
-
 pub async fn await_daemon(log: &Path, child: &mut Child) -> PathBuf {
     let limit = tokio::time::Instant::now() + LIMIT;
     loop {
         let output = std::fs::read_to_string(log).unwrap();
-        if let Some(address) = output.lines().find_map(|line| line.strip_prefix(LISTENING)) {
+        if let Some(address) = announcement::announced_endpoint(&output) {
             return native_path(address);
         }
         if let Some(exit) = child.try_wait().unwrap() {
