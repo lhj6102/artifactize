@@ -2452,6 +2452,11 @@ pub fn other_case(path: &Path) -> std::path::PathBuf {
     path.with_file_name(name)
 }
 
+/// Win32 normalizes `..` in ordinary paths before lookup; Unix must reach the parent first.
+pub fn native_parent_components_are_lexical() -> bool {
+    cfg!(windows)
+}
+
 /// The path artifactize reports for an existing `path`: canonical, and on Windows without
 /// the `\\?\` prefix, as long as the test paths stay short and plain.
 pub fn canonical(path: &Path) -> std::path::PathBuf {

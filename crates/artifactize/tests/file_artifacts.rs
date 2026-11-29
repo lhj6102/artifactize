@@ -1188,19 +1188,20 @@ fn colon_targets_are_rejected_before_scoped_tools_can_be_declared() {
 }
 
 #[test]
-fn verify_accepts_state_below_search_only_ancestors_but_still_probes_fixed_markers() {
+fn verify_refuses_state_when_it_cannot_check_ancestor_markers() {
+    // Unix root can enumerate a search-only directory regardless of its mode.
+    #[cfg(unix)]
+    if support::os::current_uid() == 0 {
+        return;
+    }
     let fixture = Fixture::new();
     fixture.declare("index.artf", runtime("folder", &["-c", "pass"]));
     let ancestor = fixture._root.path().join("search-only");
     let parent = ancestor.join("writable");
     fs::create_dir_all(&parent).unwrap();
-    // The shared guard restores the original permissions before TempDir cleanup.
-    let permissions = support::os::SearchOnlyDirectory::new(&ancestor);
+    let _permissions = support::os::SearchOnlyDirectory::new(&ancestor);
     let state = parent.join("state");
     fixture._root.track(&state, &fixture.repo);
-    fixture
-        ._root
-        .track(&parent.join("blocked-state"), &fixture.repo);
     let output = Command::new(support::os::cli())
         .arg("--repo")
         .arg(&fixture.repo)
@@ -1209,27 +1210,16 @@ fn verify_accepts_state_below_search_only_ancestors_but_still_probes_fixed_marke
         .args(["verify", "--wait", "--all", "--json"])
         .record_output()
         .unwrap();
-    permissions.restore();
-    assert!(output.status.success(), "{output:?}");
-    // Release the valid state's worker before installing a deliberately invalid ancestor.
-    fixture._root.release(&state, &fixture.repo).unwrap();
-    fs::write(
-        support::declaration::source_path(ancestor.join("artifactize.json")),
-        "legacy marker",
-    )
-    .unwrap();
-    permissions.restrict();
-    let output = Command::new(support::os::cli())
-        .arg("--repo")
-        .arg(&fixture.repo)
-        .arg("--state-dir")
-        .arg(parent.join("blocked-state"))
-        .args(["verify", "--wait", "--all", "--json"])
-        .record_output()
-        .unwrap();
-    permissions.restore();
-    assert!(!output.status.success());
-    assert!(!parent.join("blocked-state").exists());
+    assert!(!output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    assert!(
+        report["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Cannot inspect workspace markers")),
+        "{report}"
+    );
+    assert!(!state.exists());
 }
 
 #[tokio::test]

@@ -96,7 +96,7 @@ impl Resolver {
             .cloned()
     }
 
-    pub(super) fn secrets(&self) -> artifactize_core::auth::ManagedSecrets {
+    pub(super) fn secrets(&self) -> Result<artifactize_core::auth::ManagedSecrets, String> {
         let state = self
             .launch
             .repo
@@ -107,7 +107,10 @@ impl Resolver {
         artifactize_core::auth::managed_secrets(state, repo)
     }
 
-    pub(super) fn project_secrets(&self, repo: &Path) -> artifactize_core::auth::ManagedSecrets {
+    pub(super) fn project_secrets(
+        &self,
+        repo: &Path,
+    ) -> Result<artifactize_core::auth::ManagedSecrets, String> {
         artifactize_core::auth::managed_secrets(self.launch.state.as_deref(), Some(repo))
     }
 

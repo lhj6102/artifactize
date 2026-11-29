@@ -168,8 +168,11 @@ fn migrate_credential(old: &Path, new: &Path, name: &str, lock: &str) -> Result<
 pub use artifactize_provider::secret::Inventory as ManagedSecrets;
 
 /// Managed credentials for boundary scrubbing; their values never leave the inventory.
-pub fn managed_secrets(state: Option<&Path>, repo: Option<&Path>) -> ManagedSecrets {
-    let providers = credential_location(state, repo, Tokens::Providers).ok();
-    let codex = credential_location(state, repo, Tokens::Codex).ok();
-    ManagedSecrets::read(providers.as_ref(), codex.as_ref())
+pub fn managed_secrets(
+    state: Option<&Path>,
+    repo: Option<&Path>,
+) -> Result<ManagedSecrets, String> {
+    let providers = credential_location(state, repo, Tokens::Providers)?;
+    let codex = credential_location(state, repo, Tokens::Codex)?;
+    ManagedSecrets::try_read(Some(&providers), Some(&codex))
 }

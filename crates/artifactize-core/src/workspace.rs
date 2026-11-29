@@ -15,41 +15,18 @@ pub(crate) const ARTIFACT_MARKERS: [&str; 4] = [
 
 pub(crate) const ARTIFACT_SUFFIX: &str = ".artf";
 
-fn has_marker(path: &Path) -> io::Result<bool> {
-    match crate::platform::marker_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 pub(crate) fn has_artifact_marker(path: &Path) -> io::Result<bool> {
-    for marker in ARTIFACT_MARKERS {
-        if crate::platform::paths::has_exact_entry(path, marker)? && has_marker(&path.join(marker))?
-        {
-            return Ok(true);
-        }
-    }
-
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries {
-            if entry?
-                .file_name()
-                .as_encoded_bytes()
-                .ends_with(ARTIFACT_SUFFIX.as_bytes())
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    crate::platform::paths::has_marked_entry(path, &ARTIFACT_MARKERS, ARTIFACT_SUFFIX).map_err(
+        |error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Cannot inspect workspace markers in {}: {error}",
+                    crate::platform::path_text(path)
+                ),
+            )
+        },
+    )
 }
 
 pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {

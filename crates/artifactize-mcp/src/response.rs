@@ -12,6 +12,11 @@ const RESPONSE_BYTES: usize = 63 * 1024;
 /// Operational errors are readable diagnostics, not unbounded owner output.
 pub(super) const ERROR_CHARS: usize = 2048;
 
+pub(super) fn credential_inventory_error(_: String) -> ErrorData {
+    // The underlying error could name a path we cannot check for credentials.
+    ErrorData::internal_error(Error::CredentialInventory.to_string(), None)
+}
+
 pub(super) fn encode<T: serde::Serialize>(
     operation: Result<T, Error>,
     secrets: &ManagedSecrets,

@@ -1,6 +1,10 @@
 //! A stdio connection owns Task handles, never the Runs they refer to.
 use crate::response::{self, encode};
-use artifactize_core::{auth, runs, types::RunId};
+use artifactize_core::{
+    auth::{self, ManagedSecrets},
+    runs,
+    types::RunId,
+};
 use rmcp::{ErrorData, model::*};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -35,7 +39,12 @@ enum TaskState {
 }
 
 impl Tasks {
-    pub(super) async fn create(&self, context: runs::Context, run: RunId) -> CreateTaskResult {
+    pub(super) async fn create(
+        &self,
+        context: runs::Context,
+        run: RunId,
+        secrets: &ManagedSecrets,
+    ) -> CreateTaskResult {
         let now = timestamp();
         let task = Task::new(
             uuid::Uuid::new_v4().to_string(),
@@ -46,8 +55,7 @@ impl Tasks {
         .with_poll_interval_ms(POLL_INTERVAL_MS);
         let mut run_reference =
             serde_json::json!({RUN_REFERENCE: run, "links": [response::run_link(&run)]});
-        auth::managed_secrets(Some(context.state()), Some(context.repo()))
-            .scrub_json(&mut run_reference);
+        secrets.scrub_json(&mut run_reference);
         let serde_json::Value::Object(meta) = run_reference else {
             unreachable!("Task metadata is an object")
         };
@@ -116,17 +124,20 @@ impl Binding {
         if !matches!(self.state, TaskState::Working) {
             return;
         }
-        let secrets = auth::managed_secrets(Some(self.context.state()), Some(self.context.repo()));
-        let result = match runs::completion(&self.context, &self.run).await {
-            Ok(None) => return,
-            Ok(Some(outcome)) => encode(Ok(outcome), &secrets)
-                .map(|result| response::with_run_link(result, &self.run))
-                .and_then(response::object),
-            Err(error) => Err(ErrorData::internal_error(
-                secrets.diagnostic(&error, response::ERROR_CHARS),
-                None,
-            )),
+        let Some(completion) = runs::completion(&self.context, &self.run).await.transpose() else {
+            return;
         };
+        let result = auth::managed_secrets(Some(self.context.state()), Some(self.context.repo()))
+            .map_err(response::credential_inventory_error)
+            .and_then(|secrets| match completion {
+                Ok(outcome) => encode(Ok(outcome), &secrets)
+                    .map(|result| response::with_run_link(result, &self.run))
+                    .and_then(response::object),
+                Err(error) => Err(ErrorData::internal_error(
+                    secrets.diagnostic(&error, response::ERROR_CHARS),
+                    None,
+                )),
+            });
         let payload = match result {
             Ok(result) => TaskPayload::Completed { result },
             Err(error) => TaskPayload::Failed {

@@ -53,3 +53,17 @@ fn sibling_fallback(place_unusable_sibling: impl FnOnce(&Path, &Path)) {
         Some(candidate)
     );
 }
+
+#[test]
+fn link_check_distinguishes_missing_paths_from_uninspectable_paths() {
+    let root = test_os::tempdir();
+    let file = root.path().join("file");
+    reject_link_ancestors(&file.join("child")).unwrap();
+    std::fs::write(&file, "not a directory").unwrap();
+    assert_eq!(
+        reject_link_ancestors(&file.join("child"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotADirectory,
+    );
+}
