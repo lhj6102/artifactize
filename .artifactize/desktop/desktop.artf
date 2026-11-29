@@ -97,7 +97,11 @@ artf desktop : app = {
 
   // Build the frontend input and check every Rust target of the desktop crate with the
   // Verify library, Chat client and their dependencies, with warnings treated as errors.
-  eval clippy : runtime(command = "node", args = ["harness/harness.mts", "clippy"], timeout_ms = 1800000) = {
+  eval clippy : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "node", "harness/harness.mts", "clippy"],
+    timeout_ms = 1800000,
+  ) = {
     title = "Clippy passes for every Rust target"
     deps = [
       desktop-ui, desktop-backend, base-foundation, base-provider, engine-harness, engine-core,
@@ -126,8 +130,13 @@ artf desktop : app = {
 
   // Run eslint over the TypeScript automation harness directly owned by desktop, then type-
   // check it.
-  eval lint : runtime(command = "pnpm", args = ["lint"], timeout_ms = 600000) = {
+  eval lint : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "pnpm", "run", "lint"],
+    timeout_ms = 600000,
+  ) = {
     title = "The desktop-owned TypeScript automation harness lint passes"
+    deps = [desktop-ui-lint-config, desktop-test-review-context]
   }
 
   eval release-excludes-test-build : standard = {
@@ -155,7 +164,11 @@ artf desktop : app = {
 
   // Run the Point test and build the test app, Verify CLI (including its MCP server) and
   // Chat daemon into build output this run owns. Drive them with the WebdriverIO suite.
-  eval suite-passes : runtime(command = "pnpm", args = ["-C", "ui", "e2e"], timeout_ms = 1800000) = {
+  eval suite-passes : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "pnpm", "-C", "ui", "run", "e2e"],
+    timeout_ms = 1800000,
+  ) = {
     title = "The end-to-end suite passes on a headless display"
     mutex = ["use-computer"]
     deps = [
@@ -167,7 +180,11 @@ artf desktop : app = {
 
   // Build the frontend input and run the desktop crate's Rust tests against the linked
   // Verify library and Chat client, without either stack's standalone binaries.
-  eval tests : runtime(command = "node", args = ["harness/harness.mts", "test"], timeout_ms = 1800000) = {
+  eval tests : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "node", "harness/harness.mts", "test"],
+    timeout_ms = 1800000,
+  ) = {
     title = "The Rust crate tests pass"
     deps = [
       desktop-ui, desktop-backend, base-foundation, base-provider, engine-harness, engine-core,

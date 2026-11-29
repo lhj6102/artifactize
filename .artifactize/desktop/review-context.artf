@@ -1,0 +1,38 @@
+// Rust backend parts use one crate's modules and build configuration. The E2E-only
+// entry points import the shared observation helper; Chat embeds the bundled skills.
+artf desktop-backend-review-context : files = {
+  path = "./"
+  select = [
+    "crates/artifactize-desktop/src", "crates/artifactize-desktop/Cargo.toml",
+    "crates/artifactize-desktop/build.rs", "crates/artifactize-desktop/capabilities",
+    "crates/artifactize-desktop/capabilities-e2e", "crates/artifactize-desktop/tauri.conf.json",
+    "crates/artifactize-desktop/tauri.bundle.json", "crates/artifactize-core/tests/support/os/observation.rs",
+    "agent-plugin/skills/hey-arti/SKILL.md", "agent-plugin/skills/focus-then-sweep/SKILL.md",
+  ]
+  basis = true
+}
+
+// Test cases and the harness may read these outside their own selectors: integration
+// helpers, the E2E harness and provider, and the source and inputs they build or install.
+artf desktop-test-review-context : files = {
+  path = "./"
+  select = [
+    "Cargo.toml", "crates/artifactize-desktop/Cargo.toml", "crates/artifactize-desktop/src",
+    "crates/artifactize-desktop/build.rs", "crates/artifactize-desktop/capabilities",
+    "crates/artifactize-desktop/capabilities-e2e", "crates/artifactize-desktop/tauri.conf.json",
+    "crates/artifactize-desktop/tests/support", "crates/artifactize-desktop/vendor",
+    "crates/artifactize-desktop/ui/e2e", "crates/artifactize-desktop/ui/lint/e2e-integrity.ts",
+    "crates/artifactize-desktop/ui/src", "crates/artifactize-desktop/ui/tsconfig.json",
+    "crates/artifactize-tools/Cargo.toml", "crates/artifactize-acp/src/catalog.rs",
+    "examples/plugins/html",
+  ]
+  basis = true
+}
+
+// Imports cross feature parts in both directions. In particular, tests in multiple parts
+// use the same TestHost and each other's fixtures, and components share generated bindings.
+artf desktop-ui-review-context : files = {
+  path = "crates/artifactize-desktop/ui/"
+  select = ["src", "package.json", "tsconfig.json", "vite.config.ts", "svelte.config.js", "e2e/portable.ts"]
+  basis = true
+}

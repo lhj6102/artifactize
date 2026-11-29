@@ -12,8 +12,12 @@ artf desktop-e2e : files = {
   // its part desktop-e2e-integrity (the checker it runs); then run TypeScript eslint over every
   // test and helper of desktop-e2e, which enforces the mechanical parts of E2E-PLATFORM and
   // E2E-REAL-APP of desktop-e2e-rules, then type-check them.
-  eval lint : runtime(command = "pnpm", args = ["lint"], timeout_ms = 600000) = {
+  eval lint : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "pnpm", "run", "lint"],
+    timeout_ms = 600000,
+  ) = {
     title = "The end-to-end TypeScript lint and type check pass"
-    deps = [desktop-e2e-integrity, desktop-e2e-rules]
+    deps = [desktop-e2e-integrity, desktop-e2e-rules, desktop-ui-lint-config]
   }
 }

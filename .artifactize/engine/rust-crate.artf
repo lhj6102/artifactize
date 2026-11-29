@@ -163,6 +163,7 @@ artf! rust-production-part(package, paths, role = strict,
       red_at = "P1"
       instruction = """
         Read the Review invariants of @{artf spec-verify-engine} and @{artf spec-verify-library}.
+        Follow module references into @{artf split-rust-review-source} for context only.
         Review only production code of @{artf self} against each of them that concerns this
         crate: VE-NO-CHAT-KNOWLEDGE (cite concrete knowledge of a Chat session or store, an
         ACP catalog or Workspace Trust), VE-ENGINE-OWNS and VE-HARNESS-OWNS (a capability
@@ -182,7 +183,8 @@ artf! rust-production-part(package, paths, role = strict,
     red_at = "P1"
     instruction = """
       Read @{artf rules-code-style} and review the production Rust code and manifest of
-      @{artf self}. Skip tests/ and every tests.rs and tests/ under src/; TEST- rules and
+      @{artf self}. Follow module references into @{artf split-rust-review-source} for context
+      only. Skip tests/ and every tests.rs and tests/ under src/; TEST- rules and
       M-TAUTOLOGICAL-TESTS are checked on the test Artifact. Formatting and compiler lints
       are checked by runtime evals. Each issue names the checklist item and the code that
       violates it; a preference the checklist does not require is not an issue.
@@ -195,7 +197,8 @@ artf! rust-production-part(package, paths, role = strict,
     instruction = """
       Read @{artf rules-platform} and review the production Rust code and manifest of
       @{artf self} against the P- rules. Skip tests/ and every tests.rs and tests/ under
-      src/; the test Artifact has its own platform review. Each issue names the rule and
+      src/; the test Artifact has its own platform review. Follow module references into
+      @{artf split-rust-review-source} for context only. Each issue names the rule and
       the code that violates it.
     """
   }
@@ -242,9 +245,11 @@ artf! rust-private-test-part(package, paths, role = strict) : files = {
     instruction = """
       Read the TEST- rules and M-TAUTOLOGICAL-TESTS in @{artf rules-code-style}, and the
       test provisions of @{artf rules-platform}. Review only the tests in @{artf self}:
-      tests/ at the root and every tests.rs and tests/ under src/. Each issue names the rule
-      and the test that violates it. Do not impose a scenario or assertion the rules do not
-      require.
+      tests/ at the root and every tests.rs and tests/ under src/. Follow references to
+      shared helpers, fixtures, manifests, or production modules into @{artf verify-test-review-context}
+      for context only. A helper outside the target's selection is not an undeclared input
+      if the test declares it and the context supplies it. Each issue names the rule and the
+      test that violates it. Do not impose a scenario or assertion the rules do not require.
     """
   }
 }

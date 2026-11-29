@@ -15,7 +15,11 @@ artf desktop-ui : files = {
   // Run eslint with the UI's configuration, which checks the mechanical items of rules-
   // frontend-style, over the source and build configuration of desktop-ui, then svelte-check
   // over the same files. The generated bindings and the end-to-end tests are excluded.
-  eval lint : runtime(command = "pnpm", args = ["lint"], timeout_ms = 600000) = {
+  eval lint : runtime(
+    command = "node",
+    args = ["@{path desktop-ui-runtime-inputs/harness/with-ui-deps.mts}", "pnpm", "run", "lint"],
+    timeout_ms = 600000,
+  ) = {
     title = "The mechanical frontend rules and the type check pass"
     deps = [rules-frontend-style]
   }
