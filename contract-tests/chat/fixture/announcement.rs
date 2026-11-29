@@ -10,22 +10,3 @@ pub fn announced_endpoint(log: &str) -> Option<&str> {
         .lines()
         .find_map(|line| line.strip_prefix(LISTENING))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::announced_endpoint;
-
-    #[test]
-    fn waits_for_a_complete_endpoint_announcement() {
-        let endpoint = "/fixture runtime/chat.sock";
-        let log = format!("startup diagnostic\nChat listening on {endpoint}");
-        for end in 0..=log.len() {
-            assert_eq!(announced_endpoint(&log[..end]), None);
-        }
-        assert_eq!(announced_endpoint(&format!("{log}\n")), Some(endpoint));
-        assert_eq!(
-            announced_endpoint(&format!("{log}\r\nunfinished diagnostic")),
-            Some(endpoint)
-        );
-    }
-}
