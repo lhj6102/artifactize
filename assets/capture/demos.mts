@@ -531,7 +531,7 @@ function files(directory: string, match: (name: string) => boolean): string[] {
  * live migrated by the built CLI `cli`. The checkout's own Git folder stays. */
 function checkout(ref: string, tree: string, state: string, cli: string, env: NodeJS.ProcessEnv): void {
   for (const entry of readdirSync(tree)) if (entry !== ".git") rmSync(join(tree, entry), { recursive: true, force: true });
-  run("sh", ["-c", `git -C "$1" archive "$2" | tar -x -C "$3" --exclude=examples`, "sh", repository, ref, tree]);
+  run("sh", ["-c", `git -C "$1" archive "$2" | tar -x -f - -C "$3" --exclude=examples`, "sh", repository, ref, tree]);
   // 0.7–0.8 named the ignore file differently; the folders it lists are not part of the graph.
   const oldIgnore = join(tree, ".artifactizeignore");
   if (existsSync(oldIgnore)) renameSync(oldIgnore, join(tree, ".artfignore"));
