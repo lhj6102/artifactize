@@ -1,6 +1,5 @@
 // The workspace's specs under project-specs/ (#510). Each spec file states what a consumer
-// outside its domain can rely on and what the domain may depend on, and the owner approves it
-// (project-specs/eval-graph.md EG-SPEC-SIGNOFF).
+// outside its domain can rely on and what the domain may depend on, and the owner approves it.
 
 // A spec file project-specs/FILE.
 artf! spec(file, extra_evals = {}) : markdown = {
@@ -18,7 +17,6 @@ artf! spec(file, extra_evals = {}) : markdown = {
   ...extra_evals
 }
 
-artf spec-eval-graph = spec!(file = "eval-graph.md")
 
 artf spec-foundation = spec!(file = "foundation-provider/foundation.md")
 
@@ -40,8 +38,8 @@ artf spec-chat-client = spec!(file = "chat-daemon/client.md")
 
 artf spec-desktop-shell = spec!(file = "desktop-shell.md")
 
-// A domain with more than one consumer seam keeps its spec as a folder with one file per seam
-// (EG-SEAM-FILES); each folder is the whole of its seam files.
+// A domain with more than one consumer seam keeps its spec as a folder with one file per seam;
+// each folder is the whole of its seam files.
 artf spec-base = {
   path = "project-specs/foundation-provider/"
   parts = [spec-foundation, spec-provider]

@@ -2,8 +2,7 @@
 
 One app for Chat, Verify and Review. It is the only place the two stacks meet, and it joins
 them at the surface only. Its journeys and design stay in the app's own owner-approved
-documents; this spec states how the app is joined to the stacks. Shape of its evals:
-[eval-graph.md](eval-graph.md).
+documents; this spec states how the app is joined to the stacks.
 
 ## Boundary
 

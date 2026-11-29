@@ -1,8 +1,7 @@
 # Spec: ACP adapter
 
 The one layer that speaks the Agent Client Protocol to coding-agent CLIs, and the gate that
-decides whether such a CLI may run in a workspace. Shape of its evals:
-[eval-graph.md](eval-graph.md).
+decides whether such a CLI may run in a workspace.
 
 Packages: `acp` is `artifactize-acp`.
 

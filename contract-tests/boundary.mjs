@@ -156,15 +156,15 @@ const exposed = new Set();
 for (const [name, { dependencies }] of crates) {
   const policy = boundaries.get(name);
   const contract = contractLinks.get(name);
-  if (!policy && !contract) violations.push(`EG-BOUNDARY: ${name} has no declared domain`);
-  const [clause, allowed] = policy ?? ["EG-BOUNDARY", []];
+  if (!policy && !contract) violations.push(`BOUNDARY: ${name} has no declared domain`);
+  const [clause, allowed] = policy ?? ["BOUNDARY", []];
   for (const dep of dependencies) {
     // `name` is Cargo's package name even when a manifest renamed the dependency.
     if (!crates.has(dep.name)) continue;
     const seam = domainOf.get(name) === domainOf.get(dep.name) || linkSeams.has(dep.name);
     if (contract ? dep.kind === "dev" && contract.includes(dep.name) : allowed.includes(dep.name) && seam) continue;
     const kind = [dep.kind ?? "normal", dep.target].filter(Boolean).join(", ");
-    violations.push(`${contract ? "EG-CONTRACT-TESTS" : clause}: ${name} -> ${dep.name} (${kind})`);
+    violations.push(`${contract ? "CONTRACT-TESTS" : clause}: ${name} -> ${dep.name} (${kind})`);
   }
 
   if (!linkSeams.has(name)) continue;

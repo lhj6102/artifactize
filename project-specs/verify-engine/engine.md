@@ -2,7 +2,7 @@
 
 Artifactize's core: declarations, the Artifact graph, Runs, reviews and their state. This file
 states the stack's boundaries. Its consumer seams are [mcp.md](mcp.md), [library.md](library.md)
-and [cli.md](cli.md). Shape of its evals: [../eval-graph.md](../eval-graph.md).
+and [cli.md](cli.md).
 
 Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `artifactize-core` together with `artifactize-tools`; `artifactize-cli` is `artifactize`; `artifactize-mcp` is `artifactize-mcp`.
 

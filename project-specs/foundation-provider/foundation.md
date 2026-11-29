@@ -1,7 +1,7 @@
 # Spec: Foundation
 
 The base both stacks build on. Everything depends on it, so it holds only what both stacks
-need. Shape of its evals: [eval-graph.md](../eval-graph.md).
+need.
 
 Packages: `foundation` is `artifactize-foundation`; `provider` is `artifactize-provider`.
 

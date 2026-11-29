@@ -1,5 +1,5 @@
 // A crate implementation and its private tests are sibling Artifacts, not parts. The
-// implementation fingerprint ignores only the project's test paths (EG-IMPL-FINGERPRINT).
+// implementation fingerprint ignores only the project's test paths.
 // The default invariant is Verify's. The Base, ACP and Chat bindings supply their own.
 artf! rust-crate(
   package,

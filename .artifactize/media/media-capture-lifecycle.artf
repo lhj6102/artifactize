@@ -6,7 +6,7 @@ artf media-capture-lifecycle : files = {
 }
 
 // Media observes the Desktop it records, without gating captures on the Desktop's
-// wiring reviews of either stack (EG-CHAT-APART). Keep the same source inputs.
+// wiring reviews of either stack. Keep the same source inputs.
 artf media-desktop-capture-source : files = {
   basis = true
   path = "crates/artifactize-desktop/"
