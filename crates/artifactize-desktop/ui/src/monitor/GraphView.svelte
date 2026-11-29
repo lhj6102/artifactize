@@ -7,8 +7,9 @@
   // over the canvas and takes no part in it. From then on only the person moves the camera, by
   // panning, zooming, Fit View, the Navigator (shown while part of the graph is out of view) or
   // opening what its find field (Ctrl+F) found: that brings the Artifact to the middle of the
-  // graph left of the Detail. Edges are neutral, but for those that leave a RED, ERROR or
-  // blocked Artifact, drawn in its colour.
+  // graph left of the Detail, and keeps it there as the Detail settles to its width, until the
+  // camera moves or another Detail opens. Edges are neutral, but for those that leave a RED,
+  // ERROR or blocked Artifact, drawn in its colour.
   //
   // A graph of more Artifacts than the window keeps as elements (a Run of tens of thousands)
   // draws its edges on a canvas below them, and keeps as elements only the Artifacts in view
@@ -27,7 +28,7 @@
   // does.
   import { GraphViewState, setGraphViewState } from "./graph-view-state.svelte";
   import { tick } from "svelte";
-  import { SvelteFlow, useSvelteFlow, useViewport, type Edge, type Node } from "@xyflow/svelte";
+  import { SvelteFlow, useSvelteFlow, useViewport, type Edge, type Node, type Viewport } from "@xyflow/svelte";
   import type { Attachment } from "svelte/attachments";
   import { PRECEDENCE, type Found, type Light, type Shape, type Source } from "../ipc/client";
   import type { GraphWorkspace } from "./graph-workspace.svelte";
@@ -226,7 +227,10 @@
       v.covered = 0;
       return;
     }
-    const sized = new ResizeObserver(() => (v.covered = pane.getBoundingClientRect().width));
+    const sized = new ResizeObserver(() => {
+      v.covered = pane.getBoundingClientRect().width;
+      keepAim();
+    });
     sized.observe(pane);
     return () => sized.disconnect();
   };
@@ -385,13 +389,39 @@
     m.finding = false;
     await tick();
     const first = keys.get(found.node)?.[0];
-    const [at, canvas] = [first === undefined ? undefined : rects.get(first), v.canvas];
-    if (at && canvas) {
-      const point = { x: at.x + at.width / 2, y: at.y + at.height / 2 };
-      const cover = m.panes.detail?.getBoundingClientRect() ?? null;
-      void flow.setViewport(centred(point, canvas.getBoundingClientRect(), cover, flow.getViewport().zoom, READABLE, MAX_ZOOM, insets), { duration: 0 });
-    }
+    const at = first === undefined ? undefined : rects.get(first);
+    if (at) aimAt(found.node, { x: at.x + at.width / 2, y: at.y + at.height / 2 });
     m.panes.detail?.focus();
+  }
+
+  /** The found Artifact kept in the middle of the graph left of the Detail: its point on the
+   * graph and the camera that put it there. A Detail that opens narrower and then takes its
+   * width moves the middle; the point follows it while the camera stays where it was put and
+   * that Artifact's Detail stays open. */
+  let aim: { node: string; point: Point; viewport: Viewport } | null = null;
+
+  /** Bring `point` of the Artifact `node` to the middle of the graph left of the Detail as it
+   * is docked now, and keep it there as the Detail changes width. */
+  function aimAt(node: string, point: Point) {
+    const canvas = v.canvas;
+    if (!canvas) {
+      aim = null;
+      return;
+    }
+    const cover = m.panes.detail?.getBoundingClientRect() ?? null;
+    const viewport = centred(point, canvas.getBoundingClientRect(), cover, flow.getViewport().zoom, READABLE, MAX_ZOOM, insets);
+    aim = { node, point, viewport };
+    void flow.setViewport(viewport, { duration: 0 });
+  }
+
+  /** The Detail changed width: the found Artifact follows the middle, unless the camera moved
+   * since or another Detail is open, which ends the aim. */
+  function keepAim() {
+    if (!aim) return;
+    const now = flow.getViewport();
+    const kept = Math.abs(now.x - aim.viewport.x) < 0.5 && Math.abs(now.y - aim.viewport.y) < 0.5 && Math.abs(now.zoom - aim.viewport.zoom) < 1e-6;
+    if (kept && opened === aim.node) aimAt(aim.node, aim.point);
+    else aim = null;
   }
 
   /** Minimize the whole drawn as `key`, or expand it, keeping its top left corner where it is
