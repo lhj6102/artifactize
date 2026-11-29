@@ -57,7 +57,8 @@ pub async fn serve(state: PathBuf) -> Result<(), String> {
     let inventory = crate::inventory(&state);
     let result = async {
         let stop = ipc::terminal::shutdown_listener().map_err(string)?;
-        let (daemon, listener) = Daemon::open(&state).await?;
+        let profile = ipc::default_profile();
+        let (daemon, listener) = Daemon::open(&state, profile.as_deref()).await?;
         let endpoint = ipc::path_text(listener.address());
         eprintln!(
             "Chat listening on {}",
@@ -90,8 +91,11 @@ pub async fn relay() -> Result<(), String> {
 }
 
 impl Daemon {
-    async fn open(state: &Path) -> Result<(Arc<Self>, ipc::Listener), String> {
-        let owner = Chat::take_owner(state)?;
+    async fn open(
+        state: &Path,
+        profile: Option<&Path>,
+    ) -> Result<(Arc<Self>, ipc::Listener), String> {
+        let owner = Chat::take_owner(state, profile)?;
         crate::children::recover(&owner).map_err(string)?;
         let chat = Chat::at(owner.clone());
         chat.reconcile_interrupted().await?;

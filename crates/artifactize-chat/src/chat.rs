@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use artifactize_chat_client::platform::{Caller, Owner as StateOwner, default_profile};
+use artifactize_chat_client::platform::{Caller, Owner as StateOwner};
 use artifactize_provider::auth::providers;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -659,14 +659,14 @@ impl Chat {
         &self.state
     }
 
-    pub(crate) fn take_owner(state: &Path) -> Result<StateOwner, String> {
+    pub(crate) fn take_owner(state: &Path, profile: Option<&Path>) -> Result<StateOwner, String> {
         let state = crate::platform::paths::resolve_target(state).map_err(|e| e.to_string())?;
         for ancestor in state.ancestors() {
             if crate::platform::entry_exists(&ancestor.join(".git")).map_err(|e| e.to_string())? {
                 return Err("Chat state cannot be placed inside a repository.".into());
             }
         }
-        StateOwner::take(&state, default_profile().as_deref()).map_err(|e| e.to_string())
+        StateOwner::take(&state, profile).map_err(|e| e.to_string())
     }
 
     pub(crate) fn owner(&self) -> &StateOwner {
