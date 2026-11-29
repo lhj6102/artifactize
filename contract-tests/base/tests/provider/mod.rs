@@ -62,6 +62,7 @@ fn isolated_case() {
         "provider::driver::prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call" => driver::prv_scrub_remembers_a_credential_created_and_replaced_inside_a_tool_call(),
         "provider::driver::prv_scrub_short_key_authenticates_without_hiding_ordinary_text" => driver::prv_scrub_short_key_authenticates_without_hiding_ordinary_text(),
         "provider::driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values" => driver::prv_scrub_inventory_and_stream_remove_multiple_managed_values(),
+        "provider::driver::prv_scrub_cross_process_rotation_cannot_complete_a_key_in_delivery" => driver::prv_scrub_cross_process_rotation_cannot_complete_a_key_in_delivery(),
         "provider::driver::prv_scrub_interleaved_text_and_summaries_do_not_disclose_a_key" => driver::prv_scrub_interleaved_text_and_summaries_do_not_disclose_a_key(),
         "provider::driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool" => driver::prv_tools_injected_driver_respects_a_callers_denial_of_an_offered_tool(),
         "provider::driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin" => driver::prv_credential_use_direct_turn_cannot_send_a_key_to_a_redirect_origin(),

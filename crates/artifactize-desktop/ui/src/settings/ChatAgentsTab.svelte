@@ -81,7 +81,7 @@
   <div class="setup">
     {#if s.chatAgentChoice.kind === "agent" && selectedAgent}
       {#if selectedAgent.id === "antigravity"}
-        <AntigravityAccount />
+        <AntigravityAccount isolation={selectedAgent.nativeSandboxNote} />
       {:else}
         <section aria-labelledby="agent-title">
           <div class="head-row">
@@ -124,6 +124,47 @@
 
       <section aria-labelledby="probe-title">
         <h2 id="probe-title">Status &amp; capabilities</h2>
+        {#if selectedProbe?.kind === "loading"}
+          <p class="muted">Probing in an empty temporary directory…</p>
+        {:else if selectedProbe?.kind === "ready"}
+          {@const probe = selectedProbe}
+          <dl class="facts" aria-label="{selectedAgent.name} status">
+            <dt>Status</dt>
+            <dd class="ready">Ready</dd>
+            <dt>Executable</dt>
+            <dd class="mono">{probe.executable}</dd>
+            {#if probe.version}
+              <dt>Version</dt>
+              <dd class="mono">{probe.version}</dd>
+            {/if}
+            <!-- configOptions as the agent advertises them; a model option's choices are the
+                 Models below, so it names only the current one. -->
+            {#each probe.configOptions as opt (opt.id)}
+              <dt>{opt.name}</dt>
+              {#if opt.category === "model" && probe.models.length > 0}
+                <dd>{opt.choices.find((choice) => choice.value === opt.currentValue)?.name ?? opt.currentValue}</dd>
+              {:else}
+                <dd>
+                  <ul class="options" aria-label="{opt.name} choices">
+                    {#each opt.choices as choice (choice.value)}
+                      <li aria-current={choice.value === opt.currentValue ? "true" : undefined}>{choice.name}</li>
+                    {:else}
+                      <li aria-current="true">{opt.currentValue}</li>
+                    {/each}
+                  </ul>
+                </dd>
+              {/if}
+            {/each}
+          </dl>
+        {:else if selectedProbe?.kind === "missing"}
+          <p class="muted">{selectedProbe.reason}</p>
+        {:else if selectedProbe?.kind === "notSetUp"}
+          <p class="muted">{selectedProbe.reason}</p>
+        {:else if selectedProbe?.kind === "tooOld"}
+          <p class="error" role="alert">{selectedProbe.reason}</p>
+        {:else if selectedProbe?.kind === "failed"}
+          <p class="error" role="alert">{selectedProbe.error}</p>
+        {/if}
         <div class="row">
           <button
             class="button"
@@ -134,49 +175,19 @@
             {selectedProbe?.kind === "loading" ? "Probing…" : "Probe agent"}
           </button>
         </div>
-        {#if selectedProbe?.kind === "loading"}
-          <p class="muted">Probing in an empty temporary directory…</p>
-        {:else if selectedProbe?.kind === "ready"}
-          <dl class="facts">
-            <dt>Status</dt>
-            <dd class="ready">Ready</dd>
-            <dt>Executable</dt>
-            <dd class="mono">{selectedProbe.executable}</dd>
-            {#if selectedProbe.version}
-              <dt>Version</dt>
-              <dd class="mono">{selectedProbe.version}</dd>
-            {/if}
-          </dl>
-          {#if selectedProbe.configOptions.length > 0}
-            <ul class="configs" aria-label="Agent configuration options">
-              {#each selectedProbe.configOptions as opt (opt.id)}
-                <li class="config-group">
-                  <div class="config-head">
-                    <span class="config-name">{opt.name}</span>
-                    <span class="mono">{opt.currentValue}</span>
-                    <span class="muted">({opt.choices.length} choices)</span>
-                  </div>
-                  {#if opt.choices.length > 0}
-                    <ul class="choices" aria-label={opt.category === "model" || opt.id === "model" ? "Models" : `${opt.name} choices`}>
-                      {#each opt.choices as choice (choice.value)}
-                        <li>{choice.name} <code>{choice.value}</code></li>
-                      {/each}
-                    </ul>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        {:else if selectedProbe?.kind === "missing"}
-          <p class="muted">{selectedProbe.reason}</p>
-        {:else if selectedProbe?.kind === "notSetUp"}
-          <p class="muted">{selectedProbe.reason}</p>
-        {:else if selectedProbe?.kind === "tooOld"}
-          <p class="error" role="alert">{selectedProbe.reason}</p>
-        {:else if selectedProbe?.kind === "failed"}
-          <p class="error" role="alert">{selectedProbe.error}</p>
-        {/if}
       </section>
+
+      {#if selectedProbe?.kind === "ready" && selectedProbe.models.length > 0}
+        <!-- The live models the agent offers, as Providers lists a provider's (D-SET-9). -->
+        <section aria-labelledby="agent-models-title">
+          <h2 id="agent-models-title">Models</h2>
+          <ul class="models" aria-label="Models">
+            {#each selectedProbe.models as model (model.slug)}
+              <li>{model.displayName}<code>{model.slug}</code>{#if model.efforts.length > 0}<span class="efforts">{model.efforts.join(" · ")}</span>{/if}</li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
 
       <section aria-labelledby="trust-title">
         <h2 id="trust-title">Trusted workspaces</h2>
@@ -397,107 +408,123 @@
 </Dialog.Root>
 
 <style>
+  /* The same two columns as Providers (D-SET-3): the list at the left, the chosen setup in
+     sections at the right, spaced on the 4 / 8 / 12 / 16 scale (D-SYS-4). */
   .agents {
     display: grid;
-    grid-template-columns: 180px minmax(0, 1fr);
-    gap: 20px;
+    grid-template-columns: minmax(140px, 180px) minmax(0, 1fr);
+    gap: 16px;
     min-height: 0;
-  }
-  nav {
-    border-right: 1px solid var(--line-group);
-    padding-right: 12px;
   }
   nav ul {
     list-style: none;
     margin: 0;
     padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .choice {
     display: flex;
     align-items: center;
     gap: 6px;
     width: 100%;
-    height: var(--row);
-    padding: 0 8px;
+    text-align: left;
+    font: inherit;
+    color: var(--ink-2);
+    background: none;
     border: 0;
     border-radius: var(--radius-control);
-    background: none;
-    color: var(--ink-2);
-    font: inherit;
-    text-align: left;
+    min-height: var(--row);
+    padding: 2px 8px;
     cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
-  .choice:hover { background: var(--surface-group); color: var(--ink); }
-  .choice[aria-current="true"] { background: var(--selection); color: var(--ink); }
-  .setup { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
-  section { display: flex; flex-direction: column; gap: 8px; }
-  .head-row { display: flex; align-items: center; gap: 8px; }
-  h2 { margin: 0; font-size: var(--text-body); font-weight: 600; }
+  .choice:not([aria-current="true"]):hover {
+    background: var(--surface-group);
+  }
+  .choice[aria-current="true"] {
+    background: var(--selection);
+    color: var(--ink);
+  }
+  .setup {
+    min-width: 0;
+  }
+  /* A section header row (D-INS-9) that also carries the agent's tier. */
+  .head-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: var(--row);
+    margin: 0 0 4px;
+  }
+  .head-row h2 {
+    margin: 0;
+    font-size: var(--text-small);
+    font-weight: 600;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .tier {
-    padding: 1px 6px;
+    padding: 0 4px;
     border-radius: var(--radius-control);
     background: var(--surface-group);
     color: var(--ink-2);
     font-size: var(--text-small);
   }
-  .facts {
-    display: grid;
-    grid-template-columns: 112px minmax(0, 1fr);
-    gap: 6px 12px;
-    margin: 0;
-    font-size: var(--text-small);
-  }
-  .facts dt { color: var(--ink-2); }
-  .facts dd { margin: 0; overflow-wrap: anywhere; }
   .mono { font-family: var(--mono); }
-  .ready { color: var(--green); font-weight: 500; }
-  .muted { margin: 0; color: var(--ink-2); font-size: var(--text-small); }
-  .error { margin: 0; color: var(--red); font-size: var(--text-small); }
-  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .configs, .trust-list, .registry-list {
+  .ready { color: var(--green); }
+  /* An option's choices on one line: the current one in ink, the others in ink-2 (D-SYS-13). */
+  .options {
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 0 12px;
+    color: var(--ink-2);
   }
-  .config-group { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-small); }
-  .config-head { display: flex; gap: 8px; }
-  .choices {
+  .options li[aria-current="true"] { color: var(--ink); }
+  .efforts {
+    color: var(--ink-2);
+    font-size: var(--text-small);
+  }
+  .trust-list, .registry-list {
     list-style: none;
     margin: 0;
-    padding: 0 0 0 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    padding: 0;
   }
-  .choices li { display: flex; gap: 8px; }
-  .choices code { color: var(--ink-2); font-family: var(--mono); }
-  .config-name { font-weight: 500; }
   .trust-list li, .registry-list li {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 6px 0;
+    padding: 4px 0;
     border-bottom: 1px solid var(--line-group);
-    font-size: var(--text-small);
   }
   .trust-list li:last-child, .registry-list li:last-child { border-bottom: 0; }
   .trust-info, .registry-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .trust-info .muted, .registry-info .muted { margin: 0; font-size: var(--text-small); }
   .fields {
     display: grid;
-    grid-template-columns: 128px minmax(0, 1fr);
+    grid-template-columns: max-content minmax(0, 420px);
     gap: 8px 12px;
     align-items: start;
-    font-size: var(--text-small);
+    margin-top: 8px;
   }
-  .fields label, .fields .label { padding-top: 6px; color: var(--ink-2); }
+  .fields label, .fields .label { padding-top: 4px; color: var(--ink-2); }
+  .fields .row { grid-column: 2; }
   .secret-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .saved-secrets { display: flex; flex-wrap: wrap; gap: 10px; }
-  .consent-opt { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: var(--text-small); }
+  .saved-secrets { display: flex; flex-wrap: wrap; gap: 8px; }
+  /* The consent dialog renders outside Settings, so it carries Settings' facts grid itself. */
+  .dialog-body .facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 16px;
+    margin: 0;
+  }
+  .dialog-body dt { color: var(--ink-2); }
+  .dialog-body dd { margin: 0; overflow-wrap: anywhere; }
+  .dialog-body .error { margin: 8px 0 0; color: var(--red); }
+  .consent-opt { display: flex; align-items: center; gap: 4px; margin-top: 8px; font-size: var(--text-small); }
 </style>

@@ -1063,6 +1063,49 @@ it("asks for Workspace Trust on trustRequired and retries send automatically aft
   expect(calls.filter(({ cmd }) => cmd === "chat_send")).toHaveLength(2);
 });
 
+it("sends the trusted message even when a read during the refused send still says a turn runs", async () => {
+  const { calls, state } = backend();
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  let trusted = false;
+  state.send = async (text) => {
+    if (!trusted) {
+      // The library holds the session while it checks the launcher: a read then says a turn
+      // runs. It lets go before it answers, and no change says so before the person trusts.
+      state.running = true;
+      await emit("session-changed", { session: session.id });
+      await screen.findByRole("button", { name: "Stop (Esc)" });
+      state.running = false;
+      return {
+        kind: "trustRequired",
+        requirement: {
+          agentId: "antigravity",
+          agentName: "Antigravity",
+          scope: { kind: "gitRepo", commonDir: "/work/app/.git" },
+          scopeLabel: "/work/app/.git",
+          fingerprint: { resolvedExecutable: "/usr/bin/agy", executableSha256: "deadbeef1234", argsHash: "abcd" },
+          disclosure: "Trusting this Git repository applies to all worktrees sharing this .git directory.",
+          reason: "Antigravity has not been trusted for this repository yet.",
+          coversAllWorktrees: true,
+        },
+      };
+    }
+    state.running = true;
+    state.turns = [{ user: text, blocks: [], state: { kind: "running" } }];
+    return { kind: "accepted" };
+  };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await fireEvent.input(composer, { target: { value: "Run ACP" } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  const dialog = await screen.findByRole("dialog", { name: "Trust workspace" });
+  trusted = true;
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Trust and continue" }));
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send")).toHaveLength(2));
+  await waitFor(() => expect(composer.value).toBe(""));
+  expect(await screen.findByText("Run ACP")).toBeTruthy();
+});
+
 it("renders rich ACP blocks, discloses persistence for any selected option, and shows the legacy migration banner", async () => {
   const { calls, state } = backend();
   state.running = true;

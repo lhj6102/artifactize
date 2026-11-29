@@ -1,0 +1,184 @@
+// Production and private tests are different layers, so the same module can appear in
+// both lists: production excludes tests, while the private-test digest includes only them.
+// The integrations' helpers/fixtures have one review of their own.
+artf engine-core-declarations = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/config.rs", "src/config", "src/graph.rs", "src/graph",
+    "src/graph_structure.rs", "src/graph_structure",
+  ],
+)
+
+artf engine-core-agent = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/agent.rs", "src/agent", "src/llm.rs", "src/llm",
+  ],
+)
+
+artf engine-core-runs = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/broker.rs", "src/broker", "src/human.rs", "src/limits.rs",
+    "src/limits", "src/process.rs", "src/process", "src/review.rs",
+    "src/review", "src/runs", "src/runtime.rs", "src/runtime",
+    "src/task.rs",
+  ],
+)
+
+artf engine-core-state = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/store.rs", "src/store",
+  ],
+)
+
+artf engine-core-cache = rust-production-part!(
+  package = "artifactize-core", paths = ["src/cache.rs", "src/cache"],
+)
+
+artf engine-core-monitor = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/changes.rs", "src/changes", "src/monitor.rs", "src/monitor",
+  ],
+)
+
+artf engine-core-platform = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/platform.rs", "src/platform", "src/repository.rs", "src/repository",
+    "src/workspace.rs", "src/workspace", "src/secret.rs",
+  ],
+)
+
+artf engine-core-review-tools = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/tools.rs", "src/tools", "src/verify_tools.rs", "src/verify_tools",
+    "src/scope.rs", "src/scope",
+  ],
+)
+
+artf engine-core-team = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/auth.rs", "src/auth", "src/remote.rs", "src/remote",
+    "src/server.rs", "src/server",
+  ],
+)
+
+artf engine-core-surface = rust-production-part!(
+  package = "artifactize-core", paths = [
+    "src/diagnostics.rs", "src/diagnostics", "src/inspect.rs", "src/inspect",
+    "src/json.rs", "src/lib.rs", "src/project.rs", "src/project",
+    "src/query.rs", "src/query", "src/release.rs", "src/release",
+    "src/types.rs", "src/types", "src/viewer.rs", "src/viewer", "AGENTS.md",
+    "CLAUDE.md", "Cargo.toml",
+  ],
+)
+
+artf engine-core-internal-tests-declarations = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/config", "src/graph", "src/graph_structure", "src/tests",
+  ],
+)
+
+artf engine-core-internal-tests-agent = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/agent", "src/llm",
+  ],
+)
+
+artf engine-core-internal-tests-runs = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/broker", "src/limits", "src/process", "src/review",
+    "src/runs",
+  ],
+)
+
+artf engine-core-internal-tests-state = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/cache", "src/store",
+  ],
+)
+
+artf engine-core-internal-tests-monitor = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/changes", "src/monitor",
+  ],
+)
+
+artf engine-core-internal-tests-platform = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/platform", "src/repository", "src/workspace",
+  ],
+)
+
+artf engine-core-internal-tests-review-tools = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/tools", "src/scope", "src/verify_tools",
+  ],
+)
+
+artf engine-core-internal-tests-team = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/auth", "src/remote", "src/server",
+  ],
+)
+
+artf engine-core-internal-tests-surface = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "src/diagnostics", "src/inspect", "src/project", "src/query",
+    "src/release", "src/types",
+  ],
+)
+
+artf engine-core-internal-tests-integration = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "tests/codex_status.rs", "tests/fixtures", "tests/process.rs", "tests/project_options.rs",
+    "tests/run_lifetimes.rs", "tests/runtime.rs", "tests/scope.rs",
+  ],
+)
+
+artf engine-core-internal-tests-fixtures = rust-private-test-part!(
+  package = "artifactize-core", paths = [
+    "tests/support",
+  ],
+)
+
+artf engine-cli-internal-tests-declarations = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "tests/composition.rs", "tests/config_check.rs", "tests/config_language.rs", "tests/definitions.rs",
+    "tests/examples.rs", "tests/file_artifacts.rs", "tests/graph_artifact.rs", "tests/live_artifacts.rs",
+  ],
+)
+
+artf engine-cli-internal-tests-agents = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "tests/agent_retries.rs", "tests/agent_seam.rs", "tests/agent_sessions.rs", "tests/builtin_tools.rs",
+    "tests/codex.rs", "tests/hey_arti.rs", "tests/prompt_cache.rs", "tests/providers.rs",
+    "tests/tool_check.rs", "tests/tool_sessions.rs",
+  ],
+)
+
+artf engine-cli-internal-tests-reuse = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "tests/cache.rs", "tests/content_fingerprint.rs", "tests/fingerprint.rs", "tests/maintenance.rs",
+    "tests/provenance.rs", "tests/receipts.rs", "tests/remote_cache.rs", "tests/remote_client.rs",
+    "tests/remote_record.rs", "tests/reuse_summary.rs", "tests/server.rs", "tests/state_version.rs",
+  ],
+)
+
+artf engine-cli-internal-tests-runs = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "tests/capacity.rs", "tests/dependency.rs", "tests/eval_mutex.rs", "tests/lifecycle.rs",
+    "tests/run_list.rs", "tests/runs.rs", "tests/scheduling.rs", "tests/status_graph.rs",
+    "tests/verify.rs", "tests/verify_modes.rs",
+  ],
+)
+
+artf engine-cli-internal-tests-surface = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "src/cli", "tests/cli.rs", "tests/environment.rs", "tests/human.rs", "tests/human_tools.rs",
+    "tests/program_lookup.rs", "tests/publish_runtime.rs", "tests/request_cli.rs",
+  ],
+)
+
+artf engine-cli-internal-tests-fixtures = rust-private-test-part!(
+  package = "artifactize", paths = [
+    "tests/support",
+  ],
+)

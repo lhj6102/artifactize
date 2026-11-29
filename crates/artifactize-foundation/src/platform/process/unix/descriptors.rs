@@ -168,6 +168,42 @@ impl Inherited {
     }
 }
 
+/// Leave only the Linux reaper's status socket open, without allocating after fork.
+#[cfg(target_os = "linux")]
+pub(super) fn close_except(keep: RawFd) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, RawDir, open};
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+
+    // SAFETY: the reaper owns this fd table and neither range includes the socket.
+    unsafe {
+        let keep = keep as u32;
+        if (keep == 0 || libc::syscall(libc::SYS_close_range, 0_u32, keep - 1, 0_u32) == 0)
+            && libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX, 0_u32) == 0
+        {
+            return Ok(());
+        }
+    }
+    // Older kernels may support pidfds, but not close_range yet.
+    let directory = open(
+        c"/proc/self/fd",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let directory_fd = directory.as_raw_fd();
+    let mut buffer = [MaybeUninit::uninit(); DIRECTORY_BUFFER_BYTES];
+    let mut entries = RawDir::new(directory, &mut buffer);
+    while let Some(entry) = entries.next() {
+        if let Some(fd) = descriptor(entry?.file_name().to_bytes())
+            && fd != directory_fd
+            && fd != keep
+        {
+            // SAFETY: this is a listed open descriptor in the reaper's private fd table.
+            unsafe { libc::close(fd) };
+        }
+    }
+    Ok(())
+}
+
 /// The descriptor a `/proc/self/fd` entry names: its decimal digits.
 #[cfg(not(target_os = "macos"))]
 fn descriptor(name: &[u8]) -> Option<RawFd> {

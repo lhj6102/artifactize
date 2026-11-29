@@ -1,5 +1,4 @@
 artf release-automation : files = {
-  parts = [release-observer]
   path = ".github/"
 
   eval coherent : standard = {

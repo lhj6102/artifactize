@@ -109,14 +109,30 @@ function backend(options: {
           kind: "ready",
           executable: "/fixture/bin/agy",
           version: "1.5.14",
-          models: [{ slug: "gemini-demo", displayName: "Gemini Demo", efforts: [], defaultEffort: null }],
+          models: [
+            { slug: "gemini-demo", displayName: "Gemini Demo", efforts: ["low", "high"], defaultEffort: "high" },
+            { slug: "gemini-lite", displayName: "Gemini Lite", efforts: [], defaultEffort: null },
+          ],
           configOptions: [
             {
               id: "model",
               name: "Model",
               category: "model",
               currentValue: "gemini-demo",
-              choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false }],
+              choices: [
+                { value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false },
+                { value: "gemini-lite", name: "Gemini Lite", description: null, bypassWarning: false },
+              ],
+            },
+            {
+              id: "thinking",
+              name: "Thinking",
+              category: "thought_level",
+              currentValue: "high",
+              choices: [
+                { value: "low", name: "Low", description: null, bypassWarning: false },
+                { value: "high", name: "High", description: null, bypassWarning: false },
+              ],
             },
           ],
         };
@@ -511,6 +527,8 @@ describe("Settings", () => {
     const signIn = within(account).getByRole("button", { name: "Sign in with Antigravity" });
     expect(signIn.hasAttribute("disabled")).toBe(true);
     expect(screen.queryByLabelText("API key")).toBeNull();
+    // Antigravity's own setup still names the preset's native isolation (D-SET-9).
+    expect(within(account).getByText("Isolation").nextElementSibling?.textContent).toBe("Runs natively in the worktree via agy acp.");
 
     const oldError = "Antigravity CLI 1.4.0 is too old; update `agy` to 1.5.1 or newer.";
     const transitions: [AntigravityStatus, string][] = [
@@ -581,9 +599,19 @@ describe("Settings", () => {
     expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
     expect(screen.queryByText("Not signed in.")).toBeNull();
     await fireEvent.click(probe);
+    // The account's live models, each with its ID and efforts, under their own section (D-SET-9).
     const modelsList = await screen.findByRole("list", { name: "Models" });
-    expect(modelsList.textContent).toContain("Gemini Demo");
-    expect(modelsList.textContent).toContain("gemini-demo");
+    expect(within(modelsList).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "Gemini Demogemini-demolow · high",
+      "Gemini Litegemini-lite",
+    ]);
+    // The other configOptions as facts, the current choice marked; the model option names its current model.
+    expect(screen.getByText("Model").nextElementSibling?.textContent).toBe("Gemini Demo");
+    const thinking = screen.getByRole("list", { name: "Thinking choices" });
+    expect(within(thinking).getAllByRole("listitem").map((item) => [item.textContent, item.getAttribute("aria-current")])).toEqual([
+      ["Low", null],
+      ["High", "true"],
+    ]);
     await fireEvent.click(signOut);
     await waitFor(() => expect(fact.textContent?.trim()).toBe("Not signed in"));
     expect(calls.filter(({ cmd }) => cmd === "antigravity_logout")).toHaveLength(1);

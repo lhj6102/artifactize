@@ -1,4 +1,5 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
+mod follow;
 #[cfg(test)]
 #[path = "tests/lifetime.rs"]
 mod lifetime_tests;
@@ -7,12 +8,14 @@ mod reference;
 mod result;
 mod watch;
 mod worker;
+pub use crate::store::{RunSummary, RunView};
 use crate::{
     process,
     project::{VerifyOptions, selection::Selection},
     store::{self, Receipts},
     types::{FailureCode, RequestKey, RunId},
 };
+pub use follow::{Follow, FollowUpdate, RunFinished, reconcile_open, workspaces};
 pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
     wait_observing,
@@ -27,6 +30,16 @@ use std::path::{Path, PathBuf};
 pub use watch::{RunEvent, watch};
 #[doc(hidden)]
 pub use worker::{execute, supervise, supervise_observing_launch};
+
+/// Page saved Runs from one workspace, or all workspaces in this state.
+pub async fn list(
+    state: &Path,
+    repo: Option<&Path>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<RunSummary>, String> {
+    store::read_runs(state, repo, limit, offset).await
+}
 
 /// Per-Run execution modes. Future modes extend this type, not transport signatures.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

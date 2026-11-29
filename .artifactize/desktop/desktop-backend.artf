@@ -1,4 +1,5 @@
 artf desktop-backend : files = {
+  parts = [desktop-backend-entry, desktop-backend-verify, desktop-backend-chat, desktop-backend-shell]
   path = "crates/artifactize-desktop/src/"
 
   // Check the formatting of desktop-backend from its library, app and E2E observer roots, which
@@ -11,21 +12,66 @@ artf desktop-backend : files = {
     title = "The Rust formatting check passes"
   }
 
-  eval follows-platform : standard = {
-    title = "The desktop backend follows the platform checklist"
+  eval implements-verify-journeys : standard = {
+    title = "Verify journeys are wired through the declared library and MCP seams"
     red_at = "P1"
-    instruction = "Read the checklist @{artf rules-platform}. Then review the Rust code of @{artf desktop-backend} (src/) against every P- item. Tool paths are relative to the Artifact, for example src/lib.rs. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
+    instruction = """
+      Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-verify} and @{artf desktop-backend-entry}
+      for navigation, live Runs and Review updates, claims and drafts, graphs and Details. Follow
+      the Verify commands, events and view model through the registered surface.
+      Judge only the commands, types, events, windows and mapping at these seams; check that
+      the backend calls the declared flows instead of reimplementing them or reading private
+      state. Do not judge stack internals or frontend layout, controls or shortcuts. Report
+      concrete contradictions or missing support, with the journey or clause ID and the code
+      causing it.
+    """
   }
 
-  eval follows-style : standard = {
-    title = "The desktop backend follows the code checklist"
+  eval implements-chat-journeys : standard = {
+    title = "Chat turns and Run links are wired through the declared seams"
     red_at = "P1"
-    instruction = "Read the checklist @{artf rules-code-style}. Then review the Rust code of @{artf desktop-backend} (the files here) against every item. Tool paths are relative to the Artifact, for example src/lib.rs. Report only what a rule item states: each issue names the item (or journey) it violates and points to a concrete place where that item's text is not met. An improvement the item's text does not require (a further split, a stronger type, an extra assertion, a scenario on an OS the item does not name) is not an issue."
+    instruction = """
+      Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-chat} and @{artf desktop-backend-entry}
+      for Chat turns and Run links. Trace the default MCP server registered as a standard plugin
+      and how the Chat turn and its Run links map into the app view model.
+      Judge only the commands, types, events, windows and mapping at these seams; check that
+      the backend calls the declared flows instead of reimplementing them or reading private
+      state. Do not judge stack internals or frontend layout, controls or shortcuts. Report
+      concrete contradictions or missing support, with the journey or clause ID and the code
+      causing it.
+    """
   }
 
-  eval implements-journeys : standard = {
-    title = "The desktop backend supports the app's declared journeys"
+  eval implements-shell-journeys : standard = {
+    title = "Launches, windows, Viewer, Point and Settings are wired through the declared seams"
     red_at = "P1"
-    instruction = "Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library}, @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and @{artf chat-contract-tests} for concrete behaviour of those seams. Judge @{artf self} against the journeys its commands, types, events and windows support: launches and navigation, Chat turns and Run links, live Run and review updates, claims and drafts, viewer scope and Point, and Settings. Check that the backend calls the declared flows instead of reimplementing them or reading private state, sets up the default MCP server as a standard plugin, and maps both stacks into its own view model. Judge the desktop wiring, not the stacks or the frontend layout, controls or shortcuts. Report only concrete contradictions or missing support, with the journey or clause ID and the backend code that causes it."
+    instruction = """
+      Read @{artf desktop-ux-features}, @{artf spec-desktop-shell}, @{artf spec-verify-library},
+      @{artf spec-verify-mcp} and @{artf spec-chat-client}. Use @{artf verify-contract-tests} and
+      @{artf chat-contract-tests} for concrete behaviour.
+      Trace @{artf desktop-backend-shell} and @{artf desktop-backend-entry}
+      for launch modes, shell navigation, viewer scope, Point and Settings. Follow the entry,
+      windows and settings commands through to the advertised flow.
+      Judge only the commands, types, events, windows and mapping at these seams; check that
+      the backend calls the declared flows instead of reimplementing them or reading private
+      state. Do not judge stack internals or frontend layout, controls or shortcuts. Report
+      concrete contradictions or missing support, with the journey or clause ID and the code
+      causing it.
+    """
+  }
+
+  // Reject both unassigned files and duplicate checklist owners.
+  eval review-partition : runtime(
+    command = "node",
+    args = ["@{path review-inputs}", "check", "desktop-backend", "desktop-backend", "follows-style", "follows-platform"],
+    timeout_ms = 30000,
+  ) = {
+    title = "Every file in the review layer belongs to exactly one checklist part"
   }
 }

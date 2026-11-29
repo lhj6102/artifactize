@@ -30,6 +30,15 @@ fn a_branch_key_brings_back_the_same_native_path_from_its_wire_text() {
 }
 
 #[test]
+fn an_unknown_run_origin_is_not_attributed_to_an_mcp_client() {
+    let origin = RunOrigin::from(&artifactize_core::runs::Origin::Unknown);
+    assert_eq!(
+        serde_json::to_value(origin).unwrap(),
+        serde_json::json!({"kind": "unknown"})
+    );
+}
+
+#[test]
 fn overlapping_runs_show_the_older_active_run_first_with_elapsed_time() {
     let workspace = PathBuf::from("a-checkout");
     let chip = |id: &str, created_at: &str, status| live::Chip {

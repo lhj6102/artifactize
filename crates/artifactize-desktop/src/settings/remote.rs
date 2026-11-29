@@ -150,7 +150,7 @@ async fn remote_status_of(app: &App) -> Result<RemoteStatus, Failure> {
     let now = artifactize_core::types::Timestamp::now();
     Ok(RemoteStatus::of(
         status,
-        artifactize_core::remote::push_history_at(state, now),
+        artifactize_core::remote::push_history_at(state, now).map_err(Failure::Account)?,
     ))
 }
 

@@ -6,9 +6,33 @@ artf media-capture-lifecycle : files = {
 }
 
 // Media observes the Desktop it records, without gating captures on the Desktop's
-// wiring reviews of either stack. Keep the same source inputs.
-artf media-desktop-capture-source : files = {
+// wiring reviews of either stack. This is only a build fingerprint; the required Agent
+// tool lists source entries without reading their contents.
+tool capture-build = {
+  agent entries = builtin(op = "list", args = ["src"])
+}
+
+artf media-desktop-capture-source : capture-build = {
   basis = true
   path = "crates/artifactize-desktop/"
   select = ["src", "ui"]
+}
+
+// The capture scripts can inspect any selector the desktop UI exposes and the app's
+// launch entry points, without needing the private domain implementation.
+artf media-desktop-capture-seam : files = {
+  basis = true
+  path = "crates/artifactize-desktop/"
+  select = ["src/main.rs", "src/lib.rs", "src/launch.rs", "ui/src"]
+}
+
+// Capture uses a subset of the E2E suite: these are its direct and transitive drivers.
+artf media-capture-drivers : files = {
+  basis = true
+  path = "crates/artifactize-desktop/ui/e2e/"
+  select = [
+    "build.ts", "portable.ts", "platform.ts", "input.ts", "keys.ts",
+    "fixtures/declarations.ts", "fixtures/owned.ts", "fixtures/repo.ts",
+    "views/chat.ts", "views/graph.ts", "views/wait.ts",
+  ]
 }

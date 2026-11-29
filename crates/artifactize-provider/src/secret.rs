@@ -75,13 +75,31 @@ impl Inventory {
         providers: Option<&crate::auth::Location>,
         codex: Option<&crate::auth::Location>,
     ) -> Self {
-        match (
-            crate::auth::providers::secret_values(providers),
-            crate::auth::codex::secret_values(codex),
-        ) {
-            (Ok(providers), Ok(codex)) => Self::new(providers.chain(codex)),
-            _ => Self::withheld(),
+        Self::read_values(providers, codex).unwrap_or_else(|_| Self::withheld())
+    }
+
+    /// Read credentials for a boundary that must report an unavailable inventory.
+    pub fn try_read(
+        providers: Option<&crate::auth::Location>,
+        codex: Option<&crate::auth::Location>,
+    ) -> Result<Self, String> {
+        // A refused location is harmless only when it holds no credential file.
+        if let Some(location) = providers {
+            location.refusal(crate::auth::providers::FILE)?;
         }
+        if let Some(location) = codex {
+            location.refusal(crate::auth::codex::CREDENTIALS)?;
+        }
+        Self::read_values(providers, codex)
+    }
+
+    fn read_values(
+        providers: Option<&crate::auth::Location>,
+        codex: Option<&crate::auth::Location>,
+    ) -> Result<Self, String> {
+        let providers = crate::auth::providers::secret_values(providers)?;
+        let codex = crate::auth::codex::secret_values(codex)?;
+        Ok(Self::new(providers.chain(codex)))
     }
 
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
@@ -176,24 +194,12 @@ impl Inventory {
         clean
     }
 
-    /// Keep only the suffix of previously published, unescaped text that could
-    /// overlap a known secret with the next publication.
-    pub(crate) fn remember_tail(&self, tail: &mut String, text: &str) {
+    /// The suffix of unescaped text that could overlap a currently known secret.
+    /// The caller must still retain the earlier text for future inventory updates.
+    pub(crate) fn overlap_tail<'a>(&self, text: &'a str) -> &'a str {
         let max = self.values.iter().map(String::len).max().unwrap_or(0);
-        let limit = max.saturating_sub(1);
-        let suffix = |text: &str| {
-            let mut start = text.len().saturating_sub(limit);
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            start
-        };
-        let start = suffix(text);
-        if start != 0 {
-            tail.clear();
-        }
-        tail.push_str(&text[start..]);
-        tail.drain(..suffix(tail));
+        let start = text.len().saturating_sub(max.saturating_sub(1));
+        &text[text.ceil_char_boundary(start)..]
     }
 
     /// Scrub text items as one display stream, retaining their order and item count.

@@ -39,6 +39,8 @@ pub mod types;
 pub mod viewer;
 pub mod workspace;
 
+pub use store::state_dir;
+
 /// Links, permissions, processes and the Windows stand-ins for Unix utilities, shared with
 /// the integration tests.
 #[cfg(test)]

@@ -251,7 +251,7 @@ pub(crate) fn copy_portable_tree(source: &File, target: &Path) -> io::Result<()>
 pub(crate) fn restore_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
 
-    super::program::reject_link_ancestors(path).map_err(io::Error::other)?;
+    super::program::reject_link_ancestors(path)?;
     let mut file = super::open_no_follow(
         File::options().write(true).create(true).truncate(false),
         path,
@@ -348,37 +348,29 @@ pub(crate) fn probe_writable(state: &Path) -> io::Result<()> {
         .close()
 }
 
-/// Marker names are case-exact on every host, independent of volume lookup behavior.
-pub(crate) fn has_exact_entry(directory: &Path, name: &str) -> io::Result<bool> {
-    match std::fs::read_dir(directory) {
-        Ok(entries) => {
-            for entry in entries {
-                if entry?.file_name() == name {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            // A search-only ancestor permits probing a fixed name but not listing it.
-            // If the volume aliases that spelling, conservatively treat it as a marker:
-            // this check guards writes, and exact case cannot be observed by enumeration.
-            match std::fs::symlink_metadata(directory.join(name)) {
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            }
-        }
+/// Scan entry names without following them. Marker names are case-exact on every volume.
+pub(crate) fn has_marked_entry(directory: &Path, names: &[&str], suffix: &str) -> io::Result<bool> {
+    let directory = match super::open_directory(directory) {
+        Ok(directory) => directory,
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            Ok(false)
+            return Ok(false);
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
+    };
+    for entry in super::read_dir(&directory)? {
+        let name = entry?.file_name();
+        if names.iter().any(|marker| name == *marker)
+            || name.as_encoded_bytes().ends_with(suffix.as_bytes())
+        {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// Stable namespace spelling even before the leaf exists. Resolve existing aliases first,

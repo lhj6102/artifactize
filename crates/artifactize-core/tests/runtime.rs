@@ -343,7 +343,6 @@ fn output_inside_workspace_is_rejected_before_creation_even_through_symlinks() {
         scratch.workspace(),
         scratch.workspace().join("new/nested"),
         alias.join("new/nested"),
-        scratch.0.path().join("missing/../workspace/new"),
     ] {
         let result = Command::prepare(
             support::os::true_program().into(),
@@ -355,6 +354,31 @@ fn output_inside_workspace_is_rejected_before_creation_even_through_symlinks() {
         assert!(
             matches!(result, Err(Error::OutputInsideWorkspace)),
             "{output:?}: {result:?}"
+        );
+    }
+    assert!(!scratch.workspace().join("new").exists());
+}
+
+#[test]
+fn output_path_with_parent_traversal_never_creates_output_in_the_workspace() {
+    let scratch = Scratch::new();
+    let output = scratch.0.path().join("missing/../workspace/new");
+    let result = Command::prepare(
+        support::os::true_program().into(),
+        vec![],
+        &scratch.workspace(),
+        &output,
+        None,
+    );
+    if support::os::native_parent_components_are_lexical() {
+        assert!(
+            matches!(result, Err(Error::OutputInsideWorkspace)),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            matches!(&result, Err(Error::Environment(error)) if error.kind() == std::io::ErrorKind::NotFound),
+            "{result:?}"
         );
     }
     assert!(!scratch.workspace().join("new").exists());

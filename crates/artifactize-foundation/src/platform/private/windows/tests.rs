@@ -1,4 +1,4 @@
-use super::super::private_tempdir_in;
+use super::super::{create_private_dir_all, private_tempdir_in};
 use super::*;
 
 #[test]
@@ -89,4 +89,19 @@ fn a_lease_under_a_replaceable_parent_cannot_transfer_its_path() {
     let result = lease.keep();
     assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::PermissionDenied));
     assert!(!path.exists());
+}
+
+#[test]
+fn recursive_creation_removes_legacy_and_inherited_windows_grants() {
+    let parent = tempfile::tempdir().unwrap();
+    crate::platform::tests::grant_inheritable_read(parent.path());
+    let legacy = parent.path().join("legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    assert!(has_inherited_aces(&legacy));
+    assert!(!is_private_dir(&legacy).unwrap());
+    create_private_dir_all(&legacy).unwrap();
+    assert!(is_private_dir(&legacy).unwrap());
+    assert!(!has_inherited_aces(&legacy));
+    assert!(!is_private_dir(parent.path()).unwrap());
+    assert!(std::fs::write(legacy.join("new file"), b"owner writable").is_ok());
 }

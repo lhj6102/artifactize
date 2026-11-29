@@ -1,5 +1,9 @@
 //! The desktop hosts a viewer; this library decides what its bridge can read.
 
+mod review;
+
+pub use review::{Address, ReviewScope, review_checkout, review_scope};
+
 use std::{
     fs::File,
     path::{Path, PathBuf},

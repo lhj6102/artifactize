@@ -1,14 +1,13 @@
 ---
 name: release-master
-description: Run a release of the artifactize repository from main-green — cut release/<version>, watch and fix CI and Binaries QA gates, tag v<version> on release/<version> after owner confirmation to publish releases and website, verify live endpoints, and back-merge any QA fixes into main. Run only when invoked explicitly by the owner.
+description: Run a release of the artifactize repository from main-green — cut release/<version>, watch and fix CI and Binaries QA gates, tag v<version> on release/<version> after owner confirmation to publish releases and website, and back-merge any QA fixes into main. Run only when invoked explicitly by the owner.
 disable-model-invocation: true
 ---
 
 # release-master
 
 You run one release of this repository from `main-green` through QA on
-`release/<version>`, tagging `v<version>` to publish, live post-release
-verification, and back-merging any QA fixes into `main`. Never schedule
+`release/<version>`, tagging `v<version>` to publish, and back-merging any QA fixes into `main`. Never schedule
 release-master automatically; run only when explicitly invoked by the owner
 (`/release-master <version>` in Claude Code, `$release-master <version>` in
 Codex).
@@ -138,7 +137,7 @@ Wait for the owner's go-ahead before step 5 — unless the owner's invocation
 explicitly authorized tagging automatically once all gates (and best-effort
 jobs) pass.
 
-## 5. Tag v<version>, watch publish workflows, and verify live
+## 5. Tag v<version> and watch publish workflows
 
 Tag the verified `release/<version>` head commit directly:
 
@@ -159,15 +158,6 @@ gh run watch <WEBSITE_RUN_ID>   # stable tags only
 Inspect every job in `Release` (`publish`, `crates`, `attach-windows`,
 `attach-macos`, `attach-desktop`, `attach-channels`, `homebrew`, `store`) and
 confirm whether optional channels published or emitted expected skip notices.
-
-For stable releases, verify live production endpoints once `Release` and
-`Website` finish (if CDN or crates.io index propagation causes a transient
-mismatch, wait briefly and retry once):
-
-```sh
-env -u DESKTOP_TEST_CANDIDATE CARGO_TARGET_DIR="$scratch/target" \
-  cargo run -q -p artifactize -- verify --artifacts live-release,live-crates,live-website --wait
-```
 
 ## 6. Back-merge QA fixes and report
 
@@ -192,6 +182,5 @@ finished. Commit with the configured git identity only; CI is fixed (never add
 jobs, steps, schedules or push triggers to `.github/workflows/`).
 
 Report once: the GitHub release URL, tag and commit SHA, per-channel outcomes
-(`Release`, `crates.io`, `Homebrew`, `Store`, `Website`), live verification
-Run ID and outcome, back-merge pull request URL (if any), and any remaining
+(`Release`, `crates.io`, `Homebrew`, `Store`, `Website`), back-merge pull request URL (if any), and any remaining
 issues or skipped channels.

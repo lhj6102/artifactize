@@ -1,6 +1,7 @@
-//! Shared non-interactive JSON projections. Interfaces add rendering and paging only.
+//! Shared inspection reads and JSON projections. Interfaces add rendering and paging only.
 pub(crate) mod logs;
 pub mod session;
+pub use crate::store::{Issue, Request, RequestView};
 pub use logs::{DEFAULT_TAIL as DEFAULT_LOG_TAIL_LINES, LogOptions, LogQuery, Stream, logs};
 
 use crate::{config::read_workspace_config, types::RequestId};
@@ -40,9 +41,32 @@ pub async fn request_show(
     now: time::OffsetDateTime,
 ) -> Result<Value, String> {
     Ok(crate::query::request_output(
-        &crate::store::read_request(state, id).await?,
+        &request(state, id).await?,
         now,
     ))
+}
+
+/// The exact saved request with its recorded definition, not the review it may share.
+pub async fn request(state: &Path, id: &RequestId) -> Result<RequestView, String> {
+    crate::store::read_request_id(state, id).await
+}
+
+/// A request's place in its saved Run, including the Run's sibling requests for Detail.
+pub struct RequestContext {
+    pub target: crate::review::Target,
+    pub run: crate::runs::RunView,
+    pub requests: Vec<RequestView>,
+}
+
+pub async fn request_context(state: &Path, id: &RequestId) -> Result<RequestContext, String> {
+    let exact = request(state, id).await?;
+    let target = crate::review::Target::from(exact.request.as_ref());
+    let (run, requests) = crate::store::read_run_requests_by_id(state, &target.run).await?;
+    Ok(RequestContext {
+        target,
+        run,
+        requests,
+    })
 }
 
 pub async fn request_list(
@@ -60,14 +84,11 @@ pub async fn requests(
     state: &Path,
     run: Option<&crate::types::RunId>,
     repo: Option<&Path>,
-) -> Result<Vec<crate::store::RequestView>, String> {
+) -> Result<Vec<RequestView>, String> {
     crate::store::read_requests_for_run(state, run.cloned(), repo).await
 }
 
-pub fn request_list_output(
-    views: &[crate::store::RequestView],
-    now: time::OffsetDateTime,
-) -> Vec<Value> {
+pub fn request_list_output(views: &[RequestView], now: time::OffsetDateTime) -> Vec<Value> {
     views
         .iter()
         .map(|view| crate::query::request_output(view, now))

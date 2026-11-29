@@ -6,10 +6,20 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) fn reject_link_ancestors(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
-        if super::path_kind(ancestor).is_ok_and(|kind| kind == super::FileKind::Symlink) {
-            return Err("Artifact symlinks are not supported.".into());
+pub(crate) fn reject_link_ancestors(path: &Path) -> io::Result<()> {
+    // Drive prefixes and filesystem roots are anchors, not entries to inspect.
+    for ancestor in path
+        .ancestors()
+        .filter(|ancestor| ancestor.file_name().is_some())
+    {
+        match super::path_kind(ancestor) {
+            Ok(super::FileKind::Symlink) => {
+                return Err(io::Error::other("Artifact symlinks are not supported."));
+            }
+            Ok(_) => (),
+            // An extensionless candidate or an output to be restored may not exist yet.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
         }
     }
     Ok(())

@@ -2,22 +2,24 @@
 
 mod detail;
 mod draft;
+mod read;
 mod runs;
 pub mod search;
 
 /// The Tool log every review interface shows; see [`log::Sink`].
-pub use crate::{human::Submission, tools::human::log};
+pub use crate::{human::Submission, store::HumanClaim, tools::human::log};
 pub use detail::{Stage, meta, outcome_text, shared, stage, technical};
 pub use draft::{
     Draft, DraftEdit, EMPTY_ISSUE, ISSUE_CHANGED, Point, Readiness, append_point, edit_draft,
     read_draft, remove_point,
 };
+pub use read::{Review, claim_is_current, read, request, resolve};
 pub use runs::Runs;
 
 use crate::{
     config::{HumanToolKind, ToolName},
     human,
-    store::{self, HumanClaim, Request},
+    store::{self, Request},
     tools::human::{CommandLine, Content, ToolResult},
     types::RequestId,
 };

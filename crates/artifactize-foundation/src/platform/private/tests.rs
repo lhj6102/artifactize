@@ -49,3 +49,26 @@ fn shared_ancestor_without_sticky_protection_is_refused() {
     let lease = private_tempdir_in("protected-", &nested).unwrap();
     assert!(is_private_dir(lease.path()).unwrap());
 }
+
+// Unix can make an owned directory inaccessible even to its owner through mode bits.
+#[cfg(unix)]
+#[test]
+fn recursive_creation_restores_owner_access_but_does_not_follow_a_link() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared parent");
+    crate::platform::tests::shared_directory(&shared);
+    let legacy = shared.join("legacy");
+    fs::create_dir(&legacy).unwrap();
+    const NO_ACCESS: u32 = 0o000;
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(NO_ACCESS)).unwrap();
+    let alias = shared.join("alias");
+    crate::platform::tests::directory_link(&legacy, &alias);
+    assert!(create_private_dir_all(&alias.join(".")).is_err());
+    assert!(!is_private_dir(&legacy).unwrap());
+    create_private_dir_all(&legacy).unwrap();
+    assert!(is_private_dir(&legacy).unwrap());
+    assert!(!is_private_dir(&shared).unwrap());
+    fs::write(legacy.join("new file"), b"owner writable").unwrap();
+}

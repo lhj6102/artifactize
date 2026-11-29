@@ -20,7 +20,7 @@ use crate::{
 
 /// One line holds at most one message, tool result or verdict: artifactize's own tool
 /// results stay below 16 MiB, so a longer line is not Claude Code's.
-const LINE_LIMIT: u64 = 32 * 1024 * 1024;
+const LINE_LIMIT: usize = 32 * 1024 * 1024;
 /// Keep the end of Claude Code's stderr for an error; it rarely writes more.
 const STDERR_LIMIT: usize = 16 * 1024;
 /// Read stderr a page at a time; it is small and only its end is kept.
@@ -32,6 +32,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// its input.
 pub struct Channel<R, W> {
     reader: BufReader<R>,
+    // `next` can lose a select! to a delivery tick after reading part of a line.
+    partial: Vec<u8>,
     writer: Option<W>,
 }
 
@@ -39,6 +41,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
         Self {
             reader: BufReader::new(reader),
+            partial: Vec::new(),
             writer: Some(writer),
         }
     }
@@ -62,22 +65,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
     /// The next line, or `None` once Claude Code's output ended.
     pub async fn next(&mut self) -> Result<Option<Line>, Failure> {
         loop {
-            let mut bytes = Vec::new();
-            let read = (&mut self.reader)
-                .take(LINE_LIMIT + 1)
-                .read_until(b'\n', &mut bytes)
+            let remaining = LINE_LIMIT + 1 - self.partial.len();
+            (&mut self.reader)
+                .take(remaining as u64)
+                .read_until(b'\n', &mut self.partial)
                 .await
                 .map_err(|error| failure(format!("Cannot read Claude Code's output: {error}.")))?;
-            if read == 0 {
+            if self.partial.is_empty() {
                 return Ok(None);
             }
-            if bytes.len() as u64 > LINE_LIMIT {
+            if self.partial.len() > LINE_LIMIT {
                 return Err(failure("Claude Code wrote a line over 32 MiB.".into()));
             }
-            if bytes.iter().all(u8::is_ascii_whitespace) {
+            if self.partial.iter().all(u8::is_ascii_whitespace) {
+                self.partial.clear();
                 continue;
             }
-            return serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            let parsed = serde_json::from_slice(&self.partial);
+            self.partial.clear();
+            return parsed.map(Some).map_err(|error| {
                 failure(format!(
                     "Claude Code wrote a line artifactize cannot read: {error}."
                 ))
@@ -242,23 +248,35 @@ impl Running {
 
     /// Let Claude Code exit after its input closed, stop it past a grace, and return the end
     /// of what it wrote on stderr.
-    pub async fn stop(self, mut channel: ProcessChannel) -> String {
+    pub async fn stop(self, mut channel: ProcessChannel) -> Result<String, Failure> {
         channel.close();
         drop(channel);
-        super::shown(&crate::platform::output_text(&self.reap().await))
+        let stderr = self.reap().await.map_err(|error| {
+            Failure::new(
+                Code::AgentError,
+                format!("Cannot clean up Claude Code: {error}."),
+            )
+        })?;
+        Ok(super::shown(&crate::platform::output_text(&stderr)))
     }
 
-    pub(crate) async fn reap(mut self) -> Vec<u8> {
-        let exited = tokio::time::timeout(STOP_GRACE, self.child.wait()).await;
-        if !matches!(exited, Ok(Ok(_))) {
-            let _ = platform::terminate(&mut self.child).await;
+    async fn reap(mut self) -> io::Result<Vec<u8>> {
+        let cleanup = match tokio::time::timeout(STOP_GRACE, self.child.wait()).await {
+            Ok(Ok(_)) => self.child.cleanup().await.map(|_| ()),
+            Ok(Err(_)) | Err(_) => platform::terminate(&mut self.child).await,
+        };
+        if cleanup.is_err() {
+            // A descendant may still hold stderr open if cleanup failed.
+            self.stderr.abort();
         }
-        let _ = self.child.cleanup().await;
         let stderr = match self.stderr.await {
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            result => result.unwrap_or_default(),
+            result => result,
         };
-        drop(self._cwd_dir);
-        stderr
+        cleanup?;
+        stderr.map_err(io::Error::other)
     }
 }
+
+#[cfg(test)]
+mod tests;

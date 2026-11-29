@@ -12,7 +12,7 @@ use crate::{
     secret::{Inventory, history},
 };
 
-pub(super) const FILE: &str = "providers.json";
+pub(crate) const FILE: &str = "providers.json";
 /// Serialize read-modify-write updates across processes, as Codex refreshes are.
 const LOCK: &str = "providers";
 /// Bound a pasted key: provider keys are a few hundred bytes at most.

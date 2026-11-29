@@ -99,7 +99,7 @@ impl Launch {
             Some(reviewer) => reviewer,
             None => artifactize_core::human::default_reviewer()?,
         };
-        let state = artifactize_core::store::state_dir(state.as_deref())?;
+        let state = artifactize_core::state_dir(state.as_deref())?;
         Ok(Self {
             mode,
             state,

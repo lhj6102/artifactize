@@ -11,16 +11,53 @@ artf engine-harness-internal-tests = rust-internal-tests!(
   package = "artifactize-harness", implementation = engine-harness, builds_with = [base-foundation, base-provider],
 )
 
-artf engine-core = rust-crate!(
+artf engine-core = rust-crate-whole!(
   package = "artifactize-core",
   contract = "verify",
   contract_artifact = verify-contract-tests,
   contract_builds_with = [base-foundation, base-provider, engine-harness, engine-tools, engine-mcp, engine-cli],
+  parts = [
+    engine-core-declarations,
+    engine-core-agent,
+    engine-core-runs,
+    engine-core-state,
+    engine-core-cache,
+    engine-core-monitor,
+    engine-core-platform,
+    engine-core-review-tools,
+    engine-core-team,
+    engine-core-surface,
+  ],
+  extra_evals = {
+    // Check that each file in the review layer is assigned to exactly one checklist part.
+    eval review-partition : runtime(command = "node", args = ["@{path review-inputs}", "check", "rust-production", "engine-core", "follows-style", "follows-platform", "review-invariants"], timeout_ms = 30000) = {
+      title = "Every file in the review layer belongs to exactly one checklist part"
+    }
+  },
 )
 
-artf engine-core-internal-tests = rust-internal-tests!(
+artf engine-core-internal-tests = rust-tests-whole!(
   package = "artifactize-core", implementation = engine-core,
   builds_with = [base-foundation, base-provider, engine-harness, engine-tools],
+  parts = [
+    engine-core-internal-tests-declarations,
+    engine-core-internal-tests-agent,
+    engine-core-internal-tests-runs,
+    engine-core-internal-tests-state,
+    engine-core-internal-tests-monitor,
+    engine-core-internal-tests-platform,
+    engine-core-internal-tests-review-tools,
+    engine-core-internal-tests-team,
+    engine-core-internal-tests-surface,
+    engine-core-internal-tests-integration,
+    engine-core-internal-tests-fixtures,
+  ],
+  extra_evals = {
+    // Check that each file in the review layer is assigned to exactly one checklist part.
+    eval review-partition : runtime(command = "node", args = ["@{path review-inputs}", "check", "rust-tests", "engine-core-internal-tests", "follows-test-rules"], timeout_ms = 30000) = {
+      title = "Every file in the review layer belongs to exactly one checklist part"
+    }
+  },
 )
 
 artf engine-tools = rust-crate!(
@@ -60,7 +97,21 @@ artf engine-cli = rust-crate!(
   },
 )
 
-artf engine-cli-internal-tests = rust-internal-tests!(
+artf engine-cli-internal-tests = rust-tests-whole!(
   package = "artifactize", implementation = engine-cli,
   builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp],
+  parts = [
+    engine-cli-internal-tests-declarations,
+    engine-cli-internal-tests-agents,
+    engine-cli-internal-tests-reuse,
+    engine-cli-internal-tests-runs,
+    engine-cli-internal-tests-surface,
+    engine-cli-internal-tests-fixtures,
+  ],
+  extra_evals = {
+    // Check that each file in the review layer is assigned to exactly one checklist part.
+    eval review-partition : runtime(command = "node", args = ["@{path review-inputs}", "check", "rust-tests", "engine-cli-internal-tests", "follows-test-rules"], timeout_ms = 30000) = {
+      title = "Every file in the review layer belongs to exactly one checklist part"
+    }
+  },
 )

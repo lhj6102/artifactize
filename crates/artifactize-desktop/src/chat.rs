@@ -1112,22 +1112,12 @@ pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Resul
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<ChatView, Failure> {
-    let id = session_id(id);
-    let Reply::View(view) = app
-        .chat
-        .call(Request::Read { id: id.clone() })
-        .await
-        .map_err(Failure::Read)?
-    else {
-        return Err(Failure::Read(service::unexpected()));
-    };
-    app.chat.follow(&id);
     let client::View {
         session,
         turns,
         live_config_options,
         handoff_from,
-    } = *view;
+    } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
     let activity = ChatActivity::new(session.running, session.waiting_permission);
     Ok(ChatView {

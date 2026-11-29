@@ -863,6 +863,41 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
     });
 }
 
+#[test]
+pub(super) fn prv_scrub_cross_process_rotation_cannot_complete_a_key_in_delivery() {
+    scenario(|root| {
+        // The prefix is longer than the keys the turn knows about initially.
+        let (first, last) = MID_CALL_KEY.split_at(MID_CALL_KEY.len() - 2);
+        assert!(first.len() > ROUTE_KEY.len().max(ANTHROPIC_KEY.len()));
+        let head = format!(r#"{{"role":"assistant","content":"before {first}"}}"#);
+        let tail = format!(r#"{{"content":"{last} after"}}"#);
+        let (reply, release) =
+            chat_reply(&[(&head, "null"), (&tail, r#""stop""#)]).gate_after_first_event();
+        let endpoint = Endpoint::new([reply]);
+        run(async {
+            let (client, model) = client(&endpoint, &location(root)).await;
+            let mut caller = Caller {
+                rotate_on_delta: Some((root.to_owned(), release)),
+                ..Caller::default()
+            };
+            let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
+                panic!("expected a completed turn")
+            };
+            assert!(caller.deltas.starts_with(&format!("before {first}")));
+            let answer = driver::text(&answer);
+            let output = caller.ordered_output.concat();
+            assert!(answer.ends_with(" after") && output.ends_with(" after"));
+            for visible in [&answer, &caller.ordered_delivery, &output] {
+                assert!(
+                    !visible.contains(MID_CALL_KEY),
+                    "PRV-SCRUB: delivery or output reassembled a credential published during the stream"
+                );
+            }
+        });
+        let _ = endpoint.finish();
+    });
+}
+
 fn display_text(choice: &[AssistantContent]) -> String {
     let mut joined = String::new();
     for item in choice {
