@@ -6,7 +6,7 @@ use crate::{
         provider::{Provider, message},
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 
 struct RecordedState {
@@ -132,7 +132,21 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
         json!({"kind":"human","verdict":"GREEN","issues":[]}),
         "VE-UNCHANGED: the released Human sign-off is readable after reopening existing state"
     );
-    let transcript = project.json("VE-UNCHANGED", &["session", "show", &agent, "--json"]);
+    let transcript = project.json(
+        "VE-UNCHANGED / VE-OWN-RECORDS",
+        &["session", "show", &agent, "--json"],
+    );
+    // Released events need not round-trip through the current writer (e.g. findings).
+    let recorded: Vec<Value> = RELEASED
+        .session
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        transcript["events"],
+        json!(recorded),
+        "VE-UNCHANGED / VE-OWN-RECORDS: CLI exposes exactly the recorded Verify events"
+    );
     assert_eq!(transcript["events"][0]["sessionId"], RELEASED.session_id);
     assert_eq!(transcript["events"][0]["requestId"], agent);
     assert_eq!(
@@ -177,9 +191,14 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
         audit
     );
     assert_eq!(
-        host.read("VE-UNCHANGED", "session_show", json!({"reference":agent}))
-            .await,
-        transcript
+        host.read(
+            "VE-UNCHANGED / VE-OWN-RECORDS",
+            "session_show",
+            json!({"reference":agent})
+        )
+        .await,
+        transcript,
+        "VE-UNCHANGED / VE-OWN-RECORDS: MCP exposes exactly the recorded Verify events"
     );
     let mcp_recent = host.read("MCP-VERIFY-TOOLS", "run_list", json!({})).await;
     assert_eq!(

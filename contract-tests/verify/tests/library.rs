@@ -736,14 +736,10 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         listed[0]["status"], "GREEN",
         "LIB-FOLLOW: review listing leaves waiting state after submission"
     );
-    crate::support::assert_verify_records(&listed[0]["result"]);
     assert_eq!(
-        listed[0]["result"]["kind"], "human",
-        "VE-OWN-RECORDS: Human review is recorded as a Verify sign-off"
-    );
-    assert_eq!(
-        listed[0]["result"]["verdict"], "GREEN",
-        "VE-OWN-RECORDS: Human record carries the submitted verdict"
+        listed[0]["result"],
+        json!({"kind": "human", "verdict": "GREEN", "issues": []}),
+        "VE-OWN-RECORDS: the Human sign-off contains only the submitted Verify result"
     );
     let audit = project.run(&["run", "show", run.as_str()]);
     assert_eq!(

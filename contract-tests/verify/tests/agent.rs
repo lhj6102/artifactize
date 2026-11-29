@@ -1,6 +1,7 @@
 use crate::support::{
     Host, Project, WATCHDOG, artifact, checked_output, json_output, platform,
     provider::{Provider, call, message},
+    verify_session_events,
 };
 use artifactize_core::{
     config, inspect,
@@ -25,6 +26,7 @@ artf app : files & contract = {
   }
 }
 "#;
+const INVALID_VERDICT: &str = "invalid verdict";
 
 fn agent_project(project: &Project, backend: &str, max_tool_calls: u32) {
     fs::create_dir(project.repo.join("target")).unwrap();
@@ -59,7 +61,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     agent_project(&project, "offline", 3);
     let provider = Provider::start(vec![
         call("one"),
-        message("invalid verdict"),
+        message(INVALID_VERDICT),
         message(r#"{"issues":[]}"#),
         message(r#"{"issues":[]}"#),
     ])
@@ -112,58 +114,7 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     let run = audit["id"].as_str().unwrap();
     let id = request["id"].as_str().unwrap();
     let key = request["key"].as_str().unwrap();
-    let session = project.json("VE-OWN-RECORDS", &["session", "show", id, "--json"]);
-    let events = session["events"]
-        .as_array()
-        .expect("VE-OWN-RECORDS: session show exposes the saved review events");
-    assert!(
-        !events.is_empty(),
-        "VE-OWN-RECORDS: Agent execution leaves a review session record"
-    );
-    assert_eq!(
-        events[0]["kind"], "review",
-        "VE-OWN-RECORDS: record starts with a Verify review event"
-    );
-    assert_eq!(
-        events[0]["runId"], run,
-        "VE-OWN-RECORDS: the header belongs to the Verify Run"
-    );
-    assert_eq!(
-        events.last().unwrap()["kind"],
-        "end",
-        "VE-OWN-RECORDS: ends in a Verify verdict event"
-    );
-    assert_eq!(
-        events.last().unwrap()["result"]["verdict"],
-        "GREEN",
-        "VE-OWN-RECORDS: structured Agent outcome is the same Verify result as the Run"
-    );
-    for event in events {
-        assert!(
-            matches!(
-                event["kind"].as_str(),
-                Some(
-                    "review"
-                        | "message"
-                        | "attempt"
-                        | "end"
-                        | "answer"
-                        | "tooloutcome"
-                        | "delivery"
-                )
-            ),
-            "VE-OWN-RECORDS: every saved record has a Verify event kind: {event}"
-        );
-    }
-    crate::support::assert_verify_records(&session["events"]);
-    assert!(
-        events[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "contract_read_app"),
-        "VE-OWN-RECORDS: the review header records the offered Verify tool"
-    );
+    assert_agent_session(&project, &host, run, id).await;
 
     let table = [
         (
@@ -189,11 +140,6 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             "request_show",
             json!({"id":id}),
             vec!["request", "show", id],
-        ),
-        (
-            "session_show",
-            json!({"reference":id}),
-            vec!["session", "show", id],
         ),
         ("tools_check", json!({}), vec!["tools", "check"]),
         ("doctor", json!({}), vec!["doctor"]),
@@ -273,10 +219,6 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
                     "VE-UNCHANGED: show carries the saved review outcome"
                 );
             }
-            "session_show" => assert_eq!(
-                actual["events"][0]["runId"], run,
-                "VE-OWN-RECORDS: history resolves to the reviewed Run"
-            ),
             "remote_status" => assert_eq!(
                 actual["configured"], false,
                 "CLI-RELEASED: isolated project has no enabled remote"
@@ -306,6 +248,74 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             .as_array()
             .is_none_or(|tools| tools.iter().all(|tool| tool["name"] != "contract_read_app")),
         "VE-TOOLS-FROM-ENGINE: a toolset declared elsewhere is not injected into an eval that does not compose it"
+    );
+}
+
+async fn assert_agent_session(project: &Project, host: &Host, run: &str, request: &str) {
+    let cli = project.json("VE-OWN-RECORDS", &["session", "show", request, "--json"]);
+    let mcp = host
+        .read(
+            "VE-OWN-RECORDS / MCP-VERIFY-TOOLS",
+            "session_show",
+            json!({"reference": request}),
+        )
+        .await;
+    let selector = request
+        .parse()
+        .expect("VE-OWN-RECORDS: reference names the review request");
+    let shown = inspect::session_show(&project.state, &selector, false)
+        .await
+        .expect("VE-OWN-RECORDS: library can read the saved review events");
+    let library = serde_json::to_value(shown).expect("VE-OWN-RECORDS: library events are JSON");
+    let events = verify_session_events(&cli, "CLI");
+    verify_session_events(&mcp, "MCP");
+    verify_session_events(&library, "library");
+    assert_eq!(
+        mcp, cli,
+        "CLI-JSON / MCP-VERIFY-TOOLS: session_show matches CLI JSON"
+    );
+    assert_eq!(
+        library, cli,
+        "LIB-ONE-RESULT: library returns the same complete session_show result"
+    );
+
+    let header = &events[0];
+    assert_eq!(
+        header["kind"], "review",
+        "VE-OWN-RECORDS: record starts with a Verify review event"
+    );
+    assert_eq!(
+        header["runId"], run,
+        "VE-OWN-RECORDS: the header belongs to the Verify Run"
+    );
+    assert_eq!(
+        header["requestId"], request,
+        "VE-OWN-RECORDS: the header belongs to the review request"
+    );
+    assert!(
+        header["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "contract_read_app")),
+        "VE-OWN-RECORDS: the review header records the offered Verify tool"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["kind"] == "message"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["text"] == INVALID_VERDICT))
+        }),
+        "VE-OWN-RECORDS: the provider reply is retained inside a Verify message record"
+    );
+    let end = events.last().unwrap();
+    assert_eq!(
+        end["kind"], "end",
+        "VE-OWN-RECORDS: ends in a Verify verdict event"
+    );
+    assert_eq!(
+        end["result"]["verdict"], "GREEN",
+        "VE-OWN-RECORDS: structured Agent outcome is the same Verify result as the Run"
     );
 }
 
@@ -360,11 +370,6 @@ async fn library_inspection(
         "request_show" => inspect::request_show(state, &request.parse().unwrap(), at)
             .await
             .unwrap(),
-        "session_show" => value!(
-            inspect::session_show(state, &request.parse().unwrap(), false)
-                .await
-                .unwrap()
-        ),
         "tools_check" => value!(
             artifactize_core::diagnostics::check_tools(
                 repo,
