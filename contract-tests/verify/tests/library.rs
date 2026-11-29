@@ -754,31 +754,48 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
 }
 
 #[tokio::test]
-async fn library_cancels_a_cli_accepted_run_without_direct_state_access() {
-    let project = Project::new();
-    project.gate();
-    let id = project.json("LIB-RUN-REFERENCE", &["verify", "--all", "--json"])["run"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    project.ready().await;
-    let context = project.context();
-    assert!(
-        runs::cancel(&context, &id)
-            .await
-            .unwrap()
-            .cancellation_requested,
-        "LIB-OWNS-FLOWS: library can cancel a CLI-submitted Run"
-    );
-    assert_eq!(
-        runs::wait(&context, &id, Some(WATCHDOG), CancellationToken::new())
-            .await
-            .unwrap()
-            .state,
-        runs::State::Cancelled,
-        "LIB-FOLLOW: observe settled cancelled Run through the library"
-    );
+async fn cancellation_of_a_live_run_agrees_across_cli_mcp_and_library() {
+    #[derive(Debug)]
+    enum Surface {
+        Cli,
+        Mcp,
+        Library,
+    }
+    for surface in [Surface::Cli, Surface::Mcp, Surface::Library] {
+        let project = Project::new();
+        project.gate();
+        let started = project.json("LIB-RUN-REFERENCE", &["verify", "--all", "--json"]);
+        let id: RunId = started["run"].as_str().unwrap().parse().unwrap();
+        project.ready().await;
+        let context = project.context();
+        let ack = match surface {
+            Surface::Cli => project.json("LIB-ONE-RESULT", &["run", "cancel", id.as_str()]),
+            Surface::Mcp => {
+                let host = Host::start(project.command(), false, None).await;
+                let ack = host
+                    .tool("LIB-ONE-RESULT", "run_cancel", json!({"run":id}))
+                    .await;
+                host.close().await;
+                ack
+            }
+            Surface::Library => {
+                serde_json::to_value(runs::cancel(&context, &id).await.unwrap()).unwrap()
+            }
+        };
+        assert_eq!(
+            ack,
+            json!({"run":id,"state":"cancelling","cancellation_requested":true}),
+            "LIB-ONE-RESULT: {surface:?} acknowledges the same cancellation of its live target"
+        );
+        assert_eq!(
+            runs::wait(&context, &id, Some(WATCHDOG), CancellationToken::new())
+                .await
+                .unwrap()
+                .state,
+            runs::State::Cancelled,
+            "LIB-ONE-RESULT / LIB-FOLLOW: {surface:?} cancellation settles the targeted Run"
+        );
+    }
 }
 
 #[tokio::test]
