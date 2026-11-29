@@ -11,7 +11,7 @@ import { Graph } from "./graph.ts";
 import { Pane } from "./pane.ts";
 import { Review } from "./review.ts";
 import { Settings } from "./settings.ts";
-import { holds, until } from "./wait.ts";
+import { drewPage, holds, until } from "./wait.ts";
 
 const PALETTE = '[aria-label="Command palette"]';
 const HELP = '[role="dialog"].help';
@@ -47,8 +47,7 @@ export class App {
   /** Wait until the app runs its own frontend: anything else fails here, once, by name. */
   async loaded(): Promise<void> {
     await this.browser.switchToWindow("main");
-    await holds(this.browser, () => this.browser.execute(() => (document.getElementById("app")?.childElementCount ?? 0) > 0),
-      "setup failed: the test app did not load its frontend", 30000);
+    await drewPage(this.browser, "setup failed: the test app did not load its frontend", 30000);
   }
 
   async mode(mode: "Chat" | "Verify" | "Review"): Promise<void> {

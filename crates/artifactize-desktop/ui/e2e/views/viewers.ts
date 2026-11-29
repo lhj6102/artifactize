@@ -4,7 +4,7 @@
 // modes. WebDriver reaches one window at a time: each view switches to its window first.
 import { fill } from "../keys.ts";
 import { callWindow } from "../portable.ts";
-import { holds, until } from "./wait.ts";
+import { drewPage, holds, until } from "./wait.ts";
 
 const MAIN = "main";
 const PET = "pet";
@@ -32,7 +32,7 @@ export class Windows {
   private async reach(matches: (label: string) => boolean, what: string): Promise<string> {
     const label = await until(this.browser, async () => (await this.handles()).find(matches) ?? "", (found) => found !== "", what);
     await this.browser.switchToWindow(label);
-    await holds(this.browser, () => this.browser.execute(() => (document.getElementById("app")?.childElementCount ?? 0) > 0), `${label} drew its page`);
+    await drewPage(this.browser, `${label} drew its page`);
     return label;
   }
 
