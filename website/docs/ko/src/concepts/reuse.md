@@ -10,7 +10,7 @@ Artifact를 선언할 때 상태를 식별하는 데 쓸 fingerprint를 지정�
   - **폴더(Folder)**를 대상으로 지정하면 Artifactize는 `path` 아래에서 제외 규칙에 해당하지 않는 파일을 해시합니다. 기본 제외 목록(`.git`, `target/`, `node_modules/`, `__pycache__/`, `*.pyc`), `.gitignore` 규칙에 맞는 경로, 그리고 선언된 모든 `parts`(폴더, 파일, Aspect 모두 포함)의 대상 경로는 자동으로 제외합니다. `fingerprint = { files = ["src"], ignore = ["*.log"] }`로 대상 경로를 좁히거나 제외 패턴을 추가할 수 있습니다. 기본 제외 목록, `.gitignore`, `ignore`는 디렉터리를 탐색할 때 적용됩니다. `files`에 직접 지정한 파일은 기본적으로 해시 대상에 포함합니다. 다만 파일이나 Aspect로 선언한 하위 Artifact의 파일은 해시 대상에서 뺍니다. 폴더로 선언한 하위 Artifact 안의 경로는 `files`에 직접 지정할 수 없습니다.
   - **파일(File)** Artifact에서는 대상 파일 하나의 해시만 계산합니다.
   - **Aspect**는 `select`로 고른 경로들만(하위 `parts` 제외) 해시합니다.
-  - **선언** 대상(`path`가 `.artifactize/` 아래)이면 기본값으로 **선언 fingerprint**를 씁니다. 그곳의 선언을 펼쳤을 때 선언되는 내용, 곧 Artifact마다의 평가 기준과 관계를 해시합니다. 주석, 레이아웃, 같은 선언으로 펼쳐지도록 고친 매크로, `tags`, 제목, profile 같은 실행 옵션은 이 값을 바꾸지 않습니다.
+  - **선언** 대상(`path`로 `.artifactize/` 안의 폴더나 파일을 지정)이면 기본값으로 **선언 fingerprint**를 씁니다. 그곳의 선언을 펼쳤을 때 선언되는 내용, 곧 Artifact마다의 평가 기준과 관계를 해시합니다. 주석, 레이아웃, 같은 선언으로 펼쳐지도록 고친 매크로, `tags`, 제목, profile 같은 실행 옵션은 이 값을 바꾸지 않습니다.
 - **사용자 지정 스크립트**:
   ```rust
   fingerprint = script(command = "python3", args = ["hash.py"], files = ["input.txt"], timeout_ms = 10000)
@@ -24,7 +24,7 @@ Artifact를 선언할 때 상태를 식별하는 데 쓸 fingerprint를 지정�
 
 1. **eval 정의 해시**: eval의 `kind`(`runtime`, `agent`, `human`). Agent와 Human eval은 `instruction`, Agent eval은 `red_at`, runtime eval은 `command`, `args`, `deps`를 넣습니다.
 2. **대상 Artifact**: 이름, 종류(`folder`, `file`, `aspect`, `live`), 현재 fingerprint.
-3. **대상 Artifact의 모든 하위 `parts`**(재귀 포함): 각 하위 Artifact의 이름, 종류, fingerprint. 하위 Artifact가 없던 대상에 하나를 추가하거나 하나만 남은 하위 Artifact를 제거하면 재사용 키가 바뀝니다. 그 하위 Artifact를 이미 입력으로 직접 가리키고 있었어도 마찬가지입니다. 따라서 하위 Artifact가 바뀌면 해당 하위 Artifact와 상위 Artifact의 eval을 다시 실행합니다. 상위 Artifact에 속한 파일만 바뀌었다면, 구성 관계만으로 하위 Artifact의 eval까지 다시 실행하지는 않습니다. 다만 하위 Artifact의 eval이 `{whole}`을 직접 참조하면 다시 실행합니다.
+3. **대상 Artifact의 모든 하위 `parts`**(재귀 포함): 각 하위 Artifact의 이름, 종류, fingerprint. 하위 Artifact가 없던 대상에 하나를 추가하거나 하나만 남은 하위 Artifact를 제거하면 재사용 키가 바뀝니다. 그 하위 Artifact를 이미 입력으로 직접 가리키고 있었어도 마찬가지입니다. 따라서 하위 Artifact가 바뀌면 해당 하위 Artifact와 상위 Artifact의 eval을 다시 실행합니다. 상위 Artifact에 속한 파일만 바뀌었다면, 구성 관계만으로 하위 Artifact의 eval까지 다시 실행하지는 않습니다. 다만 하위 Artifact의 eval이 상위 Artifact를 직접 가리키면 다시 실행합니다.
 4. **직접 입력**: 재사용 키에는 eval이 instruction, runtime `args`, `deps`에서 직접 가리키는 입력 Artifact의 이름, 종류, fingerprint만 넣습니다. 직접 참조한 입력 Artifact를 거쳐 간접적으로 연결된 Artifact는 재사용 키에 넣지 않고 Run 통과 요건을 확인할 때만 살핍니다.
 
 ### eval 정의 해시를 바꾸지 않는 항목 {#what-does-not-change-the-eval-definition-hash}

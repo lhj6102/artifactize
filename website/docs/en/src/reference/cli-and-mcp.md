@@ -3,7 +3,7 @@
 Use `artifactize` for Verify and Review. Use [`artifactize-chat`](#chat-cli) for Chat.
 
 Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--json` before or after the subcommand:
-- `monitor` and `review` are desktop launch shortcuts and reject `--json`.
+- `monitor` opens the desktop app by default; `monitor --json` prints its live catalog instead. `review` only opens the desktop app and rejects `--json`.
 - `mcp` uses `--repo` and `--state-dir`, and always speaks JSON-RPC on `stdout` with diagnostics on `stderr`.
 - Current-directory built-in tools (`artifactize tools <read|list|glob|grep|section|help|open>` and standalone `artifactize-tools`) always run in the current directory with their own text or JSON output and do not use `--repo`, `--state-dir`, or `--json`.
 
@@ -50,7 +50,7 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, credentials, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
 | `limits` | `--signoff-idle-grace SECONDS` | Shows or sets limits in `$STATE/limits.json` (shared by Runs using that state directory). | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | Removes scratch output folders of finished `GREEN`/`RED`/`ERROR`/`INCOMPLETE` Runs that have no unsettled requests (omitting `--older-than` prunes all eligible finished Runs regardless of age; `YELLOW` and open Runs are skipped) and trims Agent sessions. | `0` |
-| `monitor [PATH \| --repo PATH \| --all]` | mutually exclusive initial scope selector | Opens the desktop app in **Verify**, with all projects listed or `PATH`'s branch selected. | `0` |
+| `monitor [PATH \| --repo PATH \| --all]` | `--json` | Opens the desktop app in **Verify**. `PATH` or `--repo PATH` selects an initial branch or project folder; `--all` (the default) starts without a selection. With `--json`, prints a snapshot of the live catalog instead of opening the app: `branches` with their Runs, `selected` (or `null`), and `unreadable`. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | Opens **Review** on the newest waiting Human review or on `REQUEST_ID` directly, even outside the filter. | `0` |
 
 `run show` and `run_show` report the source of a new Run in `origin`: `{"kind":"cli"}` or `{"kind":"mcp"}`. A Run submitted through the MCP plugin in Chat also has MCP origin.
@@ -78,7 +78,14 @@ Optional `$STATE/limits.json` configures bounds across all Runs sharing that sta
 
 ## MCP stdio server (`artifactize mcp`) {#mcp-stdio-server}
 
-`artifactize mcp` exposes verification and non-interactive inspection tools over stdio. Each tool call resolves its target project from the first available source: (1) the call's optional `project` argument (an absolute project folder), (2) `--repo PATH` on the server command (use `--repo PATH` when registering a project-specific server manually in a host that does not launch in the project folder), (3) the host's first local MCP root, or (4) for a host without MCP roots support, the directory the server started in, unless that is the plugin folder that launched it. When the server has no project from `--repo`, host MCP roots, or an allowed startup directory (for example, Codex starts the installed plugin's server in the plugin folder without `--repo`), pass `project` on every call.
+`artifactize mcp` is the only MCP entry point for Verify, including from Chat. It provides verification, inspection, and plugin tools over stdio. Each call resolves its project in this order:
+
+1. The call’s optional `project` argument, an absolute project folder.
+2. The server’s `--repo PATH`. Use it when registering a project-specific server that starts outside the project.
+3. The host’s first MCP root, which must be a local folder.
+4. If the host supplies no roots, the directory the server started in, except when it starts inside the plugin folder.
+
+If the server cannot resolve a project, pass `project` on every call. For example, Codex starts the installed plugin's server in the plugin folder without `--repo`. A Run keeps the project it started with even if the host later changes its roots.
 
 ### Register the MCP server {#register-the-mcp-server}
 
@@ -91,7 +98,7 @@ codex mcp add artifactize -- artifactize mcp                                    
 
 ### Verification and inspection tools
 
-Every MCP tool accepts an optional `project` argument (absolute project path); inspection tools also accept an optional `cursor` for pagination:
+Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The remaining tools inspect project and review state or manage project plugins. Every tool accepts `project`; inspection tools, including `run_show`, also accept an optional `cursor` for pagination:
 
 | Tool | Arguments | Purpose |
 |---|---|---|
@@ -123,13 +130,13 @@ Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`
 
 MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed Task previews waiting sign-offs in `waiting_signoffs`. To see all of them, or to check without a Task, find the `DEFERRED` or `WAITING_HUMAN` requests with `run_show` or `request_list`.
 
-Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
+The server hides managed credentials in results, errors, and logs. Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
 MCP deliberately omits credential login/logout, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
 
 ## Chat CLI
 
-`artifactize-chat` manages workspace conversations and ACP agents. For setup and examples, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). Options shared by all commands: `--host ssh://[user@]host[:port]` for remote Chat, `--state-dir PATH` for a separate local Chat state directory (not with `--host`), and `--json` for structured output and follow events as JSON lines.
+`artifactize-chat` manages workspace conversations and ACP agents through `artifactize-chat-daemon`. Install both on the Chat host. For setup and examples, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). Options shared by all commands: `--host ssh://[user@]host[:port]` for remote Chat, `--state-dir PATH` for a separate local Chat state directory (not with `--host`), and `--json` for structured output and follow events as JSON lines.
 
 For `run` and `send`, you can select an ACP coding agent with `--agent AGENT` or a direct model with `--backend BACKEND --model MODEL [--effort EFFORT]`. Without a target, `run` uses the workspace's default if one is available, and `send` keeps the session's current target.
 

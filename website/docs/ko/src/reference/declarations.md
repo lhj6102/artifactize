@@ -53,7 +53,7 @@ artf cli = rust-crate!(
 - **주석**은 `//`로 시작해 그 줄 끝까지입니다. 레이아웃과 주석은 의미에 영향을 주지 않습니다.
 - **문자열**은 한 줄에 쓰는 `"…"`이고 JSON과 같은 이스케이프(`\"`, `\\`, `\n`, `\t`, `\uXXXX` 등)를 씁니다. 여러 줄에 걸친 문자열은 `"""…"""`로 씁니다. 여는 따옴표 바로 뒤의 줄바꿈, 닫는 따옴표의 들여쓰기만 있는 마지막 줄, 모든 줄에 공통인 들여쓰기는 빠집니다. 줄 끝의 백슬래시는 다음 줄과 이어 붙입니다. 문자열 안의 `@{…}`는 [slot](#slots)이고, `@{`를 글자 그대로 쓰려면 `@@{`로 씁니다. 그 밖의 중괄호(`{#id}`, `{"json": true}`, `${HOME}`)는 일반 텍스트입니다. `'''…'''`는 이스케이프도 slot도 없는 raw 문자열입니다.
 - **값**은 문자열, 정수, `true`/`false`, 목록 `[a, b]`, 블록 `{ key = value }`(항목은 줄바꿈이나 쉼표로 나눔), 이름(Artifact, toolset, profile, 매개변수), 호출 `name(key = value, …)`, 매크로 호출 `name!(key = value, …)`입니다. 선택 필드는 빈 값을 주지 말고 아예 쓰지 않습니다.
-- Artifact, toolset, profile, 매크로의 **이름**은 글자로 시작하고 글자, 숫자, `-`, `_`로 이루어집니다. 이 이름들은 프로젝트의 모든 파일에 걸쳐 이름 공간 하나를 함께 씁니다. 이름 하나는 Artifact, toolset, 매크로, profile 중 한 번만 선언하고, 대소문자를 무시해도 서로 달라야 합니다. `con`이나 `nul` 같은 Windows 장치 이름은 피하세요. eval ID는 그 Artifact 안에서만 겹치지 않으면 됩니다.
+- **이름**은 영문자로 시작합니다. 이후에는 영문자, 숫자, `-`, `_`를 쓸 수 있습니다. toolset은 `plugin.checks`처럼 이름의 각 부분을 점으로 이을 수 있습니다. Artifact, toolset, 매크로, profile은 프로젝트 전체에서 이름 공간 하나를 공유하므로 같은 이름을 두 번 선언할 수 없습니다. Artifact끼리는 대소문자만 다른 이름도 쓸 수 없습니다. 이름을 참조할 때는 선언에 적힌 대소문자를 그대로 쓰세요. Artifact에 `con`, `nul` 같은 Windows 장치 이름은 피하세요. eval ID는 같은 Artifact 안에서만 겹치지 않으면 됩니다.
 
 ## 선언 {#declarations}
 
@@ -82,13 +82,13 @@ artf app : files & html = {
 
 | 필드 | 규칙 |
 |---|---|
-| `path` | **필수.** 프로젝트 루트 기준 상대 경로로, 구분자는 `/`입니다. 폴더는 `"dir/"`나 `"./"`처럼 끝에 `/`를 붙이고, 일반 파일 하나는 `"file.ext"`로 씁니다. Live URI(예: `"https://example.com"`)도 쓸 수 있습니다. HTTP(S)만 여는 내장 `open` 도구와 달리 Live 대상은 다른 URI 스킴도 받습니다. |
-| `: TOOLSETS` | Artifact가 조합하는 [toolset](../guides/tools.md)으로, `&`로 잇습니다. 내장 toolset(`files`, `markdown`, `artifactize`), 설치한 [플러그인](../guides/viewer-plugins.md)의 toolset, 프로젝트의 `tool` 선언을 쓸 수 있습니다. 조합한 도구 중 정규 이름이 같은 두 도구는 내용도 같아야 합니다. |
+| `path` | **필수.** 프로젝트 루트 기준 상대 경로로, 구분자는 `/`입니다. 폴더는 `"dir/"`나 `"./"`처럼 끝에 `/`를 붙이고, 일반 파일 하나는 `"file.ext"`로 씁니다. Live URI(예: `"https://example.com"`)도 쓸 수 있습니다. Live 대상에는 다른 URI 스킴도 쓸 수 있습니다. 내장 `open` 도구에 URL을 넘길 때는 HTTP(S)만 쓸 수 있습니다. |
+| `: TOOLSETS` | Artifact가 조합하는 [toolset](../guides/tools.md)으로, `&`로 잇습니다. 내장 toolset(`files`, `markdown`, `artifactize`), 설치한 [플러그인](../guides/viewer-plugins.md)의 toolset, 프로젝트의 `tool` 선언을 쓸 수 있습니다. 조합한 도구 중 정규 이름과 대상(Agent 또는 Human)이 모두 같다면 도구 정의도 같아야 합니다. |
 | `select` | 선택. 폴더 `path` 안의 상대 경로 목록으로, **aspect**를 정의합니다. 파일이나 Live Artifact에는 쓸 수 없습니다. |
 | `parts` | 선택. 이 전체를 이루는 Artifact 이름 목록입니다. 자기 자신을 가리키거나 순환을 만들 수 없습니다. |
 | `basis` | 선택. 불리언입니다. `true`는 이 Artifact 자신의 리뷰만 면제하고, eval이 있으면 쓸 수 없습니다. |
 | `tags` | 선택. 비어 있지 않은 표시용 문자열 목록으로, `status`와 `config graph`에 나옵니다. |
-| `fingerprint` | 선택:<br>• **폴더**: 생략하면 기본 `artifactsum`입니다. `{ files? = [...], ignore? = [...] }`(`files` 기본값 `["."]`, `ignore` 기본값 `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, `false`를 쓸 수 있습니다.<br>• **Aspect**: 생략하면 `select`에 대한 기본 `artifactsum`입니다. `{ files = [...], ignore? = [...] }`(`files`는 필수이고 `select` 안에 있어야 함), `script(…)`, `false`를 쓸 수 있습니다.<br>• **파일**: 생략하거나 `{ files = ["<대상 파일 이름>"] }`(`ignore` 없음), `script(…)`, `false`를 씁니다.<br>• **Live**: 생략(스냅샷 없음), `script(…)`, `false`를 씁니다.<br>• **정의**(`.artifactize/` 아래의 대상): 생략하면 의미 기반 정의 fingerprint를 씁니다.<br>[Fingerprint와 재사용](../concepts/reuse.md#fingerprints-artifactsum-script-false)을 보세요. |
+| `fingerprint` | 선택:<br>• **폴더**: 생략하면 기본 `artifactsum`입니다. `{ files? = [...], ignore? = [...] }`(`files` 기본값 `["."]`, `ignore` 기본값 `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, `false`를 쓸 수 있습니다.<br>• **Aspect**: 생략하면 `select`에 대한 기본 `artifactsum`입니다. `{ files = [...], ignore? = [...] }`(`files`는 필수이고 `select` 안에 있어야 함), `script(…)`, `false`를 쓸 수 있습니다.<br>• **파일**: 생략하거나 `{ files = ["<대상 파일 이름>"] }`(`ignore` 없음), `script(…)`, `false`를 씁니다.<br>• **Live**: 생략(스냅샷 없음), `script(…)`, `false`를 씁니다.<br>• **정의**(`.artifactize/` 안의 폴더나 파일): 생략하면 의미 기반 정의 fingerprint를 씁니다.<br>[Fingerprint와 재사용](../concepts/reuse.md#fingerprints-artifactsum-script-false)을 보세요. |
 | `eval ID …` | 이 Artifact의 eval로, 쓴 순서를 지킵니다([eval 필드](#eval-fields-evalsid)). `...block`은 매크로 매개변수 같은 `eval` 선언 블록을 펼쳐 넣습니다. |
 
 ## eval 필드 {#eval-fields-evalsid}
@@ -109,12 +109,12 @@ Artifact 안의 `eval ID : EVALUATOR = { … }`는 `<artifact>/<ID>`를 정의�
 
 ## Slot {#slots}
 
-slot은 문자열 안에서 무언가를 가리킵니다. Artifactize는 slot을 풀어 쓰고, slot이 선언하는 관계를 기록합니다.
+slot은 문자열 안에 이름을 넣어 대상을 가리키는 문법입니다. 다른 Artifact를 [eval의 입력](../concepts/artifacts.md#eval-dependencies)으로 삼으려면 eval 선언에서 직접 가리켜야 합니다.
 
 | Slot | 쓰는 곳 | 바뀌는 값 |
 |---|---|---|
 | `@{artf NAME}` | Agent와 Human `instruction`, 도구 `description`(`@{artf self}`만) | Artifact 이름. 다른 Artifact를 가리키면 그 Artifact가 eval의 입력이 되고, 그 도구도 리뷰에 들어옵니다. |
-| `@{path NAME}`, `@{path NAME/sub/path}` | runtime `args`, 도구 `args` | Artifact나 그 안 경로의 절대 경로(또는 Live URI). 파일 Artifact의 slot에는 `/sub/path`를 붙일 수 없습니다. 다른 Artifact를 가리키면 입력이 됩니다. |
+| `@{path NAME}`, `@{path NAME/sub/path}` | runtime `args`, fingerprint 스크립트 `args`, JSON 방식 Agent 명령의 `args`, Human 도구 `args`, session의 `start`/`stop` 명령 `args` | Artifact 자체나 그 안에 있는 파일 또는 폴더의 절대 경로(또는 Live URI). 파일 Artifact에는 `/sub/path`를 붙일 수 없습니다. 이 slot으로 eval 입력을 추가하는 곳은 runtime eval의 `args`뿐입니다. 리뷰 도구가 다른 Artifact를 읽는다면 eval의 `instruction`에도 `@{artf NAME}`으로 적으세요. |
 | `@{param NAME}` | 매크로 안의 `path`와 인자 | 매크로 매개변수의 값(텍스트). |
 
 `self`는 지금 선언하는 Artifact입니다. toolset이나 매크로 안의 `self`는 나중에 정해집니다. 그 toolset을 조합하는 Artifact, 또는 그 매크로가 만드는 Artifact가 `self`입니다. 없는 Artifact나 매개변수를 가리키는 slot은 그 줄에서 오류가 납니다.
@@ -134,10 +134,10 @@ tool review = {
 toolset은 두 대상을 위한 도구와 session을 선언합니다.
 
 - `agent NAME = builtin(op = "...", args? = [...], description? = "...")` 또는 `command(description, protocol = "json"|"plain", command, args, input_schema?, execution_paths?, timeout_ms?, session?)`: Agent 리뷰가 호출하는 도구입니다. 내장 도구 중 `declarations`, `graph`, `help`, `section`은 `args`가 필수이고, 대상이 고정된 `read`/`list`는 선택입니다. [내장 도구](../guides/tools.md#builtin-tools)를 보세요.
-- `human NAME = builtin(op = "...", args = [...], description?, kind?)` 또는 `command(description, kind = "launch"|"output", command, args, timeout_ms?)`(`timeout_ms`는 `output` 명령에만 적용되고 `launch`에는 적용되지 않음), 또는 viewer가 있는 플러그인 안에서 `viewer(description = "...")`. `viewer`는 데스크톱 앱에서 그 플러그인의 Artifact Viewer를 엽니다.
+- `human NAME = builtin(op = "...", args? = [...], description?, kind?)` 또는 `command(description, kind = "launch"|"output", command, args, timeout_ms?)`(`timeout_ms`는 `output` 명령에만 적용되고 `launch`에는 적용되지 않음), 또는 viewer가 있는 플러그인 안에서 `viewer(description = "...")`. `viewer`는 데스크톱 앱에서 그 플러그인의 Artifact Viewer를 엽니다.
 - `session NAME = session(start = command(command, args, execution_paths?), stop = command(command, args, execution_paths?))`: Agent 도구가 `session = "NAME"`으로 묶는 하네스 session입니다(`start`와 `stop`에는 `timeout_ms`가 없고, 묶인 도구가 각자 선언합니다).
 
-도구의 정규 이름은 `NAMESPACE.TOOL`(`review.coverage`)입니다. Artifact에 조합되면 리뷰어는 점을 `_`로 바꾼 `NAMESPACE_TOOL_ARTIFACT`(`review_coverage_spec`)로 도구를 부릅니다. Artifact는 toolset을 조합해 도구를 얻습니다(`artf spec : files & review`). Agent나 Human eval은 자기 Artifact의 도구와 instruction이 가리키는 모든 Artifact의 도구로 리뷰합니다. 내장 toolset과 같은 도구라면 따로 선언하지 말고 내장 toolset을 조합하세요.
+도구의 정규 이름은 `NAMESPACE.TOOL`(`review.coverage`)입니다. Agent는 점을 `_`로 바꾼 `NAMESPACE_TOOL_ARTIFACT`(`review_coverage_spec`)로 도구를 호출합니다. Human 리뷰 화면에는 Artifact별로 도구의 정규 이름이 나옵니다. Artifact는 toolset을 조합해 도구를 얻습니다(`artf spec : files & review`). Agent나 Human eval은 자기 Artifact의 도구와 instruction이 가리키는 모든 Artifact의 도구로 리뷰합니다. 내장 toolset과 같은 도구라면 따로 선언하지 말고 내장 toolset을 조합하세요.
 
 ## Agent profile {#project-settings}
 
@@ -153,7 +153,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 ```
 
 - **필드**: 설정에는 `backend`와 `model`이 들어가고, `reasoning`, `timeout_ms`, `max_tool_calls`, `max_tokens`는 선택입니다. 각 필드는 [Agent eval](../concepts/evals.md#agent-evals)을 보세요. 분기마다 완결된 설정을 쓰고, `default`에서 물려받는 값은 없습니다.
-- **환경에 따라 고르기**: `match VARIABLE { default => { … }, LABEL => { … } }`는 환경 변수 값이 가리키는 분기를 실행합니다. `default`는 꼭 있어야 하고, 변수가 없거나 비어 있을 때, 또는 다른 profile에는 있지만 이 profile에는 없는 이름일 때 실행됩니다. 어떤 profile의 `match`에도 없는 값은 오류이므로, 철자를 틀린 값이 조용히 `default`로 실행되는 일은 없습니다. 지금 고르지 않은 분기까지 모두 검사합니다. Run은 읽은 변수 값을 저장된 그래프에 남깁니다.
+- **환경에 따라 고르기**: `match VARIABLE { default => { … }, LABEL => { … } }`는 환경 변수 값이 가리키는 분기를 실행합니다. `default` 분기는 필수입니다. 환경 변수가 없거나 비어 있으면 이 분기를 선택합니다. 같은 변수를 쓰는 다른 profile에는 해당 분기가 있지만 이 profile에 없을 때도 `default`를 선택합니다. 그 변수를 쓰는 어느 profile에도 해당 분기가 없으면 오류입니다. 선택하지 않은 분기도 모두 검증합니다. Run은 읽은 변수 값을 저장된 그래프에 남깁니다.
 - **쓰는 법**: Agent eval은 profile 이름을 씁니다(`eval review : reviewer = { … }`).
 - **재사용과 fingerprint**: profile은 eval을 어떻게 실행할지 정할 뿐 무엇을 판단할지는 바꾸지 않습니다. 그래서 어떤 profile이나 분기도 Eval 정의 해시, 재사용 키, 정의 fingerprint에 영향을 주지 않습니다.
 
@@ -171,7 +171,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 
 - **Agent**: issue마다 `{ priority, reason }`이고, 판정은 `red_at`이 정합니다.
 - **Human**: issue마다 `{ reason }`이고, Artifact에서 고쳐야 할 것 하나를 적습니다. 사람은 issue 없이 `GREEN`으로 답하거나, issue를 하나 이상 적어 `RED`로 답합니다.
-- **Runtime**: `RED`이면 issue 하나 `{ exitCode, reason }`에 명령이 마지막으로 출력한 부분을 남깁니다. 전체 출력은 실행 시도의 로그에 남습니다(`artifactize request logs REQUEST_ID`). runtime 결과에는 `durationMs`도 들어 있습니다.
+- **Runtime**: `RED`이면 issue 하나 `{ exitCode, reason }`에 명령이 마지막으로 출력한 부분을 남깁니다. 수집한 출력은 실행 로그에 남습니다(`artifactize request logs REQUEST_ID`). runtime 결과에는 `durationMs`도 들어 있습니다.
 
 ## 정의 마이그레이션과 이름 바꾸기 {#upgrading-an-in-tree-project}
 
