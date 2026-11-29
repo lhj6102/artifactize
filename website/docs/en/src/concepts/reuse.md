@@ -10,7 +10,7 @@ Each Artifact declares how its own state is fingerprinted:
   - A **folder** hashes all files under its `path`, automatically excluding built-in ignores (`.git`, `target/`, `node_modules/`, `__pycache__/`, `*.pyc`), `.gitignore` matches, and the targets of all declared `parts` (folder, file, and aspect parts alike). Narrow or filter a folder with `fingerprint = { files = ["src"], ignore = ["*.log"] }` (built-in ignores, `.gitignore`, and `ignore` filter directory walks, whereas a file path named explicitly in `files` is hashed unless owned by a declared file/aspect part; naming a path inside a declared folder part in `files` is rejected).
   - A **file** Artifact hashes only its target file.
   - An **aspect** hashes only its `select` paths (minus any parts' targets).
-  - A **definitions** target (a `path` under `.artifactize/`) defaults to the **definitions fingerprint** instead: a hash of what the definitions there declare once expanded, each Artifact with its evaluation criteria and its relations. Comments, layout, a macro rewritten to expand to the same declarations, `tags`, titles and execution options such as profiles leave it unchanged.
+  - A **definitions** target (a folder or file `path` under `.artifactize/`) defaults to the **definitions fingerprint** instead: a hash of what the definitions there declare once expanded, each Artifact with its evaluation criteria and its relations. Comments, layout, a macro rewritten to expand to the same declarations, `tags`, titles and execution options such as profiles leave it unchanged.
 - **Custom script**:
   ```rust
   fingerprint = script(command = "python3", args = ["hash.py"], files = ["input.txt"], timeout_ms = 10000)

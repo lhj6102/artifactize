@@ -3,7 +3,7 @@
 Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-cli)을 사용하세요.
 
 대부분의 `artifactize` 하위 명령에서는 하위 명령 이름 앞이나 뒤에 `--repo PATH`, `--state-dir PATH`, `--json` 옵션을 붙일 수 있습니다.
-- `monitor`와 `review`는 데스크톱 앱 실행 단축 명령이므로 `--json`을 받지 않습니다.
+- `monitor`는 기본적으로 데스크톱 앱을 엽니다. `monitor --json`은 앱을 여는 대신 현재 목록을 출력합니다. `review`는 앱을 여는 명령으로, `--json`을 받지 않습니다.
 - `mcp`는 `--repo`와 `--state-dir`를 사용하며, 항상 표준 출력(`stdout`)으로 JSON-RPC 메시지를 보내고 진단 로그는 표준 오류(`stderr`)에 출력합니다.
 - 내장 도구(`artifactize tools <read|list|glob|grep|section|help|open>` 및 단독 `artifactize-tools`)는 현재 작업 디렉터리에서 동작하고, 결과는 도구별 텍스트 또는 JSON 형식으로 출력하며 `--repo`, `--state-dir`, `--json`을 쓰지 않습니다.
 
@@ -50,7 +50,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `doctor` | `--repo PATH` | Verify를 실행할 준비가 됐는지 확인합니다. 상태 디렉터리, 스키마, 제한 설정, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱과 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
 | `limits` | `--signoff-idle-grace SECONDS` | 같은 상태 디렉터리를 쓰는 Run에 공통으로 적용할 한도를 `$STATE/limits.json`에서 조회하거나 설정합니다. | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | 처리할 요청이 남아 있지 않은 Run(`GREEN`/`RED`/`ERROR`/`INCOMPLETE`)의 임시 출력 폴더를 삭제하고 Agent 세션을 정리합니다. `--older-than`을 생략하면 정리 대상인 Run은 완료된 시점과 관계없이 모두 정리하며, `YELLOW` 및 실행 중 Run은 건너뜁니다. | `0` |
-| `monitor [PATH \| --repo PATH \| --all]` | 시작 범위는 하나만 지정할 수 있습니다 | 데스크톱 앱의 **Verify**를 열어 전체 프로젝트 목록을 보여 주거나 `PATH`의 브랜치를 선택합니다. | `0` |
+| `monitor [PATH \| --repo PATH \| --all]` | `--json` | 데스크톱 앱의 **Verify**를 엽니다. `PATH`나 `--repo PATH`를 지정하면 처음에 해당 브랜치나 프로젝트 폴더를 선택합니다. 기본값인 `--all`은 아무 항목도 선택하지 않습니다. `--json`을 쓰면 앱을 열지 않고 현재 목록을 출력합니다. `branches`에는 브랜치별 Run 목록, `selected`에는 선택한 항목(없으면 `null`), `unreadable`에는 읽지 못한 항목이 담깁니다. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | **Review**에서 대기 중인 가장 최근 Human 리뷰를 엽니다. `REQUEST_ID`를 지정하면 필터에 해당하지 않아도 그 요청을 바로 엽니다. | `0` |
 
 `run show`와 `run_show`는 새 Run을 어디서 시작했는지 `origin`에 표시합니다. 값은 `{"kind":"cli"}` 또는 `{"kind":"mcp"}`입니다. Chat에서 MCP 플러그인으로 제출한 Run도 MCP에서 시작한 것으로 표시합니다.
@@ -78,14 +78,14 @@ Verify는 로컬 Run 기록, 캐시, Agent 리뷰 대화, 팀 리뷰 저장소 �
 
 ## MCP stdio 서버 (`artifactize mcp`) {#mcp-stdio-server}
 
-`artifactize mcp`는 표준 입출력(stdio)을 통해 검증 및 비대화형 조회 도구를 제공합니다. MCP 서버는 도구를 호출할 때마다 다음 순서로 대상 프로젝트를 찾습니다.
+Chat을 포함해 MCP에서 Verify를 사용하려면 `artifactize mcp`에 연결해야 합니다. 이 서버는 표준 입출력(stdio)으로 검증, 조회, 플러그인 도구를 제공합니다. 도구를 호출할 때마다 다음 순서로 프로젝트를 찾습니다.
 
 1. 호출할 때 `project` 인자를 지정했다면 그 절대 경로를 먼저 사용합니다.
 2. 그다음에는 서버를 시작할 때 `--repo PATH`로 지정한 경로를 사용합니다. 호스트가 MCP 서버를 프로젝트 폴더 밖에서 실행한다면, 서버를 수동으로 등록할 때 이 옵션을 쓰세요.
-3. 호스트가 알려 주는 첫 번째 로컬 MCP 루트(root)를 사용합니다.
-4. MCP 루트 기능을 지원하지 않는 호스트에서는 서버가 시작된 작업 디렉터리를 사용합니다(단, 서버를 실행한 플러그인 폴더 자체는 제외).
+3. 호스트가 알려 주는 첫 번째 MCP 루트를 사용합니다. 이 루트는 로컬 폴더여야 합니다.
+4. 호스트가 루트를 알려 주지 않으면 서버를 시작한 디렉터리를 사용합니다. 플러그인 폴더에서 시작한 경우는 제외합니다.
 
-서버가 `--repo`, 호스트 MCP 루트, 또는 허용된 시작 디렉터리에서 프로젝트를 찾지 못하면 호출할 때마다 `project`에 절대 경로를 지정하세요. 예를 들어 Codex 플러그인이 `--repo` 없이 플러그인 폴더에서 서버를 시작한 경우가 이에 해당합니다.
+프로젝트를 자동으로 찾지 못하면 호출할 때마다 `project`를 지정하세요. 예를 들어 Codex는 설치한 플러그인의 폴더에서 `--repo` 없이 서버를 시작합니다. 호스트가 나중에 루트를 바꾸더라도 이미 시작한 Run의 프로젝트는 바뀌지 않습니다.
 
 ### MCP 서버 등록 {#register-the-mcp-server}
 
@@ -98,7 +98,7 @@ codex mcp add artifactize -- artifactize mcp                                    
 
 ### 검증 및 조회 도구 {#verification-and-inspection-tools}
 
-모든 MCP 도구에서 `project` 인자에 프로젝트 폴더의 절대 경로를 지정할 수 있으며, 이 인자는 생략할 수 있습니다. 조회 결과를 페이지별로 받을 때는 필요에 따라 `cursor`도 지정할 수 있습니다.
+Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 `run_cancel`을 사용합니다. 그 밖의 도구는 프로젝트나 리뷰 상태를 조회하거나 프로젝트의 플러그인을 관리합니다. 모든 도구에서 `project`를 지정할 수 있습니다. `run_show`를 포함한 조회 도구에서는 결과를 페이지별로 받을 때 `cursor`도 지정할 수 있습니다.
 
 | 도구 | 인자 | 용도 |
 |---|---|---|
@@ -130,13 +130,13 @@ codex mcp add artifactize -- artifactize mcp                                    
 
 MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 Task의 `waiting_signoffs`에서는 대기 중인 승인 요청 일부를 확인할 수 있습니다. 전체 요청을 확인하거나 Task 없이 조회하려면 `run_show`나 `request_list`에서 `DEFERRED` 또는 `WAITING_HUMAN` 요청을 찾으세요.
 
-조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
+서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
 백엔드 로그인이나 로그아웃, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
 
 ## Chat CLI {#chat-cli}
 
-`artifactize-chat`은 작업 공간의 대화와 ACP 에이전트를 관리합니다. 설정 방법과 예시는 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. 모든 명령에서 `--host ssh://[user@]host[:port]`로 원격 Chat에 연결할 수 있습니다. 로컬 Chat에 별도 상태 디렉터리를 지정하려면 `--state-dir PATH`를 쓰세요. `--host`와 함께 쓸 수는 없습니다. `--json`을 쓰면 결과와 실시간 이벤트가 JSON Lines로 출력됩니다.
+`artifactize-chat`은 `artifactize-chat-daemon`을 통해 작업 공간의 대화와 ACP 에이전트를 관리합니다. Chat을 실행할 컴퓨터에 두 프로그램을 모두 설치하세요. 설정 방법과 예시는 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. 모든 명령에서 `--host ssh://[user@]host[:port]`로 원격 Chat에 연결할 수 있습니다. 로컬 Chat에 별도 상태 디렉터리를 지정하려면 `--state-dir PATH`를 쓰세요. `--host`와 함께 쓸 수는 없습니다. `--json`을 쓰면 결과와 실시간 이벤트가 JSON Lines로 출력됩니다.
 
 `run`과 `send`에는 `--agent AGENT`로 ACP 코딩 에이전트를, `--backend BACKEND --model MODEL [--effort EFFORT]`로 직접 연결할 모델을 지정할 수 있습니다. 대상을 지정하지 않으면 `run`은 작업 공간의 기본 대상을 사용합니다(사용 가능한 기본 대상이 있는 경우). `send`는 세션에서 이미 쓰고 있는 대상을 그대로 사용합니다.
 
