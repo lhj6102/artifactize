@@ -41,11 +41,22 @@ fn missing_suffix_uses_the_existing_ancestors_native_case_policy() {
 fn linux_casefold_names_match_expansions_and_canonical_equivalents() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-    let fold = |name| super::fold_name(name).unwrap();
+    let fold = |name| super::NamePolicy::Folded.key(name).unwrap();
     assert_eq!(
         fold(OsStr::new("ÉStraße")),
         fold(OsStr::new("E\u{301}STRASSE"))
     );
     let opaque = OsStr::from_bytes(b"A\xff");
     assert_eq!(fold(opaque), opaque);
+}
+
+// macOS's case-insensitive path key keeps accents but ignores their encoding.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_casefold_preserves_accents_and_unifies_canonical_equivalents() {
+    use std::ffi::OsStr;
+
+    let fold = |name| super::NamePolicy::Folded.key(OsStr::new(name)).unwrap();
+    assert_eq!(fold("Néw"), fold("NE\u{301}W"));
+    assert_ne!(fold("Néw"), fold("NEW"));
 }

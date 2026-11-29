@@ -124,6 +124,15 @@ async fn native_binding_does_not_admit_a_script() {
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
 }
 
+#[test]
+fn a_snapshot_rejects_an_unrelated_file_even_with_the_same_contents() {
+    let fixture = Fixture::new();
+    let first = fixture.script("selected", "same bytes");
+    let second = fixture.script("unrelated", "same bytes");
+    let result = Executable::from_file(&first, File::open(&second).unwrap());
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+}
+
 #[tokio::test]
 async fn modified_bytes_never_reach_spawn() {
     use std::io::Write;

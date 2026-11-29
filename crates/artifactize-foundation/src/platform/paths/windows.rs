@@ -22,7 +22,19 @@ use windows_sys::{
     },
 };
 
-pub(super) fn case_sensitive(path: &Path) -> io::Result<bool> {
+use super::NamePolicy;
+
+pub(super) fn name_policy(path: &Path) -> io::Result<NamePolicy> {
+    case_sensitive(path).map(|sensitive| {
+        if sensitive {
+            NamePolicy::Literal
+        } else {
+            NamePolicy::Folded
+        }
+    })
+}
+
+fn case_sensitive(path: &Path) -> io::Result<bool> {
     let directory = super::super::files::open_no_follow(
         OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES),
         path,

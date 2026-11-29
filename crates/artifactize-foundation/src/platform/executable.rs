@@ -64,18 +64,25 @@ pub struct Executable {
 impl Executable {
     /// Snapshot an executable at the caller's resolved absolute path.
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::from_file(path, open_executable(path)?)
+        require_absolute(path)?;
+        Self::snapshot(path, open_executable(path)?)
     }
 
-    /// Snapshot the handle a caller already opened and inspected, without reopening its path.
-    /// `path` must be the resolved absolute name from which `file` was opened.
-    pub fn from_file(path: &Path, mut file: File) -> io::Result<Self> {
-        if !path.is_absolute() || !file.metadata()?.is_file() {
+    /// Snapshot an already inspected handle only if it is the regular file currently
+    /// named by the resolved absolute path. Hash the inspected handle, not the reopened
+    /// file used for the identity check.
+    pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        require_absolute(path)?;
+        if !file.metadata()?.is_file() || !same_file(&file, path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "executable requires an absolute path and a regular file",
+                "executable handle does not match the resolved file",
             ));
         }
+        Self::snapshot(path, file)
+    }
+
+    fn snapshot(path: &Path, mut file: File) -> io::Result<Self> {
         let digest = file_digest(&mut file)?;
         Ok(Self {
             path: path.to_owned(),
@@ -97,6 +104,16 @@ impl Executable {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
+}
+
+fn require_absolute(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable requires a resolved absolute path",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_image(image: &mut File, expected: DigestBytes) -> io::Result<()> {
