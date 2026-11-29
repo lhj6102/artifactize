@@ -7,10 +7,11 @@ artf agent-focus-then-sweep : files = {
     red_at = "P1"
     instruction = """
       Read the skill @{artf self}. Check its selectors, commands, flags, tools, statuses,
-      exit codes and behaviour against @{artf spec-verify-cli} and @{artf spec-verify-mcp};
-      use @{artf verify-contract-tests} for concrete behavior and @{artf docs-en} for
-      details the seams do not state. Judge accuracy only: an omission is not an issue.
-      Each statement that is wrong or outdated is an issue.
+      exit codes and behavior against @{artf spec-verify-cli} and @{artf spec-verify-mcp},
+      using @{artf spec-verify-engine} for fingerprinting and reuse and @{artf spec-verify-library}
+      for Run and review flows. Use @{artf verify-contract-tests} for concrete behavior and
+      @{artf docs-en} for details the seams do not state. Judge accuracy only: an omission
+      is not an issue. Each statement that is wrong or outdated is an issue.
     """
   }
 

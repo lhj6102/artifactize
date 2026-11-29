@@ -11,8 +11,10 @@ artf agent-hey-arti : files = {
     title = "What the skill recommends exists in today's artifactize"
     red_at = "P1"
     instruction = """
-      Read the skill @{artf self}. Check its commands, tools, statuses and behaviour against
-      @{artf spec-verify-cli} and @{artf spec-verify-mcp}; use @{artf verify-contract-tests} for
+      Read the skill @{artf self}. Check its commands, tools, statuses and behavior against
+      @{artf spec-verify-cli} and @{artf spec-verify-mcp}, using @{artf spec-verify-engine}
+      for declarations and reuse and @{artf spec-verify-library} for status prediction,
+      review flows and the team store. Use @{artf verify-contract-tests} for
       concrete behavior and @{artf docs-en} for the declaration language and details the
       seams do not state. Judge accuracy only: the skill need not cover every feature, and
       an omission is not an issue. Each statement that is wrong or outdated is an issue.
