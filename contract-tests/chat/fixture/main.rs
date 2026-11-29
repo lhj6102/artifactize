@@ -118,18 +118,27 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
-                if prompt.ends_with("remote-cli-live") {
-                    chunk(&mut output, "remote live assistant marker")?;
+                if prompt.ends_with("live cli fixture") {
+                    chunk(&mut output, "live CLI assistant marker")?;
                 }
                 if prompt.ends_with("permission fixture") {
                     send(
                         &mut output,
                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"plan","entries":[{"content":"Fixture plan step","priority":"medium","status":"pending"}]}}}),
                     )?;
-                    send(
-                        &mut output,
-                        json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"change","title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
-                    )?;
+                    let requests: &[_] = if prompt.ends_with("multiple permission fixture") {
+                        &[("consent", "change"), ("other-consent", "another-change")]
+                    } else {
+                        &[("consent", "change")]
+                    };
+                    let mut remaining = requests.len();
+                    let mut cancelled = false;
+                    for (id, call) in requests {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":call,"title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
+                        )?;
+                    }
                     while let Some(response) =
                         receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
                     {
@@ -144,11 +153,19 @@ fn agent() -> Result<()> {
                                     json!({"role":"workspace-action","text":text}),
                                 )?;
                             }
-                            if outcome["outcome"] == "cancelled" {
-                                answer(&mut output, &request, json!({"stopReason":"cancelled"}))?;
-                                continue 'requests;
+                            cancelled |= outcome["outcome"] == "cancelled";
+                            remaining -= 1;
+                            if remaining == 0 {
+                                if cancelled {
+                                    answer(
+                                        &mut output,
+                                        &request,
+                                        json!({"stopReason":"cancelled"}),
+                                    )?;
+                                    continue 'requests;
+                                }
+                                break;
                             }
-                            break;
                         }
                         if response["method"] == "session/cancel" {
                             record(&mut observations, json!({"role":"cancel"}))?;
@@ -230,10 +247,7 @@ fn agent() -> Result<()> {
                             receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
                                 .ok_or("Detached agent lost its ACP peer before the probe reply")?;
                         if reply["id"] == PROBE && reply.get("method").is_none() {
-                            record(
-                                &mut observations,
-                                json!({"role":"detached-progress-reply","code":reply["error"]["code"]}),
-                            )?;
+                            record(&mut observations, json!({"role":"detached-progress-reply"}))?;
                             break;
                         }
                     }
@@ -314,12 +328,14 @@ fn receive_peer(
 }
 
 fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Result<bool> {
-    if response["id"] != "consent" || response.get("method").is_some() {
+    if !matches!(response["id"].as_str(), Some("consent" | "other-consent"))
+        || response.get("method").is_some()
+    {
         return Ok(false);
     }
     record(
         observations,
-        json!({"role":"permission-response","outcome":response["result"]["outcome"]}),
+        json!({"role":"permission-response","id":response["id"],"outcome":response["result"]["outcome"]}),
     )?;
     Ok(true)
 }
@@ -380,6 +396,16 @@ fn skills_in(prompt: &str) -> impl Iterator<Item = (&'static str, &'static str, 
         ),
         ("ordinary", "ordinary-skill", "Instruction for ordinary."),
         ("task", "task-skill", "Instruction for task."),
+        (
+            "fixture",
+            "fixture-identity-skill",
+            "Fixture identity instructions for fixture.",
+        ),
+        (
+            "artifactize",
+            "artifactize-identity-skill",
+            "Fixture identity instructions for artifactize.",
+        ),
     ]
     .into_iter()
     .filter(move |(_, skill, body)| prompt.contains(skill) || prompt.contains(body))

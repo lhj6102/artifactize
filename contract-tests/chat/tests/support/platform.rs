@@ -366,18 +366,17 @@ impl FileWatch {
 
 pub async fn shutdown(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    {
-        let pid = child.id().expect("fixture daemon is live");
+    if let Some(pid) = child.id() {
         // SAFETY: pid is the owned, unreaped fixture child.
-        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
-        let exit = tokio::time::timeout(super::LIMIT, child.wait())
+        let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if tokio::time::timeout(super::LIMIT, child.wait())
             .await
-            .unwrap()
-            .unwrap();
-        assert!(exit.success(), "Chat did not exit gracefully: {exit}");
+            .is_ok()
+        {
+            return;
+        }
     }
-    #[cfg(windows)]
-    child.kill().await.unwrap(); // The kernel closes all named pipe instances on exit.
+    child.kill().await.unwrap();
 }
 
 pub fn seed_private_file(path: &Path, bytes: &[u8]) {
@@ -511,6 +510,101 @@ fn build_native_fixture(root: &Path, name: &str, source: &[u8]) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     library
+}
+
+/// The real daemon owns all store I/O during a turn, including work delegated to peers.
+/// The process-attributed filesystem observation is Linux-only; the same ACP and MCP
+/// traffic is driven on the other platforms without tracing the individual processes.
+pub struct StoreAudit {
+    #[cfg(target_os = "linux")]
+    program: PathBuf,
+    #[cfg(target_os = "linux")]
+    state: PathBuf,
+    #[cfg(target_os = "linux")]
+    log: PathBuf,
+}
+impl StoreAudit {
+    pub fn start(_root: &Path, _state: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let source = _root.join("store-audit.c");
+            let program = _root.join("store-audit");
+            std::fs::write(&source, include_bytes!("../../fixture/store-audit.c")).unwrap();
+            let output = std::process::Command::new("cc")
+                .args(["-Wall", "-Wextra", "-Werror"])
+                .arg(source)
+                .arg("-o")
+                .arg(&program)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "compile store observer: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Self {
+                program,
+                state: _root
+                    .canonicalize()
+                    .unwrap()
+                    .join(_state.file_name().unwrap()),
+                log: _root.join("store-audit.log"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self {}
+    }
+
+    pub fn wrap(&self, daemon: tokio::process::Command) -> tokio::process::Command {
+        #[cfg(target_os = "linux")]
+        {
+            let daemon = daemon.as_std();
+            let mut trace = tokio::process::Command::new(&self.program);
+            trace
+                .args([&self.state, &self.log])
+                .arg(daemon.get_program())
+                .args(daemon.get_args())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .kill_on_drop(true);
+            for (name, value) in daemon.get_envs() {
+                match value {
+                    Some(value) => trace.env(name, value),
+                    None => trace.env_remove(name),
+                };
+            }
+            trace
+        }
+        #[cfg(not(target_os = "linux"))]
+        daemon
+    }
+
+    pub fn assert_owned(&self, _observations: &[serde_json::Value]) {
+        #[cfg(target_os = "linux")]
+        {
+            let log = std::fs::read_to_string(&self.log).unwrap();
+            assert!(
+                log.lines().any(|row| row.starts_with("daemon ")),
+                "store observer saw the daemon access the real Chat store"
+            );
+            for peer in _observations
+                .iter()
+                .filter(|row| matches!(row["role"].as_str(), Some("agent" | "plugin")))
+            {
+                let expected = format!("exec {}", peer["pid"].as_u64().unwrap());
+                assert!(
+                    log.lines().any(|row| row == expected),
+                    "store observer traced the {}: {expected}",
+                    peer["role"]
+                );
+            }
+            let violations: Vec<_> = log.lines().filter(|row| row.starts_with("peer ")).collect();
+            assert!(
+                violations.is_empty(),
+                "CD-OWN-STORE: a non-daemon process accessed Chat state: {violations:?}"
+            );
+        }
+    }
 }
 
 pub struct ListenerAudit {

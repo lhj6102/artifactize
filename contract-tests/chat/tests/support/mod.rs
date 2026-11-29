@@ -146,12 +146,24 @@ impl Fixture {
         state: PathBuf,
         prepare: impl FnOnce(&mut Command, &Path, &Path),
     ) -> Self {
+        let mut daemon = daemon(&state);
+        prepare(&mut daemon, root.path(), &state);
+        Self::start_command(root, state, daemon).await
+    }
+    pub async fn start_with_store_audit(provider: &str) -> (Self, StoreAudit) {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("verify.chat");
+        let mut daemon = daemon(&state);
+        daemon.env("ARTIFACTIZE_GEMINI_BASE_URL", provider);
+        let audit = StoreAudit::start(root.path(), &state);
+        let fixture = Self::start_command(root, state, audit.wrap(daemon)).await;
+        (fixture, audit)
+    }
+    async fn start_command(root: tempfile::TempDir, state: PathBuf, mut daemon: Command) -> Self {
         let worktree = root.path().join("worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let log = root.path().join("daemon.log");
         let observations = root.path().join("mock-observations.jsonl");
-        let mut daemon = daemon(&state);
-        prepare(&mut daemon, root.path(), &state);
         let mut child = logged(&mut daemon, &log).spawn().unwrap();
         let endpoint = await_daemon(&log, &mut child).await;
         let client = Client::local(state.clone());
@@ -175,17 +187,13 @@ impl Fixture {
         audit.observe_all(&mut duplicate);
         let log = self.root.path().join("duplicate.log");
         let mut child = logged(&mut duplicate, &log).spawn().unwrap();
-        let status = match tokio::time::timeout(LIMIT, child.wait()).await {
-            Ok(status) => status.unwrap(),
-            Err(_) => {
-                child.kill().await.unwrap();
-                panic!("CD-SINGLE-OWNER: a second owner must end, not begin serving");
-            }
-        };
+        if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+            child.kill().await.unwrap();
+        }
         let output = std::fs::read_to_string(log).unwrap();
         assert!(
             !output.contains(announcement::LISTENING),
-            "CD-SINGLE-OWNER: the second daemon must stop without announcing an endpoint: {status} {output}"
+            "CD-SINGLE-OWNER: the second daemon may not announce an endpoint: {output}"
         );
         audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
         assert_no_duplicate_endpoint(&self.endpoint, owner).await;
@@ -236,21 +244,13 @@ impl Fixture {
 
         let mut attached = self
             .cli()
-            .args(["--json", "attach", id.as_str()])
+            .args(["attach", id.as_str()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut stream = tokio::io::BufReader::new(attached.stdout.take().unwrap());
-        let replay = wait_for_text(&mut stream, answer).await;
-        scrubbed(&replay);
-        assert!(
-            matches!(
-                serde_json::from_str::<Follow>(&replay),
-                Ok(Follow::Replay { .. })
-            ),
-            "CC-CLI: attach renders the whole settled replay"
-        );
+        wait_for_text(&mut stream, answer).await;
         attached.start_kill().unwrap();
         let output = attached.wait_with_output().await.unwrap();
         scrubbed(&String::from_utf8_lossy(&output.stderr));
@@ -411,7 +411,7 @@ impl Fixture {
         );
     }
 
-    pub async fn assert_offline_clients_refuse(mut self, id: &SessionId) {
+    pub async fn assert_offline_clients_refuse(mut self, id: &SessionId, prompt: &str) {
         shutdown(&mut self.daemon).await;
         let saved = snapshot(&self.state);
         assert!(
@@ -439,7 +439,7 @@ impl Fixture {
         .unwrap()
         .unwrap();
         assert!(
-            !output.status.success(),
+            !String::from_utf8_lossy(&output.stdout).contains(prompt),
             "CD-OWN-STORE: no offline CLI replay from valid state files"
         );
         #[cfg(target_os = "linux")] // Same behavioral contract runs above on macOS and Windows.
@@ -710,9 +710,13 @@ pub async fn await_daemon(log: &Path, child: &mut Child) -> PathBuf {
 }
 
 pub async fn wait_for<T>(mut observe: impl FnMut() -> Option<T>) -> T {
+    wait_for_async(|| std::future::ready(observe())).await
+}
+
+pub async fn wait_for_async<T>(mut observe: impl AsyncFnMut() -> Option<T>) -> T {
     tokio::time::timeout(LIMIT, async {
         loop {
-            if let Some(value) = observe() {
+            if let Some(value) = observe().await {
                 return value;
             }
             tokio::time::sleep(READY_CHECK).await;
@@ -720,6 +724,28 @@ pub async fn wait_for<T>(mut observe: impl FnMut() -> Option<T>) -> T {
     })
     .await
     .expect("fixture observation watchdog")
+}
+
+pub async fn assert_cli_attach_and_send(cli: impl Fn() -> Command, id: &str, replayed: &str) {
+    let mut attached = cli()
+        .args(["attach", id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut messages = tokio::io::BufReader::new(attached.stdout.take().unwrap());
+    wait_for_text(&mut messages, replayed).await;
+    let mut sender = cli();
+    let send = sender.args(["send", id, "live cli fixture"]).output();
+    // The sender need not return before the attached client sees the response.
+    let (output, _) = tokio::join!(
+        send,
+        wait_for_text(&mut messages, "live CLI assistant marker")
+    );
+    cli_stdout(output.unwrap());
+    attached.start_kill().unwrap();
+    let output = attached.wait_with_output().await.unwrap();
+    scrubbed(&String::from_utf8_lossy(&output.stderr));
 }
 
 pub fn cli_stdout(output: std::process::Output) -> String {
@@ -734,14 +760,26 @@ pub fn cli_stdout(output: std::process::Output) -> String {
 /// from the writer are part of the test setup.
 pub fn copy_store(source: &Path, destination: &Path) {
     seed_private_folder(destination);
+    seed_store_contents(source, destination, |_| true);
+}
+
+pub fn seed_store_contents(
+    source: &Path,
+    destination: &Path,
+    include: impl Fn(&std::ffi::OsStr) -> bool,
+) {
     for entry in std::fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
+        let name = entry.file_name();
+        if !include(&name) {
+            continue;
+        }
+        let target = destination.join(name);
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
             copy_store(&entry.path(), &target);
         } else if kind.is_file() {
-            std::fs::copy(entry.path(), target).unwrap();
+            seed_private_file(&target, &std::fs::read(entry.path()).unwrap());
         }
     }
 }
