@@ -16,63 +16,57 @@ pub(super) fn linked(uri: &str) -> Option<RunId> {
     uri.strip_prefix(RUN_LINK)?.parse().ok()
 }
 
-/// The Runs `block` refers to, in its order: the links of a Task or of a tool's result, and
-/// the `{run}` a completed Task's result carries.
+/// The Runs `block` refers to, in order, from relayed links or an MCP result.
 pub(super) fn runs(block: &Block) -> Vec<RunId> {
     let mut found = Vec::new();
-    let mut add = |run: Option<RunId>| {
-        if let Some(run) = run
-            && !found.contains(&run)
-        {
+    let mut add = |run| {
+        if !found.contains(&run) {
             found.push(run);
         }
     };
     match block {
         Block::Task { task } => {
-            for link in &task.links {
-                add(linked(&link.uri));
-            }
-            if let Some(result) = task.result.as_deref().and_then(json) {
-                for uri in resource_links(&result) {
-                    add(linked(uri));
-                }
-                add(result["structuredContent"]["run"]
-                    .as_str()
-                    .and_then(|run| run.parse().ok()));
+            task.links
+                .iter()
+                .filter_map(|link| linked(&link.uri))
+                .for_each(&mut add);
+            if let Some(result) = &task.result {
+                add_result_runs(result, add);
             }
         }
-        Block::Links { links } => {
-            for link in links {
-                add(linked(&link.uri));
-            }
-        }
+        Block::Links { links } => links
+            .iter()
+            .filter_map(|link| linked(&link.uri))
+            .for_each(add),
         Block::Tool {
             result: Some(result),
             ..
-        } => {
-            if let Some(output) = json(&result.output) {
-                for uri in resource_links(&output) {
-                    add(linked(uri));
-                }
-            }
-        }
+        } => add_result_runs(&result.output, add),
         _ => {}
     }
     found
 }
 
-fn json(text: &str) -> Option<Value> {
-    serde_json::from_str(text).ok()
-}
-
-/// The URIs of an MCP tool result's `resource_link` content.
-fn resource_links(result: &Value) -> impl Iterator<Item = &str> {
+/// A Task's result and an ordinary tool result carry the same typed Run reference.
+/// A result without a usable typed reference can still link to Runs in its content.
+fn add_result_runs(text: &str, mut add: impl FnMut(RunId)) {
+    let Ok(result) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    if let Some(run) = result["structuredContent"]["run"]
+        .as_str()
+        .and_then(|run| run.parse().ok())
+    {
+        add(run);
+        return;
+    }
     result["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "resource_link")
-        .filter_map(|block| block["uri"].as_str())
+        .filter_map(|block| linked(block["uri"].as_str()?))
+        .for_each(add);
 }
 
 /// The Run `run` of the Verify state `state` as its reference shows it; a Run this state
@@ -104,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_recognised_in_task_links_results_and_tool_results_but_not_elsewhere() {
+    fn a_run_is_recognised_in_task_links_and_results_but_not_conversation_text() {
         let working = Block::Task {
             task: Task {
                 id: "task".into(),
@@ -139,7 +133,17 @@ mod tests {
             },
         };
         assert_eq!(runs(&completed), [run("run-done")]);
-        let tool = Block::Tool {
+        assert!(
+            runs(&Block::Text {
+                text: "artifactize:run/run-text".into()
+            })
+            .is_empty()
+        );
+        assert_eq!(linked("artifactize:run/../escape"), None);
+    }
+
+    fn tool(output: &str) -> Block {
+        Block::Tool {
             call_id: None,
             name: "artifactize__verify".into(),
             plugin_name: Some("artifactize".into()),
@@ -147,7 +151,7 @@ mod tests {
             title: None,
             arguments: "{}".into(),
             result: Some(ToolResult {
-                output: r#"{"content":[{"type":"resource_link","uri":"artifactize:run/run-tool","name":"run-tool"}]}"#.into(),
+                output: output.into(),
                 failed: Some(false),
                 exit_code: None,
                 omitted_lines: 0,
@@ -158,14 +162,24 @@ mod tests {
             summary: String::new(),
             locations: Vec::new(),
             diff: None,
-        };
-        assert_eq!(runs(&tool), [run("run-tool")]);
-        assert!(
-            runs(&Block::Text {
-                text: "artifactize:run/run-text".into()
-            })
-            .is_empty()
-        );
-        assert_eq!(linked("artifactize:run/../escape"), None);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_verify_result_needs_only_the_typed_run() {
+        let result = tool(r#"{"structuredContent":{"run":"run-tool"}}"#);
+        assert_eq!(runs(&result), [run("run-tool")]);
+    }
+
+    #[test]
+    fn result_resource_links_are_a_fallback_for_the_typed_run() {
+        let mut result = serde_json::json!({
+            "content": [{"type": "resource_link", "uri": "artifactize:run/run-link", "name": "run-link"}]
+        });
+        assert_eq!(runs(&tool(&result.to_string())), [run("run-link")]);
+        result["structuredContent"] = serde_json::json!({"run": "run-typed"});
+        assert_eq!(runs(&tool(&result.to_string())), [run("run-typed")]);
+        result["structuredContent"]["run"] = serde_json::json!("../escape");
+        assert_eq!(runs(&tool(&result.to_string())), [run("run-link")]);
     }
 }

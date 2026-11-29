@@ -292,6 +292,32 @@ fn private_files_payload() {
 }
 
 #[test]
+fn fnd_private_recursive_create_repairs_legacy_state_and_refuses_links() {
+    let root = temp_in(&env::temp_dir());
+    let shared = root.path().join("shared directory");
+    fs::create_dir(&shared).unwrap();
+    platform::share(&shared);
+
+    let legacy = shared.join("legacy state");
+    fs::create_dir(&legacy).unwrap();
+    platform::share(&legacy);
+    let alias = platform::directory_alias(&legacy, &shared.join("legacy alias"));
+    assert!(create_private_dir_all(&alias).is_err());
+
+    let record = legacy.join("record");
+    fs::write(&record, b"already stored").unwrap();
+    create_private_dir_all(&legacy).unwrap();
+    create_private_dir_all(&legacy).unwrap();
+    platform::assert_owner_only(&legacy);
+    assert_eq!(fs::read(record).unwrap(), b"already stored");
+
+    let private = shared.join("new parent").join("private directory");
+    create_private_dir_all(&private).unwrap();
+    platform::assert_owner_only(private.parent().unwrap());
+    platform::assert_owner_only(&private);
+}
+
+#[test]
 fn fnd_spawn_snapshot_only_accepts_the_file_at_the_resolved_path() {
     let root = temp_in(&env::temp_dir());
     let selected = fs::canonicalize(root.path()).unwrap().join("selected");
@@ -364,6 +390,36 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
             == canonical_target(&real.join("UNCREATED/NÉW ENTRY")).unwrap(),
         insensitive,
     );
+}
+
+#[test]
+fn fnd_paths_parent_navigation_agrees_with_native_lookup() {
+    let root = temp_in(&env::temp_dir());
+    let victim = root.path().join("victim");
+    fs::write(&victim, b"victim").unwrap();
+    let spelling = root.path().join("missing").join("..").join("victim");
+    match fs::canonicalize(&spelling) {
+        Ok(native) => {
+            assert_eq!(native, fs::canonicalize(&victim).unwrap());
+            assert_eq!(
+                canonical_target(&spelling).unwrap(),
+                canonical_target(&victim).unwrap()
+            );
+            assert_eq!(
+                fs::canonicalize(resolve_target(&spelling).unwrap()).unwrap(),
+                native
+            );
+            assert!(paths_equal(&spelling, &victim));
+        }
+        Err(native) => {
+            assert_eq!(
+                canonical_target(&spelling).unwrap_err().kind(),
+                native.kind()
+            );
+            assert_eq!(resolve_target(&spelling).unwrap_err().kind(), native.kind());
+            assert!(!paths_equal(&spelling, &victim));
+        }
+    }
 }
 
 #[test]
