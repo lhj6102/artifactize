@@ -98,33 +98,51 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// How to key a new directory entry when the native spelling is not yet on disk.
+#[derive(Clone, Copy)]
+pub(super) enum NamePolicy {
+    Literal,
+    Folded,
+    #[cfg(target_os = "linux")]
+    Upcase,
+}
+
+impl NamePolicy {
+    pub(super) fn key(self, name: &OsStr) -> io::Result<OsString> {
+        match self {
+            Self::Literal => Ok(name.to_owned()),
+            Self::Folded => {
+                #[cfg(not(target_os = "macos"))]
+                return Ok(native::fold(name));
+                #[cfg(target_os = "macos")]
+                native::fold(name)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Upcase => Ok(native::upcase(name)),
+        }
+    }
+}
+
 /// A missing component cannot report its on-disk spelling. Use the closest
-/// existing directory's native case policy for the uncreated suffix.
+/// existing directory's native name policy for the uncreated suffix.
 fn normalize_missing(path: &mut PathBuf, name: &OsStr) -> io::Result<()> {
-    let sensitive = path
+    let policy = path
         .ancestors()
         .skip(1)
-        .find_map(|parent| match directory_case_sensitive(parent) {
+        .find_map(|parent| match directory_name_policy(parent) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             result => Some(result),
         })
         .ok_or(io::ErrorKind::NotFound)??;
-    if !sensitive {
+    if !matches!(policy, NamePolicy::Literal) {
         path.pop();
-        push_name(path, &fold_name(name)?);
+        push_name(path, &policy.key(name)?);
     }
     Ok(())
 }
 
-pub(super) fn directory_case_sensitive(path: &Path) -> io::Result<bool> {
-    native::case_sensitive(path)
-}
-
-pub(super) fn fold_name(name: &OsStr) -> io::Result<OsString> {
-    #[cfg(not(target_os = "macos"))]
-    return Ok(native::fold(name));
-    #[cfg(target_os = "macos")]
-    native::fold(name)
+pub(super) fn directory_name_policy(path: &Path) -> io::Result<NamePolicy> {
+    native::name_policy(path)
 }
 
 // Unix must resolve a link before stepping up from its target; Windows normalizes

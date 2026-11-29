@@ -292,6 +292,21 @@ fn private_files_payload() {
 }
 
 #[test]
+fn fnd_spawn_snapshot_only_accepts_the_file_at_the_resolved_path() {
+    let root = temp_in(&env::temp_dir());
+    let selected = fs::canonicalize(root.path()).unwrap().join("selected");
+    let unrelated = selected.with_file_name("unrelated");
+    fs::write(&selected, b"selected bytes").unwrap();
+    fs::write(&unrelated, b"unrelated bytes").unwrap();
+
+    let direct = Executable::open(&selected).unwrap();
+    let inspected = Executable::from_file(&selected, fs::File::open(&selected).unwrap()).unwrap();
+    assert_eq!(inspected.path(), &selected);
+    assert_eq!(inspected.sha256(), direct.sha256());
+    assert!(Executable::from_file(&selected, fs::File::open(&unrelated).unwrap()).is_err());
+}
+
+#[test]
 fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
     let root = temp_in(&env::temp_dir());
     let real = root.path().join("native directory");
@@ -348,5 +363,24 @@ fn fnd_paths_normalizes_native_aliases_and_uncreated_suffixes() {
         canonical_target(&authored).unwrap()
             == canonical_target(&real.join("UNCREATED/NÉW ENTRY")).unwrap(),
         insensitive,
+    );
+}
+
+#[test]
+fn fnd_paths_preserves_native_unicode_equivalence_in_missing_names() {
+    let root = temp_in(&env::temp_dir());
+    let parent = root.path();
+    fs::create_dir(parent.join("Café")).unwrap();
+    let native_alias = parent.join("CAFE\u{301}").try_exists().unwrap();
+    let authored = parent.join("Uncreated").join("Café");
+    let alternate = parent.join("UNCREATED").join("CAFE\u{301}");
+    let canonical = canonical_target(&authored).unwrap();
+    assert_eq!(
+        canonical == canonical_target(&alternate).unwrap(),
+        native_alias
+    );
+    assert_ne!(
+        canonical,
+        canonical_target(&parent.join("Uncreated/Cafe")).unwrap()
     );
 }

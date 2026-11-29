@@ -221,9 +221,11 @@ pub fn verified_path(_file: &File, root: &Path, names: &[&OsStr]) -> io::Result<
 
 /// Test Linux's known filesystem policies without assuming unknown mounts are folded.
 #[cfg(target_os = "linux")]
-pub(in crate::platform) fn native_case_sensitive(directory: &File) -> io::Result<Option<bool>> {
-    let volume = rustix::fs::fstatfs(directory)?;
-    Ok(match volume.f_type as u64 {
+pub(in crate::platform) fn native_case_sensitive(
+    directory: &File,
+    filesystem: rustix::fs::FsWord,
+) -> Option<bool> {
+    match filesystem as u64 {
         kind if kind == libc::EXT4_SUPER_MAGIC as u64 || kind == libc::F2FS_SUPER_MAGIC as u64 => {
             // Linux FS_CASEFOLD_FL. Old filesystems sharing ext4's magic may not report flags.
             const CASEFOLD: u32 = 0x4000_0000;
@@ -235,13 +237,14 @@ pub(in crate::platform) fn native_case_sensitive(directory: &File) -> io::Result
             Some(true)
         }
         _ => None,
-    })
+    }
 }
 
 /// Strict scoped lookup cannot assume an unknown mount distinguishes case variants.
 #[cfg(target_os = "linux")]
 pub fn case_sensitive(directory: &File) -> io::Result<bool> {
-    Ok(native_case_sensitive(directory)?.unwrap_or(false))
+    let volume = rustix::fs::fstatfs(directory)?;
+    Ok(native_case_sensitive(directory, volume.f_type).unwrap_or(false))
 }
 
 /// No portable Unix API can prove that a mount doesn't alias case variants.

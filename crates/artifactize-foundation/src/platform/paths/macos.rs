@@ -9,13 +9,20 @@ use core_foundation_sys::{
     base::CFRelease,
     string::{
         CFMutableStringRef, CFStringAppendCharacters, CFStringCreateMutable, CFStringFold,
-        CFStringGetCharacters, CFStringGetLength, kCFCompareCaseInsensitive,
+        CFStringGetCharacters, CFStringGetLength, CFStringNormalize, kCFCompareCaseInsensitive,
+        kCFStringNormalizationFormD,
     },
 };
 
-pub(super) fn case_sensitive(path: &Path) -> io::Result<bool> {
+use super::NamePolicy;
+
+pub(super) fn name_policy(path: &Path) -> io::Result<NamePolicy> {
     let directory = super::super::private::macos::open_directory_for_acl(path)?;
-    super::super::files::case_sensitive(&directory)
+    Ok(if super::super::files::case_sensitive(&directory)? {
+        NamePolicy::Literal
+    } else {
+        NamePolicy::Folded
+    })
 }
 
 struct StringRef(CFMutableStringRef);
@@ -43,6 +50,9 @@ pub(super) fn fold(name: &OsStr) -> io::Result<OsString> {
     // locale-independent case folding, even when the user's language changes.
     unsafe {
         CFStringAppendCharacters(text.0, utf16.as_ptr(), utf16.len() as isize);
+        // APFS and HFS+ compare canonical equivalents. Case folding alone is not
+        // a canonical decomposition, and diacritic-insensitive folding loses accents.
+        CFStringNormalize(text.0, kCFStringNormalizationFormD);
         CFStringFold(text.0, kCFCompareCaseInsensitive, ptr::null());
     }
     // SAFETY: the owned string remains live and the output is exactly its UTF-16 length.
