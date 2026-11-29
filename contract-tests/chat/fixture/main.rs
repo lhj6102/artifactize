@@ -358,14 +358,15 @@ fn wait_for_file(path: &std::path::Path) {
 }
 
 // A failing test may kill the daemon while a peer is blocked in a tool or pipe.
-// The test's scratch directory also bounds that peer's lifetime when it unwinds.
+// A separate lease lets the fixture stop that peer before removing its working directory.
 fn exit_with_fixture(observations: &std::path::Path) {
     let root = observations
         .parent()
         .expect("fixture observations have a directory")
         .to_owned();
+    let lease = std::env::var_os("CHAT_FIXTURE_PEER_LEASE").map(PathBuf::from);
     std::thread::spawn(move || {
-        while root.is_dir() {
+        while root.is_dir() && lease.as_ref().is_none_or(|lease| lease.is_file()) {
             std::thread::sleep(CONTROL_CHECK);
         }
         std::process::exit(0);

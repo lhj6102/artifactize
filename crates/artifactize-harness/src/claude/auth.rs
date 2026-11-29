@@ -331,7 +331,7 @@ pub async fn login_with(
             ));
         }
     };
-    let input = child.stdin().take();
+    let mut input = child.stdin().take().expect("stdin is piped");
     let stdout = child.stdout().take().expect("stdout is piped");
     let stderr = child.stderr().take();
     let signing_in = async {
@@ -343,7 +343,8 @@ pub async fn login_with(
         while reader
             .read_until(b'\n', &mut bytes)
             .await
-            .is_ok_and(|read| read > 0)
+            .map_err(|error| format!("Cannot read Claude Code's sign-in output: {error}."))?
+            > 0
         {
             let line = crate::platform::output_line(&bytes);
             let text = crate::platform::output_text(line);
@@ -360,32 +361,37 @@ pub async fn login_with(
             }
             bytes.clear();
         }
-        said
+        Ok(said)
     };
-    let paste = async {
+    let paste = async move {
         // Held open until a code arrives: without one, only the browser finishes the sign-in.
-        let mut input = input;
         if let Some(pasted) = pasted
             && let Ok(pasted) = pasted.await
         {
             let code = code(&pasted)?;
-            if let Some(mut input) = input.take() {
-                // One code per sign-in: Claude Code reads it, then its input closes. A failed
-                // write means Claude Code already exited, which ends the sign-in on its own.
-                let _ = input.write_all(format!("{code}\n").as_bytes()).await;
-            }
+            input
+                .write_all(format!("{code}\n").as_bytes())
+                .await
+                .map_err(|error| {
+                    format!("Cannot send the sign-in code to Claude Code: {error}.")
+                })?;
+            // One code per sign-in: Claude Code reads it, then its input closes.
+            drop(input);
         }
         std::future::pending::<Result<(), String>>().await
     };
     let (said, errors, exited) = tokio::select! {
         biased;
-        ended = async { tokio::join!(signing_in, tail(stderr), child.wait_leader()) } => ended,
+        ended = async {
+            tokio::try_join!(signing_in, async { Ok(tail(stderr).await) }, async {
+                child.wait_leader().await.map_err(|error| format!("Cannot wait for Claude Code: {error}."))
+            })
+        } => ended?,
         Err(error) = paste => return Err(error),
         () = tokio::time::sleep_until(deadline) => {
             return Err("Claude Code sign-in timed out; run `artifactize login claude-agent` again.".into());
         }
     };
-    let exited = exited.map_err(|error| format!("Cannot wait for Claude Code: {error}."))?;
     // Claude Code ended on its own: what it started, such as the browser, goes on.
     child
         .release()

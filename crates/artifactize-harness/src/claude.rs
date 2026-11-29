@@ -79,8 +79,7 @@ pub async fn probe(host: Host<'_>, cancellation: &CancellationToken) -> Result<P
         _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
         initialized = channel.initialize(None) => initialized,
     };
-    let stderr = running.stop(channel).await;
-    let initialized = initialized.map_err(|failure| with_stderr(failure, &stderr))?;
+    let initialized = after_stop(initialized, running.stop(channel).await, with_stderr)?;
     Ok(Probe {
         version: initialized.claude_code_version,
         account: initialized.account,
@@ -320,11 +319,31 @@ async fn close<T, I: Io>(
     if let Err(failure) = &result {
         conversation.fail(failure);
     }
-    let stderr = running.stop(conversation.channel).await;
-    result.map_err(|failure| match failure.code {
-        Code::ProviderError | Code::AgentError => with_stderr(failure, &stderr),
-        _ => failure,
-    })
+    after_stop(
+        result,
+        running.stop(conversation.channel).await,
+        |failure, stderr| match failure.code {
+            Code::ProviderError | Code::AgentError => with_stderr(failure, stderr),
+            _ => failure,
+        },
+    )
+}
+
+/// Keep a failure's classification, but do not report success if cleanup failed.
+fn after_stop<T>(
+    result: Result<T, Failure>,
+    stopped: Result<String, Failure>,
+    output: impl FnOnce(Failure, &str) -> Failure,
+) -> Result<T, Failure> {
+    match (result, stopped) {
+        (result, Ok(stderr)) => result.map_err(|failure| output(failure, &stderr)),
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(mut failure), Err(cleanup)) => {
+            failure.message.push(' ');
+            failure.message.push_str(&cleanup.message);
+            Err(failure)
+        }
+    }
 }
 
 #[cfg(test)]
