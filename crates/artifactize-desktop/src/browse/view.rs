@@ -250,6 +250,7 @@ pub enum RunOrigin {
         session_id: crate::ids::SessionKey,
         title: String,
     },
+    Unknown,
 }
 
 impl From<&artifactize_core::runs::Origin> for RunOrigin {
@@ -258,7 +259,7 @@ impl From<&artifactize_core::runs::Origin> for RunOrigin {
         match origin {
             Origin::Cli => Self::Cli,
             Origin::Mcp => Self::Mcp,
-            Origin::Unknown => Self::Mcp,
+            Origin::Unknown => Self::Unknown,
         }
     }
 }
