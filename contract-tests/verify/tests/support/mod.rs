@@ -3,6 +3,7 @@ pub(crate) mod platform;
 pub(crate) mod provider;
 pub(crate) mod wire;
 
+use artifactize_core::agent::session::{End, Event, Kind};
 pub(crate) use client::Host;
 use serde_json::Value;
 use std::{
@@ -224,55 +225,70 @@ pub(crate) fn json_output(output: &Output) -> Value {
     })
 }
 
-/// Review payloads may mention other protocols in prose, but are not containers for
-/// their event objects, even below an otherwise valid Verify event.
-pub(crate) fn assert_verify_records(value: &Value) {
-    match value {
-        Value::Object(record) => {
-            let discriminator = ["kind", "type", "method", "protocol"]
-                .iter()
-                .filter_map(|key| record.get(*key).and_then(Value::as_str))
-                .map(str::to_ascii_lowercase)
-                .any(|tag| {
-                    tag == "chat"
-                        || tag.starts_with("acp")
-                        || tag.starts_with("chat/")
-                        || tag.starts_with("session/")
-                        || matches!(tag.as_str(), "handoff" | "task" | "links" | "notice")
-                });
-            let foreign_field = record.keys().any(|key| {
-                let key = key.to_ascii_lowercase().replace(['-', '_'], "");
-                key.starts_with("chat")
-                    || key.starts_with("acp")
-                    || matches!(key.as_str(), "sessionupdate" | "jsonrpc")
-            });
-            let chat_answer = record.get("kind").and_then(Value::as_str) == Some("answer")
-                && record.contains_key("outcome");
-            assert!(
-                !discriminator && !foreign_field && !chat_answer,
-                "VE-OWN-RECORDS: foreign protocol data is nested in saved Verify records: {value}"
-            );
-            record.values().for_each(assert_verify_records);
+pub(crate) fn verify_session_events<'a>(session: &'a Value, surface: &str) -> &'a [Value] {
+    let events = session["events"]
+        .as_array()
+        .filter(|events| !events.is_empty())
+        .unwrap_or_else(|| panic!("VE-OWN-RECORDS: {surface} must expose saved review events"));
+    for (index, record) in events.iter().enumerate() {
+        require_verify_record(record).unwrap_or_else(|error| {
+            panic!(
+                "VE-OWN-RECORDS: {surface} record {index} is not a Verify event: {error}: {record}"
+            )
+        });
+    }
+    events
+}
+
+fn require_verify_record(record: &Value) -> Result<(), String> {
+    let event: Event = serde_json::from_value(record.clone()).map_err(|error| error.to_string())?;
+    // The reader preserves legacy fields in headers and verdicts. Fresh reviews
+    // of these fixtures have only the current Verify fields.
+    match &event.kind {
+        Kind::Review(header) if !header.extra.is_empty() => {
+            return Err(format!(
+                "undeclared header fields: {:?}",
+                header.extra.keys()
+            ));
         }
-        Value::Array(values) => values.iter().for_each(assert_verify_records),
-        Value::String(text) => {
-            // Tool results and metadata can carry JSON as escaped text. Decode it
-            // instead of treating an opaque string as proof of a native record.
-            if let Ok(nested) = serde_json::from_str::<Value>(text) {
-                assert_verify_records(&nested);
-            } else {
-                for nested in text
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                {
-                    if nested.is_object() || nested.is_array() || nested.is_string() {
-                        assert_verify_records(&nested);
-                    }
-                }
-            }
+        Kind::End(End::Completed(result)) if !result.earlier.is_empty() => {
+            return Err(format!(
+                "undeclared verdict fields: {:?}",
+                result.earlier.keys()
+            ));
         }
         _ => {}
     }
+    // Parsing alone can ignore fields. Require the complete wire shape, while leaving
+    // provider parameters, tool values, and prose as payloads rather than event records.
+    let canonical = serde_json::to_value(event).map_err(|error| error.to_string())?;
+    if &canonical != record {
+        return Err(format!("expected the Verify wire shape {canonical}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_record_shape_rejects_generic_chat_messages() {
+    use serde_json::json;
+
+    let verify = json!({
+        "kind": "message", "turn": 1,
+        "message": {"role": "assistant", "id": "msg_fixture", "content": [{"type": "text", "text": "fixture"}]}
+    });
+    require_verify_record(&verify).expect("VE-OWN-RECORDS: a native Verify message is accepted");
+    let foreign = json!({"kind": "message", "role": "assistant", "content": "fixture"});
+    assert!(
+        require_verify_record(&foreign).is_err(),
+        "VE-OWN-RECORDS: a generic Chat message is not a Verify message"
+    );
+    let mut mixed = verify;
+    mixed["role"] = foreign["role"].clone();
+    mixed["content"] = foreign["content"].clone();
+    assert!(
+        require_verify_record(&mixed).is_err(),
+        "VE-OWN-RECORDS: a valid Verify envelope cannot carry foreign record fields"
+    );
 }
 
 pub(crate) async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
