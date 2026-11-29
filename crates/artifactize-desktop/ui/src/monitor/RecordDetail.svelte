@@ -35,6 +35,7 @@
   } = $props();
 
   const origin = $derived(run?.origin ?? null);
+  const ORIGIN_LABELS = { cli: "CLI", mcp: "MCP client", unknown: "Unknown" };
   const agent = $derived(detail.profile === "agent" && detail.request !== null);
   /** The name of the request's log, if it has one. */
   class LogAvailability { request = $state<string | null>(null); }
@@ -114,7 +115,7 @@
         {#if origin.kind === "chat"}
           Chat · {origin.title}
         {:else}
-          {origin.kind === "mcp" ? "MCP client" : "CLI"}
+          {ORIGIN_LABELS[origin.kind]}
         {/if}
       </dd>
     {/if}

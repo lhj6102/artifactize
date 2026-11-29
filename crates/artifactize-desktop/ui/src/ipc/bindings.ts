@@ -1395,7 +1395,7 @@ export type RunFinished = {
 
 export type RunOrigin = { kind: "cli" } | { kind: "mcp" } | 
 /**  A Chat session whose conversation refers to the Run, found through Chat. */
-{ kind: "chat"; sessionId: string; title: string };
+{ kind: "chat"; sessionId: string; title: string } | { kind: "unknown" };
 
 /**  A Run's outcome as its Detail leads with it: what its header row leaves out. */
 export type RunOutcome = {
