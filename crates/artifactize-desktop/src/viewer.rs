@@ -8,12 +8,11 @@ use std::{
 };
 
 use artifactize_core::{
-    config::{Target, plugins},
+    config::plugins,
     monitor::live,
-    review::{Outcome, log},
-    store,
-    types::{ArtifactName, RequestId},
-    viewer,
+    review::{self, Outcome, log},
+    types::RequestId,
+    viewer::{self, Address},
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -55,10 +54,8 @@ struct ActiveReview {
 
 impl ActiveReview {
     async fn claimed(&self, app: &App) -> Result<bool, String> {
-        let view =
-            store::read_request_by_id(&app.launch.state, &self.owner, store::Shown::Requests)
-                .await?;
-        Ok(artifactize_core::review::review_refusal(Some(&view), &app.launch.reviewer).is_none())
+        let view = review::request(&app.launch.state, &self.owner).await?;
+        Ok(review::review_refusal(Some(&view), &app.launch.reviewer).is_none())
     }
 }
 
@@ -69,24 +66,6 @@ struct Place {
     address: Address,
     viewer: String,
     scope: viewer::Scope,
-}
-
-/// Where the Artifact's scope points, not just the name by which it was found. A checkout can
-/// change the resolved target without changing the worktree or the Artifact's name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Address {
-    worktree: PathBuf,
-    checkout: artifactize_core::repository::Identity,
-    artifact: ArtifactName,
-    target: Target,
-}
-
-impl Address {
-    fn same_artifact(&self, other: &Self) -> bool {
-        self.worktree == other.worktree
-            && self.checkout == other.checkout
-            && self.artifact == other.artifact
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -690,64 +669,14 @@ pub async fn active_review_set(
 
 async fn read_active(app: &App, shown: Option<RequestId>) -> Result<Option<ActiveReview>, Failure> {
     let Some(shown) = shown else { return Ok(None) };
-    let state = &app.launch.state;
-    let exact = store::read_request_by_id(state, &shown, store::Shown::Requests)
+    let scope = viewer::review_scope(&app.launch.state, &shown, &app.launch.reviewer)
         .await
         .map_err(Failure::Read)?;
-    let owner = store::read_review_owner(state, &exact)
-        .await
-        .map_err(Failure::Read)?;
-    if artifactize_core::review::review_refusal(Some(&owner), &app.launch.reviewer).is_some() {
-        return Ok(None);
-    }
-    let mut addresses = Vec::new();
-    if let Some(address) = review_address(state, &owner, None).await {
-        addresses.push(address);
-    }
-    if exact.request.id != owner.request.id {
-        let target = store::read_request_by_id(state, &exact.request.id, store::Shown::Definitions)
-            .await
-            .ok()
-            .and_then(|view| {
-                view.definition
-                    .and_then(|definition| definition.artifact().path.value().cloned())
-            });
-        if let Some(address) = review_address(state, &exact, target).await {
-            addresses.push(address);
-        }
-    }
-    Ok(Some(ActiveReview {
+    Ok(scope.map(|scope| ActiveReview {
         shown,
-        owner: owner.request.id.clone(),
-        addresses,
+        owner: scope.owner,
+        addresses: scope.addresses,
     }))
-}
-
-async fn review_address(
-    state: &std::path::Path,
-    request: &store::RequestView,
-    recorded_target: Option<Target>,
-) -> Option<Address> {
-    let artifact = &request.request.target;
-    let target = recorded_target.or_else(|| {
-        request
-            .request
-            .human_definition
-            .as_ref()
-            .and_then(|definition| definition.artifacts.value())
-            .and_then(|artifacts| artifacts.get(artifact))
-            .and_then(|saved| saved.path.value())
-            .cloned()
-    })?;
-    let (worktree, checkout) = store::viewer_checkout(state, &request.request.run_id)
-        .await
-        .ok()?;
-    Some(Address {
-        worktree,
-        checkout,
-        artifact: artifact.clone(),
-        target,
-    })
 }
 
 /// Claims from any surface can activate or deactivate the most recently shown Review.

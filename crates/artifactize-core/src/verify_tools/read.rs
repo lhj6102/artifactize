@@ -49,7 +49,7 @@ pub(super) async fn inspect(
         )?,
         Read::Symbols => to_string(&config::expand::symbols(repo).map_err(Error::Config)?)?,
         Read::Runs(args) => to_string(
-            &store::read_runs(
+            &runs::list(
                 context.state(),
                 Some(repo),
                 args.limit(),

@@ -1,8 +1,13 @@
 //! Selected-session jobs. Geometry/input are pure; the driver alone starts bounded reader jobs.
 //! A UI sizes the window in text columns and rows, whether a terminal or the desktop app.
 use crate::agent::session::{
-    document::{Anchor, Mode, Move, Position, Scroll},
+    document::{Anchor, Position, Scroll},
     live::{Reader, Source, Window},
+};
+pub use crate::agent::session::{
+    document::{Mode, Move},
+    live::{Resolution, resolve},
+    transcript::BlockId,
 };
 
 /// Identity of one selected-session reader, distinct from its layout revision.
@@ -39,7 +44,7 @@ pub struct Live {
     revision: u64,
     rendered_width: usize,
     dirty: bool,
-    expanded: std::collections::BTreeSet<crate::agent::session::transcript::BlockId>,
+    expanded: std::collections::BTreeSet<BlockId>,
 }
 
 pub struct Job {
@@ -49,7 +54,7 @@ pub struct Job {
     pub height: usize,
     pub position: Position,
     pub reader: Reader,
-    pub expanded: std::collections::BTreeSet<crate::agent::session::transcript::BlockId>,
+    pub expanded: std::collections::BTreeSet<BlockId>,
 }
 impl Live {
     pub fn new(serial: ReaderId, source: Source) -> Self {
@@ -97,7 +102,7 @@ impl Live {
         self.invalidate();
         true
     }
-    pub fn toggle(&mut self, id: crate::agent::session::transcript::BlockId) {
+    pub fn toggle(&mut self, id: BlockId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
         }

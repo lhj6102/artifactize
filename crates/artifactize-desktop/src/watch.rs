@@ -3,11 +3,14 @@
 //! read again: the next load reads what they named, and the frontend reads through the
 //! commands.
 use crate::App;
-use artifactize_core::changes::{Change, Subscription};
+use artifactize_core::{
+    changes::Change,
+    runs::{Follow, FollowUpdate},
+};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,35 +35,6 @@ pub struct StateChanged {
 pub struct RunFinished {
     pub run: crate::ids::RunKey,
     pub branch: crate::browse::BranchKey,
-}
-
-#[derive(Default)]
-struct Finished(BTreeSet<artifactize_core::types::RunId>);
-
-impl Finished {
-    fn seed(
-        runs: &[artifactize_core::store::CatalogRun],
-        before: artifactize_core::types::Timestamp,
-    ) -> Self {
-        Self(
-            runs.iter()
-                .filter(|run| run.completed_at.is_some_and(|at| at < before))
-                .map(|run| run.id.clone())
-                .collect(),
-        )
-    }
-
-    async fn observed(&mut self, run: artifactize_core::store::CatalogRun) -> Option<RunFinished> {
-        if run.completed_at.is_none() || self.0.contains(&run.id) {
-            return None;
-        }
-        let branch = crate::browse::BranchKey::new(&run.branch().await.ok()?);
-        self.0.insert(run.id.clone());
-        Some(RunFinished {
-            branch,
-            run: run.id.into(),
-        })
-    }
 }
 
 /// An Agent session's transcript or a Chat session changed; what shows it reads it again.
@@ -121,59 +95,24 @@ impl ChatWorktrees {
     }
 }
 
-/// Run owners can die silently; the state hub only announces actual commits.
-pub(crate) async fn reconcile_runs(app: &App) {
-    let state = &app.launch.state;
-    if let Ok(open) = artifactize_core::store::read_open_run_ids(state).await {
-        for run in open {
-            let _ = artifactize_core::runs::reconcile_interrupted(state, &run).await;
-        }
-    }
-}
-
 /// Forward the hub's hints to every window until the app exits. The subscription itself
 /// reconciles missed commits and database replacement every few seconds. Every [`RESCAN`]
 /// the live branches are listed again, and a change is a hint as well.
 pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
-    let boot = artifactize_core::types::Timestamp::now();
     let hub = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut changes = Subscription::new(&state).await;
-        let initial = artifactize_core::store::read_catalog(&state).await;
-        let mut retry = initial.is_err();
-        let mut first = Some(initial.unwrap_or_default());
-        let mut finished = Finished::seed(first.as_deref().unwrap_or_default(), boot);
+        let mut follow = Follow::new(&state).await;
         loop {
-            let starting = first.is_some();
-            let change = if starting {
-                None
-            } else if retry {
-                tokio::time::timeout(RESCAN, changes.next()).await.ok()
-            } else {
-                Some(changes.next().await)
-            };
-            // A failed point read may have missed the only completion hint. Reconcile the
-            // catalog after a bounded wait even when no further state changes arrive.
-            let runs = if let Some(initial) = first.take() {
-                Ok(initial)
-            } else if retry || matches!(change, Some(Change::StateInvalidated | Change::Resync)) {
-                artifactize_core::store::read_catalog(&state).await
-            } else if let Some(Change::RunInvalidated(id)) = &change {
-                artifactize_core::store::read_catalog_run(&state, id)
-                    .await
-                    .map(|run| run.into_iter().collect())
-            } else {
-                Ok(Vec::new())
-            };
-            retry = runs.is_err() || (starting && retry);
-            let runs = runs.unwrap_or_default();
+            let FollowUpdate { change, finished } = follow.next().await;
             let state = hub.state::<App>();
-            for run in runs {
-                if let Some(event) = finished.observed(run).await {
-                    state.currents.recheck_after_run(&event.branch.to_place());
-                    if event.emit(&hub).is_err() {
-                        return;
-                    }
+            for completion in finished {
+                state.currents.recheck_after_run(&completion.place);
+                let event = RunFinished {
+                    branch: crate::browse::BranchKey::new(&completion.place),
+                    run: completion.run.into(),
+                };
+                if event.emit(&hub).is_err() {
+                    return;
                 }
             }
             let Some(change) = change else { continue };
@@ -186,11 +125,6 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
                 Change::RunInvalidated(_) | Change::StateInvalidated | Change::Resync
             ) {
                 state.human.review_status_changed();
-            }
-            if matches!(
-                change,
-                Change::RunInvalidated(_) | Change::StateInvalidated | Change::Resync
-            ) {
                 state.human.invalidate_searches();
             }
             let sent = match change {
@@ -221,9 +155,6 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
                     return;
                 }
             }
-            reconcile_runs(&app_state).await;
-            let reviews_changed =
-                artifactize_core::store::retire_removed_signoffs(&app_state.launch.state).await;
             let branches_changed = crate::browse::rescan(&app_state).await;
             let review_worktrees_changed = app_state.human.review_worktrees_changed();
             let observed = app_state.chat_worktrees.clone();
@@ -234,8 +165,7 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
             if review_worktrees_changed {
                 app_state.human.invalidate_searches();
             }
-            if (reviews_changed.unwrap_or(false)
-                || branches_changed.unwrap_or(false)
+            if (branches_changed.unwrap_or(false)
                 || review_worktrees_changed
                 || chat_worktrees_changed)
                 && (StateChanged { resync: false }).emit(&app).is_err()
@@ -249,42 +179,6 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_run_completion_names_its_recorded_branch_once_without_browse() {
-        use artifactize_core::{store::CatalogRun, types::RunStatus};
-        let mut run = CatalogRun {
-            id: "run-finished".parse().unwrap(),
-            created_at: "2026-11-21T00:00:00Z".parse().unwrap(),
-            completed_at: None,
-            repo_path: PathBuf::from("worktree"),
-            repository: artifactize_core::repository::Identity {
-                common_dir: Some(PathBuf::from("repository")),
-                worktree_path: Some(PathBuf::from("worktree")),
-                branch: Some("filtered-out".into()),
-            },
-            status: RunStatus::Running,
-            comment: None,
-            red: 0,
-            error: 0,
-            waiting: vec![],
-        };
-        let cutoff = "2026-11-21T00:01:00Z".parse().unwrap();
-        let mut finished = Finished::seed(std::slice::from_ref(&run), cutoff);
-        assert!(finished.observed(run.clone()).await.is_none());
-        run.status = RunStatus::Green;
-        run.completed_at = Some("2026-11-21T00:01:00Z".parse().unwrap());
-        // A completion already present in the first catalog is still new if it happened
-        // during startup, even when its notification was in flight while seeding.
-        let mut finished = Finished::seed(std::slice::from_ref(&run), cutoff);
-        let event = serde_json::to_value(finished.observed(run.clone()).await.unwrap()).unwrap();
-        assert_eq!(event["run"], "run-finished");
-        assert_eq!(
-            event["branch"],
-            serde_json::json!({"kind":"branch","common":"repository","branch":"filtered-out"})
-        );
-        assert!(finished.observed(run).await.is_none());
-    }
 
     #[test]
     fn a_chat_only_worktree_disappearing_invalidates_once() {

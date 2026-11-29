@@ -88,7 +88,7 @@ impl Launch {
         } = &self.screen
         {
             let state = state_dir(state.as_deref())?;
-            artifactize_core::store::read_request(&state, id).await?;
+            artifactize_core::inspect::request(&state, id).await?;
         }
         artifactize_core::platform::launch_desktop(&self.args(state))?;
         Ok(0)

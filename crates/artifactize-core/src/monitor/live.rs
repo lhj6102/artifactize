@@ -12,6 +12,7 @@ mod waiting;
 #[cfg(test)]
 mod tests;
 
+pub use crate::store::Unreadable;
 pub use current::{Current, CurrentArtifact, CurrentEdge, CurrentEval, Plan, scan};
 pub use loader::{Input, Loader, OpenRun, Opened, Snapshot};
 pub use query::{DEFAULT, Query, Sort, complete, show};

@@ -24,9 +24,9 @@ use crate::{
 };
 use artifactize_core::{
     config::{HumanToolKind, ToolName},
+    inspect::{Request, RequestView},
     monitor,
-    review::{self, Job, Outcome},
-    store::{self, RequestView},
+    review::{self, HumanClaim, Job, Outcome},
     tools::human::CommandLine,
     types::RequestId,
 };
@@ -69,6 +69,16 @@ struct ReadReview {
     owner: RequestView,
 }
 
+impl ReadReview {
+    fn new(generation: u32, review::Review { exact, owner }: review::Review) -> Self {
+        Self {
+            generation,
+            exact,
+            owner,
+        }
+    }
+}
+
 /// Per-app review state: what is cached for drawing, running jobs, claims taken here, and
 /// the Tool log every run logs to.
 pub struct Reviews {
@@ -85,7 +95,7 @@ pub struct Reviews {
     /// A shutdown snapshot must not race the database claim or its local ownership record.
     pub(crate) claim_gate: tokio::sync::Mutex<()>,
     /// Claims this app took and has neither submitted nor released.
-    taken: Mutex<BTreeMap<RequestId, store::HumanClaim>>,
+    taken: Mutex<BTreeMap<RequestId, HumanClaim>>,
     log: review::log::Sink,
     /// The Tool log of each review a run logged to, until it is submitted, and of each
     /// Artifact whose tool ran without a review, while the app runs.
@@ -186,16 +196,13 @@ impl Reviews {
             .collect();
         let mut cleared = Vec::new();
         for id in ids {
-            if store::read_request_by_id(state, &id, store::Shown::Requests)
-                .await
-                .is_ok_and(|view| {
-                    matches!(
-                        view.request.status(),
-                        artifactize_core::types::RequestStatus::Green
-                            | artifactize_core::types::RequestStatus::Red
-                    )
-                })
-                && let Some(log) = self.clear_log(&id)
+            if review::request(state, &id).await.is_ok_and(|view| {
+                matches!(
+                    view.request.status(),
+                    artifactize_core::types::RequestStatus::Green
+                        | artifactize_core::types::RequestStatus::Red
+                )
+            }) && let Some(log) = self.clear_log(&id)
             {
                 cleared.push(log);
             }
@@ -261,7 +268,7 @@ impl Reviews {
         }
     }
 
-    fn took(&self, claim: store::HumanClaim) {
+    fn took(&self, claim: HumanClaim) {
         self.taken
             .lock()
             .expect("taken lock")
@@ -389,7 +396,7 @@ pub(crate) fn kind(kind: HumanToolKind) -> ToolKind {
 }
 
 /// A settled result as its reviewer entered it: the verdict, then its issues.
-fn completed(request: &store::Request) -> Option<Vec<ResultEntry>> {
+fn completed(request: &Request) -> Option<Vec<ResultEntry>> {
     let result = request.result()?;
     let verdict = Verdict::from(result.verdict());
     let mut entries = vec![ResultEntry::Text {
@@ -483,12 +490,8 @@ pub(crate) async fn draft_turns(
             let state = &app.launch.state;
             let mut owners = Vec::with_capacity(ids.len());
             for id in ids {
-                let exact = store::read_request_by_id(state, id, store::Shown::Requests)
-                    .await
-                    .map_err(Failure::Read)?;
-                let owner = store::read_review_owner(state, &exact)
-                    .await
-                    .map_err(Failure::Read)?;
+                let review::Review { owner, .. } =
+                    review::read(state, id).await.map_err(Failure::Read)?;
                 owners.push(owner.request.id.clone());
             }
             Ok(owners)
@@ -508,27 +511,9 @@ async fn read_review(
 ) -> Result<(u32, ReadReview), Failure> {
     let state = &app.launch.state;
     let generation = app.generation.current();
-    let (number, views) = app
-        .human
-        .reads
-        .numbered(async {
-            let exact = store::read_request_by_id(state, id, store::Shown::Requests).await?;
-            resolve(app, generation, exact).await
-        })
-        .await;
-    Ok((
-        number,
-        loaded(app, number, views.map_err(Failure::Read)?, refresh).await?,
-    ))
-}
-
-async fn resolve(app: &App, generation: u32, exact: RequestView) -> Result<ReadReview, String> {
-    let owner = store::read_review_owner(&app.launch.state, &exact).await?;
-    Ok(ReadReview {
-        generation,
-        exact,
-        owner,
-    })
+    let (number, views) = app.human.reads.numbered(review::read(state, id)).await;
+    let review = ReadReview::new(generation, views.map_err(Failure::Read)?);
+    Ok((number, loaded(app, number, review, refresh).await?))
 }
 
 async fn loaded(
@@ -950,13 +935,12 @@ pub async fn human_taken(app: tauri::State<'_, App>) -> Result<Vec<RequestKey>, 
 pub(crate) async fn live_claims(app: &App) -> Result<Vec<RequestKey>, Failure> {
     let claims = app.human.taken.lock().expect("taken lock").clone();
     let mut live = Vec::new();
-    for (id, claim) in claims {
-        if store::read_optional_request(&app.launch.state, &id, store::Shown::Requests)
+    for claim in claims.into_values() {
+        if review::claim_is_current(&app.launch.state, &claim)
             .await
             .map_err(Failure::Read)?
-            .is_some_and(|view| view.claim.as_ref() == Some(&claim))
         {
-            live.push(id.into());
+            live.push(claim.request_id.into());
         }
     }
     Ok(live)
