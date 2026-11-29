@@ -5,7 +5,7 @@ artf base-contract-tests = rust-test-code!(
       title = "Base contract tests cover exactly the Base guarantees"
       red_at = "P1"
       instruction = """
-        Read @{artf spec-foundation-provider} and the tests of @{artf self}, not implementation.
+        Read @{artf spec-foundation}, @{artf spec-provider} and the tests of @{artf self}, not implementation.
         For each Guarantee, find a test through a declared seam and a plausible violation
         that would fail that test. For each assertion, find the clause it proves. Report
         missing or ineffective coverage, an assertion without a clause, or a test that uses

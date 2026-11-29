@@ -20,7 +20,9 @@ artf! spec(file, extra_evals = {}) : markdown = {
 
 artf spec-eval-graph = spec!(file = "eval-graph.md")
 
-artf spec-foundation-provider = spec!(file = "foundation-provider.md")
+artf spec-foundation = spec!(file = "foundation-provider/foundation.md")
+
+artf spec-provider = spec!(file = "foundation-provider/provider.md")
 
 artf spec-verify-engine = spec!(file = "verify-engine/engine.md")
 
@@ -40,6 +42,12 @@ artf spec-desktop-shell = spec!(file = "desktop-shell.md")
 
 // A domain with more than one consumer seam keeps its spec as a folder with one file per seam
 // (EG-SEAM-FILES); each folder is the whole of its seam files.
+artf spec-base = {
+  path = "project-specs/foundation-provider/"
+  parts = [spec-foundation, spec-provider]
+  basis = true
+}
+
 artf spec-verify = {
   path = "project-specs/verify-engine/"
   parts = [spec-verify-engine, spec-verify-library, spec-verify-mcp, spec-verify-cli]

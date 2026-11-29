@@ -23,19 +23,41 @@ artf boundary-member-manifests = {
   ]
 }
 
+// Project just the Rust namespace relays from the link seams, not their implementation
+// fingerprints. The non-building boundary eval becomes stale when a seam forwards a
+// workspace dependency's namespace, not when a crate's implementation or tests change.
+artf boundary-public-surface = {
+  path = "./"
+  basis = true
+  select = [
+    "crates/artifactize-foundation/src",
+    "crates/artifactize-provider/src",
+    "crates/artifactize-core/src",
+    "crates/artifactize-tools/src",
+    "crates/artifactize-acp/src",
+    "crates/artifactize-chat-client/src",
+  ]
+  fingerprint = script(
+    command = "node",
+    args = ["@{path workspace-boundary}", "@{path engine-cargo-manifest}", "--fingerprint"],
+    timeout_ms = 10000,
+  )
+}
+
 artf workspace-boundary : files = {
   path = "contract-tests/boundary.mjs"
 
-  // Check all declared workspace dependency kinds, including dev, build, optional and
-  // target-specific edges, against the specs' Boundary clauses without compiling crates.
+  // Check all declared workspace dependency kinds (including dev, build, optional and
+  // target-specific edges), cross-domain link targets, and the namespaces exposed by those
+  // targets. Named compatibility items are not themselves a workspace crate linkage seam.
   eval allowed-dependencies : runtime(
     command = "node",
     args = ["@{path self}", "@{path engine-cargo-manifest}"],
     timeout_ms = 60000,
   ) = {
-    title = "Workspace dependencies obey every domain boundary"
+    title = "Workspace dependencies and exposed namespaces obey every domain boundary"
     deps = [
-      boundary-member-manifests, engine-cargo-lock, spec-foundation-provider,
+      boundary-member-manifests, boundary-public-surface, spec-foundation, spec-provider,
       spec-verify-engine, spec-verify-library, spec-verify-mcp, spec-verify-cli,
       spec-acp-adapter, spec-chat-daemon, spec-chat-client,
       spec-desktop-shell,
