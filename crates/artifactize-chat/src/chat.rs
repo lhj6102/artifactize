@@ -612,15 +612,14 @@ pub struct Chat {
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
     pub(crate) changed: Arc<Notify>,
-    reapers: tokio_util::task::TaskTracker,
-    pub(crate) plugins_active: tokio_util::task::TaskTracker,
+    // Turns (including their pending permissions), MCP Tasks, warm reapers, and sign-ins.
+    pub(crate) work: tokio_util::task::TaskTracker,
     pub(crate) shutdown: CancellationToken,
 }
 
 #[derive(Default)]
 struct ActiveTurns {
     state: Mutex<Turns>,
-    settled: Notify,
 }
 
 #[derive(Default)]
@@ -683,6 +682,9 @@ impl Chat {
     }
 
     pub(crate) fn at(owner: StateOwner) -> Self {
+        let work = tokio_util::task::TaskTracker::new();
+        // Closing only enables wait-for-empty; admission is owned by the daemon listener.
+        work.close();
         Self {
             state: owner.state().to_owned(),
             acp_state: acp::State::pinned(owner.state(), owner.directory())
@@ -692,15 +694,14 @@ impl Chat {
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
-            reapers: tokio_util::task::TaskTracker::new(),
-            plugins_active: tokio_util::task::TaskTracker::new(),
+            work,
             shutdown: CancellationToken::new(),
         }
     }
 
     /// Stop accepting work, commit durable Stop in SQLite before cancelling owned turns, wait for
     /// their saved outcomes and ownership release, and drain all warm ACP children.
-    pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
+    pub(crate) async fn close(&self) -> Result<(), String> {
         let entries: Vec<(SessionId, ActiveEntry)> = {
             let mut active = self.active.state.lock().expect("Chat active turns lock");
             active.closed = true;
@@ -713,61 +714,40 @@ impl Chat {
                 })
                 .collect()
         };
-        let receipts = self.receipts.clone();
-        let active = self.active.clone();
-        let reapers = self.reapers.clone();
-        let shutdown = self.shutdown.clone();
-        let pool = self.pool.clone();
-        let permission_notify = self.permission_notify.clone();
-        async move {
-            shutdown.cancel();
-            for (id, entry) in &entries {
-                // Prefer the durable Stop before cancellation. On an I/O failure we still
-                // cancel and join: the closing owner must not strand a live writer.
-                if let Some(token) = &entry.owner_token {
-                    let _ = receipts.stop_chat_by_token(id, token).await;
-                }
-                entry.cancel.cancel();
+        self.shutdown.cancel();
+        for (id, entry) in &entries {
+            // Prefer the durable Stop before cancellation. On an I/O failure we still
+            // cancel and join: the closing owner must not strand a live writer.
+            if let Some(token) = &entry.owner_token {
+                let _ = self.receipts.stop_chat_by_token(id, token).await;
             }
-            permission_notify.notify_waiters();
-            loop {
-                let settled = active.settled.notified();
-                tokio::pin!(settled);
-                settled.as_mut().enable();
-                if active
-                    .state
-                    .lock()
-                    .expect("Chat active turns lock")
-                    .turns
-                    .is_empty()
-                {
-                    break;
-                }
-                settled.await;
-            }
-            reapers.close();
-            reapers.wait().await;
-            // Terminate all warm ACP children and clear their warm_owner references.
-            let drained = pool.drain_all();
-            let current_owner = WarmOwner::current().ok();
-            for child in drained {
-                let session_id = child.session_id.clone();
-                let generation = child.generation;
-                let stayed_quiescent = child.connection.is_quiescent();
-                let _ = child.terminate().await;
-                if let Some(warm_owner) = current_owner {
-                    if stayed_quiescent {
-                        let _ = receipts
-                            .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                            .await;
-                    } else {
-                        let _ = receipts
-                            .invalidate_acp_generation(&session_id, generation, warm_owner)
-                            .await;
-                    }
+            entry.cancel.cancel();
+        }
+        self.permission_notify.notify_waiters();
+        self.work.wait().await;
+        // Terminate all warm ACP children and clear their warm_owner references.
+        let drained = self.pool.drain_all();
+        let current_owner = WarmOwner::current().ok();
+        for child in drained {
+            let session_id = child.session_id.clone();
+            let generation = child.generation;
+            let stayed_quiescent = child.connection.is_quiescent();
+            let _ = child.terminate().await;
+            if let Some(warm_owner) = current_owner {
+                if stayed_quiescent {
+                    let _ = self
+                        .receipts
+                        .clear_acp_warm_owner(&session_id, generation, warm_owner)
+                        .await;
+                } else {
+                    let _ = self
+                        .receipts
+                        .invalidate_acp_generation(&session_id, generation, warm_owner)
+                        .await;
                 }
             }
         }
+        self.receipts.close().await
     }
 
     /// Reconcile exact turn ownership after a process dies without a final change hint.
@@ -1349,7 +1329,7 @@ impl Chat {
         let id = id.clone();
         let (accepted, acknowledgement) = tokio::sync::oneshot::channel();
         // Once queued, the library owns preparation and cleanup independently of the IPC caller.
-        tokio::spawn(async move {
+        self.work.spawn(async move {
             match chat.prepare(&id, &text, selection, &active.cancel).await {
                 Ok(prepared) => {
                     let _ = accepted.send(Ok(()));
@@ -1595,7 +1575,7 @@ impl Chat {
             session: session.id.clone(),
             send,
             change: self.changed.clone(),
-            active: self.plugins_active.clone(),
+            active: self.work.clone(),
             shutdown: self.shutdown.clone(),
         };
         let plugin_definitions =
@@ -1747,7 +1727,7 @@ impl Chat {
         let pool = self.pool.clone();
         let receipts = self.receipts.clone();
         let shutdown = self.shutdown.clone();
-        self.reapers.spawn(async move {
+        self.work.spawn(async move {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(IDLE_TTL + IDLE_REAP_MARGIN) => {}
@@ -2157,6 +2137,5 @@ impl Drop for Active {
             .expect("Chat active turns lock")
             .turns
             .remove(&self.id);
-        self.chat.active.settled.notify_waiters();
     }
 }

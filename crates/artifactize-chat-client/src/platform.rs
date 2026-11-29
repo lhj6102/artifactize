@@ -42,6 +42,7 @@ struct OwnedState {
     principal: String,
     directory: PinnedDir,
     _lease: std::fs::File,
+    _directory_claim: native::DirectoryClaim,
     _claim: native::StateClaim,
 }
 
@@ -55,7 +56,7 @@ impl Owner {
         let principal = native::user()?;
         private::create_private_dir_all(&path)?;
         let directory = PinnedDir::open(&path)?;
-        native::lock_state(&directory)?;
+        let directory_claim = native::claim_directory(&directory)?;
         let claim = native::claim_state(&state_identity(&path, &principal), &principal)?;
         check_state_name(&directory, &path)?;
         let lease = lock_owner(&directory)?;
@@ -66,6 +67,7 @@ impl Owner {
             principal,
             directory,
             _lease: lease,
+            _directory_claim: directory_claim,
             _claim: claim,
         })))
     }
@@ -76,6 +78,11 @@ impl Owner {
 
     pub fn directory(&self) -> &PinnedDir {
         &self.0.directory
+    }
+
+    /// A missing or replaced path no longer names this leased directory.
+    pub fn state_is_present(&self) -> bool {
+        check_state_name(self.directory(), self.state()).is_ok()
     }
 
     /// Only this state's owner can bind, and the listener itself pins the lease.
@@ -131,6 +138,24 @@ impl Endpoint {
             .await
             .map(|stream| Box::new(stream) as Stream)
     }
+}
+
+/// The listener disappeared or a connected transport closed before protocol admission.
+pub(crate) fn disconnected(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if native::pipe_closed(error) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn state_identity(state: &Path, user: &str) -> String {
@@ -304,7 +329,8 @@ fn native_profile(path: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
 pub const STATE_MARKER: &str = ".artifactize-chat-store";
 
 fn lock_owner(directory: &PinnedDir) -> io::Result<std::fs::File> {
-    let file = directory.file("owner.lock".as_ref(), PinnedFile::Lease)?;
+    // Compatibility with older daemons. The independent claims allow deletion of this file.
+    let file = directory.file("owner.lock".as_ref(), PinnedFile::OpenOrCreate)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -344,7 +370,10 @@ pub fn daemon_executable() -> Result<PathBuf, String> {
         })
 }
 
-pub fn launch_daemon(executable: &Path, state: &Path) -> io::Result<()> {
+pub(crate) fn launch_daemon(
+    executable: &Path,
+    state: &Path,
+) -> io::Result<tokio::task::JoinHandle<()>> {
     spawn_daemon(executable, state, None)
 }
 
@@ -352,11 +381,15 @@ pub(crate) fn launch_account_daemon(
     executable: &Path,
     state: &Path,
     profile: &Path,
-) -> io::Result<()> {
+) -> io::Result<tokio::task::JoinHandle<()>> {
     spawn_daemon(executable, state, Some(profile))
 }
 
-fn spawn_daemon(executable: &Path, state: &Path, profile: Option<&Path>) -> io::Result<()> {
+fn spawn_daemon(
+    executable: &Path,
+    state: &Path,
+    profile: Option<&Path>,
+) -> io::Result<tokio::task::JoinHandle<()>> {
     let args = [std::ffi::OsStr::new("__serve"), state.as_os_str()];
     let mut command = process::resolved_command(executable, args)?;
     if let Some(profile) = profile {
@@ -367,10 +400,9 @@ fn spawn_daemon(executable: &Path, state: &Path, profile: Option<&Path>) -> io::
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = process::spawn_detached(command)?;
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let _ = child.wait().await;
-    });
-    Ok(())
+    }))
 }
 
 pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {

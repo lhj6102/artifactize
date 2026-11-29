@@ -18,7 +18,14 @@ pub struct Listener {
 pub fn user() -> io::Result<String> {
     artifactize_foundation::platform::private::user_identity()
 }
-pub fn lock_state(directory: &platform::PinnedDir) -> io::Result<()> {
+pub struct DirectoryClaim;
+
+pub fn claim_directory(directory: &platform::PinnedDir) -> io::Result<DirectoryClaim> {
+    lock_state(directory)?;
+    Ok(DirectoryClaim)
+}
+
+fn lock_state(directory: &platform::PinnedDir) -> io::Result<()> {
     // Lock the directory object as well as the legacy file. Unlinking owner.lock while
     // serving cannot let a second current daemon acquire the same state by name.
     directory.handle().try_lock().map_err(|error| match error {

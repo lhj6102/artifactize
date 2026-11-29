@@ -5,9 +5,15 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::process::Child;
+use tokio::{
+    process::Child,
+    task::JoinHandle,
+    time::{self, Instant},
+};
 
 mod model;
+#[cfg(test)]
+mod tests;
 pub use model::*;
 #[doc(hidden)]
 pub mod platform;
@@ -102,8 +108,10 @@ impl Channel {
 
 /// Bound startup if the installed daemon cannot publish an endpoint.
 const READY_LIMIT: Duration = Duration::from_secs(10);
-/// Poll startup without repeatedly spawning the daemon while it initializes.
+/// Check for a newly published endpoint without delaying the first request.
 const READY_INTERVAL: Duration = Duration::from_millis(25);
+/// A failed launch may have raced lease release; rate-limit new attempts while waiting.
+const RELAUNCH_INTERVAL: Duration = Duration::from_millis(250);
 /// Enough time for OpenSSH handshake and interactive authentication without hanging forever.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(120);
 
@@ -154,35 +162,40 @@ impl Client {
 
     /// A channel to the daemon; with `start` false, `None` when no local daemon runs.
     async fn connect(&self, start: bool) -> Result<Option<Channel>, Error> {
-        let mut channel = match &self.location {
-            Location::Local { state, executable } if start => {
-                Channel::new(connect_local(state, executable.as_deref()).await?, None)
-            }
-            Location::Local { state, .. } => {
-                match platform::Endpoint::for_state(state)?.connect().await {
-                    Ok(stream) => Channel::new(stream, None),
-                    Err(error) if not_running(&error) => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Location::Remote(host) => platform::ssh(host).map_err(Error::Refused)?,
+        let hello = wire::Hello {
+            minimum: wire::REVISION,
+            maximum: wire::REVISION,
         };
-        let exchange = async {
-            wire::write(
-                &mut channel.stream,
-                &wire::Hello {
-                    minimum: wire::REVISION,
-                    maximum: wire::REVISION,
-                },
-            )
-            .await?;
-            wire::read::<wire::Welcome>(&mut channel.stream).await
+        let (channel, welcome) = match &self.location {
+            Location::Local { state, executable } => {
+                let greeted = connect_or_start(state, hello, start, || {
+                    let discovered;
+                    let executable = if let Some(executable) = executable {
+                        executable
+                    } else {
+                        discovered = platform::daemon_executable().map_err(Error::Refused)?;
+                        &discovered
+                    };
+                    Ok(platform::launch_daemon(executable, state)?)
+                })
+                .await?;
+                let Some((stream, welcome)) = greeted else {
+                    return Ok(None);
+                };
+                (Channel::new(stream, None), welcome)
+            }
+            Location::Remote(host) => {
+                let mut channel = platform::ssh(host).map_err(Error::Refused)?;
+                let welcome = time::timeout(HANDSHAKE_LIMIT, greet(&mut channel.stream, hello))
+                    .await
+                    .map_err(|_| {
+                        Error::Refused(
+                            "The Chat daemon did not answer its protocol handshake.".into(),
+                        )
+                    })??;
+                (channel, welcome)
+            }
         };
-        let welcome = tokio::time::timeout(HANDSHAKE_LIMIT, exchange)
-            .await
-            .map_err(|_| {
-                Error::Refused("The Chat daemon did not answer its protocol handshake.".into())
-            })??;
         match welcome.revision {
             Some(wire::REVISION) => Ok(Some(channel)),
             None if welcome.maximum < wire::REVISION => Err(Error::Version(
@@ -292,73 +305,73 @@ async fn read_reply(channel: &mut Channel) -> Result<Reply, Error> {
     }
 }
 
-#[doc(hidden)]
-pub async fn connect_local(
-    state: &Path,
-    executable: Option<&Path>,
-) -> Result<platform::Stream, Error> {
-    connect_or_start(state, || {
-        let discovered;
-        let executable = if let Some(executable) = executable {
-            executable
-        } else {
-            discovered = platform::daemon_executable().map_err(Error::Refused)?;
-            &discovered
-        };
-        platform::launch_daemon(executable, state)?;
-        Ok(())
-    })
-    .await
+async fn greet(stream: &mut platform::Stream, hello: wire::Hello) -> io::Result<wire::Welcome> {
+    wire::write(stream, &hello).await?;
+    wire::read(stream).await
 }
 
 /// Used by the fixed SSH command, never by a caller-selected local profile.
 #[doc(hidden)]
-pub async fn connect_account() -> Result<platform::Stream, Error> {
+pub async fn connect_account(
+    hello: wire::Hello,
+) -> Result<(platform::Stream, wire::Welcome), Error> {
     let profile = platform::account_profile().map_err(Error::Refused)?;
     let state = platform::state_beside(&profile).map_err(Error::Refused)?;
-    connect_or_start(&state, || {
+    connect_or_start(&state, hello, true, || {
         let executable = platform::installed_daemon().map_err(Error::Refused)?;
-        platform::launch_account_daemon(&executable, &state, &profile)?;
-        Ok(())
+        Ok(platform::launch_account_daemon(
+            &executable,
+            &state,
+            &profile,
+        )?)
     })
-    .await
+    .await?
+    .ok_or_else(|| Error::Refused("The Chat daemon did not start.".into()))
 }
 
 async fn connect_or_start(
     state: &Path,
-    start: impl FnOnce() -> Result<(), Error>,
-) -> Result<platform::Stream, Error> {
+    hello: wire::Hello,
+    start: bool,
+    launch: impl Fn() -> Result<JoinHandle<()>, Error>,
+) -> Result<Option<(platform::Stream, wire::Welcome)>, Error> {
     let endpoint = platform::Endpoint::for_state(state)?;
-    let retryable =
-        |error: &io::Error| not_running(error) || error.kind() == io::ErrorKind::WouldBlock;
-    match endpoint.connect().await {
-        Ok(stream) => return Ok(stream),
-        Err(error) if retryable(&error) => {}
-        Err(error) => return Err(error.into()),
-    }
-    start()?;
-    tokio::time::timeout(READY_LIMIT, async {
+    let mut launched: Option<JoinHandle<()>> = None;
+    let mut next_launch = Instant::now();
+    time::timeout(READY_LIMIT, async {
         loop {
-            match endpoint.connect().await {
-                Ok(stream) => return Ok(stream),
-                Err(error) if retryable(&error) => tokio::time::sleep(READY_INTERVAL).await,
+            let greeted = async {
+                let mut stream = endpoint.connect().await?;
+                let welcome = greet(&mut stream, hello).await?;
+                Ok::<_, io::Error>((stream, welcome))
+            };
+            match greeted.await {
+                Ok(channel) => return Ok(Some(channel)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if platform::disconnected(&error) => {
+                    if !start {
+                        return Ok(None);
+                    }
+                    // The old daemon may close its listener before releasing the state lease.
+                    // Retry a finished contender, never spawn alongside one still starting.
+                    if launched.as_ref().is_none_or(JoinHandle::is_finished)
+                        && Instant::now() >= next_launch
+                    {
+                        launched = Some(launch()?);
+                        next_launch = Instant::now() + RELAUNCH_INTERVAL;
+                    }
+                }
                 Err(error) => return Err(Error::Io(error)),
             }
+            // Until Welcome, the server has seen only Hello. No request is ever retried.
+            time::sleep(READY_INTERVAL).await;
         }
     })
     .await
     .map_err(|_| {
         Error::Refused(format!(
-            "Chat daemon could not open the owner-only endpoint for {}.",
+            "Chat daemon could not complete the handshake for {}.",
             platform::path_text(state)
         ))
     })?
-}
-
-/// No daemon listens on the endpoint (yet).
-fn not_running(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
 }

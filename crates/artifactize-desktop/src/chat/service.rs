@@ -214,7 +214,7 @@ impl Chat {
         if !self.used.load(Ordering::Acquire) {
             return Ok(());
         }
-        match client.call(Request::StopAll).await {
+        match client.call_if_running(Request::StopAll).await {
             Ok(_) => Ok(()),
             Err(client::Error::Refused(error)) => Err(error),
             Err(error) => {

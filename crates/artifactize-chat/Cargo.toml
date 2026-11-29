@@ -38,3 +38,6 @@ globset = "0.4"
 rmcp = { version = "=3.5.1", default-features = false, features = ["base64", "client", "server", "transport-io"] }
 tempfile = "3.27"
 url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

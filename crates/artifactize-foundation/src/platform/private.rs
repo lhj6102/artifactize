@@ -37,6 +37,13 @@ pub struct FileIdentity {
     index: u128,
 }
 
+impl FileIdentity {
+    /// The volume and object identifiers, for a lease keyed by the object rather than its name.
+    pub fn parts(self) -> (u64, u128) {
+        (self.volume, self.index)
+    }
+}
+
 /// Admit the same literal scratch names on every host, including after suffixing a prefix.
 fn checked_basename(name: &str) -> std::io::Result<()> {
     if !super::files::portable_basename(name) {
