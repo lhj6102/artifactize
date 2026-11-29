@@ -121,6 +121,14 @@ fn response_parts(choice: &[AssistantContent]) -> Parts<'_> {
 /// Inspect original item order first. A consumer can also omit non-displayable items,
 /// collect an individual channel, or append grouped channels rather than render each item.
 pub(super) fn protection(choice: &[AssistantContent], inventory: &Inventory) -> Protection {
+    if choice.iter().any(|item| match item {
+        AssistantContent::ToolCall(call) => {
+            inventory.contains_short_tool_credential(&call.function.arguments)
+        }
+        _ => false,
+    }) {
+        return Protection::RejectCall;
+    }
     if inventory.is_empty() {
         return Protection::ScrubSeparately;
     }
@@ -197,6 +205,9 @@ pub(super) fn protection(choice: &[AssistantContent], inventory: &Inventory) -> 
 /// Recheck decoded arguments immediately before invoking a tool: a preceding tool
 /// can change the inventory after the provider's response was first inspected.
 pub(super) fn protected_arguments(arguments: &serde_json::Value, inventory: &Inventory) -> bool {
+    if inventory.contains_short_tool_credential(arguments) {
+        return true;
+    }
     if inventory.is_empty() {
         return false;
     }

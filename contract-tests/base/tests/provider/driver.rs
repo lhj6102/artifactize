@@ -392,6 +392,7 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                 ];
                 protected_tool_rounds(&location, protected).await;
                 mixed_tool_response_cannot_reassemble_a_credential(&location).await;
+                short_credentials_are_withheld_from_tool_arguments(&location).await;
 
                 let endpoint = Endpoint::new([Reply::json(
                     serde_json::json!({"data":[{
@@ -705,6 +706,48 @@ pub(super) fn prv_scrub_remembers_a_credential_created_and_replaced_inside_a_too
     });
 }
 
+async fn short_credentials_are_withheld_from_tool_arguments(location: &Location) {
+    use serde_json::json;
+    for (key, arguments) in [
+        ("step123", json!({"payload": "step123"})),
+        ("step123", json!({"payload": "prestep123post"})),
+        ("a", json!({"payload": [{"note": "Bearer %61"}]})),
+        ("23", json!({"count": 23})),
+        ("xyz", json!({"payload": {"xyz": "ordinary data"}})),
+    ] {
+        let endpoint = Endpoint::new([call_with_arguments(arguments), final_reply()]);
+        configure_route(location, "short-key", &endpoint.root(), key).await;
+        let (client, model) = connect_route(location, "short-key");
+        let mut caller = Caller::default();
+        let _ = ask(&client, &model, &mut caller).await;
+        assert!(
+            caller.calls.is_empty(),
+            "PRV-WITHHELD: a managed short credential reached the tool invoker"
+        );
+        assert!(
+            caller.output_arguments.is_empty(),
+            "PRV-WITHHELD: the rejected arguments escaped through an output event"
+        );
+        let requests = endpoint.finish();
+        assert!(requests.iter().any(|request| {
+            request.header("authorization") == Some(format!("Bearer {key}").as_str())
+        }));
+    }
+
+    // A one-character key must not make everyday arguments or field names unusable.
+    let args = json!({"payload": "ordinary data"});
+    let endpoint = Endpoint::new([call_with_arguments(args.clone()), final_reply()]);
+    configure_route(location, "one-character-key", &endpoint.root(), "a").await;
+    let (client, model) = connect_route(location, "one-character-key");
+    let mut caller = Caller::default();
+    assert!(matches!(
+        ask(&client, &model, &mut caller).await,
+        Ok(Answer::Final(_))
+    ));
+    assert_eq!(caller.calls, [(OFFERED.to_owned(), args)]);
+    let _ = endpoint.finish();
+}
+
 #[test]
 pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
     scenario(|root| {
@@ -713,11 +756,7 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
         const ORDINARY: &str = "step123 is done";
         let text = format!("{ORDINARY}: {SCRUB_KEY}, {ANTHROPIC_KEY}");
         let echoed = serde_json::json!({"role": "assistant", "content": text}).to_string();
-        let args = serde_json::json!({"payload": SHORT_KEY, "count": 1});
-        let endpoint = Endpoint::new([
-            call_with_arguments(args.clone()),
-            chat_reply(&[(&echoed, r#""stop""#)]),
-        ]);
+        let endpoint = Endpoint::new([chat_reply(&[(&echoed, r#""stop""#)])]);
         run(async {
             let location = location(root);
             configure_route(&location, "local", &endpoint.root(), SHORT_KEY).await;
@@ -736,7 +775,6 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
             let Answer::Final(answer) = ask(&client, &model, &mut caller).await.unwrap() else {
                 panic!("expected a completed turn");
             };
-            assert_eq!(caller.calls, [(OFFERED.to_owned(), args)]);
             for visible in [
                 driver::text(&answer),
                 caller.deltas,
@@ -749,13 +787,13 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
             }
         });
         let requests = endpoint.finish();
-        assert_eq!(requests.len(), 2);
-        for request in requests {
-            assert_eq!(request.method_path(), ("POST", "/chat/completions"));
-            assert_eq!(request.header("authorization"), Some("Bearer step123"));
-            assert!(!request.contains(SCRUB_KEY));
-            assert!(!request.contains(ANTHROPIC_KEY));
-        }
+        let [request] = requests.as_slice() else {
+            panic!("expected one direct turn request");
+        };
+        assert_eq!(request.method_path(), ("POST", "/chat/completions"));
+        assert_eq!(request.header("authorization"), Some("Bearer step123"));
+        assert!(!request.contains(SCRUB_KEY));
+        assert!(!request.contains(ANTHROPIC_KEY));
     });
 }
 

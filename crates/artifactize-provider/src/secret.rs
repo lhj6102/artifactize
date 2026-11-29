@@ -9,6 +9,10 @@
 /// word) occur in ordinary error text and would withhold harmless messages.
 const PIECE: usize = 8;
 
+/// Below this length, a substring match would make ordinary tool keys and arguments
+/// such as `payload` or `data` collide with one-character credentials.
+const MIN_TOOL_SUBSTRING_CHARS: usize = 4;
+
 /// What is shown instead of server text that held part of a credential.
 pub const WITHHELD: &str = "[withheld: it contained part of the credential sent]";
 
@@ -49,12 +53,12 @@ pub(crate) mod history;
 mod stream;
 pub use stream::{REDACTED, StreamRedactor};
 
-/// Managed credential values that can be distinguished from ordinary text.
-/// Credentials shorter than eight characters remain usable but are not treated as secrets
-/// when scrubbing text or payloads.
+/// Managed credential values. Short values are checked at the tool-argument
+/// boundary, but are not used to scrub ordinary text or payloads.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
     values: Vec<String>,
+    short_values: Vec<String>,
     unavailable: bool,
 }
 
@@ -89,7 +93,16 @@ impl Inventory {
     }
 
     pub fn include(&mut self, value: String) {
-        if value.chars().nth(PIECE - 1).is_none() || self.values.contains(&value) {
+        if value.is_empty() {
+            return;
+        }
+        if value.chars().nth(PIECE - 1).is_none() {
+            if !self.short_values.contains(&value) {
+                self.short_values.push(value);
+            }
+            return;
+        }
+        if self.values.contains(&value) {
             return;
         }
         // The same credential may reach an error via Rust Debug or a structured JSON
@@ -104,17 +117,29 @@ impl Inventory {
         self.values.push(value);
     }
 
+    /// Whether there is nothing to scrub from ordinary text.
     pub fn is_empty(&self) -> bool {
         !self.unavailable && self.values.is_empty()
     }
 
     pub fn merge(&mut self, other: Self) {
         self.unavailable |= other.unavailable;
-        for value in other.values {
-            if !self.values.contains(&value) {
-                self.values.push(value);
+        for (known, observed) in [
+            (&mut self.values, other.values),
+            (&mut self.short_values, other.short_values),
+        ] {
+            for value in observed {
+                if !known.contains(&value) {
+                    known.push(value);
+                }
             }
         }
+    }
+
+    /// Unlike text scrubbing, structured tool arguments must not carry short credentials
+    /// either. Check actual keys and values, not incidental JSON syntax or tool metadata.
+    pub(crate) fn contains_short_tool_credential(&self, arguments: &serde_json::Value) -> bool {
+        !self.short_values.is_empty() && short_tool_credential(arguments, &self.short_values)
     }
 
     /// Include additional caller-owned secrets without taking ownership of their source.
@@ -309,6 +334,39 @@ impl Inventory {
         } else {
             Ok(false)
         }
+    }
+}
+
+fn short_tool_credential(value: &serde_json::Value, credentials: &[String]) -> bool {
+    use serde_json::Value;
+
+    let contains = |text: &str| {
+        escapes::matches(text, |spelling| {
+            credentials.iter().any(|value| {
+                if value.chars().nth(MIN_TOOL_SUBSTRING_CHARS - 1).is_some() {
+                    return spelling.contains(value);
+                }
+                // A credential of one to three characters can also be an ordinary
+                // fragment of a word or identifier. Require a distinct token, not
+                // `a` in `payload` or `23` in a longer number.
+                let token_char = |c: char| c.is_alphanumeric() || c == '_';
+                spelling.char_indices().any(|(start, _)| {
+                    spelling[start..].starts_with(value)
+                        && !spelling[..start].ends_with(token_char)
+                        && !spelling[start + value.len()..].starts_with(token_char)
+                })
+            })
+        })
+    };
+    match value {
+        Value::String(text) => contains(text),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| short_tool_credential(item, credentials)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| contains(key) || short_tool_credential(value, credentials)),
+        Value::Number(_) | Value::Bool(_) | Value::Null => credentials.contains(&value.to_string()),
     }
 }
 

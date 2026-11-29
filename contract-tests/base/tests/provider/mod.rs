@@ -28,6 +28,7 @@ use http::{Endpoint, Reply};
 const CHILD_CASE: &str = "BASE_CONTRACT_CHILD_CASE";
 const OPENAI_KEY: &str = "fixture-openai-key-41a";
 const ANTHROPIC_KEY: &str = "fixture-anthropic-key-5cb";
+const GEMINI_KEY: &str = "fixture-gemini-key-598";
 // A synthetic, unsigned JWT with only the account claim needed by Codex's login.
 const ACCESS_TOKEN: &str = "fixture.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50In19.signature";
 const REFRESH_TOKEN: &str = "fixture-refresh-token-63e";
@@ -113,6 +114,7 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
         [
             OPENAI_KEY,
             ANTHROPIC_KEY,
+            GEMINI_KEY,
             ACCESS_TOKEN,
             REFRESH_TOKEN,
             OAUTH_CODE,
@@ -209,6 +211,19 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
             };
             assert_eq!(model.slug.as_str(), "second-provider-model");
 
+            // Gemini fetches model IDs over HTTP and supplements them with static
+            // effort metadata. Exercise both paths under the PRV-NO-PROCESS shims.
+            let gemini = builtin(HttpProvider::Gemini, &location);
+            let gemini_models = models::list(&gemini, Ok(&location)).await.unwrap();
+            let [model] = gemini_models.as_slice() else {
+                panic!("unexpected catalog: {gemini_models:?}");
+            };
+            assert_eq!(model.slug.as_str(), "gemini-3-pro-fixture");
+            assert!(
+                !model.efforts.is_empty(),
+                "PRV-NO-PROCESS: the HTTP catalog was enriched with static effort data"
+            );
+
             providers::remove_key(&location, HttpProvider::Openai)
                 .await
                 .unwrap();
@@ -231,6 +246,9 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
     let openai = Endpoint::new([Reply::json(
         r#"{"data":[{"id":"verify-acp-chat.artf","name":".artf / ACP / Chat / Verify"}]}"#,
     )]);
+    let gemini = Endpoint::new([Reply::json(
+        r#"{"models":[{"name":"models/gemini-3-pro-fixture","displayName":"Gemini fixture"}]}"#,
+    )]);
     let redirected = Endpoint::new([Reply::redirect(format!(
         "{}/unrelated-origin",
         anthropic.root()
@@ -242,9 +260,14 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
                 format!("{}/v1", openai.root()),
             )
             .env(base_url_variable(HttpProvider::Anthropic), anthropic.root())
+            .env(base_url_variable(HttpProvider::Gemini), gemini.root())
             .env(
                 providers::key_variable(HttpProvider::Anthropic).unwrap(),
                 ANTHROPIC_KEY,
+            )
+            .env(
+                providers::key_variable(HttpProvider::Gemini).unwrap(),
+                GEMINI_KEY,
             );
     });
 
@@ -266,7 +289,7 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
         assert!(
             requests
                 .iter()
-                .all(|request| !request.contains(ANTHROPIC_KEY))
+                .all(|request| !request.contains(ANTHROPIC_KEY) && !request.contains(GEMINI_KEY))
         );
     }
     let outbound = anthropic.finish();
@@ -275,7 +298,22 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
         .find(|request| request.method_path() == ("GET", "/v1/models"))
         .expect("Anthropic catalog traffic");
     assert_eq!(catalog.header("x-api-key"), Some(ANTHROPIC_KEY));
-    assert!(outbound.iter().all(|request| !request.contains(OPENAI_KEY)));
+    assert!(
+        outbound
+            .iter()
+            .all(|request| { !request.contains(OPENAI_KEY) && !request.contains(GEMINI_KEY) })
+    );
+    let outbound = gemini.finish();
+    let catalog = outbound
+        .iter()
+        .find(|request| request.method_path() == ("GET", "/v1beta/models"))
+        .expect("Gemini catalog traffic");
+    assert!(catalog.contains(GEMINI_KEY));
+    assert!(
+        outbound
+            .iter()
+            .all(|request| { !request.contains(OPENAI_KEY) && !request.contains(ANTHROPIC_KEY) })
+    );
 }
 
 #[test]
