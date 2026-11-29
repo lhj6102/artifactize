@@ -45,6 +45,19 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
     let (base, tail) = (PathBuf::new(), absolute.as_path());
     #[cfg(windows)]
     let verbatim = matches!(tail.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim());
+    #[cfg(windows)]
+    if verbatim
+        && tail
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        // Component-wise resolution would interpret literal verbatim components as
+        // navigation, and PathBuf::push on a verbatim path can normalize them itself.
+        return match std::fs::canonicalize(tail) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(absolute),
+            result => result,
+        };
+    }
     #[cfg(unix)]
     let (base, tail) = anchor(path)?;
     let mut resolved = base;
@@ -52,6 +65,8 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
+                #[cfg(unix)]
+                require_directory(&resolved)?;
                 resolved.pop();
             }
             // A Windows prefix alone names a volume device, not a directory.
@@ -91,6 +106,21 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+            require_directory(&resolved)?;
+            if matches!(missing, MissingNames::Literal) {
+                if !resolved.as_os_str().as_encoded_bytes().ends_with(b"/") {
+                    resolved.as_mut_os_string().push("/");
+                }
+                if bytes.ends_with(b"/.") {
+                    resolved.as_mut_os_string().push(".");
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     if verbatim && let Some(plain) = super::files::plain(&resolved) {
         return Ok(plain);
@@ -98,11 +128,24 @@ fn normalize(path: &Path, missing: MissingNames) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// A slash, `/.` or `/..` cannot follow an existing non-directory on Unix.
+#[cfg(unix)]
+fn require_directory(path: &Path) -> io::Result<()> {
+    match path.metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// How to key a new directory entry when the native spelling is not yet on disk.
 #[derive(Clone, Copy)]
 pub(super) enum NamePolicy {
     Literal,
     Folded,
+    #[cfg(target_os = "macos")]
+    Decomposed,
     #[cfg(target_os = "linux")]
     Upcase,
 }
@@ -115,8 +158,10 @@ impl NamePolicy {
                 #[cfg(not(target_os = "macos"))]
                 return Ok(native::fold(name));
                 #[cfg(target_os = "macos")]
-                native::fold(name)
+                native::key(name, true)
             }
+            #[cfg(target_os = "macos")]
+            Self::Decomposed => native::key(name, false),
             #[cfg(target_os = "linux")]
             Self::Upcase => Ok(native::upcase(name)),
         }

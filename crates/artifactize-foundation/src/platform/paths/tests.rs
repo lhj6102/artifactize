@@ -60,3 +60,54 @@ fn macos_casefold_preserves_accents_and_unifies_canonical_equivalents() {
     assert_eq!(fold("Néw"), fold("NE\u{301}W"));
     assert_ne!(fold("Néw"), fold("NEW"));
 }
+
+// Darwin distinguishes canonical Unicode equivalence from case folding on APFS.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_missing_unicode_names_follow_the_native_volume() {
+    let root = tempfile::tempdir().unwrap();
+    let composed = root.path().join("Néw");
+    let decomposed = root.path().join("Ne\u{301}w");
+    let before_creation =
+        canonical_target(&composed).unwrap() == canonical_target(&decomposed).unwrap();
+    std::fs::create_dir(&composed).unwrap();
+    assert_eq!(before_creation, decomposed.exists());
+}
+
+// Unix requires a directory before a trailing slash or dot component.
+#[cfg(unix)]
+#[test]
+fn file_with_a_directory_suffix_is_not_a_file_target() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("file"), b"file").unwrap();
+    for suffix in ["file/", "file/.", "file/.."] {
+        let path = root.path().join(suffix);
+        let native = std::fs::metadata(&path).unwrap_err().kind();
+        assert_eq!(super::resolve_target(&path).unwrap_err().kind(), native);
+        assert_eq!(canonical_target(&path).unwrap_err().kind(), native);
+    }
+    let missing = super::resolve_target(&root.path().join("new/")).unwrap();
+    assert!(std::fs::File::create(missing).is_err());
+    let missing_dot = super::resolve_target(&root.path().join("new/.")).unwrap();
+    assert!(std::fs::create_dir(missing_dot).is_err());
+    assert!(!root.path().join("new").exists());
+}
+
+// Only the Windows verbatim namespace can pass a parent component through to the OS.
+#[cfg(windows)]
+#[test]
+fn verbatim_parent_component_is_not_collapsed() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir(parent.join("dir")).unwrap();
+    std::fs::write(parent.join("file"), b"file").unwrap();
+    // PathBuf::push interprets parent components in a verbatim path; append native text.
+    let mut literal = parent.into_os_string();
+    literal.push(r"\dir\..\file");
+    let literal = std::path::PathBuf::from(literal);
+    let native = std::fs::read(&literal).unwrap_err().kind();
+    match super::resolve_target(&literal) {
+        Ok(resolved) => assert_eq!(std::fs::read(resolved).unwrap_err().kind(), native),
+        Err(error) => assert_eq!(error.kind(), native),
+    }
+}
