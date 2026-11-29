@@ -5,6 +5,9 @@
 //! rejects unknown server requests with `-32601`, and validates ACP v1 contract shapes.
 
 use std::{
+    convert::Infallible,
+    future::{Future, pending},
+    ops::ControlFlow::{self, Break, Continue},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -1235,12 +1238,37 @@ impl Connection {
         prompt_request_id: u64,
         session_id: &str,
     ) -> Result<PromptFrame, Problem> {
+        match self
+            .next_prompt_frame_until(prompt_request_id, session_id, pending::<Infallible>())
+            .await?
+        {
+            Continue(frame) => Ok(frame),
+            Break(never) => match never {},
+        }
+    }
+
+    /// Wait for a prompt frame or an interruption while idle between frames. Once a
+    /// request is read, finish any automatic reply before polling the interruption again.
+    /// Racing the whole receive-and-reply operation would discard a request if the
+    /// interruption fired during outbound trust revalidation or the pipe write.
+    pub async fn next_prompt_frame_until<T>(
+        &mut self,
+        prompt_request_id: u64,
+        session_id: &str,
+        interrupt: impl Future<Output = T>,
+    ) -> Result<ControlFlow<T, PromptFrame>, Problem> {
+        tokio::pin!(interrupt);
         loop {
-            match self.next_raw_frame("session/prompt").await? {
+            let frame = tokio::select! {
+                biased;
+                event = &mut interrupt => return Ok(Break(event)),
+                frame = self.next_raw_frame("session/prompt") => frame?,
+            };
+            match frame {
                 WireFrame::Update {
                     session_id: sid,
                     event,
-                } if sid == session_id => return Ok(PromptFrame::Update(event)),
+                } if sid == session_id => return Ok(Continue(PromptFrame::Update(event))),
                 WireFrame::Update { .. } => {}
                 WireFrame::PermissionRequest(mut req)
                     if req.session_id == session_id
@@ -1267,7 +1295,7 @@ impl Connection {
                             .collect(),
                         spent: AtomicBool::new(false),
                     }));
-                    return Ok(PromptFrame::Permission(req));
+                    return Ok(Continue(PromptFrame::Permission(req)));
                 }
                 WireFrame::PermissionRequest(req) => {
                     self.send_permission_cancelled(req.rpc_id).await?;
@@ -1279,7 +1307,7 @@ impl Connection {
                     id,
                     reply: Reply::Prompt(reason),
                 } if id == prompt_request_id => {
-                    return Ok(PromptFrame::Finished(reason));
+                    return Ok(Continue(PromptFrame::Finished(reason)));
                 }
                 WireFrame::Error {
                     id,

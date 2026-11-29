@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::ControlFlow::{Break, Continue},
     path::Path,
     sync::Arc,
     time::{Duration, Instant as StdInstant},
@@ -728,6 +729,13 @@ async fn execute_on_child(
     let mut pending_perms: BTreeMap<String, PendingPermissionSlot> = BTreeMap::new();
     let mut budget_started: Option<StdInstant> = Some(StdInstant::now());
 
+    enum Interrupt {
+        Cancelled,
+        TimedOut,
+        Permission,
+        CheckReceipts,
+    }
+
     let loop_result: Result<StopReason, Failure> = loop {
         // Pause TURN_TIMEOUT while any PENDING permission row is open.
         if pending_perms.is_empty() {
@@ -750,27 +758,32 @@ async fn execute_on_child(
             }
         };
 
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                break Err(Failure::cancelled());
+        let watch_permissions =
+            !pending_perms.is_empty() && !child.connection.is_prompt_end_queued();
+        let interrupt = async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Interrupt::Cancelled,
+                () = timeout_fut => Interrupt::TimedOut,
+                () = input.permission_notify.notified(), if watch_permissions => Interrupt::Permission,
+                _ = cas_poll.tick() => Interrupt::CheckReceipts,
             }
-            () = timeout_fut => {
-                break Err(Failure::timeout());
-            }
-            () = input.permission_notify.notified(), if !pending_perms.is_empty() && !child.connection.is_prompt_end_queued() => {
-                if let Err(error) = process_pending_permissions(
-                    input,
-                    &mut child.connection,
-                    &mut pending_perms,
-                    &mut state,
-                    recorder,
-                ).await {
-                    break Err(error);
-                }
-            }
-            _ = cas_poll.tick() => {
-                if input.receipts.chat_stop_requested(input.session_id, input.owner).await == Ok(true) {
+        };
+        match child
+            .connection
+            .next_prompt_frame_until(prompt_req_id, &opened.session_id, interrupt)
+            .await
+        {
+            Ok(Break(Interrupt::Cancelled)) => break Err(Failure::cancelled()),
+            Ok(Break(Interrupt::TimedOut)) => break Err(Failure::timeout()),
+            Ok(Break(interrupt @ (Interrupt::Permission | Interrupt::CheckReceipts))) => {
+                if matches!(interrupt, Interrupt::CheckReceipts)
+                    && input
+                        .receipts
+                        .chat_stop_requested(input.session_id, input.owner)
+                        .await
+                        == Ok(true)
+                {
                     cancel.cancel();
                     break Err(Failure::cancelled());
                 }
@@ -782,70 +795,68 @@ async fn execute_on_child(
                         &mut pending_perms,
                         &mut state,
                         recorder,
-                    ).await
+                    )
+                    .await
                 {
                     break Err(error);
                 }
             }
-            frame = child.connection.next_prompt_frame(prompt_req_id, &opened.session_id) => {
-                match frame {
-                    Ok(PromptFrame::Update(event)) => {
-                        // The turn runs under the mode the user chose, or not at all.
-                        let changed = match &event {
-                            SessionEvent::ConfigOptionsUpdated { options } => chosen_modes_stand(&chosen, options),
-                            SessionEvent::ModeChanged { mode_id } => chosen_mode_is(&chosen, mode_id),
-                            _ => Ok(()),
-                        };
-                        if let Err(problem) = changed {
-                            break Err(Failure::from(problem));
-                        }
-                        if let SessionEvent::ConfigOptionsUpdated { options } = &event {
-                            // Config fallback notices use a small reserved bounded allowance so
-                            // real mid-turn fallbacks still surface even after intermediate tool
-                            // output hits the display cap without allowing unbounded growth.
-                            for notice in reconcile_non_mode_options(
-                                input.launch.name(),
-                                options,
-                                &mut chosen,
-                            ) {
-                                state.record_config_fallback(recorder, &redactor, &notice);
-                            }
-                            live_options = redact_options(options, &redactor);
-                            let _ = input.receipts.update_chat_turn_meta(
-                                input.session_id,
-                                &input.owner.token,
-                                live_options.clone(),
-                            ).await;
-                        }
-                        state.apply_event(
-                            event,
-                            &redactor,
-                            &mut text_redactor,
-                            &mut thought_redactor,
-                            recorder,
-                        );
+            Ok(Continue(PromptFrame::Update(event))) => {
+                // The turn runs under the mode the user chose, or not at all.
+                let changed = match &event {
+                    SessionEvent::ConfigOptionsUpdated { options } => {
+                        chosen_modes_stand(&chosen, options)
                     }
-                    Ok(PromptFrame::Permission(req)) => {
-                        if let Err(error) = admit_permission(
-                            input,
-                            &mut child.connection,
-                            req,
-                            &redactor,
-                            &mut pending_perms,
-                            &mut state,
-                            recorder,
-                        ).await {
-                            break Err(error);
-                        }
+                    SessionEvent::ModeChanged { mode_id } => chosen_mode_is(&chosen, mode_id),
+                    _ => Ok(()),
+                };
+                if let Err(problem) = changed {
+                    break Err(Failure::from(problem));
+                }
+                if let SessionEvent::ConfigOptionsUpdated { options } = &event {
+                    // Config fallback notices use a small reserved bounded allowance so
+                    // real mid-turn fallbacks still surface even after intermediate tool
+                    // output hits the display cap without allowing unbounded growth.
+                    for notice in
+                        reconcile_non_mode_options(input.launch.name(), options, &mut chosen)
+                    {
+                        state.record_config_fallback(recorder, &redactor, &notice);
                     }
-                    Ok(PromptFrame::Finished(reason)) => {
-                        break Ok(reason);
-                    }
-                    Err(problem) => {
-                        break Err(Failure::from(problem));
-                    }
+                    live_options = redact_options(options, &redactor);
+                    let _ = input
+                        .receipts
+                        .update_chat_turn_meta(
+                            input.session_id,
+                            &input.owner.token,
+                            live_options.clone(),
+                        )
+                        .await;
+                }
+                state.apply_event(
+                    event,
+                    &redactor,
+                    &mut text_redactor,
+                    &mut thought_redactor,
+                    recorder,
+                );
+            }
+            Ok(Continue(PromptFrame::Permission(req))) => {
+                if let Err(error) = admit_permission(
+                    input,
+                    &mut child.connection,
+                    req,
+                    &redactor,
+                    &mut pending_perms,
+                    &mut state,
+                    recorder,
+                )
+                .await
+                {
+                    break Err(error);
                 }
             }
+            Ok(Continue(PromptFrame::Finished(reason))) => break Ok(reason),
+            Err(problem) => break Err(Failure::from(problem)),
         }
     };
 
