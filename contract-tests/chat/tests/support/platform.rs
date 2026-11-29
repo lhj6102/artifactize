@@ -364,6 +364,54 @@ impl FileWatch {
     }
 }
 
+pub fn kill_before_cleanup(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    #[cfg(windows)]
+    if let Some(handle) = child.raw_handle() {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // TerminateProcess is asynchronous. The fixture directory cannot be removed until
+        // the daemon exits and Windows closes the handles pinning its state.
+        // SAFETY: the borrowed process handle remains live through this bounded wait.
+        unsafe { WaitForSingleObject(handle, super::LIMIT.as_millis() as u32) };
+        let _ = child.try_wait();
+    }
+}
+
+pub fn remove_fixture_directory(path: &Path) -> std::io::Result<()> {
+    let remove = || match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    #[cfg(unix)]
+    return remove();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
+        let deadline = std::time::Instant::now() + super::LIMIT;
+        loop {
+            match remove() {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(
+                            ERROR_ACCESS_DENIED
+                                | ERROR_DIR_NOT_EMPTY
+                                | ERROR_LOCK_VIOLATION
+                                | ERROR_SHARING_VIOLATION
+                        )
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    // A retiring peer can briefly retain its executable or working directory.
+                    std::thread::sleep(super::READY_CHECK);
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 pub async fn shutdown(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {

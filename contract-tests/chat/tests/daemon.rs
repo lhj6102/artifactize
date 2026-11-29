@@ -1098,7 +1098,9 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
 
     let provider = support::provider::Provider::start().await;
     let (mut fixture, store_audit) = Fixture::start_with_store_audit(&provider.endpoint).await;
-    tokio::time::timeout(LIMIT, async {
+    // The trace stops the daemon and its peers at syscalls. Bound each independent
+    // turn rather than charging all traced work against one aggregate watchdog.
+    let (moved, id, before_calls, after_move) = tokio::time::timeout(LIMIT, async {
         let gate = fixture.root.path().join("finished-direct-task");
         std::fs::write(&gate, "already complete").unwrap();
         std::fs::write(fixture.worktree.join("notes.txt"), ORIGINAL_NOTES).unwrap();
@@ -1156,8 +1158,12 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         let before = fixture.settled(&id).await;
         assert_direct_turn(&before.turns[0], ORIGINAL_NOTES);
         fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
-        let after_move = fixture.observations().len();
+        (moved, id, before_calls, fixture.observations().len())
+    })
+    .await
+    .expect("initial direct workspace turn watchdog");
 
+    tokio::time::timeout(LIMIT, async {
         assert!(matches!(
             fixture
                 .client
@@ -1283,6 +1289,11 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
             "CD-SCRUBBED: every MCP message from the direct turn is checked for managed credentials"
         );
         fixture.assert_logs_scrubbed();
+    })
+    .await
+    .expect("live direct workspace move watchdog");
+
+    tokio::time::timeout(LIMIT, async {
         let counts = fixture.observations().len();
         fixture
             .post(&id, "next turn after the live move workspace-before")
@@ -1290,7 +1301,11 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         let returned = fixture.settled(&id).await;
         assert_direct_turn(&returned.turns[2], ORIGINAL_NOTES);
         fixture.assert_plugin_workspace(counts, &fixture.worktree);
+    })
+    .await
+    .expect("next direct workspace turn watchdog");
 
+    let (acp, after_move) = tokio::time::timeout(LIMIT, async {
         let target = fixture.configure_agent().await;
         let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
             unreachable!()
@@ -1316,7 +1331,12 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
                 .unwrap(),
             Reply::Session(_)
         ));
-        let after_move = fixture.observations().len();
+        (acp, fixture.observations().len())
+    })
+    .await
+    .expect("initial ACP workspace turn and move watchdog");
+
+    tokio::time::timeout(LIMIT, async {
         fixture.post(&acp.id, "after move plugin fixture").await;
         assert_eq!(
             fixture.settled(&acp.id).await.turns[1].state,
@@ -1324,10 +1344,10 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
         );
         fixture.assert_plugin_workspace(after_move, &moved);
         fixture.assert_logs_scrubbed();
-        store_audit.assert_owned(&fixture.observations());
     })
     .await
-    .unwrap();
+    .expect("moved ACP workspace turn watchdog");
+    store_audit.assert_owned(&fixture.observations());
     support::shutdown(&mut fixture.daemon).await;
 }
 
@@ -1810,6 +1830,7 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
     detached_turn(&live, root.path(), &observations, &session.id).await;
     std::fs::remove_file(&lease).unwrap();
     support::wait_for(|| lease.with_extension("retired").is_file().then_some(())).await;
+    support::remove_fixture_directory(root.path()).expect("remove the retired lifecycle fixture");
 }
 
 #[tokio::test]
@@ -1848,7 +1869,7 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
     );
     support::shutdown(&mut fixture.daemon).await;
     let decoy = fixture.root.path().join("decoy-checkpoint");
-    support::copy_store(&fixture.state, &decoy);
+    support::seed_checkpoint(&fixture.state, &decoy);
     fixture.start_again_with(configure).await;
 
     let daemon_only = fixture.session(None).await;
@@ -1866,10 +1887,17 @@ async fn cd_own_store_separates_verify_and_keeps_client_reads_and_writes_on_the_
             .await
             .unwrap(),
     );
-    assert!(shown.contains(prompt));
+    assert!(
+        shown.contains(prompt),
+        "CD-OWN-STORE: the default CLI finds Chat beside the Verify profile"
+    );
     #[cfg(target_os = "linux")]
     verify_access.assert_unread();
-    assert_eq!(std::fs::read(&verify_db).unwrap(), VERIFY_DB);
+    assert_eq!(
+        std::fs::read(&verify_db).unwrap(),
+        VERIFY_DB,
+        "CD-OWN-STORE: Chat did not change the Verify database"
+    );
     assert_eq!(
         std::fs::read_dir(&verify_state).unwrap().count(),
         1,

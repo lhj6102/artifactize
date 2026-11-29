@@ -1,6 +1,7 @@
 //! Self-contained native processes for the Chat API contracts.
 use artifactize_chat_client::{
     AgentId, Attachment, Client, Follow, Reply, Request, Session, SessionId, Target,
+    platform::{Endpoint, Listener, Owner},
     settings::CustomAgent,
 };
 use serde_json::Value;
@@ -8,7 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::process::{Child, Command};
@@ -221,13 +222,7 @@ impl Fixture {
         scrubbed(&std::fs::read_to_string(&self.log).unwrap());
     }
     pub fn cli(&self) -> Command {
-        let mut command = Command::new(&binaries().cli);
-        command
-            .arg("--state-dir")
-            .arg(&self.state)
-            .env("ARTIFACTIZE_STATE_HOME", fixture_profile(&self.state))
-            .kill_on_drop(true);
-        command
+        cli_at(&self.state)
     }
     pub async fn assert_cli_transcript_scrubbed(&self, id: &SessionId, answer: &str) {
         let logs = cli_stdout(
@@ -279,14 +274,34 @@ impl Fixture {
         daemon_only: &SessionId,
         decoy: &Path,
     ) {
-        // The decoy is an opaque checkpoint made through the daemon before this
-        // turn. It has the same Session ID but not the daemon's later data.
-        let _displaced = DisplacedState::swap(&self.state, decoy);
-        let saved = snapshot(&self.state);
+        // The client-selected path contains a valid but stale store. Relay only its native
+        // endpoint to the real daemon, without moving anything the daemon has open.
+        let saved = snapshot(decoy);
+        let listener = Owner::take(decoy, None).unwrap().listen().unwrap();
+        let endpoint = Endpoint::for_state(&self.state).unwrap();
+        tokio::select! {
+            error = relay_endpoint(listener, endpoint) => panic!("CD-OWN-STORE: decoy endpoint failed: {error:?}"),
+            () = self.exercise_checkpoint_clients(id, prompt, daemon_only, decoy, &saved) => {}
+        }
+        assert_eq!(
+            saved,
+            snapshot(decoy),
+            "CD-OWN-STORE: Create, Move and Send did not change the decoy store"
+        );
+    }
+
+    async fn exercise_checkpoint_clients(
+        &self,
+        id: &SessionId,
+        prompt: &str,
+        daemon_only: &SessionId,
+        decoy: &Path,
+        _saved: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    ) {
         #[cfg(target_os = "linux")]
-        let access: Vec<_> = saved.keys().map(|path| observe_reads(path)).collect();
-        let reply = self
-            .client
+        let access: Vec<_> = _saved.keys().map(|path| observe_reads(path)).collect();
+        let client = Client::local(decoy.to_owned());
+        let reply = client
             .call(Request::Sessions {
                 worktree: None,
                 query: None,
@@ -298,34 +313,39 @@ impl Fixture {
             "CD-OWN-STORE: session listing sees records absent from the checkpoint"
         );
         assert!(
-            matches!(self.client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(projects) if projects.sessions.iter().any(|session| &session.id == daemon_only)),
+            matches!(client.call(Request::Projects { launch: None }).await.unwrap(), Reply::Projects(projects) if projects.sessions.iter().any(|session| &session.id == daemon_only)),
             "CD-OWN-STORE: project listing sees records absent from the checkpoint"
         );
         assert!(
-            matches!(self.client.call_if_running(Request::Read { id: id.clone() }).await.unwrap(), Some(Reply::View(view)) if view.turns.last().is_some_and(|turn| turn.user == prompt))
+            matches!(client.call_if_running(Request::Read { id: id.clone() }).await.unwrap(), Some(Reply::View(view)) if view.turns.last().is_some_and(|turn| turn.user == prompt)),
+            "CD-OWN-STORE: lookup without autostart sees the daemon-only turn"
         );
         assert!(
-            matches!(self.client.call(Request::Read { id: id.clone() }).await.unwrap(), Reply::View(view) if view.turns.last().is_some_and(|turn| turn.user == prompt))
+            matches!(client.call(Request::Read { id: id.clone() }).await.unwrap(), Reply::View(view) if view.turns.last().is_some_and(|turn| turn.user == prompt)),
+            "CD-OWN-STORE: Read sees the daemon-only turn"
         );
-        let mut attachment = self.client.attach(id.clone()).await.unwrap();
+        let mut attachment = client.attach(id.clone()).await.unwrap();
         assert!(
-            matches!(next(&mut attachment).await, Follow::Replay { view, .. } if view.turns.last().is_some_and(|turn| turn.user == prompt))
+            matches!(next(&mut attachment).await, Follow::Replay { view, .. } if view.turns.last().is_some_and(|turn| turn.user == prompt)),
+            "CD-OWN-STORE: Attach replays the daemon-only turn"
         );
-        let listed = cli_stdout(self.cli().arg("ls").output().await.unwrap());
+        let listed = cli_stdout(cli_at(decoy).arg("ls").output().await.unwrap());
         assert!(
             listed.contains(daemon_only.as_str()),
             "CD-OWN-STORE: the CLI lists the daemon-only record"
         );
         let logged = cli_stdout(
-            self.cli()
+            cli_at(decoy)
                 .args(["logs", id.as_str()])
                 .output()
                 .await
                 .unwrap(),
         );
-        assert!(logged.contains(prompt));
-        let mut child = self
-            .cli()
+        assert!(
+            logged.contains(prompt),
+            "CD-OWN-STORE: the CLI logs the daemon-only turn"
+        );
+        let mut child = cli_at(decoy)
             .args(["attach", id.as_str()])
             .stdout(Stdio::piped())
             .spawn()
@@ -333,39 +353,44 @@ impl Fixture {
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
         wait_for_text(&mut output, prompt).await;
         child.kill().await.unwrap();
+
+        // Move and Send target a session present in both stores. Create must also reach the daemon.
         #[cfg(target_os = "linux")]
-        for watch in access {
-            watch.assert_unread();
-        }
-        // The corresponding write audit includes a Move/Send for the same ID
-        // in both stores. The decoy must neither change nor gain new files.
-        #[cfg(target_os = "linux")]
-        let mutations: Vec<_> = saved
+        let mutations: Vec<_> = _saved
             .keys()
             .flat_map(|path| [path.as_path(), path.parent().unwrap()])
-            .chain([self.state.as_path()])
+            .chain([decoy])
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .map(observe_writes)
             .collect();
-        let created = self.session(None).await;
+        let created = client
+            .call(Request::Create {
+                workspace: self.worktree.clone(),
+                branch: None,
+                target: None,
+            })
+            .await
+            .unwrap();
+        let Reply::Session(created) = created else {
+            panic!("CD-OWN-STORE: Create returns the daemon's new session");
+        };
         let workspace = self.root.path().join("audited-workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let moved = self
-            .client
+        let moved = client
             .call(Request::Move {
                 id: id.clone(),
                 workspace: workspace.clone(),
             })
             .await
             .unwrap();
-        assert!(matches!(moved, Reply::Session(session) if session.id == *id));
-        // The CLI must append through the daemon, even though its path names a decoy
-        // store with this conversation. Use the direct target so this turn has no
-        // dependency on ACP launch configuration after displacing the state path.
+        assert!(
+            matches!(moved, Reply::Session(session) if session.id == *id),
+            "CD-OWN-STORE: Move returns the daemon's session"
+        );
         let sent = "store audit second turn";
         cli_stdout(
-            self.cli()
+            cli_at(decoy)
                 .args(["send", id.as_str(), sent])
                 .output()
                 .await
@@ -400,15 +425,15 @@ impl Fixture {
             ),
             "CD-OWN-STORE: the daemon serves the new and moved records"
         );
-        #[cfg(target_os = "linux")] // Same persistent-write check below on all platforms.
-        for watch in mutations {
-            watch.assert_unchanged();
+        #[cfg(target_os = "linux")] // All platforms also compare the persistent store.
+        {
+            for watch in access {
+                watch.assert_unread();
+            }
+            for watch in mutations {
+                watch.assert_unchanged();
+            }
         }
-        assert_eq!(
-            saved,
-            snapshot(&self.state),
-            "CD-OWN-STORE: Create, Move and Send did not change the decoy store"
-        );
     }
 
     pub async fn assert_offline_clients_refuse(mut self, id: &SessionId, prompt: &str) {
@@ -528,26 +553,34 @@ impl Fixture {
         assert!(matches!(sent, Reply::Accepted));
     }
 }
-struct DisplacedState {
-    state: PathBuf,
-    displaced: PathBuf,
-}
-impl DisplacedState {
-    fn swap(state: &Path, decoy: &Path) -> Self {
-        let displaced = state.with_extension("daemon-owned");
-        std::fs::rename(state, &displaced).unwrap();
-        let moved = Self {
-            state: state.to_owned(),
-            displaced,
-        };
-        std::fs::rename(decoy, state).unwrap();
-        moved
-    }
-}
-impl Drop for DisplacedState {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.state);
-        std::fs::rename(&self.displaced, &self.state).expect("restore the fixture state");
+async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Result<()> {
+    let endpoint = Arc::new(endpoint);
+    let mut peers = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            peer = listener.incoming() => {
+                let peer = peer?;
+                let endpoint = Arc::clone(&endpoint);
+                peers.spawn(async move {
+                    let (_, mut client) = peer.authenticate().await?;
+                    let mut daemon = tokio::time::timeout(LIMIT, async {
+                        loop {
+                            match endpoint.connect().await {
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                    tokio::time::sleep(READY_CHECK).await;
+                                }
+                                result => break result,
+                            }
+                        }
+                    }).await??;
+                    // The clients may hang up, or be killed while attached. If a reply was
+                    // truncated, the public client call itself will fail.
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    Ok::<_, io::Error>(())
+                });
+            }
+            Some(peer) = peers.join_next() => peer??,
+        }
     }
 }
 
@@ -660,9 +693,20 @@ async fn allow_workspace(client: &Client, agent: &AgentId, workspace: &Path) {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.daemon.start_kill();
+        kill_before_cleanup(&mut self.daemon);
         retire_endpoint(&self.endpoint);
+        let _ = remove_fixture_directory(self.root.path());
     }
+}
+
+fn cli_at(state: &Path) -> Command {
+    let mut command = Command::new(&binaries().cli);
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .env("ARTIFACTIZE_STATE_HOME", fixture_profile(state))
+        .kill_on_drop(true);
+    command
 }
 
 fn offline_cli(root: &Path, state: &Path) -> Command {
@@ -756,9 +800,14 @@ pub fn cli_stdout(output: std::process::Output) -> String {
     assert!(output.status.success(), "CLI failed: {stdout} {stderr}");
     stdout
 }
-/// Copy a stopped, test-owned store as an opaque checkpoint; no format or names
-/// from the writer are part of the test setup.
-pub fn copy_store(source: &Path, destination: &Path) {
+/// Copy a stopped, test-owned store as an opaque checkpoint. Initialize the decoy's
+/// own transport lease with native private permissions; copy the rest without format knowledge.
+pub fn seed_checkpoint(source: &Path, destination: &Path) {
+    drop(Owner::take(destination, None).unwrap());
+    seed_store_contents(source, destination, |name| !destination.join(name).exists());
+}
+
+fn copy_store(source: &Path, destination: &Path) {
     seed_private_folder(destination);
     seed_store_contents(source, destination, |_| true);
 }
