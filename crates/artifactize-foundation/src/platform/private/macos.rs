@@ -189,21 +189,6 @@ pub(in crate::platform) fn has_no_grants(file: &File) -> io::Result<bool> {
     acl_has_no_grants(file, None)
 }
 
-pub(super) fn has_no_mutation_grants(file: &File) -> io::Result<bool> {
-    // Darwin sys/acl.h: rights that can change directory entries or bypass other guards.
-    const MUTATION: &[libc::c_uint] = &[
-        1 << 2,  // ACL_ADD_FILE
-        1 << 4,  // ACL_DELETE
-        1 << 5,  // ACL_ADD_SUBDIRECTORY
-        1 << 6,  // ACL_DELETE_CHILD
-        1 << 8,  // ACL_WRITE_ATTRIBUTES
-        1 << 10, // ACL_WRITE_EXTATTRIBUTES
-        1 << 12, // ACL_WRITE_SECURITY
-        1 << 13, // ACL_CHANGE_OWNER
-    ];
-    acl_has_no_grants(file, Some(MUTATION))
-}
-
 fn acl_has_no_grants(file: &File, rights: Option<&[libc::c_uint]>) -> io::Result<bool> {
     let Some(acl) = Acl::for_file(file)? else {
         return Ok(true);

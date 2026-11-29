@@ -16,8 +16,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -27,18 +27,17 @@ use windows_sys::Win32::{
         },
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
         GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
-        INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
         TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
-        FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileIdInfo,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileIdInfo,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, READ_CONTROL,
-        ReOpenFile, WRITE_DAC, WRITE_OWNER,
+        ReOpenFile, WRITE_DAC,
     },
     System::{
         SystemServices::{
@@ -215,13 +214,7 @@ fn restrict(handle: HANDLE, directory: bool) -> io::Result<()> {
 /// ACE that can grant access now or on a descendant names the current user. Deny ACEs
 /// grant nothing; unfamiliar ACEs fail closed, as does a NULL DACL.
 fn owner_only_handle(handle: HANDLE) -> io::Result<bool> {
-    protected_acl(handle, Protection::OwnerOnly)
-}
-
-#[derive(Clone, Copy)]
-enum Protection {
-    OwnerOnly,
-    PersistentPath,
+    protected_acl(handle)
 }
 
 struct SecurityDescriptor {
@@ -322,7 +315,7 @@ fn access_entry(dacl: *mut ACL, index: u32) -> io::Result<*mut c_void> {
     Ok(ace)
 }
 
-fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
+fn protected_acl(handle: HANDLE) -> io::Result<bool> {
     let acl = SecurityDescriptor::read(handle)?;
     let user = current_user()?;
     let user = user.sid();
@@ -339,25 +332,7 @@ fn protected_acl(handle: HANDLE, protection: Protection) -> io::Result<bool> {
                 let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
                 let sid = ptr::from_ref(&allowed.SidStart).cast_mut().cast();
                 // SAFETY: both SIDs remain live throughout the comparison.
-                let current_user = unsafe { EqualSid(sid, user) } != 0;
-                let permitted = match protection {
-                    Protection::OwnerOnly => current_user,
-                    Protection::PersistentPath => {
-                        // The child and each ancestor are checked separately, so a grant
-                        // that applies only upon inheritance cannot change this directory.
-                        const REPLACE: u32 = DELETE
-                            | FILE_DELETE_CHILD
-                            | WRITE_DAC
-                            | WRITE_OWNER
-                            | FILE_WRITE_ATTRIBUTES
-                            | FILE_WRITE_EA
-                            | GENERIC_WRITE
-                            | GENERIC_ALL;
-                        u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
-                            || allowed.Mask & REPLACE == 0
-                            || trusted_sid(sid, user)
-                    }
-                };
+                let permitted = unsafe { EqualSid(sid, user) } != 0;
                 if !permitted {
                     return Ok(false);
                 }
@@ -550,40 +525,20 @@ pub fn is_owner_only(file: &File) -> io::Result<bool> {
     owner_only_handle(file.as_raw_handle())
 }
 
-/// Walk from the volume root without following reparse points. Keep every directory open
-/// without delete sharing so an ancestor cannot be renamed while a scratch name is in use.
+/// Open the scratch parent without following a final reparse point and keep it open
+/// without delete sharing, so it cannot be renamed while a scratch name is in use.
 pub(super) fn pin_scratch_parent(path: &Path) -> io::Result<Vec<File>> {
-    let ancestors = path.ancestors().collect::<Vec<_>>();
-    ancestors
-        .into_iter()
-        .rev()
-        .map(|path| {
-            let file = super::super::files::open_no_follow(
-                OpenOptions::new()
-                    .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
-                path,
-            )?;
-            if !file.metadata()?.is_dir() {
-                return Err(io::ErrorKind::NotADirectory.into());
-            }
-            Ok(file)
-        })
-        .collect()
-}
-
-/// A lease can be detached only if its pathname will remain safe without the guards.
-pub(super) fn require_persistent_parent(guards: &[File]) -> io::Result<()> {
-    for directory in guards {
-        if !protected_acl(directory.as_raw_handle(), Protection::PersistentPath)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cannot keep private scratch under an ancestor another user can replace or modify",
-            ));
-        }
+    let file = super::super::files::open_no_follow(
+        OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS),
+        path,
+    )?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
     }
-    Ok(())
+    Ok(vec![file])
 }
 
 pub(super) fn empty_scratch(path: &Path) -> io::Result<()> {

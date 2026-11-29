@@ -44,8 +44,6 @@ pub(in crate::platform) struct ScratchParent {
 impl ScratchParent {
     pub(in crate::platform) fn open(path: &Path) -> io::Result<Self> {
         let path = super::super::paths::canonical_target(path)?;
-        #[cfg(unix)]
-        super::unix::require_safe_parent(&path)?;
         #[cfg(windows)]
         let guards = super::windows::pin_scratch_parent(&path)?.into();
         Ok(Self {
@@ -83,7 +81,7 @@ impl ScratchParent {
             #[cfg(windows)]
             guards: Box::new(ScratchGuards {
                 child: Some(directory),
-                parents: self.guards.clone(),
+                _parent: self.guards.clone(),
             }),
         })
     }
@@ -149,12 +147,12 @@ pub struct PrivateTempDir {
     guards: Box<ScratchGuards>,
 }
 
-// The lease is embedded in process/launcher enums; don't inline a variable-size chain of
-// native guards in every variant.
+// The lease is embedded in process/launcher enums; keep its native handles out of line.
 #[cfg(windows)]
 struct ScratchGuards {
     child: Option<std::fs::File>,
-    parents: std::sync::Arc<[std::fs::File]>,
+    // Held only so the parent cannot be renamed while the lease lives.
+    _parent: std::sync::Arc<[std::fs::File]>,
 }
 
 impl PrivateTempDir {
@@ -169,11 +167,8 @@ impl PrivateTempDir {
         self.cleanup()
     }
 
-    /// Relinquish cleanup only when the returned owner-only directory can keep its
-    /// pathname protection without this lease.
+    /// Relinquish cleanup: the owner-only directory stays for the caller to remove.
     pub fn keep(mut self) -> io::Result<PathBuf> {
-        #[cfg(windows)]
-        super::windows::require_persistent_parent(&self.guards.parents)?;
         Ok(self
             .path
             .take()

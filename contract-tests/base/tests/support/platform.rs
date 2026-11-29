@@ -272,18 +272,19 @@ pub fn share_scratch(path: &Path) {
 #[cfg(windows)]
 pub use share as share_scratch;
 
-// Unix cannot pin the pathname against a user with write permission on a non-sticky parent.
+// A shared parent is accepted; the scratch directory itself is owner-only.
 #[cfg(unix)]
-pub fn assert_scratch_is_not_replaceable(parent: &Path) {
-    use artifactize_foundation::platform::private::private_tempdir_in;
-    let result = private_tempdir_in("protected-", parent);
-    assert!(matches!(result, Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied));
-    assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+pub fn assert_scratch_under_shared_parent(parent: &Path) {
+    let lease = super::temp_in(parent);
+    assert_owner_only(lease.path());
+    let name = lease.path().to_owned();
+    lease.close().unwrap();
+    assert!(!name.exists());
 }
 
 // Windows deny-delete sharing applies even to an owner who could otherwise rename it.
 #[cfg(windows)]
-pub fn assert_scratch_is_not_replaceable(parent: &Path) {
+pub fn assert_scratch_under_shared_parent(parent: &Path) {
     let lease = super::temp_in(parent);
     let name = lease.path().to_owned();
     let sibling = parent.with_extension("old");
