@@ -34,6 +34,17 @@ export async function holds(browser: WebdriverIO.Browser, check: () => Promise<b
   await until(browser, check, (value) => value, what, timeout);
 }
 
+/** Wait until the window WebDriver is on has drawn the app's page. A window is listed as soon
+ * as it is created, while its webview may still be replacing its first, empty document with the
+ * app's page. The driver's execute leaves its answer in the document it ran in and reads it
+ * back afterwards, so an execute that lands in the empty document loses its answer when the
+ * page replaces it and waits out the whole script timeout. An element lookup answers in the
+ * evaluation itself, so it reads whichever document is there; once the page has drawn, later
+ * reads run in it. */
+export async function drewPage(browser: WebdriverIO.Browser, what: string, timeout = 15000): Promise<void> {
+  await holds(browser, () => browser.$("#app > *").isExisting(), what, timeout);
+}
+
 /** Choose the option `option` (as it reads) of the choice field `select`, as a click on it does. */
 export async function chooseOption(browser: WebdriverIO.Browser, select: string, option: string): Promise<void> {
   const options = await browser.execute((field) => [...(document.querySelector<HTMLSelectElement>(field)?.options ?? [])].map((each) => each.text.trim()), select);
