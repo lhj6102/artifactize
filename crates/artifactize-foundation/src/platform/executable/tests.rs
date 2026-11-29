@@ -62,7 +62,7 @@ impl Fixture {
         path
     }
 
-    fn launch<'a>(&'a self, executable: Executable, args: &'a [OsString]) -> Launch<'a> {
+    fn launch<'a, E>(&'a self, executable: E, args: &'a [OsString]) -> Launch<'a, E> {
         Launch {
             executable,
             cwd: &self.cwd,
@@ -92,6 +92,22 @@ async fn launch_uses_the_verified_bytes_cwd_and_environment() {
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
+}
+
+#[tokio::test]
+async fn native_binding_does_not_admit_a_script() {
+    let fixture = Fixture::new();
+    let path = if cfg!(windows) {
+        fixture.script("probe.cmd", "@exit /b 0\r\n")
+    } else {
+        fixture.script("probe", "#!/bin/sh\nexit 0\n")
+    };
+    let executable = OpenedExecutable::from_file(&path, open_executable(&path).unwrap()).unwrap();
+    let result = fixture
+        .launch(executable, &[])
+        .spawn_native_with::<(), _>(async |_| panic!("a script reached native admission"))
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use super::super::private::{
     create_private_file, file_identity, is_owner_only, private_tempdir_in,
 };
 use super::super::process::{Program, ResolvedCommand};
-use super::{DigestBytes, Executable, Launch, Lease, Prepared, verify_image};
+use super::{DigestBytes, Launch, Lease, OpenedExecutable, Prepared, verify_image};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -26,7 +26,7 @@ use windows_sys::Win32::{
 };
 
 /// Open a regular file without following reparse points, with `FILE_SHARE_READ` only.
-/// This excludes writers but does not verify a launch; use [`Executable`] to bind the
+/// This excludes writers but does not verify a launch; use [`super::Executable`] to bind the
 /// file's bytes to a subsequent spawn.
 pub fn open_executable(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -166,9 +166,12 @@ impl Drop for ImageView {
     }
 }
 
-pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
+pub(super) fn prepare(
+    launch: Launch<'_, OpenedExecutable>,
+    digest: Option<DigestBytes>,
+) -> io::Result<Prepared> {
     let Launch {
-        executable: Executable { path, file, digest },
+        executable: OpenedExecutable { path, file },
         cwd,
         directory,
         args,
@@ -208,12 +211,20 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
     let (mut command, lease) = if image.is_some() {
         // CreateProcess opens the exact pathname. Keep its ancestors and file identity pinned
         // and hash only after the kernel has bound a live executable section to that file.
-        verify_image(&mut pinned_file, digest)?;
+        if let Some(digest) = digest {
+            verify_image(&mut pinned_file, digest)?;
+        }
         until_spawn.extend(executable_guards.into_iter().chain([pinned_file]));
         let mut command = Command::new(&path);
         command.args(args);
         (command, Lease::default())
     } else if is_batch(&path) {
+        let digest = digest.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native launch does not accept scripts",
+            )
+        })?;
         batch::check_working_directory(&cwd)?;
         verify_image(&mut pinned_file, digest)?;
         // Keep the script's original directory for shims that use %~dp0. The
@@ -245,7 +256,7 @@ pub(super) fn prepare(launch: Launch<'_>) -> io::Result<Prepared> {
 fn stage_native(
     mut source: File,
     args: &[OsString],
-    digest: DigestBytes,
+    digest: Option<DigestBytes>,
 ) -> io::Result<(Command, super::PrivateTempDir, Vec<File>)> {
     let parent = std::fs::canonicalize(std::env::temp_dir())?;
     let mut guards = pin_ancestors(&parent)?;
@@ -263,7 +274,9 @@ fn stage_native(
     if file_identity(&pinned)? != identity {
         return Err(changed());
     }
-    verify_image(&mut pinned, digest)?;
+    if let Some(digest) = digest {
+        verify_image(&mut pinned, digest)?;
+    }
     guards.extend([directory, pinned]);
     let mut command = Command::new(&target);
     command.args(args);

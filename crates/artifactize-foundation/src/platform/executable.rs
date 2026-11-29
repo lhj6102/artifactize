@@ -56,9 +56,40 @@ fn file_digest(file: &mut File) -> io::Result<DigestBytes> {
 /// Snapshot of a selected executable's handle and byte digest. Only [`Launch`] can use
 /// this snapshot to spawn; ordinary commands do not carry it.
 pub struct Executable {
+    image: OpenedExecutable,
+    digest: DigestBytes,
+}
+
+/// An already selected file for a native launch that does not verify a digest.
+/// Unlike an ordinary pathname spawn, this can bind admission to the opened object.
+pub struct OpenedExecutable {
     path: PathBuf,
     file: File,
-    digest: DigestBytes,
+}
+
+impl OpenedExecutable {
+    /// Keep the handle a caller inspected. `path` is its resolved absolute name.
+    pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        if !path.is_absolute() || !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "executable requires an absolute path and a regular file",
+            ));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    /// Capture a digest of this exact handle for consent or digest verification.
+    pub fn snapshot(mut self) -> io::Result<Executable> {
+        let digest = file_digest(&mut self.file)?;
+        Ok(Executable {
+            image: self,
+            digest,
+        })
+    }
 }
 
 impl Executable {
@@ -69,24 +100,13 @@ impl Executable {
 
     /// Snapshot the handle a caller already opened and inspected, without reopening its path.
     /// `path` must be the resolved absolute name from which `file` was opened.
-    pub fn from_file(path: &Path, mut file: File) -> io::Result<Self> {
-        if !path.is_absolute() || !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "executable snapshot requires an absolute path and a regular file",
-            ));
-        }
-        let digest = file_digest(&mut file)?;
-        Ok(Self {
-            path: path.to_owned(),
-            file,
-            digest,
-        })
+    pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        OpenedExecutable::from_file(path, file)?.snapshot()
     }
 
     /// The resolved name at selection, not a claim about what the path names now.
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.image.path
     }
 
     /// The snapshot's SHA-256 in lowercase hex, for comparison or consent. Pass this
@@ -109,10 +129,10 @@ fn verify_image(image: &mut File, expected: DigestBytes) -> io::Result<()> {
     Ok(())
 }
 
-/// Spawn only the bytes captured in an [`Executable`] snapshot. If those bytes cannot
-/// be bound to the command at admission, the launch fails rather than resolving a new image.
-pub struct Launch<'a> {
-    pub executable: Executable,
+/// Bind a selected file and working directory to native admission.
+/// For an [`Executable`] snapshot, the launch also checks the captured digest.
+pub struct Launch<'a, E = Executable> {
+    pub executable: E,
     pub cwd: &'a Path,
     pub directory: File,
     pub args: &'a [OsString],
@@ -179,13 +199,75 @@ impl Launch<'_> {
     where
         F: Future<Output = io::Result<C>>,
     {
+        let Executable { image, digest } = self.executable;
+        Launch {
+            executable: image,
+            cwd: self.cwd,
+            directory: self.directory,
+            args: self.args,
+            environment: self.environment,
+        }
+        .spawn_prepared(Some(digest), spawn)
+        .await
+    }
+}
+
+impl Launch<'_, OpenedExecutable> {
+    /// Bind the selected native image for a launch with no consent or digest to check.
+    /// This does not admit scripts or substitute a newly resolved file.
+    pub async fn spawn_native_with<C, F>(
+        self,
+        spawn: impl FnOnce(ResolvedCommand) -> F,
+    ) -> io::Result<(C, Lease)>
+    where
+        F: Future<Output = io::Result<C>>,
+    {
+        self.spawn_prepared(None, spawn).await
+    }
+
+    async fn spawn_prepared<C, F>(
+        self,
+        digest: Option<DigestBytes>,
+        spawn: impl FnOnce(ResolvedCommand) -> F,
+    ) -> io::Result<(C, Lease)>
+    where
+        F: Future<Output = io::Result<C>>,
+    {
         if !self.cwd.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "verified launch requires an absolute working directory",
             ));
         }
-        let Prepared { command, lease } = os::prepare(self)?;
+        let Launch {
+            executable,
+            cwd,
+            directory,
+            args,
+            environment,
+        } = self;
+        let cwd = cwd.to_owned();
+        let args = args.to_vec();
+        let environment = environment.clone();
+        let Prepared { command, lease } = tokio::task::spawn_blocking(move || {
+            os::prepare(
+                Launch {
+                    executable,
+                    cwd: &cwd,
+                    directory,
+                    args: &args,
+                    environment: &environment,
+                },
+                digest,
+            )
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            io::Error::other(error)
+        })??;
         Ok((spawn(command).await?, lease))
     }
 }

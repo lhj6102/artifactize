@@ -22,7 +22,8 @@ use windows as native;
 pub use windows::*;
 
 /// A launch with a fixed program. Configure it without exposing a mutable command
-/// that could change which program runs. Only verified launches carry an identity binding.
+/// that could change which program runs. A handle-bound launch also carries native admission
+/// guards; an ordinary pathname launch does not.
 pub struct ResolvedCommand {
     command: Command,
     binding: self::native::Binding,

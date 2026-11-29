@@ -20,12 +20,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::AgentSpec,
-    launcher::{Arguments, Launcher},
+    launcher::{Arguments, Launcher, Selected},
     platform::{self, image::Image, script_stage::Stage},
     redactor::StreamRedactor,
+    task::blocking,
     wire::IsolatedConnection,
 };
-use artifactize_foundation::platform::executable::{Launch, Lease};
+use artifactize_foundation::platform::executable::{Executable, Launch, Lease, OpenedExecutable};
 pub use process::terminate;
 
 /// Installation runs host package managers, not an ACP launch declaration. Keep that
@@ -88,15 +89,18 @@ pub(crate) struct LiveChild {
 }
 
 impl LiveChild {
-    pub async fn spawn<R>(
+    pub async fn spawn<R, F>(
         command: ResolvedCommand,
-        before_admit: impl FnOnce(ChildIdentity) -> io::Result<R>,
-    ) -> io::Result<(Child, Self, R)> {
+        before_admit: impl FnOnce(ChildIdentity) -> F,
+    ) -> io::Result<(Child, Self, R)>
+    where
+        F: Future<Output = io::Result<R>>,
+    {
         let image = Image::for_command(Path::new(command.as_std().get_program()))?;
         let (gate, spawning) = process::spawn_gated(command)?;
         let gate = gate.identify().await?;
         let owner = process::child_identity(gate.pid())?;
-        let registration = before_admit(owner)?;
+        let registration = before_admit(owner).await?;
         gate.admit()?;
         let mut child = spawning.await.map_err(io::Error::other)??;
         let live = Self { image, owner };
@@ -104,7 +108,7 @@ impl LiveChild {
             let _ = terminate(&mut child).await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "ACP process did not start with the verified executable image",
+                "ACP process did not start with the admitted executable image",
             ));
         }
         Ok((child, live, registration))
@@ -175,6 +179,10 @@ pub(crate) async fn spawn_isolated(
         cwd,
         worktree,
         environment,
+        match invocation {
+            Invocation::Probe => NativeAdmission::Probe,
+            Invocation::SignIn => NativeAdmission::Attest,
+        },
         |command| async move {
             let child = match invocation {
                 Invocation::Probe => {
@@ -191,8 +199,8 @@ pub(crate) async fn spawn_isolated(
     Ok(child)
 }
 
-/// Non-workspace ACP traffic is limited to model inspection and sign-out. The verified
-/// native identity and staged script are still required before writing to this process.
+/// Non-workspace ACP traffic is limited to model inspection and sign-out. Every write
+/// still checks the admitted native image and any staged script.
 pub(crate) struct IsolatedAuthority {
     live: LiveChild,
     script: Option<Arc<Stage>>,
@@ -204,12 +212,18 @@ impl IsolatedAuthority {
         &self.cwd
     }
 
-    pub fn check(&self) -> io::Result<()> {
+    pub async fn check(&self) -> io::Result<()> {
         if let Some(script) = &self.script {
-            script.verify()?;
+            Stage::verify_async(script).await?;
         }
         self.live.check()
     }
+}
+
+pub(crate) enum NativeAdmission {
+    /// No user consent or expected digest: bind the selected native image without hashing it.
+    Probe,
+    Attest,
 }
 
 pub(crate) async fn spawn_isolated_acp(
@@ -218,6 +232,7 @@ pub(crate) async fn spawn_isolated_acp(
     directory: &platform::PrivateTempDir,
     worktree: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
+    admission: NativeAdmission,
     redactor: StreamRedactor,
 ) -> io::Result<(IsolatedChild, IsolatedConnection)> {
     let cwd = directory.path();
@@ -227,8 +242,9 @@ pub(crate) async fn spawn_isolated_acp(
         cwd,
         worktree,
         environment,
+        admission,
         |command| async move {
-            let (child, live, ()) = LiveChild::spawn(command, |_| Ok(())).await?;
+            let (child, live, ()) = LiveChild::spawn(command, async |_| Ok(())).await?;
             Ok((child, live))
         },
     )
@@ -250,34 +266,103 @@ async fn spawn_isolated_with<T, F>(
     cwd: &Path,
     worktree: Option<&Path>,
     environment: &BTreeMap<OsString, OsString>,
+    admission: NativeAdmission,
     spawn: impl FnOnce(ResolvedCommand) -> F,
 ) -> io::Result<(IsolatedChild, T)>
 where
     F: Future<Output = io::Result<(Child, T)>>,
 {
-    let launcher = Launcher::plan(spec, arguments, cwd, worktree, environment, true)
-        .map_err(io::Error::other)?;
-    let launch = Launch {
-        executable: launcher.executable,
-        cwd,
-        directory: platform::open_verified_worktree(cwd)?,
-        args: &launcher.args,
-        environment,
+    enum LaunchImage {
+        Native(OpenedExecutable),
+        Attested(Executable),
+    }
+
+    let spec = spec.clone();
+    let (launch_args, version_args) = match arguments {
+        Arguments::Launch(args) => (args.to_vec(), None),
+        Arguments::Version { launch, version } => (launch.to_vec(), Some(version.to_vec())),
     };
-    let stage = launcher.stage.as_ref();
-    let ((child, binding), image) = launch
-        .spawn_with(|command| async move {
-            if let Some(script) = stage {
-                script.verify()?;
+    let probe_path = cwd.to_owned();
+    let worktree = worktree.map(Path::to_owned);
+    let env = environment.clone();
+    let (executable, args, stage, directory) = blocking(move || {
+        let arguments =
+            version_args
+                .as_deref()
+                .map_or(Arguments::Launch(&launch_args), |version| {
+                    Arguments::Version {
+                        launch: &launch_args,
+                        version,
+                    }
+                });
+        let selected = Launcher::select(
+            &spec,
+            arguments,
+            &probe_path,
+            worktree.as_deref(),
+            &env,
+            true,
+        )
+        .map_err(io::Error::other)?;
+        let (executable, args, stage) = match (admission, selected) {
+            (NativeAdmission::Probe, Selected::Native { executable, args }) => (
+                LaunchImage::Native(executable),
+                args.iter().map(Into::into).collect(),
+                None,
+            ),
+            (_, selected) => {
+                let launcher = selected.attest().map_err(io::Error::other)?;
+                (
+                    LaunchImage::Attested(launcher.executable),
+                    launcher.args,
+                    launcher.stage.map(Arc::new),
+                )
             }
-            spawn(command).await
-        })
-        .await?;
+        };
+        Ok::<_, io::Error>((
+            executable,
+            args,
+            stage,
+            platform::open_verified_worktree(&probe_path)?,
+        ))
+    })
+    .await??;
+    let script = stage.as_ref();
+    let spawn = |command| async move {
+        if let Some(script) = script {
+            Stage::verify_async(script).await?;
+        }
+        spawn(command).await
+    };
+    let ((child, binding), image) = match executable {
+        LaunchImage::Native(executable) => {
+            Launch {
+                executable,
+                cwd,
+                directory,
+                args: &args,
+                environment,
+            }
+            .spawn_native_with(spawn)
+            .await?
+        }
+        LaunchImage::Attested(executable) => {
+            Launch {
+                executable,
+                cwd,
+                directory,
+                args: &args,
+                environment,
+            }
+            .spawn_with(spawn)
+            .await?
+        }
+    };
     Ok((
         IsolatedChild {
             child,
             _image: image,
-            script: launcher.stage.map(Arc::new),
+            script: stage,
         },
         binding,
     ))

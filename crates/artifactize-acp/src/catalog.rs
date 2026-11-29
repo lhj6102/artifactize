@@ -1102,6 +1102,7 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
         &probe_dir,
         None,
         &spec.build_env(true),
+        process::NativeAdmission::Attest,
         redactor.clone(),
     )
     .await
@@ -1222,6 +1223,7 @@ async fn run_live_probe(
         &probe_dir,
         worktree,
         &spec.probe_env(inventory),
+        process::NativeAdmission::Probe,
         redactor.clone(),
     )
     .await
@@ -1472,22 +1474,28 @@ pub async fn install_registry_agent_in(
         DistributionKind::Uvx => install_pinned_uv(&spec, &target_dir, repo).await?,
     };
 
-    let canonical_target = platform::canonicalize(&target_dir).map_err(|e| e.to_string())?;
-    verify_runtime_tree(&canonical_target, spec.distribution_kind)?;
-    let canonical_entry = platform::canonicalize(&entrypoint).map_err(|e| e.to_string())?;
-    if !platform::is_within(&canonical_entry, &canonical_target) {
-        return Err(
-            "Installed ACP runtime entrypoint escaped its pinned runtime directory.".into(),
-        );
-    }
-    let entrypoint_sha256 = Executable::open(&canonical_entry)
-        .map_err(|error| {
-            format!(
-                "Cannot read installed ACP entrypoint {}: {error}.",
-                platform::path_text(&canonical_entry)
-            )
-        })?
-        .sha256();
+    let distribution_kind = spec.distribution_kind;
+    let (canonical_entry, entrypoint_sha256) = crate::task::blocking(move || {
+        let canonical_target = platform::canonicalize(&target_dir).map_err(|e| e.to_string())?;
+        verify_runtime_tree(&canonical_target, distribution_kind)?;
+        let canonical_entry = platform::canonicalize(&entrypoint).map_err(|e| e.to_string())?;
+        if !platform::is_within(&canonical_entry, &canonical_target) {
+            return Err(
+                "Installed ACP runtime entrypoint escaped its pinned runtime directory.".into(),
+            );
+        }
+        let entrypoint_sha256 = Executable::open(&canonical_entry)
+            .map_err(|error| {
+                format!(
+                    "Cannot read installed ACP entrypoint {}: {error}.",
+                    platform::path_text(&canonical_entry)
+                )
+            })?
+            .sha256();
+        Ok::<_, String>((canonical_entry, entrypoint_sha256))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
     let agent = CustomAgent {
         id: spec.registry_id.clone(),
