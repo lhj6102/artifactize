@@ -970,7 +970,6 @@ dependencies = [
  "axum",
  "libc",
  "rmcp",
- "rusqlite",
  "serde_json",
  "tempfile",
  "time",

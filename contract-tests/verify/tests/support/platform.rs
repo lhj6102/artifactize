@@ -70,7 +70,12 @@ pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
         .collect()
 }
 
-pub(crate) fn program_alias(exe: &std::path::Path, dir: &std::path::Path, name: &str) {
+pub(crate) fn program_alias(
+    exe: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+) -> std::path::PathBuf {
     let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(exe, alias).unwrap();
+    std::fs::copy(exe, &alias).unwrap();
+    alias
 }

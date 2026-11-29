@@ -602,10 +602,18 @@ async fn library_persists_provider_settings_for_the_cli() {
 #[tokio::test]
 async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
     let project = Project::new();
-    project.declare(&artifact(
-        "app",
-        "eval sign : human = { title = \"Review contract input\"\n instruction = \"Read the contract input.\" }",
-    ));
+    project.declare(
+        r#"
+        tool contract = { human preview = builtin(op = "read", args = ["@{path self}"]) }
+        artf app : files & contract = {
+            path = "content.txt"
+            eval sign : human = {
+                title = "Review contract input"
+                instruction = "Read the contract input."
+            }
+        }
+    "#,
+    );
     let grace = Duration::from_secs(600);
     Limits::set_signoff_idle_grace(&project.state, grace).unwrap();
     assert_eq!(
@@ -699,6 +707,51 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
             .is_err(),
         "LIB-OWNS-FLOWS: first claim excludes a competing reviewer"
     );
+    let tool = "contract_preview_app".parse().unwrap();
+    let direct = human::run_request_tool(
+        &project.state,
+        &id,
+        &reviewer,
+        &tool,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let cli = project.json(
+        "LIB-ONE-RESULT",
+        &[
+            "request",
+            "tool",
+            id.as_str(),
+            "contract_preview_app",
+            "--reviewer",
+            reviewer.as_str(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        serde_json::to_value(direct).unwrap(),
+        cli,
+        "LIB-ONE-RESULT: a claimed Review tool yields the same result through library and CLI"
+    );
+    assert_eq!(cli["isError"], false);
+    assert!(
+        cli["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("original fingerprint input"))
+    );
+    let released = human::unclaim_request(&project.state, &id, &reviewer)
+        .await
+        .unwrap();
+    assert_eq!(
+        released.request_id, id,
+        "LIB-OWNS-FLOWS: the same reviewer releases its waiting claim"
+    );
+    let unclaimed = project.json("LIB-FOLLOW", &["request", "show", id.as_str(), "--json"]);
+    assert_eq!(unclaimed.get("claim"), Some(&serde_json::Value::Null));
+    human::claim_request(&project.state, &id, &reviewer)
+        .await
+        .unwrap();
     let follow = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new());
     let submit = human::submit_and_publish(
         &project.state,

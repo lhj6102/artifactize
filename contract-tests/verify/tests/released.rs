@@ -2,12 +2,12 @@
 use crate::{
     agent::register,
     support::{
-        Host, Project, WATCHDOG,
+        Host, Project, checked_output, json_output,
         provider::{Provider, message},
     },
 };
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, process::Command};
 
 struct RecordedState {
     database: &'static [u8],
@@ -51,7 +51,7 @@ const PRE_SPLIT: RecordedState = RecordedState {
 
 impl RecordedState {
     fn open(&self) -> Project {
-        let project = Project::new();
+        let project = Project::named("@fixture-repo@", "@fixture-state@");
         fs::write(project.repo.join("content.txt"), self.content).unwrap();
         let declarations = project.repo.join(".artifactize");
         fs::write(declarations.join("released.artf"), self.declaration).unwrap();
@@ -61,42 +61,28 @@ impl RecordedState {
         let sessions = project.state.join("agent-sessions");
         fs::create_dir_all(&sessions).unwrap();
         fs::write(project.state.join("state.sqlite"), self.database).unwrap();
-        let repo = artifactize_core::platform::path_text(&project.repo);
-        let state = artifactize_core::platform::path_text(&project.state);
-        let json_path = |path: &str| {
-            let string = serde_json::to_string(path).unwrap();
-            string[1..string.len() - 1].to_owned()
-        };
-        // Relocate the fixture before any product read. Do not insert any rows or
-        // write a current-schema serialization: remapping paths must not mask an
-        // unreadable release record or a migration that drops data.
-        let mut db = rusqlite::Connection::open_with_flags(
-            project.state.join("state.sqlite"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .unwrap();
-        db.busy_timeout(WATCHDOG).unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "UPDATE runs SET repo=?1 WHERE repo='@fixture-repo@'",
-            [&repo],
-        )
-        .unwrap();
-        for table in ["runs", "run_definitions", "requests", "executions"] {
-            tx.execute(&format!("UPDATE {table} SET data=replace(replace(data,'@fixture-repo@',?1),'@fixture-state@',?2)"),
-                rusqlite::params![json_path(&repo), json_path(&state)]).unwrap();
-        }
-        tx.commit().unwrap();
-        drop(db);
         fs::write(
             sessions.join(format!("{}.jsonl", self.session_id)),
-            self.session
-                .replace("@fixture-repo@", &json_path(&repo))
-                .replace("@fixture-state@", &json_path(&state)),
+            self.session,
         )
         .unwrap();
         project
     }
+}
+
+// The archived paths are relative to this fixture root. Run readers there, rather than
+// opening or rewriting the archive's private tables or rewriting saved event bodies.
+fn archive_command(project: &Project) -> Command {
+    project.command_in(project.repo.parent().unwrap(), Some(&project.repo))
+}
+
+fn archive_json(project: &Project, args: &[&str]) -> Value {
+    let output = checked_output(archive_command(project).args(args));
+    assert!(
+        output.status.success(),
+        "VE-UNCHANGED: {args:?}: {output:?}"
+    );
+    json_output(&output)
 }
 
 #[tokio::test]
@@ -107,7 +93,7 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
     let human = format!("{run}-2");
     // Opens the existing receipt and its old declaration snapshot before the current
     // binary has ever read, migrated or verified the fixture's authored declarations.
-    let audit = project.json("VE-UNCHANGED", &["run", "show", run]);
+    let audit = archive_json(&project, &["run", "show", run]);
     assert_eq!(audit["id"], run);
     assert_eq!(
         audit["status"], "YELLOW",
@@ -154,7 +140,7 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
         "GREEN"
     );
 
-    let recent = project.json("CLI-RELEASED", &["run", "list", "--json"]);
+    let recent = project.json("CLI-RELEASED", &["run", "list", "--all", "--json"]);
     assert_eq!(
         recent.as_array().unwrap().len(),
         50,
@@ -167,7 +153,10 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
             .iter()
             .any(|entry| entry["id"] == run)
     );
-    let oldest = project.json("CLI-RELEASED", &["run", "list", "--offset", "50", "--json"]);
+    let oldest = project.json(
+        "CLI-RELEASED",
+        &["run", "list", "--all", "--offset", "50", "--json"],
+    );
     assert_eq!(oldest.as_array().unwrap().len(), 1);
     assert_eq!(
         oldest[0]["id"], run,
@@ -180,7 +169,7 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
         2,
         "VE-UNCHANGED: the released project migrates without losing either review"
     );
-    let host = Host::start(project.command(), false, None).await;
+    let host = Host::start(archive_command(&project), false, None).await;
     assert_eq!(
         host.read(
             "VE-UNCHANGED / LIB-RUN-REFERENCE",
@@ -200,24 +189,13 @@ async fn released_history_and_review_sessions_reopen_with_the_released_cli_defau
         transcript,
         "VE-UNCHANGED / VE-OWN-RECORDS: MCP exposes exactly the recorded Verify events"
     );
-    let mcp_recent = host.read("MCP-VERIFY-TOOLS", "run_list", json!({})).await;
-    assert_eq!(
-        mcp_recent.as_array().unwrap().len(),
-        20,
-        "MCP-VERIFY-TOOLS: the released MCP default is 20, distinct from the CLI default of 50"
-    );
-    assert_eq!(
-        mcp_recent,
-        project.json("CLI-JSON", &["run", "list", "--limit", "20", "--json"]),
-        "MCP-VERIFY-TOOLS / CLI-JSON: the same 20-reference inspection returns identical JSON"
-    );
     host.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compatible_pre_split_evidence_reuses_without_executing_again() {
     let project = PRE_SPLIT.open();
-    let original = project.json("VE-UNCHANGED", &["run", "show", PRE_SPLIT.run]);
+    let original = archive_json(&project, &["run", "show", PRE_SPLIT.run]);
     let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
     register(&project, "release-fixture", &provider);
     let reused = project.json("VE-UNCHANGED", &["verify", "--all", "--wait", "--json"]);

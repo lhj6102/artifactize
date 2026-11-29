@@ -11,13 +11,20 @@ use std::{
 
 fn main() -> ExitCode {
     let executable = env::current_exe().expect("fixture executable path");
+    if executable.file_stem().and_then(|name| name.to_str()) == Some("artifactize-desktop") {
+        let receipt =
+            env::var_os("ARTIFACTIZE_FIXTURE_DESKTOP_RECEIPT").expect("own Desktop launch receipt");
+        let args: Vec<_> = env::args().skip(1).collect();
+        fs::write(receipt, serde_json::to_vec(&args).unwrap()).unwrap();
+        return ExitCode::SUCCESS;
+    }
     if executable.file_stem().and_then(|name| name.to_str()) == Some("opencode") {
         acp_agent::run(&executable);
         return ExitCode::SUCCESS;
     }
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {
-        "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" => {
+        "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" | "gate-first" => {
             if action.starts_with("gate") {
                 let marker = action.strip_prefix("gate").unwrap();
                 let ready = format!("ready{marker}");
@@ -27,7 +34,9 @@ fn main() -> ExitCode {
                 // removes the workspace, or a faulty worker never requests cancellation.
                 const GATE_WATCHDOG: Duration = Duration::from_secs(120);
                 let deadline = Instant::now() + GATE_WATCHDOG;
-                while !Path::new("release").is_file() {
+                while !(Path::new("release").is_file()
+                    || action == "gate-first" && Path::new("release-first").is_file())
+                {
                     if !Path::new(&ready).is_file() || Instant::now() >= deadline {
                         return ExitCode::FAILURE;
                     }

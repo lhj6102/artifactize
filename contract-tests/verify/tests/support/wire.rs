@@ -3,6 +3,8 @@ use super::WATCHDOG;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek},
     process::{Command, Stdio},
 };
 use tokio::{
@@ -14,6 +16,7 @@ pub(crate) struct Wire {
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     child: Child,
+    stderr: File,
     next_id: u64,
     secret: String,
     outstanding: BTreeMap<u64, Option<Value>>,
@@ -21,8 +24,10 @@ pub(crate) struct Wire {
 
 impl Wire {
     pub async fn start(mut command: Command, secret: &str, tasks: bool) -> Self {
+        let stderr = tempfile::tempfile().expect("own MCP stderr capture");
         command
             .arg("mcp")
+            .stderr(stderr.try_clone().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let mut child = tokio::process::Command::from(command)
@@ -35,6 +40,7 @@ impl Wire {
             input,
             output,
             child,
+            stderr,
             next_id: 1,
             secret: secret.into(),
             outstanding: BTreeMap::new(),
@@ -124,6 +130,13 @@ impl Wire {
         })
         .await
         .expect("MCP-STANDARD: stdio EOF stops the server");
+        self.stderr.rewind().unwrap();
+        let mut diagnostics = Vec::new();
+        self.stderr.read_to_end(&mut diagnostics).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&diagnostics).contains(&self.secret),
+            "MCP-SCRUBBED: managed secret in server diagnostics"
+        );
     }
 
     async fn send(&mut self, value: Value) {

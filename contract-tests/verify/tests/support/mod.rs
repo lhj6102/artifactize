@@ -3,7 +3,6 @@ pub(crate) mod platform;
 pub(crate) mod provider;
 pub(crate) mod wire;
 
-use artifactize_core::agent::session::{End, Event, Kind};
 pub(crate) use client::Host;
 use serde_json::Value;
 use std::{
@@ -20,10 +19,14 @@ const POLL: Duration = Duration::from_millis(25);
 
 /// A CLI regression must fail rather than leave the test waiting for a gated Run.
 pub(crate) fn checked_output(command: &mut Command) -> Output {
+    checked_output_with_stdin(command, Stdio::null())
+}
+
+pub(crate) fn checked_output_with_stdin(command: &mut Command, stdin: Stdio) -> Output {
     let mut stdout = tempfile::tempfile().expect("own CLI stdout capture");
     let mut stderr = tempfile::tempfile().expect("own CLI stderr capture");
     let child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(stdout.try_clone().unwrap())
         .stderr(stderr.try_clone().unwrap())
         .spawn()
@@ -110,10 +113,14 @@ pub(crate) struct Project {
 
 impl Project {
     pub fn new() -> Self {
+        Self::named("repo", "state")
+    }
+
+    pub(crate) fn named(repo: &str, state: &str) -> Self {
         let _root = tempfile::tempdir().expect("own a disposable project and state");
         let directory = fs::canonicalize(_root.path()).expect("canonical fixture workspace");
-        let repo = Self::create_repo(&directory, "repo");
-        let state = directory.join("state");
+        let repo = Self::create_repo(&directory, repo);
+        let state = directory.join(state);
         Self { _root, repo, state }
     }
 
@@ -230,42 +237,72 @@ pub(crate) fn verify_session_events<'a>(session: &'a Value, surface: &str) -> &'
         .as_array()
         .filter(|events| !events.is_empty())
         .unwrap_or_else(|| panic!("VE-OWN-RECORDS: {surface} must expose saved review events"));
-    for (index, record) in events.iter().enumerate() {
-        require_verify_record(record).unwrap_or_else(|error| {
-            panic!(
-                "VE-OWN-RECORDS: {surface} record {index} is not a Verify event: {error}: {record}"
-            )
-        });
+    for record in events {
+        // An independent allowlist of Verify's event envelopes: using the product's
+        // decoder here would also accept any new variant that decoder starts sharing
+        // with Chat. Provider text and tool data are payloads, not event envelopes.
+        let fields: &[&str] = match record["kind"].as_str() {
+            Some("review") => &[
+                "version",
+                "sessionId",
+                "runId",
+                "requestId",
+                "backend",
+                "model",
+                "reasoning",
+                "budgets",
+                "tools",
+                "producer",
+                "state",
+                "evalId",
+                "target",
+                "parameters",
+            ],
+            Some("message" | "tooloutcome") => {
+                let message = &record["message"];
+                only_fields(message, &["role", "id", "content", "name"], surface);
+                assert!(
+                    matches!(
+                        message["role"].as_str(),
+                        Some("system" | "user" | "assistant")
+                    ) && (message["content"].is_array() || message["content"].is_string())
+                        && record["turn"].is_u64(),
+                    "VE-OWN-RECORDS: {surface} carries a Verify turn, not a foreign message: {record}"
+                );
+                &["turn", "message", "repair", "isError", "question"]
+            }
+            Some("attempt") => &["turn", "attempt", "usage", "error", "errorCode"],
+            Some("end") => {
+                if let Some(result) = record.get("result") {
+                    only_fields(result, &["verdict", "issues"], surface);
+                    assert!(
+                        matches!(result["verdict"].as_str(), Some("GREEN" | "RED")),
+                        "VE-OWN-RECORDS: {surface} uses a Verify verdict: {result}"
+                    );
+                }
+                &["result", "error", "errorCode"]
+            }
+            Some("send") => &["text", "framing", "filesChanged", "tools"],
+            Some("answer") => &["text", "error", "errorCode"],
+            Some("delivery") => &["turn", "attempt", "block", "contentKind", "text", "state"],
+            _ => panic!("VE-OWN-RECORDS: {surface} carries a non-Verify record: {record}"),
+        };
+        let envelope: Vec<_> = ["kind", "at", "send"]
+            .into_iter()
+            .chain(fields.iter().copied())
+            .collect();
+        only_fields(record, &envelope, surface);
     }
     events
 }
 
-fn require_verify_record(record: &Value) -> Result<(), String> {
-    let event: Event = serde_json::from_value(record.clone()).map_err(|error| error.to_string())?;
-    // The reader preserves legacy fields in headers and verdicts. Fresh reviews
-    // of these fixtures have only the current Verify fields.
-    match &event.kind {
-        Kind::Review(header) if !header.extra.is_empty() => {
-            return Err(format!(
-                "undeclared header fields: {:?}",
-                header.extra.keys()
-            ));
-        }
-        Kind::End(End::Completed(result)) if !result.earlier.is_empty() => {
-            return Err(format!(
-                "undeclared verdict fields: {:?}",
-                result.earlier.keys()
-            ));
-        }
-        _ => {}
-    }
-    // Parsing alone can ignore fields. Require the complete wire shape, while leaving
-    // provider parameters, tool values, and prose as payloads rather than event records.
-    let canonical = serde_json::to_value(event).map_err(|error| error.to_string())?;
-    if &canonical != record {
-        return Err(format!("expected the Verify wire shape {canonical}"));
-    }
-    Ok(())
+fn only_fields(value: &Value, fields: &[&str], surface: &str) {
+    assert!(
+        value
+            .as_object()
+            .is_some_and(|object| object.keys().all(|key| fields.contains(&key.as_str()))),
+        "VE-OWN-RECORDS: {surface} carries fields outside the Verify record format: {value}"
+    );
 }
 
 pub(crate) async fn until<T>(mut read: impl AsyncFnMut() -> Option<T>) -> T {
