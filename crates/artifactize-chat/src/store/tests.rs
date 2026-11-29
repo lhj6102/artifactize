@@ -8,7 +8,8 @@ async fn cancelled_await_keeps_owner_until_queued_sqlite_write_finishes() {
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let state = root.path().join("chat");
-    let owner = Owner::take(&state).unwrap();
+    let profile = root.path().join("verify-profile");
+    let owner = Owner::take(&state, Some(&profile)).unwrap();
     let receipts = Receipts::new(owner.clone());
     let (started, writing) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -32,11 +33,13 @@ async fn cancelled_await_keeps_owner_until_queued_sqlite_write_finishes() {
     rpc.abort();
     assert!(rpc.await.unwrap_err().is_cancelled());
     drop(owner);
-    assert!(matches!(Owner::take(&state), Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+    assert!(
+        matches!(Owner::take(&state, Some(&profile)), Err(error) if error.kind() == io::ErrorKind::AddrInUse)
+    );
     release.send(()).unwrap();
     tokio::time::timeout(WATCHDOG, async {
         loop {
-            match Owner::take(&state) {
+            match Owner::take(&state, Some(&profile)) {
                 Ok(_owner) => break,
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                     tokio::task::yield_now().await
