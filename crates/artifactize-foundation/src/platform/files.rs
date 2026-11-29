@@ -8,6 +8,8 @@ pub use text::path_from_text;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(target_os = "linux")]
+pub(super) use unix::native_case_sensitive;
 #[cfg(unix)]
 pub(in crate::platform) use unix::terminal_component;
 #[cfg(windows)]

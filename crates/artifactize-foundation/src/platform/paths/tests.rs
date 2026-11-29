@@ -34,3 +34,18 @@ fn missing_suffix_uses_the_existing_ancestors_native_case_policy() {
         insensitive,
     );
 }
+
+// ext4 and f2fs use Unicode canonical decomposition and full default case folding.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_casefold_names_match_expansions_and_canonical_equivalents() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let fold = |name| super::fold_name(name).unwrap();
+    assert_eq!(
+        fold(OsStr::new("ÉStraße")),
+        fold(OsStr::new("E\u{301}STRASSE"))
+    );
+    let opaque = OsStr::from_bytes(b"A\xff");
+    assert_eq!(fold(opaque), opaque);
+}

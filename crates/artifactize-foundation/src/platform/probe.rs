@@ -1,13 +1,14 @@
 //! Owned, empty probe directories outside all declared or marked workspaces.
 
 use std::{
+    ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
 };
 
 use super::{
     files::{path_text, portable_basename},
-    paths::{canonical_target, is_within},
+    paths::{canonical_target, directory_case_sensitive, fold_name, is_within},
     private::{PrivateTempDir, ScratchParent},
 };
 
@@ -52,12 +53,24 @@ impl Markers<'_> {
             }
         }
         if !self.suffixes.is_empty() {
+            let sensitive = directory_case_sensitive(ancestor)?;
+            let case_key = |name: OsString| {
+                if sensitive {
+                    Ok(name)
+                } else {
+                    fold_name(&name)
+                }
+            };
+            let suffixes = self
+                .suffixes
+                .iter()
+                .map(|&suffix| case_key(OsStr::new(suffix).to_owned()))
+                .collect::<io::Result<Vec<_>>>()?;
             for entry in std::fs::read_dir(ancestor)? {
-                let name = entry?.file_name();
-                if self
-                    .suffixes
+                let name = case_key(entry?.file_name())?;
+                if suffixes
                     .iter()
-                    .any(|suffix| name.as_encoded_bytes().ends_with(suffix.as_bytes()))
+                    .any(|suffix| name.as_encoded_bytes().ends_with(suffix.as_encoded_bytes()))
                 {
                     return Ok(true);
                 }

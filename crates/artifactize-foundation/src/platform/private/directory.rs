@@ -64,15 +64,13 @@ pub fn private_tempdir_in(prefix: &str, parent: &Path) -> io::Result<PrivateTemp
 
 impl ScratchParent {
     pub(in crate::platform) fn create_temp(&self, prefix: &str) -> io::Result<PrivateTempDir> {
-        super::checked_prefix(prefix)?;
-        // 128 bits of OS entropy make guessing names impractical; bounded retries handle
-        // collisions without opening or changing pre-existing directories.
-        const RANDOM_BYTES: usize = 16;
+        super::checked_basename(&format!("{prefix}{:0SUFFIX_LENGTH$}", 0))?;
+        // Preserve the original six-character names. Privacy comes from the pinned
+        // parent and exclusive owner-only creation, not the secrecy of the basename.
         const CREATE_ATTEMPTS: usize = 128;
         for _ in 0..CREATE_ATTEMPTS {
-            let mut random = [0_u8; RANDOM_BYTES];
-            getrandom::fill(&mut random).map_err(io::Error::other)?;
-            let name = format!("{prefix}{:032x}", u128::from_ne_bytes(random));
+            let suffix = random_suffix()?;
+            let name = format!("{prefix}{suffix}");
             match self.create(&name) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => return result,
@@ -83,6 +81,27 @@ impl ScratchParent {
             "could not create a unique private temporary directory",
         ))
     }
+}
+
+const SUFFIX_LENGTH: usize = 6;
+
+fn random_suffix() -> io::Result<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const RADIX: u64 = ALPHABET.len() as u64;
+    const NAME_COUNT: u64 = RADIX.pow(SUFFIX_LENGTH as u32);
+    // Only reduce complete buckets so each name has the same probability.
+    let mut value = loop {
+        let random = getrandom::u64().map_err(io::Error::other)?;
+        if random < u64::MAX - u64::MAX % NAME_COUNT {
+            break random;
+        }
+    };
+    let mut suffix = String::with_capacity(SUFFIX_LENGTH);
+    for _ in 0..SUFFIX_LENGTH {
+        suffix.push(char::from(ALPHABET[(value % RADIX) as usize]));
+        value /= RADIX;
+    }
+    Ok(suffix)
 }
 
 /// A protected scratch directory whose basename is already reserved by its lease.

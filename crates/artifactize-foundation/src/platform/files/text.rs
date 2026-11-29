@@ -57,6 +57,13 @@ fn readable(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let verbatim = matches!(path.components().next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..)));
+    if verbatim
+        && !text.contains('/')
+        && !text.ends_with('\\')
+        && let Some(plain) = super::plain(path)
+    {
+        return Some(plain.to_str()?.replace('\\', "/"));
+    }
     let display = text.replace('\\', "/");
     // A verbatim slash is literal; do not conflate it with an encoded backslash.
     (verbatim && !text.contains('/') || !verbatim && !display.starts_with(VERBATIM))

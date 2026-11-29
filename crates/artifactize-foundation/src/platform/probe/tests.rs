@@ -51,3 +51,18 @@ fn probe_rejects_missing_or_nonliteral_workspace_detection() {
     }
     assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }
+
+#[test]
+fn marker_suffix_uses_the_containing_directory_case_policy() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = canonical_target(workspace.path()).unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(root.join("project.WORKSPACE"), b"").unwrap();
+    let lower_spelling_opens = root.join("project.workspace").is_file();
+    match directory("probe-", &child, &[], &MARKERS) {
+        Err(Error::Enclosed(path)) if lower_spelling_opens => assert_eq!(path, root),
+        Ok(lease) if !lower_spelling_opens => lease.close().unwrap(),
+        _ => panic!("probe suffix matching disagreed with native lookup"),
+    }
+}

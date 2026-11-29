@@ -16,6 +16,7 @@ fn payload() {
     assert_eq!(value, "explicit-env");
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
     assert_eq!(std::fs::read("identity").unwrap(), b"verified cwd");
+    std::fs::write("executed", b"verified child executed").unwrap();
     println!("verified child executed");
 }
 
@@ -62,7 +63,7 @@ impl Fixture {
         path
     }
 
-    fn launch<'a, E>(&'a self, executable: E, args: &'a [OsString]) -> Launch<'a, E> {
+    fn launch<'a>(&'a self, executable: Executable, args: &'a [OsString]) -> Launch<'a> {
         Launch {
             executable,
             cwd: &self.cwd,
@@ -113,7 +114,7 @@ async fn native_binding_does_not_admit_a_script() {
     } else {
         fixture.script("probe", "#!/bin/sh\nexit 0\n")
     };
-    let executable = OpenedExecutable::from_file(&path, open_executable(&path).unwrap()).unwrap();
+    let executable = Executable::open(&path).unwrap();
     let result = fixture
         .launch(executable, &[])
         .spawn_native_registered::<(), _>(Console::Inherit, async |_| {
@@ -140,7 +141,7 @@ async fn modified_bytes_never_reach_spawn() {
         .unwrap();
     let result = fixture
         .launch(executable, &[])
-        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+        .spawn_native_registered::<(), _>(Console::Inherit, async |_| {
             panic!("a changed executable reached spawn")
         })
         .await;
@@ -195,23 +196,32 @@ async fn extensionless_launch_uses_only_the_verified_image() {
 // Windows uses an image section that keeps the original name without allowing writes.
 #[cfg(windows)]
 #[tokio::test]
-async fn verified_windows_image_excludes_writers_and_keeps_its_application_directory() {
+async fn a_verified_program_cannot_be_changed_or_renamed_before_admission() {
     let fixture = Fixture::new();
     let path = fixture.copy_program("verified.exe");
     let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     assert!(Executable::open(&path).is_err());
     drop(writer);
 
+    let executable = Executable::open(&path).unwrap();
+    let assert_pinned = || {
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(std::fs::rename(&path, fixture.cwd.join("replacement.exe")).is_err());
+    };
+    assert_pinned();
+    let marker = fixture.cwd.join("executed");
     let (child, ()) = fixture
-        .launch(Executable::open(&path).unwrap(), &fixture.args)
+        .launch(executable, &fixture.args)
         .spawn_registered(Console::Inherit, async |admission| {
             assert_eq!(canonicalize(&admission.image)?, canonicalize(&path)?);
-            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+            assert_pinned();
+            assert!(!marker.exists());
             Ok(())
         })
         .await
         .unwrap();
     assert_child(child, "verified child executed").await;
+    assert!(marker.is_file());
 }
 
 // Unix stages the executable bytes rather than preventing changes to the original file.
@@ -330,4 +340,19 @@ async fn a_script_cannot_delegate_its_interpreter_to_a_procfs_descriptor() {
         })
         .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn verified_launch_refuses_a_mismatched_working_directory_handle() {
+    let fixture = Fixture::new();
+    let path = fixture.native_image();
+    let different = tempfile::tempdir().unwrap();
+    let mut launch = fixture.launch(Executable::open(&path).unwrap(), &fixture.args);
+    launch.directory = open_verified_directory(different.path()).unwrap();
+    let result = launch
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a mismatched working directory reached admission")
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }

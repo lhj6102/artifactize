@@ -56,40 +56,9 @@ fn file_digest(file: &mut File) -> io::Result<DigestBytes> {
 /// Snapshot of a selected executable's handle and byte digest. Only [`Launch`] can use
 /// this snapshot to spawn; ordinary commands do not carry it.
 pub struct Executable {
-    image: OpenedExecutable,
-    digest: DigestBytes,
-}
-
-/// An already selected file for a native launch that does not verify a digest.
-/// Unlike an ordinary pathname spawn, this can bind admission to the opened object.
-pub struct OpenedExecutable {
     path: PathBuf,
     file: File,
-}
-
-impl OpenedExecutable {
-    /// Keep the handle a caller inspected. `path` is its resolved absolute name.
-    pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
-        if !path.is_absolute() || !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "executable requires an absolute path and a regular file",
-            ));
-        }
-        Ok(Self {
-            path: path.to_owned(),
-            file,
-        })
-    }
-
-    /// Capture a digest of this exact handle for consent or digest verification.
-    pub fn snapshot(mut self) -> io::Result<Executable> {
-        let digest = file_digest(&mut self.file)?;
-        Ok(Executable {
-            image: self,
-            digest,
-        })
-    }
+    digest: DigestBytes,
 }
 
 impl Executable {
@@ -100,13 +69,24 @@ impl Executable {
 
     /// Snapshot the handle a caller already opened and inspected, without reopening its path.
     /// `path` must be the resolved absolute name from which `file` was opened.
-    pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
-        OpenedExecutable::from_file(path, file)?.snapshot()
+    pub fn from_file(path: &Path, mut file: File) -> io::Result<Self> {
+        if !path.is_absolute() || !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "executable requires an absolute path and a regular file",
+            ));
+        }
+        let digest = file_digest(&mut file)?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            digest,
+        })
     }
 
     /// The resolved name at selection, not a claim about what the path names now.
     pub fn path(&self) -> &Path {
-        &self.image.path
+        &self.path
     }
 
     /// The snapshot's SHA-256 in lowercase hex, for comparison or consent. Pass this
@@ -131,8 +111,8 @@ fn verify_image(image: &mut File, expected: DigestBytes) -> io::Result<()> {
 
 /// Bind a selected file and working directory to native admission.
 /// For an [`Executable`] snapshot, the launch also checks the captured digest.
-pub struct Launch<'a, E = Executable> {
-    pub executable: E,
+pub struct Launch<'a> {
+    pub executable: Executable,
     pub cwd: &'a Path,
     pub directory: File,
     pub args: &'a [OsString],
@@ -203,6 +183,12 @@ pub enum Console {
     Hidden,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Executable,
+    Native,
+}
+
 impl Launch<'_> {
     /// Spawn the verified image under native supervision, with its lease attached to the child.
     pub async fn spawn(self) -> io::Result<Child> {
@@ -222,22 +208,12 @@ impl Launch<'_> {
     where
         F: Future<Output = io::Result<R>>,
     {
-        let Executable { image, digest } = self.executable;
-        Launch {
-            executable: image,
-            cwd: self.cwd,
-            directory: self.directory,
-            args: self.args,
-            environment: self.environment,
-        }
-        .spawn_prepared(Some(digest), console, before_admit)
-        .await
+        self.spawn_prepared(ImageKind::Executable, console, before_admit)
+            .await
     }
-}
 
-impl Launch<'_, OpenedExecutable> {
-    /// Bind the selected native image without a digest. Unlike the verified launch this
-    /// does not admit scripts. The callback can only observe or veto the same native child.
+    /// Admit only the verified native image, not a shell or batch script. The callback
+    /// can only observe or veto admission of that image.
     pub async fn spawn_native_registered<R, F>(
         self,
         console: Console,
@@ -246,12 +222,13 @@ impl Launch<'_, OpenedExecutable> {
     where
         F: Future<Output = io::Result<R>>,
     {
-        self.spawn_prepared(None, console, before_admit).await
+        self.spawn_prepared(ImageKind::Native, console, before_admit)
+            .await
     }
 
     async fn spawn_prepared<R, F>(
         self,
-        digest: Option<DigestBytes>,
+        kind: ImageKind,
         console: Console,
         before_admit: impl FnOnce(Admission) -> F,
     ) -> io::Result<(Child, R)>
@@ -283,7 +260,7 @@ impl Launch<'_, OpenedExecutable> {
                     args: &args,
                     environment: &environment,
                 },
-                digest,
+                kind,
             )
         })
         .await

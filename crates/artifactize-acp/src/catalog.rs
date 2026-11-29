@@ -1031,7 +1031,6 @@ pub(crate) async fn logout_spec(spec: &AgentSpec, inventory: &Inventory) -> Resu
         &probe_dir,
         None,
         &spec.build_env(true),
-        process::NativeAdmission::Attest,
         redactor.clone(),
     )
     .await
@@ -1152,7 +1151,6 @@ async fn run_live_probe(
         &probe_dir,
         worktree,
         &spec.managed_env(inventory),
-        process::NativeAdmission::Probe,
         redactor.clone(),
     )
     .await
