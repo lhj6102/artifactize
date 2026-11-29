@@ -138,11 +138,17 @@ fn credential_storage_rejects_repositories_and_symlink_escapes() {
         .unwrap();
     assert!(Storage::new(Some(&repo.join("state")), None, Tokens::Codex).is_err());
     assert!(!repo.join("state").exists());
+}
+
+#[test]
+fn opening_credentials_repairs_a_shared_directory_owned_by_the_current_user() {
+    let temp = crate::test_os::tempdir();
     let state = temp.path().join("state");
     let storage = Storage::new(Some(&state), None, Tokens::Codex).unwrap();
-    assert!(private_dir(&storage.directory));
     crate::test_os::share_dir(&storage.directory);
-    assert!(Storage::new(Some(&state), None, Tokens::Codex).is_err());
+    assert!(!private_dir(&storage.directory));
+    let storage = Storage::new(Some(&state), None, Tokens::Codex).unwrap();
+    assert!(private_dir(&storage.directory));
 }
 
 #[test]
