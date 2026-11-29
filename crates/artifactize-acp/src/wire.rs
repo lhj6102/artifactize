@@ -1,4 +1,4 @@
-//! Owned ACP v1 JSON-RPC 2.0 stdio wire layer (`T-PARSE-AT-EDGE`, `C-ACP-EDGE-ISOLATION`).
+//! Owned ACP v1 JSON-RPC 2.0 stdio wire layer (`T-PARSE-AT-EDGE`, `ACP-TYPED-EDGE`).
 //!
 //! Enforces strict FIFO receive-order barriers via a single stdout reader task, bounds all
 //! incoming payloads, normalizes `configOptions` and legacy `models`/`modes` at the edge,
@@ -442,7 +442,7 @@ impl Connection {
 
     /// Snapshot the stdout reader's received-line counter when parking a warm child so any later
     /// line — even a partial thought chunk held in the reader's redaction window — disqualifies
-    /// warm reuse (`C-ONE-TURN-OWNERSHIP`).
+    /// warm reuse.
     pub fn mark_quiescent(&mut self) {
         self.parked_rx_lines = Some(self.signals.rx_lines.load(Ordering::SeqCst));
     }
@@ -463,7 +463,7 @@ impl Connection {
 
     /// Whether a prompt-ending frame (`Response`/`Error` for the active `session/prompt`, or
     /// `Eof`/`SignedOut`/`ProtocolError`) has already been read by the stdout reader task and is
-    /// waiting in the FIFO queue (`C-ONE-TURN-OWNERSHIP`).
+    /// waiting in the FIFO queue.
     pub fn is_prompt_end_queued(&self) -> bool {
         self.signals.prompt_end_queued.load(Ordering::SeqCst)
     }
@@ -477,13 +477,10 @@ impl Connection {
     }
 
     /// Drain any config/mode updates already queued on stdout for `session_id` before approving
-    /// configuration or sending `session/prompt` (`C-NO-SILENT-REGRESSION`).
-    /// Any pre-prompt `session/request_permission` is immediately cancelled on the wire and never
-    /// buffered into `buffered_frames`, so a stale permission from an earlier turn can never be
-    /// accepted under the new turn's `Owner.token` (`C-ONE-TURN-OWNERSHIP`). Unknown server
-    /// requests are answered with `-32601`. Remaining non-config frames are preserved in FIFO
-    /// order in `buffered_frames`, strictly bounded by `UPDATE_CHANNEL_CAPACITY`
-    /// (`C-ACP-EDGE-ISOLATION`).
+    /// configuration or sending `session/prompt`. Cancel any pre-prompt
+    /// `session/request_permission` on the wire instead of forwarding it into the next prompt.
+    /// Unknown server requests get `-32601`. Other frames remain in FIFO order, strictly
+    /// bounded by `UPDATE_CHANNEL_CAPACITY`.
     pub async fn drain_pending_config_updates(
         &mut self,
         session_id: &str,
@@ -961,7 +958,7 @@ impl Connection {
 
             // Match the exact selected option ID first. Only non-Mode options may fall back to
             // matching by category (e.g. a migrated legacy `model` / `thought_level` selection);
-            // a Mode selection never silently substitutes another Mode option (`C-NO-SILENT-REGRESSION`).
+            // a Mode selection never silently substitutes another Mode option.
             let Some(current_opt) = live
                 .iter()
                 .find(|opt| opt.id == selection.id)
@@ -1673,7 +1670,7 @@ impl Drop for Connection {
 
 /// Reconcile active non-mode selections (model, thought level, etc.) against a newly received
 /// `live` option list, returning explicit fallback notices for any option that changed or was
-/// dropped (`C-NO-SILENT-REGRESSION`).
+/// dropped.
 pub fn reconcile_non_mode_options(
     agent_name: &str,
     live: &[ConfigOption],
@@ -2610,7 +2607,7 @@ fn extract_tool_content(
         (None, diff, false)
     } else {
         // Redact BEFORE truncating so a secret straddling the cap boundary is replaced cleanly
-        // and `[REDACTED]` expansion never exceeds `TOOL_OUTPUT_BYTES` (`C-ACP-EDGE-ISOLATION`).
+        // and `[REDACTED]` expansion never exceeds `TOOL_OUTPUT_BYTES` (`ACP-REDACTED`).
         let joined = redactor.redact_all(&output_parts.join("\n"));
         let (bounded, truncated) = bound_text(&joined, TOOL_OUTPUT_BYTES);
         (Some(bounded), diff, truncated)

@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{
-    AgentId, ConfigOption, Problem,
+    AgentId, ConfigOption, Inventory, Problem,
     trust::{self, LauncherFingerprint},
     wire::INITIALIZE_TIMEOUT,
 };
@@ -229,7 +229,7 @@ pub fn is_builtin_preset(id: &str) -> bool {
 }
 
 /// Whether `name` matches a built-in ACP preset or a saved machine-local ACP agent.
-pub fn is_acp_agent(name: &str, state: Option<&Path>, repo: Option<&Path>) -> bool {
+pub fn is_acp_agent(name: &str, state: &State, repo: Option<&Path>) -> bool {
     if is_builtin_preset(name) {
         return true;
     }
@@ -425,7 +425,7 @@ impl AgentSpec {
         env
     }
 
-    fn probe_env(&self, inventory: &crate::Inventory) -> BTreeMap<OsString, OsString> {
+    fn probe_env(&self, inventory: &Inventory) -> BTreeMap<OsString, OsString> {
         let mut env = self.build_env(true);
         env.retain(|key, value| {
             !inventory.contains(&value.to_string_lossy()) || self.explicit_env(key)
@@ -462,7 +462,7 @@ impl AgentSpec {
 
     /// All secret values exposed to this agent's environment (saved `secret_env` values PLUS any
     /// inherited credential-bearing environment variables not stripped by `env_denylist`) for
-    /// `StreamRedactor` (`C-ACP-EDGE-ISOLATION`).
+    /// `StreamRedactor` (`ACP-REDACTED`).
     pub(crate) fn known_secrets(&self) -> Vec<String> {
         let mut secrets: Vec<String> = self
             .secret_env
@@ -597,11 +597,7 @@ struct SavedSecrets {
 }
 
 /// List all saved custom and Registry-installed ACP agents.
-pub fn list_custom(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
-    list_custom_in(State::Path(state), repo)
-}
-
-pub fn list_custom_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
+pub fn list_custom(state: &State, repo: Option<&Path>) -> Result<Vec<CustomAgent>, String> {
     let storage = Storage::inspect(state, repo, Tokens::Agents)?;
     Ok(storage
         .read::<SavedAgents>(AGENTS_FILE)?
@@ -610,14 +606,7 @@ pub fn list_custom_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<Custo
 }
 
 /// List the full 3-tier catalog (built-in presets + Registry-installed + custom agents).
-pub fn list_catalog(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-) -> Result<Vec<CatalogEntry>, String> {
-    list_catalog_in(State::Path(state), repo)
-}
-
-pub fn list_catalog_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<CatalogEntry>, String> {
+pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEntry>, String> {
     let mut entries: Vec<CatalogEntry> = PRESETS
         .iter()
         .map(|preset| CatalogEntry {
@@ -635,7 +624,7 @@ pub fn list_catalog_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<Cata
             registry: None,
         })
         .collect();
-    for custom in list_custom_in(state, repo)? {
+    for custom in list_custom(state, repo)? {
         let tier = if custom.registry.is_some() {
             AgentTier::Registry
         } else {
@@ -662,15 +651,7 @@ pub fn list_catalog_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<Cata
 /// Resolve an `AgentId` to its launch configuration, including any separately stored secrets.
 pub fn resolve_spec(
     agent_id: &AgentId,
-    state: Option<&Path>,
-    repo: Option<&Path>,
-) -> Result<AgentSpec, String> {
-    resolve_spec_in(agent_id, State::Path(state), repo)
-}
-
-pub fn resolve_spec_in(
-    agent_id: &AgentId,
-    state: State<'_>,
+    state: &State,
     repo: Option<&Path>,
 ) -> Result<AgentSpec, String> {
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
@@ -717,24 +698,7 @@ pub fn resolve_spec_in(
 
 /// Save or update a machine-local custom ACP agent and its optional secret env values.
 pub async fn save_custom_agent(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-    agent: CustomAgent,
-    set_secrets: BTreeMap<String, SecretEnvValue>,
-    remove_secret_keys: &[String],
-) -> Result<CustomAgent, String> {
-    save_custom_agent_in(
-        State::Path(state),
-        repo,
-        agent,
-        set_secrets,
-        remove_secret_keys,
-    )
-    .await
-}
-
-pub async fn save_custom_agent_in(
-    state: State<'_>,
+    state: &State,
     repo: Option<&Path>,
     mut agent: CustomAgent,
     set_secrets: BTreeMap<String, SecretEnvValue>,
@@ -780,15 +744,7 @@ pub async fn save_custom_agent_in(
 
 /// Remove a custom or Registry-installed ACP agent and its stored secrets.
 pub async fn remove_custom_agent(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-    id: &AgentId,
-) -> Result<bool, String> {
-    remove_custom_agent_in(State::Path(state), repo, id).await
-}
-
-pub async fn remove_custom_agent_in(
-    state: State<'_>,
+    state: &State,
     repo: Option<&Path>,
     id: &AgentId,
 ) -> Result<bool, String> {
@@ -847,20 +803,11 @@ pub fn invalidate_probe_cache(agent_id: &AgentId) {
 /// returning availability, models, and live `configOptions` without triggering interactive auth.
 pub async fn probe_agent(
     agent_id: &AgentId,
-    state: Option<&Path>,
+    state: &State,
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    probe_agent_in(agent_id, State::Path(state), repo, force_refresh).await
-}
-
-pub async fn probe_agent_in(
-    agent_id: &AgentId,
-    state: State<'_>,
-    repo: Option<&Path>,
-    force_refresh: bool,
-) -> AgentAvailability {
-    let spec = match resolve_spec_in(agent_id, state, repo) {
+    let spec = match resolve_spec(agent_id, state, repo) {
         Ok(spec) => spec,
         Err(error) => {
             return AgentAvailability::Failed {
@@ -870,33 +817,16 @@ pub async fn probe_agent_in(
             };
         }
     };
-    probe(&spec, repo, force_refresh, &inventory(state.path())).await
+    probe_spec(&spec, repo, force_refresh, &state.inventory()).await
 }
 
 /// Probe `spec` as `probe_agent` does. With a `worktree`, a built-in preset whose executable
-/// resolves inside it is refused before anything runs (C-TRUST-BEFORE-WORKTREE).
+/// resolves inside it is refused before anything runs (`ACP-PRESET-OUTSIDE`).
 pub async fn probe_spec(
     spec: &AgentSpec,
     worktree: Option<&Path>,
     force_refresh: bool,
-) -> AgentAvailability {
-    probe(spec, worktree, force_refresh, &inventory(None)).await
-}
-
-pub(crate) fn inventory(state: Option<&Path>) -> crate::Inventory {
-    let parent = state.and_then(|state| {
-        let name = state.file_name()?.to_str()?.strip_suffix(".chat")?;
-        Some(state.with_file_name(name))
-    });
-    let location = platform::credentials(parent.as_deref().or(state));
-    crate::Inventory::read(location.as_ref(), location.as_ref())
-}
-
-async fn probe(
-    spec: &AgentSpec,
-    worktree: Option<&Path>,
-    force_refresh: bool,
-    inventory: &crate::Inventory,
+    inventory: &Inventory,
 ) -> AgentAvailability {
     let redactor = inventory.stream_with(spec.known_secrets());
     scrub_availability(
@@ -909,7 +839,7 @@ async fn probe_unredacted(
     spec: &AgentSpec,
     worktree: Option<&Path>,
     force_refresh: bool,
-    inventory: &crate::Inventory,
+    inventory: &Inventory,
 ) -> AgentAvailability {
     let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-probe-", worktree) {
         Ok(dir) => dir,
@@ -1085,9 +1015,8 @@ fn scrub_availability(
 }
 
 /// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
-/// tempdir outside any Git checkout, keeping all ACP wire handling confined to `src/acp/`
-/// (`C-TRUST-BEFORE-WORKTREE`, `C-ACP-EDGE-ISOLATION`).
-pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
+/// tempdir outside any Git checkout.
+pub(crate) async fn logout_spec(spec: &AgentSpec, inventory: &Inventory) -> Result<(), String> {
     let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", None)
         .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
     let mut args = spec.args.clone();
@@ -1095,7 +1024,7 @@ pub(crate) async fn logout_spec(spec: &AgentSpec) -> Result<(), String> {
         args.push("--sandbox".into());
         args.push("--include-default-customizations=false".into());
     }
-    let redactor = inventory(None).stream_with(spec.known_secrets());
+    let redactor = inventory.stream_with(spec.known_secrets());
     let (mut child, mut conn) = process::spawn_isolated_acp(
         spec,
         Arguments::Launch(&args),
@@ -1147,7 +1076,7 @@ async fn run_live_probe(
     spec: &AgentSpec,
     executable: &Path,
     worktree: Option<&Path>,
-    inventory: &crate::Inventory,
+    inventory: &Inventory,
 ) -> AgentAvailability {
     let redactor = inventory.stream_with(spec.known_secrets());
     let cancel = CancellationToken::new();
@@ -1292,7 +1221,7 @@ async fn run_live_probe(
     }
 }
 
-/// Maximum stderr bytes retained from a short-lived ACP probe or logout child (`C-ACP-EDGE-ISOLATION`).
+/// Maximum stderr bytes retained from a short-lived ACP probe or logout child (`ACP-REDACTED`).
 pub(crate) const PROBE_STDERR_LIMIT: usize = 64 * 1024;
 /// Drain stderr in small chunks so a noisy child cannot add a large transient allocation.
 const PROBE_STDERR_CHUNK: usize = 4 * 1024;
@@ -1323,7 +1252,7 @@ async fn probe_version(
     probe_dir: &Path,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
-    inventory: &crate::Inventory,
+    inventory: &Inventory,
 ) -> Option<semver::Version> {
     if spec.version_args.is_empty() {
         return None;
@@ -1405,15 +1334,8 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
 /// after explicit full-spec consent. Checks MSIX constraints, verifies SHA-256, rejects
 /// links that escape the installation (apart from a venv's native interpreter), and defaults to `--ignore-scripts` / `--only-binary=:all:`.
 pub async fn install_registry_agent(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-    spec: RegistryInstallSpec,
-) -> Result<CustomAgent, String> {
-    install_registry_agent_in(State::Path(state), repo, spec).await
-}
-
-pub async fn install_registry_agent_in(
-    state: State<'_>,
+    state: &State,
+    runtimes_root: &Path,
     repo: Option<&Path>,
     spec: RegistryInstallSpec,
 ) -> Result<CustomAgent, String> {
@@ -1441,22 +1363,10 @@ pub async fn install_registry_agent_in(
             spec.exact_version
         ));
     }
-    let agent_storage = Storage::new(state, repo, Tokens::Agents)?;
-    let runtimes_root = match state {
-        State::Path(_) => agent_storage.directory.join("runtimes"),
-        State::Pinned(_) => {
-            // Native installers and venv launchers require a named final directory. Their
-            // files are installed separately from the caller-pinned state directory.
-            let state = state.path().expect("pinned ACP state has a display path");
-            let mut name = state
-                .file_name()
-                .ok_or("ACP state requires a named directory")?
-                .to_owned();
-            name.push(".runtimes");
-            state.with_file_name(name)
-        }
-    };
-    platform::create_private_dir_all(&runtimes_root).map_err(|e| e.to_string())?;
+    // Native installers and venv launchers need a named final directory, separate
+    // from the pinned record store.
+    Storage::new(state, repo, Tokens::Agents)?;
+    let runtimes_root = Storage::runtime_root(runtimes_root, repo)?;
     let target_dir = runtimes_root
         .join(spec.registry_id.as_str())
         .join(&spec.exact_version);
@@ -1507,7 +1417,7 @@ pub async fn install_registry_agent_in(
         registry: Some(spec),
         entrypoint_sha256: Some(entrypoint_sha256),
     };
-    save_custom_agent_in(state, repo, agent, BTreeMap::new(), &[]).await
+    save_custom_agent(state, repo, agent, BTreeMap::new(), &[]).await
 }
 
 async fn install_pinned_binary(
@@ -1851,21 +1761,13 @@ fn resolve_registry_spec(
     None
 }
 
-/// Read the executable's launcher fingerprint using the current profile's inventory.
+/// Read the executable's launcher fingerprint with the chosen state's inventory.
 pub fn compute_launcher_fingerprint(
     spec: &AgentSpec,
     worktree: &Path,
+    state: &State,
 ) -> Result<LauncherFingerprint, String> {
-    compute_launcher_fingerprint_in(spec, worktree, State::Path(None))
-}
-
-/// Read the executable's launcher fingerprint with the chosen state's inventory.
-pub fn compute_launcher_fingerprint_in(
-    spec: &AgentSpec,
-    worktree: &Path,
-    state: State<'_>,
-) -> Result<LauncherFingerprint, String> {
-    let redactor = inventory(state.path()).stream_with(spec.known_secrets());
+    let redactor = state.inventory().stream_with(spec.known_secrets());
     crate::launcher::Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),

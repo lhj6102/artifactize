@@ -218,7 +218,7 @@ impl Daemon {
 
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Reply, String> {
         let chat = &self.chat;
-        let state = artifactize_acp::State::Pinned(chat.acp_state());
+        let state = chat.acp_state();
         let optional_place =
             |place: Option<client::Place>| place.map(cast::<_, crate::branches::Place>).transpose();
         let optional_target =
@@ -312,9 +312,9 @@ impl Daemon {
                 chat.respond_permission(&parse_id(&id)?, &request, &choice)
                     .await?,
             ),
-            Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog_in(state, None)?)?),
+            Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
             Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
-                catalog::probe_agent_in(&cast(agent)?, state, None, refresh).await,
+                catalog::probe_agent(&cast(agent)?, state, None, refresh).await,
             )?),
             Request::AgentSave {
                 agent,
@@ -328,33 +328,28 @@ impl Daemon {
                     })
                     .collect::<Result<_, _>>()?;
                 Reply::CustomAgent(cast(
-                    catalog::save_custom_agent_in(
-                        state,
-                        None,
-                        cast(agent)?,
-                        secrets,
-                        &remove_secrets,
-                    )
-                    .await?,
+                    catalog::save_custom_agent(state, None, cast(agent)?, secrets, &remove_secrets)
+                        .await?,
                 )?)
             }
             Request::AgentRemove { agent } => {
-                Reply::Flag(catalog::remove_custom_agent_in(state, None, &cast(agent)?).await?)
+                Reply::Flag(catalog::remove_custom_agent(state, None, &cast(agent)?).await?)
             }
             Request::Registry => Reply::Registry(cast(catalog::discover_registry().await?)?),
-            Request::Install { spec } => Reply::CustomAgent(cast(
-                catalog::install_registry_agent_in(state, None, cast(spec)?).await?,
-            )?),
+            Request::Install { spec } => {
+                let mut runtimes = chat.state().as_os_str().to_owned();
+                runtimes.push(".runtimes");
+                Reply::CustomAgent(cast(
+                    catalog::install_registry_agent(state, Path::new(&runtimes), None, cast(spec)?)
+                        .await?,
+                )?)
+            }
             Request::TrustList => Reply::TrustList(cast(chat.list_trust()?)?),
             Request::TrustCheck { agent, workspace } => {
                 let id = cast(agent)?;
                 let state = chat.acp_state().clone();
                 match crate::task::blocking(move || {
-                    artifactize_acp::transport::verify_launch_in(
-                        artifactize_acp::State::Pinned(&state),
-                        &workspace,
-                        &id,
-                    )
+                    artifactize_acp::transport::verify_launch(&state, &workspace, &id)
                 })
                 .await??
                 {
@@ -380,12 +375,13 @@ impl Daemon {
                 chat.revoke_trust(&cast(agent)?, &cast::<_, trust::TrustScope>(scope)?)
                     .await?,
             ),
-            Request::AntigravityStatus => {
-                Reply::Antigravity(antigravity_status(antigravity::status().await))
-            }
+            Request::AntigravityStatus => Reply::Antigravity(antigravity_status(
+                antigravity::status(&crate::inventory(chat.state())).await,
+            )),
             Request::AntigravityLogout => {
-                antigravity::logout().await?;
-                Reply::Antigravity(antigravity_status(antigravity::status().await))
+                let inventory = crate::inventory(chat.state());
+                antigravity::logout(&inventory).await?;
+                Reply::Antigravity(antigravity_status(antigravity::status(&inventory).await))
             }
             Request::AntigravityLoginStart => Reply::String(self.login_start()?),
             Request::AntigravityLoginState { id } => {
@@ -438,8 +434,9 @@ impl Daemon {
         let connection = self.clone();
         let task_id = id.clone();
         self.logins.spawn(async move {
+            let inventory = crate::inventory(connection.chat.state());
             let result = tokio::select! {
-                result = antigravity::login_with(pasted, |prompt| {
+                result = antigravity::login_with(pasted, &inventory, |prompt| {
                     let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string() });
                 }) => result,
                 _ = cancel.cancelled() => Err("Sign-in was cancelled.".into()),

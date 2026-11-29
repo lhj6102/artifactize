@@ -9,7 +9,7 @@ mod process;
 pub(crate) mod redactor;
 mod storage;
 mod task;
-pub use storage::{PinnedState, State};
+pub use storage::State;
 pub mod transport;
 pub mod trust;
 mod wire;

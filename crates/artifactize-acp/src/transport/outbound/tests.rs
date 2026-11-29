@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    State,
     catalog::{self, CustomAgent},
     platform,
     process::LiveChild,
@@ -14,7 +15,7 @@ use tokio::io::{AsyncReadExt, duplex};
 async fn workspace_send_requires_current_image_and_owner() {
     let root = test_os::tempdir();
     let cwd = root.path().join("workspace");
-    let state = root.path().join("state");
+    let state = State::at(&root.path().join("state"));
     std::fs::create_dir(&cwd).unwrap();
     let current_exe = std::env::current_exe().unwrap();
     let source = test_os::executable_named(root.path(), "test-agent");
@@ -22,7 +23,7 @@ async fn workspace_send_requires_current_image_and_owner() {
     test_os::make_executable(&source);
     let agent_id = "test-agent".parse::<crate::AgentId>().unwrap();
     catalog::save_custom_agent(
-        Some(&state),
+        &state,
         Some(&cwd),
         CustomAgent {
             id: agent_id.clone(),
@@ -44,7 +45,7 @@ async fn workspace_send_requires_current_image_and_owner() {
         .err()
         .unwrap();
     trust::grant_trust(
-        Some(&state),
+        &state,
         Some(&cwd),
         requirement.agent_id,
         requirement.scope,

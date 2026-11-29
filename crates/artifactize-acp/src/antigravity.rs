@@ -13,7 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AgentId, Problem,
+    AgentId, Inventory, Problem,
     catalog::{
         ANTIGRAVITY_MINIMUM, AgentAvailability, AgentSpec, PROBE_TIMEOUT, bump_auth_generation,
         invalidate_probe_cache, logout_spec, preset_by_id, probe_spec,
@@ -54,9 +54,9 @@ fn antigravity_id() -> AgentId {
 }
 
 /// Probe Antigravity in an empty private tempdir without authenticating or sending a prompt.
-pub async fn status() -> Status {
+pub async fn status(inventory: &Inventory) -> Status {
     let spec = antigravity_spec();
-    match probe_spec(&spec, None, true).await {
+    match probe_spec(&spec, None, true, inventory).await {
         AgentAvailability::Ready {
             executable,
             version,
@@ -116,9 +116,12 @@ pub async fn status() -> Status {
 }
 
 /// The models Antigravity offers, probed as for `repo`: an executable inside it is never run.
-pub async fn models(repo: Option<&std::path::Path>) -> Result<Vec<ListedModel>, String> {
+pub async fn models(
+    repo: Option<&std::path::Path>,
+    inventory: &Inventory,
+) -> Result<Vec<ListedModel>, String> {
     let spec = antigravity_spec();
-    match probe_spec(&spec, repo, true).await {
+    match probe_spec(&spec, repo, true, inventory).await {
         AgentAvailability::Ready { models, .. } => Ok(models),
         AgentAvailability::Missing { reason } => Err(reason),
         AgentAvailability::NotSetUp { reason, .. } => Err(format!(
@@ -129,8 +132,8 @@ pub async fn models(repo: Option<&std::path::Path>) -> Result<Vec<ListedModel>, 
     }
 }
 
-pub async fn logout() -> Result<(), String> {
-    logout_spec(&antigravity_spec()).await
+pub async fn logout(inventory: &Inventory) -> Result<(), String> {
+    logout_spec(&antigravity_spec(), inventory).await
 }
 
 #[derive(Debug, Clone)]
@@ -142,11 +145,11 @@ pub struct Prompt {
 /// future stops the owned CLI; finishing successfully leaves its native login in place.
 pub async fn login_with(
     pasted: oneshot::Receiver<String>,
+    inventory: &Inventory,
     show: impl FnOnce(&Prompt),
 ) -> Result<(), String> {
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     let spec = antigravity_spec();
-    let inventory = crate::catalog::inventory(None);
     let redactor = inventory.stream_with(spec.known_secrets());
     let environment = spec.build_env(true);
     // Verify minimum CLI version in its own isolated empty private tempdir before interactive login.

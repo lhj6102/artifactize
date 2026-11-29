@@ -28,7 +28,7 @@ use crate::{
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
         pool::{IDLE_TTL, Pool},
-        transport::{VerifiedAcpLaunch, verify_launch_in},
+        transport::{VerifiedAcpLaunch, verify_launch},
         trust::{TrustRecord, TrustRequirement, TrustScope},
     },
     agent::{
@@ -607,7 +607,7 @@ pub struct View {
 pub struct Chat {
     state: PathBuf,
     receipts: Receipts,
-    acp_state: acp::PinnedState,
+    acp_state: acp::State,
     active: Arc<ActiveTurns>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
@@ -674,7 +674,7 @@ impl Chat {
         &self.receipts.owner
     }
 
-    pub(crate) fn acp_state(&self) -> &acp::PinnedState {
+    pub(crate) fn acp_state(&self) -> &acp::State {
         &self.acp_state
     }
 
@@ -685,7 +685,8 @@ impl Chat {
     pub(crate) fn at(owner: StateOwner) -> Self {
         Self {
             state: owner.state().to_owned(),
-            acp_state: acp::PinnedState::new(owner.state(), owner.directory()),
+            acp_state: acp::State::pinned(owner.state(), owner.directory())
+                .with_credentials(crate::credentials(owner.state()).ok()),
             receipts: Receipts::new(owner),
             active: Arc::default(),
             pool: Arc::new(Pool::default()),
@@ -816,16 +817,9 @@ impl Chat {
         }
 
         // Prefer ready ACP Chat agents in catalog order.
-        if let Ok(entries) =
-            catalog::list_catalog_in(acp::State::Pinned(self.acp_state()), Some(worktree))
-        {
+        if let Ok(entries) = catalog::list_catalog(self.acp_state(), Some(worktree)) {
             let probes = futures_util::future::join_all(entries.iter().map(|entry| {
-                catalog::probe_agent_in(
-                    &entry.id,
-                    acp::State::Pinned(self.acp_state()),
-                    Some(worktree),
-                    false,
-                )
+                catalog::probe_agent(&entry.id, self.acp_state(), Some(worktree), false)
             }))
             .await;
             for (entry, availability) in entries.into_iter().zip(probes) {
@@ -1259,8 +1253,7 @@ impl Chat {
         let agent_id = agent_id.clone();
         let requested_agent = agent_id.clone();
         let (name, scope, fingerprint) = crate::task::blocking(move || {
-            let verified =
-                verify_launch_in(acp::State::Pinned(&state), &worktree, &requested_agent)?;
+            let verified = verify_launch(&state, &worktree, &requested_agent)?;
             Ok::<_, String>(match verified {
                 Ok(launch) => (
                     launch.name().to_owned(),
@@ -1283,19 +1276,12 @@ impl Chat {
                 name
             ));
         }
-        acp::trust::grant_trust_in(
-            acp::State::Pinned(self.acp_state()),
-            None,
-            agent_id,
-            scope,
-            fingerprint,
-        )
-        .await
+        acp::trust::grant_trust(self.acp_state(), None, agent_id, scope, fingerprint).await
     }
 
     /// List all saved machine-local ACP Workspace Trust records.
     pub fn list_trust(&self) -> Result<Vec<TrustRecord>, String> {
-        acp::trust::list_trust_in(acp::State::Pinned(self.acp_state()), None)
+        acp::trust::list_trust(self.acp_state(), None)
     }
 
     /// Revoke a saved Workspace Trust record and terminate any matching warm ACP children.
@@ -1304,13 +1290,7 @@ impl Chat {
         agent_id: &AgentId,
         scope: &TrustScope,
     ) -> Result<bool, String> {
-        let removed = acp::trust::revoke_trust_in(
-            acp::State::Pinned(self.acp_state()),
-            None,
-            agent_id,
-            scope,
-        )
-        .await?;
+        let removed = acp::trust::revoke_trust(self.acp_state(), None, agent_id, scope).await?;
         if removed {
             let drained = self.pool.drain_all();
             let current_owner = WarmOwner::current().ok();
@@ -1493,7 +1473,7 @@ impl Chat {
                         let worktree = session.worktree.clone();
                         let agent_id = agent.clone();
                         let trust_result = crate::task::blocking(move || {
-                            verify_launch_in(acp::State::Pinned(&state), &worktree, &agent_id)
+                            verify_launch(&state, &worktree, &agent_id)
                         })
                         .await
                         .map_err(SendError::Failed)?
@@ -1943,7 +1923,7 @@ impl Chat {
                 Ok(ChatTarget::direct(resolved))
             }
             ChatTarget::Acp { agent, mut config } => {
-                let spec = catalog::resolve_spec_in(&agent, acp::State::Pinned(self.acp_state()), Some(worktree))?;
+                let spec = catalog::resolve_spec(&agent, self.acp_state(), Some(worktree))?;
                 // Preserve each ACP option's category when saved so an agent later re-advertising
                 // a former mode option ID as non-mode can never silently downgrade it
                 // (`C-NO-SILENT-REGRESSION`). Never fill a missing category from a live probe.

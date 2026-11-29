@@ -7,12 +7,12 @@ fn state_read_cannot_switch_to_a_replacement_directory() {
     let replacement = root.path().join("replacement");
     let displaced = root.path().join("displaced");
     for (state, contents) in [(&checked, "original"), (&replacement, "replacement")] {
-        Storage::new(State::Path(Some(state)), None, Tokens::Agents)
+        Storage::new(&State::at(state), None, Tokens::Agents)
             .unwrap()
             .save("agents.json", &contents)
             .unwrap();
     }
-    let storage = Storage::inspect(State::Path(Some(&checked)), None, Tokens::Agents).unwrap();
+    let storage = Storage::inspect(&State::at(&checked), None, Tokens::Agents).unwrap();
     if std::fs::rename(&checked, &displaced).is_ok() {
         std::fs::rename(&replacement, &checked).unwrap();
         // The pathname changed. Never return the replacement JSON even though it is
@@ -40,20 +40,19 @@ fn pinned_state_rejects_a_repository_above_its_immediate_parent() {
     let state = checkout.join("nested").join("state");
     platform::create_private_dir_all(&state).unwrap();
     let directory = PinnedDir::open(&state).unwrap();
-    let pinned = PinnedState::new(&state, &directory);
-    let state = State::Pinned(&pinned);
-    let storage = Storage::new(state, None, Tokens::Agents).unwrap();
+    let state = State::pinned(&state, &directory);
+    let storage = Storage::new(&state, None, Tokens::Agents).unwrap();
     storage.save("agents.json", &"user configuration").unwrap();
     assert_eq!(
         storage.read::<String>("agents.json").unwrap().as_deref(),
         Some("user configuration")
     );
 
-    // A checkout can be established after the daemon initially pins the directory.
+    // A checkout can be established after the host initially pins the directory.
     std::fs::create_dir(checkout.join(".git")).unwrap();
     assert!(storage.read::<String>("agents.json").is_err());
     for repo in [None, Some(other.as_path()), Some(checkout.as_path())] {
-        let Err(error) = Storage::inspect(state, repo, Tokens::Agents) else {
+        let Err(error) = Storage::inspect(&state, repo, Tokens::Agents) else {
             panic!("repository-sourced ACP state was accepted");
         };
         assert!(error.contains("inside the repository"), "{error}");

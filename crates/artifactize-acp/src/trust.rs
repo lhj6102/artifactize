@@ -236,11 +236,7 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
 }
 
 /// Read all saved Workspace Trust records.
-pub fn list_trust(state: Option<&Path>, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
-    list_trust_in(State::Path(state), repo)
-}
-
-pub fn list_trust_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
+pub fn list_trust(state: &State, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
     let storage = Storage::inspect(state, repo, Tokens::Trust)?;
     Ok(storage
         .read::<SavedTrust>(TRUST_FILE)?
@@ -250,32 +246,14 @@ pub fn list_trust_in(state: State<'_>, repo: Option<&Path>) -> Result<Vec<TrustR
 
 /// Check whether `(agent_id, scope, fingerprint)` already has explicit consent.
 pub fn check_trust(
-    state: Option<&Path>,
+    state: &State,
     repo: Option<&Path>,
     agent_id: &AgentId,
     agent_name: &str,
     scope: &TrustScope,
     fingerprint: &LauncherFingerprint,
 ) -> Result<Result<(), TrustRequirement>, String> {
-    check_trust_in(
-        State::Path(state),
-        repo,
-        agent_id,
-        agent_name,
-        scope,
-        fingerprint,
-    )
-}
-
-pub fn check_trust_in(
-    state: State<'_>,
-    repo: Option<&Path>,
-    agent_id: &AgentId,
-    agent_name: &str,
-    scope: &TrustScope,
-    fingerprint: &LauncherFingerprint,
-) -> Result<Result<(), TrustRequirement>, String> {
-    let entries = list_trust_in(state, repo)?;
+    let entries = list_trust(state, repo)?;
     if entries.iter().any(|entry| {
         &entry.agent_id == agent_id && &entry.scope == scope && &entry.fingerprint == fingerprint
     }) {
@@ -305,17 +283,7 @@ pub fn check_trust_in(
 
 /// Grant (or update) consent for `(agent_id, scope, fingerprint)` under cross-window file lock.
 pub async fn grant_trust(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-    agent_id: AgentId,
-    scope: TrustScope,
-    fingerprint: LauncherFingerprint,
-) -> Result<TrustRecord, String> {
-    grant_trust_in(State::Path(state), repo, agent_id, scope, fingerprint).await
-}
-
-pub async fn grant_trust_in(
-    state: State<'_>,
+    state: &State,
     repo: Option<&Path>,
     agent_id: AgentId,
     scope: TrustScope,
@@ -340,16 +308,7 @@ pub async fn grant_trust_in(
 
 /// Revoke workspace trust for `(agent_id, scope)`. Returns whether a matching entry existed.
 pub async fn revoke_trust(
-    state: Option<&Path>,
-    repo: Option<&Path>,
-    agent_id: &AgentId,
-    scope: &TrustScope,
-) -> Result<bool, String> {
-    revoke_trust_in(State::Path(state), repo, agent_id, scope).await
-}
-
-pub async fn revoke_trust_in(
-    state: State<'_>,
+    state: &State,
     repo: Option<&Path>,
     agent_id: &AgentId,
     scope: &TrustScope,

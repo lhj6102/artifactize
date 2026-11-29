@@ -108,7 +108,7 @@ pub struct CustomAgent {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Secret env variable names whose values live in `$STATE/chat/secrets.json` (never echoed here).
+    /// Secret env variable names whose values the daemon stores separately and never echoes here.
     #[serde(default)]
     pub secret_env_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

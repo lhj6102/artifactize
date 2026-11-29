@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn trust_requires_reconsent_when_executable_bytes_change() {
     let root = crate::test_os::tempdir();
-    let state = root.path().join("state");
+    let state = State::at(&root.path().join("state"));
     let worktree = root.path().join("work");
     let bin_dir = root.path().join("bin");
     std::fs::create_dir_all(&worktree).unwrap();
@@ -21,19 +21,12 @@ async fn trust_requires_reconsent_when_executable_bytes_change() {
     };
     let fp1 = fingerprint();
     assert!(
-        check_trust(
-            Some(&state),
-            Some(&worktree),
-            &agent,
-            "Antigravity",
-            &scope,
-            &fp1
-        )
-        .unwrap()
-        .is_err()
+        check_trust(&state, Some(&worktree), &agent, "Antigravity", &scope, &fp1)
+            .unwrap()
+            .is_err()
     );
     grant_trust(
-        Some(&state),
+        &state,
         Some(&worktree),
         agent.clone(),
         scope.clone(),
@@ -42,44 +35,26 @@ async fn trust_requires_reconsent_when_executable_bytes_change() {
     .await
     .unwrap();
     assert!(
-        check_trust(
-            Some(&state),
-            Some(&worktree),
-            &agent,
-            "Antigravity",
-            &scope,
-            &fp1
-        )
-        .unwrap()
-        .is_ok()
+        check_trust(&state, Some(&worktree), &agent, "Antigravity", &scope, &fp1)
+            .unwrap()
+            .is_ok()
     );
 
     // Same-path binary replacement forces re-consent even if size matches.
     std::fs::write(&exe, b"version-2").unwrap();
     let fp2 = fingerprint();
     assert_ne!(fp1.executable_sha256, fp2.executable_sha256);
-    let req = check_trust(
-        Some(&state),
-        Some(&worktree),
-        &agent,
-        "Antigravity",
-        &scope,
-        &fp2,
-    )
-    .unwrap()
-    .unwrap_err();
+    let req = check_trust(&state, Some(&worktree), &agent, "Antigravity", &scope, &fp2)
+        .unwrap()
+        .unwrap_err();
     assert!(req.reason.contains("changed"));
 
     assert!(
-        revoke_trust(Some(&state), Some(&worktree), &agent, &scope)
+        revoke_trust(&state, Some(&worktree), &agent, &scope)
             .await
             .unwrap()
     );
-    assert!(
-        list_trust(Some(&state), Some(&worktree))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(list_trust(&state, Some(&worktree)).unwrap().is_empty());
 }
 
 #[test]
@@ -107,7 +82,13 @@ async fn probing_a_builtin_preset_inside_the_worktree_runs_nothing() {
         super::super::catalog::preset_by_id("antigravity").unwrap(),
     );
     spec.program = platform::path_text(&malicious);
-    let probed = super::super::catalog::probe_spec(&spec, Some(&worktree), true).await;
+    let probed = super::super::catalog::probe_spec(
+        &spec,
+        Some(&worktree),
+        true,
+        &crate::Inventory::default(),
+    )
+    .await;
     let super::super::catalog::AgentAvailability::Failed { error, .. } = probed else {
         panic!("the probe ran the workspace's executable: {probed:?}");
     };

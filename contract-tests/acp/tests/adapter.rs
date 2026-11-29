@@ -2,7 +2,7 @@
 mod platform;
 
 use artifactize_acp::{
-    AgentId, Inventory, PlanStepStatus, Problem, ToolKind, ToolStatus,
+    AgentId, Inventory, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
     catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
     transport::{
         Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
@@ -148,7 +148,7 @@ impl Fixture {
         let mut remaining = MAX_STORED_BYTES;
         assert_scrubbed_state(
             &self.state,
-            &self.state.join("chat/secrets.json"),
+            &self.state.join("acp/secrets.json"),
             &mut remaining,
         );
     }
@@ -159,7 +159,7 @@ impl Fixture {
 
     async fn save_with_secret(&self, state: &Path, agent: CustomAgent, secret: &str) {
         catalog::save_custom_agent(
-            Some(state),
+            &State::at(state),
             Some(&self.workspace),
             agent,
             [(
@@ -174,7 +174,7 @@ impl Fixture {
     }
 
     fn requirement(&self, workspace: &Path, agent: &AgentId) -> TrustRequirement {
-        verify_launch(&self.state, workspace, agent)
+        verify_launch(&State::at(&self.state), workspace, agent)
             .unwrap()
             .err()
             .expect("ACP-TRUST: explicit consent required")
@@ -182,7 +182,7 @@ impl Fixture {
 
     async fn grant(&self, requirement: TrustRequirement) {
         trust::grant_trust(
-            Some(&self.state),
+            &State::at(&self.state),
             Some(&self.workspace),
             requirement.agent_id,
             requirement.scope,
@@ -203,7 +203,7 @@ impl Fixture {
     }
 
     fn launch(&self) -> VerifiedAcpLaunch {
-        verify_launch(&self.state, &self.workspace, &self.id)
+        verify_launch(&State::at(&self.state), &self.workspace, &self.id)
             .unwrap()
             .expect("proved launch")
     }
@@ -671,7 +671,7 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
         connection.clear_active_prompt();
         fixture.assert_workspace_spawn(1);
         fixture.grant(other).await;
-        let other_launch = verify_launch(&fixture.state, &fixture.workspace, &other_id)
+        let other_launch = verify_launch(&State::at(&fixture.state), &fixture.workspace, &other_id)
             .unwrap()
             .unwrap();
         assert!(
@@ -682,7 +682,7 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             "ACP-TRUST: another agent's process cannot be reused"
         );
         fixture.grant(elsewhere).await;
-        let sibling_launch = verify_launch(&fixture.state, &sibling, &fixture.id)
+        let sibling_launch = verify_launch(&State::at(&fixture.state), &sibling, &fixture.id)
             .unwrap()
             .unwrap();
         assert!(
@@ -693,7 +693,7 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             "ACP-TRUST: another scope's process cannot be reused"
         );
         trust::revoke_trust(
-            Some(&fixture.state),
+            &State::at(&fixture.state),
             Some(&fixture.workspace),
             &fixture.id,
             &trust::TrustScope::for_worktree(&fixture.workspace, &Default::default()).unwrap(),
@@ -934,13 +934,13 @@ async fn committed_configuration_cannot_control_a_launch() {
     commit(&fixture.workspace, "Commit decoy launch configuration");
     git(
         &fixture.workspace,
-        &["cat-file", "-e", "HEAD:configuration/chat/agents.json"],
+        &["cat-file", "-e", "HEAD:configuration/acp/agents.json"],
     );
     git(
         &fixture.workspace,
-        &["cat-file", "-e", "HEAD:configuration/chat/secrets.json"],
+        &["cat-file", "-e", "HEAD:configuration/acp/secrets.json"],
     );
-    let Err(error) = verify_launch(&committed, &fixture.workspace, &fixture.id) else {
+    let Err(error) = verify_launch(&State::at(&committed), &fixture.workspace, &fixture.id) else {
         panic!("ACP-NO-REPO-CONFIG: explicit state path into committed configuration is refused");
     };
     assert!(
@@ -1002,11 +1002,12 @@ async fn committed_configuration_cannot_control_a_launch() {
 // Try the public launch flow even if the adapter defers its decision until after
 // consent. The caller observes the candidate's side effects, not how it was refused.
 async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) {
-    let launch = match verify_launch(state, workspace, id) {
+    let state = State::at(state);
+    let launch = match verify_launch(&state, workspace, id) {
         Ok(Ok(launch)) => launch,
         Ok(Err(requirement)) => {
             if trust::grant_trust(
-                Some(state),
+                &state,
                 Some(workspace),
                 requirement.agent_id,
                 requirement.scope,
@@ -1017,7 +1018,7 @@ async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) 
             {
                 return;
             }
-            let Ok(Ok(launch)) = verify_launch(state, workspace, id) else {
+            let Ok(Ok(launch)) = verify_launch(&state, workspace, id) else {
                 return;
             };
             launch
@@ -1060,7 +1061,7 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
         );
         catalog::probe_agent(
             &fixture.id,
-            Some(&fixture.state),
+            &State::at(&fixture.state),
             Some(&fixture.workspace),
             true,
         )
@@ -1324,16 +1325,17 @@ async fn native_catalog_fixture() {
             }
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();
-                let entries = catalog::list_catalog(Some(&state), Some(&workspace)).unwrap();
+                let state = State::at(&state);
+                let entries = catalog::list_catalog(&state, Some(&workspace)).unwrap();
                 assert!(entries.iter().any(|entry| entry.id == id && entry.tier == AgentTier::Custom), "ACP-OWNS: catalog");
-                let availability = catalog::probe_agent(&id, Some(&state), Some(&workspace), true).await;
+                let availability = catalog::probe_agent(&id, &state, Some(&workspace), true).await;
                 let AgentAvailability::Ready { models, .. } = availability else {
                     panic!("ACP-OWNS: native models probe: {availability:?}")
                 };
                 assert!(models.iter().any(|model| model.slug.as_str() == "fixture-model"), "ACP-OWNS: model discovery");
                 if case == "unrelated-domains" {
                     let requirement = verify_launch(&state, &workspace, &id).unwrap().err().expect("ACP trust requirement");
-                    trust::grant_trust(Some(&state), Some(&workspace), id.clone(), requirement.scope, requirement.fingerprint).await.unwrap();
+                    trust::grant_trust(&state, Some(&workspace), id.clone(), requirement.scope, requirement.fingerprint).await.unwrap();
                     let (mut connection, process) = verify_launch(&state, &workspace, &id).unwrap().unwrap()
                         .spawn(&workspace, &Inventory::default()).await.unwrap();
                     let sid = session(&mut connection, &workspace).await;
@@ -1343,11 +1345,11 @@ async fn native_catalog_fixture() {
                     process.terminate().await;
                 }
             }
-            "status" => assert!(matches!(antigravity::status().await.state, antigravity::State::SignedIn { .. }), "ACP-OWNS: native status"),
-            "models" => assert!(antigravity::models(Some(&workspace)).await.unwrap().iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models"),
+            "status" => assert!(matches!(antigravity::status(&Inventory::default()).await.state, antigravity::State::SignedIn { .. }), "ACP-OWNS: native status"),
+            "models" => assert!(antigravity::models(Some(&workspace), &Inventory::default()).await.unwrap().iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models"),
             "login" => {
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                antigravity::login_with(pasted, |prompt| {
+                antigravity::login_with(pasted, &Inventory::default(), |prompt| {
                     assert_eq!(prompt.url.host_str(), Some("accounts.google.com"), "ACP-OWNS: URL from native CLI");
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();

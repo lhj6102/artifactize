@@ -1,6 +1,6 @@
 //! Typed, trust-checked ACP sessions.
 use crate::{
-    AgentId, ConfigChoice, ConfigOption, Inventory, PinnedState, Problem, State,
+    AgentId, ConfigChoice, ConfigOption, Inventory, Problem, State,
     catalog::{self, AgentSpec},
     launcher::{Arguments, Launcher},
     platform,
@@ -31,8 +31,7 @@ pub use crate::wire::{
 /// before spawning or reusing an agent process.
 #[derive(Clone)]
 pub struct VerifiedAcpLaunch {
-    state: PathBuf,
-    pinned: Option<PinnedState>,
+    state: State,
     scope: TrustScope,
     spec: AgentSpec,
     fingerprint: LauncherFingerprint,
@@ -40,12 +39,6 @@ pub struct VerifiedAcpLaunch {
 }
 
 impl VerifiedAcpLaunch {
-    fn state(&self) -> State<'_> {
-        self.pinned
-            .as_ref()
-            .map_or(State::Path(Some(&self.state)), State::Pinned)
-    }
-
     /// Rebuild the native or script launch plan without following a substituted working directory.
     /// A fresh launch carries the staged code and both verified handles to native admission.
     fn open_and_reverify_before_exec(
@@ -62,7 +55,7 @@ impl VerifiedAcpLaunch {
             ))
         })?;
         let identity = repository::identify(worktree);
-        let active_spec = catalog::resolve_spec_in(&self.spec.id, self.state(), Some(worktree))
+        let active_spec = catalog::resolve_spec(&self.spec.id, &self.state, Some(worktree))
             .map_err(Problem::Failed)?;
         let redactor = inventory.stream_with(
             self.spec
@@ -94,8 +87,8 @@ impl VerifiedAcpLaunch {
                 ),
             })));
         }
-        match trust::check_trust_in(
-            self.state(),
+        match trust::check_trust(
+            &self.state,
             Some(worktree),
             &self.spec.id,
             &self.spec.name,
@@ -150,22 +143,14 @@ impl VerifiedAcpLaunch {
 /// Resolve and fingerprint the executable, then check explicit consent to run the ACP agent in
 /// `worktree`. Missing or outdated consent returns a [`TrustRequirement`] without spawning.
 pub fn verify_launch(
-    state: &Path,
-    worktree: &Path,
-    agent_id: &AgentId,
-) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
-    verify_launch_in(State::Path(Some(state)), worktree, agent_id)
-}
-
-pub fn verify_launch_in(
-    state: State<'_>,
+    state: &State,
     worktree: &Path,
     agent_id: &AgentId,
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, String> {
     let identity = repository::identify(worktree);
-    let spec = catalog::resolve_spec_in(agent_id, state, Some(worktree))?;
+    let spec = catalog::resolve_spec(agent_id, state, Some(worktree))?;
     let environment = spec.build_env(true);
-    let redactor = catalog::inventory(state.path()).stream_with(spec.known_secrets());
+    let redactor = state.inventory().stream_with(spec.known_secrets());
     let fingerprint = Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
@@ -177,7 +162,7 @@ pub fn verify_launch_in(
     .map_err(|message| redactor.redact_all(&message))?
     .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
-    match trust::check_trust_in(
+    match trust::check_trust(
         state,
         Some(worktree),
         &spec.id,
@@ -191,14 +176,7 @@ pub fn verify_launch_in(
             let runtime_fingerprint = fingerprint
                 .runtime_fingerprint(catalog::auth_generation(), &spec.environment_digest());
             Ok(Ok(VerifiedAcpLaunch {
-                state: state
-                    .path()
-                    .ok_or("ACP launch requires a state path")?
-                    .to_path_buf(),
-                pinned: match state {
-                    State::Pinned(state) => Some(state.clone()),
-                    State::Path(_) => None,
-                },
+                state: state.clone(),
                 scope,
                 spec,
                 fingerprint,
@@ -244,7 +222,7 @@ impl VerifiedAcpLaunch {
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
         let env = self.spec.build_env(true);
-        let inventory = catalog::inventory(self.state().path());
+        let inventory = self.state.inventory();
         let (_, directory) =
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
@@ -277,7 +255,7 @@ impl VerifiedAcpLaunch {
     ) -> Result<(Connection, AgentProcess), Problem> {
         let spec = &self.spec;
         let mut inventory = inventory.clone();
-        inventory.merge(catalog::inventory(self.state().path()));
+        inventory.merge(self.state.inventory());
         let mut environment = spec.build_env(true);
         environment.retain(|key, value| {
             !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
@@ -313,8 +291,8 @@ impl VerifiedAcpLaunch {
                     if let Some(script) = script {
                         platform::script_stage::Stage::verify_async(script).await?;
                     }
-                    if trust::check_trust_in(
-                        self.state(),
+                    if trust::check_trust(
+                        &self.state,
                         Some(worktree),
                         &spec.id,
                         &spec.name,
@@ -397,7 +375,7 @@ impl WorkspaceAuthority {
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
-        let inventory = catalog::inventory(self.launch.state().path());
+        let inventory = self.launch.state.inventory();
         let (_, directory) = self
             .launch
             .open_and_reverify_before_exec(&self.worktree, &self.environment, false, &inventory)
