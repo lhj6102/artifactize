@@ -8,8 +8,8 @@ import { BatchLifecycle } from "./batch-lifecycle.ts";
 import { buildFolder, checkE2eApp, cleanup, runStep, stageCandidateBinaries, workspace } from "./build.ts";
 import { own } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
-import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, xwdPng } from "./platform.ts";
-import { exists, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
+import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, programPath, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, withPathFirst, writeNodeCommand, xwdPng } from "./platform.ts";
+import { exists, makeDirectory, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
 import { batches } from "./run.ts";
 
 it("batches scenarios in order, at most `size` apps at once, one that runs alone or is started again by itself", () => {
@@ -33,12 +33,21 @@ it("keeps a display frame as PNG without a WebDriver session", () => {
   assert.throws(() => xwdPng(frame.subarray(0, 115)), /truncated/);
 });
 
-it("gives a fixture's programs homes inside it and none of the person's credentials", () => {
+it("gives a fixture's programs homes inside it and none of the person's credentials or Chat agents", () => {
   const root = newDirectory(scratchDirectory(), "desktop-environment-test-");
   const saved = { ...process.env };
   try {
     Object.assign(process.env, { OPENAI_API_KEY: "secret", ARTIFACTIZE_REMOTE: "on", GIT_DIR: "/elsewhere", KEEP_ME: "kept" });
+    // The person's own Antigravity CLI, installed beside another program of theirs.
+    const agents = makeDirectory(nativePath(root, "person-agents"));
+    writeNodeCommand(agents, "agy", "UNUSED");
+    const tools = makeDirectory(nativePath(root, "person-tools"));
+    writeNodeCommand(tools, "tool", "UNUSED");
+    Object.assign(process.env, withPathFirst(process.env, [agents, tools]));
     const env = environment({ root });
+    const folders = programPath(env);
+    assert.ok(!folders.includes(agents), "the folder of the person's agent is off PATH");
+    assert.ok(folders.includes(tools), "the person's other programs stay on PATH");
     assert.equal(env.OPENAI_API_KEY, undefined);
     assert.equal(env.GIT_DIR, undefined);
     assert.equal(env.ARTIFACTIZE_REMOTE, "off");
