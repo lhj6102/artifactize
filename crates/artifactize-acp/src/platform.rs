@@ -29,6 +29,7 @@ pub use artifactize_foundation::platform::{
         private_options, private_tempdir_in, restrict_file, sync_dir,
     },
     process::{Child, hide_console_window},
+    text::{os_text, os_unicode, output_text},
 };
 
 /// Interval for asynchronously retrying a contended configuration file lock.
@@ -61,19 +62,14 @@ pub fn entry_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-pub fn output_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(bytes)
+pub fn clean_program_text(bytes: &[u8]) -> String {
+    clean_text(&output_text(bytes))
 }
 
-pub fn clean_program_text(bytes: &[u8]) -> String {
-    output_text(bytes)
-        .chars()
+pub(crate) fn clean_text(text: &str) -> String {
+    text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
-}
-
-pub(crate) fn normalize_external_path(text: &str) -> String {
-    files::path_from_text(text).map_or_else(|_| text.to_owned(), |path| path_text(&path))
 }
 
 #[cfg(unix)]
@@ -98,18 +94,21 @@ pub(crate) fn venv_bin_dir(venv: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-pub(crate) fn is_msix() -> bool {
+pub(crate) fn runtime_install_restriction() -> Option<&'static str> {
     // SAFETY: the null output asks whether this process has a package name.
-    (unsafe {
+    let status = unsafe {
         windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName(
             &mut 0,
             std::ptr::null_mut(),
         )
-    }) == windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER
+    };
+    (status == windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER).then_some(
+        "Microsoft Store (MSIX) installations restrict dynamic runtime execution under state directories; install the agent CLI onto PATH instead.",
+    )
 }
 #[cfg(unix)]
-pub(crate) fn is_msix() -> bool {
-    false
+pub(crate) fn runtime_install_restriction() -> Option<&'static str> {
+    None
 }
 
 /// Official ACP Registry platform key for the current OS and CPU architecture (`P-ONE-LAYER`).
@@ -173,14 +172,19 @@ pub fn fingerprint_line_ending(stdout: &[u8]) -> (&[u8], &'static str) {
     }
 }
 
-/// Decode an authored program before path inspection or native lookup. Legacy declarations
-/// can use a native Windows verbatim spelling, whose literal slashes must not be translated.
-pub fn program_path(command: &str) -> std::io::Result<std::path::PathBuf> {
+/// Decode an authored program before path inspection or native lookup.
+pub fn program_path(text: &str) -> io::Result<PathBuf> {
+    external_path(text)
+}
+
+/// Read portable path text or a native external spelling. A native verbatim path's
+/// literal slashes must not be translated.
+pub(crate) fn external_path(text: &str) -> io::Result<PathBuf> {
     #[cfg(windows)]
-    if command.starts_with(r"\\?\") {
-        return Ok(command.into());
+    if text.starts_with(r"\\?\") {
+        return Ok(text.into());
     }
-    files::path_from_text(command)
+    files::path_from_text(text)
 }
 
 pub(crate) use artifactize_foundation::platform::process::spawn_windowless as spawn_windowless_verified;

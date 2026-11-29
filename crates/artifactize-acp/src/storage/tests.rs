@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn state_read_cannot_switch_to_a_replacement_directory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_os::tempdir();
     let checked = root.path().join("checked");
     let replacement = root.path().join("replacement");
     let displaced = root.path().join("displaced");
@@ -33,7 +33,7 @@ fn state_read_cannot_switch_to_a_replacement_directory() {
 
 #[test]
 fn pinned_state_rejects_a_repository_above_its_immediate_parent() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_os::tempdir();
     let checkout = root.path().join("checkout");
     let other = root.path().join("other");
     std::fs::create_dir(&other).unwrap();

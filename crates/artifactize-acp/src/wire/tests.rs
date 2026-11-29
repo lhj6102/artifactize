@@ -352,3 +352,47 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
         "secret prefix leaked across cap boundary"
     );
 }
+
+#[test]
+fn location_and_diff_preserve_reversible_path_text() {
+    let native = crate::test_os::non_unicode_path();
+    let encoded = platform::path_text(&native);
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "path",
+                "locations": [{ "path": encoded, "line": 3 }],
+                "content": [{ "type": "diff", "path": encoded, "newText": "after" }]
+            }
+        }
+    });
+    let frame = parse_wire_frame(frame.to_string().as_bytes(), &StreamRedactor::new([]));
+    let Some(WireFrame::Update {
+        event:
+            SessionEvent::ToolCall {
+                locations,
+                diff: Some(diff),
+                ..
+            },
+        ..
+    }) = frame.unwrap()
+    else {
+        panic!("expected tool diff and location");
+    };
+    assert_eq!(locations[0].path.as_os_str(), native.as_os_str());
+    assert_eq!(locations[0].line, Some(3));
+    assert_eq!(diff.path.as_os_str(), native.as_os_str());
+}
+
+#[test]
+fn native_sign_in_banner_is_not_a_json_rpc_failure() {
+    let banner = crate::test_os::sign_in_output(&format!("{AUTH_LINK_MARKER}\n"));
+    assert!(matches!(
+        parse_wire_frame(&banner, &StreamRedactor::new([])),
+        Ok(Some(WireFrame::SignedOut))
+    ));
+}

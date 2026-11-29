@@ -1,5 +1,14 @@
-//! Native stop and console-close notifications.
+//! Terminal input and native stop and console-close notifications.
 use std::{future::Future, io};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+pub async fn read_line() -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let read = BufReader::new(tokio::io::stdin())
+        .read_line(&mut line)
+        .await?;
+    Ok((read != 0).then_some(line))
+}
 
 pub async fn interrupt() -> io::Result<()> {
     tokio::signal::ctrl_c().await

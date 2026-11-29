@@ -43,25 +43,6 @@ pub mod option {
     }
 }
 
-/// Display-only paths in the existing client model remain text, but the wire never leaks
-/// the native separator spelling supplied by an external tool.
-pub(crate) mod display {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    fn normalize(text: &str) -> std::io::Result<String> {
-        let path = super::super::path_from_text(text)?;
-        Ok(super::super::path_text(&path))
-    }
-
-    pub fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&normalize(text).map_err(serde::ser::Error::custom)?)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-        normalize(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
 /// A path a started program uses as given: its native spelling, not `/` text. JSON carries only
 /// Unicode, so a path that is not is refused rather than altered.
 pub mod native {

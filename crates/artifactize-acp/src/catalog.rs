@@ -425,21 +425,21 @@ impl AgentSpec {
         env
     }
 
-    fn probe_env(&self, inventory: &Inventory) -> BTreeMap<OsString, OsString> {
+    /// Do not pass inherited managed credentials to an agent. Explicit overrides were
+    /// selected by the owner and are still subject to the denylist in `build_env`.
+    pub(crate) fn managed_env(&self, inventory: &Inventory) -> BTreeMap<OsString, OsString> {
         let mut env = self.build_env(true);
         env.retain(|key, value| {
-            !inventory.contains(&value.to_string_lossy()) || self.explicit_env(key)
+            !inventory.contains(&platform::os_text(value))
+                || self
+                    .extra_env
+                    .keys()
+                    .chain(self.secret_env.keys())
+                    .any(|explicit| platform::environment::same_name(key, explicit.as_ref()))
         });
         env
     }
 
-    pub(crate) fn explicit_env(&self, key: &std::ffi::OsStr) -> bool {
-        key.to_str().is_some_and(|key| {
-            self.extra_env.contains_key(key) || self.secret_env.contains_key(key)
-        })
-    }
-
-    /// All secret values injected into this agent's environment (for `StreamRedactor`).
     /// A digest of the variables this agent is launched with, its secrets included, for the
     /// runtime fingerprint; the values themselves are never kept.
     pub fn environment_digest(&self) -> String {
@@ -470,11 +470,11 @@ impl AgentSpec {
             .map(|secret| secret.expose().to_owned())
             .collect();
         for (key, value) in self.build_env(true) {
-            let Some(key_str) = key.to_str() else {
+            let Some(key_str) = platform::os_unicode(&key) else {
                 continue;
             };
             if is_sensitive_env_name(key_str)
-                && let Some(val_str) = value.to_str()
+                && let Some(val_str) = platform::os_unicode(&value)
                 && !val_str.is_empty()
                 && !secrets.iter().any(|existing| existing == val_str)
             {
@@ -1151,7 +1151,7 @@ async fn run_live_probe(
         Arguments::Launch(&args),
         &probe_dir,
         worktree,
-        &spec.probe_env(inventory),
+        &spec.managed_env(inventory),
         process::NativeAdmission::Probe,
         redactor.clone(),
     )
@@ -1265,7 +1265,7 @@ async fn probe_version(
         },
         probe_dir,
         worktree,
-        &spec.probe_env(inventory),
+        &spec.managed_env(inventory),
         deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(INITIALIZE_TIMEOUT),
@@ -1331,7 +1331,7 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
 }
 
 /// Install a pinned ACP Registry entry into a private, agent- and version-specific directory
-/// after explicit full-spec consent. Checks MSIX constraints, verifies SHA-256, rejects
+/// after explicit full-spec consent. Checks native execution constraints, verifies SHA-256, rejects
 /// links that escape the installation (apart from a venv's native interpreter), and defaults to `--ignore-scripts` / `--only-binary=:all:`.
 pub async fn install_registry_agent(
     state: &State,
@@ -1345,11 +1345,8 @@ pub async fn install_registry_agent(
             spec.registry_id
         ));
     }
-    if platform::is_msix() {
-        return Err(
-            "Microsoft Store (MSIX) installations restrict dynamic runtime execution under state directories; install the agent CLI onto PATH instead."
-                .into(),
-        );
+    if let Some(restriction) = platform::runtime_install_restriction() {
+        return Err(restriction.into());
     }
     if spec.exact_version.trim().is_empty()
         || spec.exact_version.eq_ignore_ascii_case("latest")

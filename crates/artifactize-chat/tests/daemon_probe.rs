@@ -1,6 +1,6 @@
 //! Daemon responsiveness regression, with this executable also standing in for an ACP agent.
 use artifactize_acp::platform::environment;
-use artifactize_chat_client::{Client, Reply, Request, Target};
+use artifactize_chat_client::{Client, Reply, Request, Target, platform};
 use artifactize_foundation::platform::process;
 use artifactize_provider::{auth::providers::key_variable, names::HttpProvider};
 use serde_json::{Value, json};
@@ -20,6 +20,8 @@ use tokio::{
     time::timeout,
 };
 
+mod support;
+
 /// Watchdog for a broken fixture or daemon, not a response-time threshold.
 const WATCHDOG: Duration = Duration::from_secs(25);
 const PROBE_GATE: &str = "CHAT_TEST_PROBE_GATE";
@@ -28,7 +30,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let arg = platform::arguments().next();
+    match arg.as_deref().and_then(platform::os_unicode) {
         Some("--version") => {
             println!("agy 1.5.1");
             Ok(())
@@ -45,8 +48,7 @@ async fn default_target_does_not_hold_up_another_client_while_a_probe_waits() ->
     std::fs::create_dir(&workspace)?;
     std::fs::create_dir(&programs)?;
     // Only the native stand-in is on the daemon's PATH, outside the workspace.
-    let executable = format!("agy{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(std::env::current_exe()?, programs.join(executable))?;
+    support::install_self(&programs, "agy")?;
     let gate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let state = root.path().join("verify.chat");
     let mut command = process::resolved_command(
@@ -131,7 +133,10 @@ async fn agent() -> Result<()> {
         let request: Value = serde_json::from_str(&line?)?;
         let result = match request["method"].as_str() {
             Some("initialize") => {
-                let mut gate = TcpStream::connect(std::env::var(PROBE_GATE)?).await?;
+                let mut gate = TcpStream::connect(
+                    environment::var_text(PROBE_GATE).ok_or("missing probe gate")?,
+                )
+                .await?;
                 gate.read_u8().await?;
                 json!({"protocolVersion": 1})
             }

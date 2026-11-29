@@ -1763,11 +1763,6 @@ async fn stdout_reader_loop(
             continue;
         }
         signals.rx_lines.fetch_add(1, Ordering::SeqCst);
-        if line.starts_with(AUTH_LINK_MARKER.as_bytes()) {
-            signals.prompt_end_queued.store(true, Ordering::SeqCst);
-            let _ = tx.send(WireFrame::SignedOut).await;
-            return;
-        }
         let parsed = match parse_frame(&line, &redactor, &signals) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
@@ -1777,6 +1772,12 @@ async fn stdout_reader_loop(
                 return;
             }
         };
+
+        if matches!(parsed, WireFrame::SignedOut) {
+            signals.prompt_end_queued.store(true, Ordering::SeqCst);
+            let _ = tx.send(parsed).await;
+            return;
+        }
 
         let active_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
         if active_prompt != 0
@@ -1908,12 +1909,19 @@ fn parse_frame(
     redactor: &StreamRedactor,
     signals: &ReaderSignals,
 ) -> Result<Option<WireFrame>, String> {
-    let incoming: RawIncoming<'_> = serde_json::from_slice(bytes).map_err(|error| {
-        safe_label(
-            redactor,
-            &format!("ACP agent wrote an invalid JSON-RPC message: {error}."),
-        )
-    })?;
+    let incoming: RawIncoming<'_> = match serde_json::from_slice(bytes) {
+        Ok(incoming) => incoming,
+        // JSON-RPC is UTF-8. Only the agent's human sign-in banner uses native output text.
+        Err(_) if platform::output_text(bytes).starts_with(AUTH_LINK_MARKER) => {
+            return Ok(Some(WireFrame::SignedOut));
+        }
+        Err(error) => {
+            return Err(safe_label(
+                redactor,
+                &format!("ACP agent wrote an invalid JSON-RPC message: {error}."),
+            ));
+        }
+    };
     if let Some(method) = incoming.method {
         return match (incoming.id, method.as_str()) {
             (Some(id), "session/request_permission") => {
@@ -2442,6 +2450,7 @@ enum RawContentBlock {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawToolLocation {
+    #[serde(deserialize_with = "crate::platform::path_serde::deserialize_external")]
     path: PathBuf,
     #[serde(default)]
     line: Option<u32>,
@@ -2454,6 +2463,7 @@ enum RawToolContent {
         content: RawContentBlock,
     },
     Diff {
+        #[serde(deserialize_with = "crate::platform::path_serde::deserialize_external")]
         path: PathBuf,
         #[serde(rename = "oldText", default)]
         old_text: Option<String>,
@@ -2647,20 +2657,29 @@ pub fn bound_text(text: &str, max_bytes: usize) -> (String, bool) {
 /// Keep paths typed through the adapter. They are UI hints, never reopened by the host.
 fn display_path(redactor: &StreamRedactor, path: &Path) -> PathBuf {
     let safe = safe_path_text(redactor, path);
-    platform::files::path_from_text(&safe)
-        .ok()
-        .filter(|native| {
-            let text = native.to_string_lossy();
-            redactor.redact_all(&text) == text
-        })
-        .unwrap_or_else(|| PathBuf::from(safe))
+    let clean_native = |native: &Path| {
+        let text = platform::os_text(native.as_os_str());
+        redactor.redact_all(&text) == text
+    };
+    match platform::files::path_from_text(&safe) {
+        Ok(native) if clean_native(&native) => native,
+        // A redacted or clipped encoding can be unreadable, and interpreting a display
+        // label must not restore a secret hidden by portable separators.
+        _ => PathBuf::from("[path withheld]"),
+    }
 }
 
 fn safe_path_text(redactor: &StreamRedactor, path: &Path) -> String {
     // Check both forms: converting separators can hide a native credential, or recreate
     // a credential spelled with portable separators.
-    let native = redactor.redact_all(&path.to_string_lossy());
-    safe_label(redactor, &platform::path_text(Path::new(&native)))
+    let native = platform::os_text(path.as_os_str());
+    let redacted = redactor.redact_all(&native);
+    let portable = if redacted == native {
+        platform::path_text(path)
+    } else {
+        platform::path_text(Path::new(&redacted))
+    };
+    safe_label(redactor, &portable)
 }
 
 fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
@@ -2801,7 +2820,10 @@ fn format_permission_detail(
             {
                 lines.push((
                     "Path",
-                    platform::normalize_external_path(&redactor.redact_all(&path)),
+                    platform::external_path(&path).map_or_else(
+                        |_| safe_label(redactor, &path),
+                        |path| safe_path_text(redactor, &path),
+                    ),
                 ));
             }
             if let Some(cwd) = fields.cwd
@@ -2809,7 +2831,10 @@ fn format_permission_detail(
             {
                 lines.push((
                     "Directory",
-                    platform::normalize_external_path(&redactor.redact_all(&cwd)),
+                    platform::external_path(&cwd).map_or_else(
+                        |_| safe_label(redactor, &cwd),
+                        |path| safe_path_text(redactor, &path),
+                    ),
                 ));
             }
             if let Some(url) = fields.url
@@ -2834,7 +2859,7 @@ fn format_permission_detail(
         }
         RawPermissionInput::Other(_) => return None,
     };
-    let cleaned = platform::clean_program_text(redactor.redact_all(&raw).as_bytes());
+    let cleaned = platform::clean_text(&redactor.redact_all(&raw));
     let redacted = redactor.redact_all(&cleaned);
     let (bounded, _) = bound_text(&redacted, PERMISSION_DETAIL_BYTES);
     (!bounded.trim().is_empty()).then_some(bounded)

@@ -388,7 +388,7 @@ impl Script<'_> {
         };
         if let Some(libraries) = libraries {
             launch_args.push(
-                std::env::join_paths(libraries.into_iter().map(staged_path))
+                platform::paths::join_search_path(libraries.into_iter().map(staged_path))
                     .map_err(|error| error.to_string())?,
             );
         }
@@ -555,7 +555,7 @@ impl<'a> Snapshot<'a> {
         }
         seen.push(identity);
         self.field(b"directory");
-        self.field(target.as_os_str().as_encoded_bytes());
+        self.field(platform::paths::fingerprint_bytes(target));
         if let Some(draft) = &mut self.draft {
             draft.directory(target).map_err(|error| error.to_string())?;
         }
@@ -626,7 +626,7 @@ impl<'a> Snapshot<'a> {
         // Hash bytes while copying them without allocating a second package in memory.
         const CHUNK_BYTES: usize = 64 * 1024;
         self.field(b"file");
-        self.field(target.as_os_str().as_encoded_bytes());
+        self.field(platform::paths::fingerprint_bytes(target));
         let executable = platform::image::executable(&file).map_err(|e| e.to_string())?;
         self.field(&[u8::from(executable)]);
         let mut output = self
@@ -683,40 +683,4 @@ fn open_absolute(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn node_never_selects_a_package_root_from_a_repository() {
-        let base = crate::test_os::tempdir();
-        let repo = base.path().join("checkout");
-        let package = repo.join("packages").join("agent");
-        let modules = package.join("node_modules");
-        fs::create_dir_all(&modules).unwrap();
-        fs::write(repo.join(".git"), "gitdir: ../linked-worktree").unwrap();
-        for manifest in [&repo, &package] {
-            fs::write(manifest.join("package.json"), "{}").unwrap();
-        }
-        for parent in [&repo, &package, &modules] {
-            let entry = parent.join("agent.mjs");
-            fs::write(&entry, "export {};").unwrap();
-            // Custom entries here may only be staged as standalone files.
-            assert_eq!(node_root(&entry).unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn node_package_snapshot_refuses_an_enclosed_repository() {
-        let base = crate::test_os::tempdir();
-        let package = base.path().canonicalize().unwrap();
-        let repo = package.join("checkout");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join("package.json"), "{}").unwrap();
-        let mut snapshot = Snapshot::new(None, &|_| Ok(()));
-        let error = snapshot
-            .tree(&package, &package, Path::new("package"))
-            .unwrap_err();
-        assert!(error.contains("must not contain repositories"));
-    }
-}
+mod tests;

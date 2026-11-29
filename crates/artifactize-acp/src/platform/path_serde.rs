@@ -15,6 +15,14 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf
     artifactize_foundation::platform::files::path_from_text(&text).map_err(serde::de::Error::custom)
 }
 
+/// Tool messages may contain either portable path text or a native spelling.
+pub(crate) fn deserialize_external<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PathBuf, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    super::external_path(&text).map_err(serde::de::Error::custom)
+}
+
 /// The same for an optional path.
 pub mod option {
     use std::path::PathBuf;

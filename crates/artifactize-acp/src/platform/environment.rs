@@ -92,12 +92,12 @@ pub fn lookup<'a>(environment: &'a BTreeMap<OsString, OsString>, name: &str) -> 
 }
 
 #[cfg(unix)]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
+pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
 #[cfg(windows)]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
+pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     let left: Vec<_> = left.encode_wide().collect();
@@ -123,7 +123,7 @@ pub fn strip_relative_path_entries(environment: &mut BTreeMap<OsString, OsString
     let absolute: Vec<_> = std::env::split_paths(&current)
         .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
         .collect();
-    match std::env::join_paths(&absolute) {
+    match super::paths::join_search_path(&absolute) {
         Ok(joined) if !joined.is_empty() => set(environment, "PATH", joined),
         _ => remove(environment, "PATH"),
     }

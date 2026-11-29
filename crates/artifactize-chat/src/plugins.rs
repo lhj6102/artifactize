@@ -168,9 +168,7 @@ impl Host {
         }
         let workspace = &turn.workspace;
         let mut environment = platform::environment::for_command();
-        environment.retain(|_, value| {
-            !inventory.contains(&artifactize_chat_client::platform::os_text(value))
-        });
+        environment.retain(|_, value| !inventory.contains(&platform::os_text(value)));
         for (key, value) in &plugin.env {
             platform::environment::set(&mut environment, key, value);
         }
@@ -204,8 +202,8 @@ impl Host {
         tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         });
-        let uri = url::Url::from_directory_path(workspace)
-            .map_err(|()| "Workspace cannot be sent to MCP as a root.")?
+        let uri = artifactize_chat_client::platform::directory_url(workspace)
+            .ok_or("Workspace cannot be sent to MCP as a root.")?
             .to_string();
         let service = tokio::time::timeout(EXCHANGE_LIMIT, Roots { uri }.serve((read, write)))
             .await

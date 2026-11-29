@@ -1,6 +1,7 @@
 use super::{output, request, string};
 use artifactize_chat_client::{
     AgentId, Client, Reply, Request,
+    platform::terminal,
     settings::{
         CustomAgent, LauncherFingerprint, LoginState, RegistryInstallSpec, TrustRequirement,
         TrustScope,
@@ -8,7 +9,6 @@ use artifactize_chat_client::{
 };
 use clap::{Subcommand, ValueEnum};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use tokio::io::AsyncBufReadExt;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum SignInAgent {
@@ -153,15 +153,10 @@ pub async fn login(client: &Client, agent: SignInAgent) -> Result<(), String> {
                 eprintln!(
                     "Open this native sign-in URL and paste the returned code on stdin:\n{url}"
                 );
-                let mut code = String::new();
-                let read = tokio::io::BufReader::new(tokio::io::stdin())
-                    .read_line(&mut code)
-                    .await
-                    .map_err(string)?;
-                if read == 0 {
+                let Some(code) = terminal::read_line().await.map_err(string)? else {
                     request(client, Request::AntigravityLoginCancel { id }).await?;
                     return Err("Sign-in code was not supplied.".into());
-                }
+                };
                 request(
                     client,
                     Request::AntigravityLoginPaste {

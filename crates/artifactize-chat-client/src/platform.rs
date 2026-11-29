@@ -211,8 +211,15 @@ pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 pub type Stream = Box<dyn Duplex>;
 
-pub fn os_text(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
-    value.to_string_lossy()
+pub use artifactize_foundation::platform::text::{os_text, os_unicode};
+
+pub fn arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::args_os().skip(1)
+}
+
+/// MCP file URLs are constructed on the host where the directory is native.
+pub fn directory_url(path: &Path) -> Option<url::Url> {
+    url::Url::from_directory_path(path).ok()
 }
 
 pub fn is_directory(path: &Path) -> bool {
@@ -386,9 +393,9 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
     ]);
     let mut daemon = ssh.command(args).map_err(|err| err.to_string())?;
     let inventory = artifactize_provider::secret::Inventory::read(None, None);
-    daemon.env_clear().envs(
-        std::env::vars_os().filter(|(_, value)| !inventory.contains(&value.to_string_lossy())),
-    );
+    daemon
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(_, value)| !inventory.contains(&os_text(value))));
     daemon
         .hide_console_window()
         .stdin(Stdio::piped())
