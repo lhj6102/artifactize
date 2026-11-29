@@ -55,5 +55,6 @@ pub fn plain(path: &Path) -> Option<PathBuf> {
 }
 
 fn plain_name(name: &OsStr) -> bool {
-    name.to_str().is_some_and(super::super::portable_basename)
+    name.to_str()
+        .is_some_and(super::super::ordinary_windows_basename)
 }
