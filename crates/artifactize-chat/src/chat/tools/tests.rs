@@ -89,7 +89,7 @@ async fn direct_commands_run_in_the_workspace() {
     let result = tools.call(
         "run_command",
         json!({
-            "program": platform::path_text(&std::env::current_exe().unwrap()),
+            "program": platform::path_text(&artifactize_chat_client::platform::current_executable().unwrap()),
             "args": ["--ignored", "--exact", "chat::tools::tests::workspace_command_probe", "--nocapture"],
         }),
         &CancellationToken::new(),

@@ -39,11 +39,7 @@ pub(crate) fn recover(owner: &Owner) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     for name in directory.entries()? {
-        if Path::new(&name)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("json")
-        {
+        if Path::new(&name).extension() != Some("json".as_ref()) {
             continue;
         }
         let Some(identity) = super::plugins::read_file::<ChildIdentity>(&directory, &name)? else {
@@ -83,14 +79,12 @@ pub(crate) async fn spawn_plugin(
     args: &[String],
     environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> io::Result<ChildLease> {
-    let program = process::resolve_with(path, workspace, |name| {
-        environment.get(std::ffi::OsStr::new(name)).cloned()
-    })?;
-    let mut command = program.command(args)?;
+    let environment = crate::platform::environment::for_child(environment);
+    let mut command = process::resolved_command(path, args)?;
     command
         .current_dir(workspace)
         .env_clear()
-        .envs(environment)
+        .envs(environment.iter())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

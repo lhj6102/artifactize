@@ -141,11 +141,7 @@ impl<'a> Tools<'a> {
         let cwd = target(self.root, &options.cwd)?;
         let directory = workspace_directory(self.root, &cwd)?;
         let mut environment = platform::environment::for_command();
-        environment.retain(|_, value| {
-            !self
-                .inventory
-                .contains(&artifactize_chat_client::platform::os_text(value))
-        });
+        environment.retain(|_, value| !self.inventory.contains(&platform::os_text(value)));
         platform::environment::strip_relative_path_entries(&mut environment);
         let program = platform::program_path(&options.program).map_err(text_error)?;
         let path = platform::program::resolve_with(&program, &cwd, |name| {

@@ -109,7 +109,7 @@ pub struct ConfigSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolLocation {
-    #[serde(with = "crate::platform::path_serde::display")]
+    /// Portable display text produced by the host; never reinterpreted by the client OS.
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
@@ -119,7 +119,7 @@ pub struct ToolLocation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDiff {
-    #[serde(with = "crate::platform::path_serde::display")]
+    /// Portable display text produced by the host; never reinterpreted by the client OS.
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,

@@ -3,6 +3,18 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+/// Serialize a native search path for a program's argument or environment.
+pub(crate) fn join_search_path(
+    paths: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Result<std::ffi::OsString, std::env::JoinPathsError> {
+    std::env::join_paths(paths)
+}
+
+/// The lossless native spelling used only in this host's launcher fingerprint.
+pub(crate) fn fingerprint_bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_encoded_bytes()
+}
+
 pub fn target_exists(path: &Path) -> io::Result<bool> {
     path.try_exists()
 }

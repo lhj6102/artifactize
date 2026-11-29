@@ -17,7 +17,7 @@ async fn workspace_send_requires_current_image_and_owner() {
     let cwd = root.path().join("workspace");
     let state = State::at(&root.path().join("state"));
     std::fs::create_dir(&cwd).unwrap();
-    let current_exe = std::env::current_exe().unwrap();
+    let current_exe = test_os::current_executable();
     let source = test_os::executable_named(root.path(), "test-agent");
     std::fs::copy(&current_exe, &source).unwrap();
     test_os::make_executable(&source);
@@ -28,7 +28,7 @@ async fn workspace_send_requires_current_image_and_owner() {
         CustomAgent {
             id: agent_id.clone(),
             name: "Test agent".into(),
-            command: source.to_str().unwrap().into(),
+            command: platform::path_text(&source),
             args: vec![],
             env: Default::default(),
             secret_env_keys: vec![],

@@ -2,11 +2,12 @@
 //! URLs and a single pasted code are relayed to the official CLI; its credentials and vendor
 //! files never pass through Artifactize.
 
+use artifactize_foundation::platform::text::{ProgramLineError, ProgramLines};
 use artifactize_provider::llm::models::ListedModel;
 use std::{path::PathBuf, time::Duration};
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWriteExt, BufReader},
     sync::oneshot,
     time::Instant,
 };
@@ -24,7 +25,7 @@ use crate::{
 /// A person may need to confirm the account in a browser before pasting the code.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Enough room for a Google authorization URL or a full callback URL, not unbounded output.
-const LOGIN_LINE_BYTES: u64 = 8192;
+const LOGIN_LINE_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
@@ -195,24 +196,28 @@ pub async fn login_with(
     .await
     .map_err(|error| redactor.redact_all(&format!("Cannot start Antigravity: {error}.")))?;
     let mut input = cli.stdin().take().expect("sign-in stdin is piped");
-    let mut output = BufReader::new(cli.stdout().take().expect("sign-in stdout is piped"));
-    let mut errors = BufReader::new(cli.stderr().take().expect("sign-in stderr is piped"));
+    let mut output = ProgramLines::new(
+        BufReader::new(cli.stdout().take().expect("sign-in stdout is piped")),
+        LOGIN_LINE_BYTES,
+    );
+    let mut errors = ProgramLines::new(
+        BufReader::new(cli.stderr().take().expect("sign-in stderr is piped")),
+        LOGIN_LINE_BYTES,
+    );
     let mut read_output = true;
     let mut read_errors = true;
-    let mut output_line = Vec::new();
-    let mut error_line = Vec::new();
     let sign_in = async {
         let url = loop {
             let line = tokio::select! {
-                result = url_line(&mut output, &mut output_line), if read_output => {
-                    let (open, url) = result?;
-                    read_output = open;
-                    url
+                result = output.next_line(), if read_output => {
+                    let line = result.map_err(prompt_read_error)?;
+                    read_output = line.is_some();
+                    line.as_deref().and_then(sign_in_url)
                 }
-                result = url_line(&mut errors, &mut error_line), if read_errors => {
-                    let (open, url) = result?;
-                    read_errors = open;
-                    url
+                result = errors.next_line(), if read_errors => {
+                    let line = result.map_err(prompt_read_error)?;
+                    read_errors = line.is_some();
+                    line.as_deref().and_then(sign_in_url)
                 }
                 else => break None,
             };
@@ -235,7 +240,7 @@ pub async fn login_with(
                     .map_err(|_| "Antigravity sign-in was cancelled.")?;
                 let code = pasted.trim();
                 if code.is_empty()
-                    || code.len() as u64 > LOGIN_LINE_BYTES
+                    || code.len() > LOGIN_LINE_BYTES
                     || code.chars().any(char::is_control)
                 {
                     return Err("Paste the Antigravity sign-in code on one line.");
@@ -244,13 +249,13 @@ pub async fn login_with(
                 drop(input);
                 std::future::pending::<Result<(), &str>>().await
             };
-            let exited = finish_login(&mut cli, output, errors);
+            let exited = finish_login(&mut cli, output.into_inner(), errors.into_inner());
             tokio::select! {
                 result = exited => result,
                 result = paste => result,
             }
         } else {
-            finish_login(&mut cli, output, errors).await
+            finish_login(&mut cli, output.into_inner(), errors.into_inner()).await
         }
     };
     let result = tokio::time::timeout_at(deadline, sign_in)
@@ -284,22 +289,15 @@ async fn finish_login(
     }
 }
 
-async fn url_line(
-    reader: &mut (impl AsyncBufReadExt + Unpin),
-    line: &mut Vec<u8>,
-) -> Result<(bool, Option<url::Url>), &'static str> {
-    let remaining = LOGIN_LINE_BYTES.saturating_sub(line.len() as u64);
-    let read = reader
-        .take(remaining + 1)
-        .read_until(b'\n', line)
-        .await
-        .map_err(|_| "Cannot read the Antigravity sign-in prompt.")?;
-    if line.len() as u64 > LOGIN_LINE_BYTES {
-        return Err("Antigravity wrote an oversized sign-in prompt.");
+fn prompt_read_error(error: ProgramLineError) -> &'static str {
+    match error {
+        ProgramLineError::Read(_) => "Cannot read the Antigravity sign-in prompt.",
+        ProgramLineError::TooLong => "Antigravity wrote an oversized sign-in prompt.",
     }
-    let text = platform::output_text(line);
-    let url = text
-        .split_whitespace()
+}
+
+fn sign_in_url(text: &str) -> Option<url::Url> {
+    text.split_whitespace()
         .filter_map(|word| url::Url::parse(word).ok())
         .find(|url| {
             url.scheme() == "https"
@@ -312,7 +310,8 @@ async fn url_line(
                 && url.query_pairs().any(|(key, value)| {
                     key == "redirect_uri" && value == "https://antigravity.google/oauth-callback"
                 })
-        });
-    line.clear();
-    Ok((read != 0, url))
+        })
 }
+
+#[cfg(test)]
+mod tests;

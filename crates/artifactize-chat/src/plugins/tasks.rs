@@ -26,6 +26,7 @@ const STORE: &str = "mcp-tasks";
 struct Saved {
     session: SessionId,
     send: usize,
+    #[serde(with = "crate::platform::path_serde")]
     workspace: PathBuf,
     plugin: Plugin,
     native: model::Task,
@@ -88,11 +89,7 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
     };
     let mut records = Vec::new();
     for name in directory.entries()? {
-        if Path::new(&name)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("json")
-        {
+        if Path::new(&name).extension() != Some("json".as_ref()) {
             continue;
         }
         let Some(saved) = read_file::<Saved>(&directory, &name)? else {
@@ -230,8 +227,9 @@ async fn drive(
                     }
                     match request {
                         InputRequest::ListRoots(_) => {
-                            let uri = url::Url::from_directory_path(&turn.workspace)
-                                .map_err(|()| "Invalid MCP workspace root.")?;
+                            let uri =
+                                artifactize_chat_client::platform::directory_url(&turn.workspace)
+                                    .ok_or("Invalid MCP workspace root.")?;
                             responses
                                 .insert(id, serde_json::json!({"roots":[{"uri":uri.as_str()}]}));
                         }

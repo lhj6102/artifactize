@@ -256,10 +256,7 @@ impl VerifiedAcpLaunch {
         let spec = &self.spec;
         let mut inventory = inventory.clone();
         inventory.merge(self.state.inventory());
-        let mut environment = spec.build_env(true);
-        environment.retain(|key, value| {
-            !inventory.contains(&value.to_string_lossy()) || spec.explicit_env(key)
-        });
+        let environment = spec.managed_env(&inventory);
         let redactor = inventory.stream_with(spec.known_secrets());
         let launch = self.clone();
         let candidate = worktree.to_owned();

@@ -32,6 +32,7 @@ fn unlinking_the_legacy_lock_cannot_elect_a_second_state_owner() {
     assert!(Owner::take(&state, Some(&profile)).is_ok());
 }
 
+// Replacing a directory while the owner keeps its handle is only available on Unix.
 #[cfg(unix)]
 #[test]
 fn a_displaced_state_still_excludes_a_replacement_until_the_owner_releases_its_name() {
@@ -60,4 +61,27 @@ fn a_displaced_state_still_excludes_a_replacement_until_the_owner_releases_its_n
 
     drop(owner);
     assert!(Owner::take(&state, Some(&profile)).is_ok());
+}
+
+#[test]
+fn tool_paths_remain_the_reporting_hosts_portable_text() {
+    for path in [
+        "native-path:/unix/a_8",
+        "native-path:/windows/YQAA2A",
+        "D:/work/input",
+    ] {
+        let record = serde_json::json!({ "path": path, "line": 2 });
+        let location: crate::ToolLocation = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(serde_json::to_value(location).unwrap(), record);
+    }
+}
+
+#[test]
+fn directory_url_encodes_a_native_directory_as_a_file_url() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = files::canonicalize(root.path()).unwrap().join("space here");
+    let url = directory_url(&directory).unwrap();
+    assert_eq!(url.scheme(), "file");
+    assert!(url.path().ends_with("/space%20here/"));
+    assert_eq!(url.to_file_path().unwrap(), directory);
 }

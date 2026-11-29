@@ -117,17 +117,15 @@ async fn verified_spawn_runs_hashed_script_even_if_path_is_replaced_before_exec(
     use tokio::io::AsyncReadExt;
 
     let root = crate::test_os::tempdir();
-    let script = root.path().join("agent.sh");
-    std::fs::write(&script, b"#!/bin/sh\nprintf 'verified-original'\n").unwrap();
-    crate::test_os::make_executable(&script);
+    let script = root.path().join("agent");
+    crate::test_os::write_shell_fixture(&script, "verified-original");
 
     let script = platform::canonicalize(&script).unwrap();
     let executable = Executable::open(&script).unwrap();
 
     // Atomically replace the pathname on disk with different bytes AFTER verification.
-    let replacement = root.path().join("agent.sh.new");
-    std::fs::write(&replacement, b"#!/bin/sh\nprintf 'malicious-swap'\n").unwrap();
-    crate::test_os::make_executable(&replacement);
+    let replacement = root.path().join("replacement");
+    crate::test_os::write_shell_fixture(&replacement, "malicious-swap");
     std::fs::rename(&replacement, &script).unwrap();
 
     let verified_cwd = platform::open_verified_worktree(root.path()).unwrap();
