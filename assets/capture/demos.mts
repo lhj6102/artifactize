@@ -19,11 +19,11 @@
 //      names the try, the speed and how many of the Run's evals reused their saved result, as
 //      the Run's records say; the script checks each try reused exactly the unchanged evals.
 //   B. graph-growth.gif — this repository's own Artifact graph, release by release from the
-//      history of main (or of origin/main when it is ahead), each committed in turn to a Git
+//      release tags in this checkout's history, each committed in turn to a Git
 //      checkout, in Chat's Graph view opened by `graph --repo`, with its scan status line, the
 //      fitted graph and the release in the graph's top-left corner. One blank
 //      step says 0.1.0–0.6.0 had no Artifacts yet; the graph starts at 0.7.0 and ends at the
-//      current main. examples/ is left out. Declarations the current app no longer reads
+//      newest release. examples/ is left out. Declarations the current app no longer reads
 //      are converted once to the current format: 0.7–0.8's artifactize.json, and dependency
 //      evals, whose relations become references; then the built CLI's own `config migrate`
 //      converts each release's definitions, in its tree or in `.artifactize/`, into the `.artf`
@@ -488,19 +488,10 @@ async function reviewLoop(candidate: Candidate, work: string): Promise<Recording
   } finally { if (existsSync(scope.root)) await stop(); }
 }
 
-/** The newer of this checkout's main and the remote's: a local main is often behind the
- * remote's, and sometimes ahead of it. Diverged, the remote's is the published history. */
-function newestMain(): string {
-  const exists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", ref], { cwd: repository }).status === 0;
-  if (!exists("origin/main")) return "main";
-  if (!exists("main")) return "origin/main";
-  const contains = (newer: string, older: string) => spawnSync("git", ["merge-base", "--is-ancestor", older, newer], { cwd: repository }).status === 0;
-  return contains("main", "origin/main") ? "main" : "origin/main";
-}
-
-/** The release tags of `main`, oldest first: vX.Y.Z without a pre-release part. */
-function releases(main: string): string[] {
-  return run("git", ["tag", "--merged", main, "--sort=v:refname"], { cwd: repository })
+/** The release tags in this checkout's history, oldest first: vX.Y.Z without a pre-release
+ * part. Tags are fixed, so the recording stays the same until the next release. */
+function releases(): string[] {
+  return run("git", ["tag", "--merged", "HEAD", "--sort=v:refname"], { cwd: repository })
     .split("\n").filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
 }
 
@@ -606,11 +597,10 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
   const fixture = newFixture(scope);
   let stop = () => scope.close();
   try {
-    const main = newestMain();
-    const tags = releases(main);
+    const tags = releases();
     const first = tags.findIndex((tag) => tag === "v0.7.0");
-    if (first < 0) throw new Error("main has no v0.7.0 release");
-    const steps = [...tags.slice(first).map((tag) => ({ ref: tag, caption: tag.slice(1) })), { ref: main, caption: "main" }];
+    if (first < 0) throw new Error("this checkout's history has no v0.7.0 release");
+    const steps = tags.slice(first).map((tag) => ({ ref: tag, caption: tag.slice(1) }));
     const frames = join(work, "growth");
     mkdirSync(frames);
     const segments: Segment[] = [];
