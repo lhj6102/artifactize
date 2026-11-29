@@ -22,9 +22,8 @@ fn unlinking_the_legacy_lock_cannot_elect_a_second_state_owner() {
     let state = root.path().join("private-chat");
     let profile = root.path().join("verify-profile");
     let owner = Owner::take(&state, Some(&profile)).unwrap();
-    // Unix can unlink open files; Windows sharing denial may preserve this name. In both
-    // cases, the same directory is still leased after the deletion attempt.
-    let _ = std::fs::remove_file(state.join("owner.lock"));
+    // The ownership claim does not depend on keeping the legacy lock file named.
+    std::fs::remove_file(state.join("owner.lock")).unwrap();
     assert!(
         matches!(Owner::take(&state, Some(&profile)), Err(error) if error.kind() == io::ErrorKind::AddrInUse)
     );

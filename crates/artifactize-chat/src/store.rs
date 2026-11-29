@@ -37,6 +37,18 @@ impl Receipts {
         }
     }
 
+    /// Drain the SQLite worker and release its lease before the daemon finishes shutting down.
+    pub(crate) async fn close(&self) -> Result<(), String> {
+        if let Some(connection) = self.connection.get() {
+            connection
+                .clone()
+                .close()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     async fn call<R, E>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<R, E> + Send + 'static,

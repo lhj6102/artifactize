@@ -20,10 +20,13 @@ use windows_sys::Win32::{
 pub fn user() -> io::Result<String> {
     platform::user_identity()
 }
-pub fn lock_state(_directory: &platform::PinnedDir) -> io::Result<()> {
-    // The pinned owner.lock handle denies delete sharing on Windows, so its name cannot
-    // be unlinked or replaced while leased. Directory handles themselves do not lock ranges.
-    Ok(())
+/// Windows cannot lock the directory handle itself. Claim its actual identity so moving it
+/// cannot allow another daemon to own it, even after deletion of the legacy owner.lock.
+pub type DirectoryClaim = StateClaim;
+
+pub fn claim_directory(directory: &platform::PinnedDir) -> io::Result<DirectoryClaim> {
+    let (volume, index) = platform::file_identity(directory.handle())?.parts();
+    claim(&format!("directory-{volume:016x}-{index:032x}"))
 }
 
 /// An owner-only global kernel name, independent of the named pipe or state directory.
@@ -32,6 +35,10 @@ pub struct StateClaim {
 }
 
 pub fn claim_state(identity: &str, _user: &str) -> io::Result<StateClaim> {
+    claim(identity)
+}
+
+fn claim(identity: &str) -> io::Result<StateClaim> {
     use std::{
         mem,
         os::windows::io::{FromRawHandle, OwnedHandle},
@@ -279,6 +286,18 @@ pub async fn connect(address: &Path) -> io::Result<Stream> {
     let client = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?;
     Ok(Stream::Client(client))
 }
+pub(super) fn pipe_closed(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED,
+    };
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_LISTENING | ERROR_PIPE_NOT_CONNECTED
+        )
+    })
+}
+
 pub enum Stream {
     Server(NamedPipeServer),
     Client(NamedPipeClient),

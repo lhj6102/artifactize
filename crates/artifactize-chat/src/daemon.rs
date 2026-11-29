@@ -15,18 +15,30 @@ use client::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
+    future::{Future, pending},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, sync::oneshot, task::JoinSet};
+use tokio::{
+    io::AsyncReadExt,
+    sync::oneshot,
+    task::JoinSet,
+    time::{self, Instant, MissedTickBehavior},
+};
 use tokio_util::sync::CancellationToken;
 
 mod conversation;
+#[cfg(test)]
+mod tests;
 
 /// A local client must finish handshake before reserving an open connection for work.
 const LOCAL_HELLO_LIMIT: Duration = Duration::from_secs(5);
+/// Keep the daemon ready between nearby requests, but retire it when nobody needs it.
+const IDLE_LIMIT: Duration = Duration::from_secs(3 * 60);
+/// Detect an abandoned state directory independently of client and work activity.
+const STATE_CHECK: Duration = Duration::from_secs(1);
 /// Login prompts are disposable. They never reach conversation storage.
 const LOGIN_SLOTS: usize = 4;
 
@@ -34,7 +46,6 @@ struct Daemon {
     chat: Chat,
     login: Mutex<BTreeMap<String, Login>>,
     shutdown: CancellationToken,
-    logins: tokio_util::task::TaskTracker,
 }
 struct Login {
     state: client::settings::LoginState,
@@ -44,68 +55,18 @@ struct Login {
 
 pub async fn serve(state: PathBuf) -> Result<(), String> {
     let inventory = crate::inventory(&state);
-    serve_owned(&state)
-        .await
-        .map_err(|error| inventory.scrub(&error))
-}
-
-async fn serve_owned(state: &Path) -> Result<(), String> {
-    let owner = Chat::take_owner(state)?;
-    crate::children::recover(&owner).map_err(string)?;
-    let chat = Chat::at(owner.clone());
-    chat.reconcile_interrupted().await?;
-    let daemon = Arc::new(Daemon {
-        chat,
-        login: Mutex::default(),
-        shutdown: CancellationToken::new(),
-        logins: tokio_util::task::TaskTracker::new(),
-    });
-    let stop = ipc::terminal::shutdown_listener().map_err(string)?;
-    let mut listener = owner.listen().map_err(string)?;
-    crate::plugins::recover(&daemon.chat).map_err(string)?;
-    let endpoint = ipc::path_text(listener.address());
-    eprintln!(
-        "Chat listening on {}",
-        crate::inventory(owner.state()).scrub(&endpoint)
-    );
-    let mut clients = JoinSet::new();
-    tokio::pin!(stop);
-    let result = loop {
-        tokio::select! {
-            result = &mut stop => break result.map_err(string),
-            peer = listener.incoming() => match peer {
-                Ok(pending) => {
-                    let daemon = daemon.clone();
-                    clients.spawn(async move {
-                        let peer = tokio::select! {
-                            peer = tokio::time::timeout(LOCAL_HELLO_LIMIT, pending.authenticate()) => peer,
-                            _ = daemon.shutdown.cancelled() => return,
-                        };
-                        if let Ok(Ok((caller, stream))) = peer {
-                            let _ = daemon.handle(&caller, stream).await;
-                        }
-                    });
-                }
-                Err(error) => break Err(string(error)),
-            },
-            Some(result) = clients.join_next() => { crate::task::joined(result).ok(); }
-        }
-    };
-    daemon.shutdown.cancel();
-    drop(listener);
-    // Never abort admitted RPCs. A write may already be running on a SQLite worker.
-    // Closing streams is safe only while waiting for input, or after the operation.
-    while let Some(result) = clients.join_next().await {
-        crate::task::joined(result).ok();
+    let result = async {
+        let stop = ipc::terminal::shutdown_listener().map_err(string)?;
+        let (daemon, listener) = Daemon::open(&state).await?;
+        let endpoint = ipc::path_text(listener.address());
+        eprintln!(
+            "Chat listening on {}",
+            crate::inventory(daemon.chat.state()).scrub(&endpoint)
+        );
+        daemon.run(listener, IDLE_LIMIT, stop).await
     }
-    // No client owns a turn. Only process shutdown stops admission; drain owned turns/children
-    // before the OS releases the state lock and a successor can begin recovery.
-    daemon.logins.close();
-    daemon.logins.wait().await;
-    daemon.chat.close().await;
-    daemon.chat.plugins_active.close();
-    daemon.chat.plugins_active.wait().await;
-    result
+    .await;
+    result.map_err(|error| inventory.scrub(&error))
 }
 
 pub async fn plugin_relay(state: &Path, token: String) -> Result<(), String> {
@@ -113,8 +74,15 @@ pub async fn plugin_relay(state: &Path, token: String) -> Result<(), String> {
 }
 
 pub async fn relay() -> Result<(), String> {
-    let mut daemon = client::connect_account().await.map_err(string)?;
     let mut input = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    let hello: Hello = wire::read(&mut input).await.map_err(string)?;
+    // Retry locally before forwarding Welcome. Once SSH can send a request, the relay
+    // just copies bytes to its admitted connection and never replays application data.
+    let (mut daemon, welcome) = client::connect_account(hello).await.map_err(string)?;
+    wire::write(&mut input, &welcome).await.map_err(string)?;
+    if welcome.revision.is_none() {
+        return Ok(());
+    }
     tokio::io::copy_bidirectional(&mut input, &mut daemon)
         .await
         .map_err(string)?;
@@ -122,6 +90,88 @@ pub async fn relay() -> Result<(), String> {
 }
 
 impl Daemon {
+    async fn open(state: &Path) -> Result<(Arc<Self>, ipc::Listener), String> {
+        let owner = Chat::take_owner(state)?;
+        crate::children::recover(&owner).map_err(string)?;
+        let chat = Chat::at(owner.clone());
+        chat.reconcile_interrupted().await?;
+        let listener = owner.listen().map_err(string)?;
+        crate::plugins::recover(&chat).map_err(string)?;
+        Ok((
+            Arc::new(Self {
+                chat,
+                login: Mutex::default(),
+                shutdown: CancellationToken::new(),
+            }),
+            listener,
+        ))
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        mut listener: ipc::Listener,
+        idle_limit: Duration,
+        stop: impl Future<Output = io::Result<()>>,
+    ) -> Result<(), String> {
+        let mut clients = JoinSet::new();
+        let mut state_check = time::interval(STATE_CHECK);
+        state_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut deadline = None;
+        tokio::pin!(stop);
+        let result = loop {
+            let busy = !clients.is_empty() || !self.chat.work.is_empty();
+            if busy {
+                deadline = None;
+            } else {
+                // New work can originate only in an admitted client or a tracked job.
+                deadline.get_or_insert_with(|| Instant::now() + idle_limit);
+            }
+            let idle = async {
+                match deadline {
+                    Some(at) => time::sleep_until(at).await,
+                    None => pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut stop => break result.map_err(string),
+                _ = state_check.tick() => {
+                    if !self.chat.owner().state_is_present() {
+                        break Ok(());
+                    }
+                }
+                Some(result) = clients.join_next() => { crate::task::joined(result).ok(); }
+                peer = listener.incoming() => match peer {
+                    Ok(pending) => {
+                        let daemon = self.clone();
+                        clients.spawn(async move {
+                            let peer = tokio::select! {
+                                peer = time::timeout(LOCAL_HELLO_LIMIT, pending.authenticate()) => peer,
+                                _ = daemon.shutdown.cancelled() => return,
+                            };
+                            if let Ok(Ok((caller, stream))) = peer {
+                                let _ = daemon.handle(&caller, stream).await;
+                            }
+                        });
+                    }
+                    Err(error) => break Err(string(error)),
+                },
+                _ = self.chat.work.wait(), if clients.is_empty() && busy => {}
+                // A ready listener wins over expiry. A client racing the final poll may
+                // lose its transport, but cannot have received Welcome or sent a request.
+                _ = idle => break Ok(()),
+            }
+        };
+        self.shutdown.cancel();
+        drop(listener);
+        // Never abort admitted RPCs. A write may already be running on a SQLite worker.
+        // Close admission, settle work and release the DB before a successor can recover.
+        while let Some(result) = clients.join_next().await {
+            crate::task::joined(result).ok();
+        }
+        result.and(self.chat.close().await)
+    }
+
     async fn handle(self: Arc<Self>, caller: &Caller, mut stream: Stream) -> io::Result<()> {
         // All sessions in this directory belong to its OS owner. Authorize the
         // transport-issued principal before request parsing/dispatch, including Read,
@@ -433,7 +483,7 @@ impl Daemon {
         );
         let connection = self.clone();
         let task_id = id.clone();
-        self.logins.spawn(async move {
+        self.chat.work.spawn(async move {
             let inventory = crate::inventory(connection.chat.state());
             let result = tokio::select! {
                 result = antigravity::login_with(pasted, &inventory, |prompt| {

@@ -106,7 +106,7 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
             session: saved.session.clone(),
             send: saved.send,
             change: chat.changed.clone(),
-            active: chat.plugins_active.clone(),
+            active: chat.work.clone(),
             shutdown: chat.shutdown.clone(),
         };
         // Persist first, then replay the last durable observation. The conversation folds
@@ -120,7 +120,7 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
     }
     for (turn, name, saved) in pending {
         let directory = directory.clone();
-        chat.plugins_active.spawn(async move {
+        chat.work.spawn(async move {
             let _ = poll(turn, directory, name, saved, None).await;
         });
     }
