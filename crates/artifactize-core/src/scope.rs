@@ -241,7 +241,8 @@ pub(crate) fn executable(
                 .join(resolved.path)
         };
         // Even an extensionless declaration must not hide a link behind PATHEXT.
-        crate::platform::program::reject_link_ancestors(&physical)?;
+        crate::platform::program::reject_link_ancestors(&physical)
+            .map_err(|error| error.to_string())?;
         let resolve = |candidate: &Path| {
             if artifact.file_name().is_some()
                 || artifact.kind() == crate::config::ArtifactKind::Live

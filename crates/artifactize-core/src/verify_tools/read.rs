@@ -112,7 +112,8 @@ pub(super) async fn inspect(
     };
     // Scrub the complete document before cursor offsets are calculated so a credential
     // split by a page boundary cannot be reconstructed by attaching the pages.
-    let secrets = crate::auth::managed_secrets(state, Some(repo));
+    let secrets =
+        crate::auth::managed_secrets(state, Some(repo)).map_err(|_| Error::CredentialInventory)?;
     if !secrets.is_empty() {
         let mut value = serde_json::from_str(&text)?;
         if secrets.scrub_json(&mut value) {
@@ -129,3 +130,6 @@ async fn verify_request_project(context: &runs::Context, request: &RequestId) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

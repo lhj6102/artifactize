@@ -34,6 +34,7 @@ pub enum Error {
     Arguments(ArgumentsError),
     Config(ConfigError),
     Operation(String),
+    CredentialInventory,
     RequestOutsideProject,
     Encode(serde_json::Error),
     Cursor(CursorError),
@@ -45,6 +46,9 @@ impl fmt::Display for Error {
             Self::Arguments(error) => error.fmt(out),
             Self::Config(error) => error.fmt(out),
             Self::Operation(message) => out.write_str(message),
+            Self::CredentialInventory => {
+                out.write_str("Cannot read the managed credential inventory.")
+            }
             Self::RequestOutsideProject => out.write_str("Request not found in this repository."),
             Self::Encode(error) => error.fmt(out),
             Self::Cursor(error) => error.fmt(out),

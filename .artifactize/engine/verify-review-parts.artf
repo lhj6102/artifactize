@@ -65,7 +65,7 @@ artf engine-core-surface = rust-production-part!(
     "src/diagnostics.rs", "src/diagnostics", "src/inspect.rs", "src/inspect",
     "src/json.rs", "src/lib.rs", "src/project.rs", "src/project",
     "src/query.rs", "src/query", "src/release.rs", "src/release",
-    "src/types.rs", "src/types", "src/viewer.rs", "AGENTS.md",
+    "src/types.rs", "src/types", "src/viewer.rs", "src/viewer", "AGENTS.md",
     "CLAUDE.md", "Cargo.toml",
   ],
 )
@@ -109,7 +109,7 @@ artf engine-core-internal-tests-platform = rust-private-test-part!(
 
 artf engine-core-internal-tests-review-tools = rust-private-test-part!(
   package = "artifactize-core", paths = [
-    "src/tools", "src/scope",
+    "src/tools", "src/scope", "src/verify_tools",
   ],
 )
 

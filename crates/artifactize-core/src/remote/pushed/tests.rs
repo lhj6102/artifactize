@@ -1,3 +1,5 @@
+use std::fs;
+
 use super::*;
 #[test]
 fn ledger_today_uses_civil_days_at_each_push_not_the_current_offset() {
@@ -16,7 +18,8 @@ fn ledger_today_uses_civil_days_at_each_push_not_the_current_offset() {
         instant
             .to_offset(time::UtcOffset::from_hms(hours, 0, 0).unwrap())
             .date()
-    });
+    })
+    .unwrap();
     assert_eq!(history.recent.len(), 4);
     assert_eq!(history.pushed_today, 5);
 }
@@ -38,6 +41,7 @@ fn concurrent_pushes_keep_all_counts() {
         }
     });
     let mut saved: Vec<_> = kept_at(state.path(), at)
+        .unwrap()
         .into_iter()
         .map(|entry| entry.count)
         .collect();
@@ -51,7 +55,7 @@ fn keeps_each_push_with_its_count_and_drops_old_ones() {
     let at =
         Timestamp::new(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10)).unwrap();
     let after = |duration| Timestamp::new(at.time() + duration).unwrap();
-    assert!(kept_at(state.path(), at).is_empty());
+    assert!(kept_at(state.path(), at).unwrap().is_empty());
     record_at(state.path(), 3, at).unwrap();
     record_at(state.path(), 2, after(time::Duration::seconds(1))).unwrap();
     let wire: serde_json::Value =
@@ -62,6 +66,7 @@ fn keeps_each_push_with_its_count_and_drops_old_ones() {
     );
     let counts = |now| {
         kept_at(state.path(), now)
+            .unwrap()
             .into_iter()
             .map(|push| push.count)
             .collect::<Vec<_>>()
@@ -74,4 +79,18 @@ fn keeps_each_push_with_its_count_and_drops_old_ones() {
         [2]
     );
     assert!(counts(after(time::Duration::hours(49))).is_empty());
+}
+
+#[test]
+fn corrupt_history_is_reported_and_not_overwritten() {
+    let state = crate::test_os::tempdir();
+    let ledger = state.path().join(FILE);
+    let corrupt = b"{broken";
+    fs::write(&ledger, corrupt).unwrap();
+    let at = Timestamp::new(time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    assert!(
+        matches!(history_at(Some(state.path()), at), Err(error) if error.contains("Invalid remote push history"))
+    );
+    assert!(record_at(state.path(), 3, at).is_err());
+    assert_eq!(fs::read(ledger).unwrap(), corrupt);
 }

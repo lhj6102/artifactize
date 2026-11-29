@@ -53,7 +53,7 @@ pub const AUTH_FILE_VARIABLE: &str = "ARTIFACTIZE_CODEX_AUTH_FILE";
 pub const ORIGINATOR: &str = "artifactize";
 #[cfg(test)]
 const CLAIM: &str = "https://api.openai.com/auth";
-pub(super) const CREDENTIALS: &str = "codex.json";
+pub(crate) const CREDENTIALS: &str = "codex.json";
 const LOCK: &str = "codex";
 /// Refresh this many seconds before expiry, as the Codex CLI's refresh window does.
 const REFRESH_MARGIN: Duration = Duration::from_secs(300);

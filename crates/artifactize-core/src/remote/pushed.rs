@@ -1,7 +1,12 @@
 //! Recent pushes to the remote review store, retained for two days.
 use crate::types::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    io::{self, Read, Write},
+    path::Path,
+    time::Duration,
+};
 
 const FILE: &str = "remote-pushed.json";
 /// A separate lock inode stays in place across atomic history updates.
@@ -44,7 +49,7 @@ pub struct PushHistory {
     pub pushed_today: usize,
 }
 
-pub fn history_at(state: Option<&Path>, now: Timestamp) -> PushHistory {
+pub fn history_at(state: Option<&Path>, now: Timestamp) -> Result<PushHistory, String> {
     history_in(state, now, crate::platform::local_day)
 }
 
@@ -52,37 +57,54 @@ fn history_in(
     state: Option<&Path>,
     now: Timestamp,
     local_day: impl Fn(time::OffsetDateTime) -> time::Date,
-) -> PushHistory {
-    let recent = recent_at(state, now);
+) -> Result<PushHistory, String> {
+    let recent = recent_at(state, now)?;
     let day = local_day(now.time());
     let pushed_today = recent
         .iter()
         .filter(|push| push.at <= now && local_day(push.at.time()) == day)
         .fold(0usize, |total, push| total.saturating_add(push.count));
-    PushHistory {
+    Ok(PushHistory {
         recent,
         pushed_today,
-    }
+    })
 }
 
-/// Recent pushes, oldest first; absent or unreadable state has no history to show.
-pub fn recent(state: Option<&Path>) -> Vec<Pushed> {
+/// Recent pushes, oldest first; a missing ledger starts empty.
+pub fn recent(state: Option<&Path>) -> Result<Vec<Pushed>, String> {
     recent_at(state, Timestamp::now())
 }
 
 /// Get the recent pushes relative to the supplied time.
-pub fn recent_at(state: Option<&Path>, now: Timestamp) -> Vec<Pushed> {
-    crate::store::state_dir(state).map_or_else(|_| Vec::new(), |dir| kept_at(&dir, now))
+pub fn recent_at(state: Option<&Path>, now: Timestamp) -> Result<Vec<Pushed>, String> {
+    kept_at(&crate::store::state_dir(state)?, now)
 }
-fn kept_at(state: &Path, now: Timestamp) -> Vec<Pushed> {
-    let Ok(text) = fs::read_to_string(state.join(FILE)) else {
-        return Vec::new();
+
+fn kept_at(state: &Path, now: Timestamp) -> Result<Vec<Pushed>, String> {
+    use crate::platform;
+    let read = || -> io::Result<String> {
+        let directory = platform::open_directory(state)?;
+        let mut file = platform::paths::open_regular_entry(&directory, OsStr::new(FILE))?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
     };
-    serde_json::from_str::<Vec<Pushed>>(&text)
-        .unwrap_or_default()
+    let text = match read() {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Cannot read remote push history: {error}")),
+    };
+    let pushes = serde_json::from_str::<Vec<Pushed>>(&text).map_err(|error| {
+        format!(
+            "Invalid remote push history at line {}, column {}.",
+            error.line(),
+            error.column()
+        )
+    })?;
+    Ok(pushes
         .into_iter()
         .filter(|pushed| now.since(pushed.at) <= KEPT)
-        .collect()
+        .collect())
 }
 pub(super) fn record_at(state: &Path, count: usize, at: Timestamp) -> Result<(), String> {
     let lock = crate::platform::open_no_follow(
@@ -95,7 +117,7 @@ pub(super) fn record_at(state: &Path, count: usize, at: Timestamp) -> Result<(),
     )
     .map_err(|error| error.to_string())?;
     crate::platform::paths::lock(&lock).map_err(|error| error.to_string())?;
-    let mut pushes = kept_at(state, at);
+    let mut pushes = kept_at(state, at)?;
     pushes.push(Pushed { at, count });
     let mut file = tempfile::NamedTempFile::new_in(state).map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut file, &pushes).map_err(|error| error.to_string())?;

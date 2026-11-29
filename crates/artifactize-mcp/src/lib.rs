@@ -54,10 +54,10 @@ impl Server {
                     .map(Into::into);
             }
         };
-        secrets.merge(artifactize_core::auth::managed_secrets(
-            Some(context.state()),
-            Some(context.repo()),
-        ));
+        secrets.merge(
+            artifactize_core::auth::managed_secrets(Some(context.state()), Some(context.repo()))
+                .map_err(response::credential_inventory_error)?,
+        );
         if secrets.scrub_json(&mut arguments.clone()) {
             return refused(secrets);
         }
@@ -67,7 +67,7 @@ impl Server {
         let result = call.execute(&context, transport.ct).await;
         match result {
             Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
-                self.tasks.create(context, observation.run).await,
+                self.tasks.create(context, observation.run, secrets).await,
             )),
             Ok(Output::Observation(observation)) => {
                 encode(Ok(json!({"run": observation.run})), secrets)
@@ -125,14 +125,21 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let mut secrets = self.resolver.secrets();
+        let mut secrets = self
+            .resolver
+            .secrets()
+            .map_err(response::credential_inventory_error)?;
         let arguments = request.arguments.unwrap_or_default();
         if let Some(project) = arguments
             .get("project")
             .and_then(serde_json::Value::as_str)
             .and_then(artifactize_core::platform::absolute_folder)
         {
-            secrets.merge(self.resolver.project_secrets(&project));
+            secrets.merge(
+                self.resolver
+                    .project_secrets(&project)
+                    .map_err(response::credential_inventory_error)?,
+            );
         }
         let payload = serde_json::Value::Object(arguments.clone());
         if secrets.scrub_json(&mut payload.clone()) || secrets.contains(&request.name) {
@@ -233,9 +240,10 @@ pub async fn serve_io(
         // A modern discovery probe can finish without opening an inline session.
         Err(ServerInitializeError::ConnectionClosed(_)) => Ok(()),
         Err(error) => Err(ServeError::Initialize {
-            diagnostic: resolver
-                .secrets()
-                .diagnostic(&error.to_string(), response::ERROR_CHARS),
+            diagnostic: resolver.secrets().map_or_else(
+                |_| Error::CredentialInventory.to_string(),
+                |secrets| secrets.diagnostic(&error.to_string(), response::ERROR_CHARS),
+            ),
             source: Box::new(error),
         }),
     }

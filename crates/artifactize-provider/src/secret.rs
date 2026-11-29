@@ -75,13 +75,31 @@ impl Inventory {
         providers: Option<&crate::auth::Location>,
         codex: Option<&crate::auth::Location>,
     ) -> Self {
-        match (
-            crate::auth::providers::secret_values(providers),
-            crate::auth::codex::secret_values(codex),
-        ) {
-            (Ok(providers), Ok(codex)) => Self::new(providers.chain(codex)),
-            _ => Self::withheld(),
+        Self::read_values(providers, codex).unwrap_or_else(|_| Self::withheld())
+    }
+
+    /// Read credentials for a boundary that must report an unavailable inventory.
+    pub fn try_read(
+        providers: Option<&crate::auth::Location>,
+        codex: Option<&crate::auth::Location>,
+    ) -> Result<Self, String> {
+        // A refused location is harmless only when it holds no credential file.
+        if let Some(location) = providers {
+            location.refusal(crate::auth::providers::FILE)?;
         }
+        if let Some(location) = codex {
+            location.refusal(crate::auth::codex::CREDENTIALS)?;
+        }
+        Self::read_values(providers, codex)
+    }
+
+    fn read_values(
+        providers: Option<&crate::auth::Location>,
+        codex: Option<&crate::auth::Location>,
+    ) -> Result<Self, String> {
+        let providers = crate::auth::providers::secret_values(providers)?;
+        let codex = crate::auth::codex::secret_values(codex)?;
+        Ok(Self::new(providers.chain(codex)))
     }
 
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {

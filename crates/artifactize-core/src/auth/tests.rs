@@ -215,3 +215,12 @@ async fn provider_inspection_leaves_the_legacy_file_and_a_write_transfers_owners
             .is_empty()
     );
 }
+
+#[test]
+fn a_credential_location_error_is_not_an_empty_inventory() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let old = test_storage(&state);
+    fs::create_dir(old.directory.join("providers.json")).unwrap();
+    assert!(super::managed_secrets(Some(&state), None).is_err());
+}
