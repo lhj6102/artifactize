@@ -1,11 +1,12 @@
 use crate::support::{
-    Host, Project, artifact, checked_output, json_output, platform,
+    Host, Project, WATCHDOG, artifact, checked_output, json_output, platform,
     provider::{Provider, call, message},
 };
 use artifactize_core::{
     config, inspect,
     project::{VerifyOptions, selection::Selection},
     runs,
+    types::{FailureCode, RequestStatus},
 };
 use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::Command};
@@ -676,28 +677,64 @@ async fn acp_agent_is_rejected_in_declarations_profiles_and_run_admission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_admission_rejects_a_non_eval_backend_as_typed_input() {
+    const UNKNOWN: &str = "unregistered-contract-provider";
     let project = Project::new();
-    let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    register(&project, "offline", &provider);
-    // A syntactically valid backend name can reach the library without passing
-    // through the declaration or profile parser. Exercise the admission seam directly.
-    let check = |name: &str| {
-        runs::check_eval_backend(
-            &name.parse().unwrap(),
-            Some(&project.state),
-            Some(&project.repo),
-        )
-    };
-    let failure = check(NON_EVAL_BACKEND)
-        .expect_err("VE-BACKENDS-CLOSED: reject the non-eval backend at admission");
-    assert!(
-        failure.message.contains(NON_EVAL_BACKEND) && failure.message.contains("backend"),
-        "VE-BACKENDS-CLOSED: diagnose the rejected backend: {failure}"
+    // Unlike a reserved backend, a valid custom name can be declared portably.
+    // Whether it can execute is decided by the Run in its own state directory.
+    agent_project(&project, UNKNOWN, 1);
+    assert_eq!(
+        project.json("VE-BACKENDS-CLOSED", &["config", "check", "--json"])["ok"],
+        true,
+        "VE-BACKENDS-CLOSED: the custom name parses before admission checks its registration"
     );
-    check("offline").expect("VE-BACKENDS-CLOSED: admit the registered HTTP backend");
+    let context = project.context();
+    let submit = || async {
+        let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+            .await
+            .expect("VE-BACKENDS-CLOSED: submit the valid project as a Run")
+            .run;
+        runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+            .await
+            .expect("VE-BACKENDS-CLOSED: observe the Run's admission outcome")
+    };
+    let refused = submit().await;
+    assert_eq!(
+        refused.state,
+        runs::State::Error,
+        "VE-BACKENDS-CLOSED: an unregistered backend cannot execute the eval"
+    );
+    let audit = runs::view(&context, &refused.run).await.unwrap();
+    let [request] = audit.requests.as_slice() else {
+        panic!("VE-BACKENDS-CLOSED: admission produced one request for the selected eval");
+    };
+    assert_eq!(
+        request.status(),
+        RequestStatus::Error,
+        "VE-BACKENDS-CLOSED: the selected eval was refused"
+    );
+    assert_eq!(
+        request.error_code(),
+        Some(FailureCode::Authentication),
+        "VE-BACKENDS-CLOSED: the refusal carries the typed admission error"
+    );
     assert!(
-        provider.requests().is_empty(),
-        "VE-BACKENDS-CLOSED: an admission check doesn't invoke a backend"
+        request.error().is_some_and(|error| error.contains(UNKNOWN))
+            && request.started_at.is_none()
+            && request.execution_id.is_none(),
+        "VE-BACKENDS-CLOSED: diagnose the unknown backend before starting or recording any execution: {request:?}"
+    );
+
+    let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
+    register(&project, UNKNOWN, &provider);
+    assert_eq!(
+        submit().await.state,
+        runs::State::Green,
+        "VE-BACKENDS-CLOSED: the same declaration can execute once the backend is registered"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "VE-BACKENDS-CLOSED: the newly registered backend was actually invoked"
     );
 }
 

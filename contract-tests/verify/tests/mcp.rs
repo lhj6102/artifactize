@@ -250,33 +250,46 @@ async fn overlapping_same_key_submissions_share_a_run_and_task_cancel_stays_term
 }
 
 #[tokio::test]
-async fn disconnecting_the_first_task_host_leaves_its_fresh_run_active() {
-    let project = Project::new();
-    project.gate();
-    let submitting = Host::start(project.command(), true, None).await;
-    let (live, run) = task(&submitting, verify_args()).await;
-    project.ready().await;
-    assert_eq!(
-        task_details(&submitting, &live.task.task_id).await.status(),
-        TaskStatus::Working
-    );
-    submitting.close().await;
-    // No replay and no other host was connected when the original owner disconnected.
-    let reconnected = Host::start(project.command(), false, None).await;
-    let saved = reconnected
-        .read("MCP-RUN-OWNED", "run_show", json!({"run":run}))
-        .await;
-    assert_eq!(
-        saved["status"], "RUNNING",
-        "MCP-RUN-OWNED: disconnect does not cancel freshly submitted work"
-    );
-    project.release();
-    assert_eq!(
-        settled(&reconnected, &run).await["status"],
-        "GREEN",
-        "MCP-RUN-OWNED: reconnected host can follow the original Run to its actual outcome"
-    );
-    reconnected.close().await;
+async fn disconnecting_the_submitting_host_leaves_its_fresh_run_active() {
+    for tasks in [false, true] {
+        let project = Project::new();
+        project.gate();
+        let submitting = Host::start(project.command(), tasks, None).await;
+        let (task_id, run) = if tasks {
+            let (live, run) = task(&submitting, verify_args()).await;
+            (Some(live.task.task_id), run)
+        } else {
+            let result = submitting
+                .tool("MCP-RUN-OWNED", "verify", verify_args())
+                .await;
+            (None, result["run"].as_str().unwrap().to_owned())
+        };
+        project.ready().await;
+        if let Some(id) = task_id {
+            assert_eq!(
+                task_details(&submitting, &id).await.status(),
+                TaskStatus::Working,
+                "MCP-RUN-OWNED: the Task is live when the submitting host disconnects"
+            );
+        }
+        submitting.close().await;
+        // Let the Run finish with no host connected and without retrying the submission.
+        project.release();
+        let finished = project.json("MCP-RUN-OWNED", &["run", "show", &run, "--wait"]);
+        assert_eq!(
+            finished["status"], "GREEN",
+            "MCP-RUN-OWNED: the freshly submitted Run settles without an MCP connection (Tasks={tasks})"
+        );
+        let reconnected = Host::start(project.command(), false, None).await;
+        let saved = reconnected
+            .read("MCP-RUN-OWNED", "run_show", json!({"run":run}))
+            .await;
+        assert_eq!(
+            saved, finished,
+            "MCP-RUN-OWNED: a new host reads the original Run and its outcome (Tasks={tasks})"
+        );
+        reconnected.close().await;
+    }
 }
 
 #[tokio::test]
@@ -288,7 +301,11 @@ async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
     project.ready().await;
     let mut wire = Wire::start(project.command(), "not-a-fixture-secret", false).await;
     let held = wire.tool("run_show", json!({"run":run})).await;
-    assert_eq!(first_snapshot(&held)["requests"][0]["status"], "RUNNING");
+    assert_eq!(
+        single_page("MCP-VERIFY-TOOLS", &held)["requests"][0]["status"],
+        "RUNNING",
+        "MCP-VERIFY-TOOLS: the immediate read shows the still-gated request"
+    );
     let id = wire
         .begin(
             "tools/call",
@@ -303,13 +320,17 @@ async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
     )
     .await
     .expect("MCP-VERIFY-TOOLS: a one-second held read respects its bound");
-    assert_eq!(first_snapshot(&still_held)["status"], "RUNNING");
+    assert_eq!(
+        single_page("MCP-VERIFY-TOOLS", &still_held)["status"],
+        "RUNNING",
+        "MCP-VERIFY-TOOLS: expiry returns the still-gated Run"
+    );
     assert!(
         !wire.has_reply(id),
         "MCP-VERIFY-TOOLS: the longer read must not return a held snapshot immediately"
     );
     project.release();
-    let changed = first_snapshot(&wire.reply(id).await);
+    let changed = single_page("MCP-VERIFY-TOOLS", &wire.reply(id).await);
     assert_eq!(
         changed["id"], run,
         "MCP-VERIFY-TOOLS: the same request observes the original Run"
@@ -320,24 +341,28 @@ async fn one_bounded_run_show_waits_for_the_controlled_run_change() {
     );
     assert_eq!(
         settled(&host, run.as_str().unwrap()).await["status"],
-        "GREEN"
+        "GREEN",
+        "MCP-VERIFY-TOOLS: the released Run eventually settles"
     );
     wire.close().await;
     host.close().await;
 }
 
-fn first_snapshot(reply: &Value) -> Value {
+fn single_page(clause: &str, reply: &Value) -> Value {
+    assert!(
+        reply["error"].is_null() && reply["result"]["isError"] != true,
+        "{clause}: inspection succeeds: {reply}"
+    );
     assert_eq!(
         reply["result"]["structuredContent"]["next_cursor"],
         Value::Null,
-        "the small fixture Run audit fits one page: {reply}"
+        "{clause}: the small fixture inspection fits one page: {reply}"
     );
-    serde_json::from_str(
-        reply["result"]["structuredContent"]["entries"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    let text = reply["result"]["structuredContent"]["entries"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{clause}: inspection contains a text entry: {reply}"));
+    serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("{clause}: inspection contains valid JSON: {error}"))
 }
 
 #[tokio::test]
@@ -346,6 +371,7 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
     declare_outcomes(&project);
     let host = Host::start(project.command(), true, None).await;
     let ordinary = Host::start(project.command(), false, None).await;
+    let context = project.context();
     for (kind, id, status) in [
         ("artifact", "green", "GREEN"),
         ("artifact", "red", "RED"),
@@ -362,7 +388,24 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
         let audit = settled(&ordinary, &run).await;
         assert_eq!(
             audit["status"], status,
-            "MCP-TASK-OUTCOME / LIB-ONE-RESULT: independent Run inspection agrees with fixture"
+            "MCP-TASK-OUTCOME: independent Run inspection agrees with fixture"
+        );
+        let cli = project.json("CLI-JSON", &["run", "show", &run, "--json"]);
+        assert_eq!(
+            cli, audit,
+            "CLI-JSON / LIB-ONE-RESULT: both inspection surfaces return the same {status} Run"
+        );
+        let direct = artifactize_core::runs::view(&context, &run.parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(artifactize_core::query::run_output(
+                &direct,
+                time::OffsetDateTime::UNIX_EPOCH,
+            ))
+            .unwrap(),
+            audit,
+            "LIB-ONE-RESULT: the library returns the same {status} Run as CLI and MCP"
         );
         let detail = completed_task(&host, &task.task.task_id).await;
         let TaskPayload::Completed { result } = detail.payload else {
@@ -739,6 +782,42 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
         Some(5),
         "MCP-SIGNOFFS: Task's Run settled YELLOW"
     );
+    let audit = crate::support::json_output(&audit);
+    let original = &audit["requests"][0];
+    assert!(
+        original["evalId"] == format!("app/sign-{SECRET}"),
+        "MCP-SCRUBBED: the unfiltered Run contains the managed credential in its eval ID"
+    );
+    let request = &original["id"];
+    // Wire checks every full envelope, including text and structured mirrors. Verify
+    // each inspection still returns the requested record rather than an empty result.
+    let shown = wire.tool("run_show", json!({"run":run})).await;
+    let shown = single_page("MCP-SCRUBBED", &shown);
+    assert_eq!(
+        shown["id"], run,
+        "MCP-SCRUBBED: run_show still returns the requested Run"
+    );
+    assert_eq!(
+        shown["status"], "YELLOW",
+        "MCP-SCRUBBED / MCP-SIGNOFFS: run_show still reports the Run's outcome"
+    );
+    let listed = wire.tool("request_list", json!({"run":run})).await;
+    let detail = wire.tool("request_show", json!({"id":request})).await;
+    for view in [
+        &shown["requests"][0],
+        &single_page("MCP-SCRUBBED", &listed)[0],
+        &single_page("MCP-SCRUBBED", &detail),
+    ] {
+        assert!(
+            view["id"] == *request
+                && view["evalId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("app/sign-")),
+            "MCP-SCRUBBED: inspection preserves the request and the non-secret part of its eval ID"
+        );
+    }
+
+    // SEP-2663 carries the completed tool result inline in tasks/get.
     let done = until(async || {
         let detail = wire.request("tasks/get", json!({"taskId":task})).await;
         match detail["result"]["status"].as_str() {
@@ -756,6 +835,14 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
     assert_eq!(
         result["structuredContent"]["outcome"], "YELLOW",
         "MCP-TASK-OUTCOME: result retains the Run outcome"
+    );
+    let signoff = &result["structuredContent"]["waiting_signoffs"][0];
+    assert!(
+        signoff["request"] == *request
+            && signoff["eval"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("app/sign-")),
+        "MCP-SCRUBBED / MCP-SIGNOFFS: Task result preserves the waiting request and the non-secret part of its eval ID"
     );
     wire.close().await;
 }
@@ -963,7 +1050,9 @@ async fn released_logs_are_paged_and_project_bound_and_match_cli() {
 }
 
 #[tokio::test]
-async fn released_plugin_mutations_share_the_cli_project() {
+async fn released_plugin_mutations_share_the_cli_mcp_and_library_project() {
+    use artifactize_core::config::plugins;
+
     // MCP-VERIFY-TOOLS: "Every other tool stays as released" includes plugin mutations.
     let project = Project::new();
     let package = project.sibling("package");
@@ -981,7 +1070,7 @@ async fn released_plugin_mutations_share_the_cli_project() {
     )
     .unwrap();
     let host = Host::start(project.command(), false, None).await;
-    let added = host
+    let mut added = host
         .tool("MCP-VERIFY-TOOLS", "plugin_add", json!({"path":package}))
         .await;
     assert_eq!(
@@ -1003,6 +1092,11 @@ async fn released_plugin_mutations_share_the_cli_project() {
             .iter()
             .any(|plugin| plugin["namespace"] == "fixture"),
         "MCP-VERIFY-TOOLS: installed project plugin is discoverable"
+    );
+    assert_eq!(
+        serde_json::to_value(plugins::list(&project.repo).unwrap()).unwrap(),
+        first,
+        "LIB-ONE-RESULT: CLI, MCP and library list the same installed plugins"
     );
     let removed = host
         .tool(
@@ -1039,6 +1133,29 @@ async fn released_plugin_mutations_share_the_cli_project() {
         project.json("CLI-JSON", &["plugin", "remove", "fixture", "--json"]),
         json!("fixture"),
         "CLI-JSON: plugin remove prints the released namespace result"
+    );
+    let direct = plugins::add(&project.repo, &package)
+        .expect("LIB-ONE-RESULT: library can reinstall the same package after CLI removal");
+    // MCP adds a transport action to the same plugin information CLI and library expose.
+    added.as_object_mut().unwrap().remove("action");
+    assert_eq!(
+        serde_json::to_value(&direct).unwrap(),
+        installed,
+        "LIB-ONE-RESULT: library and CLI install the same plugin"
+    );
+    assert_eq!(
+        added, installed,
+        "LIB-ONE-RESULT: MCP reports the same installed plugin as CLI and library"
+    );
+    plugins::remove(&project.repo, &direct.name).unwrap();
+    let remaining = host.read("LIB-ONE-RESULT", "plugin_list", json!({})).await;
+    assert!(
+        !remaining
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|plugin| plugin["namespace"] == "fixture"),
+        "LIB-ONE-RESULT: library removal also takes effect on the other surfaces"
     );
     host.close().await;
 }
