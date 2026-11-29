@@ -635,7 +635,7 @@ pub async fn browse(app: tauri::State<'_, App>, navigate: Navigate) -> Result<Br
         && !matches!(run.origin, Some(RunOrigin::Cli))
     {
         let id = run.id.clone().into_inner();
-        if let Some(origin) = app.chat.run_origin(&id, &run.chat_branch).await {
+        if let Some(origin) = app.chat.run_origin(&id).await {
             run.origin = Some(origin);
         }
     }
