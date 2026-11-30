@@ -1,6 +1,6 @@
 # 데스크톱 앱 {#desktop-app}
 
-데스크톱 앱(`artifactize-desktop`)은 `artifactize` 및 MCP 서버와 같은 Verify·Review 상태를 사용합니다. Run의 진행 상황, 리뷰 상태, 워크트리 목록은 새로고침하지 않아도 갱신됩니다. 아래쪽 막대는 어느 화면에서나 같은 자리에 있습니다. 왼쪽 로고를 클릭하면 명령 팔레트가 열리고, 가운데 **Chat**, **Verify**, **Review**로 화면을 전환합니다. 오른쪽에서는 **Settings**를 엽니다. 화면을 전환해도 각 화면의 선택 항목, 스크롤 위치, 열어 둔 패널, 입력 내용은 그대로 남습니다. **Review**는 현재 필터와 상관없이 아직 담당자가 없는 Human 리뷰 수를 보여 줍니다.
+데스크톱 앱(`artifactize-desktop`)은 `artifactize` 및 MCP 서버와 같은 Verify·Review 상태를 사용합니다. Run의 진행 상황, 리뷰 상태, 워크트리 목록은 새로고침하지 않아도 갱신됩니다. 아래쪽 막대는 어느 화면에서나 같은 자리에 있습니다. 왼쪽 로고를 클릭하면 명령 팔레트가 열리고, 가운데 **Chat**, **Verify**, **Review**로 화면을 전환합니다. 오른쪽에서는 **Settings**를 엽니다. 화면을 전환해도 각 화면의 선택 항목, 스크롤 위치, 열어 둔 패널, 입력 내용은 그대로 남습니다. **Review** 옆 숫자는 현재 필터와 상관없이 대기 중인 Human 리뷰가 몇 건인지 보여 줍니다.
 
 ## 앱 열기 {#open-the-app}
 
@@ -97,15 +97,15 @@ Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artif
 
 ## Verify: Run, Detail {#current}
 
-- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 결과, 실패하거나 대기 중인 eval, Run을 시작한 곳(CLI 또는 MCP 클라이언트)을 확인할 수 있습니다. **Open in Chat**을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
+- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 Run 결과와 실패하거나 대기 중인 eval을 볼 수 있습니다. **Provenance**를 펼치면 Run을 시작한 곳이 CLI, MCP 클라이언트, Chat 세션 중 어디인지 알 수 있습니다. Chat에서 시작한 Run이라면 Verify 헤더의 **Chat · {session title}**을 눌러 해당 세션에서 Run이 언급된 곳으로 이동하세요. 이와 별도로 **Open in Chat**을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
 - **Artifact Graph와 Detail**: **Find**로 Artifact, eval, 즐겨찾기로 이동합니다. 배경을 드래그해 화면을 옮기고, 스크롤로 확대·축소합니다. **Fit View**로 그래프 전체를 화면에 맞춥니다. 일부가 화면 밖에 있으면 **Navigator**가 나타납니다. 노드를 클릭하면 오른쪽에 **Detail**이 열립니다. eval을 클릭하면 요약과 Agent 대화 기록 또는 Runtime 로그를 확인할 수 있습니다. Artifact 탭에는 eval, 인접 Artifact, Human 도구가 나옵니다. 리뷰를 맡지 않고도 현재 워크트리에서 그 도구를 실행할 수 있습니다.
 - **Human 리뷰 링크**: Run의 Artifact Detail에서 대기 중인 Human eval을 **Claim to review**로 맡거나 **Release claim**으로 담당을 해제합니다. **Open in Review**를 누르면 Review에서 해당 요청을 엽니다. 두 화면에서 같은 담당 상태와 초안을 사용합니다.
 
 ## Review: Human 리뷰 찾기와 완료하기 {#review}
 
-**Review**의 기본 필터는 `type:human waiting`입니다. 다른 요청을 찾으려면 입력란의 검색어를 고치세요. 모든 조건을 만족하는 요청만 표시됩니다. `type:human`, `type:agent`, `type:runtime`으로 평가 종류를 고릅니다. `waiting`은 사람의 답을 기다리는 Human 리뷰를 맡은 사람이 있든 없든 모두 가리키며, `is:unclaimed`, `is:claimed`, `is:mine`으로 맡은 상태에 따라 좁힐 수 있습니다. `repo:`나 `branch:`는 목록에 표시되는 프로젝트나 브랜치 이름에서만 찾습니다. 일반 검색어는 eval, 프로젝트, 브랜치에서 찾습니다. 맡은 리뷰도 제출할 때까지 대기 수와 `waiting` 목록에 남고, 맡은 사람의 이름이 함께 표시됩니다. 입력하는 동안 검색 조건에 쓸 키와 값이 제안됩니다. 리뷰는 프로젝트별로 묶어 최신순으로 표시합니다. 한 줄에 요청 하나가 나옵니다.
+대기 중인 Human 리뷰는 **Review**의 기본 필터인 `type:human waiting`으로 찾으세요. 다른 요청을 찾으려면 필터에 입력한 내용을 바꾸세요. 조건이 여러 개면 모두 맞는 요청만 나옵니다. `type:human`이나 `type:agent`로 eval 종류를 고를 수 있습니다. `repo:`나 `branch:`를 붙이면 프로젝트나 브랜치 이름에서만 찾습니다. 일반 검색어는 eval, 프로젝트, 브랜치에서 찾습니다. 입력하는 동안 필터에 쓸 키와 값이 제안됩니다. 리뷰 목록은 프로젝트별로 나뉘며, 각 프로젝트에서 최신 요청부터 한 줄씩 표시합니다.
 
-참조 링크로 열면 필터를 바꾸지 않고도 필터에 걸리지 않는 요청을 바로 볼 수 있습니다. 예를 들어 이미 맡은 리뷰도 **Open in Review**로 열 수 있습니다. Verify의 **Open in Review**로 열었을 때는 리뷰 헤더 맨 앞에 **Verify · {Run} › {Artifact}** 링크가 표시되어 해당 Run과 eval로 돌아갈 수 있습니다. 목록이나 실행 명령, 요청 ID로 연 리뷰에는 이 되돌아가기 링크가 없지만, 모든 리뷰 헤더의 **Open in Verify**로 해당 Run과 eval로 이동할 수 있습니다. 다른 요청과 승인 결과를 공유하는 리뷰도 담당을 맡거나 다시 불러온 뒤에 처음 연 요청의 ID와 Verify 링크를 유지합니다.
+요청 링크를 누르면 목록에 없는 요청도 필터를 바꾸지 않고 바로 열 수 있습니다. 예를 들어 `repo:`로 프로젝트를 좁힌 상태에서도 **Open in Review**를 누르면 다른 프로젝트의 리뷰를 열 수 있습니다. Verify의 **Open in Review**로 열었을 때는 리뷰 헤더 맨 앞에 **Verify · {Run} › {Artifact}** 링크가 표시되어 해당 Run과 eval로 돌아갈 수 있습니다. 목록이나 실행 명령, 요청 ID로 연 리뷰에는 이 되돌아가기 링크가 없지만, 모든 리뷰 헤더의 **Open in Verify**로 해당 Run과 eval로 이동할 수 있습니다. 다른 요청과 승인 결과를 공유하는 리뷰도 담당을 맡거나 다시 불러온 뒤에 처음 연 요청의 ID와 Verify 링크를 유지합니다.
 
 1. **Claim to review**를 클릭해 요청을 맡습니다. 지시를 읽고 바로 아래의 **Tools**로 Artifact를 살펴봅니다. 도구를 실행할 때마다 요청 아래에 실행 기록이 한 줄씩 추가됩니다. 각 줄을 클릭하면 그 실행의 출력을 펼치거나 접을 수 있습니다. 뷰어 도구는 [Artifact Viewer](viewer-plugins.md) 창을 엽니다. 뷰어에서 **Point**를 쓰면 리뷰의 **Points**에 위치가 추가됩니다.
 2. Artifact에서 고쳐야 할 것을 하나씩 issue로 적습니다. 아래쪽 issue 입력 박스에 적고 Enter를 누르거나(Shift+Enter는 줄바꿈) **Add issue**를 클릭하면 추가됩니다. 포인트의 **Insert**를 누르면 issue 입력란의 현재 커서 위치에 그 텍스트가 들어갑니다. 추가한 issue는 입력 박스 위에 쌓이며, 수정하거나 지울 수 있습니다. 입력 박스 아래의 결정 막대에서 **GREEN** 또는 **RED**를 고르세요. **GREEN**은 Artifact를 지금 그대로 승인한다는 뜻이라 issue를 적을 수 없고, **RED**는 issue가 하나 이상 있어야 합니다. 준비되면 **Submit**을 클릭하세요. 입력란에 적어 두고 아직 추가하지 않은 issue가 남아 있으면 먼저 추가해야 제출할 수 있습니다. 제출할 수 없을 때는 Submit 옆에 이유가 나옵니다. 제출이 거절되면 초안을 고친 뒤 다시 시도하세요. 제출하지 않고 담당을 해제하려면 **Release claim**을 누릅니다.
