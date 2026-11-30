@@ -76,6 +76,52 @@ function dismissible(box, isOpen, close) {
   dismissible(box, open, close);
 })();
 
+// Below 768 px the header shows a menu button instead of its links and download button;
+// it opens the links full screen. Escape, the close button or a wider window closes it.
+(function () {
+  var toggle = document.querySelector('.menu-toggle');
+  var panel = document.getElementById('mnav');
+  if (!toggle || !panel) return;
+  var root = document.documentElement;
+  var close = panel.querySelector('.mnav-close');
+
+  function set(open, focus) {
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    root.classList.toggle('mnav-open', open);
+    if (focus) (open ? close : toggle).focus();
+  }
+
+  toggle.hidden = false;
+  document.querySelector('.top').classList.add('has-menu');
+  toggle.addEventListener('click', function () { set(true, true); });
+  close.addEventListener('click', function () { set(false, true); });
+  panel.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      set(false, true);
+      event.preventDefault();
+    } else if (event.key === 'Tab') {
+      // Keep focus inside the open menu.
+      var items = panel.querySelectorAll('a, button');
+      var first = items[0];
+      var last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        last.focus();
+        event.preventDefault();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        first.focus();
+        event.preventDefault();
+      }
+    }
+  });
+  if (window.matchMedia) {
+    var wide = window.matchMedia('(min-width: 768px)');
+    var onChange = function (event) { if (event.matches && !panel.hidden) set(false, false); };
+    if (wide.addEventListener) wide.addEventListener('change', onChange);
+    else if (wide.addListener) wide.addListener(onChange);
+  }
+})();
+
 // The header link to the section the page belongs to (Blog) is marked current.
 (function () {
   var path = location.pathname.replace(/^\/ko\//, '/');

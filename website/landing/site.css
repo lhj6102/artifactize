@@ -345,13 +345,102 @@ pre {
   font-weight: 600;
 }
 
-@media (max-width: 600px) {
-  .top-nav {
-    gap: 0;
+/* Below 768 px (as on aside.com) the header keeps the mark and a menu button; the links
+   open in a full-screen menu. The menu needs JS: without it the links stay in the header. */
+.menu-toggle,
+.mnav-close {
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-right: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.menu-toggle svg,
+.mnav-close svg {
+  width: 24px;
+  height: 24px;
+}
+
+.menu-toggle:hover,
+.mnav-close:hover {
+  background: var(--panel);
+}
+
+.mnav {
+  position: fixed;
+  z-index: 70;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.mnav[hidden] {
+  display: none;
+}
+
+.mnav-top {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--header);
+  border-bottom: 1px solid transparent;
+}
+
+.mnav-close {
+  display: grid;
+}
+
+.mnav-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding-top: 32px;
+  padding-bottom: 32px;
+  overflow-y: auto;
+}
+
+.mnav-list a {
+  padding: 4px 0;
+  color: var(--text);
+  font: 500 30px/1.25 var(--display);
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+:root:lang(ko) .mnav-list a {
+  font-family: var(--sans);
+}
+
+.mnav-list a:hover,
+.mnav-list a[aria-current] {
+  color: var(--green);
+}
+
+:root.mnav-open {
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .top.has-menu .top-row {
+    display: flex;
+    justify-content: space-between;
   }
 
-  .top-nav a {
-    padding-inline: 9px;
+  .top.has-menu .top-nav,
+  .top.has-menu .get {
+    display: none;
+  }
+
+  .menu-toggle:not([hidden]) {
+    display: grid;
   }
 
   .get-menu {
@@ -359,42 +448,13 @@ pre {
   }
 }
 
-/* The narrowest phones: tighter spacing so the mark, the three links and the download
-   button still fit on one row. */
-@media (max-width: 400px) {
-  .top-row {
-    gap: 4px;
-  }
-
-  .brand-icon .mark {
-    height: 25px;
-  }
-
-  .top-nav a {
-    padding-inline: 6px;
-    font-size: 14px;
-  }
-
-  .get-main {
-    gap: 5px;
-    padding-inline: 10px 8px;
-    font-size: 14px;
-  }
-
-  .get-more:not([hidden]) {
-    padding-inline: 5px 7px;
+@media (min-width: 768px) {
+  .menu-toggle,
+  .mnav {
+    display: none !important;
   }
 }
 
-@media (max-width: 340px) {
-  :root {
-    --gutter: 10px;
-  }
-
-  .top-nav a {
-    padding-inline: 4px;
-  }
-}
 
 /* Settings: the language and theme, in a round button at the bottom right. */
 .prefs {

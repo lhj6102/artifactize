@@ -88,9 +88,10 @@ stay English; the board, the privacy page and `404.html` are English only.
 
 Every page includes the same header, footer and settings button from `landing/_partials/`,
 each named on a line of its own: `<!--#include header.html -->`. The header has the mark on the
-left, Blog and Docs in the middle and a download button on the right that offers the
-visitor's OS, with every platform behind its arrow (without JS, or on a phone, it leads to the
-install section). The settings button at the bottom right switches language and the dark or
+left, Blog, Docs and GitHub in the middle and a Download button on the right that downloads the
+visitor's OS build, with every platform behind its arrow (without JS, or on a phone, it leads to
+the install section). Below 768 px the header keeps the mark and a menu button, which opens the
+links full screen. The settings button at the bottom right switches language and the dark or
 light theme. In a partial, `{{page-en}}` and `{{page-ko}}` become the page's English and Korean
 addresses; an English-only page offers the Korean home page. `_partials/` is not served.
 
