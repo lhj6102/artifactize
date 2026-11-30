@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 // room for both representations, escaped quotes and protocol framing under 64 KiB.
 const PAGE_BYTES: usize = 8 * 1024;
 /// Each page carries one contiguous text chunk so the client can append it at its offset.
-const PAGE_ENTRIES: usize = 1;
+pub(super) const PAGE_ENTRIES: usize = 1;
 /// Stateless cursors encode exactly the revision, byte offset and observation clock.
 const CURSOR_FIELDS: usize = 3;
 

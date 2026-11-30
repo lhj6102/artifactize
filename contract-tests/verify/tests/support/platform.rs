@@ -79,3 +79,23 @@ pub(crate) fn program_alias(
     std::fs::copy(exe, &alias).unwrap();
     alias
 }
+
+/// A folder link at `link` that resolves to `target`: a symbolic link, or on Windows a
+/// junction, which needs no privilege.
+pub(crate) fn folder_link(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "create the fixture junction");
+    }
+}

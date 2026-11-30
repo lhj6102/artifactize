@@ -130,7 +130,14 @@ fn removed_defer_human(_: &str) -> Result<Removed, String> {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve bounded verification and inspection tools over MCP stdio.
-    Mcp,
+    Mcp {
+        /// Register only the read-only tools: no verify, cancel, status or plugin changes.
+        #[arg(long)]
+        read_only: bool,
+        /// Accept a `project` argument only inside the `--repo` folder.
+        #[arg(long)]
+        confine: bool,
+    },
     #[command(name = "__verify", hide = true)]
     VerifyWorker { run_id: RunId },
     #[command(name = "__execute", hide = true)]

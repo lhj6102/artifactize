@@ -52,9 +52,17 @@ pub(super) async fn execute(cli: Parsed) -> Result<u8, String> {
 async fn execute_general(command: Option<Command>, context: Context) -> Result<u8, String> {
     let executor = matches!(command, Some(Command::VerifyExecution { .. }));
     match command {
-        Some(Command::Mcp) => {
+        Some(Command::Mcp { read_only, confine }) => {
+            if confine && context.repo.is_none() {
+                return Err("--confine needs --repo, the folder calls must stay inside.".into());
+            }
             let executable =
                 artifactize_core::platform::current_executable().map_err(|e| e.to_string())?;
+            let projects = if confine {
+                artifactize_mcp::Projects::Inside
+            } else {
+                artifactize_mcp::Projects::Any
+            };
             // Without --repo each call's `project`, the client's roots or the working
             // directory name the project, as a plugin's server starts in the plugin's folder.
             let repo = context
@@ -65,12 +73,18 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
                         context.state_dir.as_deref(),
                         &executable,
                     )
+                    .map(|context| artifactize_mcp::Repo { context, projects })
                 })
                 .transpose()?;
             let launch = artifactize_mcp::Launch {
                 repo,
                 state: context.state_dir,
                 executable,
+                tools: if read_only {
+                    artifactize_mcp::Tools::ReadOnly
+                } else {
+                    artifactize_mcp::Tools::All
+                },
             };
             artifactize_mcp::serve(launch)
                 .await

@@ -328,8 +328,8 @@ mod console;
 pub use console::pause_after_help;
 
 mod interaction;
-pub use interaction::paths_equal;
-pub(crate) use interaction::{is_within, private_anonymous_file};
+pub(crate) use interaction::private_anonymous_file;
+pub use interaction::{is_within, paths_equal};
 
 /// Whether an entry exists without following links (including dangling links).
 pub(crate) fn entry_exists(path: &std::path::Path) -> std::io::Result<bool> {

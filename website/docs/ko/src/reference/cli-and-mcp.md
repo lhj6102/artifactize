@@ -4,7 +4,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 
 대부분의 `artifactize` 하위 명령에서는 하위 명령 이름 앞이나 뒤에 `--repo PATH`, `--state-dir PATH`, `--json` 옵션을 붙일 수 있습니다.
 - `monitor`는 기본적으로 데스크톱 앱을 엽니다. `monitor --json`은 앱을 여는 대신 현재 목록을 출력합니다. `review`는 앱을 여는 명령으로, `--json`을 받지 않습니다.
-- `mcp`는 `--repo`와 `--state-dir`를 사용하며, 항상 표준 출력(`stdout`)으로 JSON-RPC 메시지를 보내고 진단 로그는 표준 오류(`stderr`)에 출력합니다.
+- `mcp`는 `--repo`와 `--state-dir`를 사용하고 [`--read-only`와 `--confine`](#limit-what-an-agent-can-do)을 받으며, 항상 표준 출력(`stdout`)으로 JSON-RPC 메시지를 보내고 진단 로그는 표준 오류(`stderr`)에 출력합니다.
 - 내장 도구(`artifactize tools <read|list|glob|grep|section|help|open>` 및 단독 `artifactize-tools`)는 현재 작업 디렉터리에서 동작하고, 결과는 도구별 텍스트 또는 JSON 형식으로 출력하며 `--repo`, `--state-dir`, `--json`을 쓰지 않습니다.
 
 `SELECTOR` 자리에는 위치 인자 `ARTIFACT` 또는 `ARTIFACT/EVAL`, `--eval ID`, `--evals CSV`, `--artifacts CSV`, `--evals-file PATH`, `--artifacts-file PATH`, `--all` 중 하나를 지정합니다. `--evals-file`에는 전체 eval ID를, `--artifacts-file`에는 Artifact 이름을 적습니다. 입력 파일에는 항목을 JSON 문자열 배열로 넣거나 일반 텍스트로 한 줄에 하나씩 적으세요.
@@ -96,6 +96,19 @@ claude mcp add --transport stdio --scope project artifactize -- artifactize mcp 
 codex mcp add artifactize -- artifactize mcp                                      # Codex CLI
 ```
 
+### 에이전트가 할 수 있는 일 제한하기 {#limit-what-an-agent-can-do}
+
+두 옵션으로 서버의 범위를 좁힐 수 있습니다. 둘 다 지정하지 않으면 꺼져 있습니다.
+
+- `--read-only`는 읽기 전용으로 표시된 조회 도구만 등록합니다. `verify`, `run_cancel`, `status`, `plugin_add`, `plugin_remove`는 목록에 나오지 않고 호출도 거부되므로, Run이 시작되지 않고 프로젝트가 선언한 명령도 실행되지 않습니다.
+- `--confine`은 `project` 인자가 링크를 따라간 뒤 `--repo` 폴더이거나 그 안의 폴더일 때만 받아들이고, 그 밖의 폴더는 허용된 폴더를 알려 주는 메시지와 함께 거부합니다. `--repo`가 있어야 합니다.
+
+예를 들어 에이전트가 이 프로젝트의 Run을 읽기만 하게 하는 서버는 다음과 같이 등록합니다.
+
+```sh
+claude mcp add --transport stdio --scope project artifactize -- artifactize mcp --repo "$PWD" --read-only --confine
+```
+
 ### 검증 및 조회 도구 {#verification-and-inspection-tools}
 
 Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 `run_cancel`을 사용합니다. 그 밖의 도구는 프로젝트나 리뷰 상태를 조회하거나 프로젝트의 플러그인을 관리합니다. 모든 도구에서 `project`를 지정할 수 있습니다. `run_show`를 포함한 조회 도구에서는 결과를 페이지별로 받을 때 `cursor`도 지정할 수 있습니다.
@@ -130,7 +143,9 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 
 MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 Task의 `waiting_signoffs`에서는 대기 중인 승인 요청 일부를 확인할 수 있습니다. 전체 요청을 확인하거나 Task 없이 조회하려면 `run_show`나 `request_list`에서 `DEFERRED` 또는 `WAITING_HUMAN` 요청을 찾으세요.
 
-서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
+`verify` 결과에는 Run이 `artifactize:run/RUN_ID` 링크로 담깁니다. 같은 프로젝트의 어떤 호스트든 이 링크를 `resources/read`로 읽을 수 있으며, 기다리지 않고 바로 `run_show`와 같은 JSON을 돌려받습니다. 한 번의 응답에 담기지 않을 만큼 큰 Run은 `run_show`로 페이지를 나눠 읽으세요. 없는 Run이나 다른 URI는 invalid-params 오류가 됩니다.
+
+모든 도구는 `title`과 구조화된 결과의 `outputSchema`를 선언합니다. `isError`인 결과에는 그 대신 `{"code":...,"message":...}`가 담깁니다. 서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
 백엔드 로그인이나 로그아웃, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
 

@@ -1,8 +1,10 @@
 use crate::support::wire::Wire;
-use crate::support::{Host, Project, WATCHDOG, artifact, declare_outcomes, runtime, until};
+use crate::support::{
+    Host, Project, WATCHDOG, artifact, checked_output, declare_outcomes, platform, runtime, until,
+};
 use rmcp::model::{
-    CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, TASKS_EXTENSION_ID,
-    TaskPayload, TaskStatus,
+    CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams, ReadResourceRequestParams,
+    ReadResourceResponse, ResourceContents, TASKS_EXTENSION_ID, TaskPayload, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::{fs, process::Stdio, time::Duration};
@@ -441,6 +443,7 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
             );
         };
         let outcome = &result["structuredContent"];
+        host.conforms("verify", outcome);
         assert_eq!(
             outcome["run"], run,
             "MCP-TASK-OUTCOME: final result carries seed Run reference"
@@ -1340,4 +1343,330 @@ async fn a_live_human_review_never_becomes_mcp_input_required() {
         );
         host.close().await;
     }
+}
+
+/// One `resources/read` round-trip: the single contents entry, or the JSON-RPC error.
+async fn read_resource(host: &Host, uri: &str) -> Result<ResourceContents, rmcp::ErrorData> {
+    let response = tokio::time::timeout(
+        WATCHDOG,
+        host.peer
+            .read_resource_once(ReadResourceRequestParams::new(uri)),
+    )
+    .await
+    .unwrap();
+    match response {
+        Ok(ReadResourceResponse::Complete(mut result)) => {
+            assert_eq!(result.contents.len(), 1, "MCP-RUN-RESOURCE: one document");
+            Ok(result.contents.remove(0))
+        }
+        Ok(other) => panic!("MCP-SIGNOFFS: a resource read never asks for input: {other:?}"),
+        Err(rmcp::ServiceError::McpError(error)) => Err(error),
+        Err(other) => panic!("MCP-STANDARD: resources/read round-trip: {other:?}"),
+    }
+}
+
+/// The JSON text a Run link reads as.
+async fn run_resource(host: &Host, uri: &str) -> Value {
+    let ResourceContents::TextResourceContents {
+        uri: named,
+        mime_type,
+        text,
+        ..
+    } = read_resource(host, uri)
+        .await
+        .expect("MCP-RUN-RESOURCE: a Run link reads")
+    else {
+        panic!("MCP-RUN-RESOURCE: the Run reads as text");
+    };
+    assert_eq!(named, uri, "MCP-RUN-RESOURCE: the contents name the link");
+    assert_eq!(mime_type.as_deref(), Some("application/json"));
+    serde_json::from_str(&text).expect("MCP-RUN-RESOURCE: the Run reads as JSON")
+}
+
+#[tokio::test]
+async fn a_run_link_verify_returns_reads_as_the_run_on_both_protocol_eras() {
+    let project = Project::new();
+    declare_outcomes(&project);
+    // Declaring roots makes the fixture host negotiate the initialize-era protocol;
+    // `--repo` still names the project, so both hosts serve the same one.
+    let modern = Host::start(project.command(), false, None).await;
+    let legacy = Host::start(project.command(), false, Some(&[&project.repo])).await;
+    for host in [&modern, &legacy] {
+        assert!(
+            host.peer
+                .peer_info()
+                .expect("MCP-STANDARD: peer advertises capabilities")
+                .capabilities
+                .resources
+                .is_some(),
+            "MCP-RUN-RESOURCE: the server declares resources"
+        );
+        let result = host
+            .result(
+                "verify",
+                json!({"scope":{"kind":"artifact","artifactId":"green"}}),
+            )
+            .await;
+        let run = result.structured_content.as_ref().unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let link = result
+            .content
+            .iter()
+            .find_map(|block| block.as_resource_link())
+            .expect("MCP-RUN-RESOURCE: a verify result carries a Run link");
+        assert_eq!(link.uri, format!("artifactize:run/{run}"));
+        let audit = settled(host, &run).await;
+        assert_eq!(
+            run_resource(host, &link.uri).await,
+            audit,
+            "MCP-RUN-RESOURCE: the link reads the same JSON as run_show"
+        );
+    }
+    let run = modern
+        .tool(
+            "MCP-VERIFY-TOOLS",
+            "verify",
+            json!({"scope":{"kind":"artifact","artifactId":"red"}}),
+        )
+        .await["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    modern.close().await;
+    let other = Host::start(project.command(), false, None).await;
+    let audit = settled(&other, &run).await;
+    assert_eq!(
+        run_resource(&other, &format!("artifactize:run/{run}")).await,
+        audit,
+        "MCP-RUN-RESOURCE: another host of the project reads the link"
+    );
+    for uri in [
+        "artifactize:run/run-never-saved",
+        "artifactize:request/request-never-saved",
+        "file:///content.txt",
+    ] {
+        let error = read_resource(&other, uri)
+            .await
+            .expect_err("MCP-RUN-RESOURCE: only a saved Run link reads");
+        assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "MCP-RUN-RESOURCE: {uri} is an invalid-params error"
+        );
+    }
+    other.close().await;
+    legacy.close().await;
+}
+
+#[tokio::test]
+async fn every_tool_declares_a_title_and_the_schema_of_its_results() {
+    let project = Project::new();
+    // Enough Artifacts that the graph spans more than one inspection page.
+    project.declare(
+        &(0..80)
+            .map(|index| artifact(&format!("part{index}"), &runtime("check", "pass")))
+            .collect::<String>(),
+    );
+    let host = Host::start(project.command(), false, None).await;
+    for tool in host.peer.list_all_tools().await.unwrap() {
+        assert!(
+            tool.title.as_deref().is_some_and(|title| !title.is_empty()),
+            "MCP-OUTPUT-SCHEMA: {} declares a title",
+            tool.name
+        );
+        assert!(
+            tool.output_schema.is_some(),
+            "MCP-OUTPUT-SCHEMA: {} declares an outputSchema",
+            tool.name
+        );
+    }
+    // Host::tool checks every successful structured result against its tool's schema.
+    let run = host
+        .tool(
+            "MCP-OUTPUT-SCHEMA",
+            "verify",
+            json!({"scope":{"kind":"artifact","artifactId":"part0"}}),
+        )
+        .await["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled(&host, &run).await;
+    host.read("MCP-OUTPUT-SCHEMA", "run_list", json!({})).await;
+    host.tool("MCP-OUTPUT-SCHEMA", "run_cancel", json!({"run":run}))
+        .await;
+    let first = host
+        .tool("MCP-OUTPUT-SCHEMA", "config_graph", json!({}))
+        .await;
+    assert!(
+        first["next_cursor"].is_string(),
+        "MCP-OUTPUT-SCHEMA: the fixture graph is a paged result: {first}"
+    );
+    host.read("MCP-OUTPUT-SCHEMA", "config_graph", json!({}))
+        .await;
+    let failed = host
+        .result("run_show", json!({"run":"run-never-saved"}))
+        .await;
+    assert_eq!(failed.is_error, Some(true));
+    let error = failed.structured_content.unwrap();
+    assert!(
+        error["code"].is_string() && error["message"].is_string(),
+        "MCP-OUTPUT-SCHEMA: a result marked isError carries {{code, message}}: {error}"
+    );
+    host.close().await;
+}
+
+#[tokio::test]
+async fn a_read_only_server_serves_only_tools_that_start_nothing_in_the_project() {
+    let project = Project::new();
+    project.gate();
+    let package = project.sibling("package");
+    fs::write(
+        package.join("plugin.toml"),
+        "namespace = \"fixture\"\ntitle = \"Contract plugin\"\n",
+    )
+    .unwrap();
+    let plugins = project.json("CLI-JSON", &["plugin", "list", "--json"]);
+    let host = Host::with_options(project.command(), &["--read-only"]).await;
+    let listed = host.peer.list_all_tools().await.unwrap();
+    let mut names: Vec<_> = listed.iter().map(|tool| tool.name.to_string()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "cache_show",
+            "config_check",
+            "config_expand",
+            "config_graph",
+            "config_symbols",
+            "doctor",
+            "models",
+            "plugin_list",
+            "remote_status",
+            "request_list",
+            "request_logs",
+            "request_show",
+            "run_list",
+            "run_show",
+            "session_show",
+            "tools_check",
+        ],
+        "MCP-READ-ONLY: verify, run_cancel, status and the plugin changes are not listed"
+    );
+    assert!(
+        listed.iter().all(|tool| tool
+            .annotations
+            .as_ref()
+            .and_then(|hints| hints.read_only_hint)
+            == Some(true)),
+        "MCP-READ-ONLY: every listed tool is marked read-only"
+    );
+    for (name, args) in [
+        ("verify", json!({"scope":{"kind":"all"}})),
+        ("run_cancel", json!({"run":"run-never-saved"})),
+        ("status", json!({})),
+        ("plugin_add", json!({"path":package})),
+        ("plugin_remove", json!({"namespace":"fixture"})),
+    ] {
+        let result = host.result(name, args).await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "MCP-READ-ONLY: {name} is not accepted"
+        );
+    }
+    for (name, args) in [
+        ("config_graph", json!({})),
+        ("request_logs", json!({"id":"request-never-saved"})),
+        ("config_check", json!({})),
+        ("config_expand", json!({})),
+        ("config_symbols", json!({})),
+        ("run_list", json!({})),
+        ("run_show", json!({"run":"run-never-saved"})),
+        ("request_list", json!({})),
+        ("request_show", json!({"id":"request-never-saved"})),
+        ("session_show", json!({"reference":"request-never-saved"})),
+        ("tools_check", json!({})),
+        ("doctor", json!({})),
+        ("models", json!({"provider":"not-configured"})),
+        ("remote_status", json!({})),
+        ("cache_show", json!({"key":"never-saved"})),
+        ("plugin_list", json!({})),
+    ] {
+        host.result(name, args).await;
+    }
+    assert_eq!(
+        host.read("MCP-READ-ONLY", "run_list", json!({})).await,
+        json!([]),
+        "MCP-READ-ONLY: no call submitted a Run"
+    );
+    assert!(
+        !project.repo.join("ready").exists(),
+        "MCP-READ-ONLY: no call ran the command the project declares"
+    );
+    assert_eq!(
+        project.json("CLI-JSON", &["plugin", "list", "--json"]),
+        plugins,
+        "MCP-READ-ONLY: no call added or removed a plugin"
+    );
+    host.close().await;
+}
+
+#[tokio::test]
+async fn a_confined_server_serves_only_projects_inside_its_repo() {
+    let project = Project::new();
+    project.declare(&artifact("app", &runtime("check", "pass")));
+    let outside = project.sibling("outside");
+    Project::declare_in(&outside, &artifact("app", &runtime("check", "pass")));
+    let escape = project.repo.join("escape");
+    platform::folder_link(&outside, &escape);
+    let alias = project.repo.parent().unwrap().join("alias");
+    platform::folder_link(&project.repo, &alias);
+    let host = Host::with_options(project.command(), &["--confine"]).await;
+    let repo = artifactize_core::platform::path_text(&project.repo);
+    for refused in [&outside, &escape] {
+        let result = host
+            .result("config_check", json!({"project":refused}))
+            .await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "MCP-CONFINE: {refused:?} is outside the --repo folder once links resolve"
+        );
+        let message = result.structured_content.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.contains(&repo),
+            "MCP-CONFINE: the refusal names the allowed folder {repo}: {message}"
+        );
+    }
+    for accepted in [&project.repo, &alias] {
+        host.read("MCP-CONFINE", "config_check", json!({"project":accepted}))
+            .await;
+    }
+    host.close().await;
+    let unconfined = Host::start(project.command(), false, None).await;
+    unconfined
+        .read("MCP-CONFINE", "config_check", json!({"project":outside}))
+        .await;
+    unconfined.close().await;
+    let output = checked_output(
+        project
+            .command_in(&project.repo, None)
+            .args(["mcp", "--confine"])
+            .stdin(Stdio::null()),
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "MCP-CONFINE: --confine without --repo is refused at start"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--repo"),
+        "MCP-CONFINE: the refusal says --confine needs --repo: {output:?}"
+    );
 }

@@ -1,17 +1,24 @@
 //! The complete public tool surface; deliberately no credential or Human actions.
 use super::{
     input::{MAX_WAIT_SECONDS, MIN_SCOPE_IDS, RUN_LIST_LIMIT, SCOPE_IDS},
+    page::PAGE_ENTRIES,
     tool::{PluginTool, ReadTool, ToolId, VerifyTool},
 };
-use crate::{inspect::DEFAULT_LOG_TAIL_LINES, types::MAX_RUN_COMMENT_CHARS};
+use crate::{
+    inspect::DEFAULT_LOG_TAIL_LINES, runs::RESULT_PAGE_SIZE, types::MAX_RUN_COMMENT_CHARS,
+};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
 /// One tool's protocol-neutral wire contract, used for MCP discovery.
 pub struct Tool {
     pub name: &'static str,
+    /// The name a host shows a person.
+    pub title: &'static str,
     pub description: Cow<'static, str>,
     pub schema: Map<String, Value>,
+    /// The schema of a successful structured result; a failure carries `{code, message}`.
+    pub output_schema: Map<String, Value>,
     pub hints: Hints,
 }
 
@@ -52,48 +59,56 @@ pub fn tools() -> Vec<Tool> {
     vec![
         tool(
             ReadTool::Plugins,
+            "List plugins",
             "List the built-in and installed plugins by namespace.",
             Map::new(),
             &[],
         ),
         tool(
             PluginTool::Add,
+            "Add a plugin",
             "Install a plugin folder from an absolute path. Only run for a package the user trusts.",
             object!({"path":string}),
             &["path"],
         ),
         tool(
             PluginTool::Remove,
+            "Remove a plugin",
             "Remove an installed plugin by its namespace.",
             object!({"namespace":string}),
             &["namespace"],
         ),
         tool(
             VerifyTool::Start,
+            "Verify",
             "Submit a durable Run and return its reference; acceptance is not approval. A request key retries the same attempt in this project; different arguments for the same key are refused. A comment, a short note on what you are working on, is shown to people with the Run and changes nothing it does. Speculation defaults off; concurrency is unlimited unless jobs is explicitly given; backend limits still apply. Sign-offs the Run selected never hold up other evals (one outside the scope does, and the Run ends incomplete until the scope includes it): the Run stays waiting_human while one is claimed or its idle grace runs, then ends yellow when only sign-offs remain, which is not full approval.",
             object!({"scope":scope,"jobs":{"type":"integer","minimum":1,"maximum":u32::MAX},"request_key":{"type":"string","pattern":format!("^[A-Za-z0-9._:-]{{1,{REQUEST_KEY_CHARS}}}$")},"comment":{"type":"string","minLength":1,"maxLength":MAX_RUN_COMMENT_CHARS},"speculate":{"type":"boolean","default":false}}),
             &["scope"],
         ),
         tool(
             VerifyTool::Cancel,
+            "Cancel a Run",
             "Explicitly request cancellation; committed evidence remains. Observe settlement for cleanup.",
             object!({"run":string}),
             &["run"],
         ),
         tool(
             ReadTool::Status,
+            "Predict a verify",
             "Predict execute/reuse/wait using the CLI's status operation. May run trusted fingerprint commands.",
             object!({"scope":scope}),
             &[],
         ),
         tool(
             ReadTool::Graph,
+            "Show the Artifact graph",
             "Discover static Artifacts, eval criteria, input/consumer relations and cycles without running commands. Scope selects required inputs; impact includes downstream consumers and their inputs, conservatively, not exact cache invalidation.",
             object!({"scope":scope,"impact":{"type":"boolean","default":false}}),
             &[],
         ),
         tool(
             ReadTool::Logs,
+            "Read request logs",
             format!(
                 "Inspect runtime stdout/stderr without the full request. Defaults to last {DEFAULT_LOG_TAIL_LINES} lines per stream; explicit evidence distinguishes full local capture, partial, saved audit and missing. Search is literal. Tail/range exclusive. next_start continues forward queries."
             ),
@@ -102,78 +117,91 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             ReadTool::Config,
+            "Check declarations",
             "Validate declarations, without hashing or executing project tools.",
             Map::new(),
             &[],
         ),
         tool(
             ReadTool::Expand,
+            "Expand declarations",
             "Each Artifact's binding as written (file, line, macro) and the declaration it expands to, as .artf code with macros and toolsets filled in. One Artifact, or all.",
             object!({"artifact":string}),
             &[],
         ),
         tool(
             ReadTool::Symbols,
+            "List symbols",
             "Every global binding of the project and its plugins: Artifacts, tools, profiles and evals, macros with their parameters and defaults, and where each is declared.",
             Map::new(),
             &[],
         ),
         tool(
             ReadTool::Runs,
+            "List Runs",
             "List this repository's saved Runs, newest first. Offset selects older records.",
             object!({"limit":{"type":"integer","minimum":0,"maximum":RUN_LIST_LIMIT,"default":RUN_LIST_LIMIT},"offset":{"type":"integer","minimum":0}}),
             &[],
         ),
         tool(
             ReadTool::Run,
+            "Show a Run",
             "Read saved Run audit, same JSON as CLI run show. With seconds greater than 0, wait up to that bound for a change or settlement before reading. Cancelling the read never cancels the Run.",
             object!({"run":string,"seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0}}),
             &["run"],
         ),
         tool(
             ReadTool::Requests,
+            "List requests",
             "Read requests from this repository, optionally one Run. No sign-off authority.",
             object!({"run":string}),
             &[],
         ),
         tool(
             ReadTool::Request,
+            "Show a request",
             "Read saved request audit and criteria. No claim or submit.",
             object!({"id":string}),
             &["id"],
         ),
         tool(
             ReadTool::Session,
+            "Show an Agent session",
             "Read saved Agent conversation or summary. Never send a follow-up.",
             object!({"reference":string,"summary":{"type":"boolean","default":false}}),
             &["reference"],
         ),
         tool(
             ReadTool::Tools,
+            "Check review tools",
             "Static preflight only; never execute tools or start sessions.",
             object!({"eval":string,"artifact":string,"audience":{"enum":["agent","human"]},"tool":string}),
             &[],
         ),
         tool(
             ReadTool::Doctor,
+            "Check readiness",
             "Inspect backend and state readiness without changing credentials.",
             Map::new(),
             &[],
         ),
         tool(
             ReadTool::Models,
+            "List models",
             "List models available from the named built-in or configured custom Verify backend.",
             object!({"provider":{"type":"string","pattern":format!("^[A-Za-z0-9][A-Za-z0-9_-]{{0,{}}}$", BACKEND_NAME_CHARS - 1)}}),
             &["provider"],
         ),
         tool(
             ReadTool::Remote,
+            "Show the remote store",
             "Inspect configured review store, token source and reachability; never disclose the token.",
             Map::new(),
             &[],
         ),
         tool(
             ReadTool::Cache,
+            "Show a cache record",
             "Read latest reusable record, or full history; never remove a record.",
             object!({"key":string,"history":{"type":"boolean","default":false}}),
             &["key"],
@@ -182,6 +210,7 @@ pub fn tools() -> Vec<Tool> {
 }
 fn tool(
     id: impl Into<ToolId>,
+    title: &'static str,
     description: impl Into<Cow<'static, str>>,
     mut properties: Map<String, Value>,
     required: &[&str],
@@ -203,9 +232,80 @@ fn tool(
     let schema = object!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     Tool {
         name: id.name(),
+        title,
         description,
         schema,
+        output_schema: output(id),
         hints: annotations(id),
+    }
+}
+
+/// What each tool's successful structured result conforms to. Every inspection returns a
+/// page of CLI JSON text: the schema bounds the page, the CLI owns the text.
+fn output(id: ToolId) -> Map<String, Value> {
+    let string = json!({"type":"string"});
+    match id {
+        ToolId::Read(_) => object!({
+            "type":"object",
+            "properties":{
+                "encoding":{"const":"json"},
+                "entries":{"type":"array","minItems":PAGE_ENTRIES,"maxItems":PAGE_ENTRIES,"items":{
+                    "type":"object",
+                    "properties":{"offset":{"type":"integer","minimum":0},"text":string},
+                    "required":["offset","text"],
+                    "additionalProperties":false
+                }},
+                "next_cursor":{"type":["string","null"]}
+            },
+            "required":["encoding","entries","next_cursor"],
+            "additionalProperties":false
+        }),
+        // A plain result carries the Run reference; a Task's result adds the settled outcome.
+        ToolId::Verify(VerifyTool::Start) => object!({
+            "type":"object",
+            "properties":{
+                "run":string,
+                "outcome":{"enum":["GREEN","RED","INCOMPLETE","YELLOW","ERROR","CANCELLED"]},
+                "waiting_signoff_count":{"type":"integer","minimum":0},
+                "waiting_signoffs":{"type":"array","maxItems":RESULT_PAGE_SIZE,"items":{
+                    "type":"object",
+                    "properties":{"request":string,"eval":string},
+                    "required":["request","eval"],
+                    "additionalProperties":false
+                }}
+            },
+            "required":["run"],
+            "dependentRequired":{"outcome":["waiting_signoff_count","waiting_signoffs"]},
+            "additionalProperties":false
+        }),
+        ToolId::Verify(VerifyTool::Cancel) => object!({
+            "type":"object",
+            "properties":{
+                "run":string,
+                "state":{"enum":["preparing","running","waiting","waiting_human","cancelling","green","red","incomplete","yellow","error","cancelled"]},
+                "cancellation_requested":{"type":"boolean"}
+            },
+            "required":["run","state","cancellation_requested"],
+            "additionalProperties":false
+        }),
+        ToolId::Plugin(PluginTool::Add) => object!({
+            "type":"object",
+            "properties":{
+                "action":{"const":"added"},
+                "namespace":string,
+                "title":string,
+                "builtin":{"type":"boolean"},
+                "viewer":{"type":"boolean"}
+            },
+            "required":["action","namespace","title","builtin","viewer"],
+            "additionalProperties":false
+        }),
+        ToolId::Plugin(PluginTool::Remove) => object!({
+            "type":"object",
+            "properties":{"action":{"const":"removed"},"namespace":string},
+            "required":["action","namespace"],
+            "additionalProperties":false
+        }),
     }
 }
 
