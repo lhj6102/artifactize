@@ -4,7 +4,7 @@ mod response;
 mod tasks;
 mod wire;
 
-pub use resolver::Launch;
+pub use resolver::{Launch, Projects, Repo, Tools};
 
 use artifactize_core::{
     auth::ManagedSecrets,
@@ -20,20 +20,79 @@ use rmcp::{
     transport::async_rw::AsyncRwTransport,
 };
 use serde_json::json;
+use std::sync::Arc;
 use tasks::Tasks;
 
 #[derive(Clone)]
 pub struct Server {
     resolver: Resolver,
     tasks: Tasks,
+    tools: Tools,
 }
 
 impl Server {
     pub fn new(launch: Launch) -> Self {
         Self {
+            tools: launch.tools,
             resolver: Resolver::new(launch),
             tasks: Tasks::default(),
         }
+    }
+
+    /// The tools this server lists and accepts.
+    fn tools(&self) -> Vec<Tool> {
+        verify_tools::tools()
+            .into_iter()
+            .filter(|tool| matches!(self.tools, Tools::All) || tool.hints.read_only)
+            .map(|tool| {
+                let hints = tool.hints;
+                Tool::new(tool.name, tool.description, tool.schema)
+                    .with_title(tool.title)
+                    .with_raw_output_schema(Arc::new(tool.output_schema))
+                    .with_annotations(
+                        ToolAnnotations::new()
+                            .open_world(hints.open_world)
+                            .read_only(hints.read_only)
+                            .destructive(hints.destructive)
+                            .idempotent(hints.idempotent),
+                    )
+            })
+            .collect()
+    }
+
+    /// The Run a `artifactize:run/<id>` link names, as `run_show` reads it without waiting.
+    async fn run_resource(
+        &self,
+        uri: &str,
+        transport: &RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResult, ErrorData> {
+        let run = response::run_reference(uri).ok_or_else(|| {
+            ErrorData::invalid_params(
+                "Unknown resource: this server serves only artifactize:run/<id> links.",
+                None,
+            )
+        })?;
+        let context = self
+            .resolver
+            .context(transport, None)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let secrets =
+            artifactize_core::auth::managed_secrets(Some(context.state()), Some(context.repo()))
+                .map_err(response::credential_inventory_error)?;
+        let text = match verify_tools::run_json(&context, &run).await {
+            Ok(text) => text,
+            Err(Error::CredentialInventory) => {
+                return Err(response::credential_inventory_error(String::new()));
+            }
+            Err(error) => {
+                return Err(ErrorData::invalid_params(
+                    secrets.diagnostic(&error.to_string(), response::ERROR_CHARS),
+                    None,
+                ));
+            }
+        };
+        response::resource(uri, text)
     }
 
     async fn invoke(
@@ -80,27 +139,17 @@ impl Server {
     }
 }
 
-fn tools() -> Vec<Tool> {
-    verify_tools::tools()
-        .into_iter()
-        .map(|tool| {
-            let hints = tool.hints;
-            Tool::new(tool.name, tool.description, tool.schema).with_annotations(
-                ToolAnnotations::new()
-                    .open_world(hints.open_world)
-                    .read_only(hints.read_only)
-                    .destructive(hints.destructive)
-                    .idempotent(hints.idempotent),
-            )
-        })
-        .collect()
-}
-
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tasks().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_tasks()
+                .build(),
+        )
             .with_server_info(Implementation::new("artifactize", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show, optionally waiting a bounded number of seconds. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page the exact CLI JSON as UTF-8 text; append entries.text until next_cursor is null.")
+            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show, optionally waiting a bounded number of seconds. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page the exact CLI JSON as UTF-8 text; append entries.text until next_cursor is null. A Run link (artifactize:run/<id>) a tool returns reads with resources/read.")
     }
 
     async fn list_tools(
@@ -109,13 +158,23 @@ impl ServerHandler for Server {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult {
-            tools: tools(),
+            tools: self.tools(),
             ..Default::default()
         })
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|tool| tool.name == name)
+        self.tools().into_iter().find(|tool| tool.name == name)
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.run_resource(&request.uri, &context)
+            .await
+            .map(Into::into)
     }
 
     async fn on_roots_list_changed(&self, _: NotificationContext<RoleServer>) {
@@ -136,6 +195,10 @@ impl ServerHandler for Server {
             .and_then(serde_json::Value::as_str)
             .and_then(artifactize_core::platform::absolute_folder)
         {
+            if let Err(error) = self.resolver.admit(&project) {
+                return encode::<Output>(Err(Error::Operation(error.to_string())), &secrets)
+                    .map(Into::into);
+            }
             let Ok(project_secrets) = self.resolver.project_secrets(&project) else {
                 return inventory_refused();
             };
@@ -144,6 +207,16 @@ impl ServerHandler for Server {
         let payload = serde_json::Value::Object(arguments.clone());
         if secrets.scrub_json(&mut payload.clone()) || secrets.contains(&request.name) {
             return refused(&secrets);
+        }
+        if verify_tools::is_tool(&request.name) && self.get_tool(&request.name).is_none() {
+            return encode::<Output>(
+                Err(Error::Operation(format!(
+                    "{} is not served: this server was started with --read-only.",
+                    request.name
+                ))),
+                &secrets,
+            )
+            .map(Into::into);
         }
         match Call::parse(&request.name, arguments, time::OffsetDateTime::now_utc()) {
             Ok(call) => self.invoke(call, context, &payload, &mut secrets).await,

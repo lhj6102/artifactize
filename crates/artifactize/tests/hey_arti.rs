@@ -1,13 +1,13 @@
+// The harness exercises process cleanup through pidfds, which are Linux-only.
+#![cfg(target_os = "linux")]
+
+use std::{path::Path, process::Command};
+
 #[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
 
-// The driver's `check` command owns fixture processes with Linux pidfds.
-// macOS and Windows do not provide pidfds.
-#[cfg(target_os = "linux")]
 #[test]
 fn hey_arti_harness_checks_source_cases_and_fake_builder_declarations_with_the_candidate() {
-    use std::{path::Path, process::Command};
-
     let scratch = support::os::tempdir();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut command = Command::new(support::os::python_program());

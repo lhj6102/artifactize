@@ -4,7 +4,7 @@ Use `artifactize` for Verify and Review. Use [`artifactize-chat`](#chat-cli) for
 
 Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--json` before or after the subcommand:
 - `monitor` opens the desktop app by default; `monitor --json` prints its live catalog instead. `review` only opens the desktop app and rejects `--json`.
-- `mcp` uses `--repo` and `--state-dir`, and always speaks JSON-RPC on `stdout` with diagnostics on `stderr`.
+- `mcp` uses `--repo` and `--state-dir`, takes [`--read-only` and `--confine`](#limit-what-an-agent-can-do), and always speaks JSON-RPC on `stdout` with diagnostics on `stderr`.
 - Current-directory built-in tools (`artifactize tools <read|list|glob|grep|section|help|open>` and standalone `artifactize-tools`) always run in the current directory with their own text or JSON output and do not use `--repo`, `--state-dir`, or `--json`.
 
 `SELECTOR` is one of: positional `ARTIFACT` or `ARTIFACT/EVAL`, `--eval ID`, `--evals CSV`, `--artifacts CSV`, `--evals-file PATH`, `--artifacts-file PATH`, or `--all` (`--evals-file` and `--artifacts-file` accept a JSON array of strings or one qualified eval ID / Artifact name per line).
@@ -96,6 +96,19 @@ claude mcp add --transport stdio --scope project artifactize -- artifactize mcp 
 codex mcp add artifactize -- artifactize mcp                                      # Codex CLI
 ```
 
+### Limit what an agent can do {#limit-what-an-agent-can-do}
+
+Two options narrow the server; both are off unless given:
+
+- `--read-only` registers only the inspection tools, the ones marked read-only. `verify`, `run_cancel`, `status`, `plugin_add` and `plugin_remove` are neither listed nor accepted, so no Run starts and no command the project declares runs.
+- `--confine` accepts a `project` argument only when it is the `--repo` folder or a folder inside it, after resolving links, and refuses any other with a message naming that folder. It needs `--repo`.
+
+For example, a server that lets an agent read this project's Runs and nothing else:
+
+```sh
+claude mcp add --transport stdio --scope project artifactize -- artifactize mcp --repo "$PWD" --read-only --confine
+```
+
 ### Verification and inspection tools
 
 Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The remaining tools inspect project and review state or manage project plugins. Every tool accepts `project`; inspection tools, including `run_show`, also accept an optional `cursor` for pagination:
@@ -130,7 +143,9 @@ Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`
 
 MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed Task previews waiting sign-offs in `waiting_signoffs`. To see all of them, or to check without a Task, find the `DEFERRED` or `WAITING_HUMAN` requests with `run_show` or `request_list`.
 
-The server hides managed credentials in results, errors, and logs. Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
+`verify` results carry the Run as a link, `artifactize:run/RUN_ID`. Any host of the same project reads it with `resources/read`, which returns the `run_show` JSON at once, without waiting; a Run too large for one response is read in pages with `run_show`. An unknown Run or any other URI is an invalid-params error.
+
+Every tool declares a `title` and an `outputSchema` for its structured result; a result with `isError` carries `{"code":...,"message":...}` instead. The server hides managed credentials in results, errors, and logs. Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
 MCP deliberately omits credential login/logout, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
 

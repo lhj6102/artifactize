@@ -1,4 +1,4 @@
-use artifactize_mcp::{Launch, Server};
+use artifactize_mcp::{Launch, Server, Tools};
 use rmcp::{RoleServer, model::*, service::serve_directly};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ async fn invalid_calls_are_rejected_without_asking_for_client_roots() {
             repo: None,
             state: None,
             executable: PathBuf::new(),
+            tools: Tools::All,
         }),
         server_io,
         Some(peer),

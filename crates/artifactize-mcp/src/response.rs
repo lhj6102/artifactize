@@ -3,7 +3,9 @@ use artifactize_core::types::RunId;
 use artifactize_core::{auth::ManagedSecrets, verify_tools::Error};
 use rmcp::{
     ErrorData,
-    model::{CallToolResult, ContentBlock, JsonObject, Resource},
+    model::{
+        CallToolResult, ContentBlock, JsonObject, ReadResourceResult, Resource, ResourceContents,
+    },
 };
 use serde_json::json;
 
@@ -43,10 +45,33 @@ pub(super) fn encode<T: serde::Serialize>(
     Ok(bounded)
 }
 
+/// A Run link's scheme and path before the Run ID.
+const RUN_PREFIX: &str = "artifactize:run/";
+/// The Run document is the CLI's JSON.
+const RUN_MIME: &str = "application/json";
+
 /// The Run reference as an opaque link a host relays without knowing Artifactize: the same
 /// Run in every surface of the state directory that recorded it.
 pub(super) fn run_uri(run: &RunId) -> String {
-    format!("artifactize:run/{run}")
+    format!("{RUN_PREFIX}{run}")
+}
+
+/// The Run a link names, when it is a Run link.
+pub(super) fn run_reference(uri: &str) -> Option<RunId> {
+    uri.strip_prefix(RUN_PREFIX)?.parse().ok()
+}
+
+/// The Run document as a resource, within the same bound as a tool result.
+pub(super) fn resource(uri: &str, text: String) -> Result<ReadResourceResult, ErrorData> {
+    if text.len() > RESPONSE_BYTES {
+        return Err(ErrorData::internal_error(
+            "The Run exceeds the detail bound; read it in pages with run_show.",
+            None,
+        ));
+    }
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(text, uri).with_mime_type(RUN_MIME),
+    ]))
 }
 
 /// A host-readable link to `run`, as `_meta.links` and `resource_link` carry it.
