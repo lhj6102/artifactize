@@ -327,3 +327,27 @@ fn installed_html_plugin_supplies_its_toolset_and_removed_plugin_does_not() {
     project.json(&["plugin", "remove", "html", "--json"], 0);
     assert_eq!(project.cli(&["config", "check"]).status.code(), Some(2));
 }
+
+#[test]
+fn the_expansion_limit_bounds_one_declaration_not_the_project() {
+    let project = Project::new();
+    let values = (0..4_000)
+        .map(|value| format!("\"v{value}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut source = format!(
+        "tool shared = {{\n  agent pick = command(command = \"pick\", args = [], protocol = \"json\", description = \"Pick for @{{artf self}}\", input_schema = {{ type = \"object\", properties = {{ pick = {{ type = \"string\", enum = [{values}] }} }} }})\n}}\n"
+    );
+    for index in 0..300 {
+        source.push_str(&format!(
+            "artf a{index} : shared = {{ path = \"a{index}.md\", basis = true }}\n"
+        ));
+    }
+    project.node("many", &source);
+    let output = project.cli(&["config", "check"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
