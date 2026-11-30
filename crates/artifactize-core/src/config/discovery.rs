@@ -14,7 +14,9 @@ use std::{io::Read, sync::Arc};
 pub const DEFINITION_DIR: &str = ".artifactize";
 
 pub fn read_workspace_config(repo: &Path) -> Result<RepoConfig, ConfigError> {
-    read_workspace_declarations(repo)
+    let mut config = read_workspace_declarations(repo)?;
+    inspect_targets(&mut config);
+    Ok(config)
 }
 
 pub(crate) fn read_workspace_declarations(repo: &Path) -> Result<RepoConfig, ConfigError> {
@@ -35,7 +37,6 @@ pub(crate) fn read_workspace_declarations_with(
     let mut config = build(root, program, catalog)?;
     crate::scope::resolve_config(&mut config)?;
     crate::scope::validate_eval_tools(&config)?;
-    inspect_targets(&mut config);
     Ok(config)
 }
 

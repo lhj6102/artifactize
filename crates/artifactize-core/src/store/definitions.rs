@@ -27,7 +27,8 @@ impl Definitions {
         self.0.clone()
     }
     pub fn from_view(view: &crate::query::GraphView<'_>) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(serde_json::to_value(view)?)
+        // A large graph's typed snapshot should not require a second, untyped tree.
+        serde_json::from_slice(&serde_json::to_vec(view)?)
     }
     /// The environment values the project's profiles read when these definitions were saved.
     pub fn environment(&self) -> BTreeMap<String, Option<String>> {

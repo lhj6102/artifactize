@@ -2,6 +2,8 @@
 
 `artifactize verify` submits a durable **Run** that schedules and records your checks. `artifactize status` predicts what the next `verify` will `execute`, `reuse`, `wait` for, or mark `blocked` without running any evals (rows in the required closure that are outside the execution selection are marked `not included`: their action is a forecast under the current selection—including whether upstream sign-offs are selected and can be deferred—while only included evals are scheduled or counted in the action totals; rerun `status` with the intended selector to see how expanding the selection changes the plan).
 
+Status reports unreadable records from the latest saved attempts in the required scope. Use `artifactize run show RUN_ID` to inspect a saved Run.
+
 ## Selecting what to verify {#verify-and-runs}
 
 `verify` requires a selector:

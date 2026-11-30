@@ -105,6 +105,19 @@ async fn read_claims<K: Ord + Send + 'static>(
     super::connection::finish(connection, result).await
 }
 
+// Use the same guarded expression in the index and the query: a damaged audit row
+// cannot prevent maintaining the index or finding the next intact record.
+const PROVENANCE_EVAL: &str =
+    "CASE WHEN json_valid(data) THEN json_extract(data,'$.provenance.evalId') END";
+
+pub(super) fn index_eval_history(db: &rusqlite::Connection) -> Result<(), Error> {
+    db.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS eval_history ON executions(eval_def_hash,({PROVENANCE_EVAL}),completed_at)
+         WHERE completed_at IS NOT NULL AND status IN ('GREEN','RED') AND key IS NOT NULL;"
+    ))?;
+    Ok(())
+}
+
 /// The latest record per (Eval id, Eval definition hash) under any key, read-only: what a
 /// changed key is explained against.
 pub async fn read_latest_cached(
@@ -131,7 +144,7 @@ pub async fn read_latest_cached(
             let mut latest = std::collections::BTreeMap::new();
             {
                 let mut statement = transaction.prepare(&format!(
-                    "SELECT e.data FROM executions e WHERE e.eval_def_hash=? AND json_extract(e.data,'$.provenance.evalId')=? AND {} ORDER BY {} LIMIT 1",
+                    "SELECT e.data FROM executions e WHERE e.eval_def_hash=? AND ({PROVENANCE_EVAL})=? AND {} ORDER BY {} LIMIT 1",
                     history::RECORD,
                     history::LATEST
                 ))?;

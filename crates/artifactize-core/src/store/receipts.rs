@@ -11,7 +11,9 @@ pub use connection::{
     DATABASE, EARLIER_STATE, Receipts, read_state_id, schema_error, state_schema,
 };
 pub(super) use connection::{REVISIONS, check_files, schema_initialized};
+pub(super) use latest::{ATTEMPTS, BACKFILL_ATTEMPTS};
 pub use latest::{LastRequest, read_latest_requests};
+pub(crate) use latest::{read_attempts, read_deferred};
 use rusqlite::params;
 pub use wire::{QueueReason, Request, Run, RunView, StoppedBackend};
 

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     broker::{self, now},
     cache,
-    config::{ProfileKind, read_workspace_config},
+    config::{ProfileKind, read_workspace_declarations},
     graph::{EvalStatus, Evidence, Graph},
     project::selection::Selection,
     remote::Session,
@@ -64,14 +64,17 @@ pub(crate) async fn reserve(
         return Err("jobs must be at least 1.".into());
     }
     let parallelism = super::fingerprint_parallelism(options)?;
-    let config = Arc::new(read_workspace_config(repo).map_err(|e| e.to_string())?);
-    Graph::new(&config).map_err(|e| e.to_string())?;
-    let selected = selection.resolve(&config)?;
-    let selected_ids: BTreeSet<_> = selected.evals.iter().map(|eval| &eval.id).collect();
-    let evals = selection.included_evals(&config, options.recursive)?;
-    let definitions =
-        store::definitions::Definitions::from_view(&crate::query::graph(&config, selection)?)
-            .map_err(|error| error.to_string())?;
+    let config = read_workspace_declarations(repo).map_err(|e| e.to_string())?;
+    let graph = Graph::new(&config).map_err(|e| e.to_string())?;
+    let plan = selection.plan(&config, &graph, options.recursive)?;
+    let selected_ids: BTreeSet<_> = plan.selected.iter().map(|eval| &eval.id).collect();
+    let definitions = store::definitions::Definitions::from_view(&crate::query::scoped_graph(
+        &config,
+        selection,
+        &graph,
+        plan.required.iter().copied(),
+    ))
+    .map_err(|error| error.to_string())?;
     let state = store::state_dir(state_dir)?;
     let _limits = crate::limits::Limits::read(&state)?;
     let receipts = Receipts::open(&state, &config.root).await?;
@@ -116,7 +119,8 @@ pub(crate) async fn reserve(
             stopped_backends: Vec::new(),
             evidence: BTreeMap::new(),
         };
-        let requests: Vec<_> = evals
+        let requests: Vec<_> = plan
+            .included
             .iter()
             .enumerate()
             .map(|(ordinal, eval)| Request {
@@ -230,53 +234,50 @@ pub(crate) async fn execute(
     }
     let parallelism = super::fingerprint_parallelism(options)?;
     // The profiles read the environment the Run was submitted with, not this process's.
-    let saved = run.definitions.environment();
-    let config = Arc::new(
-        crate::config::read_workspace_declarations_with(repo, &|name| {
-            saved.get(name).cloned().flatten()
-        })
-        .map_err(|e| Error::InputChanged(e.to_string()))?,
-    );
-    let graph = Graph::new(&config).map_err(|e| Error::InputChanged(e.to_string()))?;
-    let selected = selection
-        .resolve(&config)
-        .map_err(|e| Error::InputChanged(e.to_string()))?;
-    let required: BTreeSet<_> = graph
-        .dependency_closure(&selected.roots)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
-    let evals = selection.included_evals(&config, options.recursive)?;
-    let definitions =
-        store::definitions::Definitions::from_view(&crate::query::graph(&config, selection)?)
-            .map_err(|error| error.to_string())?;
+    let accepted = Accepted::new(selection, std::mem::take(&mut run.definitions))?;
     let state = store::state_dir(state_dir)?;
     let limits = crate::limits::Limits::read(&state)?;
-    let runs = workspace::prepare_directory(&state.join("runs"), &config.root)
-        .map_err(|e| e.to_string())?;
-    if serde_json::to_string(&definitions).map_err(|e| e.to_string())?
-        != serde_json::to_string(&run.definitions).map_err(|e| e.to_string())?
-    {
-        return Err(Error::InputChanged(
-            "declarations changed after acceptance.".into(),
-        ));
-    }
-    let fingerprints = cache::prepare(
-        &config,
-        cache::fingerprint_targets(&config, &required)
-            .into_iter()
-            .filter(|name| {
-                crate::scope::validate_file_target(&config.root, &config.artifacts[*name]).is_ok()
-            }),
-        &runs,
-        &parallelism,
-        cancellation.clone(),
-    )
-    .await?;
+    let runs =
+        workspace::prepare_directory(&state.join("runs"), repo).map_err(|e| e.to_string())?;
+    let inputs = {
+        let config = accepted.read(repo)?;
+        let graph = Graph::new(&config).map_err(|error| Error::InputChanged(error.to_string()))?;
+        let plan = accepted.plan(&config, &graph, options.recursive)?;
+        cache::Inputs::new(&config, &plan.evals)?
+    };
+    crate::platform::release_free_memory();
+    let prepared = inputs
+        .prepare(&runs, &parallelism, cancellation.clone())
+        .await?;
     if cancellation.is_cancelled() {
         return Err("Project preparation was cancelled.".into());
     }
-    let keys = cache::eval_keys(&config, &fingerprints);
+    // The accepted declarations must still match at the execution boundary. The second
+    // expansion is also what the broker uses; no expanded graph was kept during fingerprinting.
+    let config = Arc::new(accepted.read(repo)?);
+    let graph = Graph::new(&config).map_err(|error| Error::InputChanged(error.to_string()))?;
+    let plan = accepted.plan(&config, &graph, options.recursive)?;
+    let required = &plan.required;
+    let fingerprints: BTreeMap<_, _> = prepared
+        .into_iter()
+        .map(|(id, value)| {
+            let (id, _) = config
+                .artifacts
+                .get_key_value(&id)
+                .expect("in accepted fingerprint scope");
+            (id, value)
+        })
+        .collect();
+    let keys: BTreeMap<_, _> = plan
+        .evals
+        .iter()
+        .filter_map(|eval| {
+            Some((
+                &eval.id,
+                cache::eval_key(&config, eval, &fingerprints).ok()?,
+            ))
+        })
+        .collect();
     // The store is asked once for every key, and a record that completed after the local
     // latest is mirrored into the local history before the Run claims anything. A forced Run
     // reads nothing from the store, but publishes its results like any other.
@@ -298,18 +299,18 @@ pub(crate) async fn execute(
                 keys.values().map(|key| key.value.clone()).collect(),
             )
             .await?;
+        // The store can take time: don't start an eval against a declaration changed since
+        // the execution-boundary read above.
+        accepted.recheck(repo)?;
     }
-    unchanged_declarations(repo, selection, &run.definitions)?;
     let mut requests = store::read_run_requests_only(&state, &run.id).await?;
+    let included: BTreeMap<_, _> = plan.included.iter().map(|&eval| (&eval.id, eval)).collect();
     for request in &mut requests {
         request.fingerprint = fingerprints
             .get(&request.target)
             .map(|fingerprint| fingerprint.value.clone());
         request.key = keys.get(&request.eval_id).map(|key| key.value.clone());
-        let eval = config
-            .evals
-            .iter()
-            .find(|eval| eval.id == request.eval_id)
+        let eval = included.get(&request.eval_id)
             .ok_or_else(|| {
                 format!(
                     "Saved request {} in Run {} refers to Eval {}, which is missing from the workspace configuration.",
@@ -331,6 +332,7 @@ pub(crate) async fn execute(
     let mut evidence = match broker::schedule(
         config.clone(),
         &graph,
+        &plan.evals,
         &fingerprints,
         &keys,
         &parallelism,
@@ -431,10 +433,8 @@ pub(crate) async fn execute(
         }),
         recursive: Field::Value(run.recursive),
         force: Field::Value(run.force),
-        selected_eval_ids: Field::Value(
-            selected.evals.iter().map(|eval| eval.id.clone()).collect(),
-        ),
-        included_eval_ids: Field::Value(evals.iter().map(|eval| eval.id.clone()).collect()),
+        selected_eval_ids: Field::Value(plan.selected.iter().map(|eval| eval.id.clone()).collect()),
+        included_eval_ids: Field::Value(plan.included.iter().map(|eval| eval.id.clone()).collect()),
         satisfied: Field::Value(satisfied && !cancelled),
         obligations: Field::Value(
             evaluation
@@ -631,30 +631,75 @@ pub(crate) fn gate_reason(eval: &crate::graph::EvalEvaluation<'_>) -> String {
     })
 }
 
-/// Fingerprints and remote I/O can take time; check the accepted declarations again at the
-/// execution boundary instead of silently applying a different live selection or profile.
-fn unchanged_declarations(
-    repo: &Path,
-    selection: &Selection,
-    saved: &store::definitions::Definitions,
-) -> Result<(), Error> {
-    let check = || -> Result<(), String> {
-        let environment = saved.environment();
-        let config = crate::config::read_workspace_declarations_with(repo, &|name| {
-            environment.get(name).cloned().flatten()
+/// A compact identity of the immutable admitted definitions. This lives only for the
+/// worker's lifetime; the published Run keeps the full definitions in its saved row.
+struct Accepted<'a> {
+    selection: &'a Selection,
+    environment: BTreeMap<String, Option<String>>,
+    digest: [u8; 32],
+}
+
+impl<'a> Accepted<'a> {
+    fn new(
+        selection: &'a Selection,
+        saved: store::definitions::Definitions,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            selection,
+            environment: saved.environment(),
+            digest: definitions_digest(&saved)?,
         })
-        .map_err(|e| e.to_string())?;
-        let current =
-            store::definitions::Definitions::from_view(&crate::query::graph(&config, selection)?)
-                .map_err(|e| e.to_string())?;
-        if serde_json::to_string(&current).map_err(|e| e.to_string())?
-            != serde_json::to_string(saved).map_err(|e| e.to_string())?
-        {
-            return Err("declarations changed after acceptance.".into());
+    }
+
+    fn read(&self, repo: &Path) -> Result<crate::config::RepoConfig, Error> {
+        crate::config::read_workspace_declarations_with(repo, &|name| {
+            self.environment.get(name).cloned().flatten()
+        })
+        .map_err(|error| Error::InputChanged(error.to_string()))
+    }
+
+    fn plan<'b>(
+        &self,
+        config: &'b crate::config::RepoConfig,
+        graph: &Graph<'b>,
+        recursive: bool,
+    ) -> Result<crate::project::selection::Plan<'b>, Error> {
+        let plan = self
+            .selection
+            .plan(config, graph, recursive)
+            .map_err(Error::InputChanged)?;
+        self.check(&crate::query::scoped_graph(
+            config,
+            self.selection,
+            graph,
+            plan.required.iter().copied(),
+        ))?;
+        Ok(plan)
+    }
+
+    fn recheck(&self, repo: &Path) -> Result<(), Error> {
+        let config = self.read(repo)?;
+        let view = crate::query::graph(&config, self.selection).map_err(Error::InputChanged)?;
+        self.check(&view)
+    }
+
+    fn check(&self, view: &crate::query::GraphView<'_>) -> Result<(), Error> {
+        let current = store::definitions::Definitions::from_view(view)
+            .map_err(|error| Error::InputChanged(error.to_string()))?;
+        if definitions_digest(&current)? != self.digest {
+            return Err(Error::InputChanged(
+                "declarations changed after acceptance.".into(),
+            ));
         }
         Ok(())
-    };
-    check().map_err(Error::InputChanged)
+    }
+}
+
+fn definitions_digest(definitions: &store::definitions::Definitions) -> Result<[u8; 32], Error> {
+    use sha2::{Digest, Sha256};
+    let bytes =
+        serde_json::to_vec(definitions).map_err(|error| Error::InputChanged(error.to_string()))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 #[cfg(test)]

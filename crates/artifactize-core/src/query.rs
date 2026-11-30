@@ -6,7 +6,10 @@ pub use summary::{
     run_output, run_summary, source,
 };
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use serde::Serialize;
 
@@ -65,9 +68,18 @@ pub fn graph<'a>(
     let required = graph
         .dependency_closure(&selected.roots)
         .map_err(|error| error.to_string())?;
+    Ok(scoped_graph(config, selection, &graph, required))
+}
+
+pub(crate) fn scoped_graph<'a>(
+    config: &'a RepoConfig,
+    selection: &'a Selection,
+    graph: &Graph<'a>,
+    required: impl IntoIterator<Item = &'a crate::config::ArtifactName>,
+) -> GraphView<'a> {
     let artifacts: BTreeMap<_, _> = required
-        .iter()
-        .map(|&id| (id, &config.artifacts[id]))
+        .into_iter()
+        .map(|id| (id, &config.artifacts[id]))
         .collect();
     let evals = config
         .evals
@@ -86,6 +98,11 @@ pub fn graph<'a>(
                 == graph.artifacts()[relation.target.as_str()].component,
         })
         .collect();
+    let cyclic: BTreeSet<_> = relations
+        .iter()
+        .filter(|edge| edge.cyclic)
+        .map(|edge| graph.artifacts()[&edge.relation.source].component)
+        .collect();
     let components = graph
         .components()
         .iter()
@@ -97,12 +114,10 @@ pub fn graph<'a>(
             dependencies: component.dependencies.clone(),
             gates: component.gates.clone(),
             cyclic: component.artifacts.len() > 1
-                || relations.iter().any(|edge| {
-                    edge.cyclic && component.artifacts.contains(&&edge.relation.source)
-                }),
+                || cyclic.contains(&crate::graph::ComponentId::from_position(id)),
         })
         .collect();
-    Ok(GraphView {
+    GraphView {
         version: GRAPH_FORMAT_VERSION,
         repo_path: &config.root,
         selection,
@@ -116,7 +131,7 @@ pub fn graph<'a>(
             .flat_map(|program| &program.environment)
             .map(|(name, value)| (name.as_str(), value.as_deref()))
             .collect(),
-    })
+    }
 }
 
 /// Conservative change impact: consumers of the selected roots, including cycle peers.

@@ -56,11 +56,11 @@ pub use executions::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use receipts::OwnedReceipts;
-pub(crate) use receipts::regular_files as check_probe_files;
 pub use receipts::{
     DATABASE, EARLIER_STATE, LastRequest, QueueReason, Receipts, Request, Run, RunView,
     StoppedBackend, read_latest_requests, read_state_id, schema_error, state_schema,
 };
+pub(crate) use receipts::{read_attempts, read_deferred, regular_files as check_probe_files};
 pub use requests::read_request_repo;
 pub use requests::{
     RequestView, Shown, read_optional_request, read_original, read_original_as, read_request,
@@ -174,9 +174,9 @@ pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 /// SQLite `user_version`; schema 9 keeps a Run's definitions in their own row, written once,
 /// and numbers every change of a Run, request or execution row; schema 10 adds the open
 /// WAITING_HUMAN Run and names a Run that ended with only sign-offs left YELLOW; schema 11
-/// adds review drafts; schema 13 saves results as `{ verdict, kind, issues }`. Versions from
-/// schema 6 upgrade additively.
-pub const STATE_SCHEMA_VERSION: u32 = 13;
+/// adds review drafts; schema 13 saves results as `{ verdict, kind, issues }`; schema 14
+/// indexes attempts by repository and eval. Versions from schema 6 upgrade additively.
+pub const STATE_SCHEMA_VERSION: u32 = 14;
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot resolve state home: set {}", state_home_variables())]

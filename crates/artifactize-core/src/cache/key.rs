@@ -75,19 +75,6 @@ pub fn dependencies<'a>(config: &'a RepoConfig, eval: &'a Eval) -> BTreeSet<&'a 
         .collect()
 }
 
-/// Restrict fingerprint preparation to the required Eval key inputs.
-pub(crate) fn fingerprint_targets<'a>(
-    config: &'a RepoConfig,
-    required: &BTreeSet<&'a ArtifactName>,
-) -> BTreeSet<&'a ArtifactName> {
-    config
-        .evals
-        .iter()
-        .filter(|eval| required.contains(&eval.target))
-        .flat_map(|eval| dependencies(config, eval))
-        .collect()
-}
-
 /// A Live input is an observation boundary, not a file. Composition counts as coverage too.
 pub(crate) fn live_input<'a>(config: &'a RepoConfig, eval: &'a Eval) -> Option<&'a ArtifactName> {
     dependencies(config, eval)

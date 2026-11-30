@@ -4,12 +4,15 @@ use super::*;
 pub(super) fn assemble(
     config: &crate::config::RepoConfig,
     graph: &Graph<'_>,
+    projection: &crate::graph::Projection<'_, '_>,
     selection: &Selection,
     options: &VerifyOptions,
     snapshot: Snapshot<'_>,
-) -> Result<StatusView, String> {
+) -> StatusView {
     let Snapshot {
         required,
+        evals: scope_evals,
+        input_errors,
         selected_eval_ids,
         included_eval_ids,
         fingerprints,
@@ -19,7 +22,7 @@ pub(super) fn assemble(
         cached,
         previous,
         latest,
-        waiting,
+        deferred,
         unreadable,
         keys: all_keys,
     } = known;
@@ -42,23 +45,23 @@ pub(super) fn assemble(
                 .map(|id| (id.clone(), Evidence::Stale)),
         );
     }
-    for eval in &config.evals {
-        if let Some(Claim::Reuse(execution)) = claim(&eval.id) {
+    for (id, claim) in cached {
+        if let Claim::Reuse(execution) = claim {
             evidence.insert(
-                eval.id.clone(),
+                id.clone(),
                 Evidence::Current(execution.verdict().expect("completed cache entry")),
             );
         }
     }
-    for eval in &config.evals {
+    for eval in scope_evals {
         if cache::dependencies(config, eval)
             .iter()
-            .any(|name| config.artifacts[*name].target_error.is_some())
+            .any(|name| input_errors.contains_key(name))
         {
             evidence.insert(eval.id.clone(), Evidence::OperationalError);
         }
     }
-    let evaluation = graph.evaluate(&evidence);
+    let evaluation = projection.evaluate(&evidence);
     // verify defers every sign-off it asks for, so what relies on one is predicted to run
     // provisionally; a sign-off outside the selection is not asked for and still gates, and a
     // Run that only reuses Human results asks for none.
@@ -67,7 +70,7 @@ pub(super) fn assemble(
         .reuse_only
         .contains(&crate::config::ProfileKind::Human)
     {
-        for eval in config.evals.iter().filter(|eval| {
+        for eval in scope_evals.iter().filter(|eval| {
             eval.declaration.profile().kind() == crate::config::ProfileKind::Human
                 && included_ids.contains(&eval.id)
         }) {
@@ -76,23 +79,13 @@ pub(super) fn assemble(
             }
         }
     }
-    let planned = graph.evaluate(&planned);
-    let deferred: BTreeSet<_> = waiting
-        .iter()
-        .filter(|view| view.request.status() == crate::types::RequestStatus::Deferred)
-        .filter(|view| {
-            matches!(
-                claim(&view.request.eval_id),
-                Some(Claim::WaitHuman(id)) if Some(id) == view.request.execution_id.as_ref()
-            )
-        })
-        .map(|view| view.request.eval_id.clone())
-        .collect();
+    let planned = projection.evaluate(&planned);
     let mut shown_evidence = evidence.clone();
-    for id in &deferred {
+    for id in deferred {
         shown_evidence.insert(id.clone(), Evidence::Deferred);
     }
-    let shown = graph.evaluate(&shown_evidence);
+    let shown = projection.evaluate(&shown_evidence);
+    let unmet_by_component = projection.unmet(&evaluation);
     let obligations: Vec<_> = evaluation
         .obligations
         .iter()
@@ -105,13 +98,11 @@ pub(super) fn assemble(
         let artifact = &evaluation.artifacts[id.as_str()];
         let status = ArtifactCondition::from(shown.artifacts[id.as_str()].status);
         let own = &graph.artifacts()[id.as_str()];
-        let unmet = graph
-            .dependency_closure(&[*id])
-            .map_err(|error| error.to_string())?
+        let unmet: Vec<_> = unmet_by_component
+            .get(&own.component)
             .into_iter()
-            .filter(|id| !evaluation.artifacts[id.as_str()].own_satisfied)
-            .map(|id| (*id).clone())
-            .collect::<Vec<_>>();
+            .flat_map(|unmet| unmet.iter().copied().cloned())
+            .collect();
         let reason = if artifact.satisfied() {
             "All required obligations are satisfied.".into()
         } else if own.evals.is_empty() && !own.basis {
@@ -129,7 +120,7 @@ pub(super) fn assemble(
         *counts.artifacts.entry(status).or_default() += 1;
         artifacts.push(ArtifactState {
             definition: config.artifacts[*id].declaration_path(),
-            target_missing: config.artifacts[*id].target_error.is_some(),
+            target_missing: input_errors.contains_key(id),
             kind: config.artifacts[*id].kind(),
             path: config.artifacts[*id].path.clone(),
             id: (*id).clone(),
@@ -148,11 +139,7 @@ pub(super) fn assemble(
         .map(|artifact| (artifact.id.as_str(), &artifact.obligations))
         .collect();
     let mut evals = Vec::new();
-    for eval in config
-        .evals
-        .iter()
-        .filter(|eval| required.contains(&eval.target))
-    {
+    for eval in scope_evals {
         let current = &planned.evals[eval.id.as_str()];
         let selected = selected_ids.contains(&eval.id);
         let included = included_ids.contains(&eval.id);
@@ -266,7 +253,7 @@ pub(super) fn assemble(
         };
         let reason = cache::dependencies(config, eval)
             .into_iter()
-            .find_map(|name| config.artifacts[name].target_error.as_ref())
+            .find_map(|name| input_errors.get(name))
             .map(|error| format!("PREPARATION_FAILED: {error}"))
             .unwrap_or(reason);
         let status = if !force && matches!(claim(&eval.id), Some(Claim::WaitHuman(_))) {
@@ -326,7 +313,7 @@ pub(super) fn assemble(
             }),
         });
     }
-    Ok(StatusView {
+    StatusView {
         unreadable: unreadable.clone(),
         selection: selection.clone(),
         recursive: options.recursive,
@@ -338,5 +325,5 @@ pub(super) fn assemble(
         artifacts,
         evals,
         counts,
-    })
+    }
 }

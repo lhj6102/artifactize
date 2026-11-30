@@ -213,7 +213,8 @@ async fn read(
     mut publish: impl FnMut(Current) + Send,
 ) -> Result<Current, String> {
     // One read of the declarations serves both: the structure depends on them alone.
-    let config = crate::config::read_workspace_config(repo).map_err(|error| error.to_string())?;
+    let config =
+        crate::config::read_workspace_declarations(repo).map_err(|error| error.to_string())?;
     let structure = graph_structure::extract(&config);
     // Every step of the scan shows the same declarations: describe them once.
     let declared = Declared {

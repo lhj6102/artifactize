@@ -62,7 +62,7 @@ pub(super) fn skipped(unreadable: &Unreadable) {
     let _ = writeln!(std::io::stderr().lock(), "{unreadable}");
 }
 
-/// Existing-state audit for current-input status and the monitor, without rejecting a listing.
+/// Audit all saved records, in one repository or across the state directory.
 pub async fn read_unreadable(state: &Path, repo: Option<&Path>) -> Result<Vec<Unreadable>, String> {
     super::receipts::check_files(state)?;
     if !state

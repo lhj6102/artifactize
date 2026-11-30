@@ -219,6 +219,7 @@ where
             Capture::default(),
             cancellation,
             Some(register),
+            SpawnOn::Caller,
         ))
         .await,
     )?
@@ -236,6 +237,37 @@ pub(crate) async fn run_unregistered(
     output_limit: usize,
     cancellation: CancellationToken,
 ) -> Result<Output, Error> {
+    run_unregistered_on(command, input, output_limit, cancellation, SpawnOn::Caller).await
+}
+
+pub(crate) async fn run_fingerprint(
+    command: Command,
+    input: Vec<u8>,
+    cancellation: CancellationToken,
+) -> Result<Output, Error> {
+    run_unregistered_on(
+        command,
+        Some(input),
+        OUTPUT_LIMIT,
+        cancellation,
+        SpawnOn::Worker,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum SpawnOn {
+    Caller,
+    Worker,
+}
+
+async fn run_unregistered_on(
+    command: Command,
+    input: Option<Vec<u8>>,
+    output_limit: usize,
+    cancellation: CancellationToken,
+    spawn_on: SpawnOn,
+) -> Result<Output, Error> {
     let cancellation = cancellation.child_token();
     let _cancel_on_drop = cancellation.clone().drop_guard();
     crate::task::joined(
@@ -246,6 +278,7 @@ pub(crate) async fn run_unregistered(
             Capture::default(),
             cancellation,
             None::<Unregistered>,
+            spawn_on,
         ))
         .await,
     )?
@@ -280,6 +313,7 @@ pub(crate) async fn run_watched(
             capture,
             cancellation,
             None::<Unregistered>,
+            SpawnOn::Caller,
         ))
         .await,
     )?
@@ -292,6 +326,7 @@ async fn run_inner<F, R>(
     Capture { logs, lines }: Capture,
     cancellation: CancellationToken,
     register: Option<F>,
+    spawn_on: SpawnOn,
 ) -> Result<Output, Error>
 where
     F: FnOnce(ChildIdentity) -> R,
@@ -308,12 +343,13 @@ where
         return Err(Error::Timeout);
     }
 
-    let mut child = spawn_owned(
+    let mut child = spawn_child(
         &command,
         input.is_some(),
         cancellation.clone(),
         deadline,
         register,
+        spawn_on,
     )
     .await?;
 
@@ -397,6 +433,29 @@ where
     F: FnOnce(ChildIdentity) -> R,
     R: Future<Output = io::Result<()>>,
 {
+    spawn_child(
+        command,
+        input,
+        cancellation,
+        deadline,
+        register,
+        SpawnOn::Caller,
+    )
+    .await
+}
+
+async fn spawn_child<F, R>(
+    command: &Command,
+    input: bool,
+    cancellation: CancellationToken,
+    deadline: Instant,
+    register: Option<F>,
+    spawn_on: SpawnOn,
+) -> Result<Child, Error>
+where
+    F: FnOnce(ChildIdentity) -> R,
+    R: Future<Output = io::Result<()>>,
+{
     let mut child = child_command(command)?;
     child
         .stdin(if input { Stdio::piped() } else { Stdio::null() })
@@ -404,9 +463,19 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let Some(register) = register else {
-        return artifactize_foundation::platform::process::spawn_in_owner_session(child)
-            .await
-            .map_err(Error::Spawn);
+        let spawn = artifactize_foundation::platform::process::spawn_in_owner_session(child);
+        return match spawn_on {
+            SpawnOn::Caller => spawn.await,
+            // Native spawn can wait for exec. Fingerprinting has a semaphore but must not
+            // serialize independent launches waiting in that system call.
+            SpawnOn::Worker => {
+                let runtime = tokio::runtime::Handle::current();
+                crate::task::joined(
+                    tokio::task::spawn_blocking(move || runtime.block_on(spawn)).await,
+                )?
+            }
+        }
+        .map_err(Error::Spawn);
     };
     let (gate, mut spawning) = platform::spawn_gated(child).map_err(Error::Spawn)?;
     let admission = tokio::select! {
@@ -663,6 +732,7 @@ where
         },
         cancellation,
         Some(register),
+        SpawnOn::Caller,
     )
     .await
 }
