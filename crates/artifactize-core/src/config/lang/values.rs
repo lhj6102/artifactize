@@ -26,8 +26,10 @@ pub(super) enum Strings {
 
 /// The longest chain of macro calls one declaration may expand through.
 pub(super) const MAX_DEPTH: usize = 32;
-/// Every expression read counts once; this bounds a declaration that would expand
-/// exponentially through macros that call each other several times.
+/// Every expression read while expanding one declaration counts once; the count starts
+/// again for each Artifact and named tool, so a project's size alone never reaches it.
+/// This bounds a declaration that would expand exponentially through macros that call
+/// each other several times.
 pub(super) const MAX_NODES: usize = 1_000_000;
 
 impl<'a> Expander<'a> {
@@ -37,7 +39,7 @@ impl<'a> Expander<'a> {
         if nodes > MAX_NODES {
             return Err(self.error(
                 span,
-                format!("Expanding the project reads more than {MAX_NODES} expressions; a macro expands too much."),
+                format!("Expanding this declaration reads more than {MAX_NODES} expressions; a macro expands too much."),
             ));
         }
         Ok(())

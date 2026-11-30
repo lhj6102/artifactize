@@ -189,10 +189,12 @@ pub(super) fn expand(
             .note(previous, "the other name"));
         }
         *expander.current.borrow_mut() = Some((*name).to_owned());
+        expander.nodes.set(0);
         artifacts.push(expander.artifact(*decl)?);
     }
     *expander.current.borrow_mut() = Some(UNBOUND_SELF.into());
     for (name, decl) in &expander.globals.tool.concrete {
+        expander.nodes.set(0);
         let toolsets = expander.named_tool(name, *decl)?;
         expander.compose(&toolsets)?;
     }
