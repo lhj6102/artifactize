@@ -87,7 +87,7 @@ come from its table for the page's `<html lang>`. The project sentence "Artifact
 stay English; the board, the privacy page and `404.html` are English only.
 
 Every page includes the same header, footer and settings button from `landing/_partials/`,
-each named on a line of its own: `<!--#include header.html -->`. The header has the mark on the
+each named on a line of its own: `<!--#include header.html -->`. The header has the logo (mark and name) on the
 left, Blog, Docs and GitHub in the middle and a Download button on the right that downloads the
 visitor's OS build, with every platform behind its arrow (without JS, or on a phone, it leads to
 the install section). Below 768 px the header keeps the mark and a menu button, which opens the

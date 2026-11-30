@@ -192,15 +192,12 @@ pre {
   object-fit: contain;
 }
 
-.brand-icon {
+.brand-logo {
   justify-self: start;
-  padding: 6px;
-  margin-left: -6px;
-  border-radius: 10px;
+  white-space: nowrap;
 }
 
-.brand-icon .mark {
-  height: 29px;
+.brand-logo .mark {
   max-width: none;
 }
 
