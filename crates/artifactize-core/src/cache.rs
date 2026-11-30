@@ -8,15 +8,15 @@ mod scratch;
 
 pub use crate::store::history::{Entry, list, remove, show};
 use crate::store::{Execution, Request};
+pub(crate) use acquire::{Inputs, prepare_each, recheck_observations, validate_file_inputs};
 pub use acquire::{Manifest, Parallelism, PreparedFingerprint, prepare, recheck};
-pub(crate) use acquire::{prepare_each, recheck_observations, validate_file_inputs};
 pub(crate) use content::HASH_BUFFER_BYTES;
 pub use content::IgnorePatterns;
 pub use explain::{Changes, changes};
 pub use key::{
     Key, Unkeyed, dependencies, eval_definition_hash, eval_key, eval_keys, key, key_with_kinds,
 };
-pub(crate) use key::{fingerprint_targets, live_input, parts_key};
+pub(crate) use key::{live_input, parts_key};
 
 /// Give a request another execution's result. A request that waited for this very
 /// execution (a live owner it joined, or the Human wait it followed) joined it; any other

@@ -180,6 +180,8 @@ impl Receipts {
                         transaction.execute_batch(SCHEMA)?;
                         transaction.execute_batch(store::migrations::WORKSPACES)?;
                         transaction.execute_batch(REVISIONS)?;
+                        transaction.execute_batch(super::ATTEMPTS)?;
+                        store::executions::index_eval_history(&transaction)?;
                         transaction.execute(
                             "INSERT INTO state_meta(name,value) VALUES ('id',?)",
                             [&state_id],

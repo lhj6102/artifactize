@@ -122,6 +122,7 @@ pub(crate) fn budget_reason(run: &Run) -> String {
 pub(crate) async fn schedule(
     config: Arc<RepoConfig>,
     graph: &Graph<'_>,
+    evals: &[&crate::config::Eval],
     fingerprints: &BTreeMap<&crate::types::ArtifactName, cache::PreparedFingerprint>,
     keys: &BTreeMap<&crate::types::EvalId, cache::Key>,
     parallelism: &cache::Parallelism,
@@ -138,6 +139,7 @@ pub(crate) async fn schedule(
     let result = Scheduler {
         config,
         graph,
+        evals,
         fingerprints,
         keys,
         parallelism,
@@ -212,6 +214,7 @@ impl Admission {
 struct Scheduler<'a, 'g> {
     config: Arc<RepoConfig>,
     graph: &'a Graph<'g>,
+    evals: &'a [&'g crate::config::Eval],
     fingerprints: &'a BTreeMap<&'g crate::types::ArtifactName, cache::PreparedFingerprint>,
     keys: &'a BTreeMap<&'g crate::types::EvalId, cache::Key>,
     parallelism: &'a cache::Parallelism,
@@ -261,13 +264,6 @@ impl Scheduler<'_, '_> {
         };
         let run_dir = self.run.state_dir.join("runs").join(self.run.id.as_str());
         let mut evidence = BTreeMap::new();
-        // Saved evals this Run has no request for: their evidence is recorded on the Run.
-        let saved_evals: BTreeSet<crate::types::EvalId> = self
-            .run
-            .definitions
-            .graph()
-            .map(|graph| graph.evals().iter().map(|eval| eval.id.clone()).collect())
-            .unwrap_or_default();
         let deferred = modes::deferred(self.run, self.requests);
         // Nothing but unclaimed sign-offs has been left since then; `None` while anything else
         // runs or waits, or a reviewer holds a claim.
@@ -277,9 +273,8 @@ impl Scheduler<'_, '_> {
         let mut evaluated = evaluated::Evaluated::default();
         // A pass looks evals and requests up by id; the Run's are fixed, so index them once
         // rather than searching the lists for each of them on every pass.
-        let config = self.config.clone();
         let declarations: BTreeMap<&crate::config::EvalId, &crate::config::Eval> =
-            config.evals.iter().map(|eval| (&eval.id, eval)).collect();
+            self.evals.iter().map(|&eval| (&eval.id, eval)).collect();
         let positions: BTreeMap<crate::config::EvalId, usize> = self
             .requests
             .iter()
@@ -325,7 +320,7 @@ impl Scheduler<'_, '_> {
             }
             if !self.cancellation.is_cancelled() {
                 let recorded = self.run.evidence.len();
-                for eval in &self.config.evals {
+                for &eval in self.evals {
                     if matches!(evidence.get(&eval.id), Some(value) if *value != Evidence::Deferred)
                     {
                         continue;
@@ -343,7 +338,7 @@ impl Scheduler<'_, '_> {
                     }
                     if let Err(error) = cache::validate_file_inputs(&self.config, eval) {
                         evidence.insert(eval.id.clone(), Evidence::OperationalError);
-                        if index.is_none() && saved_evals.contains(&eval.id) {
+                        if index.is_none() {
                             self.run
                                 .evidence
                                 .insert(eval.id.clone(), crate::types::RequestStatus::Error);
@@ -368,7 +363,7 @@ impl Scheduler<'_, '_> {
                             format!("Cached execution {} has no verdict.", execution.id)
                         })?;
                         evidence.insert(eval.id.clone(), Evidence::Current(verdict));
-                        if index.is_none() && saved_evals.contains(&eval.id) {
+                        if index.is_none() {
                             self.run.evidence.insert(
                                 eval.id.clone(),
                                 match verdict {

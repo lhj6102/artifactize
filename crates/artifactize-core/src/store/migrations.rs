@@ -65,6 +65,12 @@ pub(super) fn apply(transaction: &Transaction<'_>) -> Result<(), Error> {
                 // their untagged form, which readers decode for history only.
                 version += 1;
             }
+            13 => {
+                transaction.execute_batch(super::receipts::ATTEMPTS)?;
+                transaction.execute_batch(super::receipts::BACKFILL_ATTEMPTS)?;
+                super::executions::index_eval_history(transaction)?;
+                version += 1;
+            }
             version => return Err(Error::Invalid(super::schema_error(version))),
         }
         transaction.pragma_update(None, "user_version", version)?;

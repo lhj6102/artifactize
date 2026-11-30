@@ -652,7 +652,7 @@ fn fingerprint_arguments_resolve_global_names_like_runtime_argv() {
     }
 }
 
-/// Own a status caller and its gated fingerprint scripts, including assertion unwinding.
+/// Own a CLI caller and its gated fingerprint scripts, including assertion unwinding.
 /// Release the gate and collect the caller before fixture directories can disappear.
 struct FingerprintCaller {
     child: Option<Watcher>,
@@ -749,10 +749,11 @@ fn reset_counts(markers: &Path) {
 fn fingerprints_run_in_bounded_parallel_with_the_same_output_at_any_bound() {
     let fixture = Fixture::new();
     let markers = concurrent_scripts(&fixture);
-    let status = |jobs: &str| {
+    let at_bound = |args: &[&str], jobs: &str| {
         let child = fixture
             .command()
-            .args(["status", "--json", "--fingerprint-jobs", jobs])
+            .args(args)
+            .args(["--json", "--fingerprint-jobs", jobs])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .launch();
@@ -779,7 +780,7 @@ fn fingerprints_run_in_bounded_parallel_with_the_same_output_at_any_bound() {
             if child.exited() {
                 let output = child.wait_with_output().unwrap();
                 panic!(
-                    "status ended before its fingerprint workers met: {}{}",
+                    "command ended before its fingerprint workers met: {}{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
@@ -795,24 +796,36 @@ fn fingerprints_run_in_bounded_parallel_with_the_same_output_at_any_bound() {
             "",
         )
         .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-        (status, most_at_once(&markers))
+        child.wait_with_output().unwrap()
     };
-    let (one, most) = status("1");
+    let status = |jobs| {
+        let output = at_bound(&["status"], jobs);
+        assert_eq!(output.status.code(), Some(1));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let one = status("1");
+    let most = most_at_once(&markers);
     assert_eq!(most, 1);
     reset_counts(&markers);
     support::declaration::remove_file(markers.join("release")).unwrap();
-    let (three, most) = status("3");
-    assert_eq!(most, 3);
+    let three = status("3");
+    assert_eq!(most_at_once(&markers), 3);
     assert_eq!(three, one);
     reset_counts(&markers);
 
-    // verify bounds preparation and the end-of-review rechecks alike, and records the bound.
-    let run = fixture.verify(&["--all", "--fingerprint-jobs", "3"], 0);
+    // The Run is still preparing when its scripts meet at the bound. Release them to allow
+    // execution and end-of-review rechecks, which may never exceed the same bound either.
+    support::declaration::remove_file(markers.join("release")).unwrap();
+    let output = at_bound(&["verify", "--wait", "--all"], "3");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(run["fingerprintJobs"], 3);
-    assert!(most_at_once(&markers) <= 3);
+    assert_eq!(most_at_once(&markers), 3);
     reset_counts(&markers);
     let default = fixture.verify(&["--all"], 0);
     assert!(default["fingerprintJobs"].as_u64().unwrap() >= 1);

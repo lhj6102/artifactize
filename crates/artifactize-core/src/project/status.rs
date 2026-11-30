@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cache,
-    config::{Profile, read_workspace_config},
+    config::{ArtifactName, Eval, EvalId, Profile, read_workspace_declarations},
     graph::{Evidence, Graph, Readiness},
     project::VerifyOptions,
     remote::Session,
@@ -36,6 +36,7 @@ pub struct StatusView {
     pub artifacts: Vec<ArtifactState>,
     pub evals: Vec<EvalState>,
     pub counts: Counts,
+    /// Saved records that did not decode in the newest attempts in the required scope.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<store::Unreadable>,
 }
@@ -102,7 +103,9 @@ pub struct Counts {
 
 /// All effects needed by the status projection have finished before this is assembled.
 struct Snapshot<'a> {
-    required: &'a BTreeSet<&'a crate::config::ArtifactName>,
+    required: &'a BTreeSet<&'a ArtifactName>,
+    evals: &'a [&'a Eval],
+    input_errors: &'a BTreeMap<&'a ArtifactName, String>,
     selected_eval_ids: &'a [crate::config::EvalId],
     included_eval_ids: &'a [crate::config::EvalId],
     fingerprints: &'a BTreeMap<&'a crate::config::ArtifactName, cache::PreparedFingerprint>,
@@ -115,7 +118,7 @@ struct Known<'c> {
     cached: BTreeMap<crate::config::EvalId, Claim>,
     previous: BTreeMap<(crate::config::EvalId, crate::types::DefinitionHash), store::Execution>,
     latest: BTreeMap<crate::config::EvalId, LastRequest>,
-    waiting: Vec<store::RequestView>,
+    deferred: BTreeSet<EvalId>,
     unreadable: Vec<store::Unreadable>,
     /// Every key computed so far, by eval.
     keys: BTreeMap<&'c crate::config::EvalId, cache::Key>,
@@ -142,7 +145,7 @@ pub async fn status(
 ) -> Result<StatusView, String> {
     // Options are checked before anything is read.
     super::fingerprint_parallelism(options)?;
-    let config = read_workspace_config(repo).map_err(|error| error.to_string())?;
+    let config = read_workspace_declarations(repo).map_err(|error| error.to_string())?;
     scan(config, state_dir, selection, options, cancellation, None)
         .await
         .map(|(view, _)| view)
@@ -151,7 +154,7 @@ pub async fn status(
 /// [`status`] of a workspace configuration already read, with the claims it found by eval.
 /// With `publish`, what it knows is handed there as its fingerprints come in.
 pub(crate) async fn scan(
-    config: crate::config::RepoConfig,
+    mut config: crate::config::RepoConfig,
     state_dir: Option<&Path>,
     selection: &Selection,
     options: &VerifyOptions,
@@ -159,19 +162,15 @@ pub(crate) async fn scan(
     publish: Option<Publish<'_>>,
 ) -> Result<(StatusView, BTreeMap<crate::config::EvalId, Claim>), String> {
     let parallelism = super::fingerprint_parallelism(options)?;
+    // The forecast needs resolved declarations, not the expansion's syntax and sources.
+    drop(config.program.take());
+    crate::platform::release_free_memory();
     let graph = Graph::new(&config).map_err(|error| error.to_string())?;
-    let selected = selection.resolve(&config)?;
-    let required: BTreeSet<_> = graph
-        .dependency_closure(&selected.roots)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect();
-    let selected_eval_ids: Vec<_> = selected.evals.iter().map(|eval| eval.id.clone()).collect();
-    let included_eval_ids: Vec<_> = selection
-        .included_evals(&config, options.recursive)?
-        .iter()
-        .map(|eval| eval.id.clone())
-        .collect();
+    let plan = selection.plan(&config, &graph, options.recursive)?;
+    let selected_eval_ids: Vec<_> = plan.selected.iter().map(|eval| eval.id.clone()).collect();
+    let included_eval_ids: Vec<_> = plan.included.iter().map(|eval| eval.id.clone()).collect();
+    let required = &plan.required;
+    let evals = &plan.evals;
     let state = store::state_dir(state_dir)?;
     // Read-only: a store record that completed after the local latest counts as reuse without
     // being mirrored, as verify would take it before claiming. --force reads nothing from the
@@ -181,12 +180,28 @@ pub(crate) async fn scan(
     } else {
         Session::open(Some(&state), Some(&config.root))?
     };
+    let targets: BTreeSet<_> = evals
+        .iter()
+        .flat_map(|eval| cache::dependencies(&config, eval))
+        .collect();
+    let input_errors = targets
+        .union(required)
+        .filter_map(|name| {
+            crate::scope::validate_file_target(&config.root, &config.artifacts[*name])
+                .err()
+                .map(|error| (*name, error.to_string()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let projection = graph.projection(required);
     let scope = Scope {
         config: &config,
         graph: &graph,
         selection,
         options,
-        required: &required,
+        required,
+        evals,
+        input_errors: &input_errors,
+        projection: &projection,
         selected_eval_ids: &selected_eval_ids,
         included_eval_ids: &included_eval_ids,
         state: &state,
@@ -194,9 +209,9 @@ pub(crate) async fn scan(
     };
     // Availability is already projected onto the affected evals as PREPARATION_FAILED.
     // Do not let preparing that target discard the other evals' read-only forecasts.
-    let targets = cache::fingerprint_targets(&config, &required)
+    let targets = targets
         .into_iter()
-        .filter(|name| config.artifacts[*name].target_error.is_none())
+        .filter(|name| !input_errors.contains_key(name))
         .collect();
     let fingerprints = match publish {
         None => {
@@ -213,7 +228,7 @@ pub(crate) async fn scan(
     if cancellation.is_cancelled() {
         return Err("Project preparation was cancelled.".into());
     }
-    let view = scope.assemble(&fingerprints, &known)?;
+    let view = scope.assemble(&fingerprints, &known);
     Ok((view, known.cached))
 }
 
@@ -221,9 +236,12 @@ pub(crate) async fn scan(
 struct Scope<'a> {
     config: &'a crate::config::RepoConfig,
     graph: &'a Graph<'a>,
+    projection: &'a crate::graph::Projection<'a, 'a>,
     selection: &'a Selection,
     options: &'a VerifyOptions,
-    required: &'a BTreeSet<&'a crate::config::ArtifactName>,
+    required: &'a BTreeSet<&'a ArtifactName>,
+    evals: &'a [&'a Eval],
+    input_errors: &'a BTreeMap<&'a ArtifactName, String>,
     selected_eval_ids: &'a [crate::config::EvalId],
     included_eval_ids: &'a [crate::config::EvalId],
     state: &'a Path,
@@ -245,7 +263,7 @@ impl<'a> Scope<'a> {
         let mut fingerprints = Fingerprints::new();
         let first = Known::default();
         publish(Progress {
-            view: self.assemble(&fingerprints, &first)?,
+            view: self.assemble(&fingerprints, &first),
             cached: &first.cached,
             checking: self.checking(&fingerprints, &first.cached),
         });
@@ -280,7 +298,7 @@ impl<'a> Scope<'a> {
                 }
                 self.absorb(&mut known, &fingerprints).await?;
                 publish(Progress {
-                    view: self.assemble(&fingerprints, &known)?,
+                    view: self.assemble(&fingerprints, &known),
                     cached: &known.cached,
                     checking: self.checking(&fingerprints, &known.cached),
                 });
@@ -304,10 +322,15 @@ impl<'a> Scope<'a> {
 
     /// What the store says about `fingerprints`, read afresh.
     async fn read(&self, fingerprints: &Fingerprints<'a>) -> Result<Known<'a>, String> {
+        let saved = store::read_attempts(
+            self.state,
+            &self.config.root,
+            self.evals.iter().map(|eval| eval.id.clone()).collect(),
+        )
+        .await?;
         let mut known = Known {
-            latest: store::read_latest_requests(self.state, &self.config.root).await?,
-            waiting: store::read_waiting(self.state, Some(&self.config.root)).await?,
-            unreadable: store::read_unreadable(self.state, Some(&self.config.root)).await?,
+            latest: saved.latest,
+            unreadable: saved.unreadable,
             ..Known::default()
         };
         self.absorb(&mut known, fingerprints).await?;
@@ -321,7 +344,6 @@ impl<'a> Scope<'a> {
         fingerprints: &Fingerprints<'a>,
     ) -> Result<(), String> {
         let new: BTreeMap<&'a crate::config::EvalId, cache::Key> = self
-            .config
             .evals
             .iter()
             .filter(|eval| !known.keys.contains_key(&eval.id))
@@ -340,8 +362,7 @@ impl<'a> Scope<'a> {
             .collect();
         let mut cached = store::read_profiled_executions(
             self.state,
-            self.config
-                .evals
+            self.evals
                 .iter()
                 .filter_map(|eval| {
                     keys.get(&eval.id).map(|key| {
@@ -384,23 +405,35 @@ impl<'a> Scope<'a> {
         known
             .previous
             .extend(store::read_latest_cached(self.state, &stale).await?);
+        let deferred = store::read_deferred(
+            self.state,
+            &self.config.root,
+            cached
+                .iter()
+                .filter_map(|(id, claim)| match claim {
+                    Claim::WaitHuman(execution) => Some((id.clone(), execution.clone())),
+                    _ => None,
+                })
+                .collect(),
+        )
+        .await?;
+        known.deferred.extend(deferred);
         known.cached.extend(cached);
         known.keys.extend(new);
         Ok(())
     }
 
-    fn assemble(
-        &self,
-        fingerprints: &Fingerprints<'a>,
-        known: &Known<'a>,
-    ) -> Result<StatusView, String> {
+    fn assemble(&self, fingerprints: &Fingerprints<'a>, known: &Known<'a>) -> StatusView {
         view::assemble(
             self.config,
             self.graph,
+            self.projection,
             self.selection,
             self.options,
             Snapshot {
                 required: self.required,
+                evals: self.evals,
+                input_errors: self.input_errors,
                 selected_eval_ids: self.selected_eval_ids,
                 included_eval_ids: self.included_eval_ids,
                 fingerprints,
@@ -416,12 +449,7 @@ impl<'a> Scope<'a> {
         fingerprints: &Fingerprints<'a>,
         cached: &BTreeMap<crate::config::EvalId, Claim>,
     ) -> BTreeSet<&'a crate::config::EvalId> {
-        let evals: BTreeMap<_, _> = self
-            .config
-            .evals
-            .iter()
-            .map(|eval| (&eval.id, eval))
-            .collect();
+        let evals: BTreeMap<_, _> = self.evals.iter().map(|eval| (&eval.id, eval)).collect();
         let mut settled = BTreeSet::new();
         let mut checking = BTreeSet::new();
         // Dependency first, so an eval's gates are decided before it; gates in its own cycle
@@ -437,7 +465,7 @@ impl<'a> Scope<'a> {
                         cache::dependencies(self.config, evals[id])
                             .into_iter()
                             .all(|input| {
-                                self.config.artifacts[input].target_error.is_some()
+                                self.input_errors.contains_key(input)
                                     || self.config.artifacts[input].fingerprint.is_none()
                                     || fingerprints.contains_key(input)
                             });

@@ -1,6 +1,6 @@
 //! Dependency edges, strongly connected components, gates, and obligations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use petgraph::{algo::kosaraju_scc, graph::DiGraph};
 use thiserror::Error;
@@ -66,6 +66,53 @@ pub struct Graph<'a> {
     evals: BTreeMap<EvalId, &'a ArtifactName>,
     components: Vec<Component<'a>>,
     schedule: schedule::Schedule<'a>,
+}
+
+/// Evaluation order for a dependency-closed selection in a graph.
+pub(crate) struct Projection<'g, 'a> {
+    graph: &'g Graph<'a>,
+    artifacts: Vec<&'g ArtifactName>,
+    components: BTreeSet<ComponentId>,
+    evals: Vec<&'a EvalId>,
+}
+
+impl<'g> Projection<'g, '_> {
+    pub(crate) fn evaluate(&self, evidence: &BTreeMap<EvalId, Evidence>) -> Evaluation<'g> {
+        self.graph.evaluate_in(
+            evidence,
+            false,
+            &self.evals,
+            self.artifacts.iter().copied(),
+            self.components.iter().copied(),
+        )
+    }
+
+    /// Components have the same upstream obligations for every member. Merge them in
+    /// dependency order rather than walking the same subgraph again for every Artifact.
+    pub(crate) fn unmet(
+        &self,
+        evaluation: &Evaluation<'_>,
+    ) -> BTreeMap<ComponentId, BTreeSet<&ArtifactName>> {
+        let mut unmet: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for &id in &self.components {
+            let component = &self.graph.components[id.index()];
+            if evaluation.artifacts[component.artifacts[0].as_str()].satisfied() {
+                continue;
+            }
+            let own = component
+                .artifacts
+                .iter()
+                .copied()
+                .filter(|name| !evaluation.artifacts[*name].own_satisfied);
+            let upstream = component
+                .dependencies
+                .iter()
+                .filter_map(|dependency| unmet.get(dependency))
+                .flat_map(|names| names.iter().copied());
+            unmet.insert(id, own.chain(upstream).collect());
+        }
+        unmet
+    }
 }
 
 impl<'a> Graph<'a> {
@@ -241,6 +288,36 @@ impl<'a> Graph<'a> {
             .collect())
     }
 
+    /// Precompute the orders for a closure containing all upstream gates and parts.
+    pub(crate) fn projection<'g>(
+        &'g self,
+        required: &BTreeSet<&ArtifactName>,
+    ) -> Projection<'g, 'a> {
+        Projection {
+            graph: self,
+            artifacts: required
+                .iter()
+                .map(|id| {
+                    self.artifacts
+                        .get_key_value(*id)
+                        .expect("required Artifact")
+                        .0
+                })
+                .collect(),
+            components: required
+                .iter()
+                .map(|id| self.artifacts[*id].component)
+                .collect(),
+            evals: self
+                .schedule
+                .order
+                .iter()
+                .copied()
+                .filter(|id| required.contains(self.evals[*id]))
+                .collect(),
+        }
+    }
+
     /// Evaluate the whole graph. Evidence freshness is supplied by the caller;
     /// absent entries are unreviewed, and unrelated entries are ignored.
     pub fn evaluate(&self, evidence: &BTreeMap<EvalId, Evidence>) -> Evaluation<'_> {
@@ -254,8 +331,25 @@ impl<'a> Graph<'a> {
         evidence: &BTreeMap<EvalId, Evidence>,
         errors_block: bool,
     ) -> Evaluation<'_> {
+        self.evaluate_in(
+            evidence,
+            errors_block,
+            &self.schedule.order,
+            self.artifacts.keys(),
+            (0..self.components.len()).map(ComponentId),
+        )
+    }
+
+    fn evaluate_in<'g>(
+        &'g self,
+        evidence: &BTreeMap<EvalId, Evidence>,
+        errors_block: bool,
+        eval_order: &[&'a EvalId],
+        required: impl Iterator<Item = &'g ArtifactName>,
+        components: impl Iterator<Item = ComponentId>,
+    ) -> Evaluation<'g> {
         let mut evals: BTreeMap<EvalId, EvalEvaluation<'_>> = BTreeMap::new();
-        for &id in &self.schedule.order {
+        for &id in eval_order {
             let gates = &self.schedule.gates[id];
             let unmet_gates: Vec<_> = gates
                 .iter()
@@ -342,10 +436,9 @@ impl<'a> Graph<'a> {
                 },
             );
         }
-        let own_satisfied: BTreeMap<_, _> = self
-            .artifacts
-            .iter()
-            .map(|(id, artifact)| {
+        let own_satisfied: BTreeMap<_, _> = required
+            .map(|id| {
+                let artifact = &self.artifacts[id];
                 // An Artifact without evals that is composed of others takes its verdict from
                 // them, which the components below require.
                 let satisfied = artifact.basis
@@ -358,18 +451,22 @@ impl<'a> Graph<'a> {
                 (id, satisfied)
             })
             .collect();
-        let mut satisfied = vec![false; self.components.len()];
-        for (index, component) in self.components.iter().enumerate() {
-            satisfied[index] = component.artifacts.iter().all(|id| own_satisfied[id])
+        let mut satisfied = HashSet::new();
+        for id in components {
+            let component = &self.components[id.index()];
+            if component.artifacts.iter().all(|id| own_satisfied[id])
                 && component
                     .dependencies
                     .iter()
-                    .all(|&dependency| satisfied[dependency.index()]);
+                    .all(|id| satisfied.contains(id))
+            {
+                satisfied.insert(id);
+            }
         }
         // A part's status is part of its parent's, so parts go first; parts never form a cycle.
-        let mut order = Vec::with_capacity(self.artifacts.len());
+        let mut order = Vec::with_capacity(own_satisfied.len());
         let mut placed = BTreeSet::new();
-        for root in self.artifacts.keys() {
+        for &root in own_satisfied.keys() {
             let mut pending = vec![(root, false)];
             while let Some((id, expanded)) = pending.pop() {
                 if expanded {
@@ -382,7 +479,7 @@ impl<'a> Graph<'a> {
         }
         let mut artifacts: BTreeMap<ArtifactName, ArtifactEvaluation> = BTreeMap::new();
         for (id, artifact) in order {
-            let satisfied = satisfied[artifact.component.index()];
+            let satisfied = satisfied.contains(&artifact.component);
             let status = if satisfied {
                 if artifact.basis {
                     ArtifactStatus::Basis

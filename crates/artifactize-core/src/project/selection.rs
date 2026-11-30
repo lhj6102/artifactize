@@ -130,33 +130,65 @@ impl Selection {
         config: &'a RepoConfig,
         recursive: bool,
     ) -> Result<Vec<&'a Eval>, String> {
-        let selected = self.resolve(config)?;
-        let peers = matches!(self, Self::Artifact { .. } | Self::Artifacts { .. });
-        if !recursive && !peers {
-            return Ok(selected.evals);
+        if !recursive && !matches!(self, Self::Artifact { .. } | Self::Artifacts { .. }) {
+            return Ok(self.resolve(config)?.evals);
         }
         let graph = Graph::new(config).map_err(|error| error.to_string())?;
-        let required: BTreeSet<_> = if recursive {
-            graph.dependency_closure(&selected.roots)
-        } else {
-            graph.cycle_members(&selected.roots)
-        }
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect();
-        let included = config
+        Ok(self.plan(config, &graph, recursive)?.included)
+    }
+
+    pub(crate) fn plan<'a>(
+        &self,
+        config: &'a RepoConfig,
+        graph: &Graph<'a>,
+        recursive: bool,
+    ) -> Result<Plan<'a>, String> {
+        let selected = self.resolve(config)?;
+        let required: BTreeSet<_> = graph
+            .dependency_closure(&selected.roots)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .collect();
+        let evals: Vec<_> = config
             .evals
             .iter()
-            .filter(|eval| required.contains(&eval.target));
-        if recursive {
-            return Ok(included.collect());
-        }
-        let selected_ids: BTreeSet<_> = selected.evals.iter().map(|&eval| &eval.id).collect();
-        let peer_evals: Vec<_> = included
-            .filter(|eval| !selected_ids.contains(&eval.id))
+            .filter(|eval| required.contains(&eval.target))
             .collect();
-        Ok(selected.evals.into_iter().chain(peer_evals).collect())
+        let included = if recursive {
+            evals.clone()
+        } else if matches!(self, Self::Artifact { .. } | Self::Artifacts { .. }) {
+            let peers: BTreeSet<_> = graph
+                .cycle_members(&selected.roots)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect();
+            let selected_ids: BTreeSet<_> = selected.evals.iter().map(|eval| &eval.id).collect();
+            selected
+                .evals
+                .iter()
+                .copied()
+                .chain(evals.iter().copied().filter(|eval| {
+                    peers.contains(&eval.target) && !selected_ids.contains(&eval.id)
+                }))
+                .collect()
+        } else {
+            selected.evals.clone()
+        };
+        Ok(Plan {
+            selected: selected.evals,
+            included,
+            required,
+            evals,
+        })
     }
+}
+
+/// A Run and a status forecast use the same execution selection and evidence scope.
+pub(crate) struct Plan<'a> {
+    pub selected: Vec<&'a Eval>,
+    pub included: Vec<&'a Eval>,
+    pub required: BTreeSet<&'a ArtifactName>,
+    pub evals: Vec<&'a Eval>,
 }
 
 fn nonempty<T>(ids: &[T]) -> Result<(), String> {

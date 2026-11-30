@@ -340,6 +340,71 @@ async fn contradictory_rows_are_unreadable_without_aborting_queries_or_verify() 
     );
 }
 
+#[tokio::test]
+async fn status_reports_only_latest_attempts_in_its_required_scope() {
+    let root = owned_run::Root::from(support::os::tempdir());
+    let repo = root.path().join("repo");
+    let state = root.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    for (name, target) in [("app", "app"), ("docs", "docs")] {
+        fs::create_dir_all(repo.join(target)).unwrap();
+        support::declaration::write(&repo, repo.join(format!("{name}.artf")), json!({
+            "name":name, "path":target,
+            "evals":[{"id":"check","title":"Check","payload":{"instruction":"Check."},
+                "profile":{"kind":"runtime","command":support::os::echo_program(),"args":["ok"]}}]
+        }).to_string()).unwrap();
+    }
+    let old = verify(&repo, &state).await;
+    let latest = verify(&repo, &state).await;
+    let check = |name: &str| -> Value {
+        serde_json::from_str(&cli(&repo, &state, &["status", name], true)).unwrap()
+    };
+    let latest_docs = latest
+        .requests
+        .iter()
+        .find(|request| request.eval_id.as_str() == "docs/check")
+        .unwrap();
+    let old_app = old
+        .requests
+        .iter()
+        .find(|request| request.eval_id.as_str() == "app/check")
+        .unwrap();
+    {
+        let db = Connection::open(state.join(DATABASE)).unwrap();
+        // Create the same saved history without the new attempt index to exercise upgrade.
+        db.execute_batch(
+            "DROP TRIGGER request_attempt_insert;
+            DROP TRIGGER request_attempt_delete;
+            DROP INDEX deferred_request_execution;
+            DROP INDEX eval_history;
+            DROP TABLE request_attempts;
+            PRAGMA user_version=13;",
+        )
+        .unwrap();
+        for request in [latest_docs, old_app] {
+            db.execute(
+                "UPDATE requests SET data='not json' WHERE id=?",
+                [&request.id],
+            )
+            .unwrap();
+        }
+    }
+    let status = check("app");
+    assert_eq!(status["evals"][0]["last"]["runId"], latest.run.id.as_str());
+    assert!(status.get("unreadable").is_none(), "{status}");
+    let status = check("docs");
+    assert_eq!(status["unreadable"].as_array().unwrap().len(), 1);
+    assert_eq!(status["unreadable"][0]["id"], latest_docs.id.as_str());
+    let historical: Value = serde_json::from_str(&cli(
+        &repo,
+        &state,
+        &["run", "show", old.run.id.as_str()],
+        true,
+    ))
+    .unwrap();
+    assert_eq!(historical["unreadable"][0]["id"], old_app.id.as_str());
+}
+
 #[test]
 fn valid_lifecycle_json_is_byte_identical_and_legacy_completion_rules_survive() {
     // Independent schema-5 records: ordering, nulls and omissions are part of the old wire format.

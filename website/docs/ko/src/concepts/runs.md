@@ -2,6 +2,8 @@
 
 `artifactize verify`는 선택한 eval을 스케줄링하고 결과를 기록하는 **Run**을 시작합니다. `artifactize status`는 eval을 실행하지 않고 다음 `verify`의 예상 동작을 미리 보여 줍니다. 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 구분해 표시합니다. 선택 범위에 없는 필수 항목에는 `not included`를 표시합니다. `status`는 현재 선택 범위를 기준으로 범위 밖의 eval에 대해서도 예상 동작을 보여 줍니다. 예상 동작에는 선행 Human 승인 요청이 검증 범위에 포함됐는지, 그 요청을 보류할 수 있는지도 반영합니다. 선택한(`included`) eval만 실행 계획과 집계에 넣습니다. 검증 범위를 넓힌 실행 계획을 미리 보려면 `verify`에서 쓸 선택자를 그대로 `status`에 넘기세요.
 
+`status`는 필수 범위에 있는 각 eval의 가장 최근 요청을 확인합니다. 그 과정에서 읽을 수 없는 기록이 있으면 따로 표시합니다. 저장된 Run을 살펴보려면 `artifactize run show RUN_ID`를 사용하세요.
+
 ## 검증 대상 선택하기 {#verify-and-runs}
 
 `verify`에는 선택자(selector) 하나를 지정합니다.
