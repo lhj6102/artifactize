@@ -9,13 +9,11 @@ var WORDS = {
     copy: 'Copy',
     copied: 'Copied',
     pressToCopy: function (keys) { return 'Press ' + keys + ' to copy'; },
-    downloadFor: function (os) { return ['Download', ' for ' + os]; },
   },
   ko: {
     copy: '복사',
     copied: '명령을 복사했습니다',
     pressToCopy: function (keys) { return keys + '를 눌러 복사하세요'; },
-    downloadFor: function (os) { return ['다운로드', os + '용 ']; },
   },
 };
 var TEXT = WORDS[document.documentElement.lang] || WORDS.en;
@@ -58,15 +56,6 @@ function dismissible(box, isOpen, close) {
   var os = detectOS();
   var link = os && menu.querySelector('[data-os="' + os + '"]');
   if (link) {
-    var name = link.querySelector('b').textContent;
-    var words = TEXT.downloadFor(name);
-    var label = main.querySelector('[data-get-label]');
-    var detail = document.createElement('span');
-    detail.className = 'get-os';
-    detail.textContent = words[1];
-    label.textContent = words[0];
-    if (document.documentElement.lang === 'ko') label.insertBefore(detail, label.firstChild);
-    else label.appendChild(detail);
     main.href = link.href;
     main.setAttribute('data-os', os);
     link.setAttribute('aria-current', 'true');
