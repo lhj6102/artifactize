@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""Lay out the landing page and its shared assets, without building the docs."""
+"""Lay out the site's pages and their shared assets, without building the docs."""
 
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 import shutil
 import sys
 
 
 WEBSITE = Path(__file__).resolve().parent
 BRAND = WEBSITE.parent / "assets" / "brand"
+LANDING = WEBSITE / "landing"
 
-# The landing page's languages and where each is served. landing/index.html holds
-# them all: an element with data-locale="ko" appears only on the Korean page, one
-# with data-locale="en" only on the English page, and data-ko-ATTR="value" gives
-# the element's ATTR that value on the Korean page.
-LOCALES = {"en": "index.html", "ko": "ko/index.html"}
+# The parts every page shares (header, footer, settings button). A page names one on a
+# line of its own, <!--#include header.html -->; they are never served by themselves.
+PARTIALS = LANDING / "_partials"
+INCLUDE = re.compile(r"^[ \t]*<!--#include ([\w.-]+) -->[ \t]*\n", re.M)
+
+# A page whose <html> carries data-ko-lang holds its English and Korean versions: an
+# element with data-locale="ko" appears only on the Korean page, one with
+# data-locale="en" only on the English page, and data-ko-ATTR="value" gives the
+# element's ATTR that value on the Korean page. The English page keeps its path and
+# the Korean one is served under ko/ (landing/blog/index.html is /blog/ and /ko/blog/).
+# Every other page is English only.
+LOCALES = ("en", "ko")
+BILINGUAL = re.compile(r"<html\b[^>]*\bdata-ko-lang=")
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
         "source", "track", "wbr"}
 
@@ -134,14 +144,45 @@ def localize(source: str, locale: str) -> str:
     return "".join(out)
 
 
+def address(page: Path) -> str:
+    """The address a page under landing/ is served at."""
+    path = page.as_posix()
+    if path == "404.html":
+        return "/"  # served for every unknown address; its language links lead home
+    return "/" + path.removesuffix("index.html")
+
+
+def expand(source: str, en: str, ko: str) -> str:
+    """The page with its partials in place; {{page-en}} and {{page-ko}} are its addresses."""
+    def include(match: re.Match) -> str:
+        return (PARTIALS / match.group(1)).read_text(encoding="utf-8")
+    return INCLUDE.sub(include, source).replace("{{page-en}}", en).replace("{{page-ko}}", ko)
+
+
+def pages(destination: Path) -> None:
+    """Write every page under landing/ in each of its languages."""
+    for source in sorted(LANDING.rglob("*.html")):
+        page = source.relative_to(LANDING)
+        if page.parts[0] == PARTIALS.name:
+            continue
+        text = source.read_text(encoding="utf-8")
+        en = address(page)
+        if not BILINGUAL.search(text):
+            # An English-only page offers the Korean home page instead.
+            (destination / page).write_text(localize(expand(text, en, "/ko/"), "en"), encoding="utf-8")
+            continue
+        text = expand(text, en, "/ko" + en)
+        for locale, path in (("en", page), ("ko", Path("ko") / page)):
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(localize(text, locale), encoding="utf-8")
+
+
 def layout(destination: Path) -> None:
-    """Copy the same landing layout for the full build and a private preview."""
-    shutil.copytree(WEBSITE / "landing", destination, dirs_exist_ok=True)
-    source = (WEBSITE / "landing" / "index.html").read_text(encoding="utf-8")
-    for locale, path in LOCALES.items():
-        page = destination / path
-        page.parent.mkdir(parents=True, exist_ok=True)
-        page.write_text(localize(source, locale), encoding="utf-8")
+    """Copy the same layout for the full build and a private preview."""
+    shutil.copytree(LANDING, destination, dirs_exist_ok=True,
+                    ignore=lambda folder, names: [PARTIALS.name] if Path(folder) == LANDING else [])
+    pages(destination)
     for name in ("favicon.svg", "favicon.png", "apple-touch-icon.png"):
         shutil.copyfile(BRAND / name, destination / name)
     for name in (

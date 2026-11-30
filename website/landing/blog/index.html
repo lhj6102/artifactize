@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en" data-ko-lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-locale="en">Blog · Artifactize</title>
+<title data-locale="ko">블로그 · Artifactize</title>
+<meta name="description" content="The Artifactize blog. Artifactize lets you declare how each part of a project is checked, by tests, AI agent reviews or a person's sign-off, so agents can fix their work until every check passes."
+      data-ko-content="Artifactize 블로그입니다. Artifactize에서는 프로젝트의 구성 요소마다 테스트, AI 에이전트 리뷰, 사람의 승인 중 어떤 방법으로 확인할지 선언합니다. 에이전트는 모든 확인을 통과할 때까지 결과물을 고칩니다.">
+<link rel="canonical" href="https://artifactize.dev/blog/" data-ko-href="https://artifactize.dev/ko/blog/">
+<link rel="alternate" hreflang="en" href="https://artifactize.dev/blog/">
+<link rel="alternate" hreflang="ko" href="https://artifactize.dev/ko/blog/">
+<link rel="alternate" hreflang="x-default" href="https://artifactize.dev/blog/">
+<meta name="theme-color" content="#090B0F">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Artifactize">
+<meta property="og:url" content="https://artifactize.dev/blog/" data-ko-content="https://artifactize.dev/ko/blog/">
+<meta property="og:locale" content="en_US" data-ko-content="ko_KR">
+<meta property="og:title" content="Artifactize blog" data-ko-content="Artifactize 블로그">
+<meta property="og:image" content="https://artifactize.dev/media/og.jpg" data-ko-content="https://artifactize.dev/media/og.ko.jpg">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="48x48">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<script>
+  (function () {
+    var theme = null;
+    try { theme = localStorage.getItem('mdbook-theme'); } catch (e) {}
+    if (theme && theme.charAt(0) === '"') theme = theme.slice(1, -1);
+    var light = theme === 'light' || (theme !== 'navy' && !!window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+    document.documentElement.classList.add('js');
+  })();
+</script>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/blog/blog.css">
+</head>
+<body>
+<a data-locale="en" class="skip" href="#main">Skip to content</a>
+<a data-locale="ko" class="skip" href="#main">본문으로 건너뛰기</a>
+
+<!--#include header.html -->
+
+<main id="main" class="wrap blog">
+  <header class="blog-head">
+    <h1 data-locale="en">Blog</h1>
+    <h1 data-locale="ko">블로그</h1>
+    <p data-locale="en" class="blog-lede">Artifactize lets you declare how each part of a project is checked: by a test, an AI agent's review or a person's sign-off. Agents then fix their work until every check passes. These posts show how to combine those checks and why it helps.</p>
+    <p data-locale="ko" class="blog-lede">Artifactize에서는 프로젝트의 구성 요소마다 테스트, AI 에이전트 리뷰, 사람의 승인 중 어떤 방법으로 확인할지 선언합니다. 그러면 에이전트가 모든 확인을 통과할 때까지 결과물을 고칩니다. 이 블로그에서는 이런 확인을 조합하는 방법과 그 효과를 다룹니다.</p>
+  </header>
+
+  <ol class="blog-list">
+    <li>
+      <article class="blog-card">
+        <a class="blog-card-link" href="/blog/composable-evaluations/" data-ko-href="/ko/blog/composable-evaluations/">
+          <img src="/blog/composable-evaluations/figures/composed-graph.webp" width="1600" height="900" alt="" decoding="async">
+          <div class="blog-card-text">
+            <p class="post-meta">
+              <time data-locale="en" datetime="2026-11-30">November 30, 2026</time>
+              <time data-locale="ko" datetime="2026-11-30">2026년 11월 30일</time>
+            </p>
+            <h2 data-locale="en"><em>Composable</em> evaluations: define what the result must satisfy</h2>
+            <h2 data-locale="ko"><em>Composable</em> Evaluations: 결과물이 만족해야 할 조건을 정의하세요</h2>
+            <p data-locale="en">Tests, agent reviews and people's sign-offs are all evaluations. Compose them into a graph where each one checks what it checks best, and turn that graph into code.</p>
+            <p data-locale="ko">테스트, 에이전트 리뷰, 사람의 승인은 모두 평가입니다. 각자 잘하는 평가를 맡도록 그래프로 조합하고, 그 그래프를 코드로 옮겨 보세요.</p>
+          </div>
+        </a>
+      </article>
+    </li>
+  </ol>
+</main>
+
+<!--#include footer.html -->
+<!--#include settings.html -->
+
+<script src="/site.js" defer></script>
+</body>
+</html>

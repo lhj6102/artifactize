@@ -166,11 +166,12 @@ pre {
   border-bottom: 1px solid var(--line-soft);
 }
 
+/* The mark on the left, the sections in the exact middle, the download on the right. */
 .top-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   height: var(--header);
 }
 
@@ -191,93 +192,378 @@ pre {
   object-fit: contain;
 }
 
+.brand-logo {
+  justify-self: start;
+  white-space: nowrap;
+}
+
+.brand-logo .mark {
+  max-width: none;
+}
+
 .top-nav {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 
-.top-nav a,
-.top-nav button {
-  padding: 8px 12px;
-  border: 0;
+.top-nav a {
+  padding: 8px 14px;
   border-radius: 9px;
-  background: none;
   color: var(--dim);
   font: 500 15px/1.4 var(--sans);
   text-decoration: none;
-  cursor: pointer;
   transition: color 0.15s, background-color 0.15s;
 }
 
 .top-nav a:hover,
-.top-nav button:hover {
+.top-nav a[aria-current] {
   color: var(--text);
+}
+
+.top-nav a:hover {
   background: var(--panel);
 }
 
-.top-nav .nav-docs {
-  margin-left: 6px;
-  color: var(--text);
-  border: 1px solid var(--line);
-}
-
-.top-nav .nav-docs:hover {
-  border-color: color-mix(in srgb, var(--green) 55%, transparent);
-  background: color-mix(in srgb, var(--green) 8%, transparent);
-}
-
-.top-nav .nav-cta {
-  margin-left: 6px;
+/* Download: a split button, the visitor's OS on the left, every platform behind the arrow. */
+.get {
+  position: relative;
+  justify-self: end;
+  display: inline-flex;
+  border-radius: 999px;
   background: var(--green);
   color: var(--on-green);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--green) 50%, transparent), 0 8px 26px color-mix(in srgb, var(--green) 18%, transparent);
+}
+
+.get-main,
+.get-more {
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.get-main {
+  gap: 7px;
+  padding: 0 15px 0 13px;
+  border-radius: 999px;
+  font: 600 15px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.get-more:not([hidden]) {
+  padding: 0 10px 0 7px;
+  border-left: 1px solid color-mix(in srgb, var(--on-green) 22%, transparent);
+  border-radius: 0 999px 999px 0;
+}
+
+.get:has(.get-more:not([hidden])) .get-main {
+  border-radius: 999px 0 0 999px;
+  padding-right: 12px;
+}
+
+.get-main:hover,
+.get-more:hover,
+.get-more[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--on-green) 12%, transparent);
+}
+
+.get svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+
+.get-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.get-menu {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 290px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 18px 48px var(--shadow);
+}
+
+.get-menu a {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  color: var(--dim);
+  font-size: 13.5px;
+  line-height: 1.35;
+  text-decoration: none;
+}
+
+.get-menu a b {
+  color: var(--text);
+  font-size: 15px;
   font-weight: 600;
 }
 
-.top-nav .nav-cta:hover {
-  background: var(--green-hover);
-  color: var(--on-green);
+.get-menu a:hover {
+  background: var(--panel2);
 }
 
-.top-nav .nav-icon {
-  display: inline-flex;
-  padding: 8px;
+.get-menu a[aria-current] b::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  vertical-align: middle;
 }
 
-.nav-icon svg {
-  width: 20px;
-  height: 20px;
+.get-menu .get-other {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line-soft);
 }
 
-.theme-toggle .i-sun,
-:root[data-theme="light"] .theme-toggle .i-moon {
+.get-menu .get-other a {
+  color: var(--green);
+  font-weight: 600;
+}
+
+/* Below 768 px (as on aside.com) the header keeps the mark and a menu button; the links
+   open in a full-screen menu. The menu needs JS: without it the links stay in the header. */
+.menu-toggle,
+.mnav-close {
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-right: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.menu-toggle svg,
+.mnav-close svg {
+  width: 24px;
+  height: 24px;
+}
+
+.menu-toggle:hover,
+.mnav-close:hover {
+  background: var(--panel);
+}
+
+.mnav {
+  position: fixed;
+  z-index: 70;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.mnav[hidden] {
   display: none;
 }
 
-:root[data-theme="light"] .theme-toggle .i-sun {
-  display: block;
+.mnav-top {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--header);
+  border-bottom: 1px solid transparent;
 }
 
-.only-sm {
-  display: none;
+.mnav-close {
+  display: grid;
 }
 
-@media (max-width: 760px) {
-  .hide-sm {
+.mnav-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding-top: 32px;
+  padding-bottom: 32px;
+  overflow-y: auto;
+}
+
+.mnav-list a {
+  padding: 4px 0;
+  color: var(--text);
+  font: 500 30px/1.25 var(--display);
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+:root:lang(ko) .mnav-list a {
+  font-family: var(--sans);
+}
+
+.mnav-list a:hover,
+.mnav-list a[aria-current] {
+  color: var(--green);
+}
+
+:root.mnav-open {
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .top.has-menu .top-row {
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .top.has-menu .top-nav,
+  .top.has-menu .get {
     display: none;
   }
 
-  .only-sm {
-    display: inline;
+  .menu-toggle:not([hidden]) {
+    display: grid;
   }
 
-  /* Room for the language switch beside Docs and the icons. */
-  .top-nav {
-    gap: 0;
+  .get-menu {
+    width: min(290px, calc(100vw - 2 * var(--gutter)));
   }
+}
 
-  .top-nav .nav-lang {
-    padding-inline: 8px;
+@media (min-width: 768px) {
+  .menu-toggle,
+  .mnav {
+    display: none !important;
+  }
+}
+
+
+/* Settings: the language and theme, in a round button at the bottom right. */
+.prefs {
+  position: fixed;
+  z-index: 55;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
+}
+
+.prefs-toggle {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--glass);
+  -webkit-backdrop-filter: saturate(140%) blur(14px);
+  backdrop-filter: saturate(140%) blur(14px);
+  color: var(--text);
+  box-shadow: 0 10px 30px var(--shadow);
+  cursor: pointer;
+  list-style: none;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.prefs-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.prefs-toggle:hover,
+.prefs[open] .prefs-toggle {
+  border-color: color-mix(in srgb, var(--green) 55%, var(--line));
+  background: var(--panel2);
+}
+
+.prefs-toggle svg {
+  width: 21px;
+  height: 21px;
+}
+
+.prefs-panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  width: 232px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 18px 48px var(--shadow);
+}
+
+.prefs-label {
+  margin: 0 0 8px;
+  color: var(--faint);
+  font: 600 12px/1.2 var(--sans);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.prefs-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.prefs-options + div .prefs-label,
+.prefs-options + .prefs-label {
+  margin-top: 14px;
+}
+
+.prefs-options a,
+.prefs-options button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: none;
+  color: var(--dim);
+  font: 500 14px/1.2 var(--sans);
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+}
+
+.prefs-options a:hover,
+.prefs-options button:hover {
+  color: var(--text);
+  background: var(--panel2);
+}
+
+.prefs-options [aria-current="true"],
+.prefs-options [aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--green) 60%, transparent);
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+  color: var(--text);
+}
+
+.prefs-options svg {
+  width: 16px;
+  height: 16px;
+}
+
+@media print {
+  .prefs,
+  .get {
+    display: none;
   }
 }
 

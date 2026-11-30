@@ -1,20 +1,16 @@
-// artifactize.dev: the theme toggle, play/pause and captions for the promo video on
-// pages that have it, the install downloads and tabs, the story's scroll cue and the desktop
-// recordings. The promo pauses while it is off screen and never autoplays under
-// reduced motion.
+// artifactize.dev: the header's download button, the language and theme settings, play/pause
+// and captions for the promo video on pages that have it, the install downloads and tabs, the
+// story's scroll cue and the desktop recordings. The promo pauses while it is off screen and
+// never autoplays under reduced motion.
 
 // The words this script writes, in the page's language (<html lang>); English otherwise.
 var WORDS = {
   en: {
-    useDark: 'Use the dark theme',
-    useLight: 'Use the light theme',
     copy: 'Copy',
     copied: 'Copied',
     pressToCopy: function (keys) { return 'Press ' + keys + ' to copy'; },
   },
   ko: {
-    useDark: '다크 테마 사용',
-    useLight: '라이트 테마 사용',
     copy: '복사',
     copied: '명령을 복사했습니다',
     pressToCopy: function (keys) { return keys + '를 눌러 복사하세요'; },
@@ -22,28 +18,151 @@ var WORDS = {
 };
 var TEXT = WORDS[document.documentElement.lang] || WORDS.en;
 
-// Theme toggle: dark (the docs' "navy") or light. It writes the docs'
-// localStorage key, so the choice carries across the site.
-(function () {
-  var button = document.querySelector('.theme-toggle');
-  if (!button) return;
-  var root = document.documentElement;
-  function sync() {
-    var light = root.getAttribute('data-theme') === 'light';
-    button.setAttribute('aria-label', light ? TEXT.useDark : TEXT.useLight);
-    var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', light ? '#FFFFFF' : '#090B0F');
-  }
-  button.hidden = false;
-  button.addEventListener('click', function () {
-    var light = root.getAttribute('data-theme') !== 'light';
-    root.setAttribute('data-theme', light ? 'light' : 'dark');
-    try {
-      localStorage.setItem('mdbook-theme', light ? 'light' : 'navy');
-    } catch (e) {}
-    sync();
+// The visitor's desktop OS: 'macos', 'windows' or 'linux'; '' on a phone or tablet.
+function detectOS() {
+  var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  var agent = navigator.userAgent || '';
+  if (/win/i.test(platform) || /Windows/.test(agent)) return 'windows';
+  if (/iPhone|iPad|iPod|Android/.test(agent)) return '';
+  if (/mac/i.test(platform) || /Macintosh|Mac OS X/.test(agent)) return 'macos';
+  return 'linux';
+}
+
+// A disclosure (button + panel) that closes on Escape, on a click outside and when focus
+// leaves it.
+function dismissible(box, isOpen, close) {
+  document.addEventListener('click', function (event) {
+    if (isOpen() && !box.contains(event.target)) close(false);
   });
+  box.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && isOpen()) {
+      close(true);
+      event.preventDefault();
+    }
+  });
+  box.addEventListener('focusout', function (event) {
+    if (isOpen() && event.relatedTarget && !box.contains(event.relatedTarget)) close(false);
+  });
+}
+
+// Header download: one click downloads the app for the visitor's OS; the arrow beside it
+// lists every platform. Without JS, or on a phone, the button leads to the install section.
+(function () {
+  var box = document.querySelector('[data-get]');
+  if (!box) return;
+  var main = box.querySelector('[data-get-main]');
+  var more = box.querySelector('.get-more');
+  var menu = box.querySelector('.get-menu');
+  var os = detectOS();
+  var link = os && menu.querySelector('[data-os="' + os + '"]');
+  if (link) {
+    main.href = link.href;
+    main.setAttribute('data-os', os);
+    link.setAttribute('aria-current', 'true');
+  }
+
+  function open() { return more.getAttribute('aria-expanded') === 'true'; }
+  function close(focus) {
+    more.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    if (focus) more.focus();
+  }
+  more.hidden = false;
+  more.addEventListener('click', function () {
+    var show = !open();
+    more.setAttribute('aria-expanded', show ? 'true' : 'false');
+    menu.hidden = !show;
+  });
+  dismissible(box, open, close);
+})();
+
+// Below 768 px the header shows a menu button instead of its links and download button;
+// it opens the links full screen. Escape, the close button or a wider window closes it.
+(function () {
+  var toggle = document.querySelector('.menu-toggle');
+  var panel = document.getElementById('mnav');
+  if (!toggle || !panel) return;
+  var root = document.documentElement;
+  var close = panel.querySelector('.mnav-close');
+
+  function set(open, focus) {
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    root.classList.toggle('mnav-open', open);
+    if (focus) (open ? close : toggle).focus();
+  }
+
+  toggle.hidden = false;
+  document.querySelector('.top').classList.add('has-menu');
+  toggle.addEventListener('click', function () { set(true, true); });
+  close.addEventListener('click', function () { set(false, true); });
+  panel.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') {
+      set(false, true);
+      event.preventDefault();
+    } else if (event.key === 'Tab') {
+      // Keep focus inside the open menu.
+      var items = panel.querySelectorAll('a, button');
+      var first = items[0];
+      var last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        last.focus();
+        event.preventDefault();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        first.focus();
+        event.preventDefault();
+      }
+    }
+  });
+  if (window.matchMedia) {
+    var wide = window.matchMedia('(min-width: 768px)');
+    var onChange = function (event) { if (event.matches && !panel.hidden) set(false, false); };
+    if (wide.addEventListener) wide.addEventListener('change', onChange);
+    else if (wide.addListener) wide.addListener(onChange);
+  }
+})();
+
+// The header link to the section the page belongs to (Blog) is marked current.
+(function () {
+  var path = location.pathname.replace(/^\/ko\//, '/');
+  Array.prototype.forEach.call(document.querySelectorAll('[data-nav]'), function (link) {
+    var target = link.getAttribute('href').replace(/^\/ko\//, '/');
+    if (path.indexOf(target) === 0) link.setAttribute('aria-current', path === target ? 'page' : 'true');
+  });
+})();
+
+// Settings (bottom right): the language links work without JS; the theme buttons need it.
+// The theme is dark (the docs' "navy") or light, stored under the docs' localStorage key so
+// the choice carries across the site.
+(function () {
+  var box = document.querySelector('[data-prefs]');
+  if (!box) return;
+  var root = document.documentElement;
+  var buttons = box.querySelectorAll('[data-theme-choice]');
+  function sync() {
+    var theme = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    Array.prototype.forEach.call(buttons, function (button) {
+      button.setAttribute('aria-pressed', button.getAttribute('data-theme-choice') === theme ? 'true' : 'false');
+    });
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme === 'light' ? '#FFFFFF' : '#090B0F');
+  }
+  Array.prototype.forEach.call(buttons, function (button) {
+    button.addEventListener('click', function () {
+      var light = button.getAttribute('data-theme-choice') === 'light';
+      root.setAttribute('data-theme', light ? 'light' : 'dark');
+      try {
+        localStorage.setItem('mdbook-theme', light ? 'light' : 'navy');
+      } catch (e) {}
+      sync();
+    });
+  });
+  box.querySelector('[data-theme-choices]').hidden = false;
   sync();
+  dismissible(box, function () { return box.open; }, function (focus) {
+    box.open = false;
+    if (focus) box.querySelector('summary').focus();
+  });
 })();
 
 (function () {
@@ -169,15 +288,7 @@ var TEXT = WORDS[document.documentElement.lang] || WORDS.en;
   if (!install) return;
 
   // A phone gets no download highlight and the Linux commands.
-  function detect() {
-    var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
-    var agent = navigator.userAgent || '';
-    if (/win/i.test(platform) || /Windows/.test(agent)) return 'windows';
-    if (/iPhone|iPad|iPod|Android/.test(agent)) return '';
-    if (/mac/i.test(platform) || /Macintosh|Mac OS X/.test(agent)) return 'macos';
-    return 'linux';
-  }
-  var os = detect();
+  var os = detectOS();
 
   Array.prototype.forEach.call(install.querySelectorAll('.download'), function (link) {
     if (link.getAttribute('data-os') !== os) return;

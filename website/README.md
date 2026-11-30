@@ -1,16 +1,16 @@
 # artifactize.dev
 
-The site for artifactize: the landing page at `/` and the docs at `/docs/` (Korean
-at `/ko/` and `/docs/ko/`), all
+The site for artifactize: the landing page at `/`, the blog at `/blog/` and the docs at
+`/docs/` (Korean at `/ko/`, `/ko/blog/` and `/docs/ko/`), all
 deployed from this directory to Cloudflare Workers (static assets).
 
 | Path | Contents |
 |---|---|
-| `landing/` | The landing page, copied to `dist/` as is except `index.html`, which holds the English and Korean pages (see [Landing page languages](#landing-page-languages)): a short hero, who it is for, the scroll story (`landing/story/`, native ES modules with JSDoc types; see its `README.md`), the terminal recordings and the install block. The development board at `/board/` (`landing/board/`, native ES modules with JSDoc types) reads the repository's branches, pull requests, `main-green` tag and releases from GitHub's public API in the visitor's browser, so it stays live without a redeploy; the note it reads in pull request bodies is defined by the development skills in `.agents/skills/`. Also the shared brand fonts (`landing/fonts/`, with their OFL licenses), the promo media (`landing/media/`), `404.html`, `_headers`, `_redirects` (the Korean docs' former `/docs/kr/` addresses), the install scripts `install.sh` and `install.ps1` (served at `/install.sh` and `/install.ps1`, tested by `.github/workflows/binaries.yml`) and `.assetsignore`, which keeps `jsconfig.json`, `story/README.md` and the `*.artf` declarations out of the deployed site. The brand images and favicons are copied from `../assets/brand/` at build time, and the hero's role animation and example graph images from `../assets/others/`. |
+| `landing/` | The site's pages, copied to `dist/` as is except the HTML pages, which `layout.py` writes in each of their languages with the shared header, footer and settings button from `landing/_partials/` (see [Page languages and shared parts](#page-languages-and-shared-parts)). `index.html` is the landing page: a short hero, who it is for, the scroll story (`landing/story/`, native ES modules with JSDoc types; see its `README.md`), the terminal recordings and the install block. The development board at `/board/` (`landing/board/`, native ES modules with JSDoc types) reads the repository's branches, pull requests, `main-green` tag and releases from GitHub's public API in the visitor's browser, so it stays live without a redeploy; the note it reads in pull request bodies is defined by the development skills in `.agents/skills/`. The blog (`landing/blog/`, see [Blog](#blog)). Also the shared brand fonts (`landing/fonts/`, with their OFL licenses), the promo media (`landing/media/`), `404.html`, `_headers`, `_redirects` (the Korean docs' former `/docs/kr/` addresses), the install scripts `install.sh` and `install.ps1` (served at `/install.sh` and `/install.ps1`, tested by `.github/workflows/binaries.yml`) and `.assetsignore`, which keeps `jsconfig.json`, `story/README.md` and the `*.artf` declarations out of the deployed site. The brand images and favicons are copied from `../assets/brand/` at build time, and the hero's role animation and example graph images from `../assets/others/`. |
 | `docs/` | The user docs as two [mdBook](https://rust-lang.github.io/mdBook/) books sharing `theme/`: `en/` (built into `dist/docs/`) and its Korean translation `ko/` (built into `dist/docs/ko/`), each with `book.toml` and `src/` (`SUMMARY.md` and the chapters). |
 | `build.sh` | Builds everything into `dist/` (gitignored) and checks every internal link. |
-| `layout.py` | Copies the landing page, brand assets and demo GIFs into a destination shared by the build and preview, and writes the landing page in each language. |
-| `preview.py` | Opens a private landing-only HTTP preview in your browser, without mdBook or other Python dependencies. |
+| `layout.py` | Copies the site's pages, brand assets and demo GIFs into a destination shared by the build and preview, and writes each page in each of its languages with the shared parts. |
+| `preview.py` | Opens a private HTTP preview of the site without the docs in your browser, without mdBook or other Python dependencies. |
 | `check-links.py` | The internal link check that `build.sh` runs over `dist/`. |
 | `../assets/brand/` | The sole brand source, generated images and social cards, generator, minimum tool requirements and Artifact declarations. |
 | `make-media.sh` | Re-creates the promo media in `landing/media/` from the promo master (not the social card). |
@@ -19,14 +19,15 @@ deployed from this directory to Cloudflare Workers (static assets).
 
 ## Build and preview
 
-To try just this tree's landing page, run the **preview** Human tool in the landing
-Artifact's Detail, or run this from the workspace root:
+To try this tree's pages, run the **preview** Human tool in the Detail of the landing
+page, the blog or a blog post, or run this from the workspace root:
 
 ```sh
-python3 website/preview.py
+python3 website/preview.py                                         # the landing page
+python3 website/preview.py website/landing/blog/composable-evaluations/   # or any page, or /ko/blog/
 ```
 
-It lays out the page and its shared assets in a private temporary directory, serves
+It lays out the pages and their shared assets in a private temporary directory, serves
 `http://127.0.0.1` on an available port and opens that URL in your default browser.
 Only Python's standard library is needed. `/docs/` is not included; unknown paths
 return the landing page's `404.html` with status 404. Ctrl+C or SIGTERM stops it;
@@ -72,16 +73,38 @@ the same section in both books. Change both books together.
 - The fonts come from `/fonts/fonts.css`, shared with the landing page;
   `theme/fonts/fonts.css` only keeps mdBook from bundling its default fonts.
 
-## Landing page languages
+## Page languages and shared parts
 
-`landing/index.html` is the landing page in English (`/`) and Korean (`/ko/`); `layout.py`
-writes one page per language. An element with `data-locale="en"` appears only on the English
-page and one with `data-locale="ko"` only on the Korean page; elements without it appear on
-both. On the Korean page, `data-ko-ATTR="value"` gives the element's `ATTR` that value, for
-example `data-ko-href` or `data-ko-alt`. Put the Korean element right after its English one
-and change both together; the `docs-landing` Artifact's `translates-ko` eval compares them. The words
-`site.js` writes come from its table for the page's `<html lang>`. The project sentence "Artifactize: Evaluation-driven development for people and AI agents." and the scroll story's graphic
+A page whose `<html>` carries `data-ko-lang="ko"` holds its English and Korean versions in one
+file; `layout.py` writes the English one at its own path and the Korean one under `ko/`
+(`landing/index.html` is `/` and `/ko/`, `landing/blog/index.html` is `/blog/` and `/ko/blog/`).
+An element with `data-locale="en"` appears only on the English page and one with
+`data-locale="ko"` only on the Korean page; elements without it appear on both. On the Korean
+page, `data-ko-ATTR="value"` gives the element's `ATTR` that value, for example `data-ko-href`
+or `data-ko-alt`. Put the Korean element right after its English one and change both together;
+each page's Artifact has a `translates-ko` eval that compares them. The words `site.js` writes
+come from its table for the page's `<html lang>`. The project sentence "Artifactize: Evaluation-driven development for people and AI agents." and the scroll story's graphic
 stay English; the board, the privacy page and `404.html` are English only.
+
+Every page includes the same header, footer and settings button from `landing/_partials/`,
+each named on a line of its own: `<!--#include header.html -->`. The header has the logo (mark and name) on the
+left, Blog, Docs and GitHub in the middle and a Download button on the right that downloads the
+visitor's OS build, with every platform behind its arrow (without JS, or on a phone, it leads to
+the install section). Below 768 px the header keeps the mark and a menu button, which opens the
+links full screen. The settings button at the bottom right switches language and the dark or
+light theme. In a partial, `{{page-en}}` and `{{page-ko}}` become the page's English and Korean
+addresses; an English-only page offers the Korean home page. `_partials/` is not served.
+
+## Blog
+
+`landing/blog/index.html` lists the posts and `landing/blog/blog.css` styles the list and the
+posts. Each post is a folder, `landing/blog/SLUG/`, with `index.html` (English and Korean in one
+file, as above) and the images it shows, referenced by absolute paths
+(`/blog/SLUG/figures/NAME.en.webp`, with `data-ko-src` for a Korean variant). Each post is its
+own Artifact: add `artf blog-SLUG = blog-post!(slug = "SLUG")` to
+`.artifactize/docs/docs-blog.artf` and list it in `docs-blog`'s `parts`. The macro gives it
+reviews of both languages and of what it says about the product, an owner's sign-off, and a
+**preview** Human tool that opens it laid out as on the site.
 
 ## Brand assets
 
