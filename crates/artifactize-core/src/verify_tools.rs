@@ -36,6 +36,16 @@ pub enum PluginResult {
     },
 }
 
+/// Whether `name` is one of the public tools, served or not.
+pub fn is_tool(name: &str) -> bool {
+    tool::ToolId::parse(name).is_some()
+}
+
+/// The Run's `run_show` JSON, read at once and whole, with managed secrets scrubbed.
+pub async fn run_json(context: &runs::Context, run: &crate::types::RunId) -> Result<String, Error> {
+    read::run(context, run).await
+}
+
 impl Call {
     /// Execute an operation in the scope resolved by its transport.
     pub async fn execute(

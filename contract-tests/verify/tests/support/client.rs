@@ -11,6 +11,7 @@ use rmcp::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::Path,
     process::Command,
     sync::{
@@ -24,6 +25,8 @@ pub(crate) struct Host {
     pub pid: u32,
     roots: Arc<Mutex<Vec<Root>>>,
     elicited: Arc<AtomicBool>,
+    /// Each listed tool's declared `outputSchema`, which every successful result must match.
+    outputs: HashMap<String, Value>,
 }
 
 #[derive(Clone)]
@@ -65,12 +68,22 @@ impl Host {
         Self::with_capabilities(command, capabilities, roots).await
     }
 
+    /// A host of `artifactize mcp` started with `options`.
+    pub async fn with_options(mut command: Command, options: &[&str]) -> Self {
+        command.arg("mcp").args(options);
+        Self::launch(command, serde_json::json!({}), None).await
+    }
+
     pub async fn with_capabilities(
         mut command: Command,
-        mut capabilities: Value,
+        capabilities: Value,
         roots: Option<&[&Path]>,
     ) -> Self {
         command.arg("mcp");
+        Self::launch(command, capabilities, roots).await
+    }
+
+    async fn launch(command: Command, mut capabilities: Value, roots: Option<&[&Path]>) -> Self {
         let transport = TokioChildProcess::new(tokio::process::Command::from(command))
             .expect("start stdio server");
         let pid = transport.id().expect("stdio host has a child process");
@@ -97,12 +110,42 @@ impl Host {
             .await
             .unwrap()
             .expect("MCP-STANDARD: negotiate with an independent rmcp stdio client");
+        let outputs = tokio::time::timeout(WATCHDOG, peer.list_all_tools())
+            .await
+            .unwrap()
+            .expect("MCP-STANDARD: tools/list round-trip")
+            .into_iter()
+            .filter_map(|tool| {
+                let schema = Value::Object(tool.output_schema?.as_ref().clone());
+                Some((tool.name.into_owned(), schema))
+            })
+            .collect();
         Self {
             peer,
             pid,
             roots,
             elicited,
+            outputs,
         }
+    }
+
+    /// Assert that `value`, a successful structured result of `name`, matches the schema
+    /// that `tools/list` declared for it.
+    pub fn conforms(&self, name: &str, value: &Value) {
+        let schema = self
+            .outputs
+            .get(name)
+            .unwrap_or_else(|| panic!("MCP-OUTPUT-SCHEMA: {name} declares an outputSchema"));
+        let validator = jsonschema::validator_for(schema)
+            .unwrap_or_else(|error| panic!("MCP-OUTPUT-SCHEMA: {name}'s schema is valid: {error}"));
+        let errors: Vec<_> = validator
+            .iter_errors(value)
+            .map(|error| error.to_string())
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "MCP-OUTPUT-SCHEMA: {name}'s result conforms to its outputSchema: {errors:?}\n{value}"
+        );
     }
 
     pub fn asked_for_input(&self) -> bool {
@@ -137,9 +180,11 @@ impl Host {
     pub async fn tool(&self, clause: &str, name: &str, args: Value) -> Value {
         let result = self.result(name, args).await;
         assert_ne!(result.is_error, Some(true), "{clause}: {name}: {result:?}");
-        result
+        let value = result
             .structured_content
-            .expect("successful tool has structured content")
+            .expect("successful tool has structured content");
+        self.conforms(name, &value);
+        value
     }
 
     pub async fn result(&self, name: &str, args: Value) -> CallToolResult {

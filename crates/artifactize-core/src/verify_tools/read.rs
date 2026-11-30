@@ -6,9 +6,10 @@ use super::{
 };
 use crate::{
     cache, config, diagnostics, inspect, llm, platform, project, query, runs, store,
-    types::RequestId,
+    types::{RequestId, RunId},
 };
 use serde_json::to_string;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn inspect(
@@ -63,10 +64,7 @@ pub(super) async fn inspect(
                 runs::wait_for_change(context, &show.run, bound, cancel).await?;
                 page = page.refreshed();
             }
-            to_string(&query::run_output(
-                &runs::view(context, &show.run).await?,
-                page.as_of(),
-            ))?
+            run_text(context, &show.run, page.as_of()).await?
         }
         Read::Requests(args) => {
             if let Some(run) = &args.run {
@@ -112,15 +110,38 @@ pub(super) async fn inspect(
     };
     // Scrub the complete document before cursor offsets are calculated so a credential
     // split by a page boundary cannot be reconstructed by attaching the pages.
-    let secrets =
-        crate::auth::managed_secrets(state, Some(repo)).map_err(|_| Error::CredentialInventory)?;
+    page.project(context, &scrubbed(context, text)?)
+}
+
+/// The Run as `run_show` reads it without waiting, whole and scrubbed.
+pub(super) async fn run(context: &runs::Context, run: &RunId) -> Result<String, Error> {
+    scrubbed(
+        context,
+        run_text(context, run, OffsetDateTime::now_utc()).await?,
+    )
+}
+
+async fn run_text(
+    context: &runs::Context,
+    run: &RunId,
+    as_of: OffsetDateTime,
+) -> Result<String, Error> {
+    Ok(to_string(&query::run_output(
+        &runs::view(context, run).await?,
+        as_of,
+    ))?)
+}
+
+fn scrubbed(context: &runs::Context, text: String) -> Result<String, Error> {
+    let secrets = crate::auth::managed_secrets(Some(context.state()), Some(context.repo()))
+        .map_err(|_| Error::CredentialInventory)?;
     if !secrets.is_empty() {
         let mut value = serde_json::from_str(&text)?;
         if secrets.scrub_json(&mut value) {
-            return page.project(context, &to_string(&value)?);
+            return Ok(to_string(&value)?);
         }
     }
-    page.project(context, &text)
+    Ok(text)
 }
 
 async fn verify_request_project(context: &runs::Context, request: &RequestId) -> Result<(), Error> {
