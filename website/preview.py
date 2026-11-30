@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Open a private, landing-only preview; stop and clean up when it is idle."""
+"""Open a private preview of the site without the docs; stop and clean up when it is idle.
+
+    python3 website/preview.py [PAGE]
+
+PAGE is the page to open first: a folder or file under website/landing/, such as a blog
+post's folder, or an address such as /ko/blog/. Without it the landing page opens.
+"""
 
 from functools import partial
 from http import HTTPStatus
@@ -14,7 +20,7 @@ import webbrowser
 
 # The preview owns only its temporary layout, never generated files in this worktree.
 sys.dont_write_bytecode = True
-from layout import layout
+from layout import LANDING, address, layout
 
 
 # A launch tool outlives the reviewer: close forgotten previews after half an hour.
@@ -60,8 +66,25 @@ class LandingServer(ThreadingHTTPServer):
         self.timeout = POLL_SECONDS
 
 
+def start_page(argument: str | None) -> str:
+    """The address to open first: the landing page, a page under landing/ or an address."""
+    if not argument:
+        return "/"
+    path = Path(argument)
+    if not path.exists() and argument.startswith("/"):
+        return argument
+    path = path.resolve()
+    if not path.is_relative_to(LANDING):
+        sys.exit(f"preview: {argument} is not under {LANDING}")
+    page = path.relative_to(LANDING)
+    return address(page / "index.html" if path.is_dir() else page)
+
+
 def main() -> None:
-    print("Landing preview only: /docs/ is not part of this preview.", flush=True)
+    if len(sys.argv) > 2:
+        sys.exit("usage: python3 website/preview.py [PAGE]")
+    start = start_page(sys.argv[1] if len(sys.argv) == 2 else None)
+    print("Site preview without the docs: /docs/ is not part of this preview.", flush=True)
     stopped = threading.Event()
     previous = {}
 
@@ -76,7 +99,7 @@ def main() -> None:
             directory = Path(temporary)
             layout(directory)
             with LandingServer(directory) as server:
-                url = f"http://127.0.0.1:{server.server_port}/"
+                url = f"http://127.0.0.1:{server.server_port}{start}"
                 print(f"Preview: {url} (temporary files: {directory})", flush=True)
                 if not webbrowser.open(url):
                     print("Browser did not open; visit the preview URL above.", flush=True)

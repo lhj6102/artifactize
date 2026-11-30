@@ -1,0 +1,136 @@
+// The blog at artifactize.dev/blog/ (Korean at /ko/blog/): the post list and its styles. Each
+// post is its own Artifact, made by blog-post! below; add a post with one more line at the end.
+
+tool blog-preview = {
+  human preview = command(
+      command = "python3",
+      args = ["../../preview.py", "@{path self}"],
+      description = "Open the blog's post list in your browser, laid out as on the site with its header, footer and settings button.",
+      kind = "launch",
+    )
+}
+
+tool blog-post-preview = {
+  human preview = command(
+      command = "python3",
+      args = ["../../../preview.py", "@{path self}"],
+      description = "Open @{artf self} in your browser, laid out as on the site; switch between English and Korean and between dark and light with the settings button at the bottom right.",
+      kind = "launch",
+    )
+}
+
+artf docs-blog : files & blog-preview = {
+  parts = [blog-composable-evaluations]
+  path = "website/landing/blog/"
+  // The list and the shared styles; each post has its own Artifact and evals.
+  fingerprint = { files = ["index.html", "blog.css"] }
+
+  eval follows-rules : standard = {
+    title = "The post list is plain for a first-time reader"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-writer-introduction}. Read index.html of @{artf docs-blog}. It holds the English post list and its
+      Korean translation: elements with data-locale="ko" and the values of data-ko-* attributes appear only on the Korean
+      page. Review the English page's visible text, its title and its descriptions against W-INTRO-FIRST-READER,
+      W-INTRO-PLAIN-LANGUAGE and W-INTRO-NO-RAMBLING; the other W- items are for the landing page. The lines
+      <!--#include NAME --> insert the site's shared header, footer and settings button, which are reviewed with the landing page.
+      Check also that every post listed links to an existing post folder and shows that post's title and date.
+    """
+  }
+
+  eval follows-write-in-korean : standard = {
+    title = "The Korean post list follows the Korean writing rules"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-write-in-korean}. Read index.html of @{artf docs-blog}: its Korean text is in elements with
+      data-locale="ko" and in data-ko-* attribute values. Check that Korean prose against every K- item. Post titles keep
+      the product's English terms by design (per K-TERMS). Code, paths and links are not prose.
+    """
+  }
+
+  eval translates-ko : standard = {
+    title = "The Korean post list says the same as the English one"
+    red_at = "P1"
+    instruction = """
+      index.html of @{artf docs-blog} holds the English post list (served at /blog/) and its Korean translation (served
+      at /ko/blog/). The site build keeps an element with data-locale="en" only on the English page and one with
+      data-locale="ko" only on the Korean page, keeps elements without data-locale on both, and on the Korean page gives
+      an element's ATTR the value of its data-ko-ATTR attribute. Compare the two pages:
+      - every text a reader sees or hears (headings, paragraphs, dates, the title, descriptions, Open Graph text) has its
+        Korean counterpart with the same meaning;
+      - every Korean link reaches the Korean page of the same target: /blog/X/ becomes /ko/blog/X/; the canonical, hreflang
+        and Open Graph addresses match the page they are on.
+    """
+  }
+}
+
+// A blog post: the folder website/landing/blog/SLUG/ with index.html (the English and Korean
+// post in one file, as the landing page does) and the figures it shows.
+artf! blog-post(slug) : files & blog-post-preview = {
+  path = "website/landing/blog/@{param slug}/"
+  tags = ["type:post"]
+
+  eval follows-rules : standard = {
+    title = "The English post is clear for a first-time reader"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-writer-introduction}. Read index.html of @{artf self}: the English post is every element without
+      data-locale or with data-locale="en", with attributes as written. Review its visible text, image alt text, title and
+      descriptions against W-INTRO-FIRST-READER, W-INTRO-PLAIN-LANGUAGE and W-INTRO-NO-RAMBLING; the other W- items are for
+      the landing page. A post may assume a reader who came for its topic, but it explains Artifactize's own terms (artifact,
+      eval, Run, GREEN) when they first appear. The lines <!--#include NAME --> insert the site's shared header, footer and
+      settings button, which are reviewed with the landing page. Look at each figure with the read or view tools and check
+      that its alt text describes it and its caption fits the paragraph around it.
+    """
+  }
+
+  eval follows-write-in-korean : standard = {
+    title = "The Korean post follows the Korean writing rules"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-write-in-korean}. Read index.html of @{artf self}: the Korean post is in elements with
+      data-locale="ko" and in data-ko-* attribute values. Check every Korean sentence against every K- item; a sentence that
+      is grammatical but reads as translated violates K-NATURAL. Code, commands, file paths and links are not prose.
+      Section headings that name the post's own concepts in English (Goal Loop, Composable Evaluations) are deliberate.
+    """
+  }
+
+  eval translates-ko : standard = {
+    title = "The Korean post conveys the same content and links as the English one"
+    red_at = "P1"
+    instruction = """
+      index.html of @{artf self} holds the English post (served at /blog/SLUG/) and its Korean translation (served at
+      /ko/blog/SLUG/). The site build keeps an element with data-locale="en" only on the English page and one with
+      data-locale="ko" only on the Korean page, keeps elements without data-locale on both, and on the Korean page gives an
+      element's ATTR the value of its data-ko-ATTR attribute. Compare the two posts:
+      - K-COMPLETE: every text a reader sees or hears (headings, paragraphs, table cells, figure captions, image alt text,
+        the title, the descriptions and Open Graph text) has its Korean counterpart in the same place;
+      - K-MEANING: each Korean element says the same facts and makes the same claims as its English counterpart. Splitting
+        sentences or reordering clauses for natural Korean is encouraged and never a violation;
+      - K-SAME-TARGETS: Korean links reach the same targets, except that /docs/... becomes /docs/ko/..., /blog/... becomes
+        /ko/blog/... and the landing page becomes /ko/; the canonical, hreflang and Open Graph addresses match the page;
+        a Korean figure shows the .ko image where one exists and otherwise the same image. Code blocks stay identical.
+    """
+  }
+
+  eval matches-product : standard = {
+    title = "What the post says about Artifactize is true"
+    red_at = "P1"
+    instruction = """
+      Read the English post in index.html of @{artf self} and check every claim it makes about Artifactize against
+      @{artf docs-en}: the kinds of eval and how each decides, how declarations are written (artf, eval, runtime, deps,
+      instruction slots that name another Artifact, profiles in .artfprofiles, the .artifactize/ folder), what verify does and
+      prints, Runs, reuse of results whose inputs did not change, the desktop app's parts, and Artifact tools and sessions.
+      Every code block must be valid declaration syntax and every command must exist. The post's figures are stills from an
+      explainer video; their example projects (an app with CSV export, a game, a 3D model, a translated book) are
+      illustrations, but the product behavior they show must agree with the docs.
+    """
+  }
+
+  eval approved : human = {
+    title = "The owner approves the post for publishing"
+    instruction = "Open @{artf self} with the preview tool and read it in English and in Korean (the settings button at the bottom right switches language and theme). Submit GREEN when the owner approves publishing it; otherwise submit RED with an issue for each change required."
+  }
+}
+
+artf blog-composable-evaluations = blog-post!(slug = "composable-evaluations")

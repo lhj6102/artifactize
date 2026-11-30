@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en" data-ko-lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-locale="en">Composable evaluations: define what the result must satisfy · Artifactize</title>
+<title data-locale="ko">Composable Evaluations: 결과물이 만족해야 할 조건을 정의하세요 · Artifactize</title>
+<meta name="description" content="Tests, AI agent reviews and people's sign-offs are all evaluations. Compose them into a graph where each one checks what it checks best, and let agents work until every result passes."
+      data-ko-content="테스트, AI 에이전트 리뷰, 사람의 승인은 모두 평가입니다. 각자 잘하는 평가를 맡도록 그래프로 조합하고, 모든 결과물이 통과할 때까지 에이전트에게 맡기는 방법을 소개합니다.">
+<link rel="canonical" href="https://artifactize.dev/blog/composable-evaluations/" data-ko-href="https://artifactize.dev/ko/blog/composable-evaluations/">
+<link rel="alternate" hreflang="en" href="https://artifactize.dev/blog/composable-evaluations/">
+<link rel="alternate" hreflang="ko" href="https://artifactize.dev/ko/blog/composable-evaluations/">
+<link rel="alternate" hreflang="x-default" href="https://artifactize.dev/blog/composable-evaluations/">
+<meta name="theme-color" content="#090B0F">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Artifactize">
+<meta property="og:url" content="https://artifactize.dev/blog/composable-evaluations/" data-ko-content="https://artifactize.dev/ko/blog/composable-evaluations/">
+<meta property="og:locale" content="en_US" data-ko-content="ko_KR">
+<meta property="og:title" content="Composable evaluations: define what the result must satisfy" data-ko-content="Composable Evaluations: 결과물이 만족해야 할 조건을 정의하세요">
+<meta property="og:description" content="Tests, AI agent reviews and people's sign-offs are all evaluations. Compose them into a graph where each one checks what it checks best."
+      data-ko-content="테스트, AI 에이전트 리뷰, 사람의 승인은 모두 평가입니다. 각자 잘하는 평가를 맡도록 그래프로 조합하세요.">
+<meta property="og:image" content="https://artifactize.dev/blog/composable-evaluations/figures/composed-graph.webp">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="An evaluation graph: App Features, Spec, Test Policy, Test Code, Design, UX Graph and App, joined by runtime tests, agent reviews and human reviews."
+      data-ko-content="평가 그래프: App Features, Spec, Test Policy, Test Code, Design, UX Graph, App이 런타임 테스트, 에이전트 리뷰, 사람의 리뷰로 이어져 있습니다.">
+<meta property="article:published_time" content="2026-11-30">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="48x48">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/pretendard/PretendardVariable.subset.91.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+  (function () {
+    var theme = null;
+    try { theme = localStorage.getItem('mdbook-theme'); } catch (e) {}
+    if (theme && theme.charAt(0) === '"') theme = theme.slice(1, -1);
+    var light = theme === 'light' || (theme !== 'navy' && !!window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+    document.documentElement.classList.add('js');
+  })();
+</script>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/blog/blog.css">
+</head>
+<body>
+<a data-locale="en" class="skip" href="#main">Skip to content</a>
+<a data-locale="ko" class="skip" href="#main">본문으로 건너뛰기</a>
+
+<!--#include header.html -->
+
+<main id="main">
+<article class="post">
+  <header class="post-head">
+    <p class="post-meta">
+      <a data-locale="en" href="/blog/">Blog</a>
+      <a data-locale="ko" href="/ko/blog/">블로그</a>
+      <span aria-hidden="true">·</span>
+      <time data-locale="en" datetime="2026-11-30">November 30, 2026</time>
+      <time data-locale="ko" datetime="2026-11-30">2026년 11월 30일</time>
+    </p>
+    <h1 data-locale="en"><em>Composable</em> evaluations: define what the result must satisfy</h1>
+    <h1 data-locale="ko"><em>Composable</em> Evaluations: 결과물이 만족해야 할 조건을 정의하세요</h1>
+    <p data-locale="en" class="post-lede">An agent makes a result, the result is evaluated, and the agent fixes it until it passes. This post follows that loop from a single check to a graph of evaluations, where tests, agents and people each judge what they judge best, and shows how Artifactize turns that graph into code.</p>
+    <p data-locale="ko" class="post-lede">에이전트가 결과물을 만들면 평가를 받고, 통과할 때까지 고칩니다. 이 글에서는 평가 하나로 돌던 이 반복이 평가 그래프로 커지는 과정을 따라갑니다. 테스트, 에이전트, 사람이 각자 잘하는 평가를 맡는 구조를 살펴보고, Artifactize로 이 그래프를 코드로 옮기는 방법을 소개합니다.</p>
+  </header>
+
+  <div class="post-body">
+    <h2 data-locale="en" id="goal-loop">The goal loop</h2>
+    <h2 data-locale="ko" id="goal-loop">Goal Loop</h2>
+    <p data-locale="en">Most work with AI agents already runs as a loop. An agent makes a result, and the result gets evaluated. If it fails, the agent fixes the problem, improves the result and repeats until it passes.</p>
+    <p data-locale="ko">AI 에이전트와 하는 작업은 대부분 이미 반복 구조로 돌아갑니다. 에이전트가 결과물을 만들고 평가를 받습니다. 실패하면 문제를 고쳐서 결과물을 개선하고, 통과할 때까지 반복합니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/goal-loop.webp" width="1600" height="900" alt="A Result card at version two, an Evaluation that failed with a red cross, and two arrows that close the loop between them."
+           data-ko-alt="버전 2인 Result 카드와 빨간 X로 실패를 표시한 Evaluation이 두 화살표로 이어져 반복 고리를 이룹니다.">
+      <figcaption data-locale="en">The goal loop: a result is evaluated, fixed and evaluated again until it passes.</figcaption>
+      <figcaption data-locale="ko">Goal Loop: 결과물을 평가하고, 고치고, 통과할 때까지 다시 평가합니다.</figcaption>
+    </figure>
+    <p data-locale="en">The loop is only as good as its evaluation. So the first question is what can count as one.</p>
+    <p data-locale="ko">이 반복의 품질은 평가가 정합니다. 그러니 먼저 무엇이 평가가 될 수 있는지부터 짚어 보겠습니다.</p>
+
+    <h2 data-locale="en" id="evaluation">Anything that can judge a result is an evaluation</h2>
+    <h2 data-locale="ko" id="evaluation">결과물을 판단할 수 있다면 모두 평가입니다</h2>
+    <p data-locale="en">A test the computer runs, an agent's review, or a person checking it directly: any of them can be an evaluation. And there doesn't have to be just one. You can apply several at once, and each has its own strengths. A test is exact and repeatable. An agent can judge qualities no test can express, and it doesn't tire of checking again. A person brings taste and the final say.</p>
+    <p data-locale="ko">컴퓨터로 실행되는 테스트도, 에이전트의 리뷰도, 사람이 직접 확인하는 것도 모두 평가가 될 수 있습니다. 그리고 평가가 꼭 하나일 필요는 없습니다. 여러 평가를 동시에 적용할 수 있고, 평가마다 장점이 다릅니다. 테스트는 정확하고 언제 돌려도 결과가 같습니다. 에이전트는 테스트로 표현하기 어려운 품질을 판단하고, 몇 번이고 지치지 않고 다시 확인합니다. 사람은 취향과 안목으로 최종 판단을 내립니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/three-evaluations.en.webp" width="1600" height="900" alt="One Result card with three evaluations around it: a blue runtime test, an orange agent review and a green human review."
+           data-ko-src="/blog/composable-evaluations/figures/three-evaluations.ko.webp"
+           data-ko-alt="Result 카드 하나를 파란색 런타임 테스트, 주황색 에이전트 리뷰, 초록색 사람의 리뷰가 함께 평가합니다.">
+      <figcaption data-locale="en">Three kinds of evaluation on one result: a runtime test, an agent review and a human review.</figcaption>
+      <figcaption data-locale="ko">결과물 하나에 런타임 테스트, 에이전트 리뷰, 사람의 리뷰를 함께 적용합니다.</figcaption>
+    </figure>
+    <p data-locale="en">Artifactize calls each of these an <strong>eval</strong>. A runtime eval runs a command and reads its exit code. An Agent eval has an AI agent review the result against criteria you write. A Human eval waits for a person's sign-off.</p>
+    <p data-locale="ko">Artifactize에서는 이런 평가 하나하나를 <strong>eval</strong>이라고 부릅니다. runtime eval은 명령을 실행해 종료 코드로 판단합니다. Agent eval은 직접 적어 둔 기준으로 AI 에이전트가 결과물을 리뷰합니다. Human eval은 사람의 승인을 기다립니다.</p>
+
+    <h2 data-locale="en" id="like-programming">Like programming</h2>
+    <h2 data-locale="ko" id="like-programming">마치 프로그래밍처럼</h2>
+    <p data-locale="en">Once evaluations are separate things, you can declare which ones a result must satisfy. Artifacts and evaluations then play the roles of variables and functions in code. An <strong>artifact</strong> is a named result, such as a folder of code, a design or a document, and an evaluation is a function that takes it and returns pass or fail.</p>
+    <p data-locale="ko">평가를 하나씩 떼어 놓고 보면, 결과물이 어떤 평가를 만족해야 하는지 선언할 수 있습니다. 코드에서 변수와 함수가 하는 역할을 아티팩트와 평가가 맡는 셈입니다. <strong>아티팩트</strong>는 코드 폴더, 디자인, 문서처럼 이름을 붙인 결과물이고, 평가는 아티팩트를 받아 통과 또는 실패를 돌려주는 함수입니다.</p>
+    <p data-locale="en">Combine evaluations this way, and you limit the range of possible results. An agent could produce many different apps. Only a few of them pass the tests, satisfy the design and are easy to use.</p>
+    <p data-locale="ko">이렇게 평가를 조합하면 나올 수 있는 결과물의 범위를 제한할 수 있습니다. 에이전트가 만들 수 있는 앱은 수없이 많지만, 테스트를 통과하고 디자인을 만족하면서 사용하기도 편한 앱은 몇 개 되지 않습니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/solution-space.en.webp" width="1600" height="900" alt="An App with three evaluations, written as a declaration on the right, and below it a field of possible results where only the cell that passes the tests, satisfies the design and is easy to use is highlighted."
+           data-ko-src="/blog/composable-evaluations/figures/solution-space.ko.webp"
+           data-ko-alt="App에 붙은 평가 세 개를 오른쪽에 선언으로 적었습니다. 그 아래 결과물 공간에서는 테스트를 통과하고 디자인을 만족하며 사용하기 편한 칸만 강조되어 있습니다.">
+      <figcaption data-locale="en">Each evaluation rules results out. Only what passes all three remains.</figcaption>
+      <figcaption data-locale="ko">평가마다 조건에 맞지 않는 결과물을 걸러 냅니다. 세 평가를 모두 통과한 결과물만 남습니다.</figcaption>
+    </figure>
+    <p data-locale="en">This is a different way to direct an agent. A prompt and a skill describe how to work: read the design, write the tests first, run them, fix what fails, then ask a person to check. A declaration doesn't define how to make the result. It defines what the result must satisfy, and leaves the method to the agent.</p>
+    <p data-locale="ko">에이전트에게 일을 맡기는 방식도 달라집니다. 프롬프트와 스킬은 일하는 방법을 적습니다. 디자인을 읽고, 테스트부터 작성하고, 실행해서 실패한 부분을 고친 뒤 사람에게 확인을 요청하라는 식입니다. 선언은 어떻게 만드는지가 아니라 무엇을 만족해야 하는지를 정의하고, 방법은 에이전트에게 맡깁니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/procedural-declarative.en.webp" width="1600" height="900" alt="On the left, a prompt and a SKILL.md listing five steps to build the app; an arrow points to the right, where an App declares three evaluations."
+           data-ko-src="/blog/composable-evaluations/figures/procedural-declarative.ko.webp"
+           data-ko-alt="왼쪽에는 앱을 만드는 다섯 단계를 적은 프롬프트와 SKILL.md가 있고, 화살표가 가리키는 오른쪽에는 평가 세 개를 선언한 App이 있습니다.">
+      <figcaption data-locale="en">Procedural, how to work, against declarative, what the result must satisfy.</figcaption>
+      <figcaption data-locale="ko">일하는 방법을 적는 절차형과 만족할 조건을 적는 선언형을 비교합니다.</figcaption>
+    </figure>
+
+    <h2 data-locale="en" id="criteria-again">Results of evaluation become criteria again</h2>
+    <h2 data-locale="ko" id="criteria-again">평가의 결과물이 다시 평가 기준이 됩니다</h2>
+    <p data-locale="en">Seen as programming, we can go further, because the result of an evaluation can be used again in another evaluation. The code a test runs and the design an agent reviews against are results too. They are artifacts.</p>
+    <p data-locale="ko">프로그래밍으로 바라보면 여기서 더 나아갈 수 있습니다. 평가의 결과물을 다른 평가에 다시 쓸 수 있기 때문입니다. 테스트가 실행하는 코드도, 에이전트가 리뷰할 때 기준으로 삼는 디자인 기획도 결과물, 곧 아티팩트입니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/results-become-artifacts.en.webp" width="1600" height="900" alt="Test Code feeds the runtime test and Design feeds the agent review of the App. All three cards are now labelled artifact, and question marks stand where nothing checks Test Code or Design yet."
+           data-ko-src="/blog/composable-evaluations/figures/results-become-artifacts.ko.webp"
+           data-ko-alt="Test Code는 App의 런타임 테스트에, Design은 App의 에이전트 리뷰에 쓰입니다. 세 카드 모두 artifact로 표시되었고, Test Code와 Design 앞에는 아직 평가가 없다는 뜻으로 물음표가 있습니다.">
+      <figcaption data-locale="en">Test Code and Design are artifacts too, and nothing checks them yet.</figcaption>
+      <figcaption data-locale="ko">Test Code와 Design도 아티팩트지만, 아직 이 둘을 평가하는 것은 없습니다.</figcaption>
+    </figure>
+    <p data-locale="en">Then couldn't these new artifacts be evaluated results as well? A person looks at the design and approves it, because a design has no single right answer. An agent checks the test code against the spec, and it helps if the agent also knows how the project wants things tested. So two more artifacts join the graph, a Spec and a Test Policy, each read by its own agent review of the tests.</p>
+    <p data-locale="ko">그렇다면 이 새로운 아티팩트들도 평가를 거친 결과물로 만들 수 있지 않을까요? 디자인 기획은 사람이 보고 검증합니다. 정답이 없는 문제니까요. 테스트 코드는 에이전트가 스펙에 맞는지 살펴봅니다. 어떻게 테스트할지도 참고하면 더 좋겠죠. 그래서 Spec과 Test Policy 아티팩트를 추가하고, 테스트 코드가 각각을 만족하는지 에이전트가 따로 리뷰하게 합니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/spec-test-policy.en.webp" width="1600" height="900" alt="Spec and Test Policy each feed an agent review of Test Code, a human review approves Design, and Test Code and Design lead into the App."
+           data-ko-src="/blog/composable-evaluations/figures/spec-test-policy.ko.webp"
+           data-ko-alt="Spec과 Test Policy가 각각 Test Code의 에이전트 리뷰로 이어지고, Design은 사람이 리뷰합니다. Test Code와 Design은 다시 App으로 이어집니다.">
+      <figcaption data-locale="en">Every gate on the way to the App now has an evaluation of its own.</figcaption>
+      <figcaption data-locale="ko">App에 이르는 관문마다 평가가 하나씩 생겼습니다.</figcaption>
+    </figure>
+    <p data-locale="en">This way, the gates to the final artifact are built from the evaluations that runtimes, agents and people each do well.</p>
+    <p data-locale="ko">이렇게 최종 아티팩트로 가는 관문을 런타임, 에이전트, 사람이 각자 잘하는 평가의 조합으로 만듭니다.</p>
+
+    <h2 data-locale="en" id="leverage">Put people where their judgment counts most</h2>
+    <h2 data-locale="ko" id="leverage">사람의 판단은 레버리지가 큰 곳에</h2>
+    <p data-locale="en">Right now, a person judges whether the app is good to use, and has to do it again after every change. What if an agent checked whether the app follows a UX graph instead? Move people's evaluations to where their leverage is greatest, and hand the rest to agents through derived artifacts.</p>
+    <p data-locale="ko">지금은 앱이 사용하기 좋은지를 사람이 평가하고 있고, 바뀔 때마다 다시 봐야 합니다. 앱이 UX 그래프를 만족하는지 에이전트가 확인하게 하면 어떨까요? 사람의 평가는 레버리지가 큰 곳으로 옮기고, 나머지는 파생 아티팩트를 통해 에이전트가 맡도록 바꿀 수 있습니다.</p>
+    <p data-locale="en">Let people manage the core app features, and have agents check that the spec and the UX graph satisfy them.</p>
+    <p data-locale="ko">핵심 앱 기능은 사람이 관리하고, 스펙과 UX 그래프가 그 기능을 만족하는지는 에이전트가 확인하게 합시다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/composed-graph.webp" width="1600" height="900" alt="The full graph: a human review approves App Features; agent reviews check Spec and UX Graph against it; Spec and Test Policy feed agent reviews of Test Code; a human review approves Design; and a runtime test and two agent reviews check the App."
+           data-ko-alt="완성된 그래프입니다. App Features는 사람이 승인하고, Spec과 UX Graph가 App Features를 만족하는지는 에이전트가 리뷰합니다. Spec과 Test Policy는 Test Code의 에이전트 리뷰로, Design은 사람의 리뷰로 이어지고, App은 런타임 테스트와 에이전트 리뷰 두 개로 평가합니다.">
+      <figcaption data-locale="en">People approve App Features and the Design; agents check everything derived from them; a test runs the code.</figcaption>
+      <figcaption data-locale="ko">사람은 App Features와 Design을 승인하고, 여기서 파생된 아티팩트는 에이전트가 확인하며, 코드는 테스트가 실행합니다.</figcaption>
+    </figure>
+    <p data-locale="en">The rigor of tests, the qualitative judgment and persistence of agents, the taste and eye of people: each goes to the evaluation that needs it.</p>
+    <p data-locale="ko">테스트의 엄밀함, 에이전트의 정성적인 판단과 끈기, 사람의 취향과 안목이 각각 필요한 평가에 배치됩니다.</p>
+
+    <h2 data-locale="en" id="composable"><em>Composable</em> evaluations</h2>
+    <h2 data-locale="ko" id="composable"><em>Composable</em> Evaluations</h2>
+    <p data-locale="en">Side by side, the parallel with a program is direct.</p>
+    <p data-locale="ko">프로그램과 나란히 놓고 보면 둘이 얼마나 닮았는지 바로 보입니다.</p>
+    <div class="post-table">
+      <table>
+        <thead>
+          <tr><th scope="col"><span class="sr" data-locale="en">Aspect</span><span class="sr" data-locale="ko">항목</span></th><th scope="col" data-locale="en">Program</th><th scope="col" data-locale="ko">프로그램</th><th scope="col">Artifactize</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row" data-locale="en">Building block</th><th scope="row" data-locale="ko">구성 요소</th><td data-locale="en">Variable</td><td data-locale="ko">변수</td><td data-locale="en">Artifact</td><td data-locale="ko">아티팩트</td></tr>
+          <tr><th scope="row" data-locale="en">Relation</th><th scope="row" data-locale="ko">관계</th><td data-locale="en">Function</td><td data-locale="ko">함수</td><td data-locale="en">Evaluation</td><td data-locale="ko">평가</td></tr>
+          <tr><th scope="row" data-locale="en">Composition</th><th scope="row" data-locale="ko">조합</th><td data-locale="en">Function composition</td><td data-locale="ko">함수 합성</td><td data-locale="en">Evaluation composition</td><td data-locale="ko">평가 합성</td></tr>
+          <tr><th scope="row" data-locale="en">Run by</th><th scope="row" data-locale="ko">실행 주체</th><td data-locale="en">Computer</td><td data-locale="ko">컴퓨터</td><td data-locale="en">Computers, agents, people</td><td data-locale="ko">컴퓨터, 에이전트, 사람</td></tr>
+          <tr><th scope="row" data-locale="en">Result</th><th scope="row" data-locale="ko">결과물</th><td data-locale="en">A computation result</td><td data-locale="ko">계산 결과</td><td data-locale="en">A space of acceptable solutions</td><td data-locale="ko">허용 가능한 해 공간</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 data-locale="en" id="to-code">From the evaluation graph to code</h2>
+    <h2 data-locale="ko" id="to-code">평가 그래프를 코드로</h2>
+    <p data-locale="en">Like writing functions, you declare the evaluations an artifact must satisfy. Write each artifact with its path and its evaluations, and the evaluator profiles that say which agent runs the reviews. This is the App from the graph:</p>
+    <p data-locale="ko">함수를 작성하듯 아티팩트가 만족해야 할 평가를 선언합니다. 아티팩트마다 경로와 평가를 적고, 리뷰를 어떤 에이전트가 맡을지는 평가자 프로필에 적습니다. 위 그래프의 App은 이렇게 씁니다.</p>
+    <pre class="post-code"><code><span class="c">// .artifactize/app.artf</span>
+<span class="k">artf</span> app : files = {
+  path = <span class="s">"app/"</span>
+
+  <span class="k">eval</span> follows-design : reviewer = {
+    title = <span class="s">"The app follows the design"</span>
+    instruction = <span class="s">"Check @{artf self} against @{artf design}."</span>
+  }
+  <span class="k">eval</span> passes-tests : runtime(command = <span class="s">"npm"</span>, args = [<span class="s">"test"</span>]) = {
+    title = <span class="s">"The tests pass"</span>
+    deps = [tests]
+  }
+  <span class="k">eval</span> follows-ux : reviewer = {
+    title = <span class="s">"The app follows the UX graph"</span>
+    instruction = <span class="s">"Walk @{artf self} through @{artf ux-graph}."</span>
+  }
+}
+
+<span class="c">// .artifactize/profiles.artfprofiles</span>
+<span class="k">profile</span> reviewer : agent = { backend = <span class="s">"codex"</span>, model = <span class="s">"gpt-6-luna"</span> }</code></pre>
+    <p data-locale="en">Naming <code>@{artf design}</code> in an instruction makes the design an input of that review, and <code>deps = [tests]</code> does the same for the test files the command reads. When an input changes, the evaluations that read it run again.</p>
+    <p data-locale="ko">instruction에 <code>@{artf design}</code>을 적으면 디자인이 그 리뷰의 입력이 됩니다. <code>deps = [tests]</code>는 명령이 읽는 테스트 파일을 입력으로 지정합니다. 입력이 바뀌면 그 입력을 읽는 평가만 다시 실행합니다.</p>
+    <p data-locale="en">Write the declarations in the <code>.artifactize/</code> folder of your codebase, next to what they describe:</p>
+    <p data-locale="ko">선언은 코드베이스의 <code>.artifactize/</code> 폴더에 작성합니다. 선언이 설명하는 파일과 한 저장소에 함께 둡니다.</p>
+    <pre class="post-code"><code>my-app/
+├── .artifactize/
+│   ├── app.artf                <span class="c">artf app, artf design</span>
+│   ├── tests.artf              <span class="c">artf tests, artf test-policy</span>
+│   ├── product.artf            <span class="c">artf app-features, artf spec, artf ux-graph</span>
+│   └── profiles.artfprofiles   <span class="c">profile reviewer</span>
+├── app/
+├── design/
+├── tests/
+├── ux-graph/
+├── FEATURES.md
+├── SPEC.md
+└── TEST_POLICY.md</code></pre>
+
+    <h2 data-locale="en" id="verify">Verify, fix, verify again</h2>
+    <h2 data-locale="ko" id="verify">검증하고, 고치고, 다시 검증합니다</h2>
+    <p data-locale="en">An agent works with the graph through one command. It asks Artifactize to verify that the declared conditions are met, gets the causes of failure, fixes them and asks again. It repeats until every artifact is GREEN.</p>
+    <p data-locale="ko">에이전트는 명령 하나로 이 그래프를 다룹니다. 선언된 조건을 만족하는지 Artifactize에 검증(verify)을 요청하고, 실패 원인을 받아 고친 뒤 다시 검증을 요청합니다. 모든 아티팩트가 GREEN이 될 때까지 반복합니다.</p>
+    <pre class="post-code"><code>artifactize verify --all --wait</code></pre>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/verify-loop.en.webp" width="1600" height="900" alt="An agent chat beside the graph. Asked to add CSV export, the agent runs verify: the first Run is RED because the spec doesn't cover export, the second is RED because two tests fail, and the third is GREEN with six unchanged evals reused."
+           data-ko-src="/blog/composable-evaluations/figures/verify-loop.ko.webp"
+           data-ko-alt="그래프 옆에 에이전트 채팅이 있습니다. CSV 내보내기를 추가해 달라는 요청에 에이전트가 verify를 실행합니다. 첫 Run은 스펙에 내보내기가 없어서 RED, 두 번째 Run은 테스트 두 개가 실패해서 RED이고, 세 번째 Run은 바뀌지 않은 eval 여섯 개를 재사용하며 GREEN이 됩니다.">
+      <figcaption data-locale="en">The agent adds CSV export: RED because the spec lacks it, RED because two tests fail, then GREEN.</figcaption>
+      <figcaption data-locale="ko">에이전트가 CSV 내보내기를 추가합니다. 스펙에 없어서 RED, 테스트 두 개가 실패해서 RED, 그다음 GREEN입니다.</figcaption>
+    </figure>
+    <p data-locale="en">Each verification is recorded as a <strong>Run</strong>. Evaluations whose inputs haven't changed are reused, so each new Run does only the work the change requires.</p>
+    <p data-locale="ko">검증할 때마다 <strong>Run</strong>을 하나씩 기록합니다. 입력이 바뀌지 않은 평가는 이전 결과를 재사용하므로, 새 Run에서는 변경 때문에 필요한 평가만 실행합니다.</p>
+
+    <h2 data-locale="en" id="desktop">The desktop app</h2>
+    <h2 data-locale="ko" id="desktop">데스크톱 앱</h2>
+    <p data-locale="en">The desktop app as released today has three parts: Chat, Verify and Review. In the Verify tab, you see the state of a verification request as a graph. If the artifacts an evaluation depends on haven't changed, the evaluation is reused. Review lists the Human evals waiting for a person's sign-off.</p>
+    <p data-locale="ko">현재 배포된 데스크톱 앱은 Chat, Verify, Review로 구성되어 있습니다. Verify 탭에서는 검증 요청의 상태를 그래프로 볼 수 있습니다. 평가에 관여하는 아티팩트가 바뀌지 않았다면 그 평가는 재사용합니다. Review에는 사람의 승인을 기다리는 Human eval이 모입니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/desktop-verify.webp" width="1600" height="900" alt="The Artifactize desktop app on its Verify tab: three Runs in the sidebar, RED, RED and GREEN, and the GREEN Run's graph from app-features to app with every artifact checked. The Run executed three evals and reused six."
+           data-ko-alt="Artifactize 데스크톱 앱의 Verify 탭입니다. 사이드바에 RED, RED, GREEN Run 세 개가 있고, GREEN Run의 그래프에서는 app-features부터 app까지 모든 아티팩트에 체크 표시가 있습니다. 이 Run은 eval 세 개를 실행하고 여섯 개를 재사용했습니다.">
+      <figcaption data-locale="en">The Verify tab: the last Run executed three evals and reused six.</figcaption>
+      <figcaption data-locale="ko">Verify 탭: 마지막 Run은 eval 세 개를 실행하고 여섯 개를 재사용했습니다.</figcaption>
+    </figure>
+
+    <h2 data-locale="en" id="everything">Everything as an artifact</h2>
+    <h2 data-locale="ko" id="everything">모든 것을 아티팩트로</h2>
+    <p data-locale="en">This declarative workflow isn't limited to programming. It applies wherever agents and people have a way to read the artifacts. You attach agent tools and human tools to each artifact: an agent reads files or views an image, and a person opens a preview.</p>
+    <p data-locale="ko">이런 선언적 워크플로는 프로그래밍에만 쓰이지 않습니다. 에이전트와 사람이 아티팩트를 읽을 방법만 있다면 어디든 적용할 수 있습니다. 아티팩트마다 에이전트 도구와 사람 도구를 붙일 수 있습니다. 에이전트는 파일을 읽거나 이미지를 보고, 사람은 미리 보기를 엽니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/artifact-tools.en.webp" width="1600" height="900" alt="Five artifacts, App, Spec, Concept art, Translation and Game, each with an agent tool and a human tool, such as files.read and preview.open, or art.view_image and art.open."
+           data-ko-src="/blog/composable-evaluations/figures/artifact-tools.ko.webp"
+           data-ko-alt="App, Spec, Concept art, Translation, Game 아티팩트 다섯 개에 files.read와 preview.open, art.view_image와 art.open처럼 에이전트 도구와 사람 도구가 하나씩 붙어 있습니다.">
+      <figcaption data-locale="en">Each artifact carries the tools agents and people use to read it.</figcaption>
+      <figcaption data-locale="ko">아티팩트마다 에이전트와 사람이 결과물을 읽는 데 쓸 도구가 붙어 있습니다.</figcaption>
+    </figure>
+    <p data-locale="en">For example, even a game you can actually run can be an artifact. People get a tool that runs the game. Agents get tools that start it, read its state and press keys, all in one session.</p>
+    <p data-locale="ko">예를 들어 실제로 실행되는 게임도 아티팩트로 정의할 수 있습니다. 사람에게는 게임을 실행하는 도구를 붙이고, 에이전트에게는 한 세션 안에서 게임을 시작하고 상태를 읽고 키를 누르는 도구를 붙입니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/game-artifact.en.webp" width="1600" height="900" alt="A Game artifact declared as artf game : files &amp; game, with the human tool game.play and an agent session of session.start, game.state and game.press, beside the running platform game and its reported state."
+           data-ko-src="/blog/composable-evaluations/figures/game-artifact.ko.webp"
+           data-ko-alt="artf game : files &amp; game으로 선언한 Game 아티팩트입니다. 사람 도구 game.play와 에이전트 세션 도구 session.start, game.state, game.press가 있고, 옆에는 실행 중인 플랫폼 게임과 게임 상태가 보입니다.">
+      <figcaption data-locale="en">A game as an artifact: people play it, agents drive it in a session.</figcaption>
+      <figcaption data-locale="ko">게임 아티팩트: 사람은 직접 플레이하고, 에이전트는 세션 안에서 조작합니다.</figcaption>
+    </figure>
+
+    <h2 data-locale="en" id="beyond">Beyond programming</h2>
+    <h2 data-locale="ko" id="beyond">프로그래밍을 넘어</h2>
+    <p data-locale="en">The same structure works in many fields beyond programming. To make a 3D model, people stay in the key direction, the concept and the principles of the design sheets, and delegate the evaluations agents can do.</p>
+    <p data-locale="ko">같은 구조를 프로그래밍 밖의 여러 분야에도 적용할 수 있습니다. 3D 모델을 만들 때 사람은 콘셉트와 디자인 시트 원칙 같은 핵심 디렉션에 관여하고, 에이전트가 할 수 있는 평가는 위임합니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/modeling.en.webp" width="1600" height="900" alt="A modeling pipeline: people review the Concept, the Concept art and the Design sheet principles; agent reviews check the Design sheet and the 3D model against them."
+           data-ko-src="/blog/composable-evaluations/figures/modeling.ko.webp"
+           data-ko-alt="모델링 파이프라인입니다. Concept, Concept art, Design sheet principles는 사람이 리뷰하고, Design sheet와 3D model이 이를 만족하는지는 에이전트가 리뷰합니다.">
+      <figcaption data-locale="en">Modeling: people own the direction, agents check each step against it.</figcaption>
+      <figcaption data-locale="ko">모델링: 사람은 디렉션을 정하고, 에이전트는 단계마다 그 디렉션을 기준으로 확인합니다.</figcaption>
+    </figure>
+    <p data-locale="en">Translation, too, can be evaluated against the source, a glossary and style rules. In a real case, the same evaluation structure kept the 75 packets of one book consistent.</p>
+    <p data-locale="ko">번역도 원문, 용어집, 문체 규칙을 기준으로 평가할 수 있습니다. 실제 사례에서는 같은 평가 구조로 책 한 권을 나눈 75개 패킷의 일관성을 유지했습니다.</p>
+    <figure>
+      <img src="/blog/composable-evaluations/figures/translation.en.webp" width="1600" height="900" alt="A translation graph from a real case: the Source text feeds a runtime structure check; agent reviews check meaning against the source and the translation rules, and terms and tone against the rules and the glossary; all 75 packets pass."
+           data-ko-src="/blog/composable-evaluations/figures/translation.ko.webp"
+           data-ko-alt="실제 번역 사례의 그래프입니다. Source text로 구조를 확인하는 런타임 평가가 있고, 원문과 번역 규칙으로 의미를, 번역 규칙과 용어집으로 용어와 어조를 확인하는 에이전트 리뷰가 있습니다. 75개 패킷이 모두 통과했습니다.">
+      <figcaption data-locale="en">Translation, a real case: one structure kept 75 packets consistent.</figcaption>
+      <figcaption data-locale="ko">번역 실제 사례: 하나의 평가 구조로 75개 패킷의 일관성을 유지했습니다.</figcaption>
+    </figure>
+
+    <h2 data-locale="en" id="define">Don't dictate the method</h2>
+    <h2 data-locale="ko" id="define">방법을 지시하지 마세요</h2>
+    <p class="post-quote" data-locale="en">Don't dictate the method. <em>Define</em> what the result must satisfy.</p>
+    <p class="post-quote" data-locale="ko">방법을 지시하지 마세요. 결과물이 만족해야 할 조건을 <em>정의하세요.</em></p>
+    <p data-locale="en">Start with the quick start guide, which walks through your first declaration and verify, or download the desktop app.</p>
+    <p data-locale="ko">빠른 시작 가이드에서 첫 선언을 작성하고 verify를 실행해 보세요. 데스크톱 앱을 바로 내려받아도 됩니다.</p>
+    <div class="cta">
+      <a data-locale="en" class="btn btn-primary" href="/docs/getting-started/guide.html">Read the quick start <span aria-hidden="true">→</span></a>
+      <a data-locale="ko" class="btn btn-primary" href="/docs/ko/getting-started/guide.html">빠른 시작 읽기 <span aria-hidden="true">→</span></a>
+      <a data-locale="en" class="btn btn-ghost" href="/#start">Download</a>
+      <a data-locale="ko" class="btn btn-ghost" href="/ko/#start">다운로드</a>
+    </div>
+  </div>
+</article>
+</main>
+
+<!--#include footer.html -->
+<!--#include settings.html -->
+
+<script src="/site.js" defer></script>
+</body>
+</html>
