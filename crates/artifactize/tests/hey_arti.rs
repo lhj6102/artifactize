@@ -1,3 +1,6 @@
+// The harness exercises process cleanup through pidfds, which are Linux-only.
+#![cfg(target_os = "linux")]
+
 use std::{path::Path, process::Command};
 
 #[path = "../../artifactize-core/tests/support/mod.rs"]
