@@ -34,7 +34,7 @@ artf docs-blog : files & blog-preview = {
       page. Review the English page's visible text, its title and its descriptions against W-INTRO-FIRST-READER,
       W-INTRO-PLAIN-LANGUAGE and W-INTRO-NO-RAMBLING; the other W- items are for the landing page. The lines
       <!--#include NAME --> insert the site's shared header, footer and settings button, which are reviewed with the landing page.
-      Check also that every post listed links to an existing post folder and shows that post's title and date.
+      The posts themselves are separate Artifacts with their own reviews, and the site build checks that every link resolves.
     """
   }
 
