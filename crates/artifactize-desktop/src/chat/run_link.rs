@@ -17,6 +17,9 @@ pub(super) fn linked(uri: &str) -> Option<RunId> {
 }
 
 /// The Runs `block` refers to, in order, from relayed links or an MCP result.
+/// Verify sends a Run resource link in the Task's initial `_meta.links` and its completed
+/// result's `content`. The Chat daemon relays both through `client::Task::links` (CD-TASKS),
+/// so the desktop can show the Run before the Task completes without reading Verify metadata.
 pub(super) fn runs(block: &Block) -> Vec<RunId> {
     let mut found = Vec::new();
     let add = |run| {
