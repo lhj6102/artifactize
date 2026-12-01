@@ -352,6 +352,8 @@ struct RequestWire {
     pub review_notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_definition: Option<store::HumanDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_declaration_scope: Option<crate::config::DeclarationScope>,
     pub payload: crate::config::StoredPayload,
     pub references: BTreeMap<crate::config::ReferenceName, crate::types::ArtifactName>,
     pub deps: Vec<crate::types::ArtifactName>,
@@ -390,7 +392,12 @@ struct RequestWire {
 
 impl TryFrom<RequestWire> for Request {
     type Error = String;
-    fn try_from(wire: RequestWire) -> Result<Self, Self::Error> {
+    fn try_from(mut wire: RequestWire) -> Result<Self, Self::Error> {
+        if let Some(scope) = wire.human_declaration_scope
+            && let Some(definition) = &mut wire.human_definition
+        {
+            definition.declaration_scope = Some(scope);
+        }
         let mut state = store::RequestState::from_parts(
             wire.status,
             wire.result,
@@ -444,7 +451,11 @@ impl TryFrom<RequestWire> for Request {
     }
 }
 impl From<Request> for RequestWire {
-    fn from(record: Request) -> Self {
+    fn from(mut record: Request) -> Self {
+        let human_declaration_scope = record
+            .human_definition
+            .as_mut()
+            .and_then(|definition| definition.declaration_scope.take());
         Self {
             queue: record.state.queue_reason().cloned(),
             status: record.status(),
@@ -473,6 +484,7 @@ impl From<Request> for RequestWire {
             session: record.session,
             review_notes: record.review_notes,
             human_definition: record.human_definition,
+            human_declaration_scope,
             payload: record.payload,
             references: record.references,
             deps: record.deps,

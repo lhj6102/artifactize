@@ -64,7 +64,7 @@ pub(crate) fn register(project: &Project, name: &str, provider: &Provider) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
-    let project = Project::new();
+    let project = Project::new().with_unbundled_cli();
     agent_project(&project, "offline", 3);
     let provider = Provider::start(vec![
         call("one"),

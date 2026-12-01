@@ -109,6 +109,7 @@ pub(crate) struct Project {
     _root: tempfile::TempDir,
     pub repo: PathBuf,
     pub state: PathBuf,
+    unbundled_cli: Option<PathBuf>,
 }
 
 impl Project {
@@ -121,7 +122,21 @@ impl Project {
         let directory = fs::canonicalize(_root.path()).expect("canonical fixture workspace");
         let repo = Self::create_repo(&directory, repo);
         let state = directory.join(state);
-        Self { _root, repo, state }
+        Self {
+            _root,
+            repo,
+            state,
+            unbundled_cli: None,
+        }
+    }
+
+    /// Use the build without a sibling Desktop, so doctor falls back to the host's
+    /// installation just as it does in the library test process.
+    pub fn with_unbundled_cli(mut self) -> Self {
+        let bin = self.repo.with_file_name("bin");
+        fs::create_dir(&bin).expect("own an unbundled CLI directory");
+        self.unbundled_cli = Some(platform::program_alias(binary(), &bin, "artifactize"));
+        self
     }
 
     pub fn sibling(&self, name: &str) -> PathBuf {
@@ -144,7 +159,10 @@ impl Project {
     }
 
     pub fn executable(&self) -> &Path {
-        binary()
+        match &self.unbundled_cli {
+            Some(executable) => executable,
+            None => binary(),
+        }
     }
 
     pub fn command_for_state(&self, cwd: &Path, state: &Path) -> Command {
