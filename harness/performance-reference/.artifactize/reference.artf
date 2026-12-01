@@ -1,0 +1,14 @@
+// Separate workspace: the normal project sweep never requires the reference checkout or
+// starts an hour-long desktop soak. This eval deliberately measures afresh on its host.
+artf reference : files = {
+  path = "./"
+  fingerprint = false
+
+  eval measurements : runtime(
+    command = "pnpm",
+    args = ["-C", "../../crates/artifactize-desktop/ui", "e2e", "suite", "performance-reference"],
+    timeout_ms = 7200000,
+  ) = {
+    title = "The Linux reference workspace meets the declared performance budgets"
+  }
+}

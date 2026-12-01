@@ -2,9 +2,9 @@
 
 Measure the operation people ask for, not the size of the project around it.
 
-- **W**: declared Artifacts, with a fixed number of declarations and relations per Artifact. Adding unrelated Artifacts must not make a scoped operation slower. A workspace check and the first graph shape load deliberately read workspace declarations.
+- **W**: declared Artifacts, with a fixed number of declarations and relations per Artifact. Adding unrelated Artifacts must not increase declaration work after the caller has sites for the scope. A workspace check and the first graph shape load deliberately read workspace declarations. A fresh CLI has no such index: `.artf` bindings and macros can be named in any definition file, and composition can depend on targets declared in another file. Cold CLI status and Run admission may discover the workspace once. Once a graph is open or a Run has recorded its declaration scope, rereading unrelated declarations is not permitted on the normal path.
 - **S**: the requested Artifacts and the transitive declarations needed for the operation, including parts, eval inputs and referenced language symbols. An unchanged recorded site is the scoped-read case; a missing or moved site may require discovery.
-- **F**: unique content files in the operation's scope. Count declaration reads separately and vary F without adding Artifacts. Count a file more than once if it is read and hashed more than once during one scan.
+- **F**: unique content files hashed by Artifactize's built-in fingerprint in the operation's scope. Count declaration reads separately and vary F without adding Artifacts. Count a file more than once if the built-in hasher reads it more than once during one scan. An opaque fingerprint command is a separate cost: the reference trace showed thousands of subprocesses from the workspace's 17,229 script declarations. Artifactize can bound and parallelize these invocations; it cannot share file reads inside arbitrary programs. The reference wall-time and CPU limits still measure the complete mixed workload, not just its built-in fingerprints.
 - **R**: saved Runs. Add unrelated Runs without changing the current project or the selected Run. This is not a budget for compressing the Run store; it prevents the cost of a scoped operation from growing with accumulated history.
 - **N**: repeated actions against the same visible scope, including repeated clicks or completed Runs. They must not accumulate anonymous resident memory.
 
@@ -16,6 +16,8 @@ The tables below are inputs to the benchmark. `order` is the maximum log–log s
 | --- | --- | --- | --- | ---: | ---: | --- |
 | config-check | declaration-reads | W | order | 1 | 0.15 | quadratic declaration work |
 | config-check | allocated-bytes | W | order | 1 | 0.25 | quadratic allocation |
+| cold-status | workspace-reads | W | max | 1 | 0 | rediscovering the workspace during the same request |
+| cold-admission | workspace-reads | W | max | 1 | 0 | rediscovering the workspace during admission |
 | scoped-status | declaration-reads | W | order | 0 | 0.15 | reading unrelated declarations |
 | scoped-status | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
 | scoped-status | content-reads | F | order | 1 | 0.15 | re-reading content for each eval |
@@ -34,7 +36,6 @@ The tables below are inputs to the benchmark. `order` is the maximum log–log s
 | detail-source | declared-workspace-reads | fixed | max | 0 | 0 | reading the workspace after its sites are known |
 | graph-open | content-reads | fixed | max | 0 | 0 | fingerprinting just to draw the shape |
 | graph-run-finished | workspace-scans | fixed | max | 0 | 0 | scanning Current whenever a Run finishes |
-| desktop-soak | retained-bytes | N | order | 0 | 0.2 | accumulating pages from finished operations |
 
 ## Reference-machine budgets
 
@@ -51,5 +52,9 @@ These apply on the Linux reference host, against lostbuilds-rs (about 18,000 Art
 | graph-node | retained-bytes | reference | max | 67108864 | 0 | retaining pages from node reads |
 | full-status | wall-seconds | reference | max | 119 | 0 | slower than the previous two-minute reference |
 | full-status | cpu-fraction | reference | min | 0.7 | 0 | largely serial file work |
+| desktop-soak | retained-bytes | N | order | 0 | 0.2 | accumulating pages from finished operations |
+| desktop-soak | wall-seconds | reference | min | 3600 | 0 | stopping before a full hour of observation |
 | desktop-soak | retained-bytes | reference | max | 268435456 | 0 | multi-GiB idle plateaus after operations settle |
 | desktop-soak | idle-cores | reference | max | 0.05 | 0 | repeating work while the view is idle |
+
+The reference Runtime eval is in `harness/performance-reference`, a separate workspace so that a normal project sweep does not require the reference checkout or run the soak. On the reference host, set `PERF_REFERENCE_REPO` to that checkout and run `artifactize --repo harness/performance-reference verify reference --wait`. The desktop harness builds its own optimized candidate, uses isolated state, and runs UI mutations on a fixture copy.

@@ -129,12 +129,14 @@ impl Fixture {
             .unwrap();
         }
         fs::write(
-            definitions.join("selected.artf"),
+            definitions.join("tools.artf"),
+            r#"tool inspect = { human read = builtin(op = "read", args = ["file-0.txt"]) }"#,
+        )
+        .unwrap();
+        fs::write(
+            definitions.join("macros.artf"),
             r#"
-            tool inspect = {
-              human read = builtin(op = "read", args = ["file-0.txt"])
-            }
-            artf selected : inspect = {
+            artf! reviewed() : inspect = {
               path = "inputs/"
               eval approve : human = {
                 title = "Approve the fixture"
@@ -142,6 +144,11 @@ impl Fixture {
               }
             }
             "#,
+        )
+        .unwrap();
+        fs::write(
+            definitions.join("selected.artf"),
+            "artf selected = reviewed!()",
         )
         .unwrap();
         // Selected eval scopes overlap on the same folder. Only S describes which related
@@ -174,11 +181,20 @@ impl Fixture {
     }
 
     async fn reserve(&self, selection: &Selection) -> crate::types::RunId {
+        self.reserve_with(selection, &VerifyOptions::default())
+            .await
+    }
+
+    async fn reserve_with(
+        &self,
+        selection: &Selection,
+        options: &VerifyOptions,
+    ) -> crate::types::RunId {
         reserve(
             &self.repo,
             Some(&self.state),
             selection,
-            &VerifyOptions::default(),
+            options,
             None,
             None,
             &Origin::Cli,
@@ -203,6 +219,19 @@ impl Fixture {
         .unwrap()
     }
 
+    async fn forecast(&self, selection: &Selection, sites: Arc<config::SiteIndex>) {
+        crate::monitor::live::scan(
+            &self.repo,
+            &self.state,
+            selection,
+            Some(sites),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    }
+
     fn stored_bytes(&self, run: &crate::types::RunId) -> i64 {
         let db = rusqlite::Connection::open_with_flags(
             self.state.join(store::DATABASE),
@@ -216,7 +245,7 @@ impl Fixture {
         ).unwrap()
     }
 
-    async fn human(&self, series: &mut Series, workspace: usize) {
+    async fn human(&self, series: &mut Series, workspace: usize) -> crate::types::RunId {
         let run = self.reserve(&Self::selection(0)).await;
         let view = store::read_run(&self.state, run.as_str()).await.unwrap();
         let id = view.requests[0].id.clone();
@@ -265,6 +294,7 @@ impl Fixture {
         worker.unwrap();
         actions.unwrap();
         receipts.close().await.unwrap();
+        run
     }
 }
 
@@ -297,10 +327,12 @@ async fn config_and_scope(series: &mut Series) {
         drop(snapshot);
         record(series, "config-check", "W", workspace, sample);
 
-        let selected = "selected".parse().unwrap();
-        let sites = config::read_sites(&fixture.repo).unwrap();
         let count = Count::start();
-        ArtifactDeclarations::read(&fixture.repo, &selected, &sites[&selected])
+        let mut graph = crate::monitor::live::outline(&fixture.repo).unwrap();
+        record(series, "graph-open", "fixed", workspace, count.finish());
+        let selected = "selected".parse().unwrap();
+        let count = Count::start();
+        ArtifactDeclarations::read_indexed(&fixture.repo, &selected, &graph.sites)
             .unwrap()
             .tools()
             .unwrap();
@@ -315,12 +347,8 @@ async fn config_and_scope(series: &mut Series) {
         record(series, "detail-tools", "W", workspace, sample);
 
         let count = Count::start();
-        assert_eq!(
-            config::expand::expand(&fixture.repo, Some(&selected))
-                .unwrap()
-                .len(),
-            1
-        );
+        let expansion = config::expand::indexed(&fixture.repo, &graph.sites, &selected).unwrap();
+        assert_eq!(expansion.macro_name.as_deref(), Some("reviewed!"));
         let sample = count.finish();
         record(
             series,
@@ -331,37 +359,70 @@ async fn config_and_scope(series: &mut Series) {
         );
         record(series, "detail-source", "W", workspace, sample);
 
-        scoped(series, &fixture, "W", workspace, 1).await;
-        fixture.human(series, workspace).await;
+        let selection = Fixture::selection(1);
+        let count = Count::start();
+        fixture.status(&selection).await;
+        record(series, "cold-status", "W", workspace, count.finish());
+        scoped(series, &fixture, graph.sites.clone(), "W", workspace, 1).await;
+        let run = fixture.human(series, workspace).await;
+        let count = Count::start();
+        let requests = store::read_run_requests_only(&fixture.state, &run)
+            .await
+            .unwrap();
+        assert!(graph.apply_run(&requests));
+        let mut sample = count.finish();
+        sample
+            .0
+            .insert("workspace-scans", sample.0["workspace-reads"]);
+        record(series, "graph-run-finished", "fixed", workspace, sample);
     }
     for scope in [1, 2, 4, 8] {
         let fixture = Fixture::new(1_000, 8, 4);
-        scoped(series, &fixture, "S", scope, scope).await;
+        let sites = Arc::new(config::SiteIndex::read(&fixture.repo).unwrap());
+        scoped(series, &fixture, sites, "S", scope, scope).await;
     }
 }
 
 async fn scoped(
     series: &mut Series,
     fixture: &Fixture,
+    sites: Arc<config::SiteIndex>,
     axis: &'static str,
     size: usize,
     scope: usize,
 ) {
     let selection = Fixture::selection(scope);
     let count = Count::start();
-    fixture.status(&selection).await;
+    fixture.forecast(&selection, sites).await;
     record(series, "scoped-status", axis, size, count.finish());
     let count = Count::start();
-    fixture.reserve(&selection).await;
+    let run = fixture
+        .reserve_with(
+            &selection,
+            &VerifyOptions {
+                reuse_only: [config::ProfileKind::Human].into(),
+                ..VerifyOptions::default()
+            },
+        )
+        .await;
+    record(series, "cold-admission", axis, size, count.finish());
+    let view = store::read_run(&fixture.state, run.as_str()).await.unwrap();
+    let receipts = Receipts::open(&fixture.state, &fixture.repo).await.unwrap();
+    let count = Count::start();
+    project::verify::execute(view.run, &receipts, CancellationToken::new())
+        .await
+        .unwrap();
     record(series, "scoped-plan", axis, size, count.finish());
+    receipts.close().await.unwrap();
 }
 
 async fn content_and_history(series: &mut Series) {
     for files in [32, 64, 128, 256] {
         let fixture = Fixture::new(8, 4, files);
         let selection = Fixture::selection(2);
+        let sites = Arc::new(config::SiteIndex::read(&fixture.repo).unwrap());
         let count = Count::start();
-        fixture.status(&selection).await;
+        fixture.forecast(&selection, sites).await;
         record(series, "scoped-status", "F", files, count.finish());
 
         let count = Count::start();

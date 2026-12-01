@@ -238,6 +238,16 @@ pub fn read(repo: &Path) -> Result<Structure, String> {
 /// Read only nodes bound in a file under the owner's target, and edges between those nodes:
 /// what they declare once expanded, wherever the macros they call are declared.
 pub fn read_scoped(repo: &Path, owner: &crate::config::Artifact) -> Result<Structure, String> {
+    let config =
+        crate::config::read_workspace_declarations(repo).map_err(|error| error.to_string())?;
+    scoped(&config, owner)
+}
+
+/// A caller already holding the live declaration snapshot can fingerprint it without re-reading.
+pub(crate) fn scoped(
+    config: &RepoConfig,
+    owner: &crate::config::Artifact,
+) -> Result<Structure, String> {
     let Some(target) = owner
         .path
         .local()
@@ -245,9 +255,7 @@ pub fn read_scoped(repo: &Path, owner: &crate::config::Artifact) -> Result<Struc
     else {
         return Err("The scoped declarations tool must target .artifactize/.".into());
     };
-    let config =
-        crate::config::read_workspace_declarations(repo).map_err(|error| error.to_string())?;
-    let mut structure = extract_where(&config, |_, artifact| {
+    let mut structure = extract_where(config, |_, artifact| {
         let definition = artifact.declaration_path();
         if owner.kind() == ArtifactKind::File {
             return definition == target;

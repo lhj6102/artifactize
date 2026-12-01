@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync, chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
+  appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
   renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -158,6 +158,12 @@ export function writeJson(path: NativePath, value: unknown, options: { private?:
 
 export function copyFile(from: NativePath, to: NativePath): void {
   copyFileSync(from, to);
+}
+
+/** Copy a benchmark checkout into its owned fixture, excluding other checkouts and caches. */
+export function copyCheckout(from: NativePath, to: NativePath): void {
+  const excluded = new Set([".git", ".claude", "target", "node_modules", ".venv"]);
+  cpSync(from, to, { recursive: true, filter: (source) => source === from || !excluded.has(basename(source)) });
 }
 
 /** The app as a link in `directory`, so it runs from where an install channel puts it while the

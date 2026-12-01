@@ -8,8 +8,12 @@ artf perf-complexity : markdown = {
 }
 
 artf perf-bench : files = {
-  path = "crates/artifactize-core/src/tests/"
-  select = ["performance.rs"]
+  path = "./"
+  select = [
+    "crates/artifactize-core/src/tests/performance.rs",
+    "crates/artifactize-desktop/ui/e2e/cases/performance.ts",
+    "harness/performance-reference/.artifactize/reference.artf",
+  ]
 
   eval covers-contract : standard = {
     title = "The benchmark measures the specified work independently"

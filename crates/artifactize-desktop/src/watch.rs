@@ -106,7 +106,6 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
             let FollowUpdate { change, finished } = follow.next().await;
             let state = hub.state::<App>();
             for completion in finished {
-                state.currents.recheck_after_run(&completion.place);
                 let event = RunFinished {
                     branch: crate::browse::BranchKey::new(&completion.place),
                     run: completion.run.into(),

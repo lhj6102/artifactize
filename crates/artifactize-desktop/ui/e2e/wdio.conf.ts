@@ -37,7 +37,7 @@ export type Service = {
 };
 let lifecycle: BatchLifecycle | undefined;
 const scenarioPorts = new Map<string, number>();
-const scenarioStates = new Map<string, { state: Context["root"]; fallback: Context["root"] }>();
+const scenarioStates = new Map<string, { state: Context["root"]; fallback: Context["root"]; root: Context["root"] }>();
 let observeService: (() => Service[]) | undefined;
 const workers = new Map<string, { id: string; restarted: boolean }>();
 
@@ -131,7 +131,19 @@ export const config = {
         if (!complete) continue;
         const prepare = service.onPrepare?.bind(service);
         const start = service.onWorkerStart?.bind(service);
-        const remember = () => owner.remember([...(service.embeddedProcesses?.values() ?? [])].map(({ proc }) => proc.pid));
+        const remember = () => {
+          owner.remember([...(service.embeddedProcesses?.values() ?? [])].map(({ proc }) => proc.pid));
+          for (const item of selected.filter((item) => item.localBenchmark)) {
+            const place = scenarioStates.get(item.id);
+            for (const [key, config] of service.embeddedConfigs ?? []) {
+              const pid = service.embeddedProcesses?.get(key)?.proc.pid;
+              if (place && pid && config.port === scenarioPorts.get(item.id)) {
+                writeText(nativePath(place.root, "benchmark-app-pid"), String(pid));
+                break;
+              }
+            }
+          }
+        };
         if (start) service.onWorkerStart = async (...args) => {
           try { await start(...args); } finally { remember(); }
         };
@@ -188,7 +200,7 @@ export const config = {
       for (const [index, { scope, input, env, app }] of prepared.entries()) {
         scenarioPorts.set(selected[index].id, ports[index]);
         const fallback = nativePath(scope.root, "app-snapshot.png");
-        scenarioStates.set(selected[index].id, { state: input.fixture.state, fallback });
+        scenarioStates.set(selected[index].id, { state: input.fixture.state, fallback, root: scope.root });
         const context = nativePath(scope.root, "context.json");
         writeJson(context, { ...input, root: scope.root, port: ports[index], evidence: nativePath(evidence, selected[index].id) } satisfies Context);
         capabilities[index]["artifactize:context"] = context;

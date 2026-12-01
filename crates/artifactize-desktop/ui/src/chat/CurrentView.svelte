@@ -40,14 +40,15 @@
   const opened = $derived(workspace.opened && keyOf(workspace.opened.source) === keyOf(source) ? workspace.opened : null);
   const active = $derived(app.mode === "chat" && !app.monitor.settings);
 
-  /** Scan when this Graph view is shown, not on every new session snapshot. */
-  const scanning: Attachment = () => {
+  /** Draw declarations when this Graph view is shown, without asking for status. */
+  const loading: Attachment = () => {
     void key;
     if (app.mode !== "chat") return;
-    untrack(() => void current.scan(branch));
+    untrack(() => void current.open(branch));
   };
 
   function open(node: string, tab: string | null = null) {
+    if (opened?.node !== node) void current.scan(branch, node);
     workspace.opened = { source, node, tab };
   }
 
@@ -106,7 +107,7 @@
 {/snippet}
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section class="current" aria-label="Current" {@attach scanning} onkeydown={keydown} onfocusin={(event) => { if (!workspace.panes.detail?.contains(event.target as Node)) workspace.focus = "main"; }}>
+<section class="current" aria-label="Current" {@attach loading} onkeydown={keydown} onfocusin={(event) => { if (!workspace.panes.detail?.contains(event.target as Node)) workspace.focus = "main"; }}>
   <GraphStage detail={opened && view ? detail : undefined}>
     {#if view}
       {#await import("../monitor/SourceGraph.svelte")}

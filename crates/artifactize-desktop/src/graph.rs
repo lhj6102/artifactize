@@ -38,6 +38,7 @@ pub enum Light {
     Reused,
     /// On a Current: what would happen is still being checked.
     Checking,
+    Unchecked,
 }
 
 /// The lights in the order an Artifact takes them from its evals, the first first: on a Run's
@@ -67,6 +68,7 @@ pub fn precedence() -> Precedence {
         Plan::Wait,
         Plan::Blocked,
         Plan::Check,
+        Plan::Unchecked,
         Plan::Run,
     ];
     current.sort();
@@ -98,6 +100,7 @@ impl From<monitor::live::Plan> for Light {
             Plan::Wait => Self::Waiting,
             Plan::Reuse => Self::Reused,
             Plan::Check => Self::Checking,
+            Plan::Unchecked => Self::Unchecked,
         }
     }
 }
@@ -165,6 +168,7 @@ pub enum Update {
     Lights {
         nodes: Vec<Light>,
         tallies: Vec<Option<Tally>>,
+        notes: Option<Vec<String>>,
         edges: Vec<Light>,
     },
 }
@@ -230,6 +234,7 @@ pub async fn graph(
                         .iter()
                         .map(|node| node.tally.map(Tally::from))
                         .collect(),
+                    notes: None,
                     edges: graph.edges.iter().map(|edge| edge.light.into()).collect(),
                 }
             } else {
@@ -241,13 +246,31 @@ pub async fn graph(
                 update,
             })
         }
-        // A Current is read once a scan, and its notes change with its lights: it comes whole.
         Source::Current { branch } => {
             let shown = app.currents.shown(&branch.to_place())?;
+            let current = &shown.current;
+            let update = if known == Some(shown.shape) {
+                Update::Lights {
+                    nodes: current
+                        .artifacts
+                        .iter()
+                        .map(|node| node.plan.into())
+                        .collect(),
+                    tallies: current
+                        .artifacts
+                        .iter()
+                        .map(|node| node.tally().map(Tally::from))
+                        .collect(),
+                    notes: Some(current.artifacts.iter().map(|node| node.text()).collect()),
+                    edges: current.edges.iter().map(|edge| edge.plan.into()).collect(),
+                }
+            } else {
+                Update::Shape(current::shape(current))
+            };
             Ok(Graph {
                 source,
                 shape: shown.shape,
-                update: Update::Shape(current::shape(&shown.current)),
+                update,
             })
         }
     }

@@ -1,15 +1,14 @@
 //! A branch's worktree as it is now, scanned as `artifactize status` does: the graph of its
 //! current declarations, each Artifact marked by what verify would do with it now.
 use crate::{
-    config::{ArtifactKind, Profile, ProfileKind},
-    graph_structure::{self, Structure},
+    config::{ArtifactKind, Profile, ProfileKind, RepoConfig},
     monitor::model::{self, Card, Status, Tone},
     project::{
         ArtifactCondition, EvalCondition, EvalState, StatusView, VerifyAction, VerifyOptions,
         selection::Selection,
     },
     store::{Claim, Execution, ExecutionResult},
-    types::{ArtifactName, EvalId, Fingerprint},
+    types::{ArtifactName, EvalId},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,6 +28,8 @@ pub enum Plan {
     /// Not known yet: a fingerprint it needs, or the plan of an eval it waits for, is still
     /// being computed.
     Check,
+    /// No status has been requested for this declaration.
+    Unchecked,
     /// Cannot be evaluated: an upstream eval is RED.
     Blocked,
     /// Waits: for its dependencies' evidence, or a live execution.
@@ -45,6 +46,7 @@ impl Plan {
         match self {
             Self::Run => "would run",
             Self::Check => "checking",
+            Self::Unchecked => "not checked",
             Self::Blocked => "blocked",
             Self::Wait => "waiting",
             Self::Reuse => "reused",
@@ -57,6 +59,7 @@ impl Plan {
         match self {
             Self::Run => "○",
             Self::Check => "…",
+            Self::Unchecked => "–",
             Self::Blocked => Status::Blocked.glyph(),
             Self::Wait => Status::Wait.glyph(),
             Self::Reuse => "↻",
@@ -66,7 +69,7 @@ impl Plan {
     pub fn tone(self) -> Tone {
         match self {
             Self::Run => Tone::Running,
-            Self::Check => Tone::Muted,
+            Self::Check | Self::Unchecked => Tone::Muted,
             Self::Blocked => Tone::Blocked,
             Self::Wait => Tone::Queued,
             Self::Reuse => Tone::Green,
@@ -78,13 +81,15 @@ impl CurrentArtifact {
     /// How many of its evals would be reused, of how many it has, as its graph node counts
     /// them; `None` without evals of its own or while it is still being checked.
     pub fn tally(&self) -> Option<model::Tally> {
-        (!self.evals.is_empty() && self.plan != Plan::Check).then(|| model::Tally {
-            passed: self
-                .evals
-                .iter()
-                .filter(|eval| eval.plan == Plan::Reuse)
-                .count(),
-            of: self.evals.len(),
+        (!self.evals.is_empty() && !matches!(self.plan, Plan::Check | Plan::Unchecked)).then(|| {
+            model::Tally {
+                passed: self
+                    .evals
+                    .iter()
+                    .filter(|eval| eval.plan == Plan::Reuse)
+                    .count(),
+                of: self.evals.len(),
+            }
         })
     }
 
@@ -111,8 +116,8 @@ impl From<VerifyAction> for Plan {
     }
 }
 
-/// Why an eval is still being checked.
-const CHECKING: &str = "Still being checked: a fingerprint its key needs, or the plan of an eval it waits for, is not known yet.";
+/// A declaration by itself says nothing about the current content or saved evidence.
+const UNCHECKED: &str = "Status has not been requested.";
 
 /// One eval of the scan.
 #[derive(Debug, Clone)]
@@ -130,12 +135,15 @@ pub struct CurrentEval {
     pub card: Card,
     /// Every other fact by name: its profile, fingerprint, reuse key and what changed.
     pub facts: Vec<(&'static str, String)>,
+    observed_at: Option<OffsetDateTime>,
 }
 
 /// One Artifact of the scan.
 #[derive(Debug, Clone)]
 pub struct CurrentArtifact {
     pub definition: PathBuf,
+    pub binding: Option<crate::config::Binding>,
+    pub tools: Option<String>,
     pub target_missing: bool,
     pub name: ArtifactName,
     pub kind: ArtifactKind,
@@ -143,6 +151,7 @@ pub struct CurrentArtifact {
     /// How many of its evals would run.
     pub runs: usize,
     pub path: crate::config::Target,
+    pub written_path: String,
     pub state: ArtifactCondition,
     pub reason: String,
     pub evals: Vec<CurrentEval>,
@@ -161,13 +170,14 @@ pub struct CurrentEdge {
 /// The scan of one worktree.
 #[derive(Debug, Clone)]
 pub struct Current {
-    pub scanned_at: OffsetDateTime,
-    pub fingerprint: Fingerprint,
-    /// Every Artifact, eval criterion and labeled relation as text, shared by a scan's steps.
-    pub structure: Arc<str>,
+    pub scanned_at: Option<OffsetDateTime>,
     /// In name order.
     pub artifacts: Vec<CurrentArtifact>,
     pub edges: Vec<CurrentEdge>,
+    /// Compact file lookup, shared with the visible Detail and scoped checks.
+    pub sites: Arc<crate::config::SiteIndex>,
+    /// Reverse part links, shared across all views of the declaration shape.
+    pub parents: Arc<BTreeMap<ArtifactName, Vec<ArtifactName>>>,
 }
 
 impl Current {
@@ -189,63 +199,133 @@ impl Current {
     }
 }
 
-/// Scan the workspace at `repo` as it is now against the state at `state`, as `artifactize
-/// status` does: it hashes files and may run fingerprint scripts or ask the review store, and
-/// records nothing. `publish` gets the graph as soon as the declarations are read, every
-/// Artifact still being checked, then again each time fingerprints come in.
+/// Read the graph's declarations without hashing content or looking up saved status.
+pub fn outline(repo: &Path) -> Result<Current, String> {
+    let outline = crate::config::read_workspace_declarations(repo)
+        .map(|config| declared(&config))
+        .map_err(|error| error.to_string());
+    crate::platform::release_free_memory();
+    outline
+}
+
+/// An explicit forecast reports only its outstanding fingerprint count until it settles.
 pub async fn scan(
     repo: &Path,
     state: &Path,
+    selection: &Selection,
+    sites: Option<Arc<crate::config::SiteIndex>>,
     cancellation: CancellationToken,
-    publish: impl FnMut(Current) + Send,
+    mut progress: impl FnMut(usize) + Send,
 ) -> Result<Current, String> {
-    let current = read(repo, state, cancellation, publish).await;
-    // What the scan read is several times what it keeps: give it back, or a long-lived
-    // monitor keeps the largest scan's memory after the scan is gone.
+    let result = async {
+        let repo = repo.to_path_buf();
+        let indexed = sites.zip(selection.roots());
+        let config = crate::task::blocking(move || {
+            let scoped = indexed.and_then(|(sites, names)| {
+                sites
+                    .subset(
+                        &repo,
+                        names,
+                        crate::config::Evals::All,
+                        &crate::config::lang::process_environment,
+                    )
+                    .ok()
+            });
+            scoped.map_or_else(|| crate::config::read_workspace_declarations(&repo), Ok)
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        let mut current = declared(&config);
+        let (status, cached) = crate::project::scan(
+            config,
+            Some(state),
+            selection,
+            &VerifyOptions::default(),
+            cancellation,
+            Some(&mut progress),
+        )
+        .await?;
+        current.apply_status(&status, &cached);
+        Ok(current)
+    }
+    .await;
     crate::platform::release_free_memory();
-    current
+    result
 }
 
-async fn read(
-    repo: &Path,
-    state: &Path,
-    cancellation: CancellationToken,
-    mut publish: impl FnMut(Current) + Send,
-) -> Result<Current, String> {
-    // One read of the declarations serves both: the structure depends on them alone.
-    let config =
-        crate::config::read_workspace_declarations(repo).map_err(|error| error.to_string())?;
-    let structure = graph_structure::extract(&config);
-    // Every step of the scan shows the same declarations: describe them once.
-    let declared = Declared {
-        tree: structure.tree().into(),
-        fingerprint: structure.fingerprint(),
-        structure: &structure,
-    };
-    let (status, cached) = crate::project::scan(
-        config,
-        Some(state),
-        &Selection::All,
-        &VerifyOptions::default(),
-        cancellation,
-        Some(&mut |progress: crate::project::Progress<'_>| {
-            publish(project(
-                &declared,
-                &progress.view,
-                progress.cached,
-                &progress.checking,
-                OffsetDateTime::now_utc(),
-            ));
-        }),
-    )
-    .await?;
-    Ok(project(
-        &declared,
-        &status,
-        &cached,
-        &BTreeSet::new(),
-        OffsetDateTime::now_utc(),
-    ))
+fn declared(config: &RepoConfig) -> Current {
+    let mut evals: BTreeMap<&ArtifactName, Vec<CurrentEval>> = BTreeMap::new();
+    let now = OffsetDateTime::now_utc();
+    for eval in &config.evals {
+        let profile = eval.declaration.profile();
+        evals.entry(&eval.target).or_default().push(CurrentEval {
+            id: eval.id.clone(),
+            name: crate::monitor::model::tree::local(&eval.id).into(),
+            title: eval.declaration.title.clone(),
+            kind: profile.kind(),
+            plan: Plan::Unchecked,
+            state: EvalCondition::Unreviewed,
+            reason: UNCHECKED.into(),
+            card: card(
+                eval.declaration.instruction().unwrap_or(""),
+                profile,
+                Plan::Unchecked,
+                None,
+                now,
+            ),
+            facts: vec![("Profile", self::profile(profile))],
+            observed_at: None,
+        });
+    }
+    let artifacts = config
+        .artifacts
+        .values()
+        .map(|artifact| CurrentArtifact {
+            definition: artifact.definition.clone(),
+            binding: artifact.binding.clone(),
+            tools: artifact.tools.clone(),
+            target_missing: artifact.target_error.is_some(),
+            name: artifact.name.clone(),
+            kind: artifact.kind(),
+            plan: Plan::Unchecked,
+            runs: 0,
+            path: artifact.path.clone(),
+            written_path: artifact.written_path(),
+            state: ArtifactCondition::Unreviewed,
+            reason: UNCHECKED.into(),
+            evals: evals.remove(&artifact.name).unwrap_or_default(),
+            parts: artifact.parts.iter().cloned().collect(),
+        })
+        .collect();
+    let edges = config
+        .relations
+        .iter()
+        .filter(|rel| rel.source != rel.target && rel.kind != crate::scope::RelationKind::Part)
+        .map(|rel| (&rel.source, &rel.target))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(from, to)| CurrentEdge {
+            from: from.clone(),
+            to: to.clone(),
+            plan: Plan::Unchecked,
+        })
+        .collect();
+    let mut parents: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for whole in config.artifacts.values() {
+        for part in &whole.parts {
+            parents
+                .entry(part.clone())
+                .or_default()
+                .push(whole.name.clone());
+        }
+    }
+    Current {
+        scanned_at: None,
+        artifacts,
+        edges,
+        sites: Arc::new(crate::config::SiteIndex::new(config)),
+        parents: Arc::new(parents),
+    }
 }
 
 /// What running `profile` costs as Execution options name it.
@@ -283,178 +363,268 @@ fn card(
     }
 }
 
-/// The declarations a scan read, as every one of its steps shows them.
-struct Declared<'s> {
-    structure: &'s Structure,
-    tree: Arc<str>,
-    fingerprint: Fingerprint,
+impl Current {
+    pub fn artifact(&self, name: &ArtifactName) -> Option<&CurrentArtifact> {
+        let at = self
+            .artifacts
+            .binary_search_by(|node| node.name.cmp(name))
+            .ok()?;
+        Some(&self.artifacts[at])
+    }
+
+    fn artifact_mut(&mut self, name: &ArtifactName) -> Option<&mut CurrentArtifact> {
+        let at = self
+            .artifacts
+            .binary_search_by(|node| node.name.cmp(name))
+            .ok()?;
+        Some(&mut self.artifacts[at])
+    }
+
+    fn apply_status(&mut self, status: &StatusView, cached: &BTreeMap<EvalId, Claim>) {
+        let now = OffsetDateTime::now_utc();
+        for artifact in &status.artifacts {
+            if let Some(node) = self.artifact_mut(&artifact.id) {
+                node.target_missing = artifact.target_missing;
+                node.state = artifact.state;
+                node.reason.clone_from(&artifact.reason);
+                node.plan = Plan::Reuse;
+            }
+        }
+        for eval in &status.evals {
+            if let Some(node) = self.artifact_mut(&eval.target)
+                && let Some(found) = node.evals.iter_mut().find(|item| item.id == eval.id)
+            {
+                forecast(found, eval, cached.get(&eval.id), now);
+            }
+        }
+        self.scanned_at = Some(now);
+        self.relight(
+            status
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.id.clone())
+                .collect(),
+        );
+    }
+
+    /// Keep only checked nodes from an explicitly requested scope; other forecasts stay put.
+    pub fn merge_scope(&mut self, scoped: Current) {
+        let mut changed = BTreeSet::new();
+        for node in scoped
+            .artifacts
+            .into_iter()
+            .filter(|node| node.plan != Plan::Unchecked)
+        {
+            if let Some(old) = self.artifact_mut(&node.name)
+                && old.parts == node.parts
+                && old
+                    .evals
+                    .iter()
+                    .map(|e| &e.id)
+                    .eq(node.evals.iter().map(|e| &e.id))
+            {
+                changed.insert(node.name.clone());
+                *old = node;
+            }
+        }
+        self.relight(changed);
+    }
+
+    /// Only the run's requests contribute. Saved evidence never starts a content scan.
+    pub fn apply_run(&mut self, requests: &[crate::store::Request]) -> bool {
+        use crate::types::RequestStatus;
+        let mut changed = BTreeSet::new();
+        for request in requests {
+            let completed = if request.key.is_some() {
+                Plan::Reuse
+            } else {
+                Plan::Run
+            };
+            let (plan, state) = match request.status() {
+                RequestStatus::Green => (completed, EvalCondition::Pass),
+                RequestStatus::Red => (completed, EvalCondition::Red),
+                RequestStatus::Error => (Plan::Run, EvalCondition::Error),
+                RequestStatus::Deferred => (Plan::Wait, EvalCondition::Deferred),
+                RequestStatus::WaitingHuman => (Plan::Wait, EvalCondition::WaitingHuman),
+                RequestStatus::Blocked => (Plan::Blocked, EvalCondition::Blocked),
+                _ => continue,
+            };
+            let Some(node) = self.artifact_mut(&request.target) else {
+                continue;
+            };
+            let Some(eval) = node
+                .evals
+                .iter_mut()
+                .find(|eval| eval.id == request.eval_id)
+            else {
+                continue;
+            };
+            let observed = request.completed_at().unwrap_or(request.created_at).time();
+            if eval
+                .observed_at
+                .is_some_and(|previous| previous >= observed)
+            {
+                continue;
+            }
+            eval.observed_at = Some(observed);
+            eval.plan = plan;
+            eval.state = state;
+            eval.reason = format!(
+                "As recorded by {}. Check status for changes since that Run.",
+                request.run_id
+            );
+            eval.facts
+                .retain(|(name, _)| *name == "Profile" || *name == "Eval");
+            if let Some(key) = &request.key {
+                eval.facts.push(("Reuse key", key.to_string()));
+            }
+            if let Some(fingerprint) = &request.fingerprint {
+                eval.facts.push(("Fingerprint", fingerprint.to_string()));
+            }
+            eval.facts.push(("Last Run", request.run_id.to_string()));
+            let result = request.result();
+            eval.card.issues = result.map(ExecutionResult::issues);
+            eval.card.raw = result.map(model::raw);
+            eval.card.exit_code = result.and_then(ExecutionResult::exit_code);
+            eval.card.error = request.error().map(str::to_owned);
+            eval.card.took = None;
+            eval.card.tokens = None;
+            eval.card.reused = plan == Plan::Reuse;
+            node.reason.clone_from(&eval.reason);
+            changed.insert(request.target.clone());
+        }
+        let any = !changed.is_empty();
+        self.relight(changed);
+        any
+    }
+
+    fn relight(&mut self, mut affected: BTreeSet<ArtifactName>) {
+        let mut work: Vec<_> = affected.iter().cloned().collect();
+        while let Some(part) = work.pop() {
+            for whole in self.parents.get(&part).into_iter().flatten() {
+                if self
+                    .artifact(whole)
+                    .is_some_and(|node| node.evals.is_empty())
+                    && affected.insert(whole.clone())
+                {
+                    work.push(whole.clone());
+                }
+            }
+        }
+        let mut plans = BTreeMap::new();
+        let mut pending = Vec::new();
+        for node in affected.iter().filter_map(|name| self.artifact(name)) {
+            pending.push((node, false));
+            while let Some((item, ready)) = pending.pop() {
+                if plans.contains_key(&item.name) {
+                    continue;
+                }
+                let plan = if !item.evals.is_empty() {
+                    item.evals
+                        .iter()
+                        .map(|eval| eval.plan)
+                        .min()
+                        .expect("nonempty evals")
+                } else if item.parts.is_empty() {
+                    item.plan
+                } else if ready {
+                    item.parts
+                        .iter()
+                        .filter_map(|part| {
+                            plans
+                                .get(part)
+                                .copied()
+                                .or_else(|| self.artifact(part).map(|part| part.plan))
+                        })
+                        .min()
+                        .unwrap_or(item.plan)
+                } else {
+                    pending.push((item, true));
+                    pending.extend(
+                        item.parts
+                            .iter()
+                            .filter(|part| affected.contains(*part))
+                            .filter_map(|part| self.artifact(part))
+                            .map(|part| (part, false)),
+                    );
+                    continue;
+                };
+                plans.insert(&item.name, plan);
+            }
+        }
+        let plans: BTreeMap<_, _> = plans
+            .into_iter()
+            .map(|(name, plan)| (name.clone(), plan))
+            .collect();
+        for (name, plan) in plans {
+            if let Some(node) = self.artifact_mut(&name) {
+                node.plan = plan;
+                node.runs = node
+                    .evals
+                    .iter()
+                    .filter(|eval| eval.plan == Plan::Run)
+                    .count();
+            }
+            // Edges share the declaration order (source, target), so unrelated edges need not be visited.
+            let start = self.edges.partition_point(|edge| edge.from < name);
+            for edge in self.edges[start..]
+                .iter_mut()
+                .take_while(|edge| edge.from == name)
+            {
+                edge.plan = plan;
+            }
+        }
+    }
 }
 
-/// The scan of `declared` as `status` found it, with the claims it found, the evals still
-/// being `checking` marked so.
-fn project(
-    declared: &Declared<'_>,
-    status: &StatusView,
-    cached: &BTreeMap<EvalId, Claim>,
-    checking: &BTreeSet<&EvalId>,
+fn forecast(
+    found: &mut CurrentEval,
+    eval: &EvalState,
+    cached: Option<&Claim>,
     now: OffsetDateTime,
-) -> Current {
-    let mut by_target: BTreeMap<&ArtifactName, Vec<&EvalState>> = BTreeMap::new();
-    for eval in &status.evals {
-        by_target.entry(&eval.target).or_default().push(eval);
+) {
+    let plan = Plan::from(eval.action);
+    let reused = match cached {
+        Some(Claim::Reuse(execution)) => Some(&**execution),
+        _ => None,
+    };
+    let mut facts = vec![("Profile", profile(&eval.profile))];
+    facts.extend(
+        eval.fingerprint
+            .as_ref()
+            .map(|hash| ("Fingerprint", hash.to_string())),
+    );
+    facts.push(("Eval", eval.id.to_string()));
+    facts.push(("Verify would", eval.action.to_string()));
+    facts.push(("State", eval.state.to_string()));
+    facts.extend(eval.key.as_ref().map(|key| ("Reuse key", key.to_string())));
+    facts.push(("Definition hash", eval.eval_def_hash.to_string()));
+    facts.extend(
+        eval.last
+            .as_ref()
+            .map(|last| ("Last Run", format!("{} · {}", last.run_id, last.verdict))),
+    );
+    if let Some(changes) = &eval.changes {
+        facts.push(("Changes", changes.summary.clone()));
+        facts.extend(
+            changes
+                .files
+                .as_ref()
+                .map(|files| ("Changed files", files.join("\n"))),
+        );
+        facts.extend(
+            changes
+                .dependencies
+                .as_ref()
+                .map(|names| ("Changed dependencies", names.join("\n"))),
+        );
     }
-    let mut parts: BTreeMap<&ArtifactName, Vec<ArtifactName>> = BTreeMap::new();
-    for relation in &declared.structure.relations {
-        if relation.kind == graph_structure::Edge::Part {
-            parts
-                .entry(&relation.target)
-                .or_default()
-                .push(relation.source.clone());
-        }
-    }
-    let mut artifacts: Vec<CurrentArtifact> = status
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let evals: Vec<CurrentEval> =
-                by_target
-                    .get(&artifact.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|eval| {
-                        let plan = if checking.contains(&eval.id) {
-                            Plan::Check
-                        } else {
-                            Plan::from(eval.action)
-                        };
-                        let reused = match cached.get(&eval.id) {
-                            Some(Claim::Reuse(execution)) => Some(&**execution),
-                            _ => None,
-                        };
-                        let instruction = declared
-                            .structure
-                            .evals
-                            .get(&eval.id)
-                            .and_then(|declared| declared.instruction.as_deref())
-                            .unwrap_or("");
-                        let mut facts = vec![("Profile", profile(&eval.profile))];
-                        facts.extend(
-                            eval.fingerprint
-                                .as_ref()
-                                .map(|fingerprint| ("Fingerprint", fingerprint.to_string())),
-                        );
-                        facts.push(("Eval", eval.id.to_string()));
-                        facts.push(("Verify would", eval.action.to_string()));
-                        facts.push(("State", eval.state.to_string()));
-                        facts.extend(eval.key.as_ref().map(|key| ("Reuse key", key.to_string())));
-                        facts.push(("Definition hash", eval.eval_def_hash.to_string()));
-                        facts.extend(eval.last.as_ref().map(|last| {
-                            ("Last Run", format!("{} · {}", last.run_id, last.verdict))
-                        }));
-                        if let Some(changes) = &eval.changes {
-                            facts.push(("Changes", changes.summary.clone()));
-                            facts.extend(
-                                changes
-                                    .files
-                                    .as_ref()
-                                    .map(|files| ("Changed files", files.join("\n"))),
-                            );
-                            facts.extend(
-                                changes
-                                    .dependencies
-                                    .as_ref()
-                                    .map(|names| ("Changed dependencies", names.join("\n"))),
-                            );
-                        }
-                        CurrentEval {
-                            id: eval.id.clone(),
-                            name: crate::monitor::model::tree::local(&eval.id).to_owned(),
-                            title: eval.title.clone(),
-                            kind: eval.profile.kind(),
-                            plan,
-                            state: eval.state,
-                            reason: if plan == Plan::Check {
-                                CHECKING.into()
-                            } else {
-                                eval.reason.clone()
-                            },
-                            card: card(instruction, &eval.profile, plan, reused, now),
-                            facts,
-                        }
-                    })
-                    .collect();
-            CurrentArtifact {
-                definition: artifact.definition.clone(),
-                target_missing: artifact.target_missing,
-                name: artifact.id.clone(),
-                kind: artifact.kind,
-                plan: evals
-                    .iter()
-                    .map(|eval| eval.plan)
-                    .min()
-                    .unwrap_or(Plan::Reuse),
-                runs: evals.iter().filter(|eval| eval.plan == Plan::Run).count(),
-                path: artifact.path.clone(),
-                state: artifact.state,
-                reason: artifact.reason.clone(),
-                evals,
-                parts: parts.remove(&artifact.id).unwrap_or_default(),
-            }
-        })
-        .collect();
-    let mut plans: BTreeMap<ArtifactName, Plan> = artifacts
-        .iter()
-        .map(|artifact| (artifact.name.clone(), artifact.plan))
-        .collect();
-    // Without evals of its own, an Artifact does what the first of its parts in plan order
-    // does; parts are acyclic, so passes over the wholes settle.
-    let wholes: Vec<usize> = (0..artifacts.len())
-        .filter(|&at| artifacts[at].evals.is_empty() && !artifacts[at].parts.is_empty())
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &at in &wholes {
-            let artifact = &mut artifacts[at];
-            let plan = artifact
-                .parts
-                .iter()
-                .filter_map(|part| plans.get(part).copied())
-                .min()
-                .unwrap_or(Plan::Reuse);
-            if plan != artifact.plan {
-                artifact.plan = plan;
-                plans.insert(artifact.name.clone(), plan);
-                changed = true;
-            }
-        }
-    }
-    let pairs: BTreeSet<(&ArtifactName, &ArtifactName)> = declared
-        .structure
-        .relations
-        .iter()
-        .filter(|relation| {
-            relation.source != relation.target && relation.kind != graph_structure::Edge::Part
-        })
-        .map(|relation| (&relation.source, &relation.target))
-        .collect();
-    let edges = pairs
-        .into_iter()
-        .filter_map(|(from, to)| {
-            Some(CurrentEdge {
-                plan: *plans.get(from)?,
-                from: from.clone(),
-                to: plans.contains_key(to).then(|| to.clone())?,
-            })
-        })
-        .collect();
-    Current {
-        scanned_at: now,
-        fingerprint: declared.fingerprint.clone(),
-        structure: declared.tree.clone(),
-        artifacts,
-        edges,
-    }
+    found.plan = plan;
+    found.observed_at = Some(now);
+    found.state = eval.state;
+    found.reason.clone_from(&eval.reason);
+    found.card = card(&found.card.instruction, &eval.profile, plan, reused, now);
+    found.facts = facts;
 }
 
 #[cfg(test)]

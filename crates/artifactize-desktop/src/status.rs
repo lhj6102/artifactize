@@ -94,6 +94,7 @@ impl From<monitor::live::Plan> for Tone {
         match plan {
             Plan::Run => Self::Running,
             Plan::Check => Self::Checking,
+            Plan::Unchecked => Self::Muted,
             Plan::Blocked => Self::Blocked,
             Plan::Wait => Self::Queued,
             Plan::Reuse => Self::Reused,

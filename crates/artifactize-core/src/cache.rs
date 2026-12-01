@@ -8,7 +8,7 @@ mod scratch;
 
 pub use crate::store::history::{Entry, list, remove, show};
 use crate::store::{Execution, Request};
-pub(crate) use acquire::{Inputs, prepare_each, recheck_observations, validate_file_inputs};
+pub(crate) use acquire::{Inputs, recheck_observations, validate_file_inputs};
 pub use acquire::{Manifest, Parallelism, PreparedFingerprint, prepare, recheck};
 pub(crate) use content::HASH_BUFFER_BYTES;
 pub use content::IgnorePatterns;

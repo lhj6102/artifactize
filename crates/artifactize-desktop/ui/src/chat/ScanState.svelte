@@ -12,16 +12,20 @@
   const view = $derived(current.of(branch) ? current.view : null);
   /** When it was scanned: the instant, and its local time. */
   const scanned = $derived(view?.scannedAt ? { at: new Date(view.scannedAt).toISOString(), local: new Date(view.scannedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) } : null);
-  /** How many Artifacts are still being checked while the scan runs. */
-  const left = $derived(current.scanning ? (view?.scan.state === "scanning" ? view.checking : null) : null);
+  /** How many fingerprints are still outstanding in the requested scope. */
+  const left = $derived(view?.scan.state === "scanning" ? view.checking : null);
 </script>
 
 <span class="scan" role="status">
   {#if current.error}<span class="failure">{current.error}</span>
-  {:else if left !== null}
-    <span class="checking" aria-label="Checking, {left} Artifacts left"><Icon name="checking" /><span aria-hidden="true">{left} left</span></span>
-  {:else if !current.scanning && scanned}
+  {:else if current.scanning}
+    <span class="checking" aria-label={left === null ? "Checking" : `Checking, ${left} fingerprints left`}><Icon name="checking" />{left === null ? "Checking…" : `${left} left`}</span>
+  {:else if current.loading && !view}
+    <span>Reading declarations…</span>
+  {:else if scanned}
     <time datetime={scanned.at} aria-label="Scanned at {scanned.local}">{scanned.local}</time>
+  {:else if view}
+    <span>Workspace not checked</span>
   {/if}
 </span>
 

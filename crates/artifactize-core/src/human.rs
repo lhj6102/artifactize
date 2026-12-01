@@ -439,11 +439,12 @@ pub(crate) fn definition(
     eval: &Eval,
 ) -> Result<crate::store::HumanDefinition, String> {
     let scope = scope::eval_scope(config, eval).map_err(|e| e.to_string())?;
-    Ok(crate::store::HumanDefinition::authored(
-        &config.root,
-        eval,
-        &scope,
-    ))
+    let mut definition = crate::store::HumanDefinition::authored(&config.root, eval, &scope);
+    definition.declaration_scope = Some(crate::config::DeclarationScope::of(
+        config,
+        scope.artifacts.keys(),
+    ));
+    Ok(definition)
 }
 
 /// Why the live declarations cannot serve a waiting request.
@@ -497,21 +498,36 @@ fn declarations(request: &Request) -> Result<RepoConfig, Mismatch> {
                 })
                 .collect::<Option<std::collections::BTreeMap<_, _>>>()
         });
-    let scoped = sites.and_then(|sites| {
-        crate::config::read_eval_scope(repo, &request.eval_id, &sites)
-            .ok()
-            .flatten()
-    });
-    let config = match scoped {
-        Some(config) => config,
-        None => read_workspace_config(repo).map_err(|e| Mismatch::Unreadable(e.to_string()))?,
+    let saved = request.human_definition.as_ref();
+    let matches = |config: &RepoConfig, eval: &Eval| {
+        saved.is_some_and(|saved| {
+            scope::eval_scope(config, eval).is_ok_and(|scope| {
+                crate::store::HumanDefinition::authored(&config.root, eval, &scope)
+                    .same_declaration(saved)
+            })
+        })
     };
+    if let Some(sites) = sites
+        && let Ok(Some(config)) = crate::config::read_eval_scope(
+            repo,
+            &request.eval_id,
+            &sites,
+            saved.and_then(|saved| saved.declaration_scope.as_ref()),
+        )
+        && let Some(eval) = config.evals.first()
+        && matches(&config, eval)
+    {
+        return Ok(config);
+    }
+    // A stale hint cannot retire a request. Only the complete read distinguishes a moved or
+    // missing binding from missing information in the old scope.
+    let config = read_workspace_config(repo).map_err(|e| Mismatch::Unreadable(e.to_string()))?;
     let eval = config
         .evals
         .iter()
         .find(|eval| eval.id == request.eval_id)
         .ok_or(Mismatch::Changed("Recorded Human eval no longer exists."))?;
-    if Some(definition(&config, eval).map_err(Mismatch::Unreadable)?) != request.human_definition {
+    if !matches(&config, eval) {
         return Err(Mismatch::Changed(
             "Human Artifact scope or eval declarations changed since the request was recorded.",
         ));

@@ -30,6 +30,15 @@ impl Definitions {
         // A large graph's typed snapshot should not require a second, untyped tree.
         serde_json::from_slice(&serde_json::to_vec(view)?)
     }
+    pub(crate) fn remember_scope(&mut self, scope: config::DeclarationScope) {
+        Arc::make_mut(self.0.as_mut().expect("authored definitions")).declaration_scope =
+            Some(scope);
+    }
+
+    pub(crate) fn take_scope(&mut self) -> Option<config::DeclarationScope> {
+        Arc::make_mut(self.0.as_mut()?).declaration_scope.take()
+    }
+
     /// The environment values the project's profiles read when these definitions were saved.
     pub fn environment(&self) -> BTreeMap<String, Option<String>> {
         self.graph()
@@ -70,6 +79,8 @@ pub struct Graph {
     pub relations: Field<Vec<Relation>>,
     #[serde(default, skip_serializing_if = "missing")]
     pub components: Field<Vec<Component>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_scope: Option<config::DeclarationScope>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

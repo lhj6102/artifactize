@@ -54,13 +54,6 @@ impl From<artifactize_tools::scope::ArtifactKind> for DefinitionKind {
     }
 }
 
-/// A branch's definitions.
-#[derive(Debug, Clone, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionsView {
-    pub nodes: Vec<DefinitionNode>,
-}
-
 /// The code that binds one Artifact: as written, and, for a macro call, what it expands to.
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -78,40 +71,34 @@ fn line(number: usize) -> u32 {
     u32::try_from(number).unwrap_or(u32::MAX)
 }
 
-/// The definitions of `branch`'s worktree as they are now.
+/// Answer from the declarations the graph already read, not from a second workspace read.
 #[tauri::command]
 #[specta::specta]
-pub async fn definitions(
+pub fn definition(
     app: tauri::State<'_, App>,
     branch: BranchKey,
-) -> Result<DefinitionsView, Failure> {
-    let workspace = app.current_workspace(&branch).await?;
-    crate::failure::joined(
-        tokio::task::spawn_blocking(move || {
-            let config = artifactize_core::config::read_workspace_config(&workspace)
-                .map_err(|error| Failure::Read(error.to_string()))?;
-            let nodes = config
-                .artifacts
-                .values()
-                .map(|artifact| DefinitionNode {
-                    name: artifact.name.to_string(),
-                    definition: PathKey::new(&artifact.definition),
-                    line: line(artifact.binding.as_ref().map_or(1, |binding| binding.line)),
-                    macro_name: artifact
-                        .binding
-                        .as_ref()
-                        .and_then(|binding| binding.macro_name.clone()),
-                    target: artifact.written_path(),
-                    kind: artifact.kind().into(),
-                    target_missing: artifact.target_error.is_some(),
-                    parts: artifact.parts.iter().map(ToString::to_string).collect(),
-                    tools: artifact.tools.clone(),
-                })
-                .collect();
-            Ok(DefinitionsView { nodes })
-        })
-        .await,
-    )?
+    artifact: String,
+) -> Result<DefinitionNode, Failure> {
+    let name: ArtifactName = artifact.parse().map_err(Failure::Invalid)?;
+    let shown = app.currents.shown(&branch.to_place())?;
+    let artifact = shown
+        .current
+        .artifact(&name)
+        .ok_or_else(|| Failure::Missing(format!("Unknown Artifact {name}.")))?;
+    Ok(DefinitionNode {
+        name: artifact.name.to_string(),
+        definition: PathKey::new(&artifact.definition),
+        line: line(artifact.binding.as_ref().map_or(1, |binding| binding.line)),
+        macro_name: artifact
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.macro_name.clone()),
+        target: artifact.written_path.clone(),
+        kind: artifact.kind.into(),
+        target_missing: artifact.target_missing,
+        parts: artifact.parts.iter().map(ToString::to_string).collect(),
+        tools: artifact.tools.clone(),
+    })
 }
 
 /// The code that binds `artifact` in `branch`'s worktree now.
@@ -124,12 +111,17 @@ pub async fn definition_source(
 ) -> Result<DefinitionSource, Failure> {
     let artifact: ArtifactName = artifact.parse().map_err(Failure::Invalid)?;
     let workspace = app.current_workspace(&branch).await?;
+    let sites = app
+        .currents
+        .shown(&branch.to_place())?
+        .current
+        .sites
+        .clone();
     crate::failure::joined(
         tokio::task::spawn_blocking(move || {
-            let [expansion] = artifactize_core::config::expand::expand(&workspace, Some(&artifact))
-                .map_err(|error| Failure::Read(error.to_string()))?
-                .try_into()
-                .map_err(|_| Failure::Read(format!("Unknown Artifact {artifact}.")))?;
+            let expansion =
+                artifactize_core::config::expand::indexed(&workspace, &sites, &artifact)
+                    .map_err(|error| Failure::Read(error.to_string()))?;
             Ok(DefinitionSource {
                 file: PathKey::new(&expansion.file),
                 line: line(expansion.line),

@@ -126,14 +126,7 @@ struct Known<'c> {
 
 /// What a scan knows part way: the status as far as its fingerprints go, the results it found
 /// to reuse, and the evals whose action may still change.
-pub(crate) struct Progress<'a> {
-    pub view: StatusView,
-    pub cached: &'a BTreeMap<crate::config::EvalId, Claim>,
-    pub checking: BTreeSet<&'a crate::config::EvalId>,
-}
-
-/// Where a scan hands what it knows part way.
-pub(crate) type Publish<'p> = &'p mut (dyn for<'a> FnMut(Progress<'a>) + Send);
+pub(crate) type Publish<'p> = &'p mut (dyn FnMut(usize) + Send);
 
 /// Prepare current fingerprints without executing evals or changing saved evidence.
 pub async fn status(
@@ -209,20 +202,35 @@ pub(crate) async fn scan(
     };
     // Availability is already projected onto the affected evals as PREPARATION_FAILED.
     // Do not let preparing that target discard the other evals' read-only forecasts.
-    let targets = targets
+    let targets: Vec<_> = targets
         .into_iter()
-        .filter(|name| !input_errors.contains_key(name))
+        .filter(|name| {
+            !input_errors.contains_key(name) && config.artifacts[*name].fingerprint.is_some()
+        })
         .collect();
-    let fingerprints = match publish {
-        None => {
-            cache::prepare(&config, targets, &state, &parallelism, cancellation.clone()).await?
-        }
-        Some(publish) => {
-            scope
-                .progressively(targets, &parallelism, cancellation.clone(), publish)
-                .await?
-        }
-    };
+    let mut fingerprints = Fingerprints::new();
+    let mut left = targets.len();
+    let mut publish = publish;
+    if let Some(publish) = &mut publish {
+        publish(left);
+    }
+    let inputs = cache::Inputs::new(&config, evals)?;
+    inputs
+        .prepare_each(
+            targets,
+            &state,
+            &parallelism,
+            cancellation.clone(),
+            |id, fingerprint| {
+                fingerprints.insert(id, fingerprint);
+                left -= 1;
+                if let Some(publish) = &mut publish {
+                    publish(left);
+                }
+            },
+        )
+        .await?;
+    drop(inputs);
     // Read once every fingerprint is in, so a Run that ended meanwhile counts.
     let known = scope.read(&fingerprints).await?;
     if cancellation.is_cancelled() {
@@ -251,75 +259,6 @@ struct Scope<'a> {
 type Fingerprints<'a> = BTreeMap<&'a crate::config::ArtifactName, cache::PreparedFingerprint>;
 
 impl<'a> Scope<'a> {
-    /// Prepare the fingerprints, handing `publish` what is known each time some come in: first
-    /// the graph with every eval being checked, then each action as soon as it cannot change.
-    async fn progressively(
-        &self,
-        targets: BTreeSet<&'a crate::config::ArtifactName>,
-        parallelism: &cache::Parallelism,
-        cancellation: CancellationToken,
-        publish: Publish<'_>,
-    ) -> Result<Fingerprints<'a>, String> {
-        let mut fingerprints = Fingerprints::new();
-        let first = Known::default();
-        publish(Progress {
-            view: self.assemble(&fingerprints, &first),
-            cached: &first.cached,
-            checking: self.checking(&fingerprints, &first.cached),
-        });
-        let mut known = self.read(&fingerprints).await?;
-        let (ready, mut arrived) = tokio::sync::mpsc::unbounded_channel();
-        // A failed store read stops the fingerprints nobody would read any more.
-        let preparation = cancellation.child_token();
-        // Dependency first: an eval's action is known once its gates' are, so what is upstream
-        // is fingerprinted first and the graph fills in from there.
-        let targets = self
-            .graph
-            .components()
-            .iter()
-            .flat_map(|component| &component.artifacts)
-            .filter_map(|id| targets.get(*id).copied());
-        let preparing = cache::prepare_each(
-            self.config,
-            targets,
-            self.state,
-            parallelism,
-            preparation.clone(),
-            move |id, fingerprint| {
-                let _ = ready.send((id, fingerprint));
-            },
-        );
-        let publishing = async {
-            while let Some((id, fingerprint)) = arrived.recv().await {
-                let started = tokio::time::Instant::now();
-                fingerprints.insert(id, fingerprint);
-                while let Ok((id, fingerprint)) = arrived.try_recv() {
-                    fingerprints.insert(id, fingerprint);
-                }
-                self.absorb(&mut known, &fingerprints).await?;
-                publish(Progress {
-                    view: self.assemble(&fingerprints, &known),
-                    cached: &known.cached,
-                    checking: self.checking(&fingerprints, &known.cached),
-                });
-                // Publishing takes from the fingerprints' time: leave them as long again.
-                tokio::time::sleep(started.elapsed()).await;
-            }
-            Ok::<_, String>(())
-        };
-        let publishing = async {
-            let published = publishing.await;
-            if published.is_err() {
-                preparation.cancel();
-            }
-            published
-        };
-        let (prepared, published) = tokio::join!(preparing, publishing);
-        prepared?;
-        published?;
-        Ok(fingerprints)
-    }
-
     /// What the store says about `fingerprints`, read afresh.
     async fn read(&self, fingerprints: &Fingerprints<'a>) -> Result<Known<'a>, String> {
         let saved = store::read_attempts(
@@ -440,51 +379,6 @@ impl<'a> Scope<'a> {
                 known,
             },
         )
-    }
-
-    /// The evals whose action may still change: a fingerprint their key needs is not in yet,
-    /// or, unless they reuse a result, the action of an eval they wait for may still change.
-    fn checking(
-        &self,
-        fingerprints: &Fingerprints<'a>,
-        cached: &BTreeMap<crate::config::EvalId, Claim>,
-    ) -> BTreeSet<&'a crate::config::EvalId> {
-        let evals: BTreeMap<_, _> = self.evals.iter().map(|eval| (&eval.id, eval)).collect();
-        let mut settled = BTreeSet::new();
-        let mut checking = BTreeSet::new();
-        // Dependency first, so an eval's gates are decided before it; gates in its own cycle
-        // are not, and the cycle stays being checked until every fingerprint is in.
-        for component in self.graph.components() {
-            for artifact in component
-                .artifacts
-                .iter()
-                .filter(|id| self.required.contains(*id))
-            {
-                for id in &self.graph.artifacts()[*artifact].evals {
-                    let keyed =
-                        cache::dependencies(self.config, evals[id])
-                            .into_iter()
-                            .all(|input| {
-                                self.input_errors.contains_key(input)
-                                    || self.config.artifacts[input].fingerprint.is_none()
-                                    || fingerprints.contains_key(input)
-                            });
-                    let decided = keyed
-                        && (matches!(cached.get(*id), Some(Claim::Reuse(_)))
-                            || self
-                                .graph
-                                .gates(id)
-                                .iter()
-                                .all(|gate| settled.contains(gate)));
-                    if decided {
-                        settled.insert(*id);
-                    } else {
-                        checking.insert(*id);
-                    }
-                }
-            }
-        }
-        checking
     }
 }
 

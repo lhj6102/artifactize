@@ -264,7 +264,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "chat-without-target",
-    title: "started with graph --repo and no provider or Chat agent configured, New chat creates a targetless session whose Graph still scans the branch's Current",
+    title: "started with graph --repo and no provider or Chat agent configured, New chat creates a targetless session whose Graph still draws the branch's Current",
     journeys: ["J-LAUNCH", "J-CHAT-NEW", "J-CHAT-GRAPH", "J-CHAT-MODEL"],
     prepare: async (own) => {
       const fixture = createChecking(own);
@@ -275,14 +275,14 @@ export const scenarios: Scenario[] = [
       assert.match(starting, /No agent or provider is ready/, `targetless New chat explains why no target is set: ${starting}`);
       assert.equal(await app.chat.selected(), "Choose a model");
       await app.chat.show("Graph");
-      await app.graph.node("a:other", (node) => node.label === "other: would run (1 eval)", "a targetless session's Graph still scans its Current");
+      await app.graph.node("a:other", (node) => node.label === "other: not checked", "a targetless session draws its declarations");
     },
   }),
 
   scenario({
     id: "current-scan",
-    title: "started with graph --repo on a branch without a session it offers New chat there, whose Graph shows the branch's Current: its graph drawn at once, Artifacts being checked until their fingerprints are in, then coloured in place by what verify would do; the chat floats over it with the reply card of a message sent from Graph, and Conversation finds text in place",
-    journeys: ["J-LAUNCH", "J-CHAT-GRAPH", "J-STAGE", "J-CHAT-FIND", "J-CHAT"],
+    title: "Current draws declarations, checks the selected scope, and runs or cancels a workspace check on request; Chat still floats over the graph",
+    journeys: ["J-LAUNCH", "J-CHAT-GRAPH", "J-MAIN-CURRENT", "J-STAGE", "J-CHAT-FIND", "J-CHAT"],
     prepare: async (own) => {
       const fixture = createChecking(own);
       await installChatProvider(own, fixture);
@@ -291,10 +291,16 @@ export const scenarios: Scenario[] = [
     run: async (app, { fixture, data: { gate } }) => {
       await app.chat.createFromDialog("repo / master");
       await app.chat.show("Graph");
-      await app.graph.node("a:slow", (node) => node.label === "slow: checking", "slow is still being checked");
-      await app.graph.node("a:quick", (node) => node.label === "quick: checking", "quick, which reads slow, too");
-      await app.graph.node("a:other", (node) => node.label === "other: would run (1 eval)", "other's verdict is in");
-      assert.match(await app.graph.scan(), /^Checking, 2 Artifacts left/, "the header counts what is still being checked");
+      await app.graph.node("a:slow", (node) => node.label === "slow: not checked", "declarations draw without computing status");
+      await app.graph.open("a:other", "Artifact other");
+      await app.graph.node("a:other", (node) => node.label === "other: would run (1 eval)", "the selected Artifact was checked");
+      assert.equal((await app.graph.node("a:slow")).label, "slow: not checked", "selecting other did not check slow");
+      await app.detail.close();
+      await app.graph.checkAll();
+      await app.graph.until(async () => /^Checking, 1 fingerprints left/.test(await app.graph.scan()), "only the gated fingerprint remains");
+      await app.graph.cancelCheck();
+      await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked", "cancelling keeps the declaration graph");
+      await app.graph.checkAll();
       writeText(gate, "go");
       await app.graph.node("a:slow", (node) => node.label === "slow: would run (1 eval)", "slow coloured in place once its fingerprint is in");
       await app.graph.node("a:quick", (node) => /^quick: (would run|waiting)/.test(node.label), "quick too");
@@ -429,7 +435,7 @@ export const scenarios: Scenario[] = [
       assert.equal(await app.chat.shownBranch(), "elsewhere", "the newer session is on the other branch");
       await app.chat.show("Graph");
       await app.graph.node("a:elsewhere-only");
-      await app.graph.until(async () => /^Scanned at /.test(await app.graph.scan()), "elsewhere's Current finished scanning");
+      assert.equal(await app.graph.scan(), "Workspace not checked", "opening elsewhere did not scan it");
       assert.deepEqual((await app.graph.nodes()).map(({ id }) => id), ["a:elsewhere-only"], "no master declarations in elsewhere's Current");
 
       await app.mode("Verify");
@@ -439,8 +445,9 @@ export const scenarios: Scenario[] = [
       await app.graph.titled(CONTINUE_PROMPT); // Neither the globally newest nor the older master session.
       await app.chat.viewShown("Graph");
       assert.equal(await app.chat.selected(), CHAT_MODEL);
-      await app.graph.until(async () => (await app.graph.scan()) !== "", "the Run's branch is being scanned in Chat");
-      await app.graph.node("a:slow", (node) => node.label === "slow: checking", "slow is being checked");
+      await app.graph.node("a:slow", (node) => node.label === "slow: not checked", "Chat opens the Run's branch without checking it");
+      await app.graph.checkAll();
+      await app.graph.until(async () => /^Checking/.test(await app.graph.scan()), "the explicit check is running");
       writeText(gate, "go");
       // slow and other did not change since the Run: their results would be reused; quick did.
       await app.graph.node("a:slow", (node) => /^slow: reused/.test(node.label), "slow coloured in place as reused once its fingerprint is in");

@@ -100,12 +100,24 @@ export class Graph {
     }, MAIN);
   }
 
+  async checkAll(): Promise<void> {
+    const button = this.browser.$(`${CHAT_MAIN} > header`).$("button=Check all");
+    await button.waitForEnabled({ timeoutMsg: "Check all is available after opening Current" });
+    await button.click();
+  }
+
+  async cancelCheck(): Promise<void> {
+    const button = this.browser.$(`${CHAT_MAIN} > header`).$("button=Cancel check");
+    await button.waitForDisplayed();
+    await button.click();
+  }
+
   /** A Current's scan as its status line says it: `Scanned at …` once a scan ended, `N left`
    * while one runs, then a failure's words if any. */
   scan(): Promise<string> {
     return this.browser.execute((main) => {
       const scan = document.querySelector(`${main} .status-line .scan`);
-      const said = scan?.querySelector("time")?.getAttribute("aria-label") ?? scan?.querySelector(".checking")?.getAttribute("aria-label") ?? "";
+      const said = scan?.querySelector("time")?.getAttribute("aria-label") ?? scan?.querySelector(".checking")?.getAttribute("aria-label") ?? scan?.textContent?.trim() ?? "";
       const failure = scan?.querySelector(".failure")?.textContent?.trim();
       return failure ? `${said} ${failure}` : said;
     }, CHAT_MAIN);

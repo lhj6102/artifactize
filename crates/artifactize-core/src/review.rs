@@ -447,6 +447,28 @@ impl ArtifactDeclarations {
         })
     }
 
+    /// Resolve the Artifact and its composed tools from the graph's known sites. Refresh the
+    /// index only if the live declaration no longer fits the recorded scope.
+    pub fn read_indexed(
+        repo: &std::path::Path,
+        artifact: &crate::types::ArtifactName,
+        index: &crate::config::SiteIndex,
+    ) -> Result<Self, crate::config::ConfigError> {
+        let read = |index: &crate::config::SiteIndex| {
+            index.subset(
+                repo,
+                [artifact.clone()],
+                crate::config::Evals::None,
+                &crate::config::lang::process_environment,
+            )
+        };
+        let config = read(index).or_else(|_| read(&crate::config::SiteIndex::read(repo)?))?;
+        Ok(Self {
+            config,
+            artifact: artifact.clone(),
+        })
+    }
+
     /// The Human tools the Artifact itself declares, named like the registry, each with the
     /// command line it would run (a builtin has none).
     pub fn tools(&self) -> Result<Vec<(Tool, Option<Resolved>)>, String> {

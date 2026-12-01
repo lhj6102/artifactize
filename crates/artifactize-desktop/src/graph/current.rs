@@ -1,8 +1,5 @@
-//! A branch's Current: its worktree as it is now, scanned by the library's
-//! [`live::scan`] as `artifactize status` does. A scan runs on its own: each step it publishes
-//! is kept for the branch's graph and Details and announced to the window, and a request
-//! while the branch's scan still runs shows that scan instead of starting over. A refresh
-//! asked meanwhile is for files as they are now, so a new scan follows once that one ends.
+//! A branch's Current. Opening the graph reads declarations only. Explicit forecasts are
+//! cancellable, publish just progress until settlement, and preserve the graph's shape.
 use super::{GraphEdge, GraphNode, Shape, Source, node_id};
 use crate::{
     App, Failure,
@@ -12,9 +9,12 @@ use crate::{
     },
     status::{Tone, Weight},
 };
-use artifactize_core::monitor::{
-    NodeId,
-    live::{self, Current, CurrentArtifact, CurrentEval, Place},
+use artifactize_core::{
+    monitor::{
+        NodeId,
+        live::{self, Current, CurrentArtifact, CurrentEval, Place},
+    },
+    project::selection::Selection,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Shown {
     pub current: Arc<Current>,
     pub revision: crate::ids::ScanId,
+    pub declarations: crate::ids::ScanId,
     /// Stays while the scans find the same Artifacts and edges, whatever their plans.
     pub shape: crate::ids::ShapeKey,
 }
@@ -44,22 +45,27 @@ enum Stage {
     Ended(Result<(), String>),
 }
 
-/// A scan running for a branch: its number, how to stop it, how far it is, and whether a
-/// refresh asked while it ran wants a new scan after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Read {
+    Shape,
+    Status(Selection),
+}
+
+/// The active request for this branch; superseded work cannot publish.
 struct Running {
     scan: crate::ids::ScanId,
     token: CancellationToken,
     stage: watch::Receiver<Stage>,
-    again: Option<PathBuf>,
-    workspace: PathBuf,
+    read: Read,
+    left: Option<usize>,
 }
 
-/// A scan to run: its number, how to stop it, and where it tells how far it is.
 struct Fresh {
     scan: crate::ids::ScanId,
     token: CancellationToken,
     stage: watch::Sender<Stage>,
     workspace: PathBuf,
+    read: Read,
 }
 
 /// What a scan request does: show the branch's scan still running, or run a new one.
@@ -121,40 +127,26 @@ impl Currents {
         self.changes.lock().expect("changes lock").take()
     }
 
-    /// Show the scan of `place` still running, or start one. Starting over would throw away
-    /// every fingerprint the running scan has computed, and a scan reads the review store
-    /// afresh once its fingerprints are in, so the one running also sees a Run that ended
-    /// meanwhile. A `refresh` is for the files as they are now, which the running scan may
-    /// have read before they changed: a new scan follows it.
-    fn request(&self, place: &Place, workspace: PathBuf, refresh: bool) -> Request {
+    fn request(&self, place: &Place, workspace: PathBuf, read: Read) -> Request {
         let mut running = self.running.lock().expect("scans lock");
-        // A scan whose task is gone without ending (its sender dropped) is not waited for.
-        if let Some(scan) = running.get_mut(place)
-            && scan.stage.has_changed().is_ok()
+        if let Some(active) = running.get(place)
+            && active.stage.has_changed().is_ok()
+            && !active.token.is_cancelled()
+            && (active.read == read
+                || active.read == Read::Status(Selection::All)
+                    && matches!(read, Read::Status(Selection::Artifact { .. })))
         {
-            if refresh {
-                scan.again = Some(workspace);
-            }
-            return Request::Join(scan.stage.clone());
+            return Request::Join(active.stage.clone());
         }
-        Request::Run(self.start(&mut running, place, workspace))
-    }
-
-    /// A completion can land after an in-flight scan's last local store read. Preserve the
-    /// displayed scan but make sure its final forecast includes that completed Run.
-    pub(crate) fn recheck_after_run(&self, place: &Place) {
-        if let Some(scan) = self.running.lock().expect("scans lock").get_mut(place) {
-            scan.again.get_or_insert_with(|| scan.workspace.clone());
+        for stale in std::mem::take(&mut *running).into_values() {
+            stale.token.cancel();
         }
-    }
-
-    /// Note a new scan of `place` as running.
-    fn start(
-        &self,
-        running: &mut BTreeMap<Place, Running>,
-        place: &Place,
-        workspace: PathBuf,
-    ) -> Fresh {
+        // One visible checkout: do not keep every graph the user has visited.
+        self.shown
+            .lock()
+            .expect("currents lock")
+            .retain(|key, _| key == place);
+        self.failed.lock().expect("failures lock").clear();
         let scan = crate::ids::ScanId::allocate(&self.scans);
         let token = CancellationToken::new();
         let (stage, receiver) = watch::channel(Stage::Started);
@@ -164,29 +156,68 @@ impl Currents {
                 scan,
                 token: token.clone(),
                 stage: receiver,
-                again: None,
-                workspace: workspace.clone(),
+                read: read.clone(),
+                left: None,
             },
         );
-        self.failed.lock().expect("failures lock").remove(place);
-        Fresh {
+        Request::Run(Fresh {
             scan,
             token,
             stage,
             workspace,
+            read,
+        })
+    }
+
+    fn progress(&self, place: &Place, scan: crate::ids::ScanId, left: usize) {
+        let mut running = self.running.lock().expect("scans lock");
+        let Some(active) = running.get_mut(place).filter(|active| active.scan == scan) else {
+            return;
+        };
+        // Publish individual final fingerprints, grouping large bursts into a progress count.
+        const PROGRESS_GROUP: usize = 32;
+        let announce = left < PROGRESS_GROUP
+            || active
+                .left
+                .is_none_or(|before| before / PROGRESS_GROUP != left / PROGRESS_GROUP);
+        active.left = Some(left);
+        if announce {
+            self.announce(&BranchKey::new(place));
+        }
+    }
+
+    fn cancel(&self, place: &Place) {
+        if let Some(active) = self.running.lock().expect("scans lock").get(place) {
+            active.token.cancel();
+        }
+    }
+
+    fn apply_run(&self, place: &Place, requests: &[artifactize_core::store::Request]) {
+        if let Some(shown) = self.shown.lock().expect("currents lock").get_mut(place)
+            && Arc::make_mut(&mut shown.current).apply_run(requests)
+        {
+            shown.revision = crate::ids::ScanId::allocate(&self.scans);
         }
     }
 
     /// Keep a step of scan `scan` of `place`, unless the state was replaced since.
     fn publish(&self, place: &Place, scan: crate::ids::ScanId, current: Current) -> bool {
         let running = self.running.lock().expect("scans lock");
-        if running
+        let Some(active) = running
             .get(place)
-            .is_none_or(|running| running.scan != scan)
-        {
+            .filter(|active| active.scan == scan && !active.token.is_cancelled())
+        else {
             return false;
-        }
+        };
         let mut shown = self.shown.lock().expect("currents lock");
+        if matches!(active.read, Read::Status(Selection::Artifact { .. })) {
+            let Some(before) = shown.get_mut(place) else {
+                return false;
+            };
+            Arc::make_mut(&mut before.current).merge_scope(current);
+            before.revision = crate::ids::ScanId::allocate(&self.scans);
+            return true;
+        }
         let shape = match shown.get(place) {
             Some(before) if before.current.same_shape(&current) => before.shape,
             _ => self.shapes.lock().expect("shapes lock").next(),
@@ -196,43 +227,30 @@ impl Currents {
             Shown {
                 current: Arc::new(current),
                 revision: crate::ids::ScanId::allocate(&self.scans),
+                declarations: scan,
                 shape,
             },
         );
         true
     }
 
-    /// Scan `scan` of `place` ended, failing with `failure`, and the scan a refresh asked for
-    /// meanwhile, if any, starts; `None` for a scan of a replaced state, of which nothing is
-    /// kept.
-    fn end(
-        &self,
-        place: &Place,
-        scan: crate::ids::ScanId,
-        failure: Option<String>,
-    ) -> Option<Option<Fresh>> {
+    fn end(&self, place: &Place, scan: crate::ids::ScanId, failure: Option<String>) -> bool {
         let mut running = self.running.lock().expect("scans lock");
-        let again = match running.get(place) {
-            Some(running) if running.scan == scan => running.again.clone(),
-            _ => return None,
+        let Some(active) = running.get(place).filter(|active| active.scan == scan) else {
+            return false;
         };
+        if !active.token.is_cancelled()
+            && let Some(failure) = failure
+        {
+            self.failed
+                .lock()
+                .expect("failures lock")
+                .insert(place.clone(), failure);
+        }
         running.remove(place);
-        let next = if let Some(workspace) = again {
-            Some(self.start(&mut running, place, workspace))
-        } else {
-            if let Some(failure) = failure {
-                self.failed
-                    .lock()
-                    .expect("failures lock")
-                    .insert(place.clone(), failure);
-            }
-            None
-        };
         drop(running);
-        // Every accepted settlement changes the visible scan state, even when there is no
-        // queued follow-up. A replaced scan returned before reaching this publication.
         self.announce(&BranchKey::new(place));
-        Some(next)
+        true
     }
 
     /// Tell the window that `branch`'s Current changed.
@@ -295,14 +313,15 @@ pub fn forward<R: tauri::Runtime>(
 #[serde(rename_all = "camelCase")]
 pub struct CurrentView {
     pub branch: BranchKey,
-    /// When this step was scanned, at milliseconds since the Unix epoch.
-    pub scanned_at: crate::ids::EpochMillis,
-    pub fingerprint: crate::ids::FingerprintKey,
-    /// Grows with each step: the graph and an open Detail read again when it does.
+    /// When the whole workspace was checked, if it was.
+    pub scanned_at: Option<crate::ids::EpochMillis>,
+    /// Changes only when the graph or its Details change, not for progress counts.
     pub revision: crate::ids::ScanId,
+    /// Changes when the declarations are reloaded, independently of forecast progress.
+    pub declarations: crate::ids::ScanId,
     pub scan: ScanStatus,
-    /// How many Artifacts are still being checked, of how many.
-    pub checking: u32,
+    /// Outstanding fingerprints once the scope is known.
+    pub checking: Option<u32>,
     pub artifacts: u32,
 }
 
@@ -382,12 +401,14 @@ fn view(currents: &Currents, branch: BranchKey) -> Result<CurrentView, Failure> 
     let shown = currents.shown(&place)?;
     let current = &shown.current;
     let count = |artifacts: usize| u32::try_from(artifacts).unwrap_or(u32::MAX);
-    let scan = if currents
+    let scanning = currents
         .running
         .lock()
         .expect("scans lock")
-        .contains_key(&place)
-    {
+        .get(&place)
+        .filter(|active| matches!(active.read, Read::Status(_)))
+        .map(|active| active.left.map(count));
+    let scan = if scanning.is_some() {
         ScanStatus::Scanning
     } else {
         match currents
@@ -403,17 +424,11 @@ fn view(currents: &Currents, branch: BranchKey) -> Result<CurrentView, Failure> 
     };
     Ok(CurrentView {
         branch,
-        scanned_at: current.scanned_at.into(),
-        fingerprint: current.fingerprint.clone().into(),
+        scanned_at: current.scanned_at.map(Into::into),
         revision: shown.revision,
+        declarations: shown.declarations,
         scan,
-        checking: count(
-            current
-                .artifacts
-                .iter()
-                .filter(|artifact| artifact.plan == live::Plan::Check)
-                .count(),
-        ),
+        checking: scanning.flatten(),
         artifacts: count(current.artifacts.len()),
     })
 }
@@ -551,68 +566,134 @@ pub(crate) fn detail(
     })
 }
 
-/// Scan `branch`'s worktree as it is now, answering with the scan's first step: the graph,
-/// every Artifact still being checked. Each later step is announced by [`CurrentChanged`].
-/// While the branch's scan still runs, this answers with that scan instead; when the person
-/// asked to `refresh`, a new scan follows it.
+/// Open the graph without asking for any status.
+#[tauri::command]
+#[specta::specta]
+pub async fn current_open(
+    app: tauri::State<'_, App>,
+    branch: BranchKey,
+    refresh: bool,
+) -> Result<CurrentView, Failure> {
+    if !refresh && let Ok(current) = view(&app.currents, branch.clone()) {
+        return Ok(current);
+    }
+    load(&app, branch, Read::Shape).await
+}
+
+/// Request status for the chosen Artifact or, with no selection, the workspace.
 #[tauri::command]
 #[specta::specta]
 pub async fn current_scan(
     app: tauri::State<'_, App>,
     branch: BranchKey,
-    refresh: bool,
+    node: Option<crate::ids::NodeKey>,
 ) -> Result<CurrentView, Failure> {
+    let selection = match node
+        .as_ref()
+        .map(|node| artifactize_core::monitor::Target::from(node.inner()))
+    {
+        Some(artifactize_core::monitor::Target::Artifact(artifact_id)) => {
+            Selection::Artifact { artifact_id }
+        }
+        Some(_) => {
+            return Err(Failure::Invalid(
+                "Select an Artifact to check its status.".into(),
+            ));
+        }
+        None => Selection::All,
+    };
+    load(&app, branch, Read::Status(selection)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn current_cancel(app: tauri::State<'_, App>, branch: BranchKey) {
+    app.currents.cancel(&branch.to_place());
+}
+
+/// Relight only the requests a finished Run recorded, without reading or hashing the worktree.
+#[tauri::command]
+#[specta::specta]
+pub async fn current_run(
+    app: tauri::State<'_, App>,
+    branch: BranchKey,
+    run: crate::ids::RunKey,
+) -> Result<CurrentView, Failure> {
+    let state = &app.launch.state;
+    let run = run.into_inner();
+    let place = branch.to_place();
+    let (workspace, identity) = artifactize_core::store::run_checkout(state, &run)
+        .await
+        .map_err(Failure::Read)?;
+    if Place::for_checkout(&workspace, &identity) != place {
+        return Err(Failure::Invalid(
+            "Run belongs to a different checkout.".into(),
+        ));
+    }
+    let requests = artifactize_core::store::read_run_requests_only(state, &run)
+        .await
+        .map_err(Failure::Read)?;
+    app.currents.apply_run(&place, &requests);
+    view(&app.currents, branch)
+}
+
+async fn load(app: &App, branch: BranchKey, read: Read) -> Result<CurrentView, Failure> {
     let place = branch.to_place();
     let workspace = app.current_workspace(&branch).await?;
-    let mut stage = match app.currents.request(&place, workspace, refresh) {
+    let sites = app
+        .currents
+        .shown(&place)
+        .ok()
+        .map(|shown| shown.current.sites.clone());
+    let is_shape = read == Read::Shape;
+    let mut stage = match app.currents.request(&place, workspace, read) {
         Request::Join(stage) => stage,
-        Request::Run(fresh) => {
-            let receiver = fresh.stage.subscribe();
+        Request::Run(Fresh {
+            scan,
+            token,
+            stage,
+            workspace,
+            read,
+        }) => {
+            let receiver = stage.subscribe();
             let currents = app.currents.clone();
             let state = app.launch.state.clone();
-            let key = branch.clone();
             tauri::async_runtime::spawn(async move {
-                let mut next = Some(fresh);
-                while let Some(Fresh {
-                    scan,
-                    token,
-                    stage,
-                    workspace,
-                }) = next.take()
-                {
-                    let found = async {
-                        // A queued refresh can outlive the checkout it was requested for.
-                        let workspace = place.checked_workspace(workspace).await?;
-                        live::scan(&workspace, &state, token, |current| {
-                            if currents.publish(&place, scan, current) {
-                                stage.send_replace(Stage::Published);
-                                currents.announce(&key);
-                            }
-                        })
+                let found = match read {
+                    Read::Shape => tokio::task::spawn_blocking(move || live::outline(&workspace))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result),
+                    Read::Status(selection) => {
+                        stage.send_replace(Stage::Published);
+                        live::scan(
+                            &workspace,
+                            &state,
+                            &selection,
+                            sites,
+                            token.clone(),
+                            |left| currents.progress(&place, scan, left),
+                        )
                         .await
                     }
-                    .await;
-                    let outcome = found.map(|current| {
-                        currents.publish(&place, scan, current);
-                    });
-                    if let Some(again) = currents.end(&place, scan, outcome.clone().err()) {
-                        next = again;
-                    }
-                    stage.send_replace(Stage::Ended(outcome));
-                }
+                };
+                let outcome = found.map(|current| {
+                    currents.publish(&place, scan, current);
+                });
+                currents.end(&place, scan, outcome.clone().err());
+                stage.send_replace(Stage::Ended(outcome));
             });
             receiver
         }
     };
-    let stage = stage
-        .wait_for(|stage| *stage != Stage::Started)
-        .await
-        .map(|stage| stage.clone())
-        .map_err(|_| {
-            Failure::Read("The scan stopped before it began; choose Current again.".into())
-        })?;
-    if let Stage::Ended(Err(error)) = stage {
-        return Err(Failure::Read(error));
+    if is_shape || app.currents.shown(&branch.to_place()).is_err() {
+        let settled = stage
+            .wait_for(|stage| matches!(stage, Stage::Ended(_)))
+            .await
+            .map_err(|_| Failure::Read("The graph read stopped before publishing.".into()))?;
+        if let Stage::Ended(Err(error)) = &*settled {
+            return Err(Failure::Read(error.clone()));
+        }
     }
     view(&app.currents, branch)
 }

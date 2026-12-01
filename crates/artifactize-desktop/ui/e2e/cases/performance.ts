@@ -1,0 +1,200 @@
+// Opt-in reference workload. Timings are observations of visible UI and the fixture-owned
+// native process, not sleeps used to synchronize with the product.
+import { strict as assert } from "node:assert";
+import { setTimeout as delay } from "node:timers/promises";
+import { workspace } from "../build.ts";
+import { artifactizeAsync, cli, environment, git, initRepo, newFixture, request, verifyWaiting } from "../fixtures/repo.ts";
+import { measureLinuxProcess, observeLinuxProcess, variable } from "../platform.ts";
+import { asNativePath, copyCheckout, makeDirectory, nativePath, readText, writeJson, writeText } from "../portable.ts";
+import { scenario } from "../scenario.ts";
+
+const CLICK_COUNTS = [1, 2, 4, 8];
+// Observe peaks while work is running, and sample idle CPU over the same soak as RSS.
+const SAMPLE_MS = 500;
+const IDLE_SAMPLE_MS = 10_000;
+const SECOND = 1000;
+const PROBE = "perf-reference-probe";
+const MESSAGE = "Reference performance fixture";
+
+type Rule = { operation: string; metric: string; axis: "reference" | "N"; comparison: string; bound: number; tolerance: number; forbidden: string };
+type Samples = Map<string, [number, number][]>;
+
+function rules(): Rule[] {
+  const document = readText(nativePath(workspace, "project-specs", "perf-complexity.md"));
+  const table = document.split("## Reference-machine budgets")[1];
+  if (!table) throw new Error("No reference-machine performance contract");
+  return table.split("\n").filter((line) => line.startsWith("|")).slice(2).map((line) => {
+    const [operation, metric, axis, comparison, limit, slack, forbidden] = line.slice(1, -1).split("|").map((part) => part.trim());
+    const bound = Number(limit);
+    const tolerance = Number(slack);
+    if (!operation || !metric || (axis !== "reference" && axis !== "N") || !Number.isFinite(bound) || !Number.isFinite(tolerance) || !forbidden) {
+      throw new Error(`Invalid performance expectation: ${line}`);
+    }
+    return { operation, metric, axis, comparison, bound, tolerance, forbidden };
+  });
+}
+
+const label = ({ operation, metric, axis }: Pick<Rule, "operation" | "metric" | "axis">) => `${operation}/${metric}/${axis}`;
+
+function slope(points: [number, number][]): number {
+  const x = points.map(([size]) => Math.log(size));
+  const y = points.map(([, retained]) => Math.log(Math.max(1, retained)));
+  const mean = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+  const [a, b] = [mean(x), mean(y)];
+  const spread = x.reduce((sum, value) => sum + (value - a) ** 2, 0);
+  return x.reduce((sum, value, at) => sum + (value - a) * (y[at] - b), 0) / spread;
+}
+
+function check(expectations: Rule[], samples: Samples): void {
+  assert.ok(expectations.length, "the reference table names its expectations");
+  const failures: string[] = [];
+  for (const rule of expectations) {
+    const key = label(rule);
+    const points = samples.get(key) ?? [];
+    if (!points.length) { failures.push(`${key}: no measurement`); continue; }
+    const measurements = points.map(([, value]) => value);
+    const value = rule.comparison === "order" ? slope(points) : rule.comparison === "min" ? Math.min(...measurements) : Math.max(...measurements);
+    const passes = Number.isFinite(value) && (rule.comparison === "min" ? value >= rule.bound - rule.tolerance : value <= rule.bound + rule.tolerance);
+    console.log(`${key}: ${rule.comparison} ${value}, bound ${rule.bound} ± ${rule.tolerance}; ${JSON.stringify(points)}`);
+    if (!passes) failures.push(`${key}: ${value} violates ${rule.forbidden}`);
+  }
+  assert.deepEqual(failures, []);
+}
+
+export const reference = scenario({
+  id: "performance-reference",
+  title: "The large-workspace reference obeys the declared action, CPU and retained-memory budgets",
+  journeys: [],
+  localBenchmark: true,
+  alone: true,
+  // The fixture can spend the entire one-hour observation after the explicit status scan.
+  timeout: 5_400_000,
+  prepare: async (own) => {
+    const repo = variable("PERF_REFERENCE_REPO");
+    assert.ok(repo, "set PERF_REFERENCE_REPO to the local reference checkout");
+    const fixture = newFixture(own);
+    const reference = asNativePath(repo);
+    const cliArgs = ["--repo", reference, "--state-dir", fixture.state];
+    const config = measureLinuxProcess(cli(), [...cliArgs, "config", "check"], environment(fixture));
+    assert.equal(config.status, 0, config.stdout);
+    const status = measureLinuxProcess(cli(), [...cliArgs, "status", "--json"], environment(fixture));
+    const forecast = JSON.parse(status.stdout) as { artifacts?: unknown[]; evals?: unknown[] };
+    assert.ok([0, 1].includes(status.status) && forecast.artifacts?.length && forecast.evals?.length, "reference status produced its forecast");
+
+    copyCheckout(reference, fixture.repo);
+    initRepo(fixture);
+    git(fixture, fixture.repo, "commit", "--allow-empty", "-qm", "Reference workspace fixture");
+    for (let n = 1; n <= Math.max(...CLICK_COUNTS); n++) writeText(nativePath(fixture.repo, `perf-item-${n}.md`), MESSAGE);
+    writeText(nativePath(fixture.repo, "perf-probe.md"), MESSAGE);
+    writeText(nativePath(fixture.repo, ".artifactize", "performance-probe.artf"), `
+      tool perf-probe = { human read = builtin(op = "read", args = ["@{path self}"]) }
+      artf! perf-item(path) : perf-probe = {
+        path = "@{param path}"
+        eval approve : human = { title = "Review the fixture file" instruction = "Read @{artf self}." }
+      }
+      ${Array.from({ length: Math.max(...CLICK_COUNTS) }, (_, at) => `artf perf-item-${at + 1} = perf-item!(path = "perf-item-${at + 1}.md")`).join("\n")}
+      artf ${PROBE} : perf-probe = {
+        path = "perf-probe.md"
+        eval approve : human = { title = "Reference fixture review" instruction = "Read @{artf self}." }
+      }
+    `);
+    const run = await verifyWaiting(fixture, fixture.repo, ["--eval", `${PROBE}/approve`]);
+    return { fixture, args: ["graph", "--repo", fixture.repo], data: {
+      run, request: request(fixture, `${PROBE}/approve`).id, configSeconds: config.wall,
+      statusSeconds: status.wall, cpuFraction: status.cpuFraction,
+    } };
+  },
+  run: async (app, { data, fixture, root, evidence }) => {
+    const expectations = rules();
+    const samples: Samples = new Map();
+    const record = (operation: string, metric: string, value: number, axis: "reference" | "N" = "reference", size = 1) => {
+      const key = label({ operation, metric, axis });
+      const points = samples.get(key) ?? [];
+      points.push([size, value]);
+      samples.set(key, points);
+    };
+    const timed = async (operation: string, action: () => Promise<unknown>) => {
+      const start = performance.now();
+      await action();
+      record(operation, "wall-seconds", (performance.now() - start) / SECOND);
+    };
+    const pid = Number(readText(nativePath(root, "benchmark-app-pid")));
+    record("config-check", "wall-seconds", data.configSeconds);
+    record("full-status", "wall-seconds", data.statusSeconds);
+    record("full-status", "cpu-fraction", data.cpuFraction);
+    await app.chat.createFromDialog("repo / master");
+    await app.chat.show("Graph");
+    await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked" && (await app.graph.nodes()).length > 0, "the reference outline is visible", 120_000);
+    const sampler = observeLinuxProcess(pid, SAMPLE_MS);
+    const read = sampler.read;
+    const baseline = read();
+    try {
+      for (let n = 1; n <= Math.max(...CLICK_COUNTS); n++) {
+        const name = `perf-item-${n}`;
+        await app.graph.openFind();
+        await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found`);
+        if (n === 1) {
+          // Open Source once before timing so every trial includes it as part of the click.
+          await app.graph.chooseFound(name, `Artifact ${name}`);
+          await app.detail.toggleSection("Source");
+          await app.detail.definitionUntil(name, (shown) => shown.source !== null, `${name} Source loaded`);
+          await app.detail.close();
+          await app.graph.openFind();
+          await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found again`);
+        }
+        const before = read().anonymous;
+        await timed("graph-node", async () => {
+          await app.graph.chooseFound(name, `Artifact ${name}`);
+          await app.detail.definitionUntil(name, (shown) => shown.source !== null, `${name} Source loaded`);
+          await app.until(async () => (await app.detail.section(`Tools of ${name}`)).includes("perf-probe.read"), `${name} tools are shown`);
+          await app.detail.until((shown) => shown.evals.some((row) => row.id === `${name}/approve` && row.status === "would run"), `${name} scoped status settled`);
+        });
+        record("graph-node", "retained-bytes", Math.max(0, read().anonymous - before));
+        if (CLICK_COUNTS.includes(n)) record("desktop-soak", "retained-bytes", Math.max(0, read().anonymous - baseline.anonymous), "N", n);
+        await app.detail.close();
+      }
+
+      const soakStart = performance.now();
+      await app.mode("Review");
+      await timed("human-open", () => app.review.openListed(data.request));
+      await timed("human-claim", () => app.review.claim());
+      await timed("human-tool", async () => {
+        await app.review.runTool("perf-probe.read");
+        await app.review.runUntil("perf-probe.read", (rows) => rows.some((row) => row.includes(MESSAGE)), "the local read returned its text");
+      });
+      await app.review.choose("GREEN");
+      await timed("human-submit", async () => assert.notEqual((await app.review.submit()).completed, ""));
+      const ended = await artifactizeAsync(fixture, ["run", "show", data.run, "--wait", "--json"]);
+      assert.equal(ended.status, 0, ended.stderr || ended.stdout);
+      const worktree = nativePath(root, "benchmark-worktree");
+      git(fixture, fixture.repo, "worktree", "add", "-qb", "benchmark-soak", worktree);
+      writeText(nativePath(worktree, "changed.md"), MESSAGE);
+      await app.mode("Verify");
+      await app.pane.branch("repo  benchmark-soak");
+      await app.mode("Chat");
+      await app.chat.show("Graph");
+      await app.graph.checkAll();
+      await app.graph.until(async () => /^Scanned at /.test(await app.graph.scan()), "the explicit reference check settled", 900_000);
+      await app.mode("Verify");
+      const idleStart = performance.now();
+      const idleCpu = read().cpuSeconds;
+      const duration = expectations.find((rule) => label(rule) === "desktop-soak/wall-seconds/reference")?.bound;
+      assert.ok(duration && duration > 0, "the contract declares the soak length");
+      while (performance.now() - soakStart < duration * SECOND) {
+        await delay(IDLE_SAMPLE_MS);
+        await app.graph.title(); // Keep the WebDriver connection alive without acting on the app.
+        read();
+      }
+      const settled = read();
+      const peak = sampler.peak();
+      record("desktop-soak", "wall-seconds", (performance.now() - soakStart) / SECOND);
+      record("desktop-soak", "idle-cores", (settled.cpuSeconds - idleCpu) / ((performance.now() - idleStart) / SECOND));
+      record("desktop-soak", "retained-bytes", Math.max(0, settled.anonymous - baseline.anonymous));
+      console.log(`RssAnon bytes: baseline=${baseline.anonymous} peak=${peak} settled=${settled.anonymous}`);
+      writeJson(nativePath(makeDirectory(evidence), "performance.json"), { samples: Object.fromEntries(samples), baseline: baseline.anonymous, peak, settled: settled.anonymous });
+      check(expectations, samples);
+    } finally {
+      sampler.stop();
+    }
+  },
+});

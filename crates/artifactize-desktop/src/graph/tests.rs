@@ -130,15 +130,18 @@ fn current_neighbours_keep_would_run_and_checking_ahead_of_blocked_and_waiting()
     };
     let artifact = |text: &str, plan| CurrentArtifact {
         definition: Default::default(),
+        binding: None,
+        tools: None,
         target_missing: false,
         name: name(text),
         kind: ArtifactKind::Folder,
         plan,
         runs: usize::from(plan == Plan::Run),
         path: text.try_into().unwrap(),
+        written_path: text.to_owned(),
         state: match plan {
             Plan::Run => ArtifactCondition::Stale,
-            Plan::Check => ArtifactCondition::Unreviewed,
+            Plan::Check | Plan::Unchecked => ArtifactCondition::Unreviewed,
             Plan::Blocked => ArtifactCondition::Blocked,
             Plan::Wait => ArtifactCondition::WaitDependency,
             Plan::Reuse => ArtifactCondition::Pass,
@@ -158,9 +161,9 @@ fn current_neighbours_keep_would_run_and_checking_ahead_of_blocked_and_waiting()
         ])
         .collect();
     let current = Current {
-        scanned_at: time::OffsetDateTime::UNIX_EPOCH,
-        fingerprint: "v1:neighbours".parse().unwrap(),
-        structure: "".into(),
+        scanned_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+        sites: Default::default(),
+        parents: Default::default(),
         edges: users
             .iter()
             .map(|user| CurrentEdge {

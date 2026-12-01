@@ -26,6 +26,8 @@ export type Scenario = {
   /** It uses a once-per-machine resource, such as a fixed port or the display's focus, which a
    * window opened mid-scenario takes: no other app runs beside it (E2E-ISOLATED). */
   alone?: boolean;
+  /** A dedicated local benchmark, not a default journey in CI. */
+  localBenchmark?: boolean;
   /** How long its run may take, in milliseconds. */
   timeout?: number;
   prepare: (own: Owned) => Promise<Prepared>;

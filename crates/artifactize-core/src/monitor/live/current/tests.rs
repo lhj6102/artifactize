@@ -19,7 +19,7 @@ fn edges(current: &Current) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-async fn a_scan_shows_the_graph_first_every_artifact_checking_then_what_verify_would_do() {
+async fn declarations_draw_the_graph_before_an_explicit_status_check() {
     let repo = crate::test_os::tempdir();
     let state = crate::test_os::tempdir();
     for (folder, declaration) in [
@@ -40,34 +40,35 @@ async fn a_scan_shows_the_graph_first_every_artifact_checking_then_what_verify_w
         )
         .unwrap();
     }
-    let mut published = Vec::new();
+    let first = outline(repo.path()).unwrap();
+    assert_eq!(
+        plans(&first),
+        [
+            ("app".into(), Plan::Unchecked),
+            ("notes".into(), Plan::Unchecked)
+        ]
+    );
+    assert!(first.scanned_at.is_none());
+    assert_eq!(edges(&first), [("notes".into(), "app".into())]);
+
+    let mut counts = Vec::new();
     let current = scan(
         repo.path(),
         state.path(),
+        &Selection::All,
+        None,
         CancellationToken::new(),
-        |current| published.push(current),
+        |left| counts.push(left),
     )
     .await
     .unwrap();
-    let first = published.first().expect("the graph is published first");
-    assert_eq!(
-        plans(first),
-        [("app".into(), Plan::Check), ("notes".into(), Plan::Check)]
-    );
-    assert_eq!(first.artifacts[0].text(), "checking");
-    assert!(
-        first.artifacts[0].evals[0]
-            .reason
-            .starts_with("Still being checked")
-    );
-    assert_eq!(edges(first), [("notes".into(), "app".into())]);
-    assert_eq!(first.structure, current.structure);
-    // Once every fingerprint is in, nothing is being checked.
+    assert_eq!(counts, [2, 1, 0]);
     assert_eq!(
         plans(&current),
         [("app".into(), Plan::Run), ("notes".into(), Plan::Run)]
     );
-    assert_eq!(edges(&current), edges(first));
+    assert!(current.scanned_at.is_some());
+    assert!(first.same_shape(&current));
 }
 
 #[tokio::test]
@@ -90,9 +91,16 @@ async fn a_whole_holds_its_parts_without_edges_to_them_and_does_what_they_do() {
         )
         .unwrap();
     }
-    let current = scan(repo.path(), state.path(), CancellationToken::new(), |_| {})
-        .await
-        .unwrap();
+    let current = scan(
+        repo.path(),
+        state.path(),
+        &Selection::All,
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap();
     let kit = current
         .artifacts
         .iter()

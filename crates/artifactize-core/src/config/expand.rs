@@ -64,6 +64,28 @@ fn of(program: &lang::Program, lowered: &lang::LoweredArtifact) -> Expansion {
     }
 }
 
+/// Read one expansion using the declarations already found by the graph.
+pub fn indexed(
+    repo: &Path,
+    index: &super::SiteIndex,
+    name: &ArtifactName,
+) -> Result<Expansion, ConfigError> {
+    let result = index
+        .subset(
+            repo,
+            [name.clone()],
+            super::Evals::None,
+            &lang::process_environment,
+        )
+        .or_else(|_| discovery::read_workspace_declarations(repo))
+        .and_then(|config| {
+            expansion(&config, name)
+                .ok_or_else(|| ConfigError::new(repo, format!("Unknown Artifact {name}.")))
+        });
+    crate::platform::release_free_memory();
+    result
+}
+
 /// Every Artifact's expansion, or one Artifact's.
 pub fn expand(repo: &Path, artifact: Option<&ArtifactName>) -> Result<Vec<Expansion>, ConfigError> {
     let config = discovery::read_workspace_declarations(repo)?;
