@@ -50,5 +50,7 @@ describe("relight", () => {
     });
     expect(lit).not.toBe(shape);
     expect(lit.nodes.map((node) => node.tally)).toEqual([null, null, { passed: 1, of: 2 }, null]);
+    expect(lit.nodes[0]).toBe(shape.nodes[0]);
+    expect(lit.edges).toBe(shape.edges);
   });
 });

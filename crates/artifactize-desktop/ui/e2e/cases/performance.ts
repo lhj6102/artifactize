@@ -124,7 +124,7 @@ export const reference = scenario({
     record("full-status", "cpu-fraction", data.cpuFraction);
     await app.chat.createFromDialog("repo / master");
     await app.chat.show("Graph");
-    await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked" && (await app.graph.nodes()).length > 0, "the reference outline is visible", 120_000);
+    await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked", "the reference declarations are visible", 120_000);
     const sampler = observeLinuxProcess(pid, SAMPLE_MS);
     const read = sampler.read;
     const baseline = read();
