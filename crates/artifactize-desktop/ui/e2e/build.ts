@@ -105,7 +105,7 @@ export function stageCandidateBinaries(root: NativePath, builtCli: NativePath, b
 }
 
 /** Build the E2E test app, the CLI and the Chat daemon into a new folder under `parent`. */
-export function prepare(parent?: NativePath, optimized = false): Promise<Candidate> {
+export function prepare(parent?: NativePath): Promise<Candidate> {
   const sharedTarget = variable("DESKTOP_E2E_SHARED_TARGET_DIR") === "1";
   return building(parent, async (root, base) => {
     const env = await frontend(root, base, "e2e");
@@ -113,7 +113,7 @@ export function prepare(parent?: NativePath, optimized = false): Promise<Candida
     // Cargo renders every compiler diagnostic as text on standard error, which runStep leaves
     // on this process's standard error, so a failed build prints why it failed before it throws.
     const output = await runStep("cargo", ["build", "--locked", "-p", "artifactize", "-p", "artifactize-chat", "-p", "artifactize-desktop",
-      "--features", "artifactize-desktop/e2e", "--bins", "--message-format=json-render-diagnostics", ...(optimized ? ["--release"] : [])], { env, cwd: workspace, capture: true });
+      "--features", "artifactize-desktop/e2e", "--bins", "--message-format=json-render-diagnostics"], { env, cwd: workspace, capture: true });
     // Cargo's own report names the executables it built.
     const built = new Map<string, NativePath>();
     for (const line of output.split("\n").filter(Boolean)) {

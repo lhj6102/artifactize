@@ -95,7 +95,7 @@ async function suite(ids: string[]): Promise<void> {
   let candidate: Awaited<ReturnType<typeof prepare>> | undefined;
   const disposeTrees = prepareProcessTrees();
   try {
-    candidate = await prepare(undefined, scenarios.some((item) => item.localBenchmark));
+    candidate = await prepare();
     for (const [index, ids] of groups.entries()) {
       if (interrupted) {
         const left = groups.slice(index).flat();

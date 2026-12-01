@@ -3,11 +3,11 @@ artf perf-complexity : markdown = {
 
   eval approved : human = {
     title = "The owner approves the performance expectations"
-    instruction = "Open @{artf self}. Approve the expected complexity, forbidden work, tolerances and reference-machine budgets, or report what should change."
+    instruction = "Open @{artf self}. Approve the expected growth, direct limits, tolerances and forbidden work, or report what should change."
   }
 }
 
-// Give the coverage reviewer both Runtime declarations, not just the local-only one.
+// Give the coverage reviewer the exact Runtime command.
 artf perf-bench-definition : files = {
   path = ".artifactize/engine/performance.artf"
   basis = true
@@ -17,14 +17,12 @@ artf perf-bench : files = {
   path = "./"
   select = [
     "crates/artifactize-core/src/tests/performance.rs",
-    "crates/artifactize-desktop/ui/e2e/cases/performance.ts",
-    "harness/performance-reference/.artifactize/reference.artf",
   ]
 
   eval covers-contract : standard = {
     title = "The benchmark measures the specified work independently"
     red_at = "P1"
-    instruction = "Read @{artf perf-complexity} and the synthetic Runtime command in @{artf perf-bench-definition}. Review the synthetic and reference harnesses in @{artf self} for whether it measures every operation in the tables at its actual interface, varies only the named variable per series, and obtains bounds from the contract rather than copying them. Report missing measurements as well as measurements that would pass with the forbidden work."
+    instruction = "Read @{artf perf-complexity} and the synthetic Runtime command in @{artf perf-bench-definition}. Review the synthetic benchmark in @{artf self} for whether it measures every row in the contract table at the operation's actual interface, varies only the named variable per series, and obtains bounds from the contract rather than copying them. Report missing measurements as well as measurements that would pass with the forbidden work."
   }
 
   eval synthetic : runtime(

@@ -27,51 +27,6 @@ const MACOS = process.platform === "darwin";
 const LINUX = process.platform === "linux";
 const requireModule = createRequire(import.meta.url);
 
-let clockTicks: number | undefined;
-
-/** The reference Linux monitor's private resident pages and combined CPU time, observed
- * outside the app. There is no equivalent anonymous-RSS field on the other test hosts. */
-export function sampleLinuxProcess(pid: number): { anonymous: number; cpuSeconds: number } {
-  if (!LINUX || !Number.isSafeInteger(pid) || pid <= 0) throw new Error("reference memory measurement requires a Linux app PID");
-  if (clockTicks === undefined) {
-    const clock = spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" });
-    clockTicks = Number(clock.stdout?.trim());
-    if (clock.status !== 0 || !(clockTicks > 0)) throw new Error("could not read Linux clock tick rate");
-  }
-  const status = readFileSync(`/proc/${pid}/status`, "utf8");
-  const kilobytes = Number(/^RssAnon:\s*(\d+)\s+kB$/m.exec(status)?.[1]);
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  const ticks = Number(fields[11]) + Number(fields[12]); // utime and stime after the process name
-  if (!Number.isFinite(kilobytes) || !Number.isFinite(ticks)) throw new Error(`missing process metrics for PID ${pid}`);
-  return { anonymous: kilobytes * 1024, cpuSeconds: ticks / clockTicks };
-}
-
-export function observeLinuxProcess(pid: number, every: number) {
-  const read = () => sampleLinuxProcess(pid);
-  let peak = read().anonymous;
-  let failed: unknown;
-  const sampling = setInterval(() => {
-    try { peak = Math.max(peak, read().anonymous); } catch (error) { failed = error; }
-  }, every);
-  return {
-    read,
-    peak: () => { if (failed) throw failed; return Math.max(peak, read().anonymous); },
-    stop: () => clearInterval(sampling),
-  };
-}
-
-export function measureLinuxProcess(program: string, args: string[], env: Environment): { wall: number; status: number; stdout: string } {
-  if (!LINUX) throw new Error("the reference benchmark runs on its Linux host only");
-  // Full status includes the workspace's eval rows. Bound captured data independently of budget checks.
-  const outputLimit = 256 * 1024 * 1024;
-  const child = spawnSync("/usr/bin/time", ["-f", "reference-timing %e", program, ...args], { encoding: "utf8", maxBuffer: outputLimit, env: { ...env, LC_ALL: "C" } });
-  if (child.error) throw child.error;
-  const values = /^reference-timing ([\d.]+)$/m.exec(child.stderr);
-  if (!values || child.status === null) throw new Error(`no timing for ${args.join(" ")}: ${child.stderr}`);
-  return { wall: Number(values[1]), status: child.status, stdout: child.stdout };
-}
-
 /** The modifier of the app's primary shortcuts as a person on this OS presses it. */
 export const primaryModifier: "Meta" | "Control" = MACOS ? "Meta" : "Control";
 

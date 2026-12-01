@@ -1,4 +1,4 @@
-//! Deterministic work counts at the public operations' file-read boundaries. Run alone:
+//! Work counts and retained heap at the library's operation boundaries. Run alone:
 //! the counters observe the test process, including its Tokio and SQLite threads.
 
 use std::{
@@ -18,11 +18,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config,
     human::{self, Submission},
+    monitor::live,
     project::{self, VerifyOptions, selection::Selection, verify::reserve},
     review::ArtifactDeclarations,
     runs::Origin,
     runtime::Verdict,
     store::{self, Receipts},
+    types::{ArtifactName, RunId, Timestamp},
 };
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -30,6 +32,9 @@ static DECLARATIONS: AtomicU64 = AtomicU64::new(0);
 static WORKSPACES: AtomicU64 = AtomicU64::new(0);
 static CONTENT: AtomicU64 = AtomicU64::new(0);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+// A block can predate the measurement and be freed during it. Track the live total
+// continuously so both sides of its lifetime are counted even across sample boundaries.
+static LIVE: AtomicU64 = AtomicU64::new(0);
 
 fn count(counter: &AtomicU64, amount: u64) {
     if COUNTING.load(Relaxed) {
@@ -58,12 +63,18 @@ static ALLOCATOR: Allocations = Allocations;
 // counter never allocates. The default realloc/alloc_zeroed implementations use these methods.
 unsafe impl GlobalAlloc for Allocations {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(&ALLOCATED, layout.size() as u64);
         // SAFETY: GlobalAlloc's caller supplies a valid nonzero layout.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let size = layout.size() as u64;
+            count(&ALLOCATED, size);
+            LIVE.fetch_add(size, Relaxed);
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as u64, Relaxed);
         // SAFETY: Every pointer came from System with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -100,6 +111,14 @@ impl Drop for Count {
 }
 
 struct Sample(BTreeMap<&'static str, f64>);
+
+impl Sample {
+    fn retained(before: u64) -> Self {
+        let bytes = LIVE.load(Relaxed).saturating_sub(before);
+        Self(BTreeMap::from([("retained-bytes", bytes as f64)]))
+    }
+}
+
 type Series = BTreeMap<(&'static str, &'static str), Vec<(usize, Sample)>>;
 
 fn record(series: &mut Series, op: &'static str, axis: &'static str, size: usize, sample: Sample) {
@@ -219,8 +238,12 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn forecast(&self, selection: &Selection, sites: Arc<config::SiteIndex>) {
-        crate::monitor::live::scan_scope(
+    async fn forecast(
+        &self,
+        selection: &Selection,
+        sites: Arc<config::SiteIndex>,
+    ) -> live::Current {
+        live::scan_scope(
             &self.repo,
             &self.state,
             selection,
@@ -229,7 +252,37 @@ impl Fixture {
             |_| {},
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn finished_runs(&self, selection: &Selection, count: usize) -> Vec<RunId> {
+        let receipts = Receipts::open(&self.state, &self.repo).await.unwrap();
+        let mut ids = Vec::with_capacity(count);
+        let mut last = time::OffsetDateTime::UNIX_EPOCH;
+        for _ in 0..count {
+            let id = self.reserve(selection).await;
+            let view = store::read_run(&self.state, id.as_str()).await.unwrap();
+            let mut run = view.run;
+            let [request] = view.requests.as_slice() else {
+                panic!("one request per finished Run");
+            };
+            let mut request = request.as_ref().clone();
+            // Each Run must actually update Current, not hit its stale-evidence guard.
+            last = last.max(run.created_at.time()) + time::Duration::NANOSECOND;
+            let at = Timestamp::new(last).unwrap();
+            run.state = store::RunState::Green { at };
+            request.state = store::RequestState::completed(
+                store::ExecutionResult::Human {
+                    verdict: Verdict::Green,
+                    issues: vec![],
+                },
+                at,
+            );
+            receipts.finish(&run, &[request]).await.unwrap();
+            ids.push(id);
+        }
+        receipts.close().await.unwrap();
+        ids
     }
 
     fn stored_bytes(&self, run: &crate::types::RunId) -> i64 {
@@ -352,10 +405,7 @@ async fn config_and_scope(series: &mut Series) {
         let place = crate::monitor::live::Place::Folder(
             crate::platform::canonicalize(&fixture.repo).unwrap(),
         );
-        let evidence = crate::monitor::live::current_run(&fixture.state, &place, &run)
-            .await
-            .unwrap();
-        assert!(graph.apply_run(evidence));
+        apply_finished_run(&fixture, &place, &mut graph, &run).await;
         let mut sample = count.finish();
         sample
             .0
@@ -438,6 +488,84 @@ async fn content_and_history(series: &mut Series) {
     }
 }
 
+fn open_detail(fixture: &Fixture, graph: &live::Current, selected: &ArtifactName) {
+    // The desktop's definition command reads the shown node; Tools and Source read its sites.
+    let node = graph.artifact(selected).unwrap();
+    assert!(node.definition.ends_with("selected.artf"));
+    let tools = ArtifactDeclarations::read_indexed(&fixture.repo, selected, &graph.sites)
+        .unwrap()
+        .tools()
+        .unwrap();
+    assert!(!tools.is_empty());
+    let source = config::expand::indexed(&fixture.repo, &graph.sites, selected).unwrap();
+    assert_eq!(source.macro_name.as_deref(), Some("reviewed!"));
+}
+
+async fn apply_finished_run(
+    fixture: &Fixture,
+    place: &live::Place,
+    graph: &mut live::Current,
+    run: &RunId,
+) {
+    let evidence = live::current_run(&fixture.state, place, run).await.unwrap();
+    assert!(graph.apply_run(evidence));
+}
+
+async fn repeated_actions(series: &mut Series) {
+    const REPEATS: [usize; 4] = [1, 2, 4, 8];
+    let fixture = Fixture::new(1_000, 1, 4);
+    let selected: ArtifactName = "selected".parse().unwrap();
+    let selection = Selection::Artifact {
+        artifact_id: selected.clone(),
+    };
+    // All samples share one workspace and the same history, regardless of N.
+    let runs = fixture
+        .finished_runs(&selection, 1 + REPEATS.into_iter().max().unwrap())
+        .await;
+    let (initial, runs) = runs.split_first().unwrap();
+    let place = live::Place::Folder(crate::platform::canonicalize(&fixture.repo).unwrap());
+    let outline = live::outline(&fixture.repo).unwrap();
+
+    for n in REPEATS {
+        let before = LIVE.load(Relaxed);
+        for _ in 0..n {
+            open_detail(&fixture, &outline, &selected);
+        }
+        record(series, "detail-open", "N", n, Sample::retained(before));
+
+        let mut graph = outline.clone();
+        // Include the current forecast and evidence in the baselines: replacing them
+        // should not retain an additional copy on any repetition.
+        let checked = fixture.forecast(&selection, graph.sites.clone()).await;
+        graph.merge_scope(checked);
+        assert_ne!(
+            graph.artifact(&selected).unwrap().plan,
+            live::Plan::Unchecked
+        );
+        let before = LIVE.load(Relaxed);
+        for _ in 0..n {
+            let checked = fixture.forecast(&selection, graph.sites.clone()).await;
+            graph.merge_scope(checked);
+        }
+        record(series, "scope-check", "N", n, Sample::retained(before));
+        drop(graph);
+
+        let mut graph = outline.clone();
+        apply_finished_run(&fixture, &place, &mut graph, initial).await;
+        let before = LIVE.load(Relaxed);
+        for run in &runs[..n] {
+            apply_finished_run(&fixture, &place, &mut graph, run).await;
+        }
+        record(
+            series,
+            "graph-run-finished",
+            "N",
+            n,
+            Sample::retained(before),
+        );
+    }
+}
+
 fn contract() -> String {
     fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../project-specs/perf-complexity.md"),
@@ -468,12 +596,6 @@ fn check(contract: &str, series: &Series) -> Vec<String> {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        if axis == "reference" {
-            break;
-        }
-        if op == "operation" || op == "---" {
-            continue;
-        }
         let label = format!("{op}: {metric} vs {axis}");
         let values: Vec<_> = series
             .get(&(op, axis))
@@ -525,6 +647,7 @@ async fn synthetic_performance_contract() {
     let mut series = Series::new();
     config_and_scope(&mut series).await;
     content_and_history(&mut series).await;
+    repeated_actions(&mut series).await;
     let failures = check(&contract(), &series);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
