@@ -163,7 +163,7 @@ export function copyFile(from: NativePath, to: NativePath): void {
 /** Copy a benchmark checkout into its owned fixture, excluding other checkouts and caches. */
 export function copyCheckout(from: NativePath, to: NativePath): void {
   const excluded = new Set([".git", ".claude", "target", "node_modules", ".venv"]);
-  cpSync(from, to, { recursive: true, filter: (source) => source === from || !excluded.has(basename(source)) });
+  cpSync(from, to, { recursive: true, verbatimSymlinks: true, filter: (source) => source === from || !excluded.has(basename(source)) });
 }
 
 /** The app as a link in `directory`, so it runs from where an install channel puts it while the

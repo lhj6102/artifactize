@@ -84,7 +84,7 @@ export const reference = scenario({
     copyCheckout(reference, fixture.repo);
     initRepo(fixture);
     git(fixture, fixture.repo, "commit", "--allow-empty", "-qm", "Reference workspace fixture");
-    for (let n = 1; n <= Math.max(...CLICK_COUNTS); n++) writeText(nativePath(fixture.repo, `perf-item-${n}.md`), MESSAGE);
+    for (let n = 0; n <= Math.max(...CLICK_COUNTS); n++) writeText(nativePath(fixture.repo, `perf-item-${n}.md`), MESSAGE);
     writeText(nativePath(fixture.repo, "perf-probe.md"), MESSAGE);
     writeText(nativePath(fixture.repo, ".artifactize", "performance-probe.artf"), `
       tool perf-probe = { human read = builtin(op = "read", args = ["@{path self}"]) }
@@ -92,7 +92,7 @@ export const reference = scenario({
         path = "@{param path}"
         eval approve : human = { title = "Review the fixture file" instruction = "Read @{artf self}." }
       }
-      ${Array.from({ length: Math.max(...CLICK_COUNTS) }, (_, at) => `artf perf-item-${at + 1} = perf-item!(path = "perf-item-${at + 1}.md")`).join("\n")}
+      ${Array.from({ length: Math.max(...CLICK_COUNTS) + 1 }, (_, at) => `artf perf-item-${at} = perf-item!(path = "perf-item-${at}.md")`).join("\n")}
       artf ${PROBE} : perf-probe = {
         path = "perf-probe.md"
         eval approve : human = { title = "Reference fixture review" instruction = "Read @{artf self}." }
@@ -125,29 +125,30 @@ export const reference = scenario({
     await app.chat.createFromDialog("repo / master");
     await app.chat.show("Graph");
     await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked", "the reference declarations are visible", 120_000);
+    const find = async (name: string) => {
+      await app.graph.openFind();
+      await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found`);
+    };
+    // Fold state is shared across Details; use a separate, unmeasured Artifact to open Source.
+    const warm = "perf-item-0";
+    await find(warm);
+    await app.graph.chooseFound(warm, `Artifact ${warm}`);
+    await app.detail.toggleSection("Source");
+    await app.detail.definitionUntil(warm, (shown) => shown.source !== null, "the warm-up Source loaded");
+    await app.detail.close();
     const sampler = observeLinuxProcess(pid, SAMPLE_MS);
     const read = sampler.read;
     const baseline = read();
     try {
       for (let n = 1; n <= Math.max(...CLICK_COUNTS); n++) {
         const name = `perf-item-${n}`;
-        await app.graph.openFind();
-        await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found`);
-        if (n === 1) {
-          // Open Source once before timing so every trial includes it as part of the click.
-          await app.graph.chooseFound(name, `Artifact ${name}`);
-          await app.detail.toggleSection("Source");
-          await app.detail.definitionUntil(name, (shown) => shown.source !== null, `${name} Source loaded`);
-          await app.detail.close();
-          await app.graph.openFind();
-          await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found again`);
-        }
+        await find(name);
         const before = read().anonymous;
         await timed("graph-node", async () => {
           await app.graph.chooseFound(name, `Artifact ${name}`);
           await app.detail.definitionUntil(name, (shown) => shown.source !== null, `${name} Source loaded`);
           await app.until(async () => (await app.detail.section(`Tools of ${name}`)).includes("perf-probe.read"), `${name} tools are shown`);
-          await app.detail.until((shown) => shown.evals.some((row) => row.id === `${name}/approve` && row.status === "would run"), `${name} scoped status settled`);
+          await app.detail.until((shown) => shown.evals.some((row) => row.id === `e:${name}/approve` && row.status === "would run"), `${name} scoped status settled`);
         });
         record("graph-node", "retained-bytes", Math.max(0, read().anonymous - before));
         if (CLICK_COUNTS.includes(n)) record("desktop-soak", "retained-bytes", Math.max(0, read().anonymous - baseline.anonymous), "N", n);
