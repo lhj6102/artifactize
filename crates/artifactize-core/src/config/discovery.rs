@@ -29,8 +29,6 @@ pub(crate) fn read_workspace_declarations_with(
     repo: &Path,
     environment: lang::Environment<'_>,
 ) -> Result<RepoConfig, ConfigError> {
-    #[cfg(test)]
-    crate::performance::workspace_read();
     let root =
         crate::platform::canonicalize(repo).map_err(|error| ConfigError::new(repo, error))?;
     let sources = sources(&root)?;
@@ -69,6 +67,8 @@ pub(super) fn read_subset(
             let logical = crate::platform::path_text(path);
             let file = crate::scope::open_scoped(&root, &logical)
                 .map_err(|error| ConfigError::new(path, error))?;
+            #[cfg(test)]
+            crate::performance::declaration_read(&root.join(path));
             let text = read_definition(file).map_err(|error| ConfigError::new(path, error))?;
             Ok((path.clone(), text))
         })
@@ -756,6 +756,8 @@ pub(super) fn files(root: &Path) -> Result<Vec<(PathBuf, crate::platform::FileKi
 }
 
 pub(super) fn sources(root: &Path) -> Result<BTreeMap<PathBuf, String>, ConfigError> {
+    #[cfg(test)]
+    crate::performance::workspace_read();
     files(root)?
         .into_iter()
         .map(|(file, kind)| match kind {
@@ -781,12 +783,13 @@ pub(super) fn logical_join(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
 }
 
 pub(super) fn read_regular_text(path: &Path) -> std::io::Result<String> {
-    read_definition(crate::platform::open_regular(path)?)
+    let file = crate::platform::open_regular(path)?;
+    #[cfg(test)]
+    crate::performance::declaration_read(path);
+    read_definition(file)
 }
 
 fn read_definition(mut file: std::fs::File) -> std::io::Result<String> {
-    #[cfg(test)]
-    crate::performance::declaration_read();
     let mut source = String::new();
     file.read_to_string(&mut source)?;
     Ok(source)

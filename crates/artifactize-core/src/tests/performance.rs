@@ -3,11 +3,11 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -27,8 +27,12 @@ use crate::{
     types::{ArtifactName, RunId, Timestamp},
 };
 
+const WORKSPACE_SIZES: [usize; 4] = [1_000, 2_000, 4_000, 8_000];
+
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static DECLARATIONS: AtomicU64 = AtomicU64::new(0);
+static UNRELATED: AtomicU64 = AtomicU64::new(0);
+static DECLARATION_SCOPE: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
 static WORKSPACES: AtomicU64 = AtomicU64::new(0);
 static CONTENT: AtomicU64 = AtomicU64::new(0);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
@@ -42,8 +46,18 @@ fn count(counter: &AtomicU64, amount: u64) {
     }
 }
 
-pub(crate) fn declaration_read() {
-    count(&DECLARATIONS, 1);
+pub(crate) fn declaration_read(path: &Path) {
+    if COUNTING.load(Relaxed) {
+        DECLARATIONS.fetch_add(1, Relaxed);
+        if DECLARATION_SCOPE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|files| !files.contains(path))
+        {
+            UNRELATED.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 pub(crate) fn workspace_read() {
@@ -80,33 +94,52 @@ unsafe impl GlobalAlloc for Allocations {
     }
 }
 
-struct Count;
+struct Count {
+    checks_scope: bool,
+}
 
 impl Count {
     fn start() -> Self {
+        Self::with_scope(None)
+    }
+
+    fn with_scope(files: Option<BTreeSet<PathBuf>>) -> Self {
         assert!(!COUNTING.load(Relaxed));
-        for counter in [&DECLARATIONS, &WORKSPACES, &CONTENT, &ALLOCATED] {
+        let checks_scope = files.is_some();
+        *DECLARATION_SCOPE.lock().unwrap() = files;
+        for counter in [&DECLARATIONS, &UNRELATED, &WORKSPACES, &CONTENT, &ALLOCATED] {
             counter.store(0, Relaxed);
         }
         COUNTING.store(true, Relaxed);
-        Self
+        Self { checks_scope }
     }
 
     fn finish(self) -> Sample {
+        let checks_scope = self.checks_scope;
         drop(self);
-        Sample(BTreeMap::from([
+        let mut measures = BTreeMap::from([
             ("declaration-reads", DECLARATIONS.load(Relaxed) as f64),
             ("workspace-reads", WORKSPACES.load(Relaxed) as f64),
             ("declared-workspace-reads", WORKSPACES.load(Relaxed) as f64),
             ("content-reads", CONTENT.load(Relaxed) as f64),
             ("allocated-bytes", ALLOCATED.load(Relaxed) as f64),
-        ]))
+        ]);
+        if checks_scope {
+            measures.insert(
+                "unrelated-declaration-reads",
+                UNRELATED.load(Relaxed) as f64,
+            );
+        }
+        Sample(measures)
     }
 }
 
 impl Drop for Count {
     fn drop(&mut self) {
         COUNTING.store(false, Relaxed);
+        if self.checks_scope {
+            *DECLARATION_SCOPE.lock().unwrap() = None;
+        }
     }
 }
 
@@ -199,19 +232,39 @@ impl Fixture {
         }
     }
 
-    async fn reserve(&self, selection: &Selection) -> crate::types::RunId {
-        self.reserve_with(selection, &VerifyOptions::default())
+    fn declaration_files(&self, scope: usize) -> BTreeSet<PathBuf> {
+        let definitions = crate::platform::canonicalize(&self.repo)
+            .unwrap()
+            .join(".artifactize");
+        ["selected.artf", "macros.artf", "tools.artf"]
+            .into_iter()
+            .map(|file| definitions.join(file))
+            .chain((1..=scope).map(|n| definitions.join(format!("member-{n}.artf"))))
+            .collect()
+    }
+
+    async fn reserve(&self, selection: &Selection) -> RunId {
+        self.reserve_in(&self.state, selection, &VerifyOptions::default())
             .await
     }
 
-    async fn reserve_with(
+    async fn admit_plan(&self, selection: &Selection) -> RunId {
+        let options = VerifyOptions {
+            reuse_only: [config::ProfileKind::Human].into(),
+            ..VerifyOptions::default()
+        };
+        self.reserve_in(&self.state, selection, &options).await
+    }
+
+    async fn reserve_in(
         &self,
+        state: &Path,
         selection: &Selection,
         options: &VerifyOptions,
-    ) -> crate::types::RunId {
+    ) -> RunId {
         reserve(
             &self.repo,
-            Some(&self.state),
+            Some(state),
             selection,
             options,
             None,
@@ -255,13 +308,15 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn finished_runs(&self, selection: &Selection, count: usize) -> Vec<RunId> {
-        let receipts = Receipts::open(&self.state, &self.repo).await.unwrap();
+    async fn finished_runs(&self, state: &Path, selection: &Selection, count: usize) -> Vec<RunId> {
+        let receipts = Receipts::open(state, &self.repo).await.unwrap();
         let mut ids = Vec::with_capacity(count);
         let mut last = time::OffsetDateTime::UNIX_EPOCH;
         for _ in 0..count {
-            let id = self.reserve(selection).await;
-            let view = store::read_run(&self.state, id.as_str()).await.unwrap();
+            let id = self
+                .reserve_in(state, selection, &VerifyOptions::default())
+                .await;
+            let view = store::read_run(state, id.as_str()).await.unwrap();
             let mut run = view.run;
             let [request] = view.requests.as_slice() else {
                 panic!("one request per finished Run");
@@ -283,19 +338,6 @@ impl Fixture {
         }
         receipts.close().await.unwrap();
         ids
-    }
-
-    fn stored_bytes(&self, run: &crate::types::RunId) -> i64 {
-        let db = rusqlite::Connection::open_with_flags(
-            self.state.join(store::DATABASE),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        db.query_row(
-            "SELECT length(r.data) + length(d.data) + (SELECT sum(length(q.data)) FROM requests q WHERE q.run_id = r.id) FROM runs r JOIN run_definitions d ON d.run_id=r.id WHERE r.id=?",
-            [run],
-            |row| row.get(0),
-        ).unwrap()
     }
 
     async fn human(&self, series: &mut Series, workspace: usize) -> crate::types::RunId {
@@ -369,8 +411,24 @@ async fn call_tool(
     Ok(())
 }
 
+async fn cold_requests(series: &mut Series) {
+    let selection = Fixture::selection(1);
+    for workspace in WORKSPACE_SIZES {
+        // Give each cold request a previously unread workspace and an empty state.
+        let status = Fixture::new(workspace, 1, 4);
+        let count = Count::start();
+        status.status(&selection).await;
+        record(series, "cold-status", "W", workspace, count.finish());
+
+        let admission = Fixture::new(workspace, 1, 4);
+        let count = Count::start();
+        admission.reserve(&selection).await;
+        record(series, "cold-admission", "W", workspace, count.finish());
+    }
+}
+
 async fn config_and_scope(series: &mut Series) {
-    for workspace in [1_000, 2_000, 4_000, 8_000] {
+    for workspace in WORKSPACE_SIZES {
         let fixture = Fixture::new(workspace, 1, 4);
         let count = Count::start();
         let snapshot = config::read_workspace_config(&fixture.repo).unwrap();
@@ -383,22 +441,18 @@ async fn config_and_scope(series: &mut Series) {
         let mut graph = crate::monitor::live::outline(&fixture.repo).unwrap();
         record(series, "graph-open", "W", workspace, count.finish());
         let selected = "selected".parse().unwrap();
-        let count = Count::start();
+        let count = Count::with_scope(Some(fixture.declaration_files(0)));
         ArtifactDeclarations::read_indexed(&fixture.repo, &selected, &graph.sites)
             .unwrap()
             .tools()
             .unwrap();
         record(series, "detail-tools", "W", workspace, count.finish());
 
-        let count = Count::start();
+        let count = Count::with_scope(Some(fixture.declaration_files(0)));
         let expansion = config::expand::indexed(&fixture.repo, &graph.sites, &selected).unwrap();
         assert_eq!(expansion.macro_name.as_deref(), Some("reviewed!"));
         record(series, "detail-source", "W", workspace, count.finish());
 
-        let selection = Fixture::selection(1);
-        let count = Count::start();
-        fixture.status(&selection).await;
-        record(series, "cold-status", "W", workspace, count.finish());
         scoped(series, &fixture, graph.sites.clone(), "W", workspace, 1).await;
         let run = fixture.human(series, workspace).await;
         let count = Count::start();
@@ -428,23 +482,13 @@ async fn scoped(
     scope: usize,
 ) {
     let selection = Fixture::selection(scope);
-    let count = Count::start();
+    let count = Count::with_scope(Some(fixture.declaration_files(scope)));
     fixture.forecast(&selection, sites).await;
     record(series, "scoped-status", axis, size, count.finish());
-    let count = Count::start();
-    let run = fixture
-        .reserve_with(
-            &selection,
-            &VerifyOptions {
-                reuse_only: [config::ProfileKind::Human].into(),
-                ..VerifyOptions::default()
-            },
-        )
-        .await;
-    record(series, "cold-admission", axis, size, count.finish());
+    let run = fixture.admit_plan(&selection).await;
     let view = store::read_run(&fixture.state, run.as_str()).await.unwrap();
     let receipts = Receipts::open(&fixture.state, &fixture.repo).await.unwrap();
-    let count = Count::start();
+    let count = Count::with_scope(Some(fixture.declaration_files(scope)));
     project::verify::execute(view.run, &receipts, CancellationToken::new())
         .await
         .unwrap();
@@ -452,7 +496,7 @@ async fn scoped(
     receipts.close().await.unwrap();
 }
 
-async fn content_and_history(series: &mut Series) {
+async fn content(series: &mut Series) {
     for files in [32, 64, 128, 256] {
         let fixture = Fixture::new(8, 4, files);
         let selection = Fixture::selection(2);
@@ -470,21 +514,91 @@ async fn content_and_history(series: &mut Series) {
         );
         record(series, "full-status", "F", files, sample);
     }
+}
 
+async fn seed_run(receipts: &Receipts, state: &Path, view: &store::RunView) -> store::Run {
+    let mut run = view.run.clone();
+    run.state_dir = state.to_owned();
+    let requests: Vec<_> = view
+        .requests
+        .iter()
+        .map(|row| row.as_ref().clone())
+        .collect();
+    receipts.create_run(&run, &requests).await.unwrap();
+    run
+}
+
+fn stored_bytes(state: &Path, run: &RunId) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join(store::DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT length(CAST(r.data AS BLOB)) + length(CAST(d.data AS BLOB)) +
+                COALESCE((SELECT sum(length(CAST(q.data AS BLOB))) FROM requests q WHERE q.run_id = r.id), 0)
+         FROM runs r JOIN run_definitions d ON d.run_id = r.id WHERE r.id = ?",
+        [run],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+async fn run_history(series: &mut Series) {
+    const HISTORY_SIZES: [usize; 4] = [2, 4, 8, 16];
     let fixture = Fixture::new(8, 4, 4);
-    let selection = Fixture::selection(1);
-    for previous in 0..=16 {
-        let id = fixture.reserve(&selection).await;
-        if [2, 4, 8, 16].contains(&previous) {
-            let bytes = fixture.stored_bytes(&id) as f64;
-            record(
-                series,
-                "scoped-plan",
-                "R",
-                previous,
-                Sample(BTreeMap::from([("stored-bytes", bytes)])),
-            );
+    fs::write(fixture.repo.join("history.txt"), "Unrelated content\n").unwrap();
+    fs::write(
+        fixture.repo.join(".artifactize/history.artf"),
+        r#"artf history : files = {
+          path = "history.txt"
+          eval approve : human = { title = "Approve history" instruction = "Approve history." }
+        }"#,
+    )
+    .unwrap();
+    let history_seed = fixture.state.with_file_name("history-seed");
+    let unrelated = Selection::Artifact {
+        artifact_id: "history".parse().unwrap(),
+    };
+    let history_ids = fixture
+        .finished_runs(
+            &history_seed,
+            &unrelated,
+            HISTORY_SIZES.into_iter().max().unwrap(),
+        )
+        .await;
+    let mut history = Vec::with_capacity(history_ids.len());
+    for id in history_ids {
+        history.push(store::read_run(&history_seed, id.as_str()).await.unwrap());
+    }
+    let selected = fixture.admit_plan(&Fixture::selection(1)).await;
+    let admitted = store::read_run(&fixture.state, selected.as_str())
+        .await
+        .unwrap();
+
+    for previous in HISTORY_SIZES {
+        // Replay the same admitted Run in independent stores. Each adds a prefix of
+        // the unrelated history, without inheriting effects of a previous replay.
+        let state = fixture
+            .state
+            .with_file_name(format!("history-{previous:02}"));
+        let receipts = Receipts::open(&state, &fixture.repo).await.unwrap();
+        for view in &history[..previous] {
+            seed_run(&receipts, &state, view).await;
         }
+        let run = seed_run(&receipts, &state, &admitted).await;
+        project::verify::execute(run, &receipts, CancellationToken::new())
+            .await
+            .unwrap();
+        receipts.close().await.unwrap();
+        let bytes = stored_bytes(&state, &selected) as f64;
+        record(
+            series,
+            "scoped-plan",
+            "R",
+            previous,
+            Sample(BTreeMap::from([("stored-bytes", bytes)])),
+        );
     }
 }
 
@@ -520,7 +634,11 @@ async fn repeated_actions(series: &mut Series) {
     };
     // All samples share one workspace and the same history, regardless of N.
     let runs = fixture
-        .finished_runs(&selection, 1 + REPEATS.into_iter().max().unwrap())
+        .finished_runs(
+            &fixture.state,
+            &selection,
+            1 + REPEATS.into_iter().max().unwrap(),
+        )
         .await;
     let (initial, runs) = runs.split_first().unwrap();
     let place = live::Place::Folder(crate::platform::canonicalize(&fixture.repo).unwrap());
@@ -645,8 +763,10 @@ fn check(contract: &str, series: &Series) -> Vec<String> {
 #[ignore = "performance Runtime eval runs this benchmark on its own"]
 async fn synthetic_performance_contract() {
     let mut series = Series::new();
+    cold_requests(&mut series).await;
     config_and_scope(&mut series).await;
-    content_and_history(&mut series).await;
+    content(&mut series).await;
+    run_history(&mut series).await;
     repeated_actions(&mut series).await;
     let failures = check(&contract(), &series);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
