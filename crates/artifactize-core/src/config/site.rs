@@ -109,6 +109,7 @@ impl DeclarationScope {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Evals<'a> {
     All,
     One(&'a EvalId),

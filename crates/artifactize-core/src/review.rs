@@ -453,7 +453,7 @@ impl ArtifactDeclarations {
         repo: &std::path::Path,
         artifact: &crate::types::ArtifactName,
         index: &crate::config::SiteIndex,
-    ) -> Result<Self, crate::config::ConfigError> {
+    ) -> Result<Self, crate::config::ScopeReadError> {
         let read = |index: &crate::config::SiteIndex| {
             index.subset(
                 repo,
@@ -462,7 +462,21 @@ impl ArtifactDeclarations {
                 &crate::config::lang::process_environment,
             )
         };
-        let config = read(index).or_else(|_| read(&crate::config::SiteIndex::read(repo)?))?;
+        let config = match read(index) {
+            Ok(config) => config,
+            Err(_) => {
+                let refreshed = crate::config::SiteIndex::read(repo)?;
+                if refreshed.site(artifact).is_none() {
+                    return Err(crate::config::ScopeReadError::Moved {
+                        name: artifact.clone(),
+                        path: index
+                            .site(artifact)
+                            .map_or_else(|| repo.to_owned(), crate::config::Site::declaration_path),
+                    });
+                }
+                read(&refreshed)?
+            }
+        };
         Ok(Self {
             config,
             artifact: artifact.clone(),

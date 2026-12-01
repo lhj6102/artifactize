@@ -75,22 +75,17 @@ pub(super) fn read_subset(
         .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
     let catalog = super::plugins::catalog(&root)?;
     let program = program_with(&root, &sources, &catalog, environment, Some(names))?;
-    let mut config = build(root, program, catalog)?;
-    match evals {
-        super::site::Evals::All => {
-            if config
-                .artifacts
-                .values()
-                .any(|artifact| matches!(artifact.fingerprint, Some(Fingerprint::Graph)))
-            {
-                return Err(ConfigError::new(
-                    &config.root,
-                    "This forecast includes a declaration-graph fingerprint; read its graph before computing the digest.",
-                ));
-            }
-        }
-        super::site::Evals::One(id) => config.evals.retain(|eval| &eval.id == id),
-        super::site::Evals::None => config.evals.clear(),
+    let mut config = build_with_evals(root, program, catalog, evals)?;
+    if matches!(evals, Evals::All)
+        && config
+            .artifacts
+            .values()
+            .any(|artifact| matches!(artifact.fingerprint, Some(Fingerprint::Graph)))
+    {
+        return Err(ConfigError::new(
+            &config.root,
+            "This forecast includes a declaration-graph fingerprint; read its graph before computing the digest.",
+        ));
     }
     crate::scope::resolve_config(&mut config)?;
     crate::scope::validate_eval_tools(&config)?;
@@ -191,6 +186,15 @@ fn build(
     program: lang::Program,
     catalog: super::plugins::Catalog,
 ) -> Result<RepoConfig, ConfigError> {
+    build_with_evals(root, program, catalog, Evals::All)
+}
+
+fn build_with_evals(
+    root: PathBuf,
+    program: lang::Program,
+    catalog: super::plugins::Catalog,
+    evals: Evals<'_>,
+) -> Result<RepoConfig, ConfigError> {
     let program = Arc::new(program);
     let mut profiles = BTreeMap::new();
     for (name, (profile, span)) in &program.profiles {
@@ -219,11 +223,16 @@ fn build(
     for lowered in &program.artifacts {
         let name: ArtifactName = lowered.name.parse().expect("a validated Artifact name");
         for eval in &lowered.evals {
+            let id = format!("{name}/{}", eval.id)
+                .parse()
+                .expect("an Artifact name and a local Eval id form an Eval id");
+            if matches!(evals, Evals::None) || matches!(evals, Evals::One(wanted) if wanted != &id)
+            {
+                continue;
+            }
             let declaration = declaration(&config, &program, lowered, eval)?;
             config.evals.push(Eval {
-                id: format!("{name}/{}", declaration.id)
-                    .parse()
-                    .expect("an Artifact name and a local Eval id form an Eval id"),
+                id,
                 target: name.clone(),
                 references: BTreeMap::new(),
                 deps: Vec::new(),

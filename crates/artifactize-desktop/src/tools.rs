@@ -66,7 +66,12 @@ async fn declarations(
         })
         .await,
     )?
-    .map_err(|error| Failure::Read(error.to_string()))
+    .map_err(|error| match error {
+        artifactize_core::config::ScopeReadError::Moved { name, .. } => {
+            Failure::Missing(format!("{name} is not declared in this worktree now."))
+        }
+        other => Failure::Read(other.to_string()),
+    })
 }
 
 fn artifact_name(artifact: &str) -> Result<ArtifactName, Failure> {
