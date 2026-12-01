@@ -1,6 +1,6 @@
 //! Acquire and recheck fingerprints from Artifact inputs and author-defined scripts.
 
-use super::{IgnorePatterns, content, dependencies, eval_key, scratch, worker};
+use super::{IgnorePatterns, content, dependencies, eval_key, scratch};
 use crate::{
     config::{ArtifactName, Eval, Fingerprint, RepoConfig},
     process, runtime, scope, workspace,
@@ -293,28 +293,7 @@ async fn acquire_each<'a>(
     let tokens: Vec<_> = ids.iter().map(|_| cancellation.child_token()).collect();
     // Keep at most a window of full futures, including their process state, resident. The
     // shared semaphore also includes overlapping end-of-review rechecks.
-    let width = parallelism.limit();
-    // A full worker window amortizes its startup; single-scope reviews launch locally.
-    let many_scripts = ids
-        .iter()
-        .filter(|id| {
-            matches!(
-                config.artifacts[**id].fingerprint,
-                Some(Fingerprint::Script { .. })
-            )
-        })
-        .take(width.max(2))
-        .count()
-        >= width.max(2);
-    let worker = if many_scripts {
-        worker::Worker::start(width, cancellation.clone()).await?
-    } else {
-        None
-    };
-    let batch = Batch {
-        worker,
-        ..Batch::default()
-    };
+    let batch = Batch::default();
     let fingerprint = |index: usize| {
         let id = ids[index];
         let token = &tokens[index];
@@ -354,10 +333,6 @@ async fn acquire_each<'a>(
         }
     }
     drop(running);
-    let worker = match batch.worker {
-        Some(worker) => worker.close().await,
-        None => Ok(()),
-    };
     let cleaned = match batch.scratch.into_inner() {
         Some(scratch) => crate::task::blocking(move || scratch.close())
             .await?
@@ -366,7 +341,7 @@ async fn acquire_each<'a>(
     };
     match failure {
         Some((_, error)) => Err(error),
-        None => worker.and(cleaned),
+        None => cleaned,
     }
 }
 
@@ -410,13 +385,12 @@ pub(crate) async fn recheck_observations(
     }))
 }
 
-/// A scan owns its hash memo and one leased scratch root. Every script still gets its own
-/// private runtime directories and cleanup; workers no longer lease new roots for each file.
+/// A scan owns its hash memo and one leased scratch root. Each script gets private
+/// runtime directories inside that root and cleans them up after it finishes.
 #[derive(Default)]
 struct Batch {
     memo: Arc<content::Memo>,
     scratch: tokio::sync::OnceCell<scratch::Scratch>,
-    worker: Option<worker::Worker>,
 }
 
 async fn compute(
@@ -537,11 +511,7 @@ async fn script(
     let input = json!({"version":FINGERPRINT_INPUT_VERSION,"artifactId":artifact_id})
         .to_string()
         .into_bytes();
-    let command = command.into_process();
-    let result = match &batch.worker {
-        Some(worker) => worker.run(command, input, cancellation.clone()).await,
-        None => run_fingerprint(command, input, cancellation.clone()).await,
-    };
+    let result = run_fingerprint(command.into_process(), input, cancellation.clone()).await;
     let cleaned = match source {
         Source::Borrowed(_) | Source::Snapshot(_) => crate::platform::remove_tree(&directory),
         Source::Shared(_, _) => {
@@ -556,7 +526,7 @@ async fn script(
     Ok(value)
 }
 
-pub(super) async fn run_fingerprint(
+async fn run_fingerprint(
     command: process::Command,
     input: Vec<u8>,
     cancellation: CancellationToken,

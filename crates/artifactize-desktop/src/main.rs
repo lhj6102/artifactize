@@ -7,9 +7,6 @@ const USAGE_ERROR: u8 = 2;
 mod e2e_metadata;
 
 fn main() -> std::process::ExitCode {
-    if let Some(exit) = artifactize_core::cache::fingerprint_worker_entry() {
-        return exit;
-    }
     #[cfg(feature = "e2e")]
     let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
     #[cfg(feature = "e2e")]

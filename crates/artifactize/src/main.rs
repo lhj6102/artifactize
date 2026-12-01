@@ -1,7 +1,7 @@
 mod cli;
 
 fn main() -> std::process::ExitCode {
-    artifactize_core::cache::fingerprint_worker_entry().unwrap_or_else(cli::run)
+    cli::run()
 }
 
 /// Portable OS fixtures shared with the library's tests.

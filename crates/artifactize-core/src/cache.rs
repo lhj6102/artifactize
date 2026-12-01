@@ -5,10 +5,6 @@ mod content;
 mod explain;
 mod key;
 mod scratch;
-mod worker;
-
-#[doc(hidden)]
-pub use worker::entry as fingerprint_worker_entry;
 
 pub use crate::store::history::{Entry, list, remove, show};
 use crate::store::{Execution, Request};
