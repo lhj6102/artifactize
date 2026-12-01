@@ -44,7 +44,9 @@
   const loading: Attachment = () => {
     void key;
     if (app.mode !== "chat") return;
-    untrack(() => void current.open(branch));
+    const place = untrack(() => branch);
+    untrack(() => void current.open(place));
+    return () => current.close(place);
   };
 
   function open(node: string, tab: string | null = null) {

@@ -178,9 +178,78 @@ pub struct Current {
     pub sites: Arc<crate::config::SiteIndex>,
     /// Reverse part links, shared across all views of the declaration shape.
     pub parents: Arc<BTreeMap<ArtifactName, Vec<ArtifactName>>>,
+    incoming: Arc<BTreeMap<ArtifactName, Vec<usize>>>,
 }
 
 impl Current {
+    pub fn from_shape(
+        mut artifacts: Vec<CurrentArtifact>,
+        mut edges: Vec<CurrentEdge>,
+        sites: Arc<crate::config::SiteIndex>,
+    ) -> Self {
+        artifacts.sort_by(|one, other| one.name.cmp(&other.name));
+        edges.sort_by(|one, other| (&one.from, &one.to).cmp(&(&other.from, &other.to)));
+        let mut parents: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for whole in &artifacts {
+            for part in &whole.parts {
+                parents
+                    .entry(part.clone())
+                    .or_default()
+                    .push(whole.name.clone());
+            }
+        }
+        let mut incoming: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (index, edge) in edges.iter().enumerate() {
+            incoming.entry(edge.to.clone()).or_default().push(index);
+        }
+        Self {
+            scanned_at: None,
+            artifacts,
+            edges,
+            sites,
+            parents: Arc::new(parents),
+            incoming: Arc::new(incoming),
+        }
+    }
+
+    /// Relations incident to the selected Artifact, never a copy of the whole graph.
+    pub fn adjacent(&self, name: &ArtifactName) -> (Vec<&CurrentEdge>, Vec<&CurrentEdge>) {
+        let incoming = self
+            .incoming
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&at| &self.edges[at])
+            .collect();
+        let start = self.edges.partition_point(|edge| &edge.from < name);
+        let outgoing = self.edges[start..]
+            .iter()
+            .take_while(|edge| &edge.from == name)
+            .collect();
+        (incoming, outgoing)
+    }
+
+    /// Count the Artifact's copies along part paths, not by enumerating the rest of the graph.
+    pub fn copies(&self, name: &ArtifactName) -> u32 {
+        fn count<'a>(
+            current: &'a Current,
+            name: &'a ArtifactName,
+            memo: &mut BTreeMap<&'a ArtifactName, u32>,
+        ) -> u32 {
+            if let Some(copies) = memo.get(name) {
+                return *copies;
+            }
+            let copies = current.parents.get(name).map_or(1, |parents| {
+                parents.iter().fold(0u32, |total, parent| {
+                    total.saturating_add(count(current, parent, memo))
+                })
+            });
+            memo.insert(name, copies);
+            copies
+        }
+        count(self, name, &mut BTreeMap::new())
+    }
+
     /// Whether `other` has the same Artifacts, parts and edges in the same order, whatever they
     /// would do: a view can keep where it placed them and only relight them.
     pub fn same_shape(&self, other: &Self) -> bool {
@@ -369,22 +438,11 @@ fn declared(config: &RepoConfig) -> Current {
             plan: Plan::Unchecked,
         })
         .collect();
-    let mut parents: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for whole in config.artifacts.values() {
-        for part in &whole.parts {
-            parents
-                .entry(part.clone())
-                .or_default()
-                .push(whole.name.clone());
-        }
-    }
-    Current {
-        scanned_at: None,
+    Current::from_shape(
         artifacts,
         edges,
-        sites: Arc::new(crate::config::SiteIndex::new(config)),
-        parents: Arc::new(parents),
-    }
+        Arc::new(crate::config::SiteIndex::new(config)),
+    )
 }
 
 /// What running `profile` costs as Execution options name it.

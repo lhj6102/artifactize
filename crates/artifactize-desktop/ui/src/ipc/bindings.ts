@@ -207,6 +207,8 @@ branch: string } |
 	/**  Request status for the chosen Artifact or, with no selection, the workspace. */
 	currentScan: (branch: BranchKey, node: string | null) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_scan", { branch, node })),
 	currentCancel: (branch: BranchKey) => __TAURI_INVOKE<void>("current_cancel", { branch }),
+	/**  Stop and release the graph no window is showing. */
+	currentClose: (branch: BranchKey) => __TAURI_INVOKE<void>("current_close", { branch }),
 	/**  Relight only the requests a finished Run recorded, without reading or hashing the worktree. */
 	currentRun: (branch: BranchKey, run: string) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_run", { branch, run })),
 	/**  The newest step of `branch`'s Current, without scanning. */
@@ -231,8 +233,8 @@ branch: string } |
 	viewerEntry: (session: number) => typedError<ViewerEntry, Failure>(__TAURI_INVOKE("viewer_entry", { session })),
 	viewerFiles: (session: number, path: string) => typedError<ViewerFile[], Failure>(__TAURI_INVOKE("viewer_files", { session, path })),
 	viewerReadText: (session: number, path: string) => typedError<string, Failure>(__TAURI_INVOKE("viewer_read_text", { session, path })),
-	/**  The exact scoped graph wire shape used by the library. Serialize at the IPC edge. */
-	viewerDeclarations: (session: number) => typedError<string, Failure>(__TAURI_INVOKE("viewer_declarations", { session })),
+	/**  The library's declaration-only Viewer graph, in the typed IPC view. */
+	viewerDeclarations: (session: number) => typedError<DeclaredGraph, Failure>(__TAURI_INVOKE("viewer_declarations", { session })),
 	viewerClose: (session: number) => typedError<null, Failure>(__TAURI_INVOKE("viewer_close", { session })),
 	/**  Append to the review that was active when Point began, never to its replacement. */
 	viewerPoint: (session: number, review: string, text: string) => typedError<null, Failure>(__TAURI_INVOKE("viewer_point", { session, review, text })),
@@ -843,6 +845,30 @@ export type CurrentView = {
 export type CustomProvider = {
 	name: string,
 	target: Target,
+};
+
+export type DeclaredEdge = {
+	source: string,
+	target: string,
+};
+
+export type DeclaredEval = {
+	id: string,
+	kind: Profile,
+	title: string,
+	criteria: string | null,
+	reads: string[],
+};
+
+export type DeclaredGraph = {
+	nodes: DeclaredNode[],
+	edges: DeclaredEdge[],
+};
+
+export type DeclaredNode = {
+	name: string,
+	tools: string,
+	evals: DeclaredEval[],
 };
 
 /**  What an Artifact's `path` names, as the library reads it. */

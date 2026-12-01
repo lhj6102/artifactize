@@ -10,6 +10,8 @@ export class Current {
   #asking = $state(false);
   #reads = 0;
   #branch: BranchKey | null = null;
+  #pendingOpen = Promise.resolve();
+  #pendingClose = Promise.resolve();
   readonly scanning = $derived(this.view?.scan.state === "scanning");
   readonly loading = $derived(this.#asking);
   readonly error = $derived(this.#failed ?? (this.view?.scan.state === "failed" ? this.view.scan.reason : null));
@@ -19,7 +21,25 @@ export class Current {
   }
 
   open(branch: BranchKey, refresh = false): Promise<void> {
-    return this.#read(branch, () => call(this.ipc.currentOpen(branch, refresh)));
+    const closing = this.#pendingClose;
+    const pending = this.#read(branch, async () => {
+      await closing;
+      return call(this.ipc.currentOpen(branch, refresh));
+    });
+    this.#pendingOpen = pending;
+    return pending;
+  }
+
+  /** The attached Graph went away. Clear the view now and release the backend snapshot once
+   * any in-flight declaration read has handed it over. A reopen waits for that release. */
+  close(branch: BranchKey): void {
+    if (!this.#branch || keyOf(this.#branch) !== keyOf(branch)) return;
+    this.#reads += 1;
+    this.#branch = null;
+    this.view = null;
+    this.#asking = false;
+    this.#failed = null;
+    this.#pendingClose = this.#pendingOpen.then(() => this.ipc.currentClose(branch)).catch(() => {});
   }
 
   scan(branch: BranchKey, node: string | null = null): Promise<void> {

@@ -42,7 +42,7 @@ The **Artifact Graph** connects inputs to the evals that consume them. Sharing a
 
 ## Composition (`parts`) {#composition}
 
-An Artifact can be made of other Artifacts by listing their names in `parts = [combat, physics]`. Target path nesting alone never creates composition.
+Use `parts = [combat, physics]` to make those Artifacts part of a whole. For example, if `physics` targets a subfolder of `game`, list `physics` in `game`'s `parts` to give it separate ownership. The folder layout tells the whole which paths to leave to its declared parts; it does not add a `parts` relation.
 
 - **Verdicts**: a whole cannot pass while any of its `parts` (recursively) fails. An Artifact with `parts` and no evals of its own summarizes its parts' states and passes once they all pass.
 - **Selection**: `artifactize verify game` selects `game` and all of its `parts` recursively.

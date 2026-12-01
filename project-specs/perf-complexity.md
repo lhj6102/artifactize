@@ -19,10 +19,12 @@ The tables below are inputs to the benchmark. `order` is the maximum log–log s
 | cold-status | workspace-reads | W | max | 1 | 0 | rediscovering the workspace during the same request |
 | cold-admission | workspace-reads | W | max | 1 | 0 | rediscovering the workspace during admission |
 | scoped-status | declaration-reads | W | order | 0 | 0.15 | reading unrelated declarations |
+| scoped-status | workspace-reads | W | max | 0 | 0 | even one workspace read after sites are known |
 | scoped-status | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
 | scoped-status | content-reads | F | order | 1 | 0.15 | superlinear work as unique content grows |
 | scoped-status | content-reads | S | order | 0 | 0.15 | re-reading the same files for each additional eval |
 | scoped-plan | declaration-reads | W | order | 0 | 0.15 | reading unrelated declarations |
+| scoped-plan | workspace-reads | W | max | 0 | 0 | even one workspace read after Run admission |
 | scoped-plan | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
 | scoped-plan | stored-bytes | R | order | 0 | 0.15 | storing a copy of earlier Runs |
 | full-status | content-reads | F | order | 1 | 0.15 | eval count multiplied by files in scope |

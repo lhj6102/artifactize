@@ -1,6 +1,6 @@
 //! Acquire and recheck fingerprints from Artifact inputs and author-defined scripts.
 
-use super::{IgnorePatterns, content, dependencies, eval_key, scratch};
+use super::{IgnorePatterns, content, dependencies, eval_key, scratch, worker};
 use crate::{
     config::{ArtifactName, Eval, Fingerprint, RepoConfig},
     process, runtime, scope, workspace,
@@ -293,15 +293,36 @@ async fn acquire_each<'a>(
     let tokens: Vec<_> = ids.iter().map(|_| cancellation.child_token()).collect();
     // Keep at most a window of full futures, including their process state, resident. The
     // shared semaphore also includes overlapping end-of-review rechecks.
-    let memo = Arc::new(content::Memo::default());
+    let width = parallelism.limit();
+    // A full worker window amortizes its startup; single-scope reviews launch locally.
+    let many_scripts = ids
+        .iter()
+        .filter(|id| {
+            matches!(
+                config.artifacts[**id].fingerprint,
+                Some(Fingerprint::Script { .. })
+            )
+        })
+        .take(width.max(2))
+        .count()
+        >= width.max(2);
+    let worker = if many_scripts {
+        worker::Worker::start(width, cancellation.clone()).await?
+    } else {
+        None
+    };
+    let batch = Batch {
+        worker,
+        ..Batch::default()
+    };
     let fingerprint = |index: usize| {
         let id = ids[index];
         let token = &tokens[index];
-        let memo = memo.clone();
+        let batch = &batch;
         async move {
             let result = match parallelism.slots.acquire().await {
                 Ok(_slot) if !token.is_cancelled() => {
-                    compute(source, id, output_root, memo, token.clone()).await
+                    compute(source, id, output_root, batch, token.clone()).await
                 }
                 _ => Err(process::Error::Cancelled.to_string()),
             };
@@ -332,9 +353,20 @@ async fn acquire_each<'a>(
             running.push(fingerprint(index));
         }
     }
+    drop(running);
+    let worker = match batch.worker {
+        Some(worker) => worker.close().await,
+        None => Ok(()),
+    };
+    let cleaned = match batch.scratch.into_inner() {
+        Some(scratch) => crate::task::blocking(move || scratch.close())
+            .await?
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    };
     match failure {
         Some((_, error)) => Err(error),
-        None => Ok(()),
+        None => worker.and(cleaned),
     }
 }
 
@@ -378,11 +410,20 @@ pub(crate) async fn recheck_observations(
     }))
 }
 
+/// A scan owns its hash memo and one leased scratch root. Every script still gets its own
+/// private runtime directories and cleanup; workers no longer lease new roots for each file.
+#[derive(Default)]
+struct Batch {
+    memo: Arc<content::Memo>,
+    scratch: tokio::sync::OnceCell<scratch::Scratch>,
+    worker: Option<worker::Worker>,
+}
+
 async fn compute(
     source: Source<'_>,
     id: &ArtifactName,
     output_root: &Path,
-    memo: Arc<content::Memo>,
+    batch: &Batch,
     cancellation: CancellationToken,
 ) -> Result<PreparedFingerprint, String> {
     let config = source.config();
@@ -395,12 +436,12 @@ async fn compute(
             manifest: None,
         }),
         Some(Fingerprint::Artifactsum { files, ignore }) => {
-            content(config, id, files, ignore, memo, &cancellation)
+            content(config, id, files, ignore, batch.memo.clone(), &cancellation)
                 .await
                 .map_err(|error| format!("Artifactsum for Artifact {id} failed: {error}"))
         }
         Some(Fingerprint::Script { .. }) => Ok(PreparedFingerprint {
-            value: script(source, id, output_root, cancellation)
+            value: script(source, id, output_root, batch, cancellation)
                 .await
                 .map_err(|error| format!("Fingerprint script for Artifact {id} failed: {error}"))?,
             manifest: None,
@@ -462,34 +503,67 @@ async fn script(
     source: Source<'_>,
     artifact_id: &ArtifactName,
     output_root: &Path,
+    batch: &Batch,
     cancellation: CancellationToken,
 ) -> Result<crate::types::Fingerprint, String> {
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
     }
-    let (command, disposable) = match source {
+    let scratch = batch
+        .scratch
+        .get_or_try_init(|| async {
+            let output_root = output_root.to_owned();
+            let workspace = source.config().root.clone();
+            crate::task::blocking(move || {
+                let output_root = workspace::prepare_directory(&output_root, &workspace)?;
+                scratch::Scratch::create(&output_root)
+            })
+            .await?
+            .map_err(|error| error.to_string())
+        })
+        .await?;
+    let command = match source {
         Source::Borrowed(config) | Source::Snapshot(config) => {
-            prepare_script(config, artifact_id, output_root)?
+            prepare_script(config, artifact_id, scratch.path())?
         }
         Source::Shared(config, _) => {
             let config = config.clone();
             let id = artifact_id.clone();
-            let output_root = output_root.to_path_buf();
-            crate::task::blocking(move || prepare_script(&config, &id, &output_root)).await??
+            let root = scratch.path().to_owned();
+            crate::task::blocking(move || prepare_script(&config, &id, &root)).await??
         }
     };
-    let input = json!({"version":FINGERPRINT_INPUT_VERSION,"artifactId":artifact_id});
-    let result = command
-        .fingerprint(input.to_string().into_bytes(), cancellation.clone())
-        .await;
+    let directory = command.directory().to_owned();
+    let input = json!({"version":FINGERPRINT_INPUT_VERSION,"artifactId":artifact_id})
+        .to_string()
+        .into_bytes();
+    let command = command.into_process();
+    let result = match &batch.worker {
+        Some(worker) => worker.run(command, input, cancellation.clone()).await,
+        None => run_fingerprint(command, input, cancellation.clone()).await,
+    };
     let cleaned = match source {
-        Source::Borrowed(_) | Source::Snapshot(_) => disposable.close(),
-        Source::Shared(_, _) => crate::task::blocking(move || disposable.close()).await?,
+        Source::Borrowed(_) | Source::Snapshot(_) => crate::platform::remove_tree(&directory),
+        Source::Shared(_, _) => {
+            crate::task::blocking(move || crate::platform::remove_tree(&directory)).await?
+        }
     };
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
     }
-    let output = result.map_err(|error| error.to_string())?;
+    let value = result?;
+    cleaned.map_err(|_| "Fingerprint validation failed.".to_owned())?;
+    Ok(value)
+}
+
+pub(super) async fn run_fingerprint(
+    command: process::Command,
+    input: Vec<u8>,
+    cancellation: CancellationToken,
+) -> Result<crate::types::Fingerprint, String> {
+    let output = process::run_fingerprint(command, input, cancellation)
+        .await
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
             "Fingerprint command exited with {}.",
@@ -499,16 +573,14 @@ async fn script(
     if output.truncated {
         return Err("Fingerprint command output exceeded its limit.".into());
     }
-    let value = validate_output(&output.stdout)?;
-    cleaned.map_err(|_| "Fingerprint validation failed.".to_owned())?;
-    Ok(value)
+    validate_output(&output.stdout)
 }
 
 fn prepare_script(
     config: &RepoConfig,
     artifact_id: &ArtifactName,
     output_root: &Path,
-) -> Result<(runtime::Command, scratch::Scratch), String> {
+) -> Result<runtime::Command, String> {
     let artifact = &config.artifacts[artifact_id];
     let Some(Fingerprint::Script {
         command,
@@ -527,19 +599,16 @@ fn prepare_script(
     let program = scope::executable(&config.root, &scope, artifact_id, command)
         .map_err(|error| format!("Fingerprint executable could not be spawned: {error}"))?;
     let args = scope::resolve_argv(config, &scope, artifact_id, args).map_err(|e| e.to_string())?;
-    let output_root =
-        workspace::prepare_directory(output_root, &config.root).map_err(|e| e.to_string())?;
-    let disposable = scratch::Scratch::create(&output_root).map_err(|e| e.to_string())?;
     let mut command = runtime::Command::prepare(
         program,
         args.into_iter().map(Into::into).collect(),
         &config.root,
-        disposable.path(),
+        output_root,
         *timeout_ms,
     )
     .map_err(|e| e.to_string())?;
     command.cwd = cwd;
-    Ok((command, disposable))
+    Ok(command)
 }
 
 fn validate_output(stdout: &[u8]) -> Result<crate::types::Fingerprint, String> {

@@ -6,12 +6,11 @@
   import { call, message } from "../ipc/client";
   import Icon from "../shell/Icon.svelte";
   import type { Span } from "./markdown";
-  import { MarkdownState } from "./markdown-state.svelte";
   import { position } from "./point";
   import { caretOffset, getViewerState } from "./viewer-state.svelte";
 
   const v = getViewerState();
-  const m = new MarkdownState(v);
+  const m = v.markdown;
   const single = $derived(v.context?.targetKind === "file");
 
   const handle = $derived(v.markdownHandle);

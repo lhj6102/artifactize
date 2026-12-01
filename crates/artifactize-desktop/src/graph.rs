@@ -327,17 +327,60 @@ fn run_neighbours(graph: &monitor::Graph, node: &monitor::NodeId) -> Neighbours 
 }
 
 fn current_neighbours(current: &monitor::live::Current, node: &monitor::NodeId) -> Neighbours {
-    let priorities = current
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            (
-                monitor::NodeId::artifact(artifact.name.clone()),
-                artifact.plan,
-            )
-        })
-        .collect();
-    neighbours_in(&current::shape(current), node, &priorities)
+    use artifactize_core::config::ArtifactName;
+    let monitor::Target::Artifact(name) = monitor::Target::from(node) else {
+        return no_neighbours();
+    };
+    let Some(own) = current.artifact(&name) else {
+        return no_neighbours();
+    };
+    let near = |edges: &mut Vec<&monitor::live::CurrentEdge>,
+                priority: fn(&monitor::live::CurrentEdge) -> &ArtifactName| {
+        edges.sort_by_key(|edge| current.artifact(priority(edge)).map(|node| node.plan));
+        let more = u32::try_from(edges.len().saturating_sub(NEAR)).unwrap_or(u32::MAX);
+        edges.truncate(NEAR);
+        more
+    };
+    let (mut uses, mut used_by) = current.adjacent(&name);
+    let more_uses = near(&mut uses, |edge| &edge.from);
+    let more_used_by = near(&mut used_by, |edge| &edge.to);
+    let edges: Vec<_> = uses.into_iter().chain(used_by).collect();
+    let names = std::iter::once(&own.name)
+        .chain(edges.iter().flat_map(|edge| [&edge.from, &edge.to]))
+        .collect::<std::collections::BTreeSet<_>>();
+    Neighbours {
+        shape: Shape {
+            nodes: names
+                .into_iter()
+                .filter_map(|name| current.artifact(name))
+                .map(current::node)
+                .collect(),
+            edges: edges.into_iter().map(current::edge).collect(),
+        },
+        more_uses,
+        more_used_by,
+        wholes: current
+            .parents
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .map(ToString::to_string)
+            .collect(),
+        copies: current.copies(&name),
+    }
+}
+
+fn no_neighbours() -> Neighbours {
+    Neighbours {
+        shape: Shape {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        },
+        more_uses: 0,
+        more_used_by: 0,
+        wholes: Vec::new(),
+        copies: 0,
+    }
 }
 
 fn neighbours_in<P: Ord>(

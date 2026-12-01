@@ -150,7 +150,7 @@ fn current_neighbours_keep_would_run_and_checking_ahead_of_blocked_and_waiting()
         evals: Vec::new(),
         parts: Vec::new(),
     };
-    let waiting: Vec<_> = (0..NEAR).map(|at| format!("waiting-{at}")).collect();
+    let waiting: Vec<_> = (0..NEAR).map(|at| format!("waiting-{at:02}")).collect();
     let users: Vec<_> = waiting
         .iter()
         .map(|text| artifact(text, Plan::Wait))
@@ -160,22 +160,21 @@ fn current_neighbours_keep_would_run_and_checking_ahead_of_blocked_and_waiting()
             artifact("would-run", Plan::Run),
         ])
         .collect();
-    let current = Current {
-        scanned_at: Some(time::OffsetDateTime::UNIX_EPOCH),
-        sites: Default::default(),
-        parents: Default::default(),
-        edges: users
-            .iter()
-            .map(|user| CurrentEdge {
-                from: name("criteria"),
-                to: user.name.clone(),
-                plan: Plan::Reuse,
-            })
-            .collect(),
-        artifacts: std::iter::once(artifact("criteria", Plan::Reuse))
+    let edges = users
+        .iter()
+        .map(|user| CurrentEdge {
+            from: name("criteria"),
+            to: user.name.clone(),
+            plan: Plan::Reuse,
+        })
+        .collect();
+    let current = Current::from_shape(
+        std::iter::once(artifact("criteria", Plan::Reuse))
             .chain(users)
             .collect(),
-    };
+        edges,
+        Default::default(),
+    );
     let near = current_neighbours(&current, &monitor::NodeId::artifact(name("criteria")));
     let shown: Vec<_> = near
         .shape

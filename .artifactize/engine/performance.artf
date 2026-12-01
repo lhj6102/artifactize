@@ -7,6 +7,12 @@ artf perf-complexity : markdown = {
   }
 }
 
+// Give the coverage reviewer both Runtime declarations, not just the local-only one.
+artf perf-bench-definition : files = {
+  path = ".artifactize/engine/performance.artf"
+  basis = true
+}
+
 artf perf-bench : files = {
   path = "./"
   select = [
@@ -18,7 +24,7 @@ artf perf-bench : files = {
   eval covers-contract : standard = {
     title = "The benchmark measures the specified work independently"
     red_at = "P1"
-    instruction = "Read @{artf perf-complexity}. Review @{artf self} for whether it measures every operation in the tables at its actual interface, varies only the named variable per series, and obtains bounds from the contract rather than copying them. Report missing measurements as well as measurements that would pass with the forbidden work."
+    instruction = "Read @{artf perf-complexity} and the synthetic Runtime command in @{artf perf-bench-definition}. Review the synthetic and reference harnesses in @{artf self} for whether it measures every operation in the tables at its actual interface, varies only the named variable per series, and obtains bounds from the contract rather than copying them. Report missing measurements as well as measurements that would pass with the forbidden work."
   }
 
   eval synthetic : runtime(

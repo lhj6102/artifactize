@@ -59,7 +59,7 @@ pub(crate) use os::{
 /// read keeps a share, declared after what it keeps so that it is dropped last. When the last
 /// share goes, the read's memory has been freed, and it is given back to the system then, once
 /// (see [`release_free_memory`]), rather than staying with a long-lived process.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Footprint {
     _release: std::sync::Arc<Release>,
 }
@@ -72,7 +72,7 @@ impl Footprint {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Release;
 
 impl Drop for Release {

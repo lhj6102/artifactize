@@ -98,7 +98,7 @@ export const reference = scenario({
       }
       ${Array.from({ length: Math.max(...CLICK_COUNTS) + 1 }, (_, at) => `artf perf-item-${at} = perf-item!(path = "perf-item-${at}.md")`).join("\n")}
       tool perf-tool = {
-        human start = command(command = ${JSON.stringify(portablePath(asNativePath(nodeProgram)))}, args = ${args}, description = "Start a fixture tool with a controlled runtime.")
+        human start = command(command = ${JSON.stringify(portablePath(asNativePath(nodeProgram)))}, args = ${args}, kind = "output", description = "Start a fixture tool with a controlled runtime.")
       }
       artf ${PROBE} : perf-probe & perf-tool = {
         path = "perf-probe.md"
@@ -162,7 +162,6 @@ export const reference = scenario({
         await app.detail.close();
       }
 
-      const soakStart = performance.now();
       await app.mode("Review");
       await timed("human-open", () => app.review.openListed(data.request));
       await timed("human-claim", () => app.review.claim());
@@ -191,14 +190,14 @@ export const reference = scenario({
       const idleCpu = read().cpuSeconds;
       const duration = expectations.find((rule) => label(rule) === "desktop-soak/wall-seconds/reference")?.bound;
       assert.ok(duration && duration > 0, "the contract declares the soak length");
-      while (performance.now() - soakStart < duration * SECOND) {
+      while (performance.now() - idleStart < duration * SECOND) {
         await delay(IDLE_SAMPLE_MS);
         await app.graph.title(); // Keep the WebDriver connection alive without acting on the app.
         read();
       }
       const settled = read();
       const peak = sampler.peak();
-      record("desktop-soak", "wall-seconds", (performance.now() - soakStart) / SECOND);
+      record("desktop-soak", "wall-seconds", (performance.now() - idleStart) / SECOND);
       record("desktop-soak", "idle-cores", (settled.cpuSeconds - idleCpu) / ((performance.now() - idleStart) / SECOND));
       record("desktop-soak", "retained-bytes", Math.max(0, settled.anonymous - baseline.anonymous));
       console.log(`RssAnon bytes: baseline=${baseline.anonymous} peak=${peak} settled=${settled.anonymous}`);

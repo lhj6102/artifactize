@@ -258,6 +258,14 @@ impl Session {
         Ok(entries)
     }
 
+    /// Compact declaration graph for the Viewer. Build membership and connections here so
+    /// surfaces need not interpret the fingerprint's serialization or rebuild relationships.
+    pub fn declaration_view(&self) -> Result<DeclarationView, String> {
+        let result = self.declarations().map(DeclarationView::from);
+        crate::platform::release_free_memory();
+        result
+    }
+
     pub fn declarations(&self) -> Result<graph_structure::Structure, String> {
         self.check_scope()?;
         if !matches!(
@@ -277,6 +285,75 @@ impl Session {
         }
         scope::open_input(&self.root, &self.artifact.tool_scope(), path)
             .map_err(|error| error.to_string())
+    }
+}
+
+pub struct DeclarationView {
+    pub nodes: Vec<DeclarationNode>,
+    pub edges: Vec<(String, String)>,
+}
+
+pub struct DeclarationNode {
+    pub name: String,
+    pub tools: String,
+    pub evals: Vec<DeclarationEval>,
+}
+
+pub struct DeclarationEval {
+    pub id: String,
+    pub kind: crate::config::ProfileKind,
+    pub title: String,
+    pub criteria: Option<String>,
+    pub reads: Vec<String>,
+}
+
+impl From<graph_structure::Structure> for DeclarationView {
+    fn from(graph: graph_structure::Structure) -> Self {
+        use crate::{config::ProfileKind, graph_structure::Criteria};
+        let mut by_target = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (id, eval) in graph.evals {
+            let (kind, command) = match eval.criteria {
+                Criteria::Agent { .. } => (ProfileKind::Agent, None),
+                Criteria::Human => (ProfileKind::Human, None),
+                Criteria::Runtime { command, .. } => (ProfileKind::Runtime, Some(command)),
+            };
+            by_target
+                .entry(eval.target)
+                .or_default()
+                .push(DeclarationEval {
+                    id: id.to_string(),
+                    kind,
+                    title: eval.title,
+                    criteria: eval.instruction.or(command),
+                    reads: eval
+                        .reads
+                        .into_iter()
+                        .map(|name| name.to_string())
+                        .collect(),
+                });
+        }
+        let edges = graph
+            .relations
+            .into_iter()
+            .filter(|edge| {
+                edge.source != edge.target
+                    && graph.artifacts.contains_key(&edge.source)
+                    && graph.artifacts.contains_key(&edge.target)
+            })
+            .map(|edge| (edge.source.to_string(), edge.target.to_string()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let nodes = graph
+            .artifacts
+            .into_iter()
+            .map(|(name, artifact)| DeclarationNode {
+                name: name.to_string(),
+                tools: artifact.toolsets.join(" & "),
+                evals: by_target.remove(&name).unwrap_or_default(),
+            })
+            .collect();
+        Self { nodes, edges }
     }
 }
 

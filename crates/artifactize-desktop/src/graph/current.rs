@@ -35,6 +35,7 @@ pub struct Shown {
     pub declarations: crate::ids::ScanId,
     /// Stays while the scans find the same Artifacts and edges, whatever their plans.
     pub shape: crate::ids::ShapeKey,
+    _footprint: artifactize_core::platform::Footprint,
 }
 
 /// How far a scan is: started, published at least once, or ended (`Err` holds why it failed).
@@ -192,6 +193,17 @@ impl Currents {
         }
     }
 
+    fn close(&self, place: &Place) {
+        let mut running = self.running.lock().expect("scans lock");
+        if let Some(active) = running.remove(place) {
+            active.token.cancel();
+        }
+        let shown = self.shown.lock().expect("currents lock").remove(place);
+        self.failed.lock().expect("failures lock").remove(place);
+        drop(running);
+        drop(shown);
+    }
+
     fn apply_run(&self, place: &Place, run: live::CurrentRun) {
         if let Some(shown) = self.shown.lock().expect("currents lock").get_mut(place)
             && Arc::make_mut(&mut shown.current).apply_run(run)
@@ -229,6 +241,7 @@ impl Currents {
                 revision: crate::ids::ScanId::allocate(&self.scans),
                 declarations: scan,
                 shape,
+                _footprint: Default::default(),
             },
         );
         true
@@ -435,38 +448,28 @@ fn view(currents: &Currents, branch: BranchKey) -> Result<CurrentView, Failure> 
 
 /// The graph of `current`, every Artifact lit and noted by what verify would do.
 pub(crate) fn shape(current: &Current) -> Shape {
-    let names: std::collections::BTreeSet<_> = current
-        .artifacts
-        .iter()
-        .map(|artifact| &artifact.name)
-        .collect();
     Shape {
-        nodes: current
-            .artifacts
-            .iter()
-            .map(|artifact| GraphNode {
-                id: node_id(&artifact.name),
-                name: artifact.name.to_string(),
-                light: artifact.plan.into(),
-                tally: artifact.tally().map(super::Tally::from),
-                note: Some(artifact.text()),
-                parts: artifact
-                    .parts
-                    .iter()
-                    .filter(|part| names.contains(part))
-                    .map(node_id)
-                    .collect(),
-            })
-            .collect(),
-        edges: current
-            .edges
-            .iter()
-            .map(|edge| GraphEdge {
-                source: node_id(&edge.from),
-                target: node_id(&edge.to),
-                light: edge.plan.into(),
-            })
-            .collect(),
+        nodes: current.artifacts.iter().map(node).collect(),
+        edges: current.edges.iter().map(edge).collect(),
+    }
+}
+
+pub(super) fn node(artifact: &CurrentArtifact) -> GraphNode {
+    GraphNode {
+        id: node_id(&artifact.name),
+        name: artifact.name.to_string(),
+        light: artifact.plan.into(),
+        tally: artifact.tally().map(super::Tally::from),
+        note: Some(artifact.text()),
+        parts: artifact.parts.iter().map(node_id).collect(),
+    }
+}
+
+pub(super) fn edge(edge: &live::CurrentEdge) -> GraphEdge {
+    GraphEdge {
+        source: node_id(&edge.from),
+        target: node_id(&edge.to),
+        light: edge.plan.into(),
     }
 }
 
@@ -609,6 +612,13 @@ pub async fn current_scan(
 #[specta::specta]
 pub fn current_cancel(app: tauri::State<'_, App>, branch: BranchKey) {
     app.currents.cancel(&branch.to_place());
+}
+
+/// Stop and release the graph no window is showing.
+#[tauri::command]
+#[specta::specta]
+pub fn current_close(app: tauri::State<'_, App>, branch: BranchKey) {
+    app.currents.close(&branch.to_place());
 }
 
 /// Relight only the requests a finished Run recorded, without reading or hashing the worktree.

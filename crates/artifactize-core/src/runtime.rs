@@ -99,16 +99,6 @@ impl Command {
         self.command.timeout
     }
 
-    /// Fingerprint scripts validate raw stdout and launch independently of each other.
-    pub(crate) async fn fingerprint(
-        mut self,
-        input: Vec<u8>,
-        cancellation: CancellationToken,
-    ) -> Result<Output, process::Error> {
-        self.command.cwd = self.cwd;
-        process::run_fingerprint(self.command, input, cancellation).await
-    }
-
     /// Tool protocols use a larger bounded capture than runtime audit output.
     pub(crate) async fn tool_output(
         mut self,

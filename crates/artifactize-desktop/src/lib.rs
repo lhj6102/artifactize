@@ -92,6 +92,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             graph::current::current_open,
             graph::current::current_scan,
             graph::current::current_cancel,
+            graph::current::current_close,
             graph::current::current_run,
             graph::current::current_view,
             definitions::definition,

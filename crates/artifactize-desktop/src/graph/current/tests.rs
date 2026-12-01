@@ -4,13 +4,7 @@ use artifactize_core::monitor::live::Place;
 use std::path::PathBuf;
 
 fn empty() -> Current {
-    Current {
-        scanned_at: None,
-        artifacts: vec![],
-        edges: vec![],
-        sites: Default::default(),
-        parents: Default::default(),
-    }
+    Current::from_shape(vec![], vec![], Default::default())
 }
 
 fn request(currents: &Currents, place: &Place, read: Read) -> super::Fresh {
@@ -83,6 +77,18 @@ fn a_cancelled_or_replaced_check_cannot_publish_and_only_one_outline_stays() {
     assert!(!currents.publish(&first, active.scan, empty()));
     assert!(currents.shown(&first).is_err());
     assert!(currents.shown(&second).is_ok());
+}
+
+#[test]
+fn closing_current_releases_the_snapshot_and_rejects_an_in_flight_check() {
+    let currents = Currents::default();
+    let place = Place::Folder("repo".into());
+    open(&currents, &place);
+    let scan = request(&currents, &place, Read::Status(Selection::All));
+    currents.close(&place);
+    assert!(scan.token.is_cancelled());
+    assert!(!currents.publish(&place, scan.scan, empty()));
+    assert!(currents.shown(&place).is_err());
 }
 
 #[tokio::test]

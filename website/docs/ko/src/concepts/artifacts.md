@@ -42,7 +42,7 @@ artf guide = {
 
 ## 구성 관계 (`parts`) {#composition}
 
-상위 Artifact의 `parts = [combat, physics]`에 다른 Artifact 이름을 나열하면 부분(part)과 전체(whole)의 구성 관계가 만들어집니다. 경로가 겹치거나 한 폴더가 다른 폴더 안에 있다는 이유만으로 구성 관계가 생기지는 않습니다.
+`parts = [combat, physics]`로 두 Artifact를 상위 Artifact의 부분으로 지정합니다. 예를 들어 `physics`가 `game`의 하위 폴더를 대상으로 삼는다면 `game`의 `parts`에 `physics`를 넣어 그 경로를 맡깁니다. 폴더 구조에 따라 상위 Artifact가 부분에 맡길 경로가 정해지지만, 폴더를 중첩하는 것만으로 `parts` 관계가 생기지는 않습니다.
 
 - **판정**: 하위 `parts`(그 하위의 `parts` 포함) 중 하나라도 실패하면 상위 Artifact는 통과할 수 없습니다. 자체 eval이 없고 `parts`만 있는 Artifact는 하위 Artifact의 상태를 요약해 보여 주며, 하위 Artifact가 모두 통과하면 상위 Artifact도 통과합니다.
 - **선택**: `artifactize verify game`을 실행하면 `game`과 모든 하위 `parts`가 함께 선택됩니다.

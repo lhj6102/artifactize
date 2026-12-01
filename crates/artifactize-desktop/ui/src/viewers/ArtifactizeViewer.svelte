@@ -10,7 +10,6 @@
   import { onMount } from "svelte";
   import GraphTools from "../monitor/GraphTools.svelte";
   import { layered } from "../monitor/layout";
-  import { composed, criteria, edges as connections, evalsOf } from "./declared";
   import DeclaredNode from "./DeclaredNode.svelte";
   import { getViewerState } from "./viewer-state.svelte";
 
@@ -35,23 +34,23 @@
   /** Where each declared Artifact is drawn. */
   const places = $derived.by(() => {
     if (!graph) return new Map<string, { x: number; y: number }>();
-    const names = Object.keys(graph.artifacts);
-    return layered({ nodes: names.map((id) => ({ id })), edges: connections(graph), sizes: new Map(names.map((name) => [name, SIZE])) });
+    const names = graph.nodes.map((node) => node.name);
+    return layered({ nodes: names.map((id) => ({ id })), edges: graph.edges, sizes: new Map(names.map((name) => [name, SIZE])) });
   });
   let nodes = $derived<Node[]>(
     graph
-      ? Object.entries(graph.artifacts).map(([name, artifact]) => ({
+      ? graph.nodes.map(({ name, tools }) => ({
           id: name,
           type: "declared",
           position: places.get(name) ?? { x: 0, y: 0 },
-          data: { name, kind: composed(artifact), selected: selected === name, pointing: v.pointing },
+          data: { name, kind: tools, selected: selected === name, pointing: v.pointing },
           width: SIZE.width,
           height: SIZE.height,
         }))
       : [],
   );
-  let edges = $derived<Edge[]>(graph ? connections(graph).map(({ source, target }) => ({ id: `${source}->${target}`, source, target, style: "stroke: var(--edge)" })) : []);
-  const shown = $derived(graph && selected ? { name: selected, kind: composed(graph.artifacts[selected]), evals: evalsOf(graph, selected) } : null);
+  let edges = $derived<Edge[]>(graph?.edges.map(({ source, target }) => ({ id: `${source}->${target}`, source, target, style: "stroke: var(--edge)" })) ?? []);
+  const shown = $derived(graph?.nodes.find((node) => node.name === selected));
 
   function clicked(name: string) {
     if (v.pointing) void v.point(name);
@@ -102,17 +101,17 @@
     </div>
     {#if shown}
       <section class="panel" aria-label="Artifact {shown.name}">
-        <header><span class="name">{shown.name}</span>{#if shown.kind}<span class="tag">{shown.kind}</span>{/if}</header>
+        <header><span class="name">{shown.name}</span>{#if shown.tools}<span class="tag">{shown.tools}</span>{/if}</header>
         <div class="evals">
-          {#each shown.evals as [id, each] (id)}
+          {#each shown.evals as each (each.id)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-            <section class="eval" class:pointing={v.pointing} aria-label={id} onclick={(event) => pointEval(event, id)}>
-              <p class="id"><span class="mono">{id}</span><span class="tag">{each.criteria.kind}</span></p>
+            <section class="eval" class:pointing={v.pointing} aria-label={each.id} onclick={(event) => pointEval(event, each.id)}>
+              <p class="id"><span class="mono">{each.id}</span><span class="tag">{each.kind}</span></p>
               <p class="label">Title</p>
               <p>{each.title}</p>
-              {#if criteria(each)}
+              {#if each.criteria}
                 <p class="label">Criteria</p>
-                <p class="criteria">{criteria(each)}</p>
+                <p class="criteria">{each.criteria}</p>
               {/if}
               {#if each.reads?.length}
                 <p class="label">Reads</p>

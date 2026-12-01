@@ -6,11 +6,10 @@
   import { onMount } from "svelte";
   import Icon from "../shell/Icon.svelte";
   import { caretOffset, getViewerState } from "./viewer-state.svelte";
-  import { FilesState } from "./files-state.svelte";
   import { position } from "./point";
 
   const v = getViewerState();
-  const f = new FilesState(v);
+  const f = v.files;
   const single = $derived(v.context?.targetKind === "file");
   const fileName = $derived(v.context?.target.split(/[\\/]/).pop() ?? "");
   const lines = $derived(f.text === null ? [] : f.text.split("\n"));
