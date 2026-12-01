@@ -135,7 +135,24 @@ impl Project {
     pub fn with_unbundled_cli(mut self) -> Self {
         let bin = self.repo.with_file_name("bin");
         fs::create_dir(&bin).expect("own an unbundled CLI directory");
-        self.unbundled_cli = Some(platform::program_alias(binary(), &bin, "artifactize"));
+        let alias = bin.join(format!("artifactize{}", std::env::consts::EXE_SUFFIX));
+        // A copy written by this multithreaded process can leave its write handle in a child
+        // forked meanwhile, and Linux then refuses to execute it (ETXTBSY). A hard link never
+        // opens the file for writing; otherwise copy in a separate process.
+        if fs::hard_link(binary(), &alias).is_err() {
+            #[cfg(unix)]
+            assert!(
+                Command::new("cp")
+                    .arg(binary())
+                    .arg(&alias)
+                    .status()
+                    .is_ok_and(|status| status.success()),
+                "copy the unbundled CLI"
+            );
+            #[cfg(not(unix))]
+            platform::program_alias(binary(), &bin, "artifactize");
+        }
+        self.unbundled_cli = Some(alias);
         self
     }
 
