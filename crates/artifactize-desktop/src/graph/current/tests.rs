@@ -1,5 +1,5 @@
 use super::{Current, Currents, Read, Request, ScanStatus, Selection, Stage, view};
-use crate::browse::BranchKey;
+use crate::{Failure, browse::BranchKey};
 use artifactize_core::monitor::live::Place;
 use std::path::PathBuf;
 
@@ -8,7 +8,11 @@ fn empty() -> Current {
 }
 
 fn request(currents: &Currents, place: &Place, read: Read) -> super::Fresh {
-    let Request::Run(fresh) = currents.request(place, PathBuf::from("fixture"), read) else {
+    let opening = currents.shown(place).ok().map(|shown| shown.opening);
+    let Request::Run(fresh) = currents
+        .request(place, PathBuf::from("fixture"), read, opening)
+        .unwrap()
+    else {
         panic!("expected a new request");
     };
     fresh
@@ -31,11 +35,15 @@ fn opening_only_declares_and_progress_does_not_invalidate_the_graph() {
     assert!(opened.scanned_at.is_none());
 
     let checking = request(&currents, &place, Read::Status(Selection::All));
-    let Request::Join(stage) = currents.request(
-        &place,
-        PathBuf::from("fixture"),
-        Read::Status(Selection::All),
-    ) else {
+    let Request::Join(stage) = currents
+        .request(
+            &place,
+            PathBuf::from("fixture"),
+            Read::Status(Selection::All),
+            Some(currents.shown(&place).unwrap().opening),
+        )
+        .unwrap()
+    else {
         panic!("duplicate checks should share work");
     };
     assert_eq!(*stage.borrow(), Stage::Started);
@@ -89,6 +97,56 @@ fn closing_current_releases_the_snapshot_and_rejects_an_in_flight_check() {
     assert!(scan.token.is_cancelled());
     assert!(!currents.publish(&place, scan.scan, empty()));
     assert!(currents.shown(&place).is_err());
+}
+
+#[test]
+fn closing_current_refuses_a_status_that_resolves_late() {
+    let currents = Currents::default();
+    let place = Place::Folder("repo".into());
+    open(&currents, &place);
+    // Capture the opening before workspace resolution; admit the request after it resolves.
+    let opening = currents.shown(&place).unwrap().opening;
+    let resolved = || {
+        currents.request(
+            &place,
+            PathBuf::from("fixture"),
+            Read::Status(Selection::All),
+            Some(opening),
+        )
+    };
+
+    currents.close(&place);
+    assert!(matches!(resolved(), Err(Failure::Missing(_))));
+    assert!(currents.shown(&place).is_err());
+
+    open(&currents, &place);
+    let active = request(&currents, &place, Read::Status(Selection::All));
+    assert!(matches!(resolved(), Err(Failure::Missing(_))));
+    assert!(!active.token.is_cancelled());
+}
+
+#[test]
+fn refresh_and_full_status_keep_the_opening_ticket() {
+    let currents = Currents::default();
+    let place = Place::Folder("repo".into());
+    open(&currents, &place);
+    let opening = currents.shown(&place).unwrap().opening;
+    let resolved = || {
+        currents.request(
+            &place,
+            PathBuf::from("fixture"),
+            Read::Status(Selection::All),
+            Some(opening),
+        )
+    };
+
+    open(&currents, &place);
+    let Ok(Request::Run(scan)) = resolved() else {
+        panic!("a refresh should not invalidate the request");
+    };
+    assert!(currents.publish(&place, scan.scan, empty()));
+    assert!(currents.end(&place, scan.scan, None));
+    assert!(matches!(resolved(), Ok(Request::Run(_))));
 }
 
 #[tokio::test]

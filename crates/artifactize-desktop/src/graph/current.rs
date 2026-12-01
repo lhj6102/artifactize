@@ -33,6 +33,8 @@ pub struct Shown {
     pub current: Arc<Current>,
     pub revision: crate::ids::ScanId,
     pub declarations: crate::ids::ScanId,
+    /// The first scan of this opening, unchanged by refreshed declarations or status.
+    opening: crate::ids::ScanId,
     /// Stays while the scans find the same Artifacts and edges, whatever their plans.
     pub shape: crate::ids::ShapeKey,
     _footprint: artifactize_core::platform::Footprint,
@@ -128,8 +130,23 @@ impl Currents {
         self.changes.lock().expect("changes lock").take()
     }
 
-    fn request(&self, place: &Place, workspace: PathBuf, read: Read) -> Request {
+    fn request(
+        &self,
+        place: &Place,
+        workspace: PathBuf,
+        read: Read,
+        opening: Option<crate::ids::ScanId>,
+    ) -> Result<Request, Failure> {
         let mut running = self.running.lock().expect("scans lock");
+        let mut shown = self.shown.lock().expect("currents lock");
+        // Close takes these same locks; reject a stale status before joining or replacing work.
+        if matches!(read, Read::Status(_))
+            && shown
+                .get(place)
+                .is_none_or(|current| Some(current.opening) != opening)
+        {
+            return Err(Failure::Missing("This Current is no longer open.".into()));
+        }
         if let Some(active) = running.get(place)
             && active.stage.has_changed().is_ok()
             && !active.token.is_cancelled()
@@ -137,16 +154,13 @@ impl Currents {
                 || active.read == Read::Status(Selection::All)
                     && matches!(read, Read::Status(Selection::Artifact { .. })))
         {
-            return Request::Join(active.stage.clone());
+            return Ok(Request::Join(active.stage.clone()));
         }
         for stale in std::mem::take(&mut *running).into_values() {
             stale.token.cancel();
         }
         // One visible checkout: do not keep every graph the user has visited.
-        self.shown
-            .lock()
-            .expect("currents lock")
-            .retain(|key, _| key == place);
+        shown.retain(|key, _| key == place);
         self.failed.lock().expect("failures lock").clear();
         let scan = crate::ids::ScanId::allocate(&self.scans);
         let token = CancellationToken::new();
@@ -161,13 +175,13 @@ impl Currents {
                 left: None,
             },
         );
-        Request::Run(Fresh {
+        Ok(Request::Run(Fresh {
             scan,
             token,
             stage,
             workspace,
             read,
-        })
+        }))
     }
 
     fn progress(&self, place: &Place, scan: crate::ids::ScanId, left: usize) {
@@ -234,12 +248,14 @@ impl Currents {
             Some(before) if before.current.same_shape(&current) => before.shape,
             _ => self.shapes.lock().expect("shapes lock").next(),
         };
+        let opening = shown.get(place).map_or(scan, |before| before.opening);
         shown.insert(
             place.clone(),
             Shown {
                 current: Arc::new(current),
                 revision: crate::ids::ScanId::allocate(&self.scans),
                 declarations: scan,
+                opening,
                 shape,
                 _footprint: Default::default(),
             },
@@ -641,14 +657,19 @@ pub async fn current_run(
 
 async fn load(app: &App, branch: BranchKey, read: Read) -> Result<CurrentView, Failure> {
     let place = branch.to_place();
+    let is_shape = read == Read::Shape;
+    let opening = if is_shape {
+        None
+    } else {
+        Some(app.currents.shown(&place)?.opening)
+    };
     let workspace = app.current_workspace(&branch).await?;
     let sites = app
         .currents
         .shown(&place)
         .ok()
         .map(|shown| shown.current.sites.clone());
-    let is_shape = read == Read::Shape;
-    let mut stage = match app.currents.request(&place, workspace, read) {
+    let mut stage = match app.currents.request(&place, workspace, read, opening)? {
         Request::Join(stage) => stage,
         Request::Run(Fresh {
             scan,
