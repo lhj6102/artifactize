@@ -648,8 +648,12 @@ async fn apply_finished_run(
     assert!(graph.apply_run(evidence));
 }
 
-fn retained_since(before: u64) -> u64 {
-    LIVE.load(Relaxed).saturating_sub(before)
+async fn live_at_boundary() -> u64 {
+    // The retention runtime has one blocking worker. A sample queued there runs
+    // after prior blocking jobs have returned and released their task bookkeeping.
+    tokio::task::spawn_blocking(|| LIVE.load(Relaxed))
+        .await
+        .unwrap()
 }
 
 async fn record_retained(
@@ -660,14 +664,13 @@ async fn record_retained(
     // Prime lazy executor and library state with the same action at the largest size.
     measure(*ACTION_COUNTS.last().unwrap()).await;
     for n in ACTION_COUNTS {
-        // The process-wide allocator can pick up incidental one-time allocations. A
-        // per-action leak raises every trial; an isolated allocation does not set the result.
+        // Keep the worst retained result at each size, including an intermittent leak.
         const TRIALS: usize = 5;
         let mut trials = [0; TRIALS];
         for trial in &mut trials {
             *trial = measure(n).await;
         }
-        let bytes = trials.into_iter().min().unwrap();
+        let bytes = trials.into_iter().max().unwrap();
         if trials.iter().any(|&trial| trial != bytes) {
             eprintln!("{operation}: retained-byte trials at N={n}: {trials:?}");
         }
@@ -682,6 +685,8 @@ async fn record_retained(
 }
 
 async fn repeated_actions(series: &mut Series) {
+    // Start the fixed worker and warm the sampler before taking any baseline.
+    live_at_boundary().await;
     let fixture = Fixture::new(1_000, 1, 4);
     let selected: ArtifactName = "selected".parse().unwrap();
     let selection = Selection::Artifact {
@@ -700,11 +705,11 @@ async fn repeated_actions(series: &mut Series) {
     let outline = live::outline(&fixture.repo).unwrap();
 
     record_retained(series, "detail-open", async |n| {
-        let before = LIVE.load(Relaxed);
+        let before = live_at_boundary().await;
         for _ in 0..n {
             open_detail(&fixture, &outline, &selected);
         }
-        retained_since(before)
+        live_at_boundary().await.saturating_sub(before)
     })
     .await;
 
@@ -718,23 +723,23 @@ async fn repeated_actions(series: &mut Series) {
             graph.artifact(&selected).unwrap().plan,
             live::Plan::Unchecked
         );
-        let before = LIVE.load(Relaxed);
+        let before = live_at_boundary().await;
         for _ in 0..n {
             let checked = fixture.forecast(&selection, graph.sites.clone()).await;
             graph.merge_scope(checked);
         }
-        retained_since(before)
+        live_at_boundary().await.saturating_sub(before)
     })
     .await;
 
     record_retained(series, "graph-run-finished", async |n| {
         let mut graph = outline.clone();
         apply_finished_run(&fixture, &place, &mut graph, initial).await;
-        let before = LIVE.load(Relaxed);
+        let before = live_at_boundary().await;
         for run in &runs[..n] {
             apply_finished_run(&fixture, &place, &mut graph, run).await;
         }
-        retained_since(before)
+        live_at_boundary().await.saturating_sub(before)
     })
     .await;
 }
@@ -814,15 +819,33 @@ fn check(contract: &str, series: &Series) -> Vec<String> {
     failures
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "performance Runtime eval runs this benchmark on its own"]
-async fn synthetic_performance_contract() {
+fn synthetic_performance_contract() {
     let mut series = Series::new();
-    cold_requests(&mut series).await;
-    config_and_scope(&mut series).await;
-    content(&mut series).await;
-    run_history(&mut series).await;
-    repeated_actions(&mut series).await;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            cold_requests(&mut series).await;
+            config_and_scope(&mut series).await;
+            content(&mut series).await;
+            run_history(&mut series).await;
+        });
+
+    // The earlier runtime has shut down. The retention trials need a stable worker
+    // count and a drainable blocking queue, not the earlier work counters' default pool.
+    // Keep the warmed worker alive longer than the entire Runtime eval timeout.
+    const WORKER_KEEP_ALIVE: Duration = Duration::from_secs(3_600);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .thread_keep_alive(WORKER_KEEP_ALIVE)
+        .build()
+        .unwrap()
+        .block_on(repeated_actions(&mut series));
+
     let failures = check(&contract(), &series);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
