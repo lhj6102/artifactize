@@ -94,20 +94,37 @@ pub(crate) fn validate_file_inputs(config: &RepoConfig, eval: &Eval) -> Result<(
 pub(crate) struct Inputs {
     files: Arc<RepoConfig>,
     targets: BTreeSet<ArtifactName>,
+    graphs: BTreeMap<ArtifactName, crate::types::Fingerprint>,
 }
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Borrowed(&'a RepoConfig),
-    Shared(&'a Arc<RepoConfig>),
+    Snapshot(&'a RepoConfig),
+    Shared(
+        &'a Arc<RepoConfig>,
+        &'a BTreeMap<ArtifactName, crate::types::Fingerprint>,
+    ),
 }
 
 impl<'a> Source<'a> {
     fn config(self) -> &'a RepoConfig {
         match self {
-            Self::Borrowed(config) => config,
-            Self::Shared(config) => config,
+            Self::Borrowed(config) | Self::Snapshot(config) => config,
+            Self::Shared(config, _) => config,
         }
+    }
+
+    fn graph(self, id: &ArtifactName) -> Result<crate::types::Fingerprint, String> {
+        let config = self.config();
+        let owner = &config.artifacts[id];
+        Ok(match self {
+            Self::Borrowed(_) => {
+                crate::graph_structure::read_scoped(&config.root, owner)?.fingerprint()
+            }
+            Self::Snapshot(_) => crate::graph_structure::scoped(config, owner)?.fingerprint(),
+            Self::Shared(_, graphs) => graphs[id].clone(),
+        })
     }
 }
 
@@ -117,6 +134,15 @@ impl Inputs {
             .iter()
             .flat_map(|eval| dependencies(config, eval))
             .collect();
+        let graphs = targets
+            .iter()
+            .filter(|id| matches!(config.artifacts[**id].fingerprint, Some(Fingerprint::Graph)))
+            .map(|id| {
+                Source::Snapshot(config)
+                    .graph(id)
+                    .map(|fingerprint| ((*id).clone(), fingerprint))
+            })
+            .collect::<Result<_, _>>()?;
         let mut needed = targets.clone();
         for id in &targets {
             match &config.artifacts[*id].fingerprint {
@@ -166,6 +192,7 @@ impl Inputs {
                 plugins: BTreeMap::new(),
             }),
             targets: targets.into_iter().cloned().collect(),
+            graphs,
         })
     }
 
@@ -179,7 +206,7 @@ impl Inputs {
         // affected requests; other evals still prepare their keys.
         let mut fingerprints = BTreeMap::new();
         acquire_each(
-            Source::Shared(&self.files),
+            Source::Shared(&self.files, &self.graphs),
             self.targets.iter().filter(|id| {
                 scope::validate_file_target(&self.files.root, &self.files.artifacts[*id]).is_ok()
             }),
@@ -192,6 +219,26 @@ impl Inputs {
         )
         .await?;
         Ok(fingerprints)
+    }
+
+    /// Forecast a validated scope, with the same bounded blocking workers as Run preparation.
+    pub(crate) async fn prepare_each<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a ArtifactName>,
+        output_root: &Path,
+        parallelism: &Parallelism,
+        cancellation: CancellationToken,
+        ready: impl FnMut(&'a ArtifactName, PreparedFingerprint),
+    ) -> Result<(), String> {
+        acquire_each(
+            Source::Shared(&self.files, &self.graphs),
+            targets,
+            output_root,
+            parallelism,
+            cancellation,
+            ready,
+        )
+        .await
     }
 }
 
@@ -215,8 +262,8 @@ pub async fn prepare<'a>(
         scope::validate_file_target(&config.root, artifact).map_err(|error| error.to_string())?;
     }
     let mut prepared = BTreeMap::new();
-    prepare_each(
-        config,
+    acquire_each(
+        Source::Borrowed(config),
         artifacts,
         output_root,
         parallelism,
@@ -227,26 +274,6 @@ pub async fn prepare<'a>(
     )
     .await?;
     Ok(prepared)
-}
-
-/// [`prepare`], handing each fingerprint to `ready` as soon as it is computed.
-pub(crate) async fn prepare_each<'a>(
-    config: &RepoConfig,
-    artifacts: impl IntoIterator<Item = &'a ArtifactName>,
-    output_root: &Path,
-    parallelism: &Parallelism,
-    cancellation: CancellationToken,
-    ready: impl FnMut(&'a ArtifactName, PreparedFingerprint),
-) -> Result<(), String> {
-    acquire_each(
-        Source::Borrowed(config),
-        artifacts,
-        output_root,
-        parallelism,
-        cancellation,
-        ready,
-    )
-    .await
 }
 
 async fn acquire_each<'a>(
@@ -266,13 +293,15 @@ async fn acquire_each<'a>(
     let tokens: Vec<_> = ids.iter().map(|_| cancellation.child_token()).collect();
     // Keep at most a window of full futures, including their process state, resident. The
     // shared semaphore also includes overlapping end-of-review rechecks.
+    let batch = Batch::default();
     let fingerprint = |index: usize| {
         let id = ids[index];
         let token = &tokens[index];
+        let batch = &batch;
         async move {
             let result = match parallelism.slots.acquire().await {
                 Ok(_slot) if !token.is_cancelled() => {
-                    compute(source, id, output_root, token.clone()).await
+                    compute(source, id, output_root, batch, token.clone()).await
                 }
                 _ => Err(process::Error::Cancelled.to_string()),
             };
@@ -303,9 +332,16 @@ async fn acquire_each<'a>(
             running.push(fingerprint(index));
         }
     }
+    drop(running);
+    let cleaned = match batch.scratch.into_inner() {
+        Some(scratch) => crate::task::blocking(move || scratch.close())
+            .await?
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    };
     match failure {
         Some((_, error)) => Err(error),
-        None => Ok(()),
+        None => cleaned,
     }
 }
 
@@ -349,10 +385,19 @@ pub(crate) async fn recheck_observations(
     }))
 }
 
+/// A scan owns its hash memo and one leased scratch root. Each script gets private
+/// runtime directories inside that root and cleans them up after it finishes.
+#[derive(Default)]
+struct Batch {
+    memo: Arc<content::Memo>,
+    scratch: tokio::sync::OnceCell<scratch::Scratch>,
+}
+
 async fn compute(
     source: Source<'_>,
     id: &ArtifactName,
     output_root: &Path,
+    batch: &Batch,
     cancellation: CancellationToken,
 ) -> Result<PreparedFingerprint, String> {
     let config = source.config();
@@ -361,17 +406,16 @@ async fn compute(
     let result = match &config.artifacts[id].fingerprint {
         // What the definitions bound under its target declare once expanded, not their bytes.
         Some(Fingerprint::Graph) => Ok(PreparedFingerprint {
-            value: crate::graph_structure::read_scoped(&config.root, &config.artifacts[id])?
-                .fingerprint(),
+            value: source.graph(id)?,
             manifest: None,
         }),
         Some(Fingerprint::Artifactsum { files, ignore }) => {
-            content(config, id, files, ignore, &cancellation)
+            content(config, id, files, ignore, batch.memo.clone(), &cancellation)
                 .await
                 .map_err(|error| format!("Artifactsum for Artifact {id} failed: {error}"))
         }
         Some(Fingerprint::Script { .. }) => Ok(PreparedFingerprint {
-            value: script(source, id, output_root, cancellation)
+            value: script(source, id, output_root, batch, cancellation)
                 .await
                 .map_err(|error| format!("Fingerprint script for Artifact {id} failed: {error}"))?,
             manifest: None,
@@ -389,9 +433,10 @@ async fn content(
     id: &ArtifactName,
     inputs: &[crate::config::LogicalPath],
     ignore: &IgnorePatterns,
+    memo: Arc<content::Memo>,
     cancellation: &CancellationToken,
 ) -> Result<PreparedFingerprint, String> {
-    let files = content::files(config, id, inputs, ignore, cancellation).await?;
+    let files = content::files(config, id, inputs, ignore, memo, cancellation).await?;
     Ok(artifactsum(files))
 }
 
@@ -432,32 +477,63 @@ async fn script(
     source: Source<'_>,
     artifact_id: &ArtifactName,
     output_root: &Path,
+    batch: &Batch,
     cancellation: CancellationToken,
 ) -> Result<crate::types::Fingerprint, String> {
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
     }
-    let (command, disposable) = match source {
-        Source::Borrowed(config) => prepare_script(config, artifact_id, output_root)?,
-        Source::Shared(config) => {
+    let scratch = batch
+        .scratch
+        .get_or_try_init(|| async {
+            let output_root = output_root.to_owned();
+            let workspace = source.config().root.clone();
+            crate::task::blocking(move || {
+                let output_root = workspace::prepare_directory(&output_root, &workspace)?;
+                scratch::Scratch::create(&output_root)
+            })
+            .await?
+            .map_err(|error| error.to_string())
+        })
+        .await?;
+    let command = match source {
+        Source::Borrowed(config) | Source::Snapshot(config) => {
+            prepare_script(config, artifact_id, scratch.path())?
+        }
+        Source::Shared(config, _) => {
             let config = config.clone();
             let id = artifact_id.clone();
-            let output_root = output_root.to_path_buf();
-            crate::task::blocking(move || prepare_script(&config, &id, &output_root)).await??
+            let root = scratch.path().to_owned();
+            crate::task::blocking(move || prepare_script(&config, &id, &root)).await??
         }
     };
-    let input = json!({"version":FINGERPRINT_INPUT_VERSION,"artifactId":artifact_id});
-    let result = command
-        .fingerprint(input.to_string().into_bytes(), cancellation.clone())
-        .await;
+    let directory = command.directory().to_owned();
+    let input = json!({"version":FINGERPRINT_INPUT_VERSION,"artifactId":artifact_id})
+        .to_string()
+        .into_bytes();
+    let result = run_fingerprint(command.into_process(), input, cancellation.clone()).await;
     let cleaned = match source {
-        Source::Borrowed(_) => disposable.close(),
-        Source::Shared(_) => crate::task::blocking(move || disposable.close()).await?,
+        Source::Borrowed(_) | Source::Snapshot(_) => crate::platform::remove_tree(&directory),
+        Source::Shared(_, _) => {
+            crate::task::blocking(move || crate::platform::remove_tree(&directory)).await?
+        }
     };
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
     }
-    let output = result.map_err(|error| error.to_string())?;
+    let value = result?;
+    cleaned.map_err(|_| "Fingerprint validation failed.".to_owned())?;
+    Ok(value)
+}
+
+async fn run_fingerprint(
+    command: process::Command,
+    input: Vec<u8>,
+    cancellation: CancellationToken,
+) -> Result<crate::types::Fingerprint, String> {
+    let output = process::run_fingerprint(command, input, cancellation)
+        .await
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
             "Fingerprint command exited with {}.",
@@ -467,16 +543,14 @@ async fn script(
     if output.truncated {
         return Err("Fingerprint command output exceeded its limit.".into());
     }
-    let value = validate_output(&output.stdout)?;
-    cleaned.map_err(|_| "Fingerprint validation failed.".to_owned())?;
-    Ok(value)
+    validate_output(&output.stdout)
 }
 
 fn prepare_script(
     config: &RepoConfig,
     artifact_id: &ArtifactName,
     output_root: &Path,
-) -> Result<(runtime::Command, scratch::Scratch), String> {
+) -> Result<runtime::Command, String> {
     let artifact = &config.artifacts[artifact_id];
     let Some(Fingerprint::Script {
         command,
@@ -495,19 +569,16 @@ fn prepare_script(
     let program = scope::executable(&config.root, &scope, artifact_id, command)
         .map_err(|error| format!("Fingerprint executable could not be spawned: {error}"))?;
     let args = scope::resolve_argv(config, &scope, artifact_id, args).map_err(|e| e.to_string())?;
-    let output_root =
-        workspace::prepare_directory(output_root, &config.root).map_err(|e| e.to_string())?;
-    let disposable = scratch::Scratch::create(&output_root).map_err(|e| e.to_string())?;
     let mut command = runtime::Command::prepare(
         program,
         args.into_iter().map(Into::into).collect(),
         &config.root,
-        disposable.path(),
+        output_root,
         *timeout_ms,
     )
     .map_err(|e| e.to_string())?;
     command.cwd = cwd;
-    Ok((command, disposable))
+    Ok(command)
 }
 
 fn validate_output(stdout: &[u8]) -> Result<crate::types::Fingerprint, String> {

@@ -49,7 +49,7 @@ const scannedAt = (revision: number) => Date.UTC(2026, 9, 21, 9, 0, revision);
 const current = (revision: number, checking = 0): CurrentView => ({
   branch: branchKey("main"),
   scannedAt: scannedAt(revision),
-  fingerprint: `graph:revision-${revision}`,
+  declarations: revision,
   revision,
   scan: { state: checking > 0 ? "scanning" : "scanned" },
   checking,
@@ -132,8 +132,13 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
         }
         case "redraw":
           return snapshot();
+        case "current_open":
+          shown = { ...current(++scans), scannedAt: null };
+          return shown;
         case "current_scan":
           shown = steps.view(++scans);
+          return shown;
+        case "current_run":
           return shown;
         case "current_view":
           return shown;
@@ -165,12 +170,13 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
   );
   const navigations = () => calls.filter((call) => call.command === "browse").map((call) => (call.args as { navigate: Navigate }).navigate);
   const scanned = () => calls.filter((call) => call.command === "current_scan").length;
+  const opened = () => calls.filter((call) => call.command === "current_open").length;
   /** The running scan publishes `view`. */
   const publish = async (view: CurrentView) => {
     shown = view;
     await emit("current-changed", { branch: view.branch });
   };
-  return { calls, navigations, scanned, publish };
+  return { calls, navigations, opened, scanned, publish };
 }
 
 /** A mode's workspace, shown or hidden. */
@@ -193,9 +199,9 @@ function workspace(mode: string): HTMLElement {
 
 const monitor = (request: string | null = null): LaunchView => ({ mode: "monitor", state: "/state", reviewer: "alice", request, graphBranch: null });
 
-it("opens on the Current of the branch it was started for, and scans it again on Refresh, Ctrl+R and F5", async () => {
+it("opens and refreshes declarations without scanning until Check all is clicked", async () => {
   const main = branch("main", []);
-  const { calls, scanned, navigations } = backend({ ...monitor(), mode: "graph" }, () => browseView(1, { branches: [main], launch: main.key }));
+  const { calls, opened, scanned, navigations } = backend({ ...monitor(), mode: "graph" }, () => browseView(1, { branches: [main], launch: main.key }));
   render(App);
   /** The header row shows the time of the scan with this revision, read aloud as when it was
    * scanned, without a sentence. */
@@ -205,7 +211,7 @@ it("opens on the Current of the branch it was started for, and scans it again on
     expect(time.getAttribute("aria-label")).toBe(`Scanned at ${clock(scannedAt(revision))}`);
     expect(time.getAttribute("datetime")).toBe(new Date(scannedAt(revision)).toISOString());
   };
-  await header(1);
+  await screen.findByText("Workspace not checked");
   expect(workspace("Chat").hidden).toBe(false);
   // The Pane's selected row names the session; the stage header does not (J-STAGE).
   expect(screen.getByLabelText("Chats").querySelector('[aria-current="true"] .title')?.textContent).toBe("Work on main");
@@ -216,33 +222,32 @@ it("opens on the Current of the branch it was started for, and scans it again on
   // No structure text: the graph is the Current's whole.
   expect(screen.queryByText(/Structure and evaluation criteria/)).toBeNull();
   await fireEvent.click(screen.getByRole("button", { name: /^Refresh/ }));
-  await waitFor(() => expect(scanned()).toBe(2));
-  await header(2);
+  await waitFor(() => expect(opened()).toBe(2));
   await fireEvent.keyDown(window, { key: "r", ctrlKey: true });
-  await waitFor(() => expect(scanned()).toBe(3));
-  await header(3);
+  await waitFor(() => expect(opened()).toBe(3));
   await fireEvent.keyDown(window, { key: "F5" });
-  await waitFor(() => expect(scanned()).toBe(4));
-  await header(4);
-  // Only a person's refresh asks for the files as they are now, even past a scan still running.
-  expect(calls.filter((call) => call.command === "current_scan").map((call) => (call.args as { refresh: boolean }).refresh))
+  await waitFor(() => expect(opened()).toBe(4));
+  expect(calls.filter((call) => call.command === "current_open").map((call) => (call.args as { refresh: boolean }).refresh))
     .toEqual([false, true, true, true]);
-  // Each manual refresh also read the state again with every cache dropped.
   expect(navigations().filter((step) => step.resync)).toHaveLength(2);
+  expect(scanned()).toBe(0);
+  await fireEvent.click(await screen.findByRole("button", { name: "Check all" }));
+  await header(5);
+  expect(calls.find((call) => call.command === "current_scan")?.args).toEqual({ branch: main.key, node: null });
 });
 
-it("draws a Current's graph at once, counting the Artifacts still being checked until its scan ends", async () => {
+it("reports progress on an explicit check without replacing the graph", async () => {
   const main = branch("main", []);
   const { publish } = backend({ ...monitor(), mode: "graph" }, () => browseView(1, { branches: [main], launch: main.key }), {
     view: (scan) => current(scan, 2),
   });
   render(App);
-  // A count that falls, read aloud as how many Artifacts are left: no sentence, no ratio.
-  await waitFor(() => expect(screen.getByLabelText("Checking, 2 Artifacts left").textContent?.trim()).toBe("2 left"));
+  await fireEvent.click(await screen.findByRole("button", { name: "Check all" }));
+  await waitFor(() => expect(screen.getByLabelText("Checking, 2 fingerprints left").textContent?.trim()).toBe("2 left"));
   await waitFor(() => expect(screen.getByLabelText("graph: would run (1 eval)")).toBeTruthy());
   expect(screen.getByRole("button", { name: /^Refresh/ }).hasAttribute("disabled")).toBe(false);
   await publish(current(2, 1));
-  await waitFor(() => expect(screen.getByLabelText("Checking, 1 Artifacts left").textContent?.trim()).toBe("1 left"));
+  await waitFor(() => expect(screen.getByLabelText("Checking, 1 fingerprints left").textContent?.trim()).toBe("1 left"));
   await publish({ ...current(3), scan: { state: "failed", reason: "Fingerprint script for Artifact app failed." } });
   await waitFor(() => expect(screen.getByText("Fingerprint script for Artifact app failed.")).toBeTruthy());
   // The graph stays.
@@ -464,16 +469,16 @@ it("asks for older Runs from Older runs, and from ↓ past a timeline's oldest e
   expect(shownRun()).toBe("run-1");
 });
 
-it("opens the latest session in Graph from a Run header, and rescans when that branch's Run ends", async () => {
+it("applies a finished Run only to the visible graph without starting a check", async () => {
   let listed = true;
   let revision = 0;
   const main = branch("main", [runChip("run-1", "RUNNING", true)]);
-  const { calls, scanned, navigations } = backend(monitor(), () => browseView(++revision, { branches: listed ? [main] : [] }));
+  const { calls, opened, scanned, navigations } = backend(monitor(), () => browseView(++revision, { branches: listed ? [main] : [] }));
   render(App);
   await fireEvent.click(await screen.findByRole("button", { name: /^app \/ main/ }));
   const header = screen.getByLabelText("Main area").querySelector("header")!;
   await fireEvent.click(await within(header).findByRole("button", { name: "Open in Chat" }));
-  await waitFor(() => expect(scanned()).toBe(1));
+  await waitFor(() => expect(opened()).toBe(1));
   expect(calls.filter(({ command }) => command === "chat_latest_for_branch" || command === "chat_set_view"))
     .toEqual([{ command: "chat_latest_for_branch", args: { branch: main.key } }, { command: "chat_set_view", args: { id: saved.id, view: "graph" } }]);
   expect(workspace("Chat").hidden).toBe(false);
@@ -483,9 +488,15 @@ it("opens the latest session in Graph from a Run header, and rescans when that b
   await emit("state-changed", { resync: false });
   await waitFor(() => expect(navigations().length).toBeGreaterThan(reads));
   await emit("run-finished", { run: "run-other", branch: branch("other", []).key });
-  expect(scanned()).toBe(1);
+  const updates = () => calls.filter(({ command }) => command === "current_run");
+  expect(updates()).toHaveLength(0);
   await emit("run-finished", { run: "run-1", branch: main.key });
-  await waitFor(() => expect(scanned()).toBe(2));
+  await waitFor(() => expect(updates()).toEqual([{ command: "current_run", args: { branch: main.key, run: "run-1" } }]));
+  await fireEvent.click(screen.getByRole("tab", { name: "Conversation" }));
+  await waitFor(() => expect(screen.getByRole("tab", { name: "Conversation" }).getAttribute("aria-selected")).toBe("true"));
+  await emit("run-finished", { run: "run-2", branch: main.key });
+  expect(updates()).toHaveLength(1);
+  expect(scanned()).toBe(0);
 });
 
 it.each(["reference", "graph launch"])("opens New chat on the target branch when %s finds no session", async (entry) => {

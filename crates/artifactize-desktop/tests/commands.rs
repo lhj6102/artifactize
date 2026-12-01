@@ -1932,18 +1932,22 @@ fn the_definitions_are_read_only_with_each_bindings_source() {
     .unwrap();
     let monitor = window(&fixture, Mode::Monitor);
     let branch = branch(&monitor);
-    let read = invoke(&monitor, "definitions", json!({"branch": branch})).unwrap();
+    invoke(
+        &monitor,
+        "current_open",
+        json!({"branch": branch, "refresh": false}),
+    )
+    .unwrap();
     let node = |name: &str| {
-        read["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|node| node["name"] == name)
-            .unwrap_or_else(|| panic!("{name} in {read}"))
-            .clone()
+        invoke(
+            &monitor,
+            "definition",
+            json!({"branch": branch, "artifact": name}),
+        )
+        .unwrap()
     };
     let ship = node("ship");
-    assert_eq!(ship["definition"], ".artifactize/ship.artf", "{read}");
+    assert_eq!(ship["definition"], ".artifactize/ship.artf", "{ship}");
     assert_eq!(ship["target"], "ship/");
     assert_eq!(ship["macroName"], Value::Null);
     let tip = node("tip");
@@ -2141,6 +2145,7 @@ fn the_run_graph_lights_artifacts_and_edges_and_follows_a_submission() {
             "kind": "lights",
             "nodes": ["green", "green"],
             "tallies": [{"passed": 1, "of": 1}, {"passed": 1, "of": 1}],
+            "notes": null,
             "edges": ["green"],
         }),
         "the downstream runtime Eval completes"
@@ -2224,7 +2229,7 @@ fn scan_current(window: &WebviewWindow<MockRuntime>, branch: &Value) -> (Value, 
     let first = invoke(
         window,
         "current_scan",
-        json!({"branch": branch, "refresh": false}),
+        json!({"branch": branch, "node": null}),
     )
     .unwrap();
     let deadline = std::time::Instant::now() + JOB_TIMEOUT;
@@ -2496,20 +2501,43 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     assert_eq!(view["branches"][0]["key"], branch);
     assert_eq!(view["branches"][0]["chips"], json!([]));
 
-    let structure = artifactize_core::graph_structure::read(&fixture.repo).unwrap();
-    // The first step is the graph, its evals still being checked, the rest come as they are
-    // known.
-    let (first, scanned) = scan_current(&viewer, &branch);
-    assert_eq!(first["fingerprint"], structure.fingerprint().as_str());
+    let first = invoke(
+        &viewer,
+        "current_open",
+        json!({"branch": branch, "refresh": false}),
+    )
+    .unwrap();
     assert_eq!(first["artifacts"], 3);
-    assert!(scanned["revision"].as_u64() >= first["revision"].as_u64());
-    assert_eq!(scanned["checking"], 0);
+    assert_eq!(first["scannedAt"], Value::Null);
+    let source = json!({"kind": "current", "branch": branch});
+    let declared = invoke(&viewer, "graph", json!({"source": source, "known": null})).unwrap();
+    assert!(
+        declared["update"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["light"] == "unchecked")
+    );
+
+    let (_, scanned) = scan_current(&viewer, &branch);
+    assert!(scanned["revision"].as_u64() > first["revision"].as_u64());
+    assert_eq!(scanned["checking"], Value::Null);
     assert_eq!(scanned["scan"], json!({"state": "scanned"}));
     // Never verified: the Human eval would run; the Artifacts without evals are reused, app
     // since its part lib is. lib is drawn inside app, by no edge.
-    let source = json!({"kind": "current", "branch": branch});
+    let lights = invoke(
+        &viewer,
+        "graph",
+        json!({"source": source, "known": declared["shape"]}),
+    )
+    .unwrap();
+    assert_eq!(lights["shape"], declared["shape"]);
+    assert_eq!(lights["update"]["kind"], "lights");
+    assert_eq!(
+        lights["update"]["nodes"],
+        json!(["reused", "run", "reused"])
+    );
     let graph = invoke(&viewer, "graph", json!({"source": source, "known": null})).unwrap();
-    // A Current comes whole on every read, its shape named.
     assert_eq!(graph["update"]["kind"], "shape");
     assert!(graph["shape"].as_u64().is_some(), "{graph}");
     let graph = &graph["update"];
@@ -2574,23 +2602,23 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
             .unwrap_or_default();
     assert!(recorded.is_empty(), "{} Runs were recorded", recorded.len());
 
-    // Scanning again reads the changed declaration.
+    // Refresh reads changed declarations without computing new status.
+    fs::create_dir(fixture.repo.join("notes")).unwrap();
     support::declaration::write(
         &fixture.repo,
-        fixture.repo.join("index.artf"),
-        "name = 'app'\nbasis = true\n",
+        fixture.repo.join("notes/index.artf"),
+        "name = 'notes'\nbasis = true\n",
     )
     .unwrap();
-    let (again, _) = scan_current(&viewer, &branch);
-    assert_ne!(again["fingerprint"], scanned["fingerprint"]);
-    assert!(again["revision"].as_u64() > scanned["revision"].as_u64());
-    assert_eq!(
-        again["fingerprint"],
-        artifactize_core::graph_structure::read(&fixture.repo)
-            .unwrap()
-            .fingerprint()
-            .as_str()
-    );
+    let again = invoke(
+        &viewer,
+        "current_open",
+        json!({"branch": branch, "refresh": true}),
+    )
+    .unwrap();
+    assert_eq!(again["scannedAt"], Value::Null);
+    assert_eq!(again["artifacts"], 4);
+    assert!(again["declarations"].as_u64() > scanned["declarations"].as_u64());
     // A branch the Pane does not list has no Current.
     let elsewhere = json!({"kind": "folder", "path": "/nowhere"});
     let missing = invoke(

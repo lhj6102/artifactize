@@ -6,6 +6,8 @@ use std::{
     fs::File,
     io::Read,
     path::PathBuf,
+    sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use ignore::{
@@ -111,18 +113,123 @@ fn matcher(patterns: &[String]) -> Result<Gitignore, String> {
     builder.build().map_err(|error| error.to_string())
 }
 
+/// One preparation's file digests, shared by its bounded fingerprint workers. Keys include
+/// the path (its spelling determines .artf normalization) and the opened file's version.
+type BlobSlot = Arc<Mutex<Option<Blob>>>;
+
+#[derive(Default)]
+pub(super) struct Memo {
+    blobs: Mutex<BTreeMap<Stamp, BlobSlot>>,
+    ignores: Mutex<BTreeMap<PathBuf, Option<Arc<Gitignore>>>>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    path: PathBuf,
+    object: platform::FileIdentity,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(path: PathBuf, file: &File, metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self {
+            path,
+            object: platform::file_identity(file)?,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Blob {
+    bytes: u64,
+    digest: crate::types::Sha256Bytes,
+}
+
+impl Memo {
+    fn hash(
+        &self,
+        physical: PathBuf,
+        file: File,
+        path: &LogicalTarget,
+        left: u64,
+    ) -> Result<Blob, String> {
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{path}: Content input must be a regular file."));
+        }
+        if metadata.len() > left {
+            return Err(too_many_bytes());
+        }
+        #[cfg(test)]
+        let measured_path = physical.clone();
+        let load = || {
+            read_blob(
+                &file,
+                path,
+                left,
+                #[cfg(test)]
+                &measured_path,
+            )
+        };
+        let Ok(stamp) = Stamp::read(physical, &file, &metadata) else {
+            return load();
+        };
+        let cell = self
+            .blobs
+            .lock()
+            .expect("file digest memo")
+            .entry(stamp)
+            .or_default()
+            .clone();
+        let mut blob = cell.lock().expect("file digest slot");
+        if let Some(saved) = blob.as_ref() {
+            return Ok(saved.clone());
+        }
+        let read = load()?;
+        let after = file
+            .metadata()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if metadata.len() != after.len()
+            || metadata.modified().ok() != after.modified().ok()
+            || read.bytes != metadata.len()
+        {
+            return Err(format!("{path}: File changed while being fingerprinted."));
+        }
+        *blob = Some(read.clone());
+        Ok(read)
+    }
+
+    fn ignore(&self, path: PathBuf, directory: &File) -> Result<Option<Arc<Gitignore>>, String> {
+        if let Some(found) = self.ignores.lock().expect("ignore memo").get(&path) {
+            return Ok(found.clone());
+        }
+        let found = read_gitignore(directory)?.map(Arc::new);
+        self.ignores
+            .lock()
+            .expect("ignore memo")
+            .insert(path, found.clone());
+        Ok(found)
+    }
+}
+
 /// Hash an Artifact's own inputs off the async runtime.
 pub(super) async fn files(
     config: &RepoConfig,
     id: &crate::types::ArtifactName,
     inputs: &[crate::config::LogicalPath],
     ignore: &IgnorePatterns,
+    memo: Arc<Memo>,
     cancellation: &CancellationToken,
 ) -> Result<Files, String> {
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
     }
-    let walk = Walk::new(config, id, inputs, ignore)?;
+    let walk = Walk::new(config, id, inputs, ignore, memo)?;
     let token = cancellation.clone();
     crate::task::joined(tokio::task::spawn_blocking(move || walk.digest(&token)).await)
         .map_err(|error| error.to_string())?
@@ -138,6 +245,7 @@ struct Walk {
     /// Part-owned paths under this owner, skipped for both walks and explicit inputs.
     excluded: BTreeSet<PathBuf>,
     ignore: Gitignore,
+    memo: Arc<Memo>,
 }
 
 #[derive(Default)]
@@ -153,10 +261,10 @@ impl Walk {
         id: &crate::types::ArtifactName,
         inputs: &[crate::config::LogicalPath],
         ignore: &IgnorePatterns,
+        memo: Arc<Memo>,
     ) -> Result<Self, String> {
         let artifact = &config.artifacts[id];
-        let owner =
-            scope::scoped_path(&config.root, artifact.folder()).map_err(|e| e.to_string())?;
+        let owner = config.root.join(artifact.folder());
         // Preserve the UTF-8 input contract before rendering portable separators.
         artifact
             .folder()
@@ -220,6 +328,7 @@ impl Walk {
             file: artifact.file_name().is_some(),
             excluded,
             ignore: ignore.matcher.clone(),
+            memo,
         })
     }
 
@@ -234,18 +343,20 @@ impl Walk {
             } else {
                 input.as_str()
             };
+            let full = join(&self.prefix, input)?;
             let file =
-                scope::open_scoped(&self.owner, input).map_err(|e| format!("{label}: {e}"))?;
-            if self.file && !file.metadata().map_err(|e| e.to_string())?.is_file() {
+                scope::open_scoped(&self.root, &full).map_err(|e| format!("{label}: {e}"))?;
+            let kind = file.metadata().map_err(|error| error.to_string())?;
+            if self.file && !kind.is_file() {
                 return Err(format!(
                     "{label}: File Artifact target must remain a regular file."
                 ));
             }
-            if file.metadata().map_err(|e| e.to_string())?.is_dir() {
+            if kind.is_dir() {
                 let mut gitignores = self.ancestors(input)?;
                 self.directory(&file, input, &mut gitignores, &mut state, cancellation)?;
             } else {
-                hash_file(file, input, &mut state)?;
+                self.hash_file(file, input, &mut state)?;
             }
         }
         Ok(Files {
@@ -254,17 +365,27 @@ impl Walk {
         })
     }
 
+    fn hash_file(&self, file: File, path: &LogicalTarget, state: &mut State) -> Result<(), String> {
+        let remaining = MAX_BYTES.saturating_sub(state.bytes);
+        let blob = self
+            .memo
+            .hash(self.owner.join(path.as_str()), file, path, remaining)?;
+        state.bytes += blob.bytes;
+        state.files.insert(path.clone(), blob.digest);
+        Ok(())
+    }
+
     fn excluded(&self, path: &LogicalTarget) -> bool {
-        self.excluded
-            .iter()
-            .any(|part| std::path::Path::new(path.as_str()).starts_with(part))
+        std::path::Path::new(path.as_str())
+            .ancestors()
+            .any(|part| self.excluded.contains(part))
     }
 
     fn directory(
         &self,
         directory: &File,
         path: &LogicalTarget,
-        gitignores: &mut Vec<(LogicalTarget, Gitignore)>,
+        gitignores: &mut Vec<(LogicalTarget, Arc<Gitignore>)>,
         state: &mut State,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
@@ -282,11 +403,14 @@ impl Walk {
             })
             .collect::<Result<Vec<_>, String>>()?;
         entries.sort();
-        let gitignore =
-            read_gitignore(directory).map_err(|e| format!("{}: {e}", gitignore_name(path)))?;
+        let here = join(&self.prefix, path)?;
+        let gitignore = self
+            .memo
+            .ignore(self.root.join(here.as_str()), directory)
+            .map_err(|e| format!("{}: {e}", gitignore_name(path)))?;
         let pushed = gitignore.is_some();
         if let Some(gitignore) = gitignore {
-            gitignores.push((join(&self.prefix, path)?, gitignore));
+            gitignores.push((here, gitignore));
         }
         for (name, is_dir) in entries {
             if cancellation.is_cancelled() {
@@ -307,7 +431,7 @@ impl Walk {
             if entry.metadata().map_err(|e| e.to_string())?.is_dir() {
                 self.directory(&entry, &child, gitignores, state, cancellation)?;
             } else {
-                hash_file(entry, &child, state)?;
+                self.hash_file(entry, &child, state)?;
             }
         }
         if pushed {
@@ -317,20 +441,31 @@ impl Walk {
     }
 
     /// `.gitignore` files from the repository root down to a walked input's parent folder.
-    fn ancestors(&self, input: &LogicalTarget) -> Result<Vec<(LogicalTarget, Gitignore)>, String> {
+    fn ancestors(
+        &self,
+        input: &LogicalTarget,
+    ) -> Result<Vec<(LogicalTarget, Arc<Gitignore>)>, String> {
         let full = join(&self.prefix, input)?;
-        let parts: Vec<_> = full.split('/').filter(|part| !part.is_empty()).collect();
+        let mut parts = full.split('/').filter(|part| !part.is_empty()).peekable();
         let mut gitignores = Vec::new();
-        for depth in 0..parts.len() {
-            let base: LogicalTarget = parts[..depth]
-                .join("/")
-                .parse()
-                .expect("ancestors of a validated logical path");
-            let label = |e: String| format!("{}: {e}", gitignore_name(&base));
-            let directory =
-                scope::open_scoped(&self.root, &base).map_err(|e| label(e.to_string()))?;
-            if let Some(gitignore) = read_gitignore(&directory).map_err(label)? {
-                gitignores.push((base, gitignore));
+        if parts.peek().is_none() {
+            return Ok(gitignores);
+        }
+        let mut base = LogicalTarget::Root;
+        let mut directory =
+            scope::open_scoped(&self.root, &base).map_err(|error| error.to_string())?;
+        while let Some(part) = parts.next() {
+            if let Some(gitignore) = self
+                .memo
+                .ignore(self.root.join(base.as_str()), &directory)
+                .map_err(|error| format!("{}: {error}", gitignore_name(&base)))?
+            {
+                gitignores.push((base.clone(), gitignore));
+            }
+            if parts.peek().is_some() {
+                base = join(&base, part)?;
+                directory = scope::open_child(&directory, OsStr::new(part))
+                    .map_err(|error| format!("{base}: {error}"))?;
             }
         }
         Ok(gitignores)
@@ -342,7 +477,7 @@ impl Walk {
         &self,
         path: &LogicalTarget,
         is_dir: bool,
-        gitignores: &[(LogicalTarget, Gitignore)],
+        gitignores: &[(LogicalTarget, Arc<Gitignore>)],
     ) -> Result<bool, String> {
         if self.ignore.matched(path, is_dir).is_ignore() {
             return Ok(true);
@@ -407,51 +542,50 @@ fn aggregate(
         .expect("SHA-256 input digest")
 }
 
-fn hash_file(mut file: File, path: &LogicalTarget, state: &mut State) -> Result<(), String> {
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("{path}: Content input must be a regular file."));
-    }
+fn too_many_bytes() -> String {
+    "Content inputs exceed 1 GiB; narrow fingerprint.files or add fingerprint.ignore.".into()
+}
+
+fn read_blob(
+    mut file: &File,
+    path: &LogicalTarget,
+    limit: u64,
+    #[cfg(test)] physical: &std::path::Path,
+) -> Result<Blob, String> {
+    #[cfg(test)]
+    crate::performance::content_read(physical);
     let mut digest = Sha256::new();
+    let mut bytes = 0;
     if path.ends_with(".artf") {
-        let remaining = MAX_BYTES.saturating_sub(state.bytes);
-        let mut bytes = Vec::new();
-        file.take(remaining + 1)
-            .read_to_end(&mut bytes)
+        let mut source = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut source)
             .map_err(|error| format!("{path}: {error}"))?;
-        state.bytes += bytes.len() as u64;
-        if state.bytes > MAX_BYTES {
-            return Err(
-                "Content inputs exceed 1 GiB; narrow fingerprint.files or add fingerprint.ignore."
-                    .into(),
-            );
+        bytes = source.len() as u64;
+        if bytes > limit {
+            return Err(too_many_bytes());
         }
-        digest.update(artifactize_tools::artf::fingerprinted(&bytes));
-        state.files.insert(
-            path.clone(),
-            crate::types::Sha256Bytes::from_digest(digest.finalize().into()),
-        );
-        return Ok(());
+        digest.update(artifactize_tools::artf::fingerprinted(&source));
+    } else {
+        let mut buffer = vec![0; HASH_BUFFER_BYTES];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("{path}: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            bytes += read as u64;
+            if bytes > limit {
+                return Err(too_many_bytes());
+            }
+            digest.update(&buffer[..read]);
+        }
     }
-    let mut buffer = vec![0; HASH_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| format!("{path}: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        state.bytes += read as u64;
-        if state.bytes > MAX_BYTES {
-            return Err(
-                "Content inputs exceed 1 GiB; narrow fingerprint.files or add fingerprint.ignore."
-                    .into(),
-            );
-        }
-        digest.update(&buffer[..read]);
-    }
-    state.files.insert(
-        path.clone(),
-        crate::types::Sha256Bytes::from_digest(digest.finalize().into()),
-    );
-    Ok(())
+    Ok(Blob {
+        bytes,
+        digest: crate::types::Sha256Bytes::from_digest(digest.finalize().into()),
+    })
 }
 
 /// The `.gitignore` of a folder, for messages: its logical path, or when that would be too

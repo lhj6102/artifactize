@@ -186,6 +186,15 @@ pub(crate) fn read(
     files: Vec<SourceFile>,
     environment: Environment<'_>,
 ) -> Result<Program, (Arc<Sources>, LangError)> {
+    read_selected(files, environment, None)
+}
+
+/// Use the same language rules but expand only the named Artifacts in the known files.
+pub(crate) fn read_selected(
+    files: Vec<SourceFile>,
+    environment: Environment<'_>,
+    names: Option<&std::collections::BTreeSet<super::ArtifactName>>,
+) -> Result<Program, (Arc<Sources>, LangError)> {
     let sources = Arc::new(Sources::new(files));
     let mut parsed = Vec::new();
     let mut profiles = Vec::new();
@@ -198,7 +207,7 @@ pub(crate) fn read(
             parsed.push((id, parse::parse(id, &file.text).map_err(failed)?));
         }
     }
-    let expanded = expand::expand(&sources, &parsed, &profiles, environment)
+    let expanded = expand::expand(&sources, &parsed, &profiles, environment, names)
         .map_err(|error| (sources.clone(), error))?;
     Ok(Program {
         sources,

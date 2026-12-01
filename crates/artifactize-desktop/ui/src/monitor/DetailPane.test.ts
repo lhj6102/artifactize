@@ -7,6 +7,7 @@ import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/sv
 import { afterEach, beforeEach, beforeAll, expect, it, vi } from "vitest";
 import type { DetailView, Source, TreeNode } from "../ipc/client";
 import DetailPane from "./DetailPane.svelte";
+import { Definitions } from "./definitions.svelte";
 import { Jobs } from "../ipc/jobs.svelte";
 import { Review } from "../review/review.svelte";
 import { humanView } from "../review/fixtures";
@@ -41,6 +42,26 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
   clearMocks();
+});
+
+it("shares a pending Source only for the same Artifact and declaration generation", async () => {
+  const file = { file: ".artifactize/app.artf", line: 1, authored: "artf app = …", expanded: null };
+  let answer!: (value: typeof file) => void;
+  const read = new Promise<typeof file>((resolve) => { answer = resolve; });
+  const calls = vi.fn(() => read);
+  mockIPC((command) => command === "definition_source" ? calls() : null);
+  const defs = new Definitions();
+  const place = branch("main", []).key;
+  const first = defs.key(place, "app", 1);
+  const next = defs.key(place, "app", 2);
+  const one = defs.source(place, "app", first);
+  expect(defs.source(place, "app", first)).toBe(one);
+  const two = defs.source(place, "app", next);
+  expect(two).not.toBe(one);
+  answer(file);
+  await Promise.all([one, two]);
+  expect(calls).toHaveBeenCalledTimes(2);
+  expect(defs.sources.get(next)).toEqual(file);
 });
 
 const row = (id: string, kind: TreeNode["kind"], name: string, glyph: string, tone: TreeNode["tone"], children: TreeNode[] = []): TreeNode => ({

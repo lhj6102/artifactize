@@ -429,12 +429,18 @@ struct Fixture {
     state: PathBuf,
 }
 
+const REVIEW_MACRO: &str = r#"
+artf! reviewed(file) : local = {
+    path = "@{param file}"
+    eval approved : human = { title = "Approve the guide" instruction = "Review @{artf self}." }
+}
+"#;
+
 impl Fixture {
-    fn new(fingerprint: bool) -> Self {
+    fn empty() -> Self {
         let root = owned_run::Root::from(support::os::tempdir());
         let repo = root.path().join("repo");
         fs::create_dir(&repo).unwrap();
-        write_human(&(repo), &repo, fingerprint);
         let state = root.path().join("state");
         root.track(&state, &repo);
         Self {
@@ -442,6 +448,46 @@ impl Fixture {
             state,
             _root: root,
         }
+    }
+
+    fn new(fingerprint: bool) -> Self {
+        let fixture = Self::empty();
+        write_human(&fixture.repo, &fixture.repo, fingerprint);
+        fixture
+    }
+
+    fn macro_review() -> Self {
+        let fixture = Self::empty();
+        fs::write(fixture.repo.join("guide.md"), "The guide.\n").unwrap();
+        fs::write(fixture.repo.join("other.md"), "Unrelated.\n").unwrap();
+        let definitions = fixture.repo.join(".artifactize");
+        fs::create_dir(&definitions).unwrap();
+        for (name, text) in [
+            ("guide.artf", "artf guide = reviewed!(file = \"guide.md\")"),
+            ("review.artf", REVIEW_MACRO),
+            ("tools.artf", "tool local = markdown"),
+            (
+                "reader.artfprofiles",
+                "profile reader : agent = { backend = \"codex\" model = \"fixture\" }",
+            ),
+            (
+                "other.artf",
+                "artf other = { path = \"other.md\" basis = true }",
+            ),
+        ] {
+            fs::write(definitions.join(name), text).unwrap();
+        }
+        fixture
+    }
+
+    async fn record_macro_review(&self) -> RunView {
+        self.verify_selection(
+            &Selection::Eval {
+                eval_id: "guide/approved".parse().unwrap(),
+            },
+            returning(),
+        )
+        .await
     }
 
     /// A repository whose Human eval's scope is its Artifact `review` and the `spec` its
@@ -475,13 +521,17 @@ impl Fixture {
     }
 
     async fn verify(&self, options: VerifyOptions) -> RunView {
+        self.verify_selection(&Selection::All, options).await
+    }
+
+    async fn verify_selection(&self, selection: &Selection, options: VerifyOptions) -> RunView {
         // A hang guard, not a timing assertion: a loaded machine runs the whole file at once.
         tokio::time::timeout(
             support::os::patience(Duration::from_secs(60)),
             support::runs::record(
                 &self.repo,
                 Some(&self.state),
-                &Selection::All,
+                selection,
                 &options,
                 CancellationToken::new(),
             ),
@@ -992,6 +1042,57 @@ enum Change {
     Title,
     /// The eval is no longer declared.
     Removed,
+}
+
+#[tokio::test]
+async fn a_fresh_scoped_human_review_opens_without_changing_its_saved_identity() {
+    let fixture = Fixture::macro_review();
+    let run = fixture.record_macro_review().await;
+    let id = &run.requests[0].id;
+    let saved = store::read_request(&fixture.state, id).await.unwrap();
+    assert_eq!(saved.request.status().as_str(), "DEFERRED");
+    let wire = serde_json::to_value(&saved.request).unwrap();
+    let definition = wire["humanDefinition"].as_object().unwrap();
+    assert!(
+        !definition.contains_key("declaration_scope"),
+        "{definition:?}"
+    );
+
+    // A workspace read now fails. The first open has to find the macro and its symbols
+    // through the scope recorded when this Run admitted the Human request.
+    fs::write(fixture.repo.join(".artifactize/other.artf"), "?").unwrap();
+    let receipts = fixture.receipts().await;
+    human::tool_commands(&receipts, id).await.unwrap();
+    let reviewer = "alice".parse().unwrap();
+    let claim = human::claim(&receipts, id, &reviewer).await.unwrap();
+    assert_eq!(&claim.request_id, id);
+    assert_eq!(
+        outcome(&fixture.state, id.as_str()).await,
+        ("DEFERRED".into(), None)
+    );
+}
+
+#[tokio::test]
+async fn changing_the_human_eval_in_its_macro_retires_the_scoped_request() {
+    let fixture = Fixture::macro_review();
+    let run = fixture.record_macro_review().await;
+    let id = &run.requests[0].id;
+    let receipts = fixture.receipts().await;
+    human::tool_commands(&receipts, id).await.unwrap();
+    human::claim(&receipts, id, &"alice".parse().unwrap())
+        .await
+        .unwrap();
+    fs::write(
+        fixture.repo.join(".artifactize/review.artf"),
+        REVIEW_MACRO.replace("Approve the guide", "Approve the updated guide"),
+    )
+    .unwrap();
+    let error = human::tool_commands(&receipts, id).await.unwrap_err();
+    assert!(error.contains("declarations changed"), "{error}");
+    let saved = store::read_request(&fixture.state, id).await.unwrap();
+    assert_eq!(saved.request.status().as_str(), "ERROR");
+    assert_eq!(saved.request.error_code(), Some(FailureCode::InputChanged));
+    assert!(saved.claim.is_none());
 }
 
 /// The Human action that meets the changed declarations.

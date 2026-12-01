@@ -5,7 +5,7 @@ import { clearMocks, mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-app
 import { emit, listen } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ViewerContext, ViewerEntry } from "../ipc/client";
+import type { DeclaredGraph, ViewerContext, ViewerEntry } from "../ipc/client";
 import ViewerWindow from "./ViewerWindow.svelte";
 
 beforeAll(() => {
@@ -49,7 +49,7 @@ const context = (overrides: Partial<ViewerContext> = {}): ViewerContext => ({
 type Call = { cmd: string; args: Record<string, unknown> };
 
 /** A viewer session of `entry` over `files` (path → text; a path ending in `/` a folder). */
-function backend(entry: ViewerEntry, files: Record<string, string | (() => Promise<string>)>, shown: ViewerContext | ((session: number) => ViewerContext) = context(), declarations = "{}") {
+function backend(entry: ViewerEntry, files: Record<string, string | (() => Promise<string>)>, shown: ViewerContext | ((session: number) => ViewerContext) = context(), declarations: DeclaredGraph = { nodes: [], edges: [] }) {
   const calls: Call[] = [];
   mockIPC((cmd, args) => {
     const given = args as Record<string, unknown>;
@@ -217,13 +217,15 @@ describe("Markdown", () => {
 });
 
 describe("Artifactize Viewer", () => {
-  const graph = JSON.stringify({
-    artifacts: { "front-design": { kind: "folder", toolsets: ["files", "html"] }, front: { kind: "folder", toolsets: [] } },
-    evals: {
-      "front-design/matches-layout": { target: "front-design", title: "The page matches the layout", criteria: { kind: "agent" }, instruction: "Compare the page with the layout.", reads: ["front"] },
-    },
-    relations: [{ source: "front", target: "front-design", kind: "instruction" }],
-  });
+  const graph: DeclaredGraph = {
+    nodes: [
+      { name: "front", tools: "", evals: [] },
+      { name: "front-design", tools: "files & html", evals: [
+        { id: "front-design/matches-layout", title: "The page matches the layout", kind: "agent", criteria: "Compare the page with the layout.", reads: ["front"] },
+      ] },
+    ],
+    edges: [{ source: "front", target: "front-design" }],
+  };
 
   it("draws the declared Artifacts, opens one's evals, and points at an eval by its ID", async () => {
     const calls = backend({ kind: "builtin", viewer: "artifactize" }, {}, context({ type: "artifactize", title: "Artifactize Viewer" }), graph);

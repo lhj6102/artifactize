@@ -47,8 +47,8 @@ pub use identities::{
 pub use lang::Symbol;
 pub use mutex::MutexTag;
 pub use profile::{Profile, ProfileKind, Reasoning};
-pub use site::{ScopeReadError, Site, read_sites};
-pub(crate) use site::{read_artifact_scope, read_eval_scope};
+pub use site::{DeclarationScope, ScopeReadError, Site, SiteIndex, read_sites};
+pub(crate) use site::{Evals, read_artifact_scope, read_eval_scope};
 pub use stored::{Field, StoredPayload, StoredProfile};
 pub use tools::{
     AgentTool, Builtin, BuiltinTool, CommandTool, HumanBuiltinTool, HumanCommandTool, HumanTool,

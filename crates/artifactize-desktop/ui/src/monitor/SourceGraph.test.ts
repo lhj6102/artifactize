@@ -69,7 +69,7 @@ function answer(run: string, shape: Shape, known: number | null): Graph {
     source,
     shape: key,
     update: known === key
-      ? { kind: "lights", nodes: shape.nodes.map((node) => node.light), tallies: shape.nodes.map((node) => node.tally), edges: shape.edges.map((edge) => edge.light) }
+      ? { kind: "lights", notes: null, nodes: shape.nodes.map((node) => node.light), tallies: shape.nodes.map((node) => node.tally), edges: shape.edges.map((edge) => edge.light) }
       : { kind: "shape", ...shape },
   };
 }

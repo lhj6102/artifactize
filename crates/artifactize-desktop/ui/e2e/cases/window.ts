@@ -232,7 +232,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "refresh",
-    title: "the palette's Refresh scans the shown Current again: a definition changed on disk shows only after it, on the same view",
+    title: "the palette's Refresh reloads the shown Current's declarations without checking content",
     journeys: ["J-REFRESH"],
     prepare: async (own) => {
       const fixture = newFixture(own);
@@ -245,8 +245,7 @@ export const scenarios: Scenario[] = [
       await app.graph.node("a:release");
       await app.graph.open("a:release", "Artifact release");
       await app.detail.openEval("release/signoff");
-      // Its first scan over, nothing reads the Current's worktree again here but a Refresh.
-      await app.graph.until(async () => /^Scanned at /.test(await app.graph.scan()), "the Current scanned");
+      await app.graph.node("a:release", (node) => !node.label.includes("not checked"), "the selected Artifact's check finished");
       assert.equal((await app.detail.summary()).instruction, "Read the release notes and approve them.");
       // What only a Refresh shows is a change in the Current's worktree. A change of the state
       // or of the branches reaches the open app without a reload too (J-LIVE, J-BRANCHES), so a

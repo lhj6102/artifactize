@@ -158,7 +158,8 @@ gh pr checks N --watch
 ```
 
 Every CI job must pass. Desktop E2E is informational on pull requests into
-`main` (it blocks only `release/*` pushes and pull requests into `release/*`):
+`main` (it blocks only on `release/*`: pushes, pull requests into it and
+manual runs dispatched on a `release/*` branch):
 report its result, but its failure is not yours to fix here. On a
 failure, read the log (`gh run view RUN --log-failed`), fix, verify again,
 push and watch again.

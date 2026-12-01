@@ -61,4 +61,8 @@ mod test_request;
 #[path = "../tests/support/session_files.rs"]
 mod test_session_files;
 
+#[cfg(test)]
+#[path = "tests/performance.rs"]
+mod performance;
+
 pub mod verify_tools;

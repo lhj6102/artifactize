@@ -98,6 +98,8 @@ pub(crate) struct LoweredArtifact {
     pub name_span: Span,
     /// The whole `artf` statement.
     pub binding: Span,
+    /// Project files whose macros, toolsets or profiles this expansion used.
+    pub imports: std::collections::BTreeSet<FileId>,
     pub macro_name: Option<String>,
     pub path: (String, Span),
     pub basis: Option<bool>,
@@ -131,9 +133,11 @@ pub(super) struct Expander<'a> {
     pub globals: Globals<'a>,
     pub sources: &'a Sources,
     pub nodes: Cell<usize>,
+    pub scoped: bool,
     frames: RefCell<Vec<(Span, String)>>,
     visiting: RefCell<Vec<(ItemKind, String)>>,
     current: RefCell<Option<String>>,
+    imports: RefCell<std::collections::BTreeSet<FileId>>,
     /// Every span that named an Artifact, for `config rename`.
     pub names: RefCell<std::collections::BTreeSet<(Span, String)>>,
     /// The profiles, each in the branch the environment selects.
@@ -164,15 +168,18 @@ pub(super) fn expand(
     parsed: &[(FileId, Vec<Item>)],
     profiles: &[(FileId, Vec<ProfileItem>)],
     environment: Environment<'_>,
+    names: Option<&std::collections::BTreeSet<crate::config::ArtifactName>>,
 ) -> Result<Expanded, LangError> {
     let globals = Globals::collect(sources, parsed, profiles)?;
     let mut expander = Expander {
         globals,
         sources,
         nodes: Cell::new(0),
+        scoped: names.is_some(),
         frames: RefCell::new(Vec::new()),
         visiting: RefCell::new(Vec::new()),
         current: RefCell::new(None),
+        imports: RefCell::default(),
         names: RefCell::default(),
         profiles: BTreeMap::new(),
     };
@@ -188,15 +195,22 @@ pub(super) fn expand(
             )
             .note(previous, "the other name"));
         }
+        if names.is_some_and(|names| !names.contains(*name)) {
+            continue;
+        }
         *expander.current.borrow_mut() = Some((*name).to_owned());
         expander.nodes.set(0);
-        artifacts.push(expander.artifact(*decl)?);
+        let mut artifact = expander.artifact(*decl)?;
+        artifact.imports = expander.imports.take();
+        artifacts.push(artifact);
     }
-    *expander.current.borrow_mut() = Some(UNBOUND_SELF.into());
-    for (name, decl) in &expander.globals.tool.concrete {
-        expander.nodes.set(0);
-        let toolsets = expander.named_tool(name, *decl)?;
-        expander.compose(&toolsets)?;
+    if names.is_none() {
+        *expander.current.borrow_mut() = Some(UNBOUND_SELF.into());
+        for (name, decl) in &expander.globals.tool.concrete {
+            expander.nodes.set(0);
+            let toolsets = expander.named_tool(name, *decl)?;
+            expander.compose(&toolsets)?;
+        }
     }
     let symbols = expander.symbols();
     for artifact in &artifacts {
@@ -309,6 +323,7 @@ impl<'a> Expander<'a> {
             name: item.name.text.clone(),
             name_span: item.name.span,
             binding: item.span,
+            imports: Default::default(),
             macro_name,
             path: (String::new(), item.name.span),
             basis: None,
@@ -354,12 +369,19 @@ impl<'a> Expander<'a> {
         Ok(artifact)
     }
 
+    fn import(&self, file: FileId) {
+        if matches!(self.origin(file), Origin::Project) {
+            self.imports.borrow_mut().insert(file);
+        }
+    }
+
     fn macro_decl(&self, kind: ItemKind, name: &Name) -> Result<Decl<'a>, LangError> {
         self.globals
             .kind(kind)
             .macros
             .get(name.text.as_str())
             .copied()
+            .inspect(|decl| self.import(decl.item.span.file))
             .ok_or_else(|| {
                 let mut error = self.error(
                     name.span,
@@ -680,7 +702,7 @@ impl<'a> Expander<'a> {
         let json = match expr {
             Expr::Ident(name) if name.text == "human" => json!({"kind": "human"}),
             Expr::Ident(name) => {
-                let (profile, _) = self.profiles.get(name.text.as_str()).ok_or_else(|| {
+                let (profile, span) = self.profiles.get(name.text.as_str()).ok_or_else(|| {
                     self.error(
                         name.span,
                         format!(
@@ -690,6 +712,7 @@ impl<'a> Expander<'a> {
                         ),
                     )
                 })?;
+                self.import(span.file);
                 return Ok((profile.clone(), Some(name.text.clone())));
             }
             Expr::Call { name, args, .. } if name.text == "runtime" => {
@@ -904,6 +927,7 @@ impl<'a> Expander<'a> {
     }
 
     fn named_tool(&self, name: &str, decl: Decl<'a>) -> Result<Vec<Toolset<'a>>, LangError> {
+        self.import(decl.file);
         let _visit = self.visit(ItemKind::Tool, name, decl.item.name.span)?;
         if decl.item.header.is_some() {
             return Err(self.error(decl.item.name.span, "A tool has no `: …` header."));

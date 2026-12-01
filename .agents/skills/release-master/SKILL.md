@@ -24,18 +24,21 @@ Codex).
   pull request into it) triggers:
   - **CI** (`.github/workflows/ci.yml`): Linux, Windows and macOS builds,
     native platform contracts, and **blocking** `Desktop E2E` on Linux,
-    Windows and macOS (`push` to `release/*` has no `paths-ignore`).
+    Windows and macOS. A `push` to `release/*` has no `paths-ignore`; a pull
+    request into `release/*` that changes only `website/**` or
+    `.github/workflows/website.yml` skips CI.
   - **Binaries** (`.github/workflows/binaries.yml`): channel policy checks,
     all five CLI targets, Windows MSIX, macOS universal dmg, Linux AppImage
-    and deb, and every platform's installer/app smoke tests (`github.ref_type != 'tag'`).
+    and deb, and every platform's installer/app smoke tests.
     Linux CLI and Linux desktop bundles gate the run; Windows and macOS builds
     are best effort (`continue-on-error: true`) before v1, so inspect each
     individual job's conclusion rather than only the overall workflow status.
 - Tagging `v<version>` directly on the verified `release/<version>` commit
   (never on a later `main` merge commit that may contain un-QA'd changes)
   publishes the release:
-  - **Release** (`.github/workflows/release.yml`): builds via `binaries.yml`
-    without re-running smoke tests (`github.ref_type == 'tag'`), publishes the
+  - **Release** (`.github/workflows/release.yml`): builds via `binaries.yml`,
+    whose tag builds smoke-test their installers again and keep only what
+    passed (desktop bundles are best effort on a tag), publishes the
     GitHub release gated by Linux, publishes crates to crates.io (stable tags
     only), attaches Windows, macOS, desktop bundles and unsigned Store MSIX
     (best effort), and updates Homebrew tap and Microsoft Store (stable tags

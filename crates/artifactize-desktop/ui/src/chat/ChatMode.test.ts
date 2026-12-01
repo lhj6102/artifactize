@@ -156,14 +156,14 @@ function backend() {
         case "chat_set_view":
           state.session = { ...state.session, view: (args as { view: ChatSessionView }).view };
           return state.session;
-        case "current_scan":
+        case "current_open":
           return {
             branch: session.branchKey,
-            scannedAt: 1,
-            fingerprint: "",
+            scannedAt: null,
+            declarations: 1,
             revision: 1,
             scan: { state: "scanned" },
-            checking: 0,
+            checking: null,
             artifacts: 0,
           };
         case "graph":
@@ -561,7 +561,8 @@ it("switches a session to its library-owned Graph with the same composer, and ke
   const floating = within(graph).getByRole("group", { name: "Chat" });
   expect(within(floating).getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).value).toBe("Trace the graph");
   expect(calls.find(({ cmd }) => cmd === "chat_set_view")?.args).toEqual({ id: session.id, view: "graph" });
-  expect(calls.find(({ cmd }) => cmd === "current_scan")?.args).toEqual({ branch: session.branchKey, refresh: false });
+  expect(calls.find(({ cmd }) => cmd === "current_open")?.args).toEqual({ branch: session.branchKey, refresh: false });
+  expect(calls.some(({ cmd }) => cmd === "current_scan")).toBe(false);
   app.mode = "verify";
   await waitFor(() => expect(app.mode).toBe("verify"));
   app.mode = "chat";

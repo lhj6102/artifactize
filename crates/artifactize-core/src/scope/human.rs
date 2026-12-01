@@ -38,13 +38,7 @@ pub(super) fn validate_references(config: &RepoConfig) -> Result<(), super::Conf
                                 super::reference_path(config, target, path)?;
                             }
                         }
-                        let scope = Scope {
-                            artifacts: config
-                                .artifacts
-                                .iter()
-                                .map(|(id, artifact)| (id.clone(), artifact))
-                                .collect(),
-                        };
+                        let scope = super::argv_scope(config, owner, &tool.args)?;
                         builtin_args(config, &scope, owner, tool)?;
                     }
                 }

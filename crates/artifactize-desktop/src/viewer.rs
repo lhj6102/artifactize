@@ -550,19 +550,72 @@ pub async fn viewer_read_text(
     crate::failure::joined(read.await)?.map_err(Failure::Read)
 }
 
-/// The exact scoped graph wire shape used by the library. Serialize at the IPC edge.
+#[derive(Serialize, Type)]
+pub struct DeclaredGraph {
+    nodes: Vec<DeclaredNode>,
+    edges: Vec<DeclaredEdge>,
+}
+
+#[derive(Serialize, Type)]
+struct DeclaredNode {
+    name: String,
+    tools: String,
+    evals: Vec<DeclaredEval>,
+}
+
+#[derive(Serialize, Type)]
+struct DeclaredEdge {
+    source: String,
+    target: String,
+}
+
+#[derive(Serialize, Type)]
+struct DeclaredEval {
+    id: String,
+    kind: crate::detail::Profile,
+    title: String,
+    criteria: Option<String>,
+    reads: Vec<String>,
+}
+
+/// The library's declaration-only Viewer graph, in the typed IPC view.
 #[tauri::command]
 #[specta::specta]
 pub async fn viewer_declarations(
     app: tauri::State<'_, App>,
     caller: crate::human::Caller,
     session: u32,
-) -> Result<String, Failure> {
+) -> Result<DeclaredGraph, Failure> {
     require_viewer(&caller, session)?;
     let viewer = app.viewers.get(session)?;
-    let read = tokio::task::spawn_blocking(move || viewer.declarations());
+    let read = tokio::task::spawn_blocking(move || viewer.declaration_view());
     let graph = crate::failure::joined(read.await)?.map_err(Failure::Read)?;
-    Ok(serde_json::to_string(&graph).expect("declared graph is JSON"))
+    Ok(DeclaredGraph {
+        nodes: graph
+            .nodes
+            .into_iter()
+            .map(|node| DeclaredNode {
+                name: node.name,
+                tools: node.tools,
+                evals: node
+                    .evals
+                    .into_iter()
+                    .map(|eval| DeclaredEval {
+                        id: eval.id,
+                        kind: eval.kind.into(),
+                        title: eval.title,
+                        criteria: eval.criteria,
+                        reads: eval.reads,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        edges: graph
+            .edges
+            .into_iter()
+            .map(|(source, target)| DeclaredEdge { source, target })
+            .collect(),
+    })
 }
 
 #[tauri::command]

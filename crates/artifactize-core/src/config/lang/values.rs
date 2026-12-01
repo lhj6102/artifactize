@@ -294,7 +294,11 @@ impl<'a> Expander<'a> {
                 let (item, _) = self.chase(item, env)?;
                 match item {
                     Expr::Ident(name) if !name.text.contains('.') => {
-                        if !self.globals.artf.concrete.contains_key(name.text.as_str()) {
+                        // A partial expansion may not include the targets of evals its caller
+                        // will discard. Validate names here, and resolve retained parts and evals
+                        // against the loaded declarations before returning a config.
+                        crate::config::artifact_name(&name.text, "An Artifact name").map_err(|message| self.error(name.span, message))?;
+                        if !self.scoped && !self.globals.artf.concrete.contains_key(name.text.as_str()) {
                             let mut error = self.error(name.span, format!("Unknown Artifact `{}`.", name.text));
                             if self.globals.artf.macros.contains_key(name.text.as_str()) {
                                 error = error.note(

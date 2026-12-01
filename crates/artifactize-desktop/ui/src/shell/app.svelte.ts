@@ -40,25 +40,8 @@ export class AppState {
   /** The live branches, the waiting reviews and the shown Run. */
   readonly browse = new Browse(this.ipc);
   /** The Current of the branch shown in Chat's Graph. */
-  readonly current: Current = new Current(this.ipc, (branch) => void this.prepareDefinitions(branch).load(branch));
-  /** The shown branch's definitions, read from its code. */
-  #definitions = $state.raw<Record<string, Definitions>>({});
-  prepareDefinitions(branch: BranchKey): Definitions {
-    const key = keyOf(branch);
-    const existing = this.#definitions[key];
-    if (existing) return existing;
-    const owner = new Definitions(this.ipc);
-    this.#definitions = { ...this.#definitions, [key]: owner };
-    return owner;
-  }
-  readonly #emptyDefinitions = new Definitions(this.ipc);
-  definitionsFor(branch: BranchKey): Definitions {
-    return this.#definitions[keyOf(branch)] ?? this.#emptyDefinitions;
-  }
-  get definitions(): Definitions {
-    const branch = this.chat.view?.session.branchKey;
-    return branch ? this.definitionsFor(branch) : this.#emptyDefinitions;
-  }
+  readonly current = new Current(this.ipc);
+  readonly definitions = new Definitions(this.ipc);
   /** The dragged Detail width, shared by the graph workspaces and Review. */
   detailWidth = $state<number | null>(loadWidth());
   /** The mode shown above the bottom bar; the others keep their place while hidden. */
@@ -255,10 +238,11 @@ export class AppState {
     return `${shown.run} · ${branch.name ? `${branch.project} / ${branch.name}` : branch.project} — ${app}`;
   });
 
-  /** A Run finished on the branch of the shown Chat session, independent of Verify's filter. */
-  runFinished(branch: BranchKey): void {
-    const session = this.mode === "chat" ? this.chat.view?.session : null;
-    if (session && session.unavailable === null && keyOf(session.branchKey) === keyOf(branch)) void this.current.scan(session.branchKey);
+  /** Only a visible graph consumes a finished Run's saved evidence. */
+  runFinished(branch: BranchKey, run: string): void {
+    if (this.liveGraph && !this.monitor.settings && keyOf(this.liveGraph.branchKey) === keyOf(branch)) {
+      void this.current.runFinished(branch, run);
+    }
   }
 
   /** New chat on the indicated branch or, without one, where Verify is left. */

@@ -12,16 +12,17 @@
 
   let { branch, name, onopen }: { branch: BranchKey; name: string; onopen: (node: string) => void } = $props();
   const app = getAppState();
-  const defs = $derived(app.definitionsFor(branch));
-  const node = $derived(defs.node(name));
+  const { definitions: defs, current } = app;
+  const key = $derived(defs.key(branch, name, current.view?.declarations ?? null));
+  const node = $derived(defs.nodes.get(key));
+  const read = () => { void defs.node(branch, name, key); };
 
   /** The Source is read once its section is unfolded. */
   const sourceOpen = $derived(app.sections.open("Source"));
-  const source = $derived(defs.sources.get(name));
-  // The store keeps what was read until the definitions are read again.
-  // EFFECT: reading the Source is IPC the section's unfolding asks for, which no derived value may do.
+  const source = $derived(defs.sources.get(key));
+  // EFFECT: reading Source is IPC the section's unfolding asks for, not a derived value.
   $effect(() => {
-    if (sourceOpen && node) void defs.source(branch, name);
+    if (sourceOpen && node && !("error" in node)) void defs.source(branch, name, key);
   });
 
   /** Authored is shown first; Expanded only for an Artifact a macro made. */
@@ -34,7 +35,8 @@
   const lines = $derived(shown ? shown.text.replace(/\n$/, "").split("\n") : []);
 </script>
 
-{#if node}
+<div {@attach read}>
+{#if node && !("error" in node)}
   <Section name="Definition">
     <dl class="facts">
       <dt>Bound</dt>
@@ -85,9 +87,10 @@
       <p class="quiet">Loading…</p>
     {/if}
   </Section>
-{:else if defs.error}
-  <p class="refusal">{defs.error}</p>
+{:else if node}
+  <p class="refusal">{node.error}</p>
 {/if}
+</div>
 
 <style>
   .facts {

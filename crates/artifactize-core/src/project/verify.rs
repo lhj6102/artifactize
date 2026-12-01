@@ -68,13 +68,19 @@ pub(crate) async fn reserve(
     let graph = Graph::new(&config).map_err(|e| e.to_string())?;
     let plan = selection.plan(&config, &graph, options.recursive)?;
     let selected_ids: BTreeSet<_> = plan.selected.iter().map(|eval| &eval.id).collect();
-    let definitions = store::definitions::Definitions::from_view(&crate::query::scoped_graph(
+    let mut definitions = store::definitions::Definitions::from_view(&crate::query::scoped_graph(
         &config,
         selection,
         &graph,
         plan.required.iter().copied(),
     ))
     .map_err(|error| error.to_string())?;
+    if plan.required.len() < config.artifacts.len() {
+        definitions.remember_scope(crate::config::DeclarationScope::of(
+            &config,
+            plan.required.iter().copied(),
+        ));
+    }
     let state = store::state_dir(state_dir)?;
     let _limits = crate::limits::Limits::read(&state)?;
     let receipts = Receipts::open(&state, &config.root).await?;
@@ -636,26 +642,44 @@ pub(crate) fn gate_reason(eval: &crate::graph::EvalEvaluation<'_>) -> String {
 struct Accepted<'a> {
     selection: &'a Selection,
     environment: BTreeMap<String, Option<String>>,
+    scope: Option<crate::config::DeclarationScope>,
     digest: [u8; 32],
 }
 
 impl<'a> Accepted<'a> {
     fn new(
         selection: &'a Selection,
-        saved: store::definitions::Definitions,
+        mut saved: store::definitions::Definitions,
     ) -> Result<Self, Error> {
+        let scope = saved.take_scope();
         Ok(Self {
             selection,
             environment: saved.environment(),
+            scope,
             digest: definitions_digest(&saved)?,
         })
     }
 
     fn read(&self, repo: &Path) -> Result<crate::config::RepoConfig, Error> {
-        crate::config::read_workspace_declarations_with(repo, &|name| {
-            self.environment.get(name).cloned().flatten()
-        })
-        .map_err(|error| Error::InputChanged(error.to_string()))
+        let environment = |name: &str| self.environment.get(name).cloned().flatten();
+        if let Some(scope) = &self.scope
+            && let Ok(mut config) = scope.read(repo, crate::config::Evals::All, &environment)
+        {
+            // Preserve the environment snapshot of the admitted Run, including variables
+            // belonging to profiles that the selected scope does not read.
+            if let Some(program) = &mut config.program {
+                Arc::make_mut(program)
+                    .environment
+                    .clone_from(&self.environment);
+            }
+            if let Ok(view) = crate::query::graph(&config, self.selection)
+                && self.check(&view).is_ok()
+            {
+                return Ok(config);
+            }
+        }
+        crate::config::read_workspace_declarations_with(repo, &environment)
+            .map_err(|error| Error::InputChanged(error.to_string()))
     }
 
     fn plan<'b>(
@@ -697,8 +721,23 @@ impl<'a> Accepted<'a> {
 
 fn definitions_digest(definitions: &store::definitions::Definitions) -> Result<[u8; 32], Error> {
     use sha2::{Digest, Sha256};
+    let graph = definitions
+        .graph()
+        .ok_or_else(|| Error::InputChanged("The Run has no saved declarations.".into()))?;
+    // Component numbers are positions in the caller's graph, not declarations. The
+    // Artifact parts, eval inputs and labeled relations already determine the components;
+    // a scope read and a workspace read may number the same component differently.
+    let identity = (
+        &graph.version,
+        &graph.repo_path,
+        &graph.selection,
+        &graph.artifacts,
+        &graph.evals,
+        &graph.relations,
+        &graph.extra,
+    );
     let bytes =
-        serde_json::to_vec(definitions).map_err(|error| Error::InputChanged(error.to_string()))?;
+        serde_json::to_vec(&identity).map_err(|error| Error::InputChanged(error.to_string()))?;
     Ok(Sha256::digest(bytes).into())
 }
 

@@ -42,6 +42,24 @@ pub struct ResolvedSelection<'a> {
 }
 
 impl Selection {
+    pub(crate) fn roots(&self) -> Option<Vec<ArtifactName>> {
+        let owner = |id: &EvalId| {
+            id.as_str()
+                .split_once('/')
+                .expect("qualified Eval")
+                .0
+                .parse()
+                .expect("validated Artifact name")
+        };
+        Some(match self {
+            Self::All => return None,
+            Self::Artifact { artifact_id } => vec![artifact_id.clone()],
+            Self::Artifacts { artifact_ids } => artifact_ids.clone(),
+            Self::Eval { eval_id } => vec![owner(eval_id)],
+            Self::Evals { eval_ids } => eval_ids.iter().map(owner).collect(),
+        })
+    }
+
     /// Preserve selector order, then declaration order, keeping each root/Eval once. An
     /// Artifact selector's roots are the Artifact and its parts.
     pub fn resolve<'a>(&self, config: &'a RepoConfig) -> Result<ResolvedSelection<'a>, String> {

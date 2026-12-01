@@ -610,7 +610,12 @@
             {/if}
           {/if}
           {#if session && live}
-            <button class="tool" aria-label="Refresh (Ctrl+R)" title="Refresh" aria-keyshortcuts="Control+R F5" onclick={() => void current.scan(session.branchKey, true)}>Refresh</button>
+            <button class="tool" aria-label="Refresh (Ctrl+R)" title="Reload graph declarations" aria-keyshortcuts="Control+R F5" onclick={() => void current.open(session.branchKey, true)}>Refresh</button>
+            {#if current.scanning}
+              <button class="tool" onclick={() => void current.cancel(session.branchKey)}>Cancel check</button>
+            {:else}
+              <button class="tool" disabled={!current.of(session.branchKey) || current.loading} onclick={() => void current.scan(session.branchKey)}>Check all</button>
+            {/if}
           {/if}
           {#if session}
             {@const label = running ? "Stop the running turn to move the chat" : "Move to another checkout"}

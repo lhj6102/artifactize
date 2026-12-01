@@ -109,6 +109,7 @@ pub(crate) struct Project {
     _root: tempfile::TempDir,
     pub repo: PathBuf,
     pub state: PathBuf,
+    unbundled_cli: Option<PathBuf>,
 }
 
 impl Project {
@@ -121,7 +122,38 @@ impl Project {
         let directory = fs::canonicalize(_root.path()).expect("canonical fixture workspace");
         let repo = Self::create_repo(&directory, repo);
         let state = directory.join(state);
-        Self { _root, repo, state }
+        Self {
+            _root,
+            repo,
+            state,
+            unbundled_cli: None,
+        }
+    }
+
+    /// Use the build without a sibling Desktop, so doctor falls back to the host's
+    /// installation just as it does in the library test process.
+    pub fn with_unbundled_cli(mut self) -> Self {
+        let bin = self.repo.with_file_name("bin");
+        fs::create_dir(&bin).expect("own an unbundled CLI directory");
+        let alias = bin.join(format!("artifactize{}", std::env::consts::EXE_SUFFIX));
+        // A copy written by this multithreaded process can leave its write handle in a child
+        // forked meanwhile, and Linux then refuses to execute it (ETXTBSY). A hard link never
+        // opens the file for writing; otherwise copy in a separate process.
+        if fs::hard_link(binary(), &alias).is_err() {
+            #[cfg(unix)]
+            assert!(
+                Command::new("cp")
+                    .arg(binary())
+                    .arg(&alias)
+                    .status()
+                    .is_ok_and(|status| status.success()),
+                "copy the unbundled CLI"
+            );
+            #[cfg(not(unix))]
+            platform::program_alias(binary(), &bin, "artifactize");
+        }
+        self.unbundled_cli = Some(alias);
+        self
     }
 
     pub fn sibling(&self, name: &str) -> PathBuf {
@@ -144,7 +176,10 @@ impl Project {
     }
 
     pub fn executable(&self) -> &Path {
-        binary()
+        match &self.unbundled_cli {
+            Some(executable) => executable,
+            None => binary(),
+        }
     }
 
     pub fn command_for_state(&self, cwd: &Path, state: &Path) -> Command {

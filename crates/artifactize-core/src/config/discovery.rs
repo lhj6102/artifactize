@@ -33,8 +33,60 @@ pub(crate) fn read_workspace_declarations_with(
         crate::platform::canonicalize(repo).map_err(|error| ConfigError::new(repo, error))?;
     let sources = sources(&root)?;
     let catalog = super::plugins::catalog(&root)?;
-    let program = program_with(&root, &sources, &catalog, environment)?;
+    let program = program_with(&root, &sources, &catalog, environment, None)?;
     let mut config = build(root, program, catalog)?;
+    crate::scope::resolve_config(&mut config)?;
+    crate::scope::validate_eval_tools(&config)?;
+    Ok(config)
+}
+
+/// Expand only the named Artifacts from their known declaration and symbol files. Callers
+/// with old or incomplete hints can fall back to discovery; hints never authorize reads.
+pub(super) fn read_subset(
+    repo: &Path,
+    names: &BTreeSet<ArtifactName>,
+    files: &BTreeSet<PathBuf>,
+    evals: super::site::Evals<'_>,
+    environment: lang::Environment<'_>,
+) -> Result<RepoConfig, ConfigError> {
+    let root =
+        crate::platform::canonicalize(repo).map_err(|error| ConfigError::new(repo, error))?;
+    let sources = files
+        .iter()
+        .map(|path| {
+            if !path.starts_with(DEFINITION_DIR)
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext == "artf" || ext == lang::PROFILES_EXTENSION)
+            {
+                return Err(ConfigError::new(
+                    path,
+                    "A declaration site must name a project definition file.",
+                ));
+            }
+            let logical = crate::platform::path_text(path);
+            let file = crate::scope::open_scoped(&root, &logical)
+                .map_err(|error| ConfigError::new(path, error))?;
+            #[cfg(test)]
+            crate::performance::declaration_read(&root.join(path));
+            let text = read_definition(file).map_err(|error| ConfigError::new(path, error))?;
+            Ok((path.clone(), text))
+        })
+        .collect::<Result<BTreeMap<_, _>, ConfigError>>()?;
+    let catalog = super::plugins::catalog(&root)?;
+    let program = program_with(&root, &sources, &catalog, environment, Some(names))?;
+    let mut config = build_with_evals(root, program, catalog, evals)?;
+    if matches!(evals, Evals::All)
+        && config
+            .artifacts
+            .values()
+            .any(|artifact| matches!(artifact.fingerprint, Some(Fingerprint::Graph)))
+    {
+        return Err(ConfigError::new(
+            &config.root,
+            "This forecast includes a declaration-graph fingerprint; read its graph before computing the digest.",
+        ));
+    }
     crate::scope::resolve_config(&mut config)?;
     crate::scope::validate_eval_tools(&config)?;
     Ok(config)
@@ -81,7 +133,7 @@ pub(crate) fn program(
     sources: &BTreeMap<PathBuf, String>,
     catalog: &super::plugins::Catalog,
 ) -> Result<lang::Program, ConfigError> {
-    program_with(root, sources, catalog, &lang::process_environment)
+    program_with(root, sources, catalog, &lang::process_environment, None)
 }
 
 /// [`program`] with the profiles reading `environment`.
@@ -90,6 +142,7 @@ fn program_with(
     sources: &BTreeMap<PathBuf, String>,
     catalog: &super::plugins::Catalog,
     environment: lang::Environment<'_>,
+    names: Option<&BTreeSet<ArtifactName>>,
 ) -> Result<lang::Program, ConfigError> {
     let mut files = Vec::new();
     for (path, text) in sources {
@@ -112,7 +165,7 @@ fn program_with(
     for plugin in catalog.values() {
         files.extend(plugin.source_files());
     }
-    lang::read(files, environment).map_err(|(sources, error)| {
+    lang::read_selected(files, environment, names).map_err(|(sources, error)| {
         let mut located = sources.error(error);
         located.path = root.join(&located.path);
         located
@@ -132,6 +185,15 @@ fn build(
     root: PathBuf,
     program: lang::Program,
     catalog: super::plugins::Catalog,
+) -> Result<RepoConfig, ConfigError> {
+    build_with_evals(root, program, catalog, Evals::All)
+}
+
+fn build_with_evals(
+    root: PathBuf,
+    program: lang::Program,
+    catalog: super::plugins::Catalog,
+    evals: Evals<'_>,
 ) -> Result<RepoConfig, ConfigError> {
     let program = Arc::new(program);
     let mut profiles = BTreeMap::new();
@@ -161,11 +223,16 @@ fn build(
     for lowered in &program.artifacts {
         let name: ArtifactName = lowered.name.parse().expect("a validated Artifact name");
         for eval in &lowered.evals {
+            let id = format!("{name}/{}", eval.id)
+                .parse()
+                .expect("an Artifact name and a local Eval id form an Eval id");
+            if matches!(evals, Evals::None) || matches!(evals, Evals::One(wanted) if wanted != &id)
+            {
+                continue;
+            }
             let declaration = declaration(&config, &program, lowered, eval)?;
             config.evals.push(Eval {
-                id: format!("{name}/{}", declaration.id)
-                    .parse()
-                    .expect("an Artifact name and a local Eval id form an Eval id"),
+                id,
                 target: name.clone(),
                 references: BTreeMap::new(),
                 deps: Vec::new(),
@@ -689,6 +756,8 @@ pub(super) fn files(root: &Path) -> Result<Vec<(PathBuf, crate::platform::FileKi
 }
 
 pub(super) fn sources(root: &Path) -> Result<BTreeMap<PathBuf, String>, ConfigError> {
+    #[cfg(test)]
+    crate::performance::workspace_read();
     files(root)?
         .into_iter()
         .map(|(file, kind)| match kind {
@@ -714,7 +783,14 @@ pub(super) fn logical_join(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
 }
 
 pub(super) fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    let file = crate::platform::open_regular(path)?;
+    #[cfg(test)]
+    crate::performance::declaration_read(path);
+    read_definition(file)
+}
+
+fn read_definition(mut file: std::fs::File) -> std::io::Result<String> {
     let mut source = String::new();
-    crate::platform::open_regular(path)?.read_to_string(&mut source)?;
+    file.read_to_string(&mut source)?;
     Ok(source)
 }

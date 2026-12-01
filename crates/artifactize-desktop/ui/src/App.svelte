@@ -60,7 +60,7 @@
     const unlogged = onHumanToolLog((logs) => app.logged(logs));
     // Each step of the shown Current's scan.
     const unscanned = onCurrentChanged((branch) => void current.changed(branch));
-    const unfinished = onRunFinished((branch) => app.runFinished(branch));
+    const unfinished = onRunFinished((branch, run) => app.runFinished(branch, run));
     // A review's draft written elsewhere (another window, the pet overlay, a viewer's Point).
     const undrafted = onHumanDraftChanged((owner) => app.draftChanged(owner));
     // The active review settled, was released or was replaced.
@@ -133,9 +133,9 @@
     if (await leaving.allowed()) await leaving.close();
   }
 
-  /** Read the state afresh and scan the branches again; a shown Current is scanned again too. */
+  /** Read the state afresh and redraw the shown Current from its declarations. */
   async function refresh() {
-    if (app.liveGraph) void current.scan(app.liveGraph.branchKey, true);
+    if (app.liveGraph) void current.open(app.liveGraph.branchKey, true);
     const read = await browse.reload();
     // E2E builds only: witness this refresh once its own read succeeded and settled on screen.
     if (import.meta.env.MODE === "e2e" && read) {

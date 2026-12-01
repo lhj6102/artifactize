@@ -1,71 +1,94 @@
-// The shown branch's Current: the backend scans its worktree as `artifactize status` does,
-// publishing the graph first and each Artifact's plan as it is known, and keeps the newest
-// step for its graph and Details; this holds the newest step for one branch.
+// The shown branch's declaration graph and any status the person asked to compute.
 import { call, commands, message, type BranchKey, type Commands, type CurrentView } from "../ipc/client";
 import { keyOf } from "../monitor/monitor-state.svelte";
 
 export class Current {
-  constructor(
-    readonly ipc: Commands = commands,
-    /** A scan of `branch` starts: what it reads, the branch's definitions, is read again too. */
-    readonly onscan: (branch: BranchKey) => void = () => {},
-  ) {}
+  constructor(readonly ipc: Commands = commands) {}
 
-  /** The newest step of the shown branch's scan. */
   view = $state.raw<CurrentView | null>(null);
-  /** Why the last request failed; a scan's own failure comes with its view. */
   #failed = $state<string | null>(null);
-  /** A scan request has not answered yet. */
   #asking = $state(false);
-  /** Each request; only the newest one shows what it found. */
-  #scans = 0;
-  /** The branch last asked for: its steps are read even before its request answers. */
+  #reads = 0;
   #branch: BranchKey | null = null;
-
-  /** The scan still runs, or its first step has not come yet. */
-  readonly scanning = $derived(this.#asking || this.view?.scan.state === "scanning");
-  /** Why the last request failed, else why the shown scan did. */
+  #pendingOpen = Promise.resolve();
+  #pendingClose = Promise.resolve();
+  readonly scanning = $derived(this.view?.scan.state === "scanning");
+  readonly loading = $derived(this.#asking);
   readonly error = $derived(this.#failed ?? (this.view?.scan.state === "failed" ? this.view.scan.reason : null));
 
-  /** The scan shown is of `branch`. */
   of(branch: BranchKey): boolean {
     return this.view !== null && keyOf(this.view.branch) === keyOf(branch);
   }
 
-  /** Scan `branch` again, or show its scan still running; another branch's scan shown is
-   * dropped at once. */
-  async scan(branch: BranchKey, refresh = false): Promise<void> {
-    const scan = ++this.#scans;
-    if (this.#branch && keyOf(this.#branch) !== keyOf(branch)) {
-      this.view = null;
-      this.#failed = null;
-    }
-    this.#branch = branch;
-    this.#asking = true;
-    this.onscan(branch);
+  open(branch: BranchKey, refresh = false): Promise<void> {
+    const closing = this.#pendingClose;
+    const pending = this.#read(branch, async () => {
+      await closing;
+      return call(this.ipc.currentOpen(branch, refresh));
+    });
+    this.#pendingOpen = pending;
+    return pending;
+  }
+
+  /** The attached Graph went away. Clear the view now and release the backend snapshot once
+   * any in-flight declaration read has handed it over. A reopen waits for that release. */
+  close(branch: BranchKey): void {
+    if (!this.#branch || keyOf(this.#branch) !== keyOf(branch)) return;
+    this.#reads += 1;
+    this.#branch = null;
+    this.view = null;
+    this.#asking = false;
+    this.#failed = null;
+    this.#pendingClose = this.#pendingOpen.then(() => this.ipc.currentClose(branch)).catch(() => {});
+  }
+
+  scan(branch: BranchKey, node: string | null = null): Promise<void> {
+    return this.#read(branch, () => call(this.ipc.currentScan(branch, node)));
+  }
+
+  async cancel(branch: BranchKey): Promise<void> {
     try {
-      const view = await call(this.ipc.currentScan(branch, refresh));
-      if (scan !== this.#scans) return;
-      this.#show(view);
-      this.#failed = null;
-    } catch (error) {
-      if (scan === this.#scans) this.#failed = message(error);
-    } finally {
-      if (scan === this.#scans) this.#asking = false;
+      await this.ipc.currentCancel(branch);
+    } catch (failure) {
+      if (this.of(branch)) this.#failed = message(failure);
     }
   }
 
-  /** `branch`'s scan published a step or ended: read it when it is the branch asked for. A
-   * fast scan can end before its request answers, so this does not wait for that answer. */
+  async runFinished(branch: BranchKey, run: string): Promise<void> {
+    if (!this.of(branch)) return;
+    const generation = this.#reads;
+    try {
+      const view = await call(this.ipc.currentRun(branch, run));
+      if (this.#reads === generation) this.#show(view);
+    } catch (failure) {
+      if (this.#reads === generation) this.#failed = message(failure);
+    }
+  }
+
+  async #read(branch: BranchKey, request: () => Promise<CurrentView>): Promise<void> {
+    const read = ++this.#reads;
+    if (!this.of(branch)) this.view = null;
+    this.#branch = branch;
+    this.#failed = null;
+    this.#asking = true;
+    try {
+      const view = await request();
+      if (read === this.#reads) this.#show(view);
+    } catch (failure) {
+      if (read === this.#reads) this.#failed = message(failure);
+    } finally {
+      if (read === this.#reads) this.#asking = false;
+    }
+  }
+
   async changed(branch: BranchKey): Promise<void> {
-    const asked = () => this.#branch !== null && keyOf(this.#branch) === keyOf(branch);
-    if (!asked()) return;
-    const scan = this.#scans;
+    if (this.#branch === null || keyOf(this.#branch) !== keyOf(branch)) return;
+    const read = this.#reads;
     try {
       const view = await call(this.ipc.currentView(branch));
-      if (scan === this.#scans && asked()) this.#show(view);
+      if (read === this.#reads) this.#show(view);
     } catch {
-      // The state was replaced meanwhile; the next scan shows it.
+      // The state was replaced meanwhile; opening the graph again reads it anew.
     }
   }
 
@@ -73,5 +96,4 @@ export class Current {
     if (this.view && this.of(view.branch) && view.revision < this.view.revision) return;
     this.view = view;
   }
-
 }

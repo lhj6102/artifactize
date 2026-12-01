@@ -202,17 +202,19 @@ branch: string } |
 	 *  answers the project's starred Artifacts as kept.
 	 */
 	starArtifact: (branch: BranchKey, artifact: string, on: boolean) => typedError<string[], Failure>(__TAURI_INVOKE("star_artifact", { branch, artifact, on })),
-	/**
-	 *  Scan `branch`'s worktree as it is now, answering with the scan's first step: the graph,
-	 *  every Artifact still being checked. Each later step is announced by [`CurrentChanged`].
-	 *  While the branch's scan still runs, this answers with that scan instead; when the person
-	 *  asked to `refresh`, a new scan follows it.
-	 */
-	currentScan: (branch: BranchKey, refresh: boolean) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_scan", { branch, refresh })),
+	/**  Open the graph without asking for any status. */
+	currentOpen: (branch: BranchKey, refresh: boolean) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_open", { branch, refresh })),
+	/**  Request status for the chosen Artifact or, with no selection, the workspace. */
+	currentScan: (branch: BranchKey, node: string | null) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_scan", { branch, node })),
+	currentCancel: (branch: BranchKey) => __TAURI_INVOKE<void>("current_cancel", { branch }),
+	/**  Stop and release the graph no window is showing. */
+	currentClose: (branch: BranchKey) => __TAURI_INVOKE<void>("current_close", { branch }),
+	/**  Relight only the requests a finished Run recorded, without reading or hashing the worktree. */
+	currentRun: (branch: BranchKey, run: string) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_run", { branch, run })),
 	/**  The newest step of `branch`'s Current, without scanning. */
 	currentView: (branch: BranchKey) => typedError<CurrentView, Failure>(__TAURI_INVOKE("current_view", { branch })),
-	/**  The definitions of `branch`'s worktree as they are now. */
-	definitions: (branch: BranchKey) => typedError<DefinitionsView, Failure>(__TAURI_INVOKE("definitions", { branch })),
+	/**  Answer from the declarations the graph already read, not from a second workspace read. */
+	definition: (branch: BranchKey, artifact: string) => typedError<DefinitionNode, Failure>(__TAURI_INVOKE("definition", { branch, artifact })),
 	/**  The code that binds `artifact` in `branch`'s worktree now. */
 	definitionSource: (branch: BranchKey, artifact: string) => typedError<DefinitionSource, Failure>(__TAURI_INVOKE("definition_source", { branch, artifact })),
 	/**
@@ -231,8 +233,8 @@ branch: string } |
 	viewerEntry: (session: number) => typedError<ViewerEntry, Failure>(__TAURI_INVOKE("viewer_entry", { session })),
 	viewerFiles: (session: number, path: string) => typedError<ViewerFile[], Failure>(__TAURI_INVOKE("viewer_files", { session, path })),
 	viewerReadText: (session: number, path: string) => typedError<string, Failure>(__TAURI_INVOKE("viewer_read_text", { session, path })),
-	/**  The exact scoped graph wire shape used by the library. Serialize at the IPC edge. */
-	viewerDeclarations: (session: number) => typedError<string, Failure>(__TAURI_INVOKE("viewer_declarations", { session })),
+	/**  The library's declaration-only Viewer graph, in the typed IPC view. */
+	viewerDeclarations: (session: number) => typedError<DeclaredGraph, Failure>(__TAURI_INVOKE("viewer_declarations", { session })),
 	viewerClose: (session: number) => typedError<null, Failure>(__TAURI_INVOKE("viewer_close", { session })),
 	/**  Append to the review that was active when Point began, never to its replacement. */
 	viewerPoint: (session: number, review: string, text: string) => typedError<null, Failure>(__TAURI_INVOKE("viewer_point", { session, review, text })),
@@ -393,7 +395,7 @@ export const events = {
 };
 
 /* Constants */
-export const PRECEDENCE = {"current":["run","checking","blocked","waiting","reused"],"run":["red","error","active","blocked","waiting","green"]} as const;
+export const PRECEDENCE = {"current":["run","checking","unchecked","blocked","waiting","reused"],"run":["red","error","active","blocked","waiting","green"]} as const;
 
 export const REVIEW_DEFAULT_QUERY = "type:human waiting" as const;
 
@@ -828,20 +830,45 @@ export type CurrentChanged = {
 /**  A branch's Current as the Main area shows it. */
 export type CurrentView = {
 	branch: BranchKey,
-	/**  When this step was scanned, at milliseconds since the Unix epoch. */
+	/**  When the whole workspace was checked, if it was. */
 	scannedAt: number | null,
-	fingerprint: string,
-	/**  Grows with each step: the graph and an open Detail read again when it does. */
+	/**  Changes only when the graph or its Details change, not for progress counts. */
 	revision: ScanId,
+	/**  Changes when the declarations are reloaded, independently of forecast progress. */
+	declarations: ScanId,
 	scan: ScanStatus,
-	/**  How many Artifacts are still being checked, of how many. */
-	checking: number,
+	/**  Outstanding fingerprints once the scope is known. */
+	checking: number | null,
 	artifacts: number,
 };
 
 export type CustomProvider = {
 	name: string,
 	target: Target,
+};
+
+export type DeclaredEdge = {
+	source: string,
+	target: string,
+};
+
+export type DeclaredEval = {
+	id: string,
+	kind: Profile,
+	title: string,
+	criteria: string | null,
+	reads: string[],
+};
+
+export type DeclaredGraph = {
+	nodes: DeclaredNode[],
+	edges: DeclaredEdge[],
+};
+
+export type DeclaredNode = {
+	name: string,
+	tools: string,
+	evals: DeclaredEval[],
 };
 
 /**  What an Artifact's `path` names, as the library reads it. */
@@ -878,11 +905,6 @@ export type DefinitionSource = {
 	 *  is what it expands to.
 	 */
 	expanded: string | null,
-};
-
-/**  A branch's definitions. */
-export type DefinitionsView = {
-	nodes: DefinitionNode[],
 };
 
 /**  What a Detail describes, from the library's [`Target`]. */
@@ -1126,7 +1148,7 @@ export type Light =
 /**  On a Current: every eval's result would be reused. */
 "reused" | 
 /**  On a Current: what would happen is still being checked. */
-"checking";
+"checking" | "unchecked";
 
 /**
  *  One tool run: its start line's facts, what it printed as it ran, and its end line once it
@@ -1679,7 +1701,7 @@ export type Update =
  *  The caller's shape, relit: one light and one tally per node and one light per edge,
  *  in its order.
  */
-{ kind: "lights"; nodes: Light[]; tallies: (Tally | null)[]; edges: Light[] };
+{ kind: "lights"; nodes: Light[]; tallies: (Tally | null)[]; notes: string[] | null; edges: Light[] };
 
 /**  The Artifacts a row depends on, with whether each is complete (dim) or unmet (bright). */
 export type UpstreamMark = {

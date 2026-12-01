@@ -74,7 +74,7 @@ Verify는 로컬 Run 기록, 캐시, Agent 리뷰 대화, 팀 리뷰 저장소 �
 | `backends.<name>` | 무제한 | 백엔드별로 동시에 실행할 수 있는 Agent 리뷰 수를 설정합니다. 같은 상태 디렉터리를 쓰는 모든 Run이 이 한도를 공유합니다. |
 | `signoffIdleGraceSeconds` | `120` | 담당자가 없는 승인 요청만 남으면 잠시 기다립니다. 이 설정으로 `YELLOW`로 종료하기까지의 대기 시간을 초 단위로 지정합니다(자세한 동작은 [승인과 Run의 종료](../concepts/runs.md#sign-offs-and-the-end-of-a-run) 참고). |
 | `agentSessions.enabled` | `true` | `$STATE/agent-sessions/`에 Agent 리뷰 대화를 저장합니다. |
-| `agentSessions.maxBytes` / `targetBytes` | `1073741824` / `805306368` | `$STATE/agent-sessions/`를 자동 정리할 때 적용할 최대 용량과 정리 후 목표 용량을 바이트 단위로 설정합니다. |
+| `agentSessions.maxBytes` / `targetBytes` | 자동 | `$STATE/agent-sessions/`를 자동 정리할 때 적용할 최대 용량과 정리 후 목표 용량을 바이트 단위로 설정합니다. |
 
 ## MCP stdio 서버 (`artifactize mcp`) {#mcp-stdio-server}
 
@@ -116,7 +116,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 | 도구 | 인자 | 용도 |
 |---|---|---|
 | `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
-| `run_show` | **`run`**, 선택적 `seconds` (0–40, 기본 0) | 요청과 검증 근거를 포함해 저장된 Run을 JSON으로 조회합니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기한 뒤 조회합니다. |
+| `run_show` | **`run`**, 선택적 `seconds` (대기 시간의 상한, 기본값 0) | 요청과 검증 근거를 포함해 저장된 Run을 JSON으로 조회합니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기한 뒤 조회합니다. |
 | `run_cancel` | **`run`** | 아직 끝나지 않은 Run의 취소를 요청합니다. |
 | `status` | 선택적 `scope` (Selection 객체, 기본 `{"kind":"all"}`) | 현재 상태를 보여 주고, `verify`를 실행했을 때 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 알려 줍니다. |
 | `config_check` | 없음 | `.artifactize/` 선언을 정적으로 검증합니다. |

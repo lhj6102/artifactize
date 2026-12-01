@@ -71,6 +71,10 @@ pub struct HumanDefinition {
         deserialize_with = "super::definitions::artifact_targets"
     )]
     pub artifacts: Field<BTreeMap<ArtifactName, super::definitions::Artifact>>,
+    /// Lookup hint. Read it here for older receipts, but write it beside the definition:
+    /// 0.27.2 reads unknown fields inside this definition as part of its identity.
+    #[serde(default, skip_serializing)]
+    pub declaration_scope: Option<crate::config::DeclarationScope>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -97,8 +101,16 @@ impl HumanDefinition {
                     .map(|(name, artifact)| (name.clone(), (*artifact).into()))
                     .collect(),
             ),
+            declaration_scope: None,
             extra: Map::new(),
         }
+    }
+
+    pub(crate) fn same_declaration(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.eval == other.eval
+            && self.artifacts == other.artifacts
+            && self.extra == other.extra
     }
 }
 

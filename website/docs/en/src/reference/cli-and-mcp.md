@@ -74,7 +74,7 @@ Optional `$STATE/limits.json` configures bounds across all Runs sharing that sta
 | `backends.<name>` | unlimited | Max concurrent in-flight Agent reviews per backend across Runs sharing that state directory. |
 | `signoffIdleGraceSeconds` | `120` | Idle grace in seconds before a Run with only unclaimed sign-offs ends `YELLOW` (see [Sign-offs and the end of a Run](../concepts/runs.md#sign-offs-and-the-end-of-a-run)). |
 | `agentSessions.enabled` | `true` | Saves Agent review transcripts under `$STATE/agent-sessions/`. |
-| `agentSessions.maxBytes` / `targetBytes` | `1073741824` / `805306368` | Size ceiling and trim target (in bytes) for automatic cleanup of `$STATE/agent-sessions/`. |
+| `agentSessions.maxBytes` / `targetBytes` | automatic | Size ceiling and trim target (in bytes) for automatic cleanup of `$STATE/agent-sessions/`. |
 
 ## MCP stdio server (`artifactize mcp`) {#mcp-stdio-server}
 
@@ -116,7 +116,7 @@ Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The
 | Tool | Arguments | Purpose |
 |---|---|---|
 | `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), optional `request_key`, `comment`, `jobs`, `speculate` | Submits a Run and returns its Run ID immediately, in a result or a Task. |
-| `run_show` | **`run`**, optional `seconds` (0–40, default 0) | Reads saved Run JSON, including requests and evidence. A positive `seconds` waits for a change or settlement, up to that bound, before reading. |
+| `run_show` | **`run`**, optional `seconds` (bounded wait; default 0) | Reads saved Run JSON, including requests and evidence. A positive `seconds` waits for a change or settlement, up to that bound, before reading. |
 | `run_cancel` | **`run`** | Requests cancellation of an open Run. |
 | `status` | optional `scope` (Selection object, default `{"kind":"all"}`) | Predicts current states and `execute`/`reuse`/`wait`/`blocked` actions. |
 | `config_check` | none | Static validation of `.artifactize/` definitions. |
