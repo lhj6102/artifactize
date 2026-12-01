@@ -162,6 +162,60 @@ async fn execute_admitted(
     changes: &mut crate::changes::Subscription,
     receipts: &Receipts,
 ) -> Result<(), String> {
+    // Cancellation is in the Run's compact control: watching for it never decodes the Run.
+    let cancelling = async || {
+        store::run_control::observe(&context.state, id)
+            .await
+            .map(|current| {
+                current
+                    .control
+                    .as_ref()
+                    .is_some_and(super::Control::is_cancelling)
+            })
+    };
+    let changed = async || {
+        changes.next_reconciled().await;
+    };
+    execute_watched(id, run, receipts, until_cancelling(cancelling, changed)).await
+}
+
+/// Return once the Run's control asks for cancellation. A read that fails, such as one that
+/// outwaited [`store::SQLITE_BUSY_TIMEOUT`] behind another process's write, observed nothing:
+/// it is no reason to end the Run (#534), whose own writes report a state that stays unusable.
+/// The next change or reconciliation reads again, so a cancellation still counts once a read
+/// succeeds. Only the first failure of a streak and the recovery are logged, to the Run's
+/// worker diagnostics, so a long outage adds two lines.
+async fn until_cancelling(
+    mut cancelling: impl AsyncFnMut() -> Result<bool, String>,
+    mut changed: impl AsyncFnMut(),
+) {
+    let mut failed = 0_u64;
+    loop {
+        match cancelling().await {
+            Ok(true) => return,
+            Ok(false) if failed > 0 => {
+                eprintln!("Run control read again after {failed} failed reads.");
+                failed = 0;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if failed == 0 {
+                    eprintln!("Run control could not be read; reading it again: {error}");
+                }
+                failed += 1;
+            }
+        }
+        changed().await;
+    }
+}
+
+/// Execute the admitted Run, cancelling it once `cancelled` completes.
+async fn execute_watched(
+    id: &RunId,
+    run: store::Run,
+    receipts: &Receipts,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
     let cancellation = CancellationToken::new();
     if run
         .control
@@ -170,28 +224,13 @@ async fn execute_admitted(
     {
         cancellation.cancel();
     }
-    // Cancellation is in the Run's compact control: watching for it never decodes the Run.
-    let observing = async {
-        loop {
-            let current = store::run_control::observe(&context.state, id).await?;
-            if current
-                .control
-                .as_ref()
-                .is_some_and(super::Control::is_cancelling)
-            {
-                cancellation.cancel();
-                return Ok::<(), String>(());
-            }
-            changes.next_reconciled().await;
-        }
-    };
-    tokio::pin!(observing);
+    tokio::pin!(cancelled);
     let execution = crate::project::verify::execute(run, receipts, cancellation.clone());
     tokio::pin!(execution);
     let result = tokio::select! {
         result = &mut execution => result,
-        result = &mut observing => {
-            if let Err(error) = result { cancellation.cancel(); let _ = execution.await; return fail(receipts, id, FailureCode::PreparationFailed, error).await; }
+        () = &mut cancelled => {
+            cancellation.cancel();
             execution.await
         }
     };
@@ -275,3 +314,7 @@ pub(super) async fn recover(state: &std::path::Path, view: &RunView) -> Result<(
     let closed = receipts.close().await;
     result.and(closed)
 }
+
+#[cfg(test)]
+#[path = "tests/worker.rs"]
+mod tests;
