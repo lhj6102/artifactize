@@ -192,9 +192,9 @@ impl Currents {
         }
     }
 
-    fn apply_run(&self, place: &Place, requests: &[artifactize_core::store::Request]) {
+    fn apply_run(&self, place: &Place, run: live::CurrentRun) {
         if let Some(shown) = self.shown.lock().expect("currents lock").get_mut(place)
-            && Arc::make_mut(&mut shown.current).apply_run(requests)
+            && Arc::make_mut(&mut shown.current).apply_run(run)
         {
             shown.revision = crate::ids::ScanId::allocate(&self.scans);
         }
@@ -622,18 +622,10 @@ pub async fn current_run(
     let state = &app.launch.state;
     let run = run.into_inner();
     let place = branch.to_place();
-    let (workspace, identity) = artifactize_core::store::run_checkout(state, &run)
+    let evidence = live::current_run(state, &place, &run)
         .await
         .map_err(Failure::Read)?;
-    if Place::for_checkout(&workspace, &identity) != place {
-        return Err(Failure::Invalid(
-            "Run belongs to a different checkout.".into(),
-        ));
-    }
-    let requests = artifactize_core::store::read_run_requests_only(state, &run)
-        .await
-        .map_err(Failure::Read)?;
-    app.currents.apply_run(&place, &requests);
+    app.currents.apply_run(&place, evidence);
     view(&app.currents, branch)
 }
 

@@ -422,6 +422,23 @@ fn card(
     }
 }
 
+/// Evidence for one Run in its recorded Current, without loading definitions or reading the worktree.
+pub struct CurrentRun(Vec<crate::store::Request>);
+
+pub async fn current_run(
+    state: &Path,
+    place: &super::Place,
+    run: &crate::types::RunId,
+) -> Result<CurrentRun, String> {
+    let (repo, identity) = crate::store::run_checkout(state, run).await?;
+    if super::Place::for_checkout(&repo, &identity) != *place {
+        return Err("Run belongs to a different checkout.".into());
+    }
+    crate::store::read_run_requests_only(state, run)
+        .await
+        .map(CurrentRun)
+}
+
 impl Current {
     pub fn artifact(&self, name: &ArtifactName) -> Option<&CurrentArtifact> {
         let at = self
@@ -490,10 +507,10 @@ impl Current {
     }
 
     /// Only the run's requests contribute. Saved evidence never starts a content scan.
-    pub fn apply_run(&mut self, requests: &[crate::store::Request]) -> bool {
+    pub fn apply_run(&mut self, run: CurrentRun) -> bool {
         use crate::types::RequestStatus;
         let mut changed = BTreeSet::new();
-        for request in requests {
+        for request in &run.0 {
             let completed = if request.key.is_some() {
                 Plan::Reuse
             } else {

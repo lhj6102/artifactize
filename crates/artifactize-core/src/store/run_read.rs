@@ -156,7 +156,10 @@ pub(crate) async fn read_run_record(state: &Path, id: &RunId) -> Result<Run, Str
 }
 
 /// The Run's requests in selection order, without the Run or its definitions.
-pub async fn read_run_requests_only(state: &Path, id: &RunId) -> Result<Vec<Request>, String> {
+pub(crate) async fn read_run_requests_only(
+    state: &Path,
+    id: &RunId,
+) -> Result<Vec<Request>, String> {
     let id = id.clone();
     snapshot(state, Schema::Upgrade, move |db, _| {
         Ok(saved_requests(db, &id)?.0)

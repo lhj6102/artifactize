@@ -4,8 +4,8 @@ import { strict as assert } from "node:assert";
 import { setTimeout as delay } from "node:timers/promises";
 import { workspace } from "../build.ts";
 import { artifactizeAsync, cli, environment, git, initRepo, newFixture, request, verifyWaiting } from "../fixtures/repo.ts";
-import { measureLinuxProcess, observeLinuxProcess, variable } from "../platform.ts";
-import { asNativePath, copyCheckout, makeDirectory, nativePath, readText, writeJson, writeText } from "../portable.ts";
+import { measureLinuxProcess, nodeProgram, observeLinuxProcess, portablePath, variable } from "../platform.ts";
+import { asNativePath, copyCheckout, exists, makeDirectory, nativePath, readText, writeJson, writeText } from "../portable.ts";
 import { scenario } from "../scenario.ts";
 
 const CLICK_COUNTS = [1, 2, 4, 8];
@@ -86,6 +86,10 @@ export const reference = scenario({
     git(fixture, fixture.repo, "commit", "--allow-empty", "-qm", "Reference workspace fixture");
     for (let n = 0; n <= Math.max(...CLICK_COUNTS); n++) writeText(nativePath(fixture.repo, `perf-item-${n}.md`), MESSAGE);
     writeText(nativePath(fixture.repo, "perf-probe.md"), MESSAGE);
+    const started = nativePath(own.root, "perf-tool-started");
+    const release = nativePath(own.root, "perf-tool-release");
+    const probe = 'const fs = require("node:fs"); const [started, release, message] = process.argv.slice(1); fs.writeFileSync(started, "started"); const waiting = setInterval(() => { if (!fs.existsSync(release)) return; clearInterval(waiting); console.log(message); }, 25);';
+    const args = JSON.stringify(["-e", probe, portablePath(started), portablePath(release), MESSAGE]);
     writeText(nativePath(fixture.repo, ".artifactize", "performance-probe.artf"), `
       tool perf-probe = { human read = builtin(op = "read", args = ["@{path self}"]) }
       artf! perf-item(path) : perf-probe = {
@@ -93,7 +97,10 @@ export const reference = scenario({
         eval approve : human = { title = "Review the fixture file" instruction = "Read @{artf self}." }
       }
       ${Array.from({ length: Math.max(...CLICK_COUNTS) + 1 }, (_, at) => `artf perf-item-${at} = perf-item!(path = "perf-item-${at}.md")`).join("\n")}
-      artf ${PROBE} : perf-probe = {
+      tool perf-tool = {
+        human start = command(command = ${JSON.stringify(portablePath(asNativePath(nodeProgram)))}, args = ${args}, description = "Start a fixture tool with a controlled runtime.")
+      }
+      artf ${PROBE} : perf-probe & perf-tool = {
         path = "perf-probe.md"
         eval approve : human = { title = "Reference fixture review" instruction = "Read @{artf self}." }
       }
@@ -101,7 +108,7 @@ export const reference = scenario({
     const run = await verifyWaiting(fixture, fixture.repo, ["--eval", `${PROBE}/approve`]);
     return { fixture, args: ["graph", "--repo", fixture.repo], data: {
       run, request: request(fixture, `${PROBE}/approve`).id, configSeconds: config.wall,
-      statusSeconds: status.wall, cpuFraction: status.cpuFraction,
+      statusSeconds: status.wall, cpuFraction: status.cpuFraction, started, release,
     } };
   },
   run: async (app, { data, fixture, root, evidence }) => {
@@ -160,9 +167,12 @@ export const reference = scenario({
       await timed("human-open", () => app.review.openListed(data.request));
       await timed("human-claim", () => app.review.claim());
       await timed("human-tool", async () => {
-        await app.review.runTool("perf-probe.read");
-        await app.review.runUntil("perf-probe.read", (rows) => rows.some((row) => row.includes(MESSAGE)), "the local read returned its text");
+        await app.review.runTool("perf-tool.start");
+        await app.eventually(() => exists(data.started), "the tool reached its entry point");
       });
+      // Release and check the deliberately gated work only after the measurement ends.
+      writeText(data.release, "go");
+      await app.review.runUntil("perf-tool.start", (rows) => rows.some((row) => row.includes(MESSAGE)), "the fixture tool returned its text");
       await app.review.choose("GREEN");
       await timed("human-submit", async () => assert.notEqual((await app.review.submit()).completed, ""));
       const ended = await artifactizeAsync(fixture, ["run", "show", data.run, "--wait", "--json"]);

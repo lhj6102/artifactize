@@ -639,12 +639,15 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
     }, CHAT_MAIN);
     for (const [index, step] of steps.entries()) {
       captureAbort.signal.throwIfAborted();
-      // A scan that ended after this step's checkout: the one Refresh starts, or the first.
-      const before = index > 0 ? (await scanState()).at : "";
+      // Check all explicitly after loading the declarations from this checkout.
+      const before = (await scanState()).at;
       if (index > 0) {
         commit(step);
         await browser.$(`${CHAT_MAIN} > header button[aria-label^="Refresh"]`).click();
       }
+      const check = browser.$(`${CHAT_MAIN} > header`).$("button=Check all");
+      await check.waitForEnabled({ timeout: WAIT });
+      await check.click();
       await browser.waitUntil(async () => {
         const { at, failure } = await scanState();
         if (failure) throw new Error(`${step.caption} could not be read: ${failure}`);

@@ -20,22 +20,23 @@ The tables below are inputs to the benchmark. `order` is the maximum log–log s
 | cold-admission | workspace-reads | W | max | 1 | 0 | rediscovering the workspace during admission |
 | scoped-status | declaration-reads | W | order | 0 | 0.15 | reading unrelated declarations |
 | scoped-status | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
-| scoped-status | content-reads | F | order | 1 | 0.15 | re-reading content for each eval |
+| scoped-status | content-reads | F | order | 1 | 0.15 | superlinear work as unique content grows |
+| scoped-status | content-reads | S | order | 0 | 0.15 | re-reading the same files for each additional eval |
 | scoped-plan | declaration-reads | W | order | 0 | 0.15 | reading unrelated declarations |
 | scoped-plan | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
 | scoped-plan | stored-bytes | R | order | 0 | 0.15 | storing a copy of earlier Runs |
 | full-status | content-reads | F | order | 1 | 0.15 | eval count multiplied by files in scope |
-| full-status | reads-per-file | fixed | max | 1 | 0 | hashing the same unchanged file twice |
+| full-status | reads-per-file | F | max | 1 | 0 | hashing the same unchanged file twice |
 | human-open | workspace-reads | W | max | 0 | 0 | falling back with unchanged recorded sites |
 | human-claim | workspace-reads | W | max | 0 | 0 | falling back with unchanged recorded sites |
 | human-tool | workspace-reads | W | max | 0 | 0 | falling back with unchanged recorded sites |
 | human-submit | workspace-reads | W | max | 0 | 0 | falling back with unchanged recorded sites |
 | detail-tools | declaration-reads | W | order | 0 | 0.15 | expanding unrelated Artifacts |
 | detail-source | declaration-reads | W | order | 0 | 0.15 | expanding unrelated Artifacts |
-| detail-tools | declared-workspace-reads | fixed | max | 0 | 0 | reading the workspace after its sites are known |
-| detail-source | declared-workspace-reads | fixed | max | 0 | 0 | reading the workspace after its sites are known |
-| graph-open | content-reads | fixed | max | 0 | 0 | fingerprinting just to draw the shape |
-| graph-run-finished | workspace-scans | fixed | max | 0 | 0 | scanning Current whenever a Run finishes |
+| detail-tools | declared-workspace-reads | W | max | 0 | 0 | reading the workspace after its sites are known |
+| detail-source | declared-workspace-reads | W | max | 0 | 0 | reading the workspace after its sites are known |
+| graph-open | content-reads | W | max | 0 | 0 | fingerprinting just to draw the shape |
+| graph-run-finished | workspace-scans | W | max | 0 | 0 | scanning Current whenever a Run finishes |
 
 ## Reference-machine budgets
 

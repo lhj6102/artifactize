@@ -278,7 +278,6 @@ impl Fixture {
 
                 let counter = Count::start();
                 human::claim(&receipts, &id, &reviewer).await?;
-                call_tool(&receipts, &id, &reviewer, &tool).await?;
                 record(series, "human-claim", "W", workspace, counter.finish());
 
                 let counter = Count::start();
@@ -329,35 +328,19 @@ async fn config_and_scope(series: &mut Series) {
 
         let count = Count::start();
         let mut graph = crate::monitor::live::outline(&fixture.repo).unwrap();
-        record(series, "graph-open", "fixed", workspace, count.finish());
+        record(series, "graph-open", "W", workspace, count.finish());
         let selected = "selected".parse().unwrap();
         let count = Count::start();
         ArtifactDeclarations::read_indexed(&fixture.repo, &selected, &graph.sites)
             .unwrap()
             .tools()
             .unwrap();
-        let sample = count.finish();
-        record(
-            series,
-            "detail-tools",
-            "fixed",
-            workspace,
-            Sample(sample.0.clone()),
-        );
-        record(series, "detail-tools", "W", workspace, sample);
+        record(series, "detail-tools", "W", workspace, count.finish());
 
         let count = Count::start();
         let expansion = config::expand::indexed(&fixture.repo, &graph.sites, &selected).unwrap();
         assert_eq!(expansion.macro_name.as_deref(), Some("reviewed!"));
-        let sample = count.finish();
-        record(
-            series,
-            "detail-source",
-            "fixed",
-            workspace,
-            Sample(sample.0.clone()),
-        );
-        record(series, "detail-source", "W", workspace, sample);
+        record(series, "detail-source", "W", workspace, count.finish());
 
         let selection = Fixture::selection(1);
         let count = Count::start();
@@ -366,15 +349,18 @@ async fn config_and_scope(series: &mut Series) {
         scoped(series, &fixture, graph.sites.clone(), "W", workspace, 1).await;
         let run = fixture.human(series, workspace).await;
         let count = Count::start();
-        let requests = store::read_run_requests_only(&fixture.state, &run)
+        let place = crate::monitor::live::Place::Folder(
+            crate::platform::canonicalize(&fixture.repo).unwrap(),
+        );
+        let evidence = crate::monitor::live::current_run(&fixture.state, &place, &run)
             .await
             .unwrap();
-        assert!(graph.apply_run(&requests));
+        assert!(graph.apply_run(evidence));
         let mut sample = count.finish();
         sample
             .0
             .insert("workspace-scans", sample.0["workspace-reads"]);
-        record(series, "graph-run-finished", "fixed", workspace, sample);
+        record(series, "graph-run-finished", "W", workspace, sample);
     }
     for scope in [1, 2, 4, 8] {
         let fixture = Fixture::new(1_000, 8, 4);
@@ -431,13 +417,6 @@ async fn content_and_history(series: &mut Series) {
         sample.0.insert(
             "reads-per-file",
             sample.0["content-reads"] / fixture.files as f64,
-        );
-        record(
-            series,
-            "full-status",
-            "fixed",
-            files,
-            Sample(sample.0.clone()),
         );
         record(series, "full-status", "F", files, sample);
     }
