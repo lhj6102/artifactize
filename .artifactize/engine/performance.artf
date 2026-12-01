@@ -6,3 +6,23 @@ artf perf-complexity : markdown = {
     instruction = "Open @{artf self}. Approve the expected complexity, forbidden work, tolerances and reference-machine budgets, or report what should change."
   }
 }
+
+artf perf-bench : files = {
+  path = "crates/artifactize-core/src/tests/"
+  select = ["performance.rs"]
+
+  eval covers-contract : standard = {
+    title = "The benchmark measures the specified work independently"
+    red_at = "P1"
+    instruction = "Read @{artf perf-complexity}. Review @{artf self} for whether it measures every operation in the tables at its actual interface, varies only the named variable per series, and obtains bounds from the contract rather than copying them. Report missing measurements as well as measurements that would pass with the forbidden work."
+  }
+
+  eval synthetic : runtime(
+    command = "cargo",
+    args = ["test", "--locked", "-p", "artifactize-core", "--lib", "performance::synthetic_performance_contract", "--", "--ignored", "--exact", "--nocapture"],
+    timeout_ms = 900000,
+  ) = {
+    title = "Synthetic measurements meet the declared complexity"
+    deps = [perf-complexity, engine-core]
+  }
+}

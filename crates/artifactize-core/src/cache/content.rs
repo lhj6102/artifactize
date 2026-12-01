@@ -408,6 +408,8 @@ fn aggregate(
 }
 
 fn hash_file(mut file: File, path: &LogicalTarget, state: &mut State) -> Result<(), String> {
+    #[cfg(test)]
+    crate::performance::content_read();
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{path}: Content input must be a regular file."));
     }

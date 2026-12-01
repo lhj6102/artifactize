@@ -29,6 +29,8 @@ pub(crate) fn read_workspace_declarations_with(
     repo: &Path,
     environment: lang::Environment<'_>,
 ) -> Result<RepoConfig, ConfigError> {
+    #[cfg(test)]
+    crate::performance::workspace_read();
     let root =
         crate::platform::canonicalize(repo).map_err(|error| ConfigError::new(repo, error))?;
     let sources = sources(&root)?;
@@ -714,6 +716,8 @@ pub(super) fn logical_join(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
 }
 
 pub(super) fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    crate::performance::declaration_read();
     let mut source = String::new();
     crate::platform::open_regular(path)?.read_to_string(&mut source)?;
     Ok(source)
