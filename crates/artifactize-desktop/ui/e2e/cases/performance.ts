@@ -80,6 +80,12 @@ export const reference = scenario({
     const status = measureLinuxProcess(cli(), [...cliArgs, "status", "--json"], environment(fixture));
     const forecast = JSON.parse(status.stdout) as { artifacts?: unknown[]; evals?: unknown[] };
     assert.ok([0, 1].includes(status.status) && forecast.artifacts?.length && forecast.evals?.length, "reference status produced its forecast");
+    // One fingerprint job in a fresh state gives the serial time of the same work. It runs after
+    // the parallel pass, so a warmer page cache can only lower the reported speedup.
+    const serialArgs = ["--repo", reference, "--state-dir", nativePath(own.root, "serial-state"), "status", "--fingerprint-jobs", "1", "--json"];
+    const serial = measureLinuxProcess(cli(), serialArgs, environment(fixture));
+    const serialForecast = JSON.parse(serial.stdout) as { evals?: unknown[] };
+    assert.ok([0, 1].includes(serial.status) && serialForecast.evals?.length === forecast.evals.length, "serial reference status produced the same forecast");
 
     copyCheckout(reference, fixture.repo);
     initRepo(fixture);
@@ -108,7 +114,7 @@ export const reference = scenario({
     const run = await verifyWaiting(fixture, fixture.repo, ["--eval", `${PROBE}/approve`]);
     return { fixture, args: ["graph", "--repo", fixture.repo], data: {
       run, request: request(fixture, `${PROBE}/approve`).id, configSeconds: config.wall,
-      statusSeconds: status.wall, cpuFraction: status.cpuFraction, started, release,
+      statusSeconds: status.wall, parallelSpeedup: serial.wall / status.wall, started, release,
     } };
   },
   run: async (app, { data, fixture, root, evidence }) => {
@@ -128,10 +134,11 @@ export const reference = scenario({
     const pid = Number(readText(nativePath(root, "benchmark-app-pid")));
     record("config-check", "wall-seconds", data.configSeconds);
     record("full-status", "wall-seconds", data.statusSeconds);
-    record("full-status", "cpu-fraction", data.cpuFraction);
+    record("full-status", "parallel-speedup", data.parallelSpeedup);
     await app.chat.createFromDialog("repo / master");
     await app.chat.show("Graph");
-    await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked", "the reference declarations are visible", 120_000);
+    await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked" && await app.graph.hasTool("Find"), "the reference graph and its Find tool are visible", 120_000);
+    await app.graph.camera();
     const find = async (name: string) => {
       await app.graph.openFind();
       await app.graph.findText(name, (shown) => shown.entries.some((entry) => entry.name === name), `${name} is found`);

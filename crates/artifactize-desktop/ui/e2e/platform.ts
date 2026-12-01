@@ -17,7 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { availableParallelism, homedir, release } from "node:os";
+import { homedir, release } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, delimiter, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { callWindow, makeDirectory, nativePath, newDirectory, readTextIfExists, removeTree, replaceText, scratchDirectory, writeText, type NativePath } from "./portable.ts";
@@ -61,16 +61,15 @@ export function observeLinuxProcess(pid: number, every: number) {
   };
 }
 
-export function measureLinuxProcess(program: string, args: string[], env: Environment): { wall: number; cpuFraction: number; status: number; stdout: string } {
+export function measureLinuxProcess(program: string, args: string[], env: Environment): { wall: number; status: number; stdout: string } {
   if (!LINUX) throw new Error("the reference benchmark runs on its Linux host only");
   // Full status includes the workspace's eval rows. Bound captured data independently of budget checks.
   const outputLimit = 256 * 1024 * 1024;
-  const child = spawnSync("/usr/bin/time", ["-f", "reference-timing %e %U %S", program, ...args], { encoding: "utf8", maxBuffer: outputLimit, env: { ...env, LC_ALL: "C" } });
+  const child = spawnSync("/usr/bin/time", ["-f", "reference-timing %e", program, ...args], { encoding: "utf8", maxBuffer: outputLimit, env: { ...env, LC_ALL: "C" } });
   if (child.error) throw child.error;
-  const values = /^reference-timing ([\d.]+) ([\d.]+) ([\d.]+)$/m.exec(child.stderr);
+  const values = /^reference-timing ([\d.]+)$/m.exec(child.stderr);
   if (!values || child.status === null) throw new Error(`no timing for ${args.join(" ")}: ${child.stderr}`);
-  const [wall, user, system] = values.slice(1).map(Number);
-  return { wall, cpuFraction: (user + system) / (wall * availableParallelism()), status: child.status, stdout: child.stdout };
+  return { wall: Number(values[1]), status: child.status, stdout: child.stdout };
 }
 
 /** The modifier of the app's primary shortcuts as a person on this OS presses it. */

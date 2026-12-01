@@ -54,7 +54,7 @@ These apply on the Linux reference host, against lostbuilds-rs (about 18,000 Art
 | graph-node | wall-seconds | reference | max | 0.8 | 0 | workspace-sized work on a click |
 | graph-node | retained-bytes | reference | max | 67108864 | 0 | retaining pages from node reads |
 | full-status | wall-seconds | reference | max | 119 | 0 | slower than the previous two-minute reference |
-| full-status | cpu-fraction | reference | min | 0.7 | 0 | largely serial file work |
+| full-status | parallel-speedup | reference | min | 4 | 0 | largely serial file work |
 | desktop-soak | retained-bytes | N | order | 0 | 0.2 | accumulating pages from finished operations |
 | desktop-soak | wall-seconds | reference | min | 3600 | 0 | stopping before a full hour of observation |
 | desktop-soak | retained-bytes | reference | max | 268435456 | 0 | multi-GiB idle plateaus after operations settle |
