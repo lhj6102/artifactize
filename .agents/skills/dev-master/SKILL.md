@@ -125,7 +125,8 @@ A pull request is **ready** when both of these hold (regardless of whether
    and leave the pull request waiting; when it is RED, leave it for its worker.
 2. **CI green.** `gh pr checks N`: every job passed, judged by each job's own
    conclusion. Desktop E2E is informational on pull requests into `main` (it
-   blocks only `release/*` pushes and pull requests into `release/*`); record
+   blocks only on `release/*`: pushes, pull requests into it and manual runs
+   dispatched on a `release/*` branch); record
    its failures for the release phase instead of blocking the merge.
 
 For each ready pull request:
