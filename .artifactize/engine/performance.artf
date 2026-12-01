@@ -1,0 +1,8 @@
+artf perf-complexity : markdown = {
+  path = "project-specs/perf-complexity.md"
+
+  eval approved : human = {
+    title = "The owner approves the performance expectations"
+    instruction = "Open @{artf self}. Approve the expected complexity, forbidden work, tolerances and reference-machine budgets, or report what should change."
+  }
+}
