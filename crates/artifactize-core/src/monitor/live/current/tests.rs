@@ -52,7 +52,7 @@ async fn declarations_draw_the_graph_before_an_explicit_status_check() {
     assert_eq!(edges(&first), [("notes".into(), "app".into())]);
 
     let mut counts = Vec::new();
-    let current = scan(
+    let current = scan_scope(
         repo.path(),
         state.path(),
         &Selection::All,
@@ -91,7 +91,7 @@ async fn a_whole_holds_its_parts_without_edges_to_them_and_does_what_they_do() {
         )
         .unwrap();
     }
-    let current = scan(
+    let current = scan_scope(
         repo.path(),
         state.path(),
         &Selection::All,

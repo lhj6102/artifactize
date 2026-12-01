@@ -13,7 +13,9 @@ mod waiting;
 mod tests;
 
 pub use crate::store::Unreadable;
-pub use current::{Current, CurrentArtifact, CurrentEdge, CurrentEval, Plan, outline, scan};
+pub use current::{
+    Current, CurrentArtifact, CurrentEdge, CurrentEval, Plan, outline, scan, scan_scope,
+};
 pub use loader::{Input, Loader, OpenRun, Opened, Snapshot};
 pub use query::{DEFAULT, Query, Sort, complete, show};
 pub use starred::{star, star_artifact, starred, starred_artifacts};

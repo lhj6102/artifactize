@@ -666,7 +666,7 @@ async fn load(app: &App, branch: BranchKey, read: Read) -> Result<CurrentView, F
                         .and_then(|result| result),
                     Read::Status(selection) => {
                         stage.send_replace(Stage::Published);
-                        live::scan(
+                        live::scan_scope(
                             &workspace,
                             &state,
                             &selection,

@@ -208,49 +208,108 @@ pub fn outline(repo: &Path) -> Result<Current, String> {
     outline
 }
 
-/// An explicit forecast reports only its outstanding fingerprint count until it settles.
+/// Publish the graph before fingerprinting and the forecast afterward. Consumers that only
+/// need progress can use [`scan_scope`] rather than rebuilding views as work advances.
 pub async fn scan(
     repo: &Path,
     state: &Path,
-    selection: &Selection,
-    sites: Option<Arc<crate::config::SiteIndex>>,
     cancellation: CancellationToken,
-    mut progress: impl FnMut(usize) + Send,
+    mut publish: impl FnMut(Current) + Send,
 ) -> Result<Current, String> {
     let result = async {
-        let repo = repo.to_path_buf();
-        let indexed = sites.zip(selection.roots());
-        let config = crate::task::blocking(move || {
-            let scoped = indexed.and_then(|(sites, names)| {
-                sites
-                    .subset(
-                        &repo,
-                        names,
-                        crate::config::Evals::All,
-                        &crate::config::lang::process_environment,
-                    )
-                    .ok()
-            });
-            scoped.map_or_else(|| crate::config::read_workspace_declarations(&repo), Ok)
-        })
-        .await?
-        .map_err(|error| error.to_string())?;
+        let config = read_config(repo, &Selection::All, None).await?;
         let mut current = declared(&config);
-        let (status, cached) = crate::project::scan(
+        for artifact in &mut current.artifacts {
+            artifact.plan = Plan::Check;
+            artifact.reason = "Waiting for the requested status check.".into();
+            for eval in &mut artifact.evals {
+                eval.plan = Plan::Check;
+                eval.reason.clone_from(&artifact.reason);
+            }
+        }
+        for edge in &mut current.edges {
+            edge.plan = Plan::Check;
+        }
+        publish(current.clone());
+        let current = scan_config(
             config,
-            Some(state),
-            selection,
-            &VerifyOptions::default(),
+            current,
+            state,
+            &Selection::All,
             cancellation,
-            Some(&mut progress),
+            |_| {},
         )
         .await?;
-        current.apply_status(&status, &cached);
+        publish(current.clone());
         Ok(current)
     }
     .await;
     crate::platform::release_free_memory();
     result
+}
+
+/// An explicit forecast reports only its outstanding fingerprint count until it settles.
+pub async fn scan_scope(
+    repo: &Path,
+    state: &Path,
+    selection: &Selection,
+    sites: Option<Arc<crate::config::SiteIndex>>,
+    cancellation: CancellationToken,
+    progress: impl FnMut(usize) + Send,
+) -> Result<Current, String> {
+    let result = async {
+        let config = read_config(repo, selection, sites).await?;
+        let current = declared(&config);
+        scan_config(config, current, state, selection, cancellation, progress).await
+    }
+    .await;
+    crate::platform::release_free_memory();
+    result
+}
+
+async fn read_config(
+    repo: &Path,
+    selection: &Selection,
+    sites: Option<Arc<crate::config::SiteIndex>>,
+) -> Result<RepoConfig, String> {
+    let repo = repo.to_path_buf();
+    let indexed = sites.zip(selection.roots());
+    crate::task::blocking(move || {
+        let scoped = indexed.and_then(|(sites, names)| {
+            sites
+                .subset(
+                    &repo,
+                    names,
+                    crate::config::Evals::All,
+                    &crate::config::lang::process_environment,
+                )
+                .ok()
+        });
+        scoped.map_or_else(|| crate::config::read_workspace_declarations(&repo), Ok)
+    })
+    .await?
+    .map_err(|error| error.to_string())
+}
+
+async fn scan_config(
+    config: RepoConfig,
+    mut current: Current,
+    state: &Path,
+    selection: &Selection,
+    cancellation: CancellationToken,
+    mut progress: impl FnMut(usize) + Send,
+) -> Result<Current, String> {
+    let (status, cached) = crate::project::scan(
+        config,
+        Some(state),
+        selection,
+        &VerifyOptions::default(),
+        cancellation,
+        Some(&mut progress),
+    )
+    .await?;
+    current.apply_status(&status, &cached);
+    Ok(current)
 }
 
 fn declared(config: &RepoConfig) -> Current {

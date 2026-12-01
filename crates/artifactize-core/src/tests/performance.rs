@@ -220,7 +220,7 @@ impl Fixture {
     }
 
     async fn forecast(&self, selection: &Selection, sites: Arc<config::SiteIndex>) {
-        crate::monitor::live::scan(
+        crate::monitor::live::scan_scope(
             &self.repo,
             &self.state,
             selection,
