@@ -165,8 +165,19 @@ impl Memo {
         if metadata.len() > left {
             return Err(too_many_bytes());
         }
+        #[cfg(test)]
+        let measured_path = physical.clone();
+        let load = || {
+            read_blob(
+                &file,
+                path,
+                left,
+                #[cfg(test)]
+                &measured_path,
+            )
+        };
         let Ok(stamp) = Stamp::read(physical, &file, &metadata) else {
-            return read_blob(&file, path, left);
+            return load();
         };
         let cell = self
             .blobs
@@ -179,7 +190,7 @@ impl Memo {
         if let Some(saved) = blob.as_ref() {
             return Ok(saved.clone());
         }
-        let read = read_blob(&file, path, left)?;
+        let read = load()?;
         let after = file
             .metadata()
             .map_err(|error| format!("{path}: {error}"))?;
@@ -535,9 +546,14 @@ fn too_many_bytes() -> String {
     "Content inputs exceed 1 GiB; narrow fingerprint.files or add fingerprint.ignore.".into()
 }
 
-fn read_blob(mut file: &File, path: &LogicalTarget, limit: u64) -> Result<Blob, String> {
+fn read_blob(
+    mut file: &File,
+    path: &LogicalTarget,
+    limit: u64,
+    #[cfg(test)] physical: &std::path::Path,
+) -> Result<Blob, String> {
     #[cfg(test)]
-    crate::performance::content_read();
+    crate::performance::content_read(physical);
     let mut digest = Sha256::new();
     let mut bytes = 0;
     if path.ends_with(".artf") {

@@ -28,6 +28,7 @@ use crate::{
 };
 
 const WORKSPACE_SIZES: [usize; 4] = [1_000, 2_000, 4_000, 8_000];
+const ACTION_COUNTS: [usize; 4] = [1, 2, 4, 8];
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static DECLARATIONS: AtomicU64 = AtomicU64::new(0);
@@ -35,6 +36,7 @@ static UNRELATED: AtomicU64 = AtomicU64::new(0);
 static DECLARATION_SCOPE: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
 static WORKSPACES: AtomicU64 = AtomicU64::new(0);
 static CONTENT: AtomicU64 = AtomicU64::new(0);
+static FILE_READS: Mutex<Option<BTreeMap<PathBuf, u64>>> = Mutex::new(None);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 // A block can predate the measurement and be freed during it. Track the live total
 // continuously so both sides of its lifetime are counted even across sample boundaries.
@@ -64,8 +66,13 @@ pub(crate) fn workspace_read() {
     count(&WORKSPACES, 1);
 }
 
-pub(crate) fn content_read() {
-    count(&CONTENT, 1);
+pub(crate) fn content_read(path: &Path) {
+    if COUNTING.load(Relaxed) {
+        CONTENT.fetch_add(1, Relaxed);
+        if let Some(reads) = FILE_READS.lock().unwrap().as_mut() {
+            *reads.entry(path.to_owned()).or_default() += 1;
+        }
+    }
 }
 
 struct Allocations;
@@ -143,15 +150,32 @@ impl Drop for Count {
     }
 }
 
-struct Sample(BTreeMap<&'static str, f64>);
+struct FileReads;
 
-impl Sample {
-    fn retained(before: u64) -> Self {
-        let bytes = LIVE.load(Relaxed).saturating_sub(before);
-        Self(BTreeMap::from([("retained-bytes", bytes as f64)]))
+impl FileReads {
+    fn start(expected: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut reads = FILE_READS.lock().unwrap();
+        assert!(reads.is_none());
+        *reads = Some(expected.into_iter().map(|path| (path, 0)).collect());
+        Self
+    }
+
+    fn max(self) -> u64 {
+        let reads = FILE_READS.lock().unwrap().take().unwrap();
+        for (path, reads) in &reads {
+            assert_ne!(*reads, 0, "full-status skipped {path:?}");
+        }
+        reads.into_values().max().unwrap()
     }
 }
 
+impl Drop for FileReads {
+    fn drop(&mut self) {
+        *FILE_READS.lock().unwrap() = None;
+    }
+}
+
+struct Sample(BTreeMap<&'static str, f64>);
 type Series = BTreeMap<(&'static str, &'static str), Vec<(usize, Sample)>>;
 
 fn record(series: &mut Series, op: &'static str, axis: &'static str, size: usize, sample: Sample) {
@@ -162,10 +186,13 @@ struct Fixture {
     _root: tempfile::TempDir,
     repo: PathBuf,
     state: PathBuf,
-    files: usize,
 }
 
 impl Fixture {
+    fn input_name(n: usize) -> String {
+        format!("file-{n}.txt")
+    }
+
     fn new(workspace: usize, scope: usize, files: usize) -> Self {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
@@ -174,11 +201,7 @@ impl Fixture {
         fs::create_dir_all(&definitions).unwrap();
         fs::create_dir(&inputs).unwrap();
         for n in 0..files {
-            fs::write(
-                inputs.join(format!("file-{n}.txt")),
-                format!("content {n}\n"),
-            )
-            .unwrap();
+            fs::write(inputs.join(Self::input_name(n)), format!("content {n}\n")).unwrap();
         }
         fs::write(
             definitions.join("tools.artf"),
@@ -220,7 +243,6 @@ impl Fixture {
             _root: root,
             repo,
             state,
-            files,
         }
     }
 
@@ -505,13 +527,14 @@ async fn content(series: &mut Series) {
         fixture.forecast(&selection, sites).await;
         record(series, "scoped-status", "F", files, count.finish());
 
+        let inputs = crate::platform::canonicalize(&fixture.repo)
+            .unwrap()
+            .join("inputs");
+        let file_reads = FileReads::start((0..files).map(|n| inputs.join(Fixture::input_name(n))));
         let count = Count::start();
         fixture.status(&Selection::All).await;
         let mut sample = count.finish();
-        sample.0.insert(
-            "reads-per-file",
-            sample.0["content-reads"] / fixture.files as f64,
-        );
+        sample.0.insert("reads-per-file", file_reads.max() as f64);
         record(series, "full-status", "F", files, sample);
     }
 }
@@ -625,8 +648,40 @@ async fn apply_finished_run(
     assert!(graph.apply_run(evidence));
 }
 
+fn retained_since(before: u64) -> u64 {
+    LIVE.load(Relaxed).saturating_sub(before)
+}
+
+async fn record_retained(
+    series: &mut Series,
+    operation: &'static str,
+    mut measure: impl AsyncFnMut(usize) -> u64,
+) {
+    // Prime lazy executor and library state with the same action at the largest size.
+    measure(*ACTION_COUNTS.last().unwrap()).await;
+    for n in ACTION_COUNTS {
+        // The process-wide allocator can pick up incidental one-time allocations. A
+        // per-action leak raises every trial; an isolated allocation does not set the result.
+        const TRIALS: usize = 5;
+        let mut trials = [0; TRIALS];
+        for trial in &mut trials {
+            *trial = measure(n).await;
+        }
+        let bytes = trials.into_iter().min().unwrap();
+        if trials.iter().any(|&trial| trial != bytes) {
+            eprintln!("{operation}: retained-byte trials at N={n}: {trials:?}");
+        }
+        record(
+            series,
+            operation,
+            "N",
+            n,
+            Sample(BTreeMap::from([("retained-bytes", bytes as f64)])),
+        );
+    }
+}
+
 async fn repeated_actions(series: &mut Series) {
-    const REPEATS: [usize; 4] = [1, 2, 4, 8];
     let fixture = Fixture::new(1_000, 1, 4);
     let selected: ArtifactName = "selected".parse().unwrap();
     let selection = Selection::Artifact {
@@ -637,23 +692,26 @@ async fn repeated_actions(series: &mut Series) {
         .finished_runs(
             &fixture.state,
             &selection,
-            1 + REPEATS.into_iter().max().unwrap(),
+            1 + ACTION_COUNTS.last().unwrap(),
         )
         .await;
     let (initial, runs) = runs.split_first().unwrap();
     let place = live::Place::Folder(crate::platform::canonicalize(&fixture.repo).unwrap());
     let outline = live::outline(&fixture.repo).unwrap();
 
-    for n in REPEATS {
+    record_retained(series, "detail-open", async |n| {
         let before = LIVE.load(Relaxed);
         for _ in 0..n {
             open_detail(&fixture, &outline, &selected);
         }
-        record(series, "detail-open", "N", n, Sample::retained(before));
+        retained_since(before)
+    })
+    .await;
 
+    // Include the current forecast and evidence in each trial's baseline: replacing
+    // them should not retain an additional copy on any repetition.
+    record_retained(series, "scope-check", async |n| {
         let mut graph = outline.clone();
-        // Include the current forecast and evidence in the baselines: replacing them
-        // should not retain an additional copy on any repetition.
         let checked = fixture.forecast(&selection, graph.sites.clone()).await;
         graph.merge_scope(checked);
         assert_ne!(
@@ -665,23 +723,20 @@ async fn repeated_actions(series: &mut Series) {
             let checked = fixture.forecast(&selection, graph.sites.clone()).await;
             graph.merge_scope(checked);
         }
-        record(series, "scope-check", "N", n, Sample::retained(before));
-        drop(graph);
+        retained_since(before)
+    })
+    .await;
 
+    record_retained(series, "graph-run-finished", async |n| {
         let mut graph = outline.clone();
         apply_finished_run(&fixture, &place, &mut graph, initial).await;
         let before = LIVE.load(Relaxed);
         for run in &runs[..n] {
             apply_finished_run(&fixture, &place, &mut graph, run).await;
         }
-        record(
-            series,
-            "graph-run-finished",
-            "N",
-            n,
-            Sample::retained(before),
-        );
-    }
+        retained_since(before)
+    })
+    .await;
 }
 
 fn contract() -> String {
