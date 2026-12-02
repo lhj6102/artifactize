@@ -106,6 +106,30 @@ pub enum ChatTarget {
 }
 
 impl ChatTarget {
+    /// The target as this version runs it: a retired ACP preset ID becomes its agent's ID, and
+    /// a direct Codex target becomes the Codex agent, whose Chat runs over ACP.
+    fn current(self) -> Self {
+        match self {
+            Self::Acp { agent, config } => Self::Acp {
+                agent: artifactize_provider::agents::agent(agent.as_str())
+                    .and_then(|known| known.id.parse().ok())
+                    .unwrap_or(agent),
+                config,
+            },
+            Self::Direct {
+                backend:
+                    DirectBackend::Builtin {
+                        provider: HttpProvider::Codex,
+                    },
+                ..
+            } => Self::Acp {
+                agent: "codex".parse().expect("codex is a valid AgentId"),
+                config: Vec::new(),
+            },
+            other => other,
+        }
+    }
+
     pub fn direct(selection: DirectSelection) -> Self {
         Self::Direct {
             backend: selection.backend,
@@ -376,7 +400,8 @@ impl From<SessionWire> for Session {
                 .is_some_and(|legacy| legacy.backend.trim() == "antigravity");
         let target = wire
             .target
-            .or_else(|| wire.model.and_then(LegacyModelWire::migrate));
+            .or_else(|| wire.model.and_then(LegacyModelWire::migrate))
+            .map(ChatTarget::current);
         let legacy_migration_notice = wire.legacy_migration_notice
             || target
                 .as_ref()
@@ -813,10 +838,12 @@ impl Chat {
             }
         }
 
-        // Fall back to direct HTTP providers (Codex, OpenAI, Anthropic, Gemini + HTTP custom).
+        // Fall back to the API providers (OpenAI, Anthropic, Gemini + HTTP custom); Codex runs
+        // Chat as an agent, above.
         let providers = providers::list(&crate::credentials(&self.state)?)?;
         let mut direct_backends: Vec<DirectBackend> = HttpProvider::ALL
             .into_iter()
+            .filter(|provider| *provider != HttpProvider::Codex)
             .map(|provider| DirectBackend::Builtin { provider })
             .collect();
         direct_backends.extend(
@@ -1869,7 +1896,19 @@ impl Chat {
         selection: ChatTarget,
         previous: Option<&ChatTarget>,
     ) -> Result<ChatTarget, String> {
-        match selection {
+        if let ChatTarget::Direct {
+            backend:
+                DirectBackend::Builtin {
+                    provider: HttpProvider::Codex,
+                },
+            ..
+        } = selection
+        {
+            return Err(
+                "Codex runs Chat as an agent over ACP; choose Codex among the agents.".into(),
+            );
+        }
+        match selection.current() {
             ChatTarget::LegacyClaudeAgent { .. } => Err(
                 "Legacy claude-agent Chat execution has been retired. Choose an ACP Chat agent or a direct API provider."
                     .into(),
@@ -2141,3 +2180,6 @@ impl Drop for Active {
             .remove(&self.id);
     }
 }
+
+#[cfg(test)]
+mod tests;

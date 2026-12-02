@@ -91,6 +91,14 @@ impl Inventory {
         Ok(Self::new(providers.chain(codex)))
     }
 
+    /// The keys saved at `providers` only, for Chat: its agents keep their own sign-ins, which
+    /// artifactize does not read, while the Codex reviewer's sign-in is in [`Self::read`].
+    pub fn read_keys(providers: Option<&crate::auth::Location>) -> Self {
+        crate::auth::providers::secret_values(providers)
+            .map(Self::new)
+            .unwrap_or_else(|_| Self::withheld())
+    }
+
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         let mut secrets = Self::default();
         for value in values {

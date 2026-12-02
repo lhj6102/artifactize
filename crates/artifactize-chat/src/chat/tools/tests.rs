@@ -83,7 +83,7 @@ async fn direct_commands_run_in_the_workspace() {
     let state = scratch.path().join("chat-state");
     let profile = scratch.path().join("verify-profile");
     let owner = Owner::take(&state, Some(&profile)).unwrap();
-    let inventory = Inventory::read(None);
+    let inventory = Inventory::read_keys(None);
     let tools = Tools::new(&workspace, &owner, &inventory);
     assert!(tools.list().iter().any(|tool| tool.name == "run_command"));
     let result = tools.call(

@@ -131,18 +131,33 @@ pub enum Request {
         agent: AgentId,
         scope: TrustScope,
     },
-    AntigravityStatus,
-    AntigravityLogout,
-    AntigravityLoginStart,
-    AntigravityLoginState {
+    /// A built-in agent's CLI sign-in, as the CLI reports it.
+    SignInStatus {
+        agent: AgentId,
+    },
+    SignOut {
+        agent: AgentId,
+    },
+    SignInStart {
+        agent: AgentId,
+    },
+    SignInState {
         id: String,
     },
-    AntigravityLoginPaste {
+    SignInPaste {
         id: String,
         code: String,
     },
-    AntigravityLoginCancel {
+    SignInCancel {
         id: String,
+    },
+    /// The pinned spec of a built-in agent's Chat adapter, for consent before it is installed.
+    AdapterSpec {
+        agent: AgentId,
+    },
+    AdapterInstall {
+        agent: AgentId,
+        spec: Box<RegistryInstallSpec>,
     },
     #[doc(hidden)]
     PluginPipe {
@@ -201,7 +216,8 @@ pub enum Reply {
     AgentAvailability(Box<AgentAvailability>),
     CustomAgent(Box<CustomAgent>),
     Registry(Vec<RegistryEntry>),
-    Antigravity(AntigravityStatus),
+    SignIn(SignInStatus),
+    AdapterSpec(Box<RegistryInstallSpec>),
     Login(LoginState),
     Plugins(Vec<Plugin>),
 }

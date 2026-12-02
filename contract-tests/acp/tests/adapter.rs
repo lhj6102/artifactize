@@ -1419,7 +1419,7 @@ fn antigravity_uses_native_login_and_isolated_status_and_models() {
 #[tokio::test]
 #[ignore = "a test subprocess sets fixture-local program lookup and observations"]
 async fn native_catalog_fixture() {
-    use artifactize_acp::antigravity;
+    use artifactize_acp::sign_in;
     let root = PathBuf::from(std::env::var_os("ACP_CONTRACT_ROOT").unwrap());
     let workspace = root.join("workspace");
     let state = root.join("state");
@@ -1452,11 +1452,17 @@ async fn native_catalog_fixture() {
                     process.terminate().await;
                 }
             }
-            "status" => assert!(matches!(antigravity::status(&Inventory::default()).await.state, antigravity::State::SignedIn { .. }), "ACP-OWNS: native status"),
-            "models" => assert!(antigravity::models(Some(&workspace), &Inventory::default()).await.unwrap().iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models"),
+            "status" => assert!(matches!(sign_in::status(&id, &State::at(&state), None, &Inventory::default()).await.state, sign_in::State::SignedIn { .. }), "ACP-OWNS: native status"),
+            "models" => {
+                let availability = catalog::probe_agent(&id, &State::at(&state), Some(&workspace), true).await;
+                let AgentAvailability::Ready { models, .. } = availability else {
+                    panic!("ACP-OWNS: native models probe: {availability:?}")
+                };
+                assert!(models.iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models");
+            }
             "login" => {
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                antigravity::login_with(pasted, &Inventory::default(), |prompt| {
+                sign_in::login_with(&id, pasted, &Inventory::default(), |prompt| {
                     assert_eq!(prompt.url.host_str(), Some("accounts.google.com"), "ACP-OWNS: URL from native CLI");
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();

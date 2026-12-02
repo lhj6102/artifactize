@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn agent_environment_drops_runtime_startup_overrides_even_when_explicit() {
-    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap());
+    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap(), None);
     let blocked = [
         "BASH_ENV",
         "ENV",
@@ -152,4 +152,27 @@ async fn launch_plan_errors_are_scrubbed_with_the_explicit_profile() {
             "a provider key escaped the ACP edge"
         );
     }
+}
+
+#[test]
+fn the_built_in_agents_are_the_provider_catalogs_and_keep_their_earlier_names() {
+    let ids: Vec<_> = PRESETS.iter().map(|preset| preset.id).collect();
+    let catalog: Vec<_> = agents::AGENTS.iter().map(|agent| agent.id).collect();
+    assert_eq!(ids, catalog);
+    for (former, current) in [("claude-acp", "claude"), ("codex-acp", "codex")] {
+        assert_eq!(preset_by_id(former).unwrap().id, current);
+    }
+    assert!(preset_by_id("gemini-cli").is_none());
+    // A built-in agent's Chat adapter is set up from the agent, never as a Registry agent.
+    for adapter in ["claude-acp", "codex-acp", "pi-acp"] {
+        assert!(is_builtin_preset(adapter), "{adapter}");
+    }
+    let claude = AgentSpec::from_preset(preset_by_id("claude").unwrap(), None);
+    assert_eq!(claude.program, "claude-agent-acp");
+    assert!(claude.args.is_empty());
+    assert_eq!(claude.login_action, "claude auth login");
+    let antigravity = AgentSpec::from_preset(preset_by_id("antigravity").unwrap(), None);
+    assert_eq!(antigravity.program, "agy");
+    assert_eq!(antigravity.args, ["acp"]);
+    assert_eq!(AgentSpec::of_cli(preset_by_id("pi").unwrap()).program, "pi");
 }
