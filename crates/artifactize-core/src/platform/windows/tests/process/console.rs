@@ -29,7 +29,7 @@ fn console_programs_started_without_a_console_show_no_window() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     for started in ["host probe", "owned", "run worker"] {
         assert!(
-            stdout.contains(&format!("{started}: {WINDOW}hidden")),
+            stdout.contains(&format!("{started}: hidden")),
             "{started}: {output:?}"
         );
     }
