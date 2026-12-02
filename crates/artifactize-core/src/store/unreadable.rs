@@ -136,11 +136,11 @@ pub(super) fn in_runs(
 ) -> Result<std::collections::BTreeMap<crate::types::RunId, Vec<Unreadable>>, Error> {
     let mut statement = db.prepare_cached(
         "WITH page(id) AS (SELECT value FROM json_each(?1))
-        SELECT r.id,'run',r.id,r.data FROM runs r JOIN page p ON p.id=r.id
-        UNION ALL SELECT d.run_id,'definitions',d.run_id,d.data FROM run_definitions d JOIN page p ON p.id=d.run_id
-        UNION ALL SELECT q.run_id,'request',q.id,q.data FROM requests q JOIN page p ON p.id=q.run_id
-        UNION ALL SELECT q.run_id,'execution',e.id,e.data FROM (SELECT DISTINCT run_id,execution_id FROM requests WHERE run_id IN (SELECT id FROM page) AND execution_id IS NOT NULL) q JOIN executions e ON e.id=q.execution_id
-        UNION ALL SELECT json_extract(e.data,'$.provenance.runId'),'execution',e.id,e.data FROM executions e WHERE json_extract(e.data,'$.provenance.runId') IN (SELECT id FROM page)",
+        SELECT r.id,'run',r.id,r.data,NULL FROM runs r JOIN page p ON p.id=r.id
+        UNION ALL SELECT d.run_id,'definitions',d.run_id,d.data,d.body FROM run_definitions d JOIN page p ON p.id=d.run_id
+        UNION ALL SELECT q.run_id,'request',q.id,q.data,NULL FROM requests q JOIN page p ON p.id=q.run_id
+        UNION ALL SELECT q.run_id,'execution',e.id,e.data,NULL FROM (SELECT DISTINCT run_id,execution_id FROM requests WHERE run_id IN (SELECT id FROM page) AND execution_id IS NOT NULL) q JOIN executions e ON e.id=q.execution_id
+        UNION ALL SELECT json_extract(e.data,'$.provenance.runId'),'execution',e.id,e.data,NULL FROM executions e WHERE json_extract(e.data,'$.provenance.runId') IN (SELECT id FROM page)",
     )?;
     let records = statement.query_map([serde_json::to_string(runs)?], |row| {
         Ok((
@@ -148,21 +148,22 @@ pub(super) fn in_runs(
             row.get::<_, RecordKind>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     let mut unreadable: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
     let mut seen = BTreeSet::new();
     for record in records {
-        let (run, kind, id, data) = record?;
+        let (run, kind, id, data, body) = record?;
         if !seen.insert((run.clone(), kind, id.clone())) {
             continue;
         }
         let error = match kind {
             RecordKind::Run => decode::<super::Run>("run", &id, &data).err(),
             // A Run whose definitions do not read is an unreadable Run.
-            RecordKind::Definitions => {
-                decode::<super::definitions::Definitions>("run", &id, &data).err()
-            }
+            RecordKind::Definitions => super::run_record::text(db, &id, data, body)?
+                .and_then(|text| decode::<super::definitions::Definitions>("run", &id, &text))
+                .err(),
             RecordKind::Request => decode::<super::Request>("request", &id, &data).err(),
             RecordKind::Execution => decode::<super::Execution>("execution", &id, &data).err(),
         };

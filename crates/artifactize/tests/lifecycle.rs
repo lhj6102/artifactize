@@ -372,6 +372,7 @@ async fn status_reports_only_latest_attempts_in_its_required_scope() {
     {
         let db = Connection::open(state.join(DATABASE)).unwrap();
         // Create the same saved history without the new attempt index to exercise upgrade.
+        support::schema::fourteen(&db);
         db.execute_batch(
             "DROP TRIGGER request_attempt_insert;
             DROP TRIGGER request_attempt_delete;
