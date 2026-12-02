@@ -6,7 +6,7 @@
 
 ```sh
 artifactize-desktop                                       # Verify에서 전체 프로젝트 목록 열기
-artifactize-desktop monitor --repo PATH                   # Verify에서 PATH의 브랜치 열기
+artifactize-desktop --repo PATH                           # Verify에서 PATH의 브랜치 열기(`monitor --repo PATH`도 됨)
 artifactize-desktop review [REQUEST_ID] [--reviewer NAME] # Review에서 가장 최근 대기 요청 또는 지정한 요청 열기
 artifactize-desktop graph --repo PATH                     # Chat의 Graph 보기에서 PATH의 Current 열기
 artifactize monitor [PATH | --repo PATH | --all]          # Verify를 여는 CLI 단축 명령
@@ -26,7 +26,7 @@ Chat 세션은 해당 브랜치의 워크트리에서 작업합니다. 그곳에
 1. **New chat**을 클릭하고 활성 브랜치를 고르세요. 해당 브랜치에서 마지막으로 쓴 대상이 아직 사용 가능하면 그대로 제안합니다. 그렇지 않으면 사용 가능한 모델이나 에이전트를 선택합니다. 아무 대상도 고르지 않고 **Create**를 누른 뒤 **Graph**에서 Current를 열 수 있습니다. 메시지를 보내기 전에는 입력란에서 대상을 고르세요. Pane에는 프로젝트별로 세션이 묶여 최신순으로 표시되고, 각 줄에 브랜치가 나옵니다. 첫 메시지를 보내면 세션 제목이 생깁니다.
 2. 입력란 아래의 선택 메뉴를 열면 다음 답변에 사용할 모델을 고를 수 있습니다. 사용할 수 있는 에이전트와 준비된 API 프로바이더가 **Settings → Agents**와 같은 순서로 각자의 모델을 보여 줍니다. **Manage agents**를 누르면 **Settings → Agents**로 이동합니다.
 3. 메시지를 쓰고 **Send**를 클릭하거나 Enter를 누르세요. Shift+Enter로 줄을 바꿉니다. ACP 에이전트에 대해 **Trust workspace**가 열리면 에이전트, 신뢰 범위, 실행 파일을 확인한 뒤 **Trust and continue**를 누르세요. 답변은 생성되는 대로 표시됩니다. 권한 요청이 나오면 대화에서 응답하세요. **Stop**을 클릭하거나 입력란에서 Esc를 누르면 작업을 중단합니다. 대화 기록은 그대로 남고 Verify가 이미 접수한 Run도 계속 실행됩니다.
-4. 세션을 **Graph**로 바꾸면 그 브랜치의 Current가 보입니다. 현재 워크트리의 선언과 다음 verify에서 예상되는 결과를 보여 주며 `artifactize status`와 비슷합니다. **Refresh**를 클릭하면 다시 확인하고, [선언을 읽을](#read-definitions-in-current) 때도 Current를 사용합니다. 입력란이 그래프 위에 떠 있어서 그래프를 보면서 에이전트에게 메시지를 쓸 수 있습니다.
+4. 세션을 **Graph**로 바꾸면 그 브랜치의 Current가 보입니다. 현재 워크트리의 선언과 다음 verify에서 예상되는 결과를 보여 주며 `artifactize status`와 비슷합니다. 처음에는 확인하지 않은 상태입니다. Artifact를 선택하면 그 범위를 확인하고, **Check all**을 누르면 워크트리 전체를 확인합니다(**Cancel check**로 중단). **Refresh**는 상태를 확인하지 않고 선언만 다시 읽습니다. [선언을 읽을](#read-definitions-in-current) 때도 Current를 사용합니다. 입력란이 그래프 위에 떠 있어서 그래프를 보면서 에이전트에게 메시지를 쓸 수 있습니다.
 5. MCP 플러그인을 연결했다면 에이전트에게 작업을 검증해 달라고 요청하세요. Run ID를 보관해 두고 **Verify**에서 해당 Run을 확인합니다. 남은 승인 요청은 담당자가 **Review**에서 처리하도록 넘기세요.
 
 ### Current에서 선언 읽기 {#read-definitions-in-current}
@@ -93,11 +93,11 @@ Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artif
 ## Verify: 브랜치와 타임라인 {#pane}
 
 - **검색**: 일반 검색어는 프로젝트와 브랜치 이름에서 찾습니다. `repo:`나 `branch:`를 쓰면 해당 항목에서만 찾습니다. `sort:recent`(기본값) 또는 `sort:name`으로 목록을 정렬합니다. 입력하는 동안 조건에 쓸 키와 값이 제안됩니다.
-- **브랜치**: Run 기록이 있는 프로젝트의 활성 브랜치와 Git을 쓰지 않는 프로젝트 폴더를 표시합니다. `--repo`로 연 프로젝트도 목록에 나옵니다. 브랜치를 클릭하면 타임라인을 펼치고 가장 최근 Run을 엽니다. 왼쪽 화살표를 누르면 Run을 열지 않고 타임라인만 접거나 펼칩니다. 타임라인에는 Run만 나옵니다. 맨 위에는 실행 중인 Run이 표시되고, 그 아래에는 저장된 Run이 최신순으로 나옵니다. **Older runs**로 이전 Run을 더 불러옵니다. Run이 없는 브랜치는 그렇다고 알려 주고 **Open in Chat**을 보여 줍니다. 이 버튼을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 브랜치에 세션이 아직 없으면 그 브랜치로 **New chat**이 열리므로, 세션을 만든 뒤 **Graph**로 전환하면 Current를 볼 수 있습니다. 별표를 누른 브랜치는 목록에서 별표 없는 브랜치보다 위에 표시됩니다.
+- **브랜치**: Run 기록이 있는 프로젝트의 활성 브랜치와 Git을 쓰지 않는 프로젝트 폴더를 표시합니다. `--repo`로 연 프로젝트도 목록에 나옵니다. 브랜치를 클릭하면 타임라인을 펼치고 가장 최근 Run을 엽니다. 왼쪽 화살표를 누르면 Run을 열지 않고 타임라인만 접거나 펼칩니다. 타임라인에는 Run만 나옵니다. 맨 위에는 실행 중인 Run이 표시되고, 그 아래에는 저장된 Run이 최신순으로 나옵니다. **Older runs**로 이전 Run을 더 불러옵니다. Run이 없는 브랜치는 그렇다고 알려 주고 **Open in Chat**을 보여 줍니다. 이 버튼을 누르면 그 브랜치에서 작업할 수 있는 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 작업할 수 있는 세션이 없으면 가장 최근에 저장된 세션을 열고 그 이유를 보여 줍니다. 브랜치에 세션이 아직 없으면 그 브랜치로 **New chat**이 열리므로, 세션을 만든 뒤 **Graph**로 전환하면 Current를 볼 수 있습니다. 별표를 누른 브랜치는 목록에서 별표 없는 브랜치보다 위에 표시됩니다.
 
 ## Verify: Run, Detail {#current}
 
-- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 Run 결과와 실패하거나 대기 중인 eval을 볼 수 있습니다. **Provenance**를 펼치면 Run을 시작한 곳이 CLI, MCP 클라이언트, Chat 세션 중 어디인지 알 수 있습니다. Chat에서 시작한 Run이라면 Verify 헤더의 **Chat · {session title}**을 눌러 해당 세션에서 Run이 언급된 곳으로 이동하세요. 이와 별도로 **Open in Chat**을 누르면 그 브랜치의 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
+- **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 Run 결과와 실패하거나 대기 중인 eval을 볼 수 있습니다. **Provenance**를 펼치면 Run을 시작한 곳이 CLI, MCP 클라이언트, Chat 세션 중 어디인지 알 수 있습니다. Chat에서 시작한 Run이라면 Verify 헤더의 **Chat · {session title}**을 눌러 해당 세션에서 Run이 언급된 곳으로 이동하세요. 이와 별도로 **Open in Chat**을 누르면 그 브랜치에서 작업할 수 있는 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 작업할 수 있는 세션이 없으면 가장 최근에 저장된 세션을 열고 그 이유를 보여 줍니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
 - **Artifact Graph와 Detail**: **Find**로 Artifact, eval, 즐겨찾기로 이동합니다. 배경을 드래그해 화면을 옮기고, 스크롤로 확대·축소합니다. **Fit View**로 그래프 전체를 화면에 맞춥니다. 일부가 화면 밖에 있으면 **Navigator**가 나타납니다. 노드를 클릭하면 오른쪽에 **Detail**이 열립니다. eval을 클릭하면 요약과 Agent 대화 기록 또는 Runtime 로그를 확인할 수 있습니다. Artifact 탭에는 eval, 인접 Artifact, Human 도구가 나옵니다. 리뷰를 맡지 않고도 현재 워크트리에서 그 도구를 실행할 수 있습니다.
 - **Human 리뷰 링크**: Run의 Artifact Detail에서 대기 중인 Human eval을 **Claim to review**로 맡거나 **Release claim**으로 담당을 해제합니다. **Open in Review**를 누르면 Review에서 해당 요청을 엽니다. 두 화면에서 같은 담당 상태와 초안을 사용합니다.
 
