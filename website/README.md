@@ -112,7 +112,8 @@ All brand files live in the top-level `assets/brand/`, outside `website/`.
 `assets/brand/artifactize-icon.svg` is the owner's original and the single source
 of truth. Edit only that artwork, never its generated outputs. The generator
 derives the cropped header mark, README PNG, standalone square favicons and opaque
-Apple icon in that same folder, plus the 1200×630 social cards: `og.jpg` and
+Apple icon in that same folder, the transparent Windows package logos in `msix/` (copied
+into the Store MSIX by `.github/scripts/build-msix.ps1`), plus the 1200×630 social cards: `og.jpg` and
 `og.ko.jpg` show the example graph from `assets/others/graph-example.en.png` and
 `.ko.png` at the card's height, their edge columns repeated out to its width. The
 1280×640 `github-social-preview.jpg` is the same English card at the 2:1 size GitHub
