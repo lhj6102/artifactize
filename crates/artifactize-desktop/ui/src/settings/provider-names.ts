@@ -1,13 +1,11 @@
-// The built-in eval/direct providers' names as Settings and Chat show them; a custom provider
-// shows by its own name.
+// The built-in API providers' names as Settings and Chat show them; a custom provider shows by
+// its own name.
 import type { Provider } from "../ipc/client";
 
 export const PROVIDER_NAMES: Record<Provider, string> = {
-  codex: "Codex",
-  "claude-agent": "Claude Agent",
   openai: "OpenAI",
   anthropic: "Anthropic",
-  gemini: "Gemini",
+  gemini: "Gemini API",
 };
 
 /** A provider's name as shown: a built-in one's, else the custom provider's own. */

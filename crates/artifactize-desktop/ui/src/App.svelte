@@ -40,6 +40,7 @@
     call(commands.launch()).then(
       (view) => {
         app.start(view);
+        void app.onboard();
       },
       (error) => (app.failure = message(error)),
     );

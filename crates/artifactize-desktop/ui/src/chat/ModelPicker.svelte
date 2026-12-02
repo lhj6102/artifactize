@@ -1,14 +1,15 @@
 <script lang="ts">
-  // Target & Config Picker (J-CHAT-MODEL, D-CHAT-7): groups ready ACP Chat agents (with live
-  // config options whose choices carry approval warnings) above direct HTTP API
-  // providers, ending with Manage chat agents and Connect provider.
+  // Target & Config Picker (J-CHAT-MODEL, D-CHAT-7): Settings' one list, every ready agent and
+  // then every API provider set up, each a group of its models with their reasoning efforts in
+  // shared columns (an agent's thought levels), an agent's mode one more row under its models;
+  // Manage agents ends the menu.
   import type { Attachment } from "svelte/attachments";
   import { getAppState } from "../shell/app.svelte";
   import { composing } from "../shell/keys";
   import { raisedRoom } from "../shell/raised-room";
   import Icon from "../shell/Icon.svelte";
   import { providerName } from "../settings/provider-names";
-  import type { ChatConfigOption, ChatConfigSelection, ChatDirectBackend, ChatSession } from "../ipc/client";
+  import type { ChatConfigChoice, ChatConfigOption, ChatConfigSelection, ChatDirectBackend, ChatSession } from "../ipc/client";
   import { directBackendName, triggerSummary, type MenuAgent, type MenuProvider } from "./model-providers";
 
   let { session }: { session: ChatSession } = $props();
@@ -26,63 +27,73 @@
     target ? triggerSummary(target, c.agents.map((item) => item.entry), activeAgentOptions) : null,
   );
   const query = $derived(c.modelQuery.trim().toLowerCase());
+  const matches = (...values: string[]) => values.some((value) => value.toLowerCase().includes(query));
 
-  const filteredAgents = $derived.by(() =>
-    c.agents.filter((item: MenuAgent) => {
-      if (item.availability.kind === "missing" || item.availability.kind === "notSetUp") return false;
-      if (!query) return true;
-      if (
-        item.entry.name.toLowerCase().includes(query) ||
-        item.entry.id.toLowerCase().includes(query)
-      ) {
-        return true;
-      }
-      if (item.availability.kind === "ready") {
-        return item.availability.configOptions.some((opt) =>
-          opt.choices.some(
-            (choice) =>
-              choice.name.toLowerCase().includes(query) || choice.value.toLowerCase().includes(query),
-          ),
-        );
-      }
-      return false;
+  /** An agent's group: its model rows (the model option's choices, or the agent alone when it
+   * offers none), its thought levels as efforts, and its other options (Mode) as rows. */
+  type AgentGroup = {
+    item: MenuAgent;
+    options: ChatConfigOption[];
+    model: ChatConfigOption | null;
+    thought: ChatConfigOption | null;
+    rows: ChatConfigChoice[];
+    extra: ChatConfigOption[];
+  };
+
+  function agentOptionsFor(item: MenuAgent): ChatConfigOption[] {
+    if (target?.engine === "acp" && target.agent === item.entry.id && liveOptions.length > 0) return liveOptions;
+    return item.availability.kind === "ready" ? item.availability.configOptions : [];
+  }
+
+  const agentGroups = $derived.by(() =>
+    c.agents.flatMap<AgentGroup>((item) => {
+      if (item.availability.kind === "missing" || item.availability.kind === "notSetUp") return [];
+      const options = agentOptionsFor(item);
+      const model = options.find((opt) => opt.category === "model") ?? null;
+      const thought = options.find((opt) => opt.category === "thought_level") ?? null;
+      const extra = options.filter((opt) => opt.category === "mode");
+      const named = matches(item.entry.name, item.entry.id);
+      const rows = (model?.choices ?? []).filter((choice) => !query || named || matches(choice.name, choice.value));
+      if (query && !named && rows.length === 0) return [];
+      return [{ item, options, model, thought, rows, extra: query && !named ? [] : extra }];
     }),
-  );
-
-  const unavailableAgents = $derived(
-    c.agents
-      .filter((item) => item.availability.kind === "missing" || item.availability.kind === "notSetUp")
-      .map((item) => item.entry.name),
   );
 
   const groups = $derived.by(() =>
     c.providers.flatMap<MenuProvider & { name: string }>(({ provider, directBackend, listing }) => {
       if (listing.kind === "notSetUp") return [];
       const name = providerName(provider);
-      const matchesProvider = name.toLowerCase().includes(query) || provider.toLowerCase().includes(query);
+      const matchesProvider = matches(name, provider);
       if (listing.kind !== "models") return query ? [] : [{ provider, directBackend, name, listing }];
       const models = matchesProvider
         ? listing.models
-        : listing.models.filter(({ slug, displayName }) =>
-            [slug, displayName].some((value) => value.toLowerCase().includes(query)),
-          );
+        : listing.models.filter(({ slug, displayName }) => matches(slug, displayName));
       return models.length || (!query && matchesProvider)
         ? [{ provider, directBackend, name, listing: { kind: "models" as const, models } }]
         : [];
     }),
   );
 
+  /** One column per effort any listed model offers, an API provider's or an agent's thought
+   * level, so an effort stands in one place down the menu. */
   const efforts = $derived([
-    ...new Set(
-      c.providers.flatMap(({ listing }) =>
+    ...new Set([
+      ...agentGroups.flatMap(({ thought }) => (thought?.choices ?? []).map((choice) => choice.value)),
+      ...c.providers.flatMap(({ listing }) =>
         listing.kind === "models" ? listing.models.flatMap((item) => item.efforts) : [],
       ),
-    ),
+    ]),
   ]);
+  /** A Mode row's cells: as many as the widest of its choices and the effort columns. */
+  const modeCells = $derived(Math.max(efforts.length, ...agentGroups.flatMap(({ extra }) => extra.map((opt) => opt.choices.length))));
 
-  const unconfigured = $derived(
-    c.providers.filter(({ listing }) => listing.kind === "notSetUp").map(({ provider }) => providerName(provider)),
-  );
+  /** What is not set up yet, agents and API providers together (D-CHAT-7). */
+  const notSetUp = $derived([
+    ...c.agents
+      .filter((item) => item.availability.kind === "missing" || item.availability.kind === "notSetUp")
+      .map((item) => item.entry.name),
+    ...c.providers.filter(({ listing }) => listing.kind === "notSetUp").map(({ provider }) => providerName(provider)),
+  ]);
 
   let trigger: HTMLButtonElement;
 
@@ -108,51 +119,74 @@
     };
   };
 
-  function agentOptionsFor(item: MenuAgent): ChatConfigOption[] {
-    if (target?.engine === "acp" && target.agent === item.entry.id && liveOptions.length > 0) {
-      return liveOptions;
-    }
-    return item.availability.kind === "ready" ? item.availability.configOptions : [];
-  }
-
   function pickDirect(directBackend: ChatDirectBackend, model: string, effort: string | null) {
     trigger.focus({ preventScroll: true });
     void c.setTarget(session.id, { engine: "direct", backend: directBackend, model, effort });
   }
 
-  function pickAgent(agentId: string, options: ChatConfigOption[]) {
+  /** The agent with these option values set over the session's (or the agent's current) ones. */
+  function pickAgent(group: AgentGroup, set: { option: ChatConfigOption; value: string }[]) {
     trigger.focus({ preventScroll: true });
-    const existing = target?.engine === "acp" && target.agent === agentId ? (target.config ?? []) : [];
-    const config: ChatConfigSelection[] =
-      existing.length > 0
-        ? existing
-        : options
+    const agentId = group.item.entry.id;
+    const base: ChatConfigSelection[] =
+      target?.engine === "acp" && target.agent === agentId && (target.config ?? []).length > 0
+        ? [...(target.config ?? [])]
+        : group.options
             .filter((opt) => opt.currentValue !== "")
             .map((opt) => ({ id: opt.id, value: opt.currentValue, category: opt.category }));
+    const changed = set.map(({ option }) => option.id);
+    const config = [
+      ...base.filter((item) => !changed.includes(item.id)),
+      ...set.map(({ option, value }) => ({ id: option.id, value, category: option.category })),
+    ];
     void c.setTarget(session.id, { engine: "acp", agent: agentId, config });
   }
 
-  function pickAgentOption(agentId: string, options: ChatConfigOption[], option: ChatConfigOption, value: string) {
-    trigger.focus({ preventScroll: true });
-    const base =
-      target?.engine === "acp" && target.agent === agentId
-        ? [...(target.config ?? [])]
-        : options
-            .filter((opt) => opt.currentValue !== "")
-            .map((opt) => ({ id: opt.id, value: opt.currentValue, category: opt.category }));
-    const next = base.filter((item) => item.id !== option.id);
-    next.push({ id: option.id, value, category: option.category });
-    void c.setTarget(session.id, { engine: "acp", agent: agentId, config: next });
-  }
-
-  function currentOptionValue(agentId: string, option: ChatConfigOption): string {
-    if (target?.engine === "acp" && target.agent === agentId) {
+  function current(group: AgentGroup, option: ChatConfigOption | null): string | null {
+    if (!option) return null;
+    if (target?.engine === "acp" && target.agent === group.item.entry.id) {
       const saved = (target.config ?? []).find((item) => item.id === option.id);
       if (saved) return saved.value;
     }
     return option.currentValue;
   }
+
+  const isAgent = (group: AgentGroup) => target?.engine === "acp" && target.agent === group.item.entry.id;
 </script>
+
+{#snippet efforted(group: AgentGroup, choice: ChatConfigChoice | null, name: string)}
+  {@const selected = isAgent(group) && (choice === null || current(group, group.model) === choice.value)}
+  {@const thought = current(group, group.thought)}
+  {@const offered = new Set((group.thought?.choices ?? []).map((each) => each.value))}
+  <div class="item-row" class:selected role="presentation">
+    <button
+      class="item name"
+      role="menuitemradio"
+      aria-checked={selected}
+      disabled={c.choosing.has(session.id)}
+      onclick={() => pickAgent(group, choice && group.model ? [{ option: group.model, value: choice.value }] : [])}
+    >{name}</button>
+    {#each efforts as effort (effort)}
+      {#if group.thought && offered.has(effort)}
+        {@const thoughtOption = group.thought}
+        <button
+          class="item effort"
+          role="menuitemradio"
+          aria-label={`${name} · ${effort}`}
+          aria-checked={selected && thought === effort}
+          disabled={c.choosing.has(session.id)}
+          onclick={() =>
+            pickAgent(group, [
+              ...(choice && group.model ? [{ option: group.model, value: choice.value }] : []),
+              { option: thoughtOption, value: effort },
+            ])}
+        >{thoughtOption.choices.find((each) => each.value === effort)?.name ?? effort}</button>
+      {:else}
+        <span class="effort" aria-hidden="true"></span>
+      {/if}
+    {/each}
+  </div>
+{/snippet}
 
 <div class="picker" {@attach dismiss}>
   <button
@@ -171,69 +205,63 @@
       class="menu"
       {@attach room}
       role="menu"
-      aria-label="Chat agents and models"
-      style:--effort-width={`${efforts.length * 52}px`}
+      aria-label="Targets"
+      style:--effort-width={`${modeCells * 52}px`}
     >
       <input
         class="filter"
         type="search"
-        aria-label="Filter agents and models"
-        placeholder="Filter agents and models"
+        aria-label="Filter targets"
+        placeholder="Filter targets"
         value={c.modelQuery}
         oninput={(event) => (c.modelQuery = event.currentTarget.value)}
         {@attach focus}
       />
       {#if c.providerError}<p class="note failed">{c.providerError}</p>{/if}
 
-      {#if filteredAgents.length > 0}
-        <div role="group" aria-label="Chat Agents">
-          <p class="label">Chat Agents</p>
-          {#each filteredAgents as item (item.entry.id)}
-            {@const options = agentOptionsFor(item)}
-            {@const selected = target?.engine === "acp" && target.agent === item.entry.id}
-            {#if item.availability.kind === "loading"}
-              <p class="note">{item.entry.name}: Probing…</p>
-            {:else if item.availability.kind === "failed"}
-              <p class="note failed">{item.entry.name}: {item.availability.error}</p>
-            {:else if item.availability.kind === "tooOld"}
-              <p class="note failed">{item.entry.name}: {item.availability.reason}</p>
+      {#each agentGroups as group (group.item.entry.id)}
+        {@const item = group.item}
+        <div role="group" aria-label={item.entry.name}>
+          <p class="label">{item.entry.name}</p>
+          {#if item.availability.kind === "loading"}
+            <p class="note">Reading models…</p>
+          {:else if item.availability.kind === "failed"}
+            <p class="note failed">{item.availability.error}</p>
+          {:else if item.availability.kind === "tooOld"}
+            <p class="note failed">{item.availability.reason}</p>
+          {:else}
+            {#if group.model}
+              {#each group.rows as choice (choice.value)}
+                {@render efforted(group, choice, choice.name)}
+              {/each}
             {:else}
-              <div class="item-row" class:selected role="presentation">
-                <button
-                  class="item name"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  disabled={c.choosing.has(session.id)}
-                  onclick={() => pickAgent(item.entry.id, options)}
-                >{item.entry.name}</button>
-              </div>
-              {#if options.length > 0}
-                {#each options as option (option.id)}
-                  {@const current = currentOptionValue(item.entry.id, option)}
-                  <div class="config-row" role="group" aria-label="{item.entry.name} {option.name}">
-                    <span class="config-label">{option.name}</span>
-                    <div class="config-choices">
-                      {#each option.choices as choice (choice.value)}
-                        <button
-                          class="item choice-chip"
-                          class:bypass={choice.bypassWarning}
-                          title={choice.bypassWarning ? "This agent option may change automatic approvals" : undefined}
-                          role="menuitemradio"
-                          aria-checked={selected && current === choice.value}
-                          disabled={c.choosing.has(session.id)}
-                          onclick={() => pickAgentOption(item.entry.id, options, option, choice.value)}
-                        >
-                          {choice.name}{#if choice.bypassWarning} ⚠{/if}
-                        </button>
-                      {/each}
-                    </div>
-                  </div>
-                {/each}
-              {/if}
+              {@render efforted(group, null, item.entry.name)}
             {/if}
-          {/each}
+            {#each group.extra as option (option.id)}
+              {@const value = current(group, option)}
+              <div class="item-row" role="group" aria-label="{item.entry.name} {option.name}">
+                <span class="item name mode-name">{option.name}</span>
+                {#each Array.from({ length: modeCells }, (_, index) => option.choices[index]) as choice, index (choice?.value ?? `empty-${index}`)}
+                  {#if choice}
+                    <button
+                      class="item effort"
+                      class:bypass={choice.bypassWarning}
+                      title={choice.bypassWarning ? "This mode may approve the agent's actions without asking" : undefined}
+                      role="menuitemradio"
+                      aria-label={`${item.entry.name} ${option.name} · ${choice.name}`}
+                      aria-checked={isAgent(group) && value === choice.value}
+                      disabled={c.choosing.has(session.id)}
+                      onclick={() => pickAgent(group, [{ option, value: choice.value }])}
+                    >{choice.name}</button>
+                  {:else}
+                    <span class="effort" aria-hidden="true"></span>
+                  {/if}
+                {/each}
+              </div>
+            {/each}
+          {/if}
         </div>
-      {/if}
+      {/each}
 
       {#each groups as { provider, directBackend, name, listing } (provider)}
         <div role="group" aria-label={name}>
@@ -258,7 +286,7 @@
                   role="menuitemradio"
                   aria-checked={selected}
                   disabled={c.choosing.has(session.id)}
-                  onclick={() => pickDirect(directBackend, item.slug, null)}
+                  onclick={() => pickDirect(directBackend, item.slug, target?.engine === "direct" && item.efforts.includes(target.effort ?? "") ? (target.effort ?? null) : null)}
                 >{item.displayName}</button>
                 {#each efforts as effort (effort)}
                   {#if item.efforts.includes(effort)}
@@ -280,9 +308,8 @@
             {/each}
           {/if}
         </div>
-      {:else}
-        {#if query && filteredAgents.length === 0}<p class="note">No agent or model matches.</p>{/if}
       {/each}
+      {#if query && agentGroups.length === 0 && groups.length === 0}<p class="note">No target matches.</p>{/if}
 
       <hr />
       <button
@@ -290,19 +317,10 @@
         role="menuitem"
         onclick={() => {
           c.picking = false;
-          app.openSettings("chat-agents");
+          app.openSettings("agents");
         }}
-      ><Icon name="settings" />Manage chat agents</button>
-      <button
-        class="item connect"
-        role="menuitem"
-        onclick={() => {
-          c.picking = false;
-          app.openSettings("providers");
-        }}
-      ><Icon name="add" />Connect provider</button>
-      {#if unavailableAgents.length}<p class="note setup">Agents not set up: {unavailableAgents.join(", ")}</p>{/if}
-      {#if unconfigured.length}<p class="note setup">Providers not set up: {unconfigured.join(", ")}</p>{/if}
+      ><Icon name="settings" />Manage agents</button>
+      {#if notSetUp.length}<p class="note setup">Not set up: {notSetUp.join(", ")}</p>{/if}
     </div>
   {/if}
 </div>
@@ -379,23 +397,11 @@
   .name { flex: 1; min-width: 0; padding: 0 8px; }
   .selected .name { color: var(--ink); }
   .effort { flex: 0 1 52px; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 0; text-align: center; font-size: var(--text-small); }
-  .effort[aria-checked="true"], .choice-chip[aria-checked="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--current-mark); }
+  .effort[aria-checked="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--current-mark); }
   .item:hover:not(.selected .name) { background: var(--surface-group); }
-  .config-row {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 2px 8px 4px 16px;
-  }
-  .config-label { font-size: var(--text-label); color: var(--ink-3); }
-  .config-choices { display: flex; flex-wrap: wrap; gap: 4px; }
-  .choice-chip {
-    min-height: var(--row-dense);
-    padding: 0 6px;
-    border-radius: var(--radius-control);
-    font-size: var(--text-small);
-  }
-  .choice-chip.bypass { color: var(--yellow); }
+  /* An agent's Mode row: its name as a model's is, its choices in the effort cells. */
+  .mode-name { display: flex; align-items: center; cursor: default; }
+  .mode-name:hover { background: none; }
   .connect { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0 8px; }
   hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line-group); }
 </style>

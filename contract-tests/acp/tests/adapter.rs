@@ -1416,6 +1416,28 @@ fn antigravity_uses_native_login_and_isolated_status_and_models() {
     }
 }
 
+#[test]
+fn claude_signs_in_and_out_with_its_own_commands() {
+    let root = tempfile::tempdir().unwrap();
+    make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    copy_native("claude", &tools);
+    run_catalog_case("claude-commands", &[&tools], root.path());
+    let entries = observations(&root.path().join("events.jsonl"));
+    let logins = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "auth" && entry["detail"][1] == "login")
+        .count();
+    assert_eq!(
+        logins, 3,
+        "ACP-OWNS: each sign-in ran Claude Code's own login"
+    );
+    assert!(
+        !root.path().join("claude-signed-in").exists(),
+        "ACP-OWNS: Claude Code's own logout ran"
+    );
+}
+
 #[tokio::test]
 #[ignore = "a test subprocess sets fixture-local program lookup and observations"]
 async fn native_catalog_fixture() {
@@ -1459,6 +1481,40 @@ async fn native_catalog_fixture() {
                     panic!("ACP-OWNS: native models probe: {availability:?}")
                 };
                 assert!(models.iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models");
+            }
+            "claude-commands" => {
+                let claude: AgentId = "claude".parse().unwrap();
+                let state = State::at(&state);
+                let inventory = Inventory::default();
+                let status = || sign_in::status(&claude, &state, None, &inventory);
+                assert_eq!(status().await.state, sign_in::State::SignedOut, "ACP-OWNS: Claude Code's status");
+                // Cancelled: the paste never comes, Claude Code stops before signing in.
+                let (code, pasted) = tokio::sync::oneshot::channel::<String>();
+                let cancelled = sign_in::login_with(&claude, pasted, &Inventory::default(), move |prompt| {
+                    assert_eq!(prompt.url.as_str(), "https://claude.example/oauth/authorize?code=true");
+                    assert!(prompt.by_hand, "Claude Code's sign-in finishes with a pasted code");
+                    drop(code);
+                }).await;
+                assert_eq!(cancelled.unwrap_err(), "Claude sign-in was cancelled.");
+                assert_eq!(status().await.state, sign_in::State::SignedOut);
+                // Refused: Claude Code's own error.
+                let (code, pasted) = tokio::sync::oneshot::channel();
+                let refused = sign_in::login_with(&claude, pasted, &Inventory::default(), move |_| {
+                    code.send("bad-code".into()).unwrap();
+                }).await.unwrap_err();
+                assert!(refused.contains("Login failed: That code was not accepted."), "{refused}");
+                // Accepted, then signed out with Claude Code's own logout.
+                let (code, pasted) = tokio::sync::oneshot::channel();
+                sign_in::login_with(&claude, pasted, &Inventory::default(), move |_| {
+                    code.send(" good-code\n".into()).unwrap();
+                }).await.unwrap();
+                assert_eq!(
+                    status().await.state,
+                    sign_in::State::SignedIn { account: Some("person@example.com".into()) },
+                    "ACP-OWNS: the account Claude Code names"
+                );
+                sign_in::logout(&claude, &state, None, &Inventory::default()).await.unwrap();
+                assert_eq!(status().await.state, sign_in::State::SignedOut);
             }
             "login" => {
                 let (code, pasted) = tokio::sync::oneshot::channel();

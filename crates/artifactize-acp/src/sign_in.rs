@@ -8,7 +8,7 @@ use artifactize_provider::agents::SignIn;
 use std::{path::PathBuf, time::Duration};
 
 use tokio::{
-    io::{AsyncRead, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::oneshot,
     time::Instant,
 };
@@ -408,13 +408,26 @@ pub async fn login_with(
                 let _ = input.write_all(format!("{code}\n").as_bytes()).await;
                 std::future::pending::<Result<(), String>>().await
             };
-            let exited = finish_login(name, &mut cli, output.into_inner(), errors.into_inner());
+            let exited = finish_login(
+                name,
+                &mut cli,
+                output.into_inner(),
+                errors.into_inner(),
+                &redactor,
+            );
             tokio::select! {
                 result = exited => result,
                 result = paste => result,
             }
         } else {
-            finish_login(name, &mut cli, output.into_inner(), errors.into_inner()).await
+            finish_login(
+                name,
+                &mut cli,
+                output.into_inner(),
+                errors.into_inner(),
+                &redactor,
+            )
+            .await
         }
     };
     let result = tokio::time::timeout_at(deadline, sign_in)
@@ -428,25 +441,39 @@ pub async fn login_with(
     Ok(())
 }
 
+/// Wait for the sign-in to end; a failed one says what the CLI wrote to its error output,
+/// bounded and without managed credentials.
 async fn finish_login(
     name: &str,
     cli: &mut platform::Child,
     mut output: impl AsyncRead + Unpin,
     mut errors: impl AsyncRead + Unpin,
+    redactor: &crate::redactor::StreamRedactor,
 ) -> Result<(), String> {
     let (mut discard_output, mut discard_errors) = (tokio::io::sink(), tokio::io::sink());
+    let mut said = Vec::new();
+    let read_errors = async {
+        let _ = (&mut errors)
+            .take(SHOWN_OUTPUT_BYTES as u64 * 4)
+            .read_to_end(&mut said)
+            .await;
+        tokio::io::copy(&mut errors, &mut discard_errors).await
+    };
     let (ended, _, _) = tokio::join!(
         cli.wait_leader(),
         tokio::io::copy(&mut output, &mut discard_output),
-        tokio::io::copy(&mut errors, &mut discard_errors)
+        read_errors
     );
     if ended.is_ok_and(|ended| ended.success()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{name} could not sign in. Start again, or sign in directly in its CLI."
-        ))
+        return Ok(());
     }
+    let said = redactor.redact_all(platform::output_text(&said).trim());
+    let said = crate::wire::bound_text(&said, SHOWN_OUTPUT_BYTES).0;
+    Err(if said.is_empty() {
+        format!("{name} could not sign in. Start again, or sign in directly in its CLI.")
+    } else {
+        format!("{name} could not sign in: {said}")
+    })
 }
 
 fn prompt_read_error(name: &str, error: ProgramLineError) -> String {

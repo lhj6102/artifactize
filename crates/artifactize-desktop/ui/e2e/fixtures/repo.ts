@@ -20,14 +20,14 @@ function personal(name: string): boolean {
       "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR"].includes(name);
 }
 
-/** The programs Chat probes on PATH for a ready agent: the `program` of each built-in ACP
- * preset, read from the product's own catalog so that a preset added there is left out here
- * too. */
+/** The programs Settings and Chat look up on PATH for an agent: each built-in agent's CLI and
+ * its Chat adapter, read from the product's own agent catalog so that an agent added there is
+ * left out here too. */
 function chatAgentPrograms(): string[] {
-  const catalog = readText(nativePath(workspace, "crates", "artifactize-acp", "src", "catalog.rs"));
-  const presets = /\bpub const PRESETS: &\[Preset\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";
-  const programs = [...presets.matchAll(/^\s*program: "([^"]+)",$/gm)].map((match) => match[1]);
-  if (!programs.length) throw new Error("found no Chat agent preset in crates/artifactize-acp/src/catalog.rs; the fixtures cannot leave the person's agents out");
+  const catalog = readText(nativePath(workspace, "crates", "artifactize-provider", "src", "agents.rs"));
+  const agents = /\bpub const AGENTS: &\[Agent\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";
+  const programs = [...agents.matchAll(/^\s*program: "([^"]+)",$/gm)].map((match) => match[1]);
+  if (!programs.length) throw new Error("found no agent in crates/artifactize-provider/src/agents.rs; the fixtures cannot leave the person's agents out");
   return programs;
 }
 
@@ -46,7 +46,9 @@ function holdsChatAgent(folder: string): boolean {
 }
 
 /** The environment the app, the CLI and Git get for `fixture`: the person's own homes,
- * credentials, Git settings and Chat agents replaced by the fixture's. */
+ * credentials, Git settings and agents replaced by the fixture's. The fixture's own Gemini key
+ * answers on a closed loopback port: an API provider is set up, so the app does not take the
+ * scenario's person as new (J-ONBOARD), and nothing reaches a provider. */
 export function environment(fixture: Pick<Fixture, "root">): Environment {
   const git = makeDirectory(nativePath(fixture.root, "git"), { private: true });
   const config = nativePath(git, "config");
@@ -59,6 +61,7 @@ export function environment(fixture: Pick<Fixture, "root">): Environment {
     // scenario that needs one puts its stand-in first on PATH.
     ...withPathFirst(isolatedEnvironment(fixture.root, personal), [], (folder) => !holdsChatAgent(folder)),
     ARTIFACTIZE_REMOTE: "off", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0",
+    GEMINI_API_KEY: "fixture-not-a-secret", ARTIFACTIZE_GEMINI_BASE_URL: "http://127.0.0.1:9",
   };
 }
 

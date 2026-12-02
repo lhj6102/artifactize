@@ -1,16 +1,14 @@
 <script lang="ts">
-  // Settings: what the CLI configures, through the same library calls, in three tabs. Providers
-  // holds the Codex (ChatGPT) sign-in, the built-in providers' keys, the custom providers and
-  // the models each lists; Remote holds the shared review store; Limits holds the sign-off idle
-  // grace. Secrets are never shown; a typed key or token leaves the state as soon as it is
-  // submitted.
+  // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
+  // custom agents and providers and the models each lists; Limits holds the sign-off idle grace;
+  // Remote store holds the shared review store. Secrets are never shown; a typed key or token
+  // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { useIpc } from "../ipc/client";
   import { useCommands } from "../shell/commands.svelte";
-  import ChatAgentsTab from "./ChatAgentsTab.svelte";
+  import AgentsTab from "./AgentsTab.svelte";
   import LimitsTab from "./LimitsTab.svelte";
-  import ProvidersTab from "./ProvidersTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
   import { SettingsState, setSettingsState } from "./settings-state.svelte";
   import { getAppState } from "../shell/app.svelte";
@@ -23,16 +21,15 @@
   setSettingsState(s);
 
   const TABS = [
-    { id: "providers", label: "Providers" },
-    { id: "chat-agents", label: "Chat Agents" },
-    { id: "remote", label: "Remote" },
+    { id: "agents", label: "Agents" },
     { id: "limits", label: "Limits" },
+    { id: "remote", label: "Remote store" },
   ] as const;
 
   /** Read every time Settings opens: another process may have signed in or out, or saved a
    * key. A sign-in in progress keeps what it shows. */
   const reload: Attachment = () => {
-    if (active) untrack(() => !s.prompt && void s.load());
+    if (active) untrack(() => !s.signingIn && void s.load());
   };
 
   /** ← and → move between the tabs, as a tab list does. */
@@ -44,25 +41,8 @@
     document.getElementById(`settings-tab-${app.settingsTab}`)?.focus();
   }
 
-  const signedIn = $derived(s.codex?.state === "stored");
-
   useCommands(() =>
-    active
-      ? [
-          { id: "settings.refresh", group: "Settings", label: "Refresh settings", run: () => void s.load() },
-          {
-            id: "settings.codex",
-            group: "Settings",
-            label: signedIn ? "Sign in to Codex again" : "Sign in to Codex",
-            enabled: () => !s.busy && s.codex?.state !== "file" && s.codex?.state !== "refused",
-            run: () => {
-              app.settingsTab = "providers";
-              s.choose({ kind: "builtin", provider: "codex" });
-              void s.signIn();
-            },
-          },
-        ]
-      : [],
+    active ? [{ id: "settings.refresh", group: "Settings", label: "Refresh settings", run: () => void s.load() }] : [],
   );
 </script>
 
@@ -90,13 +70,9 @@
     {/if}
     {#if onclose}<button class="button" aria-keyshortcuts="Escape" onclick={onclose}>Close</button>{/if}
   </header>
-  {#if app.settingsTab === "providers"}
-    <div class="dialog-body" id="settings-panel-providers" role="tabpanel" aria-labelledby="settings-tab-providers">
-      <ProvidersTab />
-    </div>
-  {:else if app.settingsTab === "chat-agents"}
-    <div class="dialog-body" id="settings-panel-chat-agents" role="tabpanel" aria-labelledby="settings-tab-chat-agents">
-      <ChatAgentsTab />
+  {#if app.settingsTab === "agents"}
+    <div class="dialog-body" id="settings-panel-agents" role="tabpanel" aria-labelledby="settings-tab-agents">
+      <AgentsTab />
     </div>
   {:else if app.settingsTab === "remote"}
     <div class="dialog-body" id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote">
@@ -244,7 +220,7 @@
     overflow-wrap: anywhere;
     user-select: text;
   }
-  /* One row per model (Providers' and Chat Agents' Models): its name in ink, its ID beside it. */
+  /* One row per model (D-SET-11): its name in ink, its ID beside it. */
   .settings :global(.models) {
     list-style: none;
     margin: 0;

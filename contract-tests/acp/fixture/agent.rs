@@ -29,6 +29,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    // Claude Code's own sign-in commands, its sign-in kept as a file beside the observations.
+    if args.first().is_some_and(|argument| argument == "auth") {
+        let signed_in = PathBuf::from(std::env::var_os("OBSERVATIONS").ok_or("no OBSERVATIONS")?)
+            .with_file_name("claude-signed-in");
+        observe("auth", json!(args))?;
+        match args.get(1).map(String::as_str) {
+            Some("status") if signed_in.exists() => {
+                println!(
+                    r#"{{"loggedIn":true,"authMethod":"claude.ai","email":"person@example.com"}}"#
+                );
+            }
+            Some("status") => {
+                println!(r#"{{"loggedIn":false,"authMethod":"none"}}"#);
+                std::process::exit(1);
+            }
+            Some("login") => {
+                println!(
+                    "If the browser did not open, visit: https://claude.example/oauth/authorize?code=true"
+                );
+                print!("Paste code here if prompted > ");
+                std::io::stdout().flush()?;
+                let mut code = String::new();
+                std::io::stdin().read_line(&mut code)?;
+                if code.trim() != "good-code" {
+                    eprintln!("Login failed: That code was not accepted.");
+                    std::process::exit(1);
+                }
+                std::fs::write(&signed_in, "")?;
+                println!("Login successful.");
+            }
+            Some("logout") => {
+                let _ = std::fs::remove_file(&signed_in);
+                println!("Successfully logged out.");
+            }
+            _ => std::process::exit(2),
+        }
+        return Ok(());
+    }
     if args.iter().any(|argument| argument == "--version") {
         observe("version", json!(args))?;
         println!("contract-agent 2.0.0");

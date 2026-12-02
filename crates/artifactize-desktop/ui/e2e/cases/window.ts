@@ -107,7 +107,7 @@ export const scenarios: Scenario[] = [
       // A click on a command runs it.
       await app.openPalette();
       await app.runCommand("Show Settings");
-      await app.settings.until((shown) => shown.tabs.some((tab) => tab.name === "Providers" && tab.selected), "Settings opened by the palette");
+      await app.settings.until((shown) => shown.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened by the palette");
       await app.settings.close("Close");
       // Keyboard shortcuts opens Help: the keys of what has focus and, with the graph focused, its marks.
       await app.graph.focus();

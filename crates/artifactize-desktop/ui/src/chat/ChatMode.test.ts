@@ -48,7 +48,7 @@ afterEach(() => {
 
 const DEFAULT_TARGET: ChatTarget = {
   engine: "direct",
-  backend: { kind: "builtin", provider: "codex" },
+  backend: { kind: "builtin", provider: "openai" },
   model: "gpt-5-codex",
   effort: null,
 };
@@ -85,6 +85,7 @@ const AGY_ENTRY: ChatAgentCatalogEntry = {
   loginAction: "artifactize login antigravity",
   installHint: "Install agy.",
   registry: null,
+  adapter: null,
 };
 
 function chatViewOf(s: ChatSession, running: boolean, turns: ChatTurn[], handoffFrom: string | null = null): ChatView {
@@ -234,15 +235,35 @@ function backend() {
                 name: "Model",
                 category: "model",
                 currentValue: "gemini-demo",
-                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: true }],
+                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false }],
+              },
+              {
+                id: "thinking",
+                name: "Thinking",
+                category: "thought_level",
+                currentValue: "low",
+                choices: [
+                  { value: "low", name: "low", description: null, bypassWarning: false },
+                  { value: "high", name: "high", description: null, bypassWarning: false },
+                ],
+              },
+              {
+                id: "mode",
+                name: "Mode",
+                category: "mode",
+                currentValue: "default",
+                choices: [
+                  { value: "default", name: "default", description: null, bypassWarning: false },
+                  { value: "yolo", name: "yolo", description: null, bypassWarning: true },
+                ],
               },
             ],
           } satisfies ChatAgentAvailability;
         }
         case "providers_list":
           return {
-            builtin: ["codex", "claude-agent", "gemini", "anthropic"],
-            aliasTargets: ["codex", "openai", "anthropic", "gemini"],
+            builtin: ["openai", "gemini", "anthropic"],
+            aliasTargets: ["openai", "anthropic", "gemini"],
             keys: [
               { provider: "gemini", variable: "GEMINI_API_KEY", source: "absent", saved: false },
               { provider: "anthropic", variable: "ANTHROPIC_API_KEY", source: "saved", saved: true },
@@ -338,32 +359,33 @@ it("filters the upward target menu and saves a model and effort immediately, eve
   state.running = true;
   state.session = {
     ...session,
-    target: { engine: "direct", backend: { kind: "builtin", provider: "codex" }, model: "gpt-5-codex", effort: "high" },
+    target: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-codex", effort: "high" },
   };
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const trigger = await screen.findByRole("button", { name: /gpt-5-codex.*high/ });
   await fireEvent.click(trigger);
-  const menu = await screen.findByRole("menu", { name: "Chat agents and models" });
-  const filter = within(menu).getByRole("searchbox", { name: "Filter agents and models" });
+  const menu = await screen.findByRole("menu", { name: "Targets" });
+  const filter = within(menu).getByRole("searchbox", { name: "Filter targets" });
   expect(document.activeElement).toBe(filter);
   await within(menu).findByText("GPT-5 Mini");
   await within(menu).findByText("Model listing timed out.");
-  await within(menu).findByText("Providers not set up: Gemini");
-  await within(menu).findByText("Agents not set up: Antigravity");
+  // Agents and API providers not set up yet, named together on one line.
+  await within(menu).findByText("Not set up: Antigravity, Gemini API");
+  expect(within(menu).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(["OpenAI", "Anthropic"]);
   expect(within(menu).getByRole("menuitemradio", { name: "GPT-5 Codex · high" }).getAttribute("aria-checked")).toBe("true");
   await fireEvent.input(filter, { target: { value: "missing" } });
-  expect(within(menu).getByText("No agent or model matches.")).toBeTruthy();
+  expect(within(menu).getByText("No target matches.")).toBeTruthy();
   await fireEvent.input(filter, { target: { value: "quiet-id" } });
   expect(within(menu).getByRole("menuitemradio", { name: "Quiet" })).toBeTruthy();
   expect(within(menu).queryByRole("menuitemradio", { name: "GPT-5 Mini" })).toBeNull();
-  await fireEvent.input(filter, { target: { value: "cOdEx" } });
+  await fireEvent.input(filter, { target: { value: "oPeNaI" } });
   await fireEvent.click(within(menu).getByRole("menuitemradio", { name: "GPT-5 Mini · low" }));
   await screen.findByRole("button", { name: /gpt-5-mini.*low/ });
   expect(screen.queryByRole("menu")).toBeNull();
   expect(calls.find((call) => call.cmd === "chat_set_target")?.args).toEqual({
     id: session.id,
-    selection: { engine: "direct", backend: { kind: "builtin", provider: "codex" }, model: "gpt-5-mini", effort: "low" },
+    selection: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-mini", effort: "low" },
   });
   await fireEvent.click(trigger);
   const reopened = await screen.findByRole("menu");
@@ -372,41 +394,50 @@ it("filters the upward target menu and saves a model and effort immediately, eve
   expect(document.activeElement).toBe(trigger);
   expect(calls.some(({ cmd }) => cmd === "chat_stop" || cmd === "chat_send")).toBe(false);
   await fireEvent.click(trigger);
+  // A model's name sets it with the session's effort when it has it.
   await fireEvent.click(await screen.findByRole("menuitemradio", { name: "GPT-5 Codex" }));
   expect(calls.filter(({ cmd }) => cmd === "chat_set_target").at(-1)?.args).toEqual({
     id: session.id,
-    selection: { engine: "direct", backend: { kind: "builtin", provider: "codex" }, model: "gpt-5-codex", effort: null },
+    selection: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-codex", effort: "low" },
   });
-  await screen.findByRole("button", { name: /gpt-5-codex.*high/ });
+  await screen.findByRole("button", { name: /gpt-5-codex.*low/ });
   await fireEvent.click(trigger);
   await fireEvent.pointerDown(screen.getByRole("textbox", { name: "Message" }));
   expect(screen.queryByRole("menu")).toBeNull();
 });
 
-it("probes Antigravity ACP agent after sign-in on reopening the Chat target menu", async () => {
+it("lists a signed-in agent as its own group: models, thought levels as efforts and its mode", async () => {
   const { calls, state } = backend();
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const trigger = await screen.findByRole("button", { name: /gpt-5-codex/ });
   await fireEvent.click(trigger);
-  const menu = screen.getByRole("menu", { name: "Chat agents and models" });
-  await within(menu).findByText("Agents not set up: Antigravity");
+  const menu = screen.getByRole("menu", { name: "Targets" });
+  await within(menu).findByText("Not set up: Antigravity, Gemini API");
   expect(calls.some(({ cmd, args }) => cmd === "chat_agent_probe" && args.agent === "antigravity")).toBe(true);
   await fireEvent.keyDown(within(menu).getByRole("searchbox"), { key: "Escape" });
   state.antigravitySignedIn = true;
 
   await fireEvent.click(trigger);
-  const reopened = screen.getByRole("menu", { name: "Chat agents and models" });
-  const model = await within(reopened).findByRole("menuitemradio", { name: /Gemini Demo/ });
-  expect(model.getAttribute("title")).toBe("This agent option may change automatic approvals");
-  const agent = within(reopened).getByRole("menuitemradio", { name: "Antigravity" });
-  await fireEvent.click(agent);
+  const reopened = screen.getByRole("menu", { name: "Targets" });
+  const group = await within(reopened).findByRole("group", { name: "Antigravity" });
+  // The agent comes first, before the API providers, and is not named as not set up.
+  expect(within(reopened).getAllByRole("group")[0]).toBe(group);
+  await within(reopened).findByText("Not set up: Gemini API");
+  await within(group).findByRole("menuitemradio", { name: "Gemini Demo" });
+  const yolo = within(group).getByRole("menuitemradio", { name: "Antigravity Mode · yolo" });
+  expect(yolo.getAttribute("title")).toBe("This mode may approve the agent's actions without asking");
+  await fireEvent.click(within(group).getByRole("menuitemradio", { name: "Gemini Demo · high" }));
   expect(calls.find(({ cmd }) => cmd === "chat_set_target")?.args).toEqual({
     id: session.id,
     selection: {
       engine: "acp",
       agent: "antigravity",
-      config: [{ id: "model", value: "gemini-demo", category: "model" }],
+      config: [
+        { id: "mode", value: "default", category: "mode" },
+        { id: "model", value: "gemini-demo", category: "model" },
+        { id: "thinking", value: "high", category: "thought_level" },
+      ],
     },
   });
 });
@@ -454,7 +485,7 @@ it("waits for the target check and creates with the target displayed in New chat
   await fireEvent.click(await screen.findByRole("button", { name: "New chat" }));
   const dialog = await screen.findByRole("dialog", { name: "New chat" });
   const create = within(dialog).getByRole("button", { name: "Create" });
-  await waitFor(() => expect(within(dialog).getByRole("status").textContent?.trim()).toBe("Checking available agents and providers…"));
+  await waitFor(() => expect(within(dialog).getByRole("status").textContent?.trim()).toBe("Reading the models…"));
   expect(create.hasAttribute("disabled")).toBe(true);
   answer();
   await waitFor(() => expect(within(dialog).getByRole("status").textContent?.trim()).toBe("lab · lab-large · medium"));
@@ -481,7 +512,7 @@ it("creates a usable empty Chat after every agent and provider answers with none
   answer();
   await waitFor(() =>
     expect(within(dialog).getByRole("status").textContent?.trim()).toBe(
-      "No agent or provider is ready. The session starts without one; set up a Chat agent or provider in Settings to send.",
+      "No target is available. The session starts without one; set up an agent or an API provider in Settings to send.",
     ),
   );
   const create = within(dialog).getByRole("button", { name: "Create" });
@@ -894,7 +925,7 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
   state.session = {
     ...session,
     view: "graph",
-    target: { engine: "direct", backend: { kind: "builtin", provider: "codex" }, model: "gpt-5-codex", effort: "high" },
+    target: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-codex", effort: "high" },
   };
   state.turns = [{ user: "Earlier work", blocks: [{ kind: "text", text: "Done before." }], state: { kind: "completed" } }];
   show();

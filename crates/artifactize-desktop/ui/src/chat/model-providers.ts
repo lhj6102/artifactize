@@ -1,4 +1,4 @@
-// Target & model menu helpers: ready ACP Chat agents and direct HTTP API providers.
+// Target & model menu helpers: the ready agents over ACP and the API providers as direct targets.
 import {
   call,
   message,
@@ -17,20 +17,16 @@ export type MenuListing = ModelsResult | { kind: "loading" };
 export type MenuProvider = { provider: string; directBackend: ChatDirectBackend; listing: MenuListing };
 export type MenuAgent = { entry: ChatAgentCatalogEntry; availability: ChatAgentAvailability | { kind: "loading" } };
 
-/** Only direct HTTP providers can be Chat direct targets; `claude-agent` is eval-only. */
+/** The API providers, built-in then custom, as Chat's direct targets; agents run over ACP. */
 export function providerEntries(listed: Providers): { provider: string; directBackend: ChatDirectBackend }[] {
-  const builtin = listed.builtin
-    .filter((provider) => provider !== "claude-agent")
-    .map((provider) => ({
-      provider,
-      directBackend: { kind: "builtin" as const, provider },
-    }));
-  const custom = listed.custom
-    .filter((entry) => !(entry.target.kind === "alias" && entry.target.provider === "claude-agent"))
-    .map(({ name }) => ({
-      provider: name,
-      directBackend: { kind: "custom" as const, name },
-    }));
+  const builtin = listed.builtin.map((provider) => ({
+    provider,
+    directBackend: { kind: "builtin" as const, provider },
+  }));
+  const custom = listed.custom.map(({ name }) => ({
+    provider: name,
+    directBackend: { kind: "custom" as const, name },
+  }));
   return [...builtin, ...custom];
 }
 

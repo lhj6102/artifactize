@@ -69,7 +69,7 @@ export class ChatModeState {
   readonly rejected = new SvelteMap<string, { text: string; reason: string }>();
   readonly respondingPermission = new SvelteSet<string>();
   readonly #marking = new SvelteSet<string>();
-  /** ACP Chat agents and direct HTTP providers for the picker menu. */
+  /** The agents and API providers for the picker menu. */
   agents = $state.raw<MenuAgent[]>([]);
   providers = $state.raw<MenuProvider[]>([]);
   providerError = $state<string | null>(null);
@@ -463,7 +463,7 @@ export class ChatModeState {
     }
   }
 
-  /** Read ACP Chat agents and direct HTTP providers for the picker menu. */
+  /** Read The agents and API providers for the picker menu. */
   async openPicker(): Promise<void> {
     this.picking = true;
     this.modelQuery = "";
