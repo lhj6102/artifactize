@@ -1,5 +1,7 @@
 // Repositories and state for the scenarios, made only through the real `artifactize` CLI and
 // Git, each in its scenario's own folder with an environment that never reaches the person's.
+import { copyFileSync, existsSync, symlinkSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { readCandidate, workspace } from "../build.ts";
 import { folderHoldsCommand, isolatedEnvironment, portablePath, stopChatDaemons, withPathFirst, type Environment } from "../platform.ts";
 import { makeDirectory, nativePath, readText, readTextIfExists, removeTree, runProgram, runProgramAsync, runProgramOk, serveLoopbackHttp, updateDatabase, writeText, type NativePath } from "../portable.ts";
@@ -20,14 +22,14 @@ function personal(name: string): boolean {
       "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR"].includes(name);
 }
 
-/** The programs Chat probes on PATH for a ready agent: the `program` of each built-in ACP
- * preset, read from the product's own catalog so that a preset added there is left out here
- * too. */
+/** The programs Settings and Chat look up on PATH for an agent: each built-in agent's CLI and
+ * its Chat adapter, read from the product's own agent catalog so that an agent added there is
+ * left out here too. */
 function chatAgentPrograms(): string[] {
-  const catalog = readText(nativePath(workspace, "crates", "artifactize-acp", "src", "catalog.rs"));
-  const presets = /\bpub const PRESETS: &\[Preset\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";
-  const programs = [...presets.matchAll(/^\s*program: "([^"]+)",$/gm)].map((match) => match[1]);
-  if (!programs.length) throw new Error("found no Chat agent preset in crates/artifactize-acp/src/catalog.rs; the fixtures cannot leave the person's agents out");
+  const catalog = readText(nativePath(workspace, "crates", "artifactize-provider", "src", "agents.rs"));
+  const agents = /\bpub const AGENTS: &\[Agent\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";
+  const programs = [...agents.matchAll(/^\s*program: "([^"]+)",$/gm)].map((match) => match[1]);
+  if (!programs.length) throw new Error("found no agent in crates/artifactize-provider/src/agents.rs; the fixtures cannot leave the person's agents out");
   return programs;
 }
 
@@ -45,8 +47,24 @@ function holdsChatAgent(folder: string): boolean {
   return holds;
 }
 
+/** A folder of `fixture` that holds this Node alone, when Node's own folder also holds an agent
+ * CLI (as npm installs them beside it) and so leaves PATH; otherwise none. */
+function nodeAlone(fixture: Pick<Fixture, "root">): string[] {
+  const node = process.execPath;
+  if (!holdsChatAgent(dirname(node))) return [];
+  const folder = makeDirectory(nativePath(fixture.root, "node"));
+  const linked = nativePath(folder, basename(node));
+  if (!existsSync(linked)) {
+    try { symlinkSync(node, linked); }
+    catch { copyFileSync(node, linked); }
+  }
+  return [folder];
+}
+
 /** The environment the app, the CLI and Git get for `fixture`: the person's own homes,
- * credentials, Git settings and Chat agents replaced by the fixture's. */
+ * credentials, Git settings and agents replaced by the fixture's. The fixture's own Gemini key
+ * answers on a closed loopback port: an API provider is set up, so the app does not take the
+ * scenario's person as new (J-ONBOARD), and nothing reaches a provider. */
 export function environment(fixture: Pick<Fixture, "root">): Environment {
   const git = makeDirectory(nativePath(fixture.root, "git"), { private: true });
   const config = nativePath(git, "config");
@@ -56,9 +74,11 @@ export function environment(fixture: Pick<Fixture, "root">): Environment {
   }
   return {
     // A person's own agent, installed on this machine, never answers a scenario's Chat; a
-    // scenario that needs one puts its stand-in first on PATH.
-    ...withPathFirst(isolatedEnvironment(fixture.root, personal), [], (folder) => !holdsChatAgent(folder)),
+    // scenario that needs one puts its stand-in first on PATH. Node stays on PATH, as in the
+    // person's terminal, even when its folder is left out for an agent CLI installed beside it.
+    ...withPathFirst(isolatedEnvironment(fixture.root, personal), nodeAlone(fixture), (folder) => !holdsChatAgent(folder)),
     ARTIFACTIZE_REMOTE: "off", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0",
+    GEMINI_API_KEY: "fixture-not-a-secret", ARTIFACTIZE_GEMINI_BASE_URL: "http://127.0.0.1:9",
   };
 }
 

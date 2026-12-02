@@ -383,7 +383,7 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
             "The source must be outside the installed plugins directory and cannot contain it.",
         ));
     }
-    ensure_directory(&definitions, DIRECTORY)
+    platform::paths::ensure_directory(&definitions, DIRECTORY)
         .map_err(|error| ConfigError::new(&directory, error))?;
     if platform::paths::reusable_directory(&directory, plugin.info.name.as_str())
         .map_err(|error| ConfigError::new(&installed, error))?
@@ -393,9 +393,7 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
             "Plugin already installed; remove it before adding a replacement.",
         ));
     }
-    let staged = tempfile::Builder::new()
-        .prefix(".install-")
-        .tempdir_in(&directory)
+    let staged = platform::private_tempdir_in(".install-", &directory)
         .map_err(|error| ConfigError::new(&directory, error))?;
     let payload = staged.path().join("plugin");
     let source =
@@ -412,22 +410,6 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
     platform::paths::rename_open_file(&payload, &installed)
         .map_err(|error| ConfigError::new(&installed, error))?;
     Ok(validated.info)
-}
-
-fn ensure_directory(parent: &Path, name: &str) -> std::io::Result<()> {
-    if !platform::paths::reusable_directory(parent, name)? {
-        match std::fs::create_dir(parent.join(name)) {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && platform::paths::reusable_directory(parent, name)? =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
-    } else {
-        Ok(())
-    }
 }
 
 /// Remove an installed package, even if its manifest is no longer valid.

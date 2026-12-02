@@ -5,6 +5,8 @@
 extern crate self as artifactize_core;
 
 pub mod agent;
+/// The provider's agent catalog: every coding-agent CLI artifactize knows.
+pub use artifactize_provider::agents;
 pub mod auth;
 pub mod broker;
 pub mod cache;

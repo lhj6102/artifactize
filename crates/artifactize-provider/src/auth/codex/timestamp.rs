@@ -43,31 +43,12 @@ impl Timestamp {
 
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        seconds::serialize(self, serializer)
+        self.seconds().serialize(serializer)
     }
 }
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        seconds::deserialize(deserializer)
-    }
-}
-
-pub(super) mod seconds {
-    use super::*;
-    pub fn serialize<S: Serializer>(time: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
-        time.seconds().serialize(serializer)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
-        u64::deserialize(deserializer).map(Timestamp::from_seconds)
-    }
-}
-
-pub(super) mod optional_duration {
-    use super::*;
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Duration>, D::Error> {
-        Option::<u64>::deserialize(deserializer).map(|value| value.map(Duration::from_secs))
+        u64::deserialize(deserializer).map(Self::from_seconds)
     }
 }
 

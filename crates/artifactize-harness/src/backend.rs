@@ -25,7 +25,7 @@ impl TryFrom<Provider> for HttpProvider {
             Provider::Anthropic => Ok(Self::Anthropic),
             Provider::Gemini => Ok(Self::Gemini),
             Provider::ClaudeAgent => {
-                Err("claude-agent runs through its native CLI, not a direct HTTP provider.".into())
+                Err("claude runs through Claude Code, not a direct HTTP provider.".into())
             }
         }
     }
@@ -33,8 +33,8 @@ impl TryFrom<Provider> for HttpProvider {
 
 pub use artifactize_provider::names::{CustomBackendName, DirectBackend, HttpProvider};
 
-/// A built-in eval/direct provider: one artifactize reaches with a sign-in, an API key, or
-/// isolated Claude Code (`claude-agent`). No external agent can join this list.
+/// A built-in eval backend: an agent of the provider's agent catalog that has a reviewer
+/// harness (Claude, Codex), or an API provider. No other agent can join this list.
 #[derive(
     Debug,
     Clone,
@@ -50,11 +50,12 @@ pub use artifactize_provider::names::{CustomBackendName, DirectBackend, HttpProv
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    /// The ChatGPT/Codex account (artifactize login codex).
+    /// The Codex CLI's own ChatGPT sign-in (codex login).
     Codex,
-    /// The user's own Claude Code and its login (claude auth login).
-    #[serde(rename = "claude-agent")]
-    #[value(name = "claude-agent")]
+    /// The user's own Claude Code and its login (claude auth login). `claude-agent` is its
+    /// earlier name.
+    #[serde(rename = "claude", alias = "claude-agent")]
+    #[value(name = "claude", alias = "claude-agent")]
     ClaudeAgent,
     /// The OpenAI API (OPENAI_API_KEY or a saved key).
     Openai,
@@ -65,10 +66,10 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// In the order Settings → Providers lists them.
+    /// In the order Settings → Agents lists them: the agents, then the API providers.
     pub const ALL: [Self; 5] = [
-        Self::Codex,
         Self::ClaudeAgent,
+        Self::Codex,
         Self::Openai,
         Self::Anthropic,
         Self::Gemini,
@@ -77,14 +78,16 @@ impl Provider {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
-            Self::ClaudeAgent => "claude-agent",
+            Self::ClaudeAgent => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::Openai => "openai",
         }
     }
 
+    /// The provider with this name, or with an earlier name of the same agent.
     pub fn named(name: &str) -> Option<Self> {
+        let name = artifactize_provider::agents::agent(name).map_or(name, |agent| agent.id);
         Self::ALL
             .into_iter()
             .find(|provider| provider.as_str() == name)
@@ -98,7 +101,7 @@ impl std::fmt::Display for Provider {
 }
 
 /// Backends that 0.5.0 removed; a declaration naming one fails with its replacements.
-const REMOVED_BACKENDS: [&str; 2] = ["chatgpt", "claude"];
+const REMOVED_BACKENDS: [&str; 1] = ["chatgpt"];
 
 /// What an Agent profile's `backend` names: a built-in [`Provider`], or a custom provider
 /// set up on the machine that runs the eval. The project only declares the name.
@@ -122,6 +125,14 @@ impl Backend {
     }
 
     pub fn selection(&self) -> Result<Selection, String> {
+        if let Some(agent) = artifactize_provider::agents::agent(&self.0)
+            && let artifactize_provider::agents::Review::ChatOnly { reason } = agent.review
+        {
+            return Err(format!(
+                "Backend {self} is not an evaluation backend: {} is Chat only. {reason}",
+                agent.name
+            ));
+        }
         Ok(match self.builtin() {
             Some(Provider::ClaudeAgent) => Selection::ClaudeAgent,
             Some(provider) => Selection::Http(DirectBackend::Builtin {
@@ -151,7 +162,7 @@ impl Backend {
 
     pub fn not_registered(&self) -> String {
         format!(
-            "Backend {self} is not an evaluation backend on this machine. No provider named {self} is set up on this machine; add it in Settings → Providers or with `artifactize provider add {self}`."
+            "Backend {self} is not an evaluation backend on this machine. No provider named {self} is set up on this machine; add it in Settings → Agents or with `artifactize provider add {self}`."
         )
     }
 
@@ -178,7 +189,7 @@ impl std::str::FromStr for Backend {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         if REMOVED_BACKENDS.contains(&name) {
             return Err(format!(
-                r#"backend "{name}" was removed in 0.5.0; use "openai", "anthropic" or "gemini" with an API key, "codex" with a ChatGPT/Codex sign-in, or "claude-agent" with your Claude Code login"#
+                r#"backend "{name}" was removed in 0.5.0; use "openai", "anthropic" or "gemini" with an API key, "codex" with the Codex CLI's sign-in, or "claude" with your Claude Code login"#
             ));
         }
         // Machine-local backend names use the same identifier grammar as HTTP registrations.

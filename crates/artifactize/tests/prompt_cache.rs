@@ -46,12 +46,7 @@ impl Project {
             .unwrap();
         }
         let state = root.path().join("state");
-        let auth = state.join("auth");
-        support::os::create_private_dir_all(&auth);
-        let expires = codex::VALID_EXPIRY;
-        let credentials = json!({"access_token":codex::jwt("account-1", expires),
-            "refresh_token":"refresh","account_id":"account-1","expires_at":expires,"saved_at":1});
-        support::os::write_private_file(&auth.join("codex.json"), credentials.to_string());
+        codex::sign_in(&state.with_file_name("codex-home"));
         root.track(&state, &repo);
         Self {
             _root: root,
@@ -75,7 +70,7 @@ impl Project {
             .env("ARTIFACTIZE_ANTHROPIC_BASE_URL", provider.anthropic_base())
             .env("ARTIFACTIZE_CODEX_BASE_URL", provider.codex_base())
             .env("ARTIFACTIZE_CODEX_AUTH_URL", &provider.url)
-            .env_remove("ARTIFACTIZE_CODEX_AUTH_FILE")
+            .env("CODEX_HOME", self.state.with_file_name("codex-home"))
             .record_output()
             .unwrap();
         assert_eq!(

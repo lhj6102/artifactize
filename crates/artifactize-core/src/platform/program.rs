@@ -122,11 +122,6 @@ fn resolve_sibling(program: &OsStr, current: &Path) -> Option<PathBuf> {
         .find_map(|directory| resolve(&directory.join(program), directory).ok())
 }
 
-/// Hand `target`, a file or URL, to the desktop's opener.
-pub(crate) async fn open_desktop(target: &std::ffi::OsStr) -> std::io::Result<()> {
-    artifactize_tools::opener::open(target).await
-}
-
 /// A short, synchronous host-tool probe; no shell is added and no console window opens.
 pub(crate) fn tool_output<'a>(
     program: &str,

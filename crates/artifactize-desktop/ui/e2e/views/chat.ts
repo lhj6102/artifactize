@@ -109,11 +109,11 @@ export class Chat {
 
   async model(name: string, exclude?: string): Promise<void> {
     await this.browser.$(`${MAIN} button[aria-haspopup="menu"]`).click();
-    const menu = '[role="menu"][aria-label="Chat agents and models"]';
+    const menu = '[role="menu"][aria-label="Targets"]';
     if (exclude) {
       const other = this.browser.$(menu).$(`[role="menuitemradio"]=${exclude}`);
       await other.waitForDisplayed({ timeoutMsg: `the unfiltered menu shows ${exclude}` });
-      await fill(this.browser, `${menu} input[aria-label="Filter agents and models"]`, name);
+      await fill(this.browser, `${menu} input[aria-label="Filter targets"]`, name);
       await holds(this.browser, async () => !(await other.isDisplayed()), `filtering for ${name} excludes ${exclude}`);
     }
     const option = this.browser.$(menu).$(`[role="menuitemradio"]=${name}`);

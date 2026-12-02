@@ -942,9 +942,20 @@ async fn managed_secret_stays_out_of_tool_errors_results_and_logs() {
     wire.close().await;
 }
 
+/// Save `secret` as a managed key: the key of a custom provider, read from stdin.
 async fn login(project: &Project, secret: &str) {
     let mut login = tokio::process::Command::from(project.command())
-        .args(["login", "openai", "--json"])
+        .args([
+            "provider",
+            "add",
+            "managed-secret",
+            "--api",
+            "openai-chat",
+            "--url",
+            "https://managed-secret.invalid/v1",
+            "--key",
+            "--json",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .kill_on_drop(true)
@@ -963,7 +974,7 @@ async fn login(project: &Project, secret: &str) {
     .unwrap();
     assert!(
         status.success(),
-        "save a synthetic managed key through public login"
+        "save a synthetic managed key through the public provider command"
     );
 }
 

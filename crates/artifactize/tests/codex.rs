@@ -69,37 +69,27 @@ impl Project {
         support::declaration::write(&(self.repo), path, declaration.to_string()).unwrap();
     }
 
+    /// The Codex CLI's store in this project's own Codex home.
     fn credentials(&self) -> PathBuf {
-        self.state
-            .with_file_name("state.provider")
-            .join("codex.json")
+        self.root.path().join("codex-home").join("auth.json")
     }
 
-    /// artifactize's own sign-in, as `login codex` saves it.
-    fn sign_in(&self, access: &str, expires_at: u64) {
-        let auth = self.credentials().parent().unwrap().to_path_buf();
-        support::os::create_private_dir_all(&auth);
-        let credentials = json!({"access_token":access,"refresh_token":"stored-refresh",
-            "account_id":"account-1","expires_at":expires_at,"saved_at":1});
-        let _ = support::declaration::remove_file(self.credentials());
-        support::os::write_private_file(&self.credentials(), credentials.to_string());
-    }
-
-    /// A Codex CLI auth file outside the state directory.
-    fn auth_file(&self, access: &str) -> PathBuf {
-        let path = self.root.path().join("codex-auth.json");
-        let auth = json!({
+    /// The Codex CLI's sign-in, as `codex login` saves it.
+    fn sign_in(&self, access: &str) {
+        let home = self.credentials().parent().unwrap().to_path_buf();
+        support::os::create_private_dir_all(&home);
+        let store = json!({
             "OPENAI_API_KEY":null,
             "tokens":{
                 "id_token":"id",
                 "access_token":access,
-                "refresh_token":"file-refresh",
-                "account_id":"file-account",
+                "refresh_token":"stored-refresh",
+                "account_id":"account-1",
             },
             "last_refresh":"2026-10-01T00:00:00Z",
         });
-        support::declaration::write(self.root.path(), &path, auth.to_string()).unwrap();
-        path
+        let _ = support::declaration::remove_file(self.credentials());
+        support::os::write_private_file(&self.credentials(), store.to_string());
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -112,7 +102,7 @@ impl Project {
             .args(args)
             .arg("--json")
             .env("ARTIFACTIZE_REMOTE", "off")
-            .env_remove("ARTIFACTIZE_CODEX_AUTH_FILE")
+            .env("CODEX_HOME", self.credentials().parent().unwrap())
             .env_remove("ARTIFACTIZE_CODEX_BASE_URL")
             .env_remove("ARTIFACTIZE_CODEX_AUTH_URL");
         command
@@ -184,7 +174,7 @@ fn form(request: &Request) -> Vec<(String, String)> {
 fn a_review_calls_tools_with_codex_headers_and_exact_max_reasoning() {
     let project = Project::new();
     let access = codex::jwt("account-1", codex::VALID_EXPIRY);
-    project.sign_in(&access, codex::VALID_EXPIRY);
+    project.sign_in(&access);
     let provider = FakeProvider::start(reviewer);
     let run = parsed(
         project
@@ -256,7 +246,7 @@ fn a_review_calls_tools_with_codex_headers_and_exact_max_reasoning() {
 #[test]
 fn an_expired_sign_in_is_refreshed_and_rotated_before_the_review() {
     let project = Project::new();
-    project.sign_in(&codex::jwt("account-1", codex::EXPIRED), codex::EXPIRED);
+    project.sign_in(&codex::jwt("account-1", codex::EXPIRED));
     let provider = FakeProvider::start(reviewer);
     let run = parsed(
         project
@@ -287,12 +277,15 @@ fn an_expired_sign_in_is_refreshed_and_rotated_before_the_review() {
             ),
         ]
     );
+    // The refresh is written back to the Codex CLI's store, which keeps its other fields.
     let saved: Value =
         serde_json::from_slice(&support::declaration::read_file(project.credentials()).unwrap())
             .unwrap();
     let issued = codex::jwt("account-1", codex::VALID_EXPIRY);
-    assert_eq!(saved["refresh_token"], "rotated-refresh");
-    assert_eq!(saved["access_token"], issued);
+    assert_eq!(saved["tokens"]["refresh_token"], "rotated-refresh");
+    assert_eq!(saved["tokens"]["access_token"], issued);
+    assert_eq!(saved["tokens"]["account_id"], "account-1");
+    assert!(saved["OPENAI_API_KEY"].is_null());
     for call in &calls[1..] {
         assert_eq!(call.headers["authorization"], format!("Bearer {issued}"));
     }
@@ -315,10 +308,7 @@ fn failed(project: &Project, provider: &FakeProvider) -> Value {
 #[test]
 fn provider_errors_explain_themselves_and_permanent_ones_are_not_retried() {
     let project = Project::new();
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
+    project.sign_in(&codex::jwt("account-1", codex::VALID_EXPIRY));
 
     let expired = FakeProvider::start(|_| {
         Reply::Json(
@@ -334,7 +324,7 @@ fn provider_errors_explain_themselves_and_permanent_ones_are_not_retried() {
         error.starts_with("token_expired: Your authentication token has expired. (HTTP 401)"),
         "{error}"
     );
-    assert!(error.contains("artifactize login codex"), "{error}");
+    assert!(error.contains("`codex login`"), "{error}");
     assert_eq!(request["usage"].as_array().unwrap().len(), 1);
     assert_eq!(expired.requests().len(), 1);
 
@@ -403,83 +393,16 @@ fn provider_errors_explain_themselves_and_permanent_ones_are_not_retried() {
         .unwrap()
         .to_owned();
     assert!(
-        error.starts_with("Codex is not signed in; run `artifactize login codex`"),
+        error.starts_with("Codex is not signed in; run `codex login`"),
         "{error}"
     );
     assert!(unused.requests().is_empty());
 }
 
 #[test]
-fn a_codex_auth_file_is_used_read_only_and_never_refreshed() {
-    let project = Project::new();
-    // artifactize's own sign-in is ignored while a file is set.
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
-    let access = codex::jwt("claim-account", codex::VALID_EXPIRY);
-    let file = project.auth_file(&access);
-    // A file that cannot be written fails any write; one replaced by a rename gets a new
-    // identity; one rewritten in place gets new contents.
-    let read_only = support::os::read_only(&file);
-    let before = (
-        support::declaration::read_file(&file).unwrap(),
-        support::os::file_identity(&file),
-    );
-    let own = support::declaration::read_file(project.credentials()).unwrap();
-    let provider = FakeProvider::start(reviewer);
-    let run = parsed(
-        project
-            .against(&provider, &["verify", "--wait", "--all"])
-            .env("ARTIFACTIZE_CODEX_AUTH_FILE", &file)
-            .record_output()
-            .unwrap(),
-        0,
-    );
-    assert_eq!(run["requests"][0]["status"], "GREEN", "{run}");
-    for call in provider.requests() {
-        assert_eq!(call.headers["authorization"], format!("Bearer {access}"));
-        assert_eq!(call.headers["chatgpt-account-id"], "file-account");
-    }
-    assert_eq!(
-        (
-            support::declaration::read_file(&file).unwrap(),
-            support::os::file_identity(&file)
-        ),
-        before
-    );
-    drop(read_only);
-    assert_eq!(
-        support::declaration::read_file(project.credentials()).unwrap(),
-        own
-    );
-
-    let expired = project.auth_file(&codex::jwt("claim-account", codex::EXPIRED));
-    let provider = FakeProvider::start(reviewer);
-    let run = parsed(
-        project
-            .against(&provider, &["verify", "--wait", "--all", "--force"])
-            .env("ARTIFACTIZE_CODEX_AUTH_FILE", &expired)
-            .record_output()
-            .unwrap(),
-        2,
-    );
-    let error = run["requests"][0]["error"].as_str().unwrap();
-    assert!(
-        error.contains("has expired; sign in with Codex again"),
-        "{error}"
-    );
-    assert!(error.contains("never refreshes that file"), "{error}");
-    assert!(provider.requests().is_empty(), "no refresh and no review");
-}
-
-#[test]
 fn models_lists_the_accounts_picker_models_in_server_order() {
     let project = Project::new();
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
+    project.sign_in(&codex::jwt("account-1", codex::VALID_EXPIRY));
     let provider = FakeProvider::start(|_| {
         Reply::Json(
             200,
@@ -530,51 +453,7 @@ fn models_lists_the_accounts_picker_models_in_server_order() {
             .unwrap(),
         2,
     );
-    assert!(
-        failure["error"]
-            .as_str()
-            .unwrap()
-            .contains("artifactize login codex")
-    );
-}
-
-#[test]
-fn logout_revokes_and_removes_only_artifactizes_tokens() {
-    let project = Project::new();
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
-    let file = project.auth_file(&codex::jwt("claim-account", codex::VALID_EXPIRY));
-    let before = support::declaration::read_file(&file).unwrap();
-    let provider = FakeProvider::start(|request| match request.path.as_str() {
-        "/oauth/revoke" => Reply::Json(200, json!({})),
-        _ => Reply::Json(404, json!({})),
-    });
-    let result = parsed(
-        project
-            .against(&provider, &["logout", "codex"])
-            .env("ARTIFACTIZE_CODEX_AUTH_FILE", &file)
-            .record_output()
-            .unwrap(),
-        0,
-    );
-    assert_eq!(
-        result,
-        json!({"provider":"codex","signed_in":false,"revoked":true})
-    );
-    assert!(!project.credentials().exists());
-    assert_eq!(support::declaration::read_file(&file).unwrap(), before);
-    let calls = provider.requests();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].body,
-        json!({
-            "token":"stored-refresh",
-            "token_type_hint":"refresh_token",
-            "client_id":"app_EMoamEEZ73f0CkXaXp7hrann",
-        })
-    );
+    assert!(failure["error"].as_str().unwrap().contains("`codex login`"));
 }
 
 fn check(report: &Value) -> &Value {
@@ -593,28 +472,13 @@ fn doctor_reports_the_sign_in_offline() {
     assert_eq!(check(&report)["status"], "WARN");
     assert_eq!(check(&report)["details"]["source"], "none");
 
-    project.sign_in(&codex::jwt("account-1", codex::EXPIRED), codex::EXPIRED);
+    // An expired access token still signs in while its refresh token can renew it.
+    project.sign_in(&codex::jwt("account-1", codex::EXPIRED));
     let report = doctor(&mut project.command(&["doctor"]), 0);
     assert_eq!(check(&report)["status"], "PASS");
-    assert_eq!(check(&report)["details"]["source"], "stored");
-    assert_eq!(check(&report)["details"]["expired"], true);
-    assert!(!report.to_string().contains("stored-refresh"));
-
-    let file = project.auth_file(&codex::jwt("claim-account", codex::EXPIRED));
-    let report = doctor(
-        project
-            .command(&["doctor"])
-            .env("ARTIFACTIZE_CODEX_AUTH_FILE", &file),
-        0,
-    );
-    assert_eq!(check(&report)["status"], "WARN");
     assert_eq!(check(&report)["details"]["source"], "file");
-    assert!(
-        check(&report)["message"]
-            .as_str()
-            .unwrap()
-            .contains("has expired")
-    );
+    assert_eq!(check(&report)["details"]["expired"], false);
+    assert!(!report.to_string().contains("stored-refresh"));
 
     let report = doctor(
         project
@@ -644,81 +508,8 @@ fn doctor_reports_the_sign_in_offline() {
 }
 
 #[test]
-fn sign_in_storage_inside_a_git_work_tree_is_refused_and_doctor_only_warns() {
+fn the_sign_in_test_endpoint_guards_the_review_store() {
     let project = Project::new();
-    fs::create_dir(project.root.path().join(".git")).unwrap();
-    let doctor = |command: &mut Command, code| parsed(command.record_output().unwrap(), code);
-
-    // Nothing is stored there to protect: a warning, and doctor exits 0.
-    let report = doctor(&mut project.command(&["doctor"]), 0);
-    let entry = check(&report);
-    assert_eq!(entry["status"], "WARN");
-    assert_eq!(entry["details"]["source"], "none");
-    let message = entry["message"].as_str().unwrap().to_owned();
-    assert!(
-        message.starts_with("Codex sign-in storage ")
-            && message.contains(&format!(
-                "{} is inside the git work tree ",
-                "state/auth"
-            ))
-            && message.ends_with(
-                "; artifactize keeps tokens outside repositories. Use a state directory outside it, or set ARTIFACTIZE_CODEX_AUTH_FILE."
-            ),
-        "{message}"
-    );
-    assert!(!message.contains("reviewed repository"), "{message}");
-    assert_eq!(entry["details"]["refused"], message.as_str());
-
-    // `login codex` refuses before any sign-in, with the same message.
-    let failure = parsed(
-        project
-            .command(&["login", "codex"])
-            .record_output()
-            .unwrap(),
-        2,
-    );
-    assert_eq!(failure["error"], message.as_str());
-    assert!(!project.state.join("auth").exists());
-
-    // A read-only auth file needs no storage.
-    let file = project.auth_file(&codex::jwt("claim-account", codex::VALID_EXPIRY));
-    let report = doctor(
-        project
-            .command(&["doctor"])
-            .env("ARTIFACTIZE_CODEX_AUTH_FILE", &file),
-        0,
-    );
-    assert_eq!(check(&report)["status"], "PASS");
-    assert_eq!(check(&report)["details"]["source"], "file");
-
-    // A sign-in stored there before the work tree appeared is at risk: a failure.
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
-    let report = doctor(&mut project.command(&["doctor"]), 1);
-    assert_eq!(check(&report)["status"], "FAIL");
-    assert_eq!(check(&report)["message"], message.as_str());
-}
-
-#[test]
-fn sign_in_endpoints_are_loopback_only_and_guard_the_review_store() {
-    let project = Project::new();
-    let failure = parsed(
-        project
-            .command(&["login", "codex"])
-            .env("ARTIFACTIZE_CODEX_AUTH_URL", "https://auth.example")
-            .record_output()
-            .unwrap(),
-        2,
-    );
-    let error = failure["error"].as_str().unwrap();
-    assert!(
-        error.starts_with("ARTIFACTIZE_CODEX_AUTH_URL: a test endpoint"),
-        "{error}"
-    );
-    assert!(!project.credentials().exists());
-
     let failure = parsed(
         project
             .command(&["verify", "--wait", "--all"])
@@ -756,7 +547,7 @@ fn removed_backend_messages_name_codex_without_a_version() {
     let error = failure["error"].as_str().unwrap();
     assert!(
         error.trim_end().ends_with(
-            r#"backend "chatgpt" was removed in 0.5.0; use "openai", "anthropic" or "gemini" with an API key, "codex" with a ChatGPT/Codex sign-in, or "claude-agent" with your Claude Code login"#
+            r#"backend "chatgpt" was removed in 0.5.0; use "openai", "anthropic" or "gemini" with an API key, "codex" with the Codex CLI's sign-in, or "claude" with your Claude Code login"#
         ),
         "{error}"
     );
@@ -766,10 +557,7 @@ fn removed_backend_messages_name_codex_without_a_version() {
 #[test]
 fn codex_and_openai_results_for_the_same_key_reuse_each_other() {
     let project = Project::new();
-    project.sign_in(
-        &codex::jwt("account-1", codex::VALID_EXPIRY),
-        codex::VALID_EXPIRY,
-    );
+    project.sign_in(&codex::jwt("account-1", codex::VALID_EXPIRY));
     let provider = FakeProvider::start(|request| {
         let pass = vec![openai::message(r#"{"issues":[]}"#)];
         match request.path.as_str() {
@@ -847,7 +635,7 @@ fn codex_and_openai_results_for_the_same_key_reuse_each_other() {
 fn a_models_error_echoing_the_access_token_withholds_it() {
     let project = Project::new();
     let access = codex::jwt("account-1", codex::VALID_EXPIRY);
-    project.sign_in(&access, codex::VALID_EXPIRY);
+    project.sign_in(&access);
     let provider = FakeProvider::start(|request| {
         let header = request
             .headers
@@ -888,7 +676,7 @@ fn a_models_error_echoing_the_access_token_withholds_it() {
 fn a_models_error_with_the_token_at_the_clip_withholds_it() {
     let project = Project::new();
     let access = codex::jwt("account-1", codex::VALID_EXPIRY);
-    project.sign_in(&access, codex::VALID_EXPIRY);
+    project.sign_in(&access);
     let provider = FakeProvider::start(|request| {
         let token = request.headers["authorization"]
             .strip_prefix("Bearer ")

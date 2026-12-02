@@ -180,19 +180,6 @@ fn declare_report_inputs(project: &Project) {
 
 fn provider_reports(project: &Project, reports: &mut Reports, provider: &Provider) {
     assert_eq!(
-        json_output(&reports.output(
-            &mut project.command(),
-            &["login", "openai"],
-            Some("sk-test-owned-json-login"),
-            0
-        )),
-        json!({"provider":"openai","saved":true})
-    );
-    assert_eq!(
-        reports.json(project, &["logout", "openai"]),
-        json!({"provider":"openai","saved":false})
-    );
-    assert_eq!(
         reports.json(
             project,
             &[

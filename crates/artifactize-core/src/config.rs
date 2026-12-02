@@ -51,8 +51,9 @@ pub use site::{DeclarationScope, ScopeReadError, Site, SiteIndex, read_sites};
 pub(crate) use site::{Evals, read_artifact_scope, read_eval_scope};
 pub use stored::{Field, StoredPayload, StoredProfile};
 pub use tools::{
-    AgentTool, Builtin, BuiltinTool, CommandTool, HumanBuiltinTool, HumanCommandTool, HumanTool,
-    HumanToolKind, HumanViewerTool, SessionCommand, ToolProtocol, ToolSession, ViewerKind,
+    AgentTool, Builtin, BuiltinTool, CommandKind, CommandTool, HumanBuiltinTool, HumanCommandTool,
+    HumanTool, HumanToolKind, HumanViewerTool, SessionCommand, ToolProtocol, ToolSession,
+    ViewerKind,
 };
 pub use validation::MAX_TIMEOUT_MS;
 pub(crate) use validation::{artifact_name, identifier};

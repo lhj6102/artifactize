@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::platform;
 
 /// Allow complete token envelopes while bounding memory for malformed credential
-/// files, consistently for application-owned storage and read-only Codex imports.
+/// files in application-owned storage.
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
 
 /// Whose private state a storage holds, which names its directory and refusal message.
@@ -86,11 +86,7 @@ impl Location {
     pub fn refusal(&self, tokens: Tokens) -> Option<String> {
         let (kind, path) = self.enclosure.as_ref()?;
         let (storage, noun, variable) = match tokens {
-            Tokens::Codex => (
-                "Codex sign-in storage",
-                "tokens",
-                Some("ARTIFACTIZE_CODEX_AUTH_FILE"),
-            ),
+            Tokens::Codex => ("Codex sign-in lock storage", "locks", None),
             Tokens::Remote => (
                 "Remote token storage",
                 "tokens",

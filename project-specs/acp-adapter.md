@@ -11,7 +11,7 @@ Packages: `acp` is `artifactize-acp`.
 
 ## Guarantees
 
-- **ACP-OWNS**: `acp` owns the ACP v1 wire, Workspace Trust, the catalog of agents with its probes, each agent CLI's own sign-in and model discovery, and the redaction of what crosses its edge.
+- **ACP-OWNS**: `acp` owns the ACP v1 wire, Workspace Trust, the Chat side of the agent catalog (the built-in agents of the provider's catalog, Registry installs and custom agents) with its probes, each agent CLI's own sign-in (its status, signing in and signing out, through the CLI's own commands), the pinned installs of agents and Chat adapters, model discovery, and the redaction of what crosses its edge.
 - **ACP-NO-DOMAIN**: `acp` knows no `.artf`, Run, Verify state, Chat store or desktop concept.
 - **ACP-TYPED-EDGE**: a caller receives typed conversation events. No raw ACP message and no unparsed JSON crosses the API, and protocol quirks stay inside.
 - **ACP-ORDER**: events reach the caller in the order the agent sent them, and a turn's end is reported after everything the agent sent before it.

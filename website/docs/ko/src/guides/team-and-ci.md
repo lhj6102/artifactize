@@ -24,7 +24,7 @@ artifactize --state-dir /srv/artifactize server run --listen 127.0.0.1:8417
 
 ## 2. 개발 머신에서 로그인 및 공유 (`artifactize remote`) {#remote-review-store-client}
 
-연결 정보는 `.artf` 선언 파일에 넣지 않고 각 컴퓨터에서 따로 설정하며, 데스크톱 앱에서는 **Settings → Remote**를 사용합니다.
+연결 정보는 `.artf` 선언 파일에 넣지 않고 각 컴퓨터에서 따로 설정하며, 데스크톱 앱에서는 **Settings → Remote store**를 사용합니다.
 
 ```sh
 printf '%s\n' "$TOKEN" | artifactize remote login https://reviews.example/

@@ -28,14 +28,14 @@
 <h1>Settings: a modal over the screen</h1>
 <p class="lead">
   The bar's Settings button opens Settings over the screen; Close, the button again or a click
-  outside it closes it with the screen beneath as it was (J-SETTINGS). Four tabs: Providers (eval
-  and direct API providers), Chat Agents (built-in ACP presets including Antigravity, ACP Registry
-  discovery and pinned installs, custom ACP agents, and workspace trust), Remote (the shared review
-  store) and Limits (the sign-off idle grace).
+  outside it closes it with the screen beneath as it was (J-SETTINGS). It keeps one size on every
+  tab and in every state. Three tabs: Agents (the one list of what runs Chat and Review: the
+  coding-agent CLIs, each set up by signing in to its own CLI, and the API providers artifactize
+  calls itself), Limits (the sign-off idle grace) and Remote store (the shared review store).
 </p>
 
 <figure class="figure">
-<div class="stage" style="--w: 1280; --h: 800">
+<div class="stage" style="--w: 1280; --h: 760">
 <div class="stage-inner">
 <div class="m-window">
   <header class="m-bar" style="position: relative; z-index: 2">
@@ -51,35 +51,31 @@
     <div class="m-divider"></div>
     <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
     <div class="m-scrim"></div>
-    <div class="m-dialog m-settings" style="height: 640px">
+    <div class="m-dialog m-settings">
       <div class="m-settings-head">
         <h2>Settings</h2>
-        <div class="m-tabs"><span class="m-tab active">Providers</span><span class="m-tab">Chat Agents</span><span class="m-tab">Remote</span><span class="m-tab">Limits</span></div>
+        <div class="m-tabs"><span class="m-tab active">Agents</span><span class="m-tab">Limits</span><span class="m-tab">Remote store</span></div>
         <span class="m-spacer"></span>
         <span class="m-reviewer">Reviewer alice</span>
         <span class="m-button">0.22.0 available</span>
         <span class="m-button">Close</span>
       </div>
-      <div class="m-providers">
-        <div>
-          <div class="m-choice">Codex</div>
-          <div class="m-choice current">Claude Agent</div>
-          <div class="m-choice">OpenAI</div>
-          <div class="m-choice">Anthropic</div>
-          <div class="m-choice">Gemini</div>
-          <div class="m-choice">sol-proxy</div>
-          <div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom provider</div>
-        </div>
+      <div class="m-providers m-agents">
+        <div><div class="m-group-label">Agents</div><div class="m-choice m-agent current"><span class="m-dot" style="--dot: var(--ink)"></span><span>Claude</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--yellow)"></span><span>Codex</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>Antigravity</span><span class="m-caps"><span>Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>OpenCode</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Copilot</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Cursor</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Goose</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>pi</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Add from Registry</div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom agent</div><div class="m-group-label">API providers</div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>OpenAI</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Anthropic</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Gemini API</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>my-vllm</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom provider</div></div>
         <div class="m-setup">
           <section>
-            <h3>Claude Agent</h3>
-            <dl class="m-facts"><dt>claude</dt><dd>/home/alice/.local/bin/claude · 2.1.3</dd><dt>Sign-in</dt><dd>signed in · claude.ai · Max</dd><dt>Login kept by</dt><dd>Claude Code</dd></dl>
-            <div class="m-row-line"><span class="m-button">Check again</span><span class="m-button">Sign out of Claude Code</span></div>
+            <h3>Claude<span class="m-state"><span class="m-dot" style="--dot: var(--ink)"></span>Signed in</span></h3>
+            <dl class="m-facts"><dt>Account</dt><dd>alice@example.com · Max</dd><dt>CLI</dt><dd>/home/alice/.local/bin/claude · 2.1.332</dd><dt>Login kept by</dt><dd>Claude Code</dd><dt>Chat</dt><dd>ACP · claude-agent-acp 0.9.2</dd><dt>Review</dt><dd>artifactize harness</dd><dt>Isolation</dt><dd>Claude Code's permission modes</dd></dl>
+            <div class="m-row-line"><span class="m-button">Check again</span><span class="m-button">Sign out</span></div>
           </section>
           <section>
             <h3>Models</h3>
             <div class="m-row-line"><span class="m-button">List models</span></div>
-            <ul class="m-models"><li>Claude Opus 5.5<code>claude-opus-5-5</code></li><li>Claude Sonnet 5.5<code>claude-sonnet-5-5</code></li></ul>
+            <ul class="m-models"><li>Claude Opus 5.5<code>claude-opus-5-5</code><span class="m-roles">Chat · Review</span></li><li>Claude Sonnet 5.5<code>claude-sonnet-5-5</code><span class="m-roles">Chat · Review</span></li></ul>
+          </section>
+          <section>
+            <h3>Workspace trust</h3>
+            <ul class="m-models"><li>~/code/shop<code>Git repository</code><span class="m-roles"><span class="m-button">Revoke</span></span></li></ul>
           </section>
         </div>
       </div>
@@ -87,15 +83,20 @@
   </div>
 </div>
 <span class="callout" style="left: 150px; top: 84px">1</span>
-<span class="callout" style="left: 560px; top: 60px">2</span>
-<span class="callout" style="left: 150px; top: 164px">3</span>
-<span class="callout" style="left: 1140px; top: 154px">4</span>
+<span class="callout" style="left: 420px; top: 40px">2</span>
+<span class="callout" style="left: 168px; top: 150px">3</span>
+<span class="callout" style="left: 392px; top: 96px">4</span>
+<span class="callout" style="left: 168px; top: 420px">5</span>
+<span class="callout" style="left: 1100px; top: 112px">6</span>
+<span class="callout" style="left: 1100px; top: 210px">7</span>
+<span class="callout" style="left: 1100px; top: 390px">8</span>
+<span class="callout" style="left: 1100px; top: 470px">9</span>
 </div>
-<figcaption>Stage 1280 × 800. The Providers tab with Claude Agent chosen.</figcaption>
+<figcaption>Stage 1280 × 760. The Agents tab with Claude chosen and signed in: one list of agents and API providers at the left, the chosen one's setup at the right.</figcaption>
 </figure>
 
 <figure class="figure">
-<div class="stage" style="--w: 1280; --h: 560">
+<div class="stage" style="--w: 1280; --h: 760">
 <div class="stage-inner">
 <div class="m-window">
   <header class="m-bar">
@@ -108,27 +109,70 @@
     <div class="m-divider"></div>
     <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
     <div class="m-scrim"></div>
-    <div class="m-dialog m-settings" style="top: 24px">
-      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab active">Providers</span><span class="m-tab">Chat Agents</span><span class="m-tab">Remote</span><span class="m-tab">Limits</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
-      <div class="m-providers m-scrolls">
-        <div>
-          <div class="m-choice current">Codex</div><div class="m-choice">Claude Agent</div><div class="m-choice">OpenAI</div><div class="m-choice">Anthropic</div><div class="m-choice">Gemini</div><div class="m-choice">sol-proxy</div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom provider</div>
-        </div>
+    <div class="m-dialog m-settings">
+      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab active">Agents</span><span class="m-tab">Limits</span><span class="m-tab">Remote store</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
+      <div class="m-providers m-agents">
+        <div><div class="m-group-label">Agents</div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>Claude</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent current"><span class="m-dot" style="--dot: var(--yellow)"></span><span>Codex</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>Antigravity</span><span class="m-caps"><span>Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>OpenCode</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Copilot</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Cursor</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Goose</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>pi</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Add from Registry</div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom agent</div><div class="m-group-label">API providers</div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>OpenAI</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Anthropic</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Gemini API</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>my-vllm</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom provider</div></div>
         <div class="m-setup">
           <section>
-            <h3>Codex</h3>
-            <dl class="m-facts"><dt>Account</dt><dd class="tone-yellow">sign-in in progress</dd></dl>
+            <h3>Codex<span class="m-state tone-yellow"><span class="m-dot" style="--dot: var(--yellow)"></span>Signing in</span></h3>
+            <dl class="m-facts"><dt>CLI</dt><dd>/home/alice/.local/bin/codex · 0.141.0</dd><dt>Login kept by</dt><dd>Codex CLI</dd></dl>
             <div class="m-row-line"><span class="m-button">Cancel sign-in</span></div>
             <div class="m-sec-head plain"><span class="m-icon i-fold"></span>Finish by hand</div>
           </section>
           <section>
-            <h3>OpenAI</h3>
-            <dl class="m-facts"><dt>Key</dt><dd>set from the environment (OPENAI_API_KEY)</dd></dl>
+            <h3>Antigravity<span class="m-state"><span class="m-dot" style="--dot: var(--ink)"></span>Signed in</span></h3>
+            <dl class="m-facts"><dt>CLI</dt><dd>/home/alice/.local/bin/agy · 1.5.14</dd><dt>Login kept by</dt><dd>Antigravity CLI</dd><dt>Chat</dt><dd>ACP · agy acp</dd><dt>Review</dt><dd class="tone-muted">Chat only. Antigravity allows no third-party harness.</dd></dl>
+          </section>
+          <section>
+            <h3>OpenCode<span class="m-state tone-muted"><span class="m-dot hollow"></span>Not installed</span></h3>
+            <dl class="m-facts"><dt>CLI</dt><dd class="tone-muted">Not found on the PATH.</dd><dt>Chat</dt><dd>ACP · opencode acp</dd><dt>Review</dt><dd class="tone-muted">Chat only. artifactize has no reviewer harness for OpenCode yet.</dd></dl>
+            <div class="m-row-line"><span class="m-button">Check again</span><span class="m-button">How to install</span></div>
+          </section>
+          <section>
+            <h3>pi<span class="m-state"><span class="m-dot" style="--dot: var(--ink)"></span>Signed in</span></h3>
+            <dl class="m-facts"><dt>CLI</dt><dd>/home/alice/.local/bin/pi · 1.7.0</dd><dt>Login kept by</dt><dd>pi</dd><dt>Chat</dt><dd><span class="tone-muted">pi-acp is not installed.</span> <span class="m-button">Install</span></dd><dt>Review</dt><dd class="tone-muted">Chat only. artifactize has no reviewer harness for pi yet.</dd></dl>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<span class="callout" style="left: 1100px; top: 96px">10</span>
+<span class="callout" style="left: 1100px; top: 250px">11</span>
+<span class="callout" style="left: 1100px; top: 360px">12</span>
+<span class="callout" style="left: 1100px; top: 500px">13</span>
+</div>
+<figcaption>Stage 1280 × 760. Agent setups in the states that limit them: Codex signing in (what finishes it by hand folded), Antigravity signed in and Chat only, OpenCode not installed, and pi signed in with its Chat adapter missing; OpenCode and pi are Chat only, as no reviewer harness exists for them yet. The figure stacks four setups that the app shows one at a time, as excerpts: each also has its Models and Workspace trust, as in the first figure.</figcaption>
+</figure>
+
+<figure class="figure">
+<div class="stage" style="--w: 1280; --h: 760">
+<div class="stage-inner">
+<div class="m-window">
+  <header class="m-bar">
+    <span class="m-bar-side"><span class="m-brand"><span class="m-mark"></span>Artifactize</span></span>
+    <span class="m-modes"><span class="m-mode"><span class="m-icon i-chat"></span>Chat</span><span class="m-mode on"><span class="m-icon i-verify"></span>Verify</span><span class="m-mode"><span class="m-mode-mark"><span class="m-icon i-review"></span><span class="m-count">2</span></span>Review</span></span>
+    <span class="m-bar-side end"><span class="m-mode m-bar-icon" aria-label="Settings" title="Settings"><span class="m-icon i-settings"></span></span></span>
+  </header>
+  <div class="m-screen" style="position: relative">
+    <section class="m-pane"><div class="m-search"><div class="m-input"><span>sort:recent</span></div></div><div class="m-branches"></div></section>
+    <div class="m-divider"></div>
+    <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
+    <div class="m-scrim"></div>
+    <div class="m-dialog m-settings">
+      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab active">Agents</span><span class="m-tab">Limits</span><span class="m-tab">Remote store</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
+      <div class="m-providers m-agents">
+        <div><div class="m-group-label">Agents</div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>Claude</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--yellow)"></span><span>Codex</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>Antigravity</span><span class="m-caps"><span>Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>OpenCode</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Copilot</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Cursor</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Goose</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>pi</span><span class="m-caps"><span class="off">Chat</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Add from Registry</div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom agent</div><div class="m-group-label">API providers</div><div class="m-choice m-agent"><span class="m-dot" style="--dot: var(--ink)"></span><span>OpenAI</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Anthropic</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent"><span class="m-dot hollow"></span><span>Gemini API</span><span class="m-caps"><span class="off">Chat</span><span class="off">Review</span></span></div><div class="m-choice m-agent current"><span class="m-dot" style="--dot: var(--ink)"></span><span>my-vllm</span><span class="m-caps"><span>Chat</span><span>Review</span></span></div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom provider</div></div>
+        <div class="m-setup">
+          <section>
+            <h3>OpenAI<span class="m-state"><span class="m-dot" style="--dot: var(--ink)"></span>Key set</span></h3>
+            <dl class="m-facts"><dt>Key</dt><dd>set from the environment (OPENAI_API_KEY)</dd><dt>Chat</dt><dd>direct · artifactize tools</dd><dt>Review</dt><dd>artifactize harness</dd></dl>
             <div class="m-row-line"><div class="m-input text" style="flex: 1"><span class="m-placeholder">Paste a key to save</span></div><span class="m-button">Save key</span><span class="m-button">Remove saved key</span></div>
           </section>
           <section>
-            <h3>Custom provider</h3>
-            <div class="m-facts" style="grid-template-columns: max-content minmax(0, 420px)"><span class="m-cost">Name</span><div class="m-input text"><span>sol-proxy</span></div><span class="m-cost">Kind</span><div class="m-radios"><span class="m-radio on">endpoint</span><span class="m-radio">alias of a built-in provider</span></div><span class="m-cost">API</span><div class="m-input text m-select"><span>OpenAI Responses</span><span class="m-icon i-unfold"></span></div><span class="m-cost">Base URL</span><div class="m-input text"><span>http://127.0.0.1:4010/v1</span></div><span class="m-cost">Key</span><div class="m-input text"><span class="m-placeholder">Optional</span></div></div>
+            <h3>my-vllm<span class="m-state"><span class="m-dot" style="--dot: var(--ink)"></span>Endpoint set</span></h3>
+            <div class="m-facts" style="grid-template-columns: max-content minmax(0, 420px)"><span class="m-cost">Name</span><div class="m-input text"><span>my-vllm</span></div><span class="m-cost">Kind</span><div class="m-radios"><span class="m-radio on">endpoint</span><span class="m-radio">alias of an API provider</span></div><span class="m-cost">API</span><div class="m-input text m-select"><span>OpenAI Chat Completions</span><span class="m-icon i-unfold"></span></div><span class="m-cost">Base URL</span><div class="m-input text"><span>http://127.0.0.1:8000/v1</span></div><span class="m-cost">Key</span><div class="m-input text"><span class="m-placeholder">Optional</span></div></div>
             <div class="m-row-line"><span class="m-button primary">Save</span><span class="m-button">Remove provider</span></div>
           </section>
         </div>
@@ -136,14 +180,14 @@
     </div>
   </div>
 </div>
-<span class="callout" style="left: 640px; top: 106px">5</span>
-<span class="callout" style="left: 640px; top: 306px">6</span>
+<span class="callout" style="left: 1100px; top: 112px">14</span>
+<span class="callout" style="left: 1100px; top: 300px">15</span>
 </div>
-<figcaption>Stage 1280 × 560. Provider setups: Codex signing in (what finishes it by hand folded), an API key read from the environment, and the form of sol-proxy, a saved custom provider. The figure stacks three setups that the app shows one at a time, as excerpts: each also has its Models, with List models, below what is drawn here (shown in the first figure).</figcaption>
+<figcaption>Stage 1280 × 760. API provider setups: an OpenAI key read from the environment, and the form of my-vllm, a saved custom provider. The figure stacks two setups that the app shows one at a time, as excerpts: each also has its Models, as in the first figure.</figcaption>
 </figure>
 
 <figure class="figure">
-<div class="stage" style="--w: 1280; --h: 400">
+<div class="stage" style="--w: 1280; --h: 760">
 <div class="stage-inner">
 <div class="m-window">
   <header class="m-bar">
@@ -156,35 +200,25 @@
     <div class="m-divider"></div>
     <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
     <div class="m-scrim"></div>
-    <div class="m-dialog m-settings" style="top: 24px">
-      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab">Providers</span><span class="m-tab active">Chat Agents</span><span class="m-tab">Remote</span><span class="m-tab">Limits</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
-      <div class="m-providers m-scrolls">
-        <div>
-          <div class="m-choice current">Antigravity</div><div class="m-choice">Claude ACP</div><div class="m-choice">Codex ACP</div><div class="m-choice">Gemini CLI</div><div class="m-choice">OpenCode</div><div class="m-choice">Copilot</div><div class="m-choice">Cursor</div><div class="m-choice">Goose</div><div class="m-choice m-cost">Browse Registry</div><div class="m-choice m-cost"><span class="m-icon i-add"></span> Custom agent</div>
-        </div>
-        <div class="m-setup">
-          <section>
-            <h3>Antigravity</h3>
-            <dl class="m-facts"><dt>agy</dt><dd>/home/alice/.local/bin/agy · 1.5.14</dd><dt>Sign-in</dt><dd>Signed in with Google</dd><dt>Login kept by</dt><dd>Antigravity CLI</dd><dt>Serves</dt><dd>Chat only</dd></dl>
-            <div class="m-row-line"><span class="m-button">Check again</span><span class="m-button">Sign out of Antigravity</span></div>
-          </section>
-          <section>
-            <h3>Models</h3>
-            <div class="m-row-line"><span class="m-button">List models</span></div>
-            <ul class="m-models"><li>Gemini 4 Pro<code>gemini-4-pro</code></li><li>Gemini 4 Flash<code>gemini-4-flash</code></li></ul>
-          </section>
-        </div>
+    <div class="m-dialog m-settings">
+      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab">Agents</span><span class="m-tab active">Limits</span><span class="m-tab">Remote store</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
+      <div class="m-setup" style="margin-top: 12px; max-width: 640px">
+        <section>
+          <h3>Sign-off idle grace</h3>
+          <p class="m-cost" style="margin: 0">How long a Run with only sign-offs left, none of them claimed, waits before it ends.</p>
+          <div class="m-row-line"><div class="m-input text" style="width: 96px"><span>120</span></div><span class="m-cost">seconds</span><span class="m-button primary disabled">Save</span></div>
+        </section>
       </div>
     </div>
   </div>
 </div>
-<span class="callout" style="left: 1140px; top: 104px">10</span>
+<span class="callout" style="left: 740px; top: 128px">16</span>
 </div>
-<figcaption>Stage 1280 × 400. Antigravity chosen and signed in: the Google account's models, for Chat only.</figcaption>
+<figcaption>Stage 1280 × 760. The Limits tab: the sign-off idle grace, in the field that changes it, in a dialog of the same size as every other tab's.</figcaption>
 </figure>
 
 <figure class="figure">
-<div class="stage" style="--w: 1280; --h: 490">
+<div class="stage" style="--w: 1280; --h: 760">
 <div class="stage-inner">
 <div class="m-window">
   <header class="m-bar">
@@ -197,8 +231,8 @@
     <div class="m-divider"></div>
     <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
     <div class="m-scrim"></div>
-    <div class="m-dialog m-settings" style="top: 24px">
-      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab">Providers</span><span class="m-tab">Chat Agents</span><span class="m-tab active">Remote</span><span class="m-tab">Limits</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
+    <div class="m-dialog m-settings">
+      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab">Agents</span><span class="m-tab">Limits</span><span class="m-tab active">Remote store</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
       <div class="m-setup" style="margin-top: 12px; max-width: 640px">
         <section>
           <h3>Shared review store</h3>
@@ -215,76 +249,57 @@
     </div>
   </div>
 </div>
-<span class="callout" style="left: 700px; top: 284px">7</span>
-<span class="callout" style="left: 700px; top: 124px">9</span>
+<span class="callout" style="left: 700px; top: 124px">17</span>
+<span class="callout" style="left: 700px; top: 284px">18</span>
 </div>
-<figcaption>Stage 1280 × 490. The Remote tab signed out, after a sign-in that failed (top), and signed in (bottom): the figure stacks the two states that the app shows one at a time.</figcaption>
-</figure>
-
-<figure class="figure">
-<div class="stage" style="--w: 1280; --h: 260">
-<div class="stage-inner">
-<div class="m-window">
-  <header class="m-bar">
-    <span class="m-bar-side"><span class="m-brand"><span class="m-mark"></span>Artifactize</span></span>
-    <span class="m-modes"><span class="m-mode"><span class="m-icon i-chat"></span>Chat</span><span class="m-mode on"><span class="m-icon i-verify"></span>Verify</span><span class="m-mode"><span class="m-mode-mark"><span class="m-icon i-review"></span><span class="m-count">2</span></span>Review</span></span>
-    <span class="m-bar-side end"><span class="m-mode m-bar-icon" aria-label="Settings" title="Settings"><span class="m-icon i-settings"></span></span></span>
-  </header>
-  <div class="m-screen" style="position: relative">
-    <section class="m-pane"><div class="m-search"><div class="m-input"><span>sort:recent</span></div></div><div class="m-branches"></div></section>
-    <div class="m-divider"></div>
-    <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find" title="Find"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Zoom out" title="Zoom out"><span class="m-icon i-minus"></span></span><span class="m-tool m-zoom">100%</span><span class="m-tool" aria-label="Zoom in" title="Zoom in"><span class="m-icon i-add"></span></span><span class="m-tool-sep"></span><span class="m-tool"><span class="m-icon i-fit"></span>Fit</span><span class="m-tool-sep"></span><span class="m-tool">Run details</span></span></div><div class="m-canvas"></div></section>
-    <div class="m-scrim"></div>
-    <div class="m-dialog m-settings" style="top: 24px">
-      <div class="m-settings-head"><h2>Settings</h2><div class="m-tabs"><span class="m-tab">Providers</span><span class="m-tab">Chat Agents</span><span class="m-tab">Remote</span><span class="m-tab active">Limits</span></div><span class="m-spacer"></span><span class="m-reviewer">Reviewer alice</span><span class="m-button">Close</span></div>
-      <div class="m-setup" style="margin-top: 12px; max-width: 640px">
-        <section>
-          <h3>Sign-off idle grace</h3>
-          <p class="m-cost" style="margin: 0">How long a Run with only sign-offs left, none of them claimed, waits before it ends.</p>
-          <div class="m-row-line"><div class="m-input text" style="width: 96px"><span>120</span></div><span class="m-cost">seconds</span><span class="m-button primary disabled">Save</span></div>
-        </section>
-      </div>
-    </div>
-  </div>
-</div>
-<span class="callout" style="left: 520px; top: 128px">8</span>
-</div>
-<figcaption>Stage 1280 × 260. The Limits tab: the sign-off idle grace, in the field that changes it.</figcaption>
+<figcaption>Stage 1280 × 760. The Remote store tab signed out, after a sign-in that failed (top), and signed in (bottom): the figure stacks the two states that the app shows one at a time.</figcaption>
 </figure>
 
 <ol class="notes">
-  <li><span class="n">1</span><div><b>Dialog</b><span>A raised surface with a panel line over a scrim; the bar stays above the scrim so its Settings button closes the dialog again. Its header names this machine's reviewer and, while a newer release is out, holds the release notice, which opens the Update dialog.</span></div></li>
-  <li><span class="n">2</span><div><b>Text tabs</b><span>Providers, Chat Agents, Remote, Limits as text with a 2px accent line under the active one; a tab focused from the keyboard shows the focus ring.</span></div></li>
-  <li><span class="n">3</span><div><b>Provider list</b><span>24px rows: the built-in providers, then custom ones by name, then <i>Custom provider</i> led by the add icon; the chosen row is the darker selection row with its name brighter, at one weight.</span></div></li>
-  <li><span class="n">4</span><div><b>Setup</b><span>Sections separated by group lines: a title, facts as a key/value grid, then the actions in one row of 24px buttons; no line of description: labels and facts say what a section is. Models has List models and, under it, each model by its name with its ID beside it (<i>No models listed.</i> when there are none, a failure in red; J-SET-MODELS). Claude Agent's facts say what Claude Code reports: <code>claude</code> not found, not signed in, signed in with its method and plan, or its error. An API-key provider's Key fact says where its key comes from, never its value: the environment variable by name, saved here, or not set; with both an environment variable and a saved key, the environment variable, used first, as the key in use, and the saved key as also saved here.</span></div></li>
-  <li><span class="n">5</span><div><b>Sign-in in progress</b><span>The state fact turns to <i>sign-in in progress</i> in the warning tone, with Cancel sign-in under it. What finishes a sign-in the browser did not return from stays folded under <i>Finish by hand</i>: the URL the sign-in printed as selectable text, a field for Codex's redirect URL, Claude Code's code or the code Google's page gives Antigravity, and Finish sign-in.</span></div></li>
-  <li><span class="n">6</span><div><b>Custom provider</b><span>A labelled form: name, the kind (an alias of a built-in provider, which then shows a choice of that provider, or an endpoint with its API, base URL and optional key), Save as the primary button. Remove provider stands beside Save only for a saved custom provider, as sol-proxy here; the empty form that <i>+ Custom provider</i> opens has Save alone, since there is nothing yet to remove.</span></div></li>
-  <li><span class="n">10</span><div><b>Antigravity</b><span>The facts say what the user's own Antigravity CLI reports: <code>agy</code> not found, too old (its version and the one needed), not signed in, <i>Signed in with Google</i> (the account named only when the CLI reports one, since the CLI keeps the login), or its error, with the <code>agy</code> path and version as their own fact; <i>Login kept by</i> names the Antigravity CLI and <i>Serves</i> says <i>Chat only</i>, since no eval can use it. Signed in, Models lists the account's models (J-SET-ANTIGRAVITY).</span></div></li>
-  <li><span class="n">7</span><div><b>Remote</b><span>Signed in: the store's URL and share level as facts, the status as one short line in its tone (signed in, the reviewer with the token's scopes, what was pushed today), then Check status, Push (dry run), Push results and Sign out of the store. A push's or a dry run's result takes the status line in green, an error in red (J-SET-REMOTE-STATUS). The URL, share level and token fields and Sign in to the store show only while signed out.</span></div></li>
-  <li><span class="n">9</span><div><b>Remote, signed out</b><span>The URL, the share level (summary or full) and the token fields, then Sign in to the store, the primary button, and Check status beside it; under them the status as one line: <i>Signed out</i> in secondary ink, or, when a sign-in or a check failed, the error in red in its place.</span></div></li>
-  <li><span class="n">8</span><div><b>Limits</b><span>One line says what the grace is, since its name cannot: <i>How long a Run with only sign-offs left, none of them claimed, waits before it ends.</i> Under it the seconds field holds the grace in force, <i>seconds</i> after it, with Save beside it.</span></div></li>
+  <li><span class="n">1</span><div><b>Dialog</b><span>A raised surface with a panel line over a scrim, of one fixed size on every tab and in every state; the bar stays above the scrim so its Settings button closes the dialog again. Its header names this machine's reviewer and, while a newer release is out, holds the release notice, which opens the Update dialog.</span></div></li>
+  <li><span class="n">2</span><div><b>Text tabs</b><span>Agents, Limits, Remote store as text with a 2px accent line under the active one; a tab focused from the keyboard shows the focus ring.</span></div></li>
+  <li><span class="n">3</span><div><b>Agents</b><span>The coding-agent CLIs under their group label: the built-in agents, then Registry and custom agents, then <i>Add from Registry</i> and <i>Custom agent</i>, each led by the add icon. Each row is its connection dot, its name and what it can do; the chosen row is the darker selection row.</span></div></li>
+  <li><span class="n">4</span><div><b>Capabilities</b><span><i>Chat</i> and <i>Review</i> at the row's right, shown, never switched: in secondary ink when usable now, in the unavailable ink when not yet (signed out, not installed, adapter missing); a capability the agent does not have is absent, as Review is for Antigravity.</span></div></li>
+  <li><span class="n">5</span><div><b>API providers</b><span>The providers artifactize calls itself, under their own group label in the same list: OpenAI, Anthropic, Gemini API, then custom providers by name, then <i>Custom provider</i> led by the add icon.</span></div></li>
+  <li><span class="n">6</span><div><b>State</b><span>The setup's title row carries the agent's state at its right, as its CLI reports it: the connection dot and <i>Signed in</i>, <i>Not signed in</i>, <i>Not installed</i>, <i>Too old</i>, <i>Signing in</i> or the error.</span></div></li>
+  <li><span class="n">7</span><div><b>Facts</b><span>A key/value grid: the account when the CLI names one, the CLI's path and version, who keeps the login, how Chat runs (ACP, natively or through an adapter with its version), how Review runs (artifactize's harness) and the agent's own isolation; then Check again and Sign in or Sign out, which run the CLI's own commands.</span></div></li>
+  <li><span class="n">8</span><div><b>Models</b><span>List models and, under it, each model by its name with its ID beside it and what it serves at the right, <i>Chat · Review</i>, <i>Chat</i> or <i>Review</i>.</span></div></li>
+  <li><span class="n">9</span><div><b>Workspace trust</b><span>Each place Chat trusted the agent in, its path with its scope beside it, and Revoke.</span></div></li>
+  <li><span class="n">10</span><div><b>Signing in</b><span>The state reads <i>Signing in</i> in the warning tone, with Cancel sign-in under the facts. What finishes a sign-in by hand stays folded under <i>Finish by hand</i>, only for a CLI that lets one be finished so: the URL the CLI printed as selectable text, a field for the code its page gives, and Finish sign-in.</span></div></li>
+  <li><span class="n">11</span><div><b>Chat only</b><span>An agent that cannot review says so in its Review fact, with the reason: Antigravity allows no third-party harness.</span></div></li>
+  <li><span class="n">12</span><div><b>Not installed</b><span>The CLI fact says it was not found on the PATH; How to install opens its install page in the browser, and Check again looks once more.</span></div></li>
+  <li><span class="n">13</span><div><b>Adapter missing</b><span>Signed in, but Chat's adapter is not installed: the Chat fact says so, with Install beside it, which asks for consent to a pinned version first.</span></div></li>
+  <li><span class="n">14</span><div><b>Key</b><span>An API provider's Key fact says where its key comes from, never its value: the environment variable by name, saved here, or not set; Chat runs direct with artifactize's tools and Review through artifactize's harness.</span></div></li>
+  <li><span class="n">15</span><div><b>Custom provider</b><span>A labelled form: name, the kind (an alias of an API provider, which then shows a choice of that provider, or an endpoint with its API, base URL and optional key), Save as the primary button. Remove provider stands beside Save only for a saved custom provider, as my-vllm here; the empty form that <i>+ Custom provider</i> opens has Save alone.</span></div></li>
+  <li><span class="n">16</span><div><b>Limits</b><span>One line says what the grace is, since its name cannot: <i>How long a Run with only sign-offs left, none of them claimed, waits before it ends.</i> Under it the seconds field holds the grace in force, <i>seconds</i> after it, with Save beside it.</span></div></li>
+  <li><span class="n">17</span><div><b>Remote store, signed out</b><span>The URL, the share level (summary or full) and the token fields, then Sign in to the store, the primary button, and Check status beside it; under them the status as one line: <i>Signed out</i> in secondary ink, or, when a sign-in or a check failed, the error in red in its place.</span></div></li>
+  <li><span class="n">18</span><div><b>Remote store, signed in</b><span>The store's URL and share level as facts, the status as one short line in its tone (signed in, the reviewer with the token's scopes, what was pushed today), then Check status, Push (dry run), Push results and Sign out of the store. A push's or a dry run's result takes the status line in green, an error in red (J-SET-REMOTE-STATUS).</span></div></li>
 </ol>
 
 <h2>Rules</h2>
 <dl class="rules">
   <dt id="D-SET-1">D-SET-1</dt>
-  <dd>Settings is a <code>--surface-raised</code> dialog with a 1px <code>--line-panel</code> border and <code>--radius-chip</code> corners over a <code>--scrim</code>, at most 900px wide and the window's height less 80px, never past the bottom bar: shorter than its content, the tab's content scrolls under the header row, which stays, 12–16px padding; the bar stays above the scrim. Its header row holds the title at <code>--text-title</code> semibold, the tabs, then at the right this machine's reviewer as <i>Reviewer {name}</i> in <code>--ink-2</code>, the name the app claims reviews as, the release notice while a newer release is out, and Close at the end. The release notice, <i>{version} available</i> as a button before Close, shows only while the app's release lookup (at start and once a day) has found a stable release newer than the running one, and never on a Microsoft Store install, which the Store updates; a click on it opens the Update dialog (D-OVL-5), and it stays after that dialog closes; the tab's content follows right under it. It opens on Providers. <span class="avoid">a full-screen page; a 20px radius; a line that explains the dialog; a key cap on Close; a release notice for the running version, a pre-release or a Store install; a badge or dot standing in for it.</span></dd>
+  <dd>Settings is a <code>--surface-raised</code> dialog with a 1px <code>--line-panel</code> border and <code>--radius-chip</code> corners over a <code>--scrim</code>, of one fixed size, 900 × 640px, on every tab and in every state, whatever the tab holds; only a window too small for it makes it smaller (at most 94% of its width and its height less 80px), never past the bottom bar; what a tab holds that does not fit scrolls inside the tab's content under the header row, which stays, 12–16px padding; the bar stays above the scrim. Its header row holds the title at <code>--text-title</code> semibold, the tabs, then at the right this machine's reviewer as <i>Reviewer {name}</i> in <code>--ink-2</code>, the name the app claims reviews as, the release notice while a newer release is out, and Close at the end. The release notice, <i>{version} available</i> as a button before Close, shows only while the app's release lookup (at start and once a day) has found a stable release newer than the running one, and never on a Microsoft Store install, which the Store updates; a click on it opens the Update dialog (D-OVL-5), and it stays after that dialog closes; the tab's content follows right under it. It opens on Agents. <span class="avoid">a dialog that grows, shrinks or moves when the tab, the chosen entry or a state changes; a full-screen page; a 20px radius; a line that explains the dialog; a key cap on Close; a release notice for the running version, a pre-release or a Store install; a badge or dot standing in for it.</span></dd>
   <dt id="D-SET-2">D-SET-2</dt>
-  <dd>The tabs are text: <code>--ink-2</code>, the active one <code>--ink</code> at the same weight with a 2px <code>--current-mark</code> line below (D-SYS-13); a click on one shows that tab; they are a tab list: the active tab takes keyboard focus as a control, with the 2px <code>--focus</code> ring (D-SYS-7), and the active one is read aloud as selected. <span class="avoid">pill tabs; the active tab filled.</span></dd>
+  <dd>The tabs are text, in this order: Agents, Limits, Remote store; <code>--ink-2</code>, the active one <code>--ink</code> at the same weight with a 2px <code>--current-mark</code> line below (D-SYS-13); a click on one shows that tab; they are a tab list: the active tab takes keyboard focus as a control, with the 2px <code>--focus</code> ring (D-SYS-7), and the active one is read aloud as selected. <span class="avoid">pill tabs; the active tab filled; a separate tab for Chat agents or for providers.</span></dd>
   <dt id="D-SET-3">D-SET-3</dt>
-  <dd>Providers is two columns: a 180px list of <code>--row</code> rows (built-in providers in their order, custom providers by name, <code>+ Custom provider</code> last, drawn as the add icon and <i>Custom provider</i>, D-SYS-8), the current one the darker <code>--selection</code> row with its name in <code>--ink</code>, the others' in <code>--ink-2</code> (D-SYS-13); the chosen provider's setup at the right in sections separated by <code>--line-group</code>, each under a section header row of the inspector's anatomy without the fold icon (D-INS-9: <code>--row</code> high, the name at <code>--text-small</code> semibold), then facts as a key/value grid, with no line of description (what a normal state needs saying is a label or a fact), (keys in <code>--ink-2</code>), and actions as 24px buttons in one row; a key field is a <code>--surface-input</code> field and never shows a value. <span class="avoid">cards per provider; a password field pre-filled; a description that repeats a section's name or its button.</span></dd>
+  <dd>Agents is two columns: a 240px list and the chosen entry's setup at its right. The list holds two groups, each under a group label (<code>--text-label</code>, semibold, uppercase, <code>--ink-2</code>): <i>Agents</i> (the built-in agents in the catalog's order, then Registry agents, then custom agents, then <code>+ Add from Registry</code> and <code>+ Custom agent</code>) and <i>API providers</i> (OpenAI, Anthropic, Gemini API, then custom providers by name, then <code>+ Custom provider</code>); each <code>+</code> row is the add icon and its words in <code>--ink-2</code> (D-SYS-8). An entry's row is one <code>--row</code>: an 8px connection dot, its name, and at the right what it can do, <i>Chat</i> then <i>Review</i>, as words at <code>--text-small</code>. The dot is filled <code>--ink</code> when the entry is connected (its CLI signed in, or its key or endpoint set), a hollow ring when it is not, <code>--yellow</code> while it signs in and <code>--red</code> on an error. A capability word is <code>--ink-2</code> when usable now and <code>--ink-3</code> when the entry has it but cannot use it yet (signed out, CLI not installed, adapter missing); a capability the entry does not have is absent (Antigravity's row has <i>Chat</i> alone). The words are shown, never switched. The current row is the darker <code>--selection</code> row with its name in <code>--ink</code>, the others' in <code>--ink-2</code> (D-SYS-13). <span class="avoid">a dot in <code>--green</code> or another verdict colour for connected; a toggle, checkbox or switch for Chat or Review; a capability word for what the entry cannot do; cards per agent; two lists for the same agent.</span></dd>
   <dt id="D-SET-4">D-SET-4</dt>
-  <dd>Remote and Limits use the same section anatomy: fields on <code>--surface-input</code> in a labelled grid, one row of buttons. Remote shows its status or a result as one line in its tone (<code>--green</code> done, <code>--yellow</code> warning, <code>--red</code> failed, D-SET-7); Limits shows a line only when a save fails, in <code>--red</code>, and nothing after a save that succeeds, the field then holding the new grace (D-SET-8). <span class="avoid">a status in a coloured box.</span></dd>
+  <dd>Every setup, and Remote store and Limits, use one section anatomy: sections separated by <code>--line-group</code>, each under a section header row of the inspector's anatomy without the fold icon (D-INS-9: <code>--row</code> high, the name at <code>--text-small</code> semibold), then facts as a key/value grid (keys in <code>--ink-2</code>) or fields on <code>--surface-input</code> in a labelled grid, then the actions in one row of 24px buttons, with no line of description: what a normal state needs saying is a label or a fact. Remote store shows its status or a result as one line in its tone (<code>--green</code> done, <code>--yellow</code> warning, <code>--red</code> failed, D-SET-7); Limits shows a line only when a save fails, in <code>--red</code>, and nothing after a save that succeeds, the field then holding the new grace (D-SET-8). <span class="avoid">a status in a coloured box; a description that repeats a section's name or its button.</span></dd>
   <dt id="D-SET-5">D-SET-5</dt>
-  <dd>A provider's setup states its account as a fact of the grid: Codex signed in or out; Claude Agent as Claude Code reports it (<code>claude</code> not found, not signed in, signed in with its login method and plan, or the error it failed with) with Check again beside it; Antigravity as the user's Antigravity CLI reports it (<code>agy</code> not found, too old with its version and the version needed, not signed in, signed in, or the error it failed with) with Check again beside it; signed in reads <i>Signed in with Google</i>, and names the Google account only when the CLI reports one, since the CLI keeps the login and artifactize never reads it; the <code>agy</code> path and version the CLI reports are one fact, <i>agy</i>, in every state that has them; and one more fact, <i>Serves</i>: <i>Chat only</i>, in every state, since no eval can use it (J-SET-ANTIGRAVITY); an API-key provider's key as set from the environment (naming the variable), saved here, or not set, never its value; with both a set environment variable and a saved key, the fact names the environment variable as the key in use, since a set environment variable is used first, and says that a key is also saved here, neither value shown (J-SET-KEY). Its actions are one row of 24px buttons (Sign in with Codex / Sign out of Codex, Sign in with Claude Code / Sign out of Claude Code, Sign in with Antigravity / Sign out of Antigravity, Save key / Remove saved key) and a key field is a <code>--surface-input</code> field that empties once saved. While a sign-in is in progress the fact reads so in <code>--yellow</code> and Cancel sign-in is the one button under it. What finishes a sign-in by hand, for when the browser does not return, stays under a folded row, <i>Finish by hand</i> (the fold icon and its name, as a section's header row, D-INS-9): unfolded, it shows the URL the sign-in printed as selectable <code>--mono</code> text on <code>--surface-input</code>, one field for what the browser could not return (for Codex the redirect URL, for Claude Code the code its page gives, for Antigravity the code Google's page gives) and Finish sign-in beside the field. That the login stays Claude Code's own, or the Antigravity CLI's, which artifactize never reads, copies or stores, is one fact of the grid, <i>Login kept by</i>: <i>Claude Code</i> or <i>Antigravity CLI</i>, in every state, not a sentence. An error takes the account fact's place in <code>--red</code>: for Claude Agent the error Claude Code reported, from its status, a sign-in or a sign-out, in Claude Code's own words, and for Antigravity the CLI's, in its own words; the fact updates when a sign-in ends. Models is its own section, for a chosen built-in or saved custom provider (J-SET-MODELS): one row holds List models, a 24px button; under it the list, one <code>--row</code> row per model, its name in <code>--ink</code> and its ID beside it in <code>--mono</code> and <code>--ink-2</code>; <i>No models listed.</i> in <code>--ink-2</code> when there are none; a provider not set up yet, such as Antigravity while it is not signed in, answers with the reason the library gives (<i>Not signed in.</i>) as one <code>--ink-2</code> line in the list's place; and a failure as one <code>--red</code> line there. While the list is being read, List models is drawn disabled; for a provider just chosen, before List models is used, the section holds the button alone, no list, line or error under it (J-SET-MODELS). <span class="avoid">a modal per sign-in; a saved key shown as the key in use while an environment variable is set; the sign-in's URL and paste field shown before they are asked for; a table of IDs beside names; a saved key echoed back.</span></dd>
+  <dd>An agent's setup (J-SET-SIGN-IN, J-SET-CAPABILITIES) opens with a section under the agent's name whose header row carries its state at the right, at the row's weight: the connection dot of D-SET-3 and one word or phrase as the CLI reports it, <i>Signed in</i> in <code>--ink</code>; <i>Not signed in</i>, <i>Not installed</i> or <i>Too old</i> in <code>--ink-2</code>; <i>Signing in</i> in <code>--yellow</code>; or the CLI's error in its own words in <code>--red</code>. Its facts, each only where it has a value: <i>Account</i>, the account and plan when the CLI names them (Antigravity: only when its CLI reports the Google account); <i>CLI</i>, the path and version the CLI reports, or <i>Not found on the PATH.</i> in <code>--ink-2</code>, or its version and the version needed when too old; <i>Login kept by</i>, the CLI that keeps the login (<i>Claude Code</i>, <i>Codex CLI</i>, <i>Antigravity CLI</i>, …), which artifactize never reads, copies or stores; <i>Chat</i>, <i>ACP · </i>{the native ACP command or the adapter and its version}, or why not in <code>--ink-2</code> (<i>{adapter} is not installed.</i> with <b>Install</b>, a 24px button, beside it); <i>Review</i>, <i>artifactize harness</i>, or <i>Chat only.</i> and the reason in <code>--ink-2</code> (<i>Antigravity allows no third-party harness.</i>, J-SET-ANTIGRAVITY); <i>Isolation</i>, the agent's own sandbox or permission facts. Its actions, one row of 24px buttons: Check again, then Sign in or Sign out, which run the CLI's own commands, and How to install while the CLI is not found. While a sign-in is in progress Cancel sign-in is the one button. What finishes a sign-in by hand, only for a CLI that lets one be finished so, stays under a folded row, <i>Finish by hand</i> (the fold icon and its name, as a section's header row, D-INS-9): unfolded, it shows the URL the CLI printed as selectable <code>--mono</code> text on <code>--surface-input</code>, one field for the code the sign-in page gives and Finish sign-in beside the field; the state updates when a sign-in ends. Install opens a consent dialog with the adapter's full pinned spec before anything is installed, as a Registry install does (D-SET-9). A <i>Workspace trust</i> section lists each place Chat trusted the agent in, one <code>--row</code> row each: the path, its scope beside it in <code>--ink-2</code> (<i>Git repository</i> or <i>Folder</i>) and Revoke at the right; with none, <i>No trusted workspaces.</i> in <code>--ink-2</code>. <span class="avoid">a modal per sign-in; a sign-in, token or key artifactize keeps for an agent; an Enable Chat or Enable Review control; the sign-in's URL and code field shown before they are asked for; the state repeated as a fact under the header row; a missing reason beside Chat only.</span></dd>
   <dt id="D-SET-6">D-SET-6</dt>
-  <dd><code>+ Custom provider</code> opens an empty form in the setup column, and a listed custom provider opens its filled form: Name, Kind (a choice between an alias of a built-in provider and an endpoint, drawn as round options side by side: each a 12px ring of <code>--line-input</code> on <code>--surface-input</code> before its word, the chosen one marked by a small <code>--current-mark</code> dot inside its ring), for an alias the built-in provider it uses (a choice of the built-in providers the library offers as alias targets, Codex, OpenAI, Anthropic or Gemini, never Claude Agent or Antigravity, which run through their own CLIs; the alias then runs with that provider's own sign-in or key, set up under that provider), and for an endpoint API (OpenAI Responses, OpenAI Chat Completions, Anthropic Messages or Gemini, a one-line choice field with the unfold icon at its right), Base URL and an optional Key, as a labelled grid of <code>--surface-input</code> fields; Save is the primary button; Remove provider sits beside it only on a saved custom provider's form, and the empty form of <code>+ Custom provider</code> has Save alone; a saved provider is listed by its name under the built-in ones and chosen. <span class="avoid">a wizard; the key shown after saving; Remove provider, enabled or disabled, on a provider not yet saved.</span></dd>
+  <dd><code>+ Custom provider</code> opens an empty form in the setup column, and a listed custom provider opens its filled form: Name, Kind (a choice between an alias of an API provider and an endpoint, drawn as round options side by side: each a 12px ring of <code>--line-input</code> on <code>--surface-input</code> before its word, the chosen one marked by a small <code>--current-mark</code> dot inside its ring), for an alias the API provider it uses (a choice of OpenAI, Anthropic or Gemini API, never an agent, which runs through its own CLI; the alias then runs with that provider's key, set up under that provider), and for an endpoint API (OpenAI Responses, OpenAI Chat Completions, Anthropic Messages or Gemini, a one-line choice field with the unfold icon at its right), Base URL and an optional Key, as a labelled grid of <code>--surface-input</code> fields; Save is the primary button; Remove provider sits beside it only on a saved custom provider's form, and the empty form of <code>+ Custom provider</code> has Save alone; a saved provider is listed by its name under the built-in API providers and chosen. <span class="avoid">a wizard; the key shown after saving; Remove provider, enabled or disabled, on a provider not yet saved; an agent offered as an alias target.</span></dd>
   <dt id="D-SET-7">D-SET-7</dt>
-  <dd>Remote is one section of at most 640px that shows only what its state can use. Signed out: Store URL, Share level (a choice of <i>summary</i> or <i>full</i>, drawn as round options side by side: each a 12px ring of <code>--line-input</code> on <code>--surface-input</code> before its word, the chosen one marked by a small <code>--current-mark</code> dot inside its ring) and Token fields in a labelled grid, then one row of buttons, Sign in to the store, the primary button, and Check status beside it; under them the status, one line in its tone: <i>Signed out</i> in <code>--ink-2</code>, or in <code>--red</code> the error of a sign-in or a check that failed, or, for a store this machine names but is not signed in to, its URL and <i>not signed in</i> or <i>unreachable</i> with the store's reason. Signed in: the store's URL and share level as facts of a key/value grid, with the status as its last fact, one line in its tone (<i>Signed in</i>, the reviewer with the token's scopes and what was pushed today, in <code>--green</code>); then one row of buttons, Check status, Push (dry run), Push results and, at the right, Sign out of the store. What takes the status line, and when, is J-SET-REMOTE-STATUS: a push's or a dry run's result in <code>--green</code>, an error in <code>--red</code>. While a sign-in, a sign-out, a push or a dry run runs, every button of the tab is drawn disabled, in place (J-SET-REMOTE). The fields, the token and Sign in to the store come back once signed out. <span class="avoid">the token shown; Sign in or a token field beside a store that is signed in; a signed-out tab without its status line; a status that repeats a fact above it; a result or an error on a second line beside the status; a missing dry-run option beside Push results.</span></dd>
+  <dd>Remote store is one section of at most 640px that shows only what its state can use. Signed out: Store URL, Share level (a choice of <i>summary</i> or <i>full</i>, drawn as round options side by side: each a 12px ring of <code>--line-input</code> on <code>--surface-input</code> before its word, the chosen one marked by a small <code>--current-mark</code> dot inside its ring) and Token fields in a labelled grid, then one row of buttons, Sign in to the store, the primary button, and Check status beside it; under them the status, one line in its tone: <i>Signed out</i> in <code>--ink-2</code>, or in <code>--red</code> the error of a sign-in or a check that failed, or, for a store this machine names but is not signed in to, its URL and <i>not signed in</i> or <i>unreachable</i> with the store's reason. Signed in: the store's URL and share level as facts of a key/value grid, with the status as its last fact, one line in its tone (<i>Signed in</i>, the reviewer with the token's scopes and what was pushed today, in <code>--green</code>); then one row of buttons, Check status, Push (dry run), Push results and, at the right, Sign out of the store. What takes the status line, and when, is J-SET-REMOTE-STATUS: a push's or a dry run's result in <code>--green</code>, an error in <code>--red</code>. While a sign-in, a sign-out, a push or a dry run runs, every button of the tab is drawn disabled, in place (J-SET-REMOTE). The fields, the token and Sign in to the store come back once signed out. <span class="avoid">the token shown; Sign in or a token field beside a store that is signed in; a signed-out tab without its status line; a status that repeats a fact above it; a result or an error on a second line beside the status; a missing dry-run option beside Push results.</span></dd>
   <dt id="D-SET-8">D-SET-8</dt>
   <dd>Limits is one section, <i>Sign-off idle grace</i>: one <code>--ink-2</code> line says what the grace is, <i>How long a Run with only sign-offs left, none of them claimed, waits before it ends.</i> (J-SET-SIGNOFF-GRACE), since its name cannot; under it one row, a seconds field of <code>--control</code> height holding the grace in force (<i>120</i>, the default, unless changed), <i>seconds</i> in <code>--ink-2</code> after it, and Save, the primary button, drawn disabled while the field holds the grace in force (as in the figure, at <i>120</i>) and usable once it holds another value (J-SET-SIGNOFF-GRACE); a failure to save is one <code>--red</code> line. <span class="avoid">a slider; a unit other than seconds; the grace in force shown beside the field that holds it.</span></dd>
   <dt id="D-SET-9">D-SET-9</dt>
-  <dd>Chat Agents uses the same two-column layout as Providers (D-SET-3): a 180px list of built-in ACP presets (Antigravity, Claude ACP, Codex ACP, Gemini CLI, OpenCode, Copilot, Cursor, Goose), installed ACP Registry agents, custom ACP agents, <i>Browse Registry</i>, and <code>+ Custom agent</code>; the chosen item's setup at the right in sections separated by <code>--line-group</code> (J-SET-CHAT-AGENTS). Each preset or installed agent shows its executable path, version, sign-in or probe status, native isolation/sandbox facts, live models or <code>configOptions</code>, and saved workspace trust entries with <b>Revoke</b>. Antigravity carries its Google sign-in, <i>Finish by hand</i>, sign-out and <i>Serves: Chat only</i> facts here (J-SET-ANTIGRAVITY). <i>Browse Registry</i> lists official ACP Registry entries with full-spec install details and explicit consent before pinned installation. <code>+ Custom agent</code> shows a labelled grid of <code>--surface-input</code> fields (ID, display name, command, arguments, environment variables and write-only secret env fields never echoed back) with primary Save and, for a saved custom agent, Remove agent. <span class="avoid">Antigravity listed under eval Providers; secret env values echoed back; installing a Registry package without showing its full pinned spec and SHA-256.</span></dd>
+  <dd><code>+ Add from Registry</code> shows, in the setup column, the official ACP Registry's entries as <code>--row</code> rows by name with their version in <code>--ink-2</code>; choosing one shows its full pinned spec as facts (exact version, platform, distribution kind, package or URL, args, env, artifact SHA-256, and whether a build script runs, which needs its own consent) and Install, which asks for consent to that spec before anything is installed (J-SET-REGISTRY); an installed Registry agent is listed under Agents and set up as every agent is (D-SET-5), with Remove agent among its actions. <code>+ Custom agent</code> shows a labelled grid of <code>--surface-input</code> fields (ID, display name, command, arguments, environment variables and write-only secret env fields never echoed back) with primary Save and, for a saved custom agent, Remove agent; a custom agent's Review fact reads <i>Chat only.</i> with its reason. <span class="avoid">secret env values echoed back; installing a Registry package or an adapter without showing its full pinned spec and SHA-256; a Registry agent marked for Review without a harness.</span></dd>
+  <dt id="D-SET-10">D-SET-10</dt>
+  <dd>An API provider's setup (J-SET-KEY) opens with a section under its name whose header row carries its state at the right as D-SET-5 draws one (<i>Key set</i> or <i>Endpoint set</i> with the filled dot, <i>No key</i> with the hollow ring); its facts: <i>Key</i>, set from the environment (naming the variable), saved here, or not set, never its value, and with both a set environment variable and a saved key, the environment variable as the key in use, since it is used first, and that a key is also saved here, neither value shown; <i>Chat</i>, <i>direct · artifactize tools</i>; <i>Review</i>, <i>artifactize harness</i>. Its actions: a key field on <code>--surface-input</code> that empties once saved, Save key and Remove saved key, one row of 24px buttons. <span class="avoid">a password field pre-filled; a saved key shown as the key in use while an environment variable is set; a saved key echoed back.</span></dd>
+  <dt id="D-SET-11">D-SET-11</dt>
+  <dd>Models is its own section of every agent's and API provider's setup (J-SET-MODELS): one row holds List models, a 24px button; under it the list, one <code>--row</code> row per model, its name in <code>--ink</code>, its ID beside it in <code>--mono</code> and <code>--ink-2</code>, and at the row's right what it serves there, <i>Chat · Review</i>, <i>Chat</i> or <i>Review</i>, at <code>--text-small</code> in <code>--ink-2</code>; <i>No models listed.</i> in <code>--ink-2</code> when there are none; an entry not set up yet (an agent not signed in, a provider without a key) answers with the reason the library gives (<i>Not signed in.</i>) as one <code>--ink-2</code> line in the list's place; and a failure as one <code>--red</code> line there. While the list is being read, List models is drawn disabled; for an entry just chosen, before List models is used, the section holds the button alone, no list, line or error under it. <span class="avoid">a table of IDs beside names; a role a model does not serve; a toggle per model.</span></dd>
 </dl>
 </main>
 </div>

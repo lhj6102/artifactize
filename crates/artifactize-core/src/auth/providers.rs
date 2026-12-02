@@ -26,9 +26,8 @@ pub async fn save_key(
     builtin: Provider,
     key: ApiKey,
 ) -> Result<(), String> {
-    let http = HttpProvider::try_from(builtin).map_err(|_| {
-        format!("{builtin} signs in instead of using a key: artifactize login {builtin}.")
-    })?;
+    let http = HttpProvider::try_from(builtin)
+        .map_err(|_| format!("{builtin} signs in through its own CLI instead of using a key."))?;
     provider::save_key(
         &writable_credential_location(state, repo, Tokens::Providers)?,
         http,

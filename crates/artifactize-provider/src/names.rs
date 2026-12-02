@@ -49,22 +49,17 @@ impl std::fmt::Display for HttpProvider {
     }
 }
 
-/// Built-in provider names rejected at parse time by [`CustomBackendName`].
-const RESERVED_BUILTIN_NAMES: [&str; 6] = [
-    "codex",
-    "openai",
-    "anthropic",
-    "gemini",
-    "claude-agent",
-    "antigravity",
-];
-
+/// Whether `name` belongs to a built-in: an API provider, or an agent of the agent catalog
+/// under its ID or an earlier name of it.
 pub fn is_reserved_custom(name: &str) -> bool {
-    RESERVED_BUILTIN_NAMES.contains(&name)
+    HttpProvider::ALL
+        .iter()
+        .any(|provider| provider.as_str() == name)
+        || crate::agents::agent(name).is_some()
 }
 
-/// Custom HTTP backend identifier that rejects all built-in provider names
-/// (`codex`, `openai`, `anthropic`, `gemini`, `claude-agent`, `antigravity`) at parse time.
+/// Custom HTTP backend identifier that rejects every built-in name (the API providers, and the
+/// agents of the agent catalog with their earlier names) at parse time.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct CustomBackendName(String);

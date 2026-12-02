@@ -624,6 +624,23 @@ pub mod codex {
         Reply::Raw(200, Vec::new(), body)
     }
 
+    /// Sign the Codex CLI in, as `codex login` would, in the Codex home `home`: its store
+    /// holds a ChatGPT access token that does not expire while a fixture runs.
+    pub fn sign_in(home: &std::path::Path) {
+        super::os::create_private_dir_all(home);
+        let store = json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": "id",
+                "access_token": jwt("account-1", VALID_EXPIRY),
+                "refresh_token": "refresh",
+                "account_id": "account-1",
+            },
+            "last_refresh": "2026-10-01T00:00:00Z",
+        });
+        super::os::write_private_file(&home.join("auth.json"), store.to_string());
+    }
+
     pub fn tokens(access: &str, refresh: &str) -> Reply {
         Reply::Json(
             200,

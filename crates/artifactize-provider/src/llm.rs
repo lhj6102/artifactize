@@ -78,7 +78,7 @@ struct Sources {
 
 impl Sources {
     fn inventory(&self) -> Inventory {
-        Inventory::read(self.providers.as_ref(), self.codex.as_ref())
+        Inventory::read(self.providers.as_ref())
     }
 }
 
@@ -112,7 +112,7 @@ impl HttpRoute {
         purpose: &str,
     ) -> Result<Option<Self>, Failure> {
         Self::resolve_route(backend, location, purpose).map_err(|mut failure| {
-            failure.message = Inventory::read(location.ok(), location.ok()).scrub(&failure.message);
+            failure.message = Inventory::read(location.ok()).scrub(&failure.message);
             failure
         })
     }

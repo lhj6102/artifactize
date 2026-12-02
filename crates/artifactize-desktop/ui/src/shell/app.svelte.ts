@@ -54,12 +54,22 @@ export class AppState {
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
   readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat");
-  settingsTab = $state<"providers" | "chat-agents" | "remote" | "limits">("providers");
+  settingsTab = $state<SettingsTab>("agents");
 
-  openSettings(tab?: "providers" | "chat-agents" | "remote" | "limits") {
+  openSettings(tab?: SettingsTab) {
     if (tab) this.settingsTab = tab;
-    else if (!this.monitor.settings) this.settingsTab = "providers";
+    else if (!this.monitor.settings) this.settingsTab = "agents";
     this.monitor.settings = true;
+  }
+
+  /** J-ONBOARD: while nothing can run Chat or Review yet, no agent signed in and no API
+   * provider set up, the person is taken as new and Settings opens on Agents. */
+  async onboard() {
+    try {
+      if ((await call(this.ipc.agentsSetUp())) === false) this.openSettings("agents");
+    } catch {
+      // Unread, nothing is opened: Settings stays one click away.
+    }
   }
 
   /** Quitting asks first while claims are held or a Chat turn runs in any session, as the
@@ -301,3 +311,6 @@ export class AppState {
 }
 
 export const [getAppState, setAppState] = createContext<AppState>();
+
+/** Settings' tabs (J-SETTINGS). */
+export type SettingsTab = "agents" | "limits" | "remote";

@@ -35,5 +35,5 @@ fn credentials(state: &std::path::Path) -> Result<artifactize_provider::auth::Lo
 }
 fn inventory(state: &std::path::Path) -> artifactize_provider::secret::Inventory {
     let location = credentials(state).ok();
-    artifactize_provider::secret::Inventory::read(location.as_ref(), location.as_ref())
+    artifactize_provider::secret::Inventory::read_keys(location.as_ref())
 }

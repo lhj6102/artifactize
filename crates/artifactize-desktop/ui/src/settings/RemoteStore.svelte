@@ -84,6 +84,6 @@
     flex: 1;
   }
   .label {
-    color: var(--ink-2);
+    color: var(--label);
   }
 </style>

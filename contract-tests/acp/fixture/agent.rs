@@ -21,11 +21,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
         );
         std::io::stdout().flush()?;
+        // Like a CLI that reads until its input ends: the sign-in must close it after the code.
         let mut code = String::new();
-        std::io::stdin().read_line(&mut code)?;
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut code)?;
         observe("login", json!(code.trim()))?;
         if code.trim() != "contract-native-code" {
             return Err("fixture received the wrong code".into());
+        }
+        return Ok(());
+    }
+    // Claude Code's own sign-in commands, its sign-in kept as a file beside the observations.
+    if args.first().is_some_and(|argument| argument == "auth") {
+        let signed_in = PathBuf::from(std::env::var_os("OBSERVATIONS").ok_or("no OBSERVATIONS")?)
+            .with_file_name("claude-signed-in");
+        observe("auth", json!(args))?;
+        match args.get(1).map(String::as_str) {
+            Some("status") if signed_in.exists() => {
+                println!(
+                    r#"{{"loggedIn":true,"authMethod":"claude.ai","email":"person@example.com"}}"#
+                );
+            }
+            Some("status") => {
+                println!(r#"{{"loggedIn":false,"authMethod":"none"}}"#);
+                std::process::exit(1);
+            }
+            Some("login") => {
+                println!(
+                    "If the browser did not open, visit: https://claude.example/oauth/authorize?code=true"
+                );
+                print!("Paste code here if prompted > ");
+                std::io::stdout().flush()?;
+                let mut code = String::new();
+                std::io::stdin().read_line(&mut code)?;
+                if code.trim() != "good-code" {
+                    eprintln!("Login failed: That code was not accepted.");
+                    std::process::exit(1);
+                }
+                std::fs::write(&signed_in, "")?;
+                println!("Login successful.");
+            }
+            Some("logout") => {
+                let _ = std::fs::remove_file(&signed_in);
+                println!("Successfully logged out.");
+            }
+            _ => std::process::exit(2),
         }
         return Ok(());
     }
@@ -47,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{"logout":{}}}})
             }
             "session/new" => {
                 let declared = PathBuf::from(
@@ -120,6 +159,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ordered_events(&update, &prose, &secret);
                 }
                 json!({"stopReason":"end_turn"})
+            }
+            "logout" => {
+                observe("logout", json!(args))?;
+                json!({})
             }
             _ => continue,
         };

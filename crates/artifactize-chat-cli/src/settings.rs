@@ -7,13 +7,8 @@ use artifactize_chat_client::{
         TrustScope,
     },
 };
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum SignInAgent {
-    Antigravity,
-}
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
@@ -135,31 +130,41 @@ fn parse<T: serde::de::DeserializeOwned>(file: PathBuf) -> Result<T, String> {
     serde_json::from_slice(&std::fs::read(file).map_err(string)?).map_err(string)
 }
 
-pub async fn login(client: &Client, agent: SignInAgent) -> Result<(), String> {
-    match agent {
-        SignInAgent::Antigravity => {}
-    }
+pub async fn login(client: &Client, agent: AgentId) -> Result<(), String> {
     /// Bound the polling of one native sign-in without tying daemon work to the SSH connection.
     const POLL: Duration = Duration::from_millis(250);
-    let Reply::String(id) = request(client, Request::AntigravityLoginStart).await? else {
+    let Reply::String(id) = request(
+        client,
+        Request::SignInStart {
+            agent: agent.clone(),
+            repo: std::env::current_dir().ok(),
+        },
+    )
+    .await?
+    else {
         return Err("Unexpected sign-in reply.".into());
     };
     let mut sent = false;
     loop {
-        match request(client, Request::AntigravityLoginState { id: id.clone() }).await? {
+        match request(client, Request::SignInState { id: id.clone() }).await? {
             Reply::Login(LoginState::Waiting | LoginState::Prompt { .. }) if sent => {}
             Reply::Login(LoginState::Waiting) => {}
-            Reply::Login(LoginState::Prompt { url }) => {
-                eprintln!(
-                    "Open this native sign-in URL and paste the returned code on stdin:\n{url}"
-                );
+            Reply::Login(LoginState::Prompt {
+                url,
+                by_hand: false,
+            }) => {
+                eprintln!("Open this sign-in URL to finish signing in:\n{url}");
+                sent = true;
+            }
+            Reply::Login(LoginState::Prompt { url, by_hand: true }) => {
+                eprintln!("Open this sign-in URL and paste the returned code on stdin:\n{url}");
                 let Some(code) = terminal::read_line().await.map_err(string)? else {
-                    request(client, Request::AntigravityLoginCancel { id }).await?;
+                    request(client, Request::SignInCancel { id }).await?;
                     return Err("Sign-in code was not supplied.".into());
                 };
                 request(
                     client,
-                    Request::AntigravityLoginPaste {
+                    Request::SignInPaste {
                         id: id.clone(),
                         code: code.trim().to_owned(),
                     },
@@ -168,7 +173,7 @@ pub async fn login(client: &Client, agent: SignInAgent) -> Result<(), String> {
                 sent = true;
             }
             Reply::Login(LoginState::Completed) => {
-                return super::line("Antigravity is signed in on the host.");
+                return super::line(&format!("{agent} is signed in on the host."));
             }
             Reply::Login(LoginState::Failed { message }) => return Err(message),
             _ => return Err("Unexpected sign-in status reply.".into()),

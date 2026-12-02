@@ -89,7 +89,7 @@ impl Client {
             Route::Http(route) => Self::at(*route, model, state, repo),
             Route::ClaudeAgent => Err(Failure::new(
                 Code::AgentError,
-                "Unsupported client backend: claude-agent runs reviews through Claude Code.",
+                "Unsupported client backend: claude runs reviews through Claude Code.",
             )),
         }
     }
@@ -100,12 +100,12 @@ impl Client {
         state: &Path,
         repo: &Path,
     ) -> Result<Self, Failure> {
-        let location =
-            if route.api() == http::Api::Codex && crate::auth::codex::auth_file().is_none() {
-                codex_location(Some(state), Some(repo))
-            } else {
-                crate::auth::credential_location(Some(state), Some(repo), Tokens::Codex)
-            };
+        // Codex refreshes the Codex CLI's sign-in under a lock in the writable location.
+        let location = if route.api() == http::Api::Codex {
+            codex_location(Some(state), Some(repo))
+        } else {
+            crate::auth::credential_location(Some(state), Some(repo), Tokens::Codex)
+        };
         Ok(Self(http::Client::at(route, model, location)?))
     }
 

@@ -160,6 +160,17 @@ pub struct ChatAgentCatalogEntry {
     pub login_action: String,
     pub install_hint: String,
     pub registry: Option<ChatRegistryInstallSpec>,
+    /// For a built-in agent whose Chat runs through an adapter: that adapter.
+    pub adapter: Option<ChatAdapter>,
+}
+
+/// A built-in agent's Chat adapter, and its version once installed at a pinned version.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAdapter {
+    pub program: String,
+    pub registry_id: String,
+    pub installed_version: Option<String>,
 }
 
 impl From<catalog::CatalogEntry> for ChatAgentCatalogEntry {
@@ -178,6 +189,11 @@ impl From<catalog::CatalogEntry> for ChatAgentCatalogEntry {
             login_action: entry.login_action,
             install_hint: entry.install_hint,
             registry: entry.registry.map(Into::into),
+            adapter: entry.adapter.map(|adapter| ChatAdapter {
+                program: adapter.program,
+                registry_id: adapter.registry_id,
+                installed_version: adapter.installed_version,
+            }),
         }
     }
 }

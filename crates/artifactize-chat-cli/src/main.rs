@@ -81,15 +81,13 @@ enum Command {
         #[command(subcommand)]
         command: settings::AgentCommand,
     },
-    /// Run Antigravity's native sign-in on the Chat host.
+    /// Run a built-in agent's own CLI sign-in on the Chat host.
     Login {
-        #[arg(value_enum)]
-        agent: settings::SignInAgent,
+        agent: artifactize_chat_client::AgentId,
     },
-    /// Sign out of Antigravity on the Chat host.
+    /// Sign a built-in agent's CLI out on the Chat host.
     Logout {
-        #[arg(value_enum)]
-        agent: settings::SignInAgent,
+        agent: artifactize_chat_client::AgentId,
     },
     /// Probe one ACP agent's models and config options in isolation.
     Models {
@@ -282,9 +280,16 @@ async fn run(cli: Cli) -> Result<u8, String> {
         )?,
         Command::ChatAgent { command } => settings::agent(&client, command).await?,
         Command::Login { agent } => settings::login(&client, agent).await?,
-        Command::Logout {
-            agent: settings::SignInAgent::Antigravity,
-        } => output(&request(&client, Request::AntigravityLogout).await?)?,
+        Command::Logout { agent } => output(
+            &request(
+                &client,
+                Request::SignOut {
+                    agent,
+                    repo: std::env::current_dir().ok(),
+                },
+            )
+            .await?,
+        )?,
         Command::Models { agent } => output(
             &request(
                 &client,

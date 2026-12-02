@@ -1,8 +1,8 @@
 //! ACP v1 transport, Workspace Trust, agent discovery and native sign-in.
 
-pub mod antigravity;
 pub mod catalog;
 mod launcher;
+pub mod sign_in;
 pub use launcher::LaunchError;
 #[doc(hidden)]
 pub mod platform;

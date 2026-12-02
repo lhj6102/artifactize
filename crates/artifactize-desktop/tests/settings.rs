@@ -1,8 +1,9 @@
-//! Settings at the command boundary, against the CLI tests' loopback fake for the Codex
-//! sign-in, the model listings and a remote review store: where each API key comes from (never
-//! values), saved keys and custom providers, `login`/`logout codex` with a pasted redirect and a
-//! cancel, `models`, and `remote login|status|logout`. A child probe owns its environment, separate from the shared fixture
-//! lifecycle tests running in this binary.
+//! Settings at the command boundary, against the CLI tests' loopback fake for the model
+//! listings and a remote review store: the agent catalog, where each API key comes from (never
+//! values), saved keys and custom providers, the Codex reviewer reading `codex login`'s sign-in in
+//! place, `models`, and `remote login|status|logout`. A child probe owns its environment,
+//! separate from the shared fixture lifecycle tests running in this binary. The agents' CLI
+//! sign-ins run on Chat's host; the ACP contract tests sign them in and out.
 use artifactize_desktop::{Launch, Mode};
 use serde_json::{Value, json};
 use tauri::{
@@ -43,8 +44,7 @@ fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Re
 }
 
 /// The probe's app and window. Dropped before the probe's folders, also when an assertion
-/// panics: closing stops the Codex sign-ins and joins those nobody waits for, so none of them
-/// still listens or writes when the temporary state goes.
+/// panics, so nothing of the app still writes when the temporary state goes.
 struct Owned {
     window: WebviewWindow<MockRuntime>,
     app: tauri::App<MockRuntime>,
@@ -59,16 +59,8 @@ impl Drop for Owned {
     }
 }
 
-/// The `state=` of a Codex authorize URL.
-fn oauth_state(url: &str) -> String {
-    url.split(['?', '&'])
-        .find_map(|part| part.strip_prefix("state="))
-        .unwrap()
-        .to_owned()
-}
-
 #[test]
-fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
+fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
     // While the probe holds this file, the store echoes the Authorization header of every
     // remote call in a client error, as a misbehaving proxy may after a person signed in.
     let flags = support::os::tempdir();
@@ -89,10 +81,6 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
                     request.headers.get("authorization").cloned().unwrap_or_default()
                 )}),
             ),
-            ("POST", "/oauth/token") => {
-                codex::tokens(&codex::jwt("account-1", codex::VALID_EXPIRY), "refresh-1")
-            }
-            ("POST", "/oauth/revoke") => Reply::Json(200, json!({})),
             // A store or proxy that echoes the Authorization header in a client error.
             ("GET", "/v1/whoami") if bearer(ECHO_TOKEN) => Reply::Json(
                 400,
@@ -114,6 +102,8 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
             _ => Reply::Json(404, json!({"error":"not found"})),
         }
     });
+    // The Codex CLI's own store; the probe signs it in as `codex login` does.
+    let codex_home = flags.path().join("codex-home");
     let mut command = support::os::test_command(
         "settings_command_probe",
         &[
@@ -122,6 +112,7 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
             ("ARTIFACTIZE_CODEX_BASE_URL", provider.codex_base().into()),
             ("ARTIFACTIZE_CODEX_AUTH_URL", provider.url.clone().into()),
             (ECHO_FLAG, echoing.into()),
+            ("CODEX_HOME", codex_home.into()),
         ],
     );
     command
@@ -150,23 +141,22 @@ fn settings_use_the_clis_sign_ins_keys_listings_and_remote_store() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    // The joined child can exchange only the two codes explicitly pasted while active;
-    // late pastes after cancellation never reach this provider.
+    // The Codex models were asked for with `codex login`'s own token, which was still valid:
+    // nothing was refreshed or revoked.
     let requests = provider.requests();
-    let exchanges: Vec<_> = requests
-        .iter()
-        .filter(|request| request.path == "/oauth/token")
-        .map(|request| request.body.as_str().unwrap())
-        .collect();
-    assert_eq!(exchanges.len(), 2, "{exchanges:?}");
-    assert!(exchanges[0].contains("code=fake-code"), "{exchanges:?}");
-    assert!(exchanges[1].contains("code=newer-code"), "{exchanges:?}");
-    assert_eq!(
-        requests
+    let token = format!("Bearer {}", codex::jwt("account-1", codex::VALID_EXPIRY));
+    assert!(
+        requests.iter().any(|request| {
+            request.path.starts_with("/backend-api/codex/models")
+                && request.headers.get("authorization") == Some(&token)
+        }),
+        "{requests:?}"
+    );
+    assert!(
+        !requests
             .iter()
-            .filter(|request| request.path == "/oauth/revoke")
-            .count(),
-        2
+            .any(|request| request.path.starts_with("/oauth/")),
+        "{requests:?}"
     );
 }
 
@@ -218,9 +208,44 @@ fn settings_command_probe() {
         }
     };
 
+    // The built-in agents, in Settings' order, each with how it signs in, chats and reviews.
+    let agents = call("agents_catalog", json!({})).unwrap();
+    let ids: Vec<_> = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "claude",
+            "codex",
+            "antigravity",
+            "opencode",
+            "copilot",
+            "cursor",
+            "goose",
+            "pi"
+        ]
+    );
+    assert_eq!(
+        agents[0],
+        json!({
+            "id": "claude", "name": "Claude", "program": "claude", "keptBy": "Claude Code",
+            "installUrl": "https://docs.anthropic.com/en/docs/claude-code/setup",
+            "signIn": {"kind": "commands"},
+            "chat": {"kind": "adapter", "program": "claude-agent-acp", "registryId": "claude-acp"},
+            "review": {"kind": "harness"},
+        })
+    );
+    assert_eq!(agents[2]["review"]["kind"], "chatOnly");
+    // An API key in the environment is set up: nothing asks the agents' CLIs.
+    assert_eq!(call("agents_set_up", json!({})).unwrap(), json!(true));
+
     // API keys: where each comes from, never its value.
-    // Every built-in provider, in the library's order, with the name `backend` takes.
-    let builtin = json!(["codex", "claude-agent", "openai", "anthropic", "gemini"]);
+    // Every built-in API provider, in the library's order, with the name `backend` takes.
+    let builtin = json!(["openai", "anthropic", "gemini"]);
     let keys = |gemini: &str| {
         json!([
             {"provider": "openai", "variable": "OPENAI_API_KEY", "source": "environment", "saved": false},
@@ -231,7 +256,7 @@ fn settings_command_probe() {
     let providers = call("providers_list", json!({})).unwrap();
     assert_eq!(
         providers,
-        json!({"builtin": builtin, "aliasTargets": ["codex", "openai", "anthropic", "gemini"], "keys": keys("absent"), "custom": []})
+        json!({"builtin": builtin, "aliasTargets": ["openai", "anthropic", "gemini"], "keys": keys("absent"), "custom": []})
     );
     call(
         "provider_key_save",
@@ -241,11 +266,14 @@ fn settings_command_probe() {
     let providers = call("providers_list", json!({})).unwrap();
     secret_free(&providers);
     assert_eq!(providers["keys"], keys("saved"));
-    let codex_key = call(
-        "provider_key_save",
-        json!({"provider": "codex", "key": SAVED_KEY}),
+    // Codex is an agent: it signs in through its own CLI and takes no key.
+    assert!(
+        call(
+            "provider_key_save",
+            json!({"provider": "codex", "key": SAVED_KEY}),
+        )
+        .is_err()
     );
-    assert_eq!(codex_key.unwrap_err()["kind"], "account");
 
     // Custom providers: an endpoint with a key (never shown) and an alias, each usable by name.
     call(
@@ -262,11 +290,14 @@ fn settings_command_probe() {
         json!({"name": "work", "target": {"kind": "alias", "provider": "openai"}, "key": {"kind": "none"}}),
     )
     .unwrap();
-    let builtin = call(
-        "provider_custom_save",
-        json!({"name": "openai", "target": {"kind": "alias", "provider": "codex"}, "key": {"kind": "none"}}),
-    );
-    assert_eq!(builtin.unwrap_err()["kind"], "account");
+    // A built-in API provider's or agent's name is taken.
+    for taken in ["openai", "claude", "claude-agent"] {
+        let refused = call(
+            "provider_custom_save",
+            json!({"name": taken, "target": {"kind": "alias", "provider": "openai"}, "key": {"kind": "none"}}),
+        );
+        assert_eq!(refused.unwrap_err()["kind"], "account", "{taken}");
+    }
     let providers = call("providers_list", json!({})).unwrap();
     secret_free(&providers);
     assert_eq!(
@@ -312,20 +343,16 @@ fn settings_command_probe() {
         missing,
         json!({"kind": "notSetUp", "reason": "ANTHROPIC_API_KEY or a saved anthropic key is required to list models."})
     );
-    let signed_out = call("models_list", json!({"provider": "codex"})).unwrap();
-    assert_eq!(
-        signed_out,
-        json!({"kind":"notSetUp","reason":"Sign in to Codex."})
-    );
-    let refused = call("provider_custom_save", json!({
-        "name":"native", "target":{"kind":"alias","provider":"claude-agent"}, "key":{"kind":"none"},
-    })).unwrap_err();
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("cannot be aliased")
-    );
+    // An agent is never an alias target: it runs through its own CLI.
+    for agent in ["codex", "claude-agent"] {
+        assert!(
+            call("provider_custom_save", json!({
+                "name":"native", "target":{"kind":"alias","provider":agent}, "key":{"kind":"none"},
+            }))
+            .is_err(),
+            "{agent}"
+        );
+    }
     call("provider_custom_save", json!({
         "name":"broken", "target":{"kind":"endpoint","api":"openaiChat","url":format!("{provider_url}/unknown")}, "key":{"kind":"none"},
     })).unwrap();
@@ -333,131 +360,25 @@ fn settings_command_probe() {
     assert_eq!(failed["kind"], "failed");
     assert!(failed["error"].is_string());
 
-    // Codex, in the frontend's order: start, then wait, and while the wait is pending a paste
-    // of the redirect URL (as the CLI accepts it on stdin) or a cancel must still reach the
-    // sign-in.
-    assert_eq!(
-        call("codex_status", json!({})).unwrap(),
-        json!({"state": "absent"})
-    );
-    let start = |args| {
-        let id = call("codex_login_start", args).unwrap();
-        call("codex_login_prompt", json!({"signIn": id})).unwrap()
-    };
-    let prompt = start(json!({"browser": false}));
-    let url = prompt["url"].as_str().unwrap().to_owned();
+    // Codex reviews with `codex login`'s own sign-in: not signed in, its models say so; signed
+    // in, they are listed with its token, read in place.
+    let signed_out = call("models_list", json!({"provider": "codex"})).unwrap();
+    assert_eq!(signed_out["kind"], "notSetUp", "{signed_out}");
     assert!(
-        url.starts_with(&format!("{provider_url}/oauth/authorize?")),
-        "{url}"
+        signed_out["reason"]
+            .as_str()
+            .unwrap()
+            .contains("codex login"),
+        "{signed_out}"
     );
-    let redirect = format!(
-        "http://localhost:1455/auth/callback?code=fake-code&state={}",
-        oauth_state(&url)
-    );
-    // The paste reaches the sign-in whether or not its waiter has taken it yet.
-    let wait = |prompt: &Value| json!({"signIn": prompt["signIn"]});
-    let status = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| call("codex_login_wait", wait(&prompt)));
-        call(
-            "codex_login_paste",
-            json!({"signIn": prompt["signIn"], "redirect": redirect}),
-        )
-        .unwrap();
-        waiting.join().unwrap()
-    })
-    .unwrap();
-    assert_eq!(status["state"], "stored");
-    assert_eq!(status["expiry"]["state"], json!("usable"));
-    secret_free(&status);
-    assert!(!status.to_string().contains("refresh-1"));
+    let codex_home = support::os::environment_variable("CODEX_HOME").unwrap();
+    codex::sign_in(std::path::Path::new(&codex_home));
     let models = call("models_list", json!({"provider": "codex"})).unwrap();
     assert_eq!(
         models["models"],
         json!([{"slug": "gpt-6-luna", "displayName": "GPT-6 Luna", "efforts": [], "defaultEffort": null}])
     );
-    // A finished sign-in takes no more pastes.
-    let late = call(
-        "codex_login_paste",
-        json!({"signIn": prompt["signIn"], "redirect": redirect}),
-    );
-    assert_eq!(late.unwrap_err()["kind"], "missing");
-
-    // Signing in again while signed in is the CLI's re-login; cancelling it keeps the old one.
-    let cancel_while_waiting = |then: &dyn Fn(&str, &Value)| {
-        let prompt = start(json!({"browser": false}));
-        let url = prompt["url"].as_str().unwrap().to_owned();
-        // The cancel reaches the sign-in whether or not its waiter has taken it yet.
-        let cancelled = std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| call("codex_login_wait", wait(&prompt)));
-            call("codex_login_cancel", wait(&prompt)).unwrap();
-            waiting.join().unwrap()
-        });
-        assert_eq!(
-            cancelled.unwrap_err(),
-            json!({"kind": "account", "message": "Codex sign-in was cancelled."})
-        );
-        then(&url, &prompt);
-    };
-    cancel_while_waiting(&|_, _| {});
-    assert_eq!(call("codex_status", json!({})).unwrap()["state"], "stored");
-
-    // Sign out: revoked at the fake, removed locally.
-    let out = call("codex_logout", json!({})).unwrap();
-    assert_eq!(out, json!({"revoked": true, "status": {"state": "absent"}}));
-    // The parent observes revocations after this probe exits.
-
-    // A cancelled sign-in stores nothing and a late redirect paste finds no sign-in.
-    // Do not probe the released callback port: another fixture or app could own it now.
-    cancel_while_waiting(&|url, prompt| {
-        let callback = format!("/auth/callback?code=late-code&state={}", oauth_state(url));
-        let late = call(
-            "codex_login_paste",
-            json!({"signIn": prompt["signIn"], "redirect": format!("http://localhost:1455{callback}")}),
-        );
-        assert_eq!(late.unwrap_err()["kind"], "missing");
-    });
-    // The waiter returned once the sign-in's task was gone. The parent checks that no
-    // cancelled code reached its provider after joining this entire probe.
-    assert_eq!(
-        call("codex_status", json!({})).unwrap(),
-        json!({"state": "absent"})
-    );
-
-    // Overlapping starts, in order and without waiting on time: B's start stops A and
-    // registers B; only then does A's waiter run, so A ends after B is registered. A reads as
-    // cancelled, B is untouched, and nothing of A is exchanged or saved.
-    let older = start(json!({"browser": false}));
-    let newer = start(json!({"browser": false}));
-    assert_ne!(older["signIn"], newer["signIn"]);
-    assert_eq!(
-        call("codex_login_wait", wait(&older)).unwrap_err(),
-        json!({"kind": "account", "message": "Codex sign-in was cancelled."})
-    );
-    assert_eq!(
-        call("codex_status", json!({})).unwrap(),
-        json!({"state": "absent"})
-    );
-    let redirect = format!(
-        "http://localhost:1455/auth/callback?code=newer-code&state={}",
-        oauth_state(newer["url"].as_str().unwrap())
-    );
-    call("codex_login_cancel", wait(&older)).unwrap();
-    assert_eq!(
-        call(
-            "codex_login_paste",
-            json!({"signIn": older["signIn"], "redirect": redirect})
-        )
-        .unwrap_err()["kind"],
-        "missing"
-    );
-    call(
-        "codex_login_paste",
-        json!({"signIn": newer["signIn"], "redirect": redirect}),
-    )
-    .unwrap();
-    let status = call("codex_login_wait", wait(&newer)).unwrap();
-    assert_eq!(status["state"], "stored");
-    call("codex_logout", json!({})).unwrap();
+    secret_free(&models);
 
     // Remote: not configured, a refused token saves nothing, then login, status, logout.
     let none = call("remote_status", json!({})).unwrap();
@@ -536,120 +457,4 @@ fn settings_command_probe() {
     let out = call("remote_logout", json!({})).unwrap();
     assert_eq!(out["state"], json!("unconfigured"));
     // The owned window and app drop before the fixture root and fake provider, also on panic.
-}
-
-#[test]
-fn claude_agent_settings_run_claude_codes_own_sign_in() {
-    let root = support::os::tempdir();
-    let bin = root.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    support::claude_code::scripted(&bin);
-    let mut command = support::os::test_command(
-        "claude_agent_command_probe",
-        &[
-            ("PATH", support::claude_code::path(&bin)),
-            // Claude Code's own configuration, never the real one, should it ever run.
-            ("CLAUDE_CONFIG_DIR", bin.join("config").into()),
-        ],
-    );
-    command.arg("--ignored");
-    let child = support::os::start(&mut command);
-    let output = support::os::finish(child, "Claude Agent settings probe");
-    assert!(
-        output.status.success(),
-        "Claude Agent settings probe failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // Signed in through the pasted code, then out again.
-    assert!(!bin.join("signed-in").exists());
-}
-
-#[test]
-#[ignore = "launched with a scripted Claude Code first on PATH by the Claude Agent settings test"]
-fn claude_agent_command_probe() {
-    let root = support::os::tempdir();
-    let state = root.path().join("state");
-    let launch = Launch {
-        mode: Mode::Monitor,
-        state: state.clone(),
-        repo: None,
-        reviewer: "alice".parse().unwrap(),
-        request: None,
-        chat_state: None,
-    };
-    let app = artifactize_desktop::app(mock_builder(), launch)
-        .setup(|_| Ok(()))
-        .build(mock_context(noop_assets()))
-        .unwrap();
-    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-        .build()
-        .unwrap();
-    let owned = Owned { window, app };
-    let call = |command: &str, args: Value| invoke(&owned.window, command, args);
-    let wait = |prompt: &Value| json!({"signIn": prompt["signIn"]});
-    let signed_out = json!({"state": "signedOut"});
-
-    assert_eq!(call("claude_agent_status", json!({})).unwrap(), signed_out);
-
-    // A cancelled sign-in stops Claude Code before it signs in.
-    let start = |args| {
-        let id = call("claude_agent_login_start", args).unwrap();
-        call("claude_agent_login_prompt", json!({"signIn": id})).unwrap()
-    };
-    let prompt = start(json!({}));
-    assert_eq!(
-        prompt["url"],
-        "https://claude.example/oauth/authorize?code=true"
-    );
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| call("claude_agent_login_wait", wait(&prompt)));
-        call("claude_agent_login_cancel", wait(&prompt)).unwrap();
-        assert_eq!(
-            waiting.join().unwrap().unwrap_err(),
-            json!({"kind": "account", "message": "Claude Code sign-in was cancelled."})
-        );
-    });
-    assert_eq!(call("claude_agent_status", json!({})).unwrap(), signed_out);
-    assert_eq!(
-        call(
-            "claude_agent_login_paste",
-            json!({"signIn": prompt["signIn"], "code": "good-code"})
-        )
-        .unwrap_err(),
-        json!({"kind": "missing", "message": "No Claude Code sign-in is waiting for a code."})
-    );
-
-    // The pasted code reaches Claude Code; the status is Claude Code's, without the account.
-    let prompt = start(json!({}));
-    let status = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| call("claude_agent_login_wait", wait(&prompt)));
-        call(
-            "claude_agent_login_paste",
-            json!({"signIn": prompt["signIn"], "code": " good-code\n"}),
-        )
-        .unwrap();
-        waiting.join().unwrap().unwrap()
-    });
-    let signed_in = json!({"state": "signedIn", "method": "claude.ai", "plan": "max"});
-    assert_eq!(status, signed_in);
-    assert_eq!(call("claude_agent_status", json!({})).unwrap(), signed_in);
-
-    // A refused code ends the sign-in with Claude Code's own error.
-    let prompt = start(json!({}));
-    let refused = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| call("claude_agent_login_wait", wait(&prompt)));
-        call(
-            "claude_agent_login_paste",
-            json!({"signIn": prompt["signIn"], "code": "bad-code"}),
-        )
-        .unwrap();
-        waiting.join().unwrap().unwrap_err()
-    });
-    assert_eq!(
-        refused,
-        json!({"kind": "account", "message": "Claude Code could not sign in: Login failed: That code was not accepted."})
-    );
-
-    assert_eq!(call("claude_agent_logout", json!({})).unwrap(), signed_out);
 }

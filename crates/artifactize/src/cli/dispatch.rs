@@ -116,8 +116,6 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
         Some(Command::Run {
             command: RunCommand::Cancel { run_id },
         }) => run::cancel(context, run_id).await,
-        Some(Command::Login { provider }) => account::login(context, provider).await,
-        Some(Command::Logout { provider }) => account::logout(context, provider).await,
         Some(Command::Provider { command }) => {
             provider::execute(
                 context.state_dir.as_deref(),

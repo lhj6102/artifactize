@@ -1,21 +1,29 @@
-// Settings against a mocked command boundary: the Providers tab (key sources without values,
-// saved keys, custom providers, the Codex and Claude Code sign-in states and model listings), the Remote tab
-// (the store's masked token, which leaves the screen's state when submitted) and the Limits tab
-// (the sign-off idle grace the next Runs take).
+// Settings against a mocked command boundary: the Agents tab (the agents' CLI sign-ins, their
+// Chat adapters and models, the API providers' key sources without values, saved keys and
+// custom providers), the Remote store tab (the store's masked token, which leaves the screen's
+// state when submitted) and the Limits tab (the sign-off idle grace the next Runs take).
 import { renderHosted } from "../test-host";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings.svelte";
-import type { AntigravityPrompt, AntigravityStatus, ClaudeAgentStatus, CodexStatus, CustomProvider, KeySource, NativeStart, Provider, RemoteStatus } from "../ipc/client";
+import type {
+  AgentInfo,
+  AgentStatus,
+  ChatAgentCatalogEntry,
+  ChatRegistryInstallSpec,
+  CustomProvider,
+  KeySource,
+  NativeStart,
+  AgentPrompt,
+  Provider,
+  RemoteStatus,
+} from "../ipc/client";
 
 const STORE = "http://127.0.0.1:8417/";
 const TOKEN = "azt_secret-store-token";
 const KEY = "sk-secret-provider-key";
-const AGY = { path: "/fixture/bin/agy", version: "1.5.14", requiredVersion: "1.5.1" };
-const AGY_OUT: AntigravityStatus = { ...AGY, state: "signedOut" };
-const AGY_IN: AntigravityStatus = { ...AGY, state: "signedIn", account: null };
-const AGY_URL = "https://accounts.google.com/o/oauth2/v2/auth?state=test";
+const LOGIN_URL = "https://claude.example/oauth/authorize?code=true";
 
 /** The tests' clock: local noon of a fixed day, so a midnight never falls inside a test. */
 const NOON = new Date(2026, 10, 14, 12).getTime();
@@ -36,22 +44,90 @@ const signedIn: RemoteStatus = {
   ],
 };
 
+/** The built-in agents as the agent catalog lists them, a few of them. */
+const AGENTS: AgentInfo[] = [
+  {
+    id: "claude",
+    name: "Claude",
+    program: "claude",
+    keptBy: "Claude Code",
+    installUrl: "https://docs.anthropic.com/en/docs/claude-code/setup",
+    signIn: { kind: "commands" },
+    chat: { kind: "adapter", program: "claude-agent-acp", registryId: "claude-acp" },
+    review: { kind: "harness" },
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    program: "codex",
+    keptBy: "Codex CLI",
+    installUrl: "https://developers.openai.com/codex/cli",
+    signIn: { kind: "commands" },
+    chat: { kind: "adapter", program: "codex-acp", registryId: "codex-acp" },
+    review: { kind: "harness" },
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    program: "opencode",
+    keptBy: "OpenCode",
+    installUrl: "https://opencode.ai/docs/",
+    signIn: { kind: "terminal", command: "opencode auth login" },
+    chat: { kind: "native", command: "opencode acp" },
+    review: { kind: "chatOnly", reason: "artifactize has no reviewer harness for OpenCode." },
+  },
+];
+
+const entry = (id: string, name: string, command: string, adapter: ChatAgentCatalogEntry["adapter"]): ChatAgentCatalogEntry => ({
+  id,
+  name,
+  tier: "preset",
+  command,
+  args: [],
+  env: {},
+  secretEnvKeys: [],
+  mcpStdio: true,
+  canDisableProjectConfig: true,
+  nativeSandboxNote: `Runs natively in the worktree via ${command}.`,
+  loginAction: "",
+  installHint: "",
+  registry: null,
+  adapter,
+});
+
+const ADAPTER_SPEC: ChatRegistryInstallSpec = {
+  registryId: "codex-acp",
+  displayName: "Codex ACP",
+  exactVersion: "0.9.1",
+  platform: "linux-x86_64",
+  distributionKind: "npx",
+  packageOrUrl: "@zed-industries/codex-acp@0.9.1",
+  args: [],
+  envPairs: {},
+  artifactSha256: "a".repeat(64),
+  buildScriptsAllowed: false,
+} as ChatRegistryInstallSpec;
+
+const CLI = (program: string) => ({ path: `/fixture/bin/${program}`, version: "2.1.0", requiredVersion: null });
+
 type Calls = { cmd: string; args: Record<string, unknown> }[];
 
-function backend(options: {
-  codex?: () => CodexStatus;
-  wait?: () => Promise<unknown>;
-  login?: (token: string) => RemoteStatus | Error;
-  claude?: () => ClaudeAgentStatus;
-  claudeComplete?: ClaudeAgentStatus;
-  claudeWait?: () => Promise<unknown>;
-  antigravity?: () => AntigravityStatus;
-  antigravityPrompt?: () => Promise<NativeStart<AntigravityPrompt, AntigravityStatus>>;
-  antigravityWait?: () => Promise<AntigravityStatus>;
-}) {
+function backend(
+  options: {
+    statuses?: Record<string, AgentStatus>;
+    prompt?: () => Promise<NativeStart<AgentPrompt, AgentStatus>>;
+    wait?: () => Promise<AgentStatus>;
+    login?: (token: string) => RemoteStatus | Error;
+  } = {},
+) {
   const calls: Calls = [];
-  let agy = AGY_OUT as AntigravityStatus;
-  const agyStatus = () => options.antigravity?.() ?? agy;
+  const statuses: Record<string, AgentStatus> = {
+    claude: { ...CLI("claude"), state: "signedOut" },
+    codex: { ...CLI("codex"), state: "signedIn", account: "a@example.com" },
+    opencode: { path: null, version: null, requiredVersion: null, state: "missing" },
+    ...options.statuses,
+  };
+  let codexAdapter: string | null = null;
   let remote = none;
   let grace = 120;
   const environment = new Set(["openai"]);
@@ -63,10 +139,29 @@ function backend(options: {
     const payload = (args ?? {}) as Record<string, unknown>;
     calls.push({ cmd, args: payload });
     switch (cmd) {
+      case "agents_catalog":
+        return AGENTS;
+      case "agent_status":
+        return statuses[payload.agent as string];
+      case "agent_login_start":
+        return 9;
+      case "agent_login_prompt":
+        return options.prompt?.() ?? { url: LOGIN_URL, byHand: true, signIn: 9 };
+      case "agent_login_wait":
+        return (options.wait?.() ?? Promise.resolve<AgentStatus>({ ...CLI("claude"), state: "signedIn", account: "me@example.com" })).then(
+          (status) => (statuses[payload.agent as string] = status),
+        );
+      case "agent_logout":
+        return (statuses[payload.agent as string] = { ...CLI(payload.agent as string), state: "signedOut" });
+      case "agent_adapter_spec":
+        return ADAPTER_SPEC;
+      case "agent_adapter_install":
+        codexAdapter = "0.9.1";
+        return null;
       case "providers_list":
         return {
-          builtin: ["codex", "claude-agent", "openai", "anthropic", "gemini"],
-          aliasTargets: ["codex", "openai", "anthropic", "gemini"],
+          builtin: ["openai", "anthropic", "gemini"],
+          aliasTargets: ["openai", "anthropic", "gemini"],
           keys: Object.keys(VARIABLES).map((provider) => ({
             provider: provider as Provider,
             variable: VARIABLES[provider],
@@ -77,65 +172,30 @@ function backend(options: {
         };
       case "chat_agents_list":
         return [
-          {
-            id: "antigravity",
-            name: "Antigravity",
-            tier: "preset",
-            command: "agy",
-            args: ["acp"],
-            env: {},
-            secretEnvKeys: [],
-            mcpStdio: true,
-            canDisableProjectConfig: true,
-            nativeSandboxNote: "Runs natively in the worktree via agy acp.",
-            loginAction: "artifactize login antigravity",
-            installHint: "Install agy.",
-            registry: null,
-          },
+          entry("claude", "Claude", "claude-agent-acp", { program: "claude-agent-acp", registryId: "claude-acp", installedVersion: "0.31.0" }),
+          entry("codex", "Codex", "codex-acp", { program: "codex-acp", registryId: "codex-acp", installedVersion: codexAdapter }),
+          entry("opencode", "OpenCode", "opencode", null),
         ];
       case "chat_trust_list":
         return [];
-      case "chat_agent_probe":
-        if (agyStatus().state !== "signedIn") {
-          return {
-            kind: "notSetUp",
-            executable: "/fixture/bin/agy",
-            version: "1.5.14",
-            reason: "Not signed in.",
-            loginAction: "artifactize login antigravity",
-          };
+      case "chat_agent_probe": {
+        const agent = payload.agent as string;
+        if (agent === "codex" && codexAdapter === null) return { kind: "missing", reason: "codex-acp is not installed." };
+        if (agent === "opencode") return { kind: "missing", reason: "opencode is not installed." };
+        if (statuses[agent]?.state !== "signedIn") {
+          return { kind: "notSetUp", executable: null, version: null, reason: "Not signed in.", loginAction: "" };
         }
         return {
           kind: "ready",
-          executable: "/fixture/bin/agy",
-          version: "1.5.14",
+          executable: `/fixture/bin/${agent}`,
+          version: "1.0.0",
           models: [
-            { slug: "gemini-demo", displayName: "Gemini Demo", efforts: ["low", "high"], defaultEffort: "high" },
-            { slug: "gemini-lite", displayName: "Gemini Lite", efforts: [], defaultEffort: null },
+            { slug: "opus", displayName: "Opus", efforts: [], defaultEffort: null },
+            { slug: "haiku", displayName: "Haiku", efforts: [], defaultEffort: null },
           ],
-          configOptions: [
-            {
-              id: "model",
-              name: "Model",
-              category: "model",
-              currentValue: "gemini-demo",
-              choices: [
-                { value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false },
-                { value: "gemini-lite", name: "Gemini Lite", description: null, bypassWarning: false },
-              ],
-            },
-            {
-              id: "thinking",
-              name: "Thinking",
-              category: "thought_level",
-              currentValue: "high",
-              choices: [
-                { value: "low", name: "Low", description: null, bypassWarning: false },
-                { value: "high", name: "High", description: null, bypassWarning: false },
-              ],
-            },
-          ],
+          configOptions: [],
         };
+      }
       case "provider_key_save":
         saved.add(payload.provider as string);
         return null;
@@ -148,64 +208,24 @@ function backend(options: {
         if (name === "") throw { kind: "invalid", message: "A custom provider needs a name." };
         const target = payload.target as CustomProvider["target"];
         const key = payload.key as { kind: string };
-        const saved = custom.find((one) => one.name === name)?.target;
-        const hasKey = key.kind === "set" || (key.kind === "keep" && saved?.kind === "endpoint" && !!saved.key);
+        const kept = custom.find((one) => one.name === name)?.target;
+        const hasKey = key.kind === "set" || (key.kind === "keep" && kept?.kind === "endpoint" && !!kept.key);
         custom = [...custom.filter((one) => one.name !== name), { name, target: target.kind === "endpoint" ? { ...target, key: hasKey } : target }];
         return null;
       }
       case "provider_custom_remove":
         custom = custom.filter((one) => one.name !== payload.name);
         return null;
-      case "codex_status":
-        return options.codex?.() ?? { state: "absent" };
-      case "codex_login_start":
-        return 7;
-      case "codex_login_prompt":
-        return { url: "http://127.0.0.1:9/oauth/authorize?state=s", callback: false, signIn: 7 };
-      case "codex_login_wait":
-        return options.wait?.() ?? { state: "stored", expiry: { state: "usable", expiresAt: "1893456000" } };
-      case "codex_login_paste":
-      case "codex_login_cancel":
-        return null;
-      case "codex_logout":
-        return { revoked: true, status: { state: "absent" } };
-      case "claude_agent_status":
-        return options.claude?.() ?? { state: "signedOut" };
-      case "claude_agent_login_start":
-        return 9;
-      case "claude_agent_login_prompt":
-        return options.claudeComplete ?? { url: "https://claude.example/oauth/authorize?code=true", signIn: 9 };
-      case "claude_agent_login_wait":
-        return options.claudeWait?.() ?? { state: "signedIn", method: "claude.ai", plan: "max" };
-      case "claude_agent_login_paste":
-      case "claude_agent_login_cancel":
-        return null;
-      case "claude_agent_logout":
-        return { state: "signedOut" };
-      case "antigravity_status":
-        return agyStatus();
-      case "antigravity_login_start":
-        return 11;
-      case "antigravity_login_prompt":
-        return options.antigravityPrompt?.().then((started) => {
-          if ("state" in started) agy = started;
-          return started;
-        }) ?? { url: AGY_URL, signIn: 11 };
-      case "antigravity_login_wait":
-        return options.antigravityWait?.().then((status) => (agy = status)) ?? (agy = AGY_IN);
-      case "antigravity_login_paste":
-      case "antigravity_login_cancel":
       case "chat_open_link":
+      case "agent_login_paste":
+      case "agent_login_cancel":
         return null;
-      case "antigravity_logout":
-        return (agy = AGY_OUT);
       case "models_list":
-        if (payload.provider === "antigravity") {
-          if (agyStatus().state === "signedOut") return { kind: "notSetUp", reason: "Not signed in." };
-          return { kind: "models", models: [{ slug: "gemini-demo", displayName: "Gemini Demo", efforts: [], defaultEffort: null }] };
+        if (payload.provider === "claude") {
+          return { kind: "models", models: [{ slug: "opus", displayName: "Opus", efforts: [], defaultEffort: null }, { slug: "sonnet", displayName: "Sonnet", efforts: [], defaultEffort: null }] };
         }
         if (payload.provider === "anthropic") return { kind: "failed", error: "The provider refused to list models." };
-        return { kind: "models", models: [{ slug: "gpt-fake", displayName: "GPT Fake" }] };
+        return { kind: "models", models: [{ slug: "gpt-fake", displayName: "GPT Fake", efforts: [], defaultEffort: null }] };
       case "remote_status":
         return remote;
       case "remote_login": {
@@ -238,6 +258,33 @@ function backend(options: {
   return calls;
 }
 
+/** The list at the Agents tab's left. */
+const list = () => screen.getByRole("navigation", { name: "Agents and API providers" });
+/** A list row's text: its name and what it can do, each off one bracketed. */
+function rowText(name: string): string {
+  const row = within(list())
+    .getAllByRole("button")
+    .find((button) => button.querySelector(".label")?.textContent === name);
+  if (!row) throw new Error(`No row ${name}`);
+  const caps = [...row.querySelectorAll(".caps > span")].map((cap) => (cap.classList.contains("off") ? `(${cap.textContent})` : cap.textContent));
+  return [row.querySelector(".dot")?.getAttribute("aria-label"), name, ...caps].join(" ");
+}
+/** The chosen setup's fact named `term`. */
+function fact(term: string): string | null | undefined {
+  const terms = [...document.querySelectorAll(".setup dl.facts dt")];
+  return terms.find((dt) => dt.textContent === term)?.nextElementSibling?.textContent;
+}
+const choose = async (name: string) =>
+  fireEvent.click(
+    await waitFor(() => {
+      const row = within(list())
+        .getAllByRole("button")
+        .find((button) => (button.querySelector(".label")?.textContent ?? button.textContent) === name);
+      if (!row) throw new Error(`No row ${name}`);
+      return row;
+    }),
+  );
+
 beforeEach(() => {
   // Only the date is frozen: the timers the tests wait with keep running.
   vi.useFakeTimers({ toFake: ["Date"], now: NOON });
@@ -250,37 +297,152 @@ afterEach(() => {
 });
 
 describe("Settings", () => {
-  it("lists the built-in providers, shows where each key comes from, never a value, and the sign-ins", async () => {
-    backend({});
+  it("opens on Agents: one list of agents and API providers, each with its connection and what it can do", async () => {
+    backend();
     renderHosted(Settings, { active: true });
-    const list = await screen.findByRole("navigation", { name: "Providers" });
-    await waitFor(() =>
-      expect([...list.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
-        "Codex",
-        "Claude Agent",
-        "OpenAI",
-        "Anthropic",
-        "Gemini",
-        "Custom provider",
-      ]),
-    );
-    await waitFor(() => expect(screen.getByTestId("codex-status").textContent?.trim()).toBe("Not signed in"));
-    await fireEvent.click(screen.getByRole("button", { name: "OpenAI" }));
-    await waitFor(() => expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY)"));
-    await fireEvent.click(screen.getByRole("button", { name: "Anthropic" }));
-    expect(screen.getByTestId("key-anthropic").textContent?.trim()).toBe("not set");
-    expect(screen.getByLabelText<HTMLInputElement>("API key").type).toBe("password");
+    expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Limits", "Remote store"]);
+    // Codex is signed in, but its Chat adapter is not installed yet.
+    await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex (Chat) Review"));
+    expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
+    // A Chat-only agent shows no Review at all.
+    expect(rowText("OpenCode")).toBe("Not connected OpenCode (Chat)");
+    expect(rowText("OpenAI")).toBe("Connected OpenAI Chat Review");
+    expect(rowText("Gemini API")).toBe("Not connected Gemini API (Chat) (Review)");
+    const groups = within(list()).getAllByRole("list");
+    expect(groups.map((group) => group.getAttribute("aria-labelledby"))).toEqual(["agents-group", "providers-group"]);
+    expect(within(groups[0]).getAllByRole("button").at(-2)?.textContent).toBe("Add from Registry");
+    expect(within(groups[0]).getAllByRole("button").at(-1)?.textContent).toBe("Custom agent");
+    expect(within(groups[1]).getAllByRole("button").at(-1)?.textContent).toBe("Custom provider");
     // No store: the fields that sign in to one, and nothing said about the normal state.
-    await fireEvent.click(screen.getByRole("tab", { name: "Remote" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Remote store" }));
     await screen.findByRole("button", { name: "Sign in to the store" });
     expect(screen.queryByTestId("remote-status")).toBeNull();
   });
 
-  it("saves a pasted key without keeping or showing it, then removes it", async () => {
-    const calls = backend({});
+  it("shows an agent's CLI sign-in and setup facts, and signs it in by hand, then out", async () => {
+    let finish: (status: AgentStatus) => void = () => {};
+    const calls = backend({ wait: () => new Promise((done) => (finish = done)) });
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Gemini" }));
+    await choose("Claude");
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in"));
+    expect([...document.querySelectorAll(".setup dl.facts dt")].map((term) => term.textContent)).toEqual([
+      "CLI",
+      "Login kept by",
+      "Chat",
+      "Review",
+      "Isolation",
+    ]);
+    expect(fact("CLI")).toBe("/fixture/bin/claude · 2.1.0");
+    expect(fact("Login kept by")).toBe("Claude Code");
+    expect(fact("Chat")).toBe("ACP · claude-agent-acp 0.31.0");
+    expect(fact("Review")).toBe("artifactize harness");
+    expect(screen.queryByLabelText("API key")).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Signing in"));
+    expect(rowText("Claude")).toMatch(/^Signing in Claude/);
+    expect(screen.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
+    // The browser opens on the URL the CLI printed; finishing by hand is folded.
+    await waitFor(() => expect(calls.find((call) => call.cmd === "chat_open_link")?.args).toEqual({ url: LOGIN_URL }));
+    expect(screen.queryByText(LOGIN_URL)).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Finish by hand" }));
+    await screen.findByText(LOGIN_URL);
+    await fireEvent.input(screen.getByLabelText("Sign-in code"), { target: { value: " code-123 " } });
+    await fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+    expect(calls.find((call) => call.cmd === "agent_login_paste")?.args).toEqual({ signIn: 9, code: "code-123" });
+    finish({ ...CLI("claude"), state: "signedIn", account: "me@example.com" });
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Signed in"));
+    expect(fact("Account")).toBe("me@example.com");
+    await waitFor(() => expect(rowText("Claude")).toBe("Connected Claude Chat Review"));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in"));
+    expect(calls.find((call) => call.cmd === "agent_logout")?.args).toEqual({ agent: "claude" });
+  });
+
+  it("reports a cancelled sign-in and offers signing in again", async () => {
+    let fail: (error: unknown) => void = () => {};
+    const calls = backend({ wait: () => new Promise((_, reject) => (fail = reject)) });
+    renderHosted(Settings, { active: true });
+    await choose("Claude");
+    await fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(calls.some((call) => call.cmd === "agent_login_wait")).toBe(true));
+    await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
+    expect(calls.find((call) => call.cmd === "agent_login_cancel")?.args).toEqual({ signIn: 9 });
+    fail({ kind: "account", message: "Claude sign-in was cancelled." });
+    expect((await screen.findByText("Claude sign-in was cancelled.")).classList.contains("error")).toBe(true);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" }).hasAttribute("disabled")).toBe(false));
+    expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in");
+  });
+
+  it("points a missing CLI to its install page and a terminal-only sign-in to its command", async () => {
+    const calls = backend({ statuses: { opencode: { ...CLI("opencode"), state: "signedOut" } } });
+    renderHosted(Settings, { active: true });
+    await choose("OpenCode");
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in"));
+    expect(fact("Review")).toBe("Chat only. artifactize has no reviewer harness for OpenCode.");
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByText("OpenCode signs in in its own terminal: run opencode auth login there, then Check again.");
+    expect(calls.some((call) => call.cmd === "agent_login_start")).toBe(false);
+
+    cleanup();
+    const missing = backend();
+    renderHosted(Settings, { active: true });
+    await choose("OpenCode");
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not installed"));
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "How to install" }));
+    expect(missing.find((call) => call.cmd === "chat_open_link")?.args).toEqual({ url: "https://opencode.ai/docs/" });
+  });
+
+  it("installs a missing Chat adapter only after consent to its pinned spec", async () => {
+    const calls = backend();
+    renderHosted(Settings, { active: true });
+    await choose("Codex");
+    await screen.findByText("codex-acp is not installed.");
+    await fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("a".repeat(64))).toBeTruthy();
+    expect(calls.some((call) => call.cmd === "agent_adapter_install")).toBe(false);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(calls.find((call) => call.cmd === "agent_adapter_install")?.args).toEqual({ agent: "codex", spec: ADAPTER_SPEC }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
+  });
+
+  it("lists an agent's models with what each serves: Chat from its ACP probe, Review from the library", async () => {
+    const calls = backend({ statuses: { claude: { ...CLI("claude"), state: "signedIn", account: null } } });
+    renderHosted(Settings, { active: true });
+    await choose("Claude");
+    await fireEvent.click(await screen.findByRole("button", { name: "List models" }));
+    const models = await screen.findByRole("list", { name: "Models" });
+    expect([...models.querySelectorAll("li")].map((row) => row.textContent)).toEqual([
+      "OpusopusChat · Review",
+      "HaikuhaikuChat",
+      "SonnetsonnetReview",
+    ]);
+    expect(calls.filter((call) => call.cmd === "models_list").at(-1)?.args).toEqual({ provider: "claude" });
+
+    // Not signed in, the list says so and asks nothing.
+    await choose("OpenCode");
+    expect(screen.queryByRole("list", { name: "Models" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
+    await screen.findByText("OpenCode is not signed in.");
+  });
+
+  it("shows where each API key comes from, never a value, and saves a pasted key without keeping it", async () => {
+    const calls = backend();
+    renderHosted(Settings, { active: true });
+    await choose("OpenAI");
+    await waitFor(() => expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY)"));
+    expect(screen.getByTestId("provider-state").textContent).toBe("Key set");
+    expect(fact("Chat")).toBe("direct · artifactize tools");
+    expect(fact("Review")).toBe("artifactize harness");
+    await choose("Gemini API");
+    expect(screen.getByTestId("provider-state").textContent).toBe("No key");
     const field = screen.getByLabelText<HTMLInputElement>("API key");
+    expect(field.type).toBe("password");
     await fireEvent.input(field, { target: { value: KEY } });
     await fireEvent.click(screen.getByRole("button", { name: "Save key" }));
     expect(field.value).toBe("");
@@ -292,32 +454,31 @@ describe("Settings", () => {
   });
 
   it("keeps a set variable first, still showing and removing a key saved beside it", async () => {
-    backend({});
+    backend();
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "OpenAI" }));
+    await choose("OpenAI");
     await waitFor(() => expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY)"));
     expect(screen.queryByRole("button", { name: "Remove saved key" })).toBeNull();
     await fireEvent.input(screen.getByLabelText<HTMLInputElement>("API key"), { target: { value: KEY } });
     await fireEvent.click(screen.getByRole("button", { name: "Save key" }));
     await waitFor(() =>
-      expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY); a saved key is kept but not used"),
+      expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY); a key is also saved here"),
     );
     await fireEvent.click(screen.getByRole("button", { name: "Remove saved key" }));
     await waitFor(() => expect(screen.getByTestId("key-openai").textContent?.trim()).toBe("set from the environment (OPENAI_API_KEY)"));
-    expect(screen.queryByRole("button", { name: "Remove saved key" })).toBeNull();
   });
 
   it("adds custom providers by name, keeps a saved endpoint key, lists their models and removes them", async () => {
-    const calls = backend({});
+    const calls = backend();
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Custom provider" }));
+    await choose("Custom provider");
     await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "local" } });
     await fireEvent.input(screen.getByLabelText("Base URL"), { target: { value: "http://localhost:11434/v1" } });
     const key = screen.getByLabelText<HTMLInputElement>("Key");
     await fireEvent.input(key, { target: { value: KEY } });
     await fireEvent.click(screen.getByRole("button", { name: "Save" }));
     // Saved, it is listed by its name and its form shows what was saved.
-    await waitFor(() => expect(screen.getByRole("navigation", { name: "Providers" }).textContent).toContain("local"));
+    await waitFor(() => expect(rowText("local")).toBe("Connected local Chat Review"));
     expect(key.value).toBe("");
     expect(calls.find((call) => call.cmd === "provider_custom_save")?.args).toEqual({
       name: "local",
@@ -332,89 +493,53 @@ describe("Settings", () => {
     expect(calls.filter((call) => call.cmd === "provider_custom_save")[1].args.key).toEqual({ kind: "keep" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false));
 
-    await fireEvent.click(screen.getByRole("button", { name: "Custom provider" }));
+    await choose("Custom provider");
     await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "work" } });
-    await fireEvent.click(screen.getByLabelText("alias of a built-in provider"));
+    await fireEvent.click(screen.getByLabelText("alias of an API provider"));
+    // Only API providers can be aliased: an agent runs through its own CLI.
+    expect([...screen.getByLabelText<HTMLSelectElement>("Provider").options].map((option) => option.textContent)).toEqual(["OpenAI", "Anthropic", "Gemini API"]);
     await fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "openai" } });
     await fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(screen.getByRole("navigation", { name: "Providers" }).textContent).toContain("work"));
+    await waitFor(() => expect(rowText("work")).toBe("Connected work Chat Review"));
     expect(calls.filter((call) => call.cmd === "provider_custom_save").at(-1)?.args).toEqual({
       name: "work",
       target: { kind: "alias", provider: "openai" },
       key: { kind: "none" },
     });
-    const list = screen.getByRole("navigation", { name: "Providers" });
-    expect([...list.querySelectorAll("button")].map((button) => button.textContent)).toContain("work");
 
     await fireEvent.click(await screen.findByRole("button", { name: "List models" }));
-    await screen.findByText("GPT Fake");
+    const models = await screen.findByRole("list", { name: "Models" });
+    expect(models.textContent).toBe("GPT Fakegpt-fakeChat · Review");
     expect(calls.filter((call) => call.cmd === "models_list").at(-1)?.args).toEqual({ provider: "work" });
 
-    await fireEvent.click(screen.getByRole("button", { name: "local" }));
+    await choose("local");
     await fireEvent.click(screen.getByRole("button", { name: "Remove provider" }));
-    await waitFor(() => expect([...list.querySelectorAll("button")].map((button) => button.textContent)).not.toContain("local"));
+    await waitFor(() => expect(list().textContent).not.toContain("local"));
   });
 
-  it("signs in to Codex with a pasted redirect under Finish by hand, then signs out", async () => {
-    let finish: (status: CodexStatus) => void = () => {};
-    const calls = backend({ wait: () => new Promise((done) => (finish = done)) });
+  it("asks the library to save a custom provider without a name, and shows its refusal", async () => {
+    const calls = backend();
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Sign in with Codex" }));
-    // In progress, said in the account's fact, with Cancel sign-in; finishing by hand is folded.
-    await waitFor(() => expect(screen.getByTestId("codex-status").textContent?.trim()).toBe("sign-in in progress"));
-    expect(screen.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
-    expect(screen.queryByText("http://127.0.0.1:9/oauth/authorize?state=s")).toBeNull();
-    expect(calls.find((call) => call.cmd === "codex_login_start")?.args).toEqual({ browser: true });
-    // The wait names the sign-in the start returned.
-    await waitFor(() => expect(calls.find((call) => call.cmd === "codex_login_wait")?.args).toEqual({ signIn: 7 }));
-    await fireEvent.click(screen.getByRole("button", { name: "Finish by hand" }));
-    await screen.findByText("http://127.0.0.1:9/oauth/authorize?state=s");
-    // The port was taken: only a pasted URL finishes it.
-    expect(screen.getByText(/Port 1455 is in use/)).not.toBeNull();
-    const field = screen.getByLabelText("Redirect URL");
-    await fireEvent.input(field, { target: { value: " http://localhost:1455/auth/callback?code=c&state=s " } });
-    await fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(calls.find((call) => call.cmd === "codex_login_paste")?.args).toEqual({
-      signIn: 7,
-      redirect: "http://localhost:1455/auth/callback?code=c&state=s",
-    });
-    finish({ state: "stored", expiry: { state: "usable", expiresAt: "1893456000" } });
-    await waitFor(() => expect(screen.getByTestId("codex-status").textContent).toMatch(/^\s*Signed in/));
-    expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Sign out of Codex" }));
-    await waitFor(() => expect(screen.getByTestId("codex-status").textContent?.trim()).toBe("Not signed in"));
+    await choose("Custom provider");
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("A custom provider needs a name.");
+    expect(calls.filter((call) => call.cmd === "provider_custom_save").map((call) => call.args.name)).toEqual([""]);
   });
 
-  it("reports a cancelled sign-in as a fact and offers signing in again", async () => {
-    let fail: (error: unknown) => void = () => {};
-    let state: CodexStatus = { state: "absent" };
-    const calls = backend({
-      codex: () => state,
-      wait: () => new Promise((_, reject) => (fail = reject)),
-    });
+  it("lists models and shows the library's error for a provider that refuses", async () => {
+    backend();
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Sign in with Codex" }));
-    await waitFor(() => expect(calls.filter((call) => call.cmd === "codex_login_wait")).toHaveLength(1));
-    await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
-    expect(calls.find((call) => call.cmd === "codex_login_cancel")?.args).toEqual({ signIn: 7 });
-    fail({ kind: "account", message: "Codex sign-in was cancelled." });
-    expect((await screen.findByText("Codex sign-in was cancelled.")).classList.contains("error")).toBe(true);
-    await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Sign in with Codex" }).hasAttribute("disabled")).toBe(false);
-    });
-    state = { state: "file", path: "/home/a/.codex/auth.json", expiry: { state: "usable", expiresAt: null } };
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in with Codex" }));
-    await waitFor(() => expect(calls.filter((call) => call.cmd === "codex_login_wait")).toHaveLength(2));
-    await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
-    fail({ kind: "account", message: "Codex sign-in was cancelled." });
-    // A read-only auth file is never changed here: no sign-in.
-    await waitFor(() => expect(screen.getByTestId("codex-status").textContent).toMatch(/Read-only Codex auth file/));
-    expect(screen.getByRole("button", { name: "Sign in with Codex" }).hasAttribute("disabled")).toBe(true);
+    await choose("OpenAI");
+    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
+    await screen.findByText("GPT Fake");
+    await choose("Anthropic");
+    expect(screen.queryByText("GPT Fake")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
+    await screen.findByText("The provider refused to list models.");
   });
 
   it("shows the sign-off idle grace in force in its seconds field and saves a new one for later Runs", async () => {
-    const calls = backend({});
+    const calls = backend();
     renderHosted(Settings, { active: true });
     await fireEvent.click(screen.getByRole("tab", { name: "Limits" }));
     const seconds = await screen.findByLabelText<HTMLInputElement>("Seconds");
@@ -440,242 +565,11 @@ describe("Settings", () => {
     await waitFor(() => expect(calls.filter((call) => call.cmd === "signoff_grace_set").at(-1)?.args).toEqual({ seconds: 0 }));
   });
 
-  it("asks the library to save a custom provider without a name, and shows its refusal", async () => {
-    const calls = backend({});
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Custom provider" }));
-    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByText("A custom provider needs a name.");
-    expect(calls.filter((call) => call.cmd === "provider_custom_save").map((call) => call.args.name)).toEqual([""]);
-  });
-
-  it("shows Claude Code's own sign-in and lists Claude Agent's models by its backend name", async () => {
-    let state: ClaudeAgentStatus = { state: "missing" };
-    const calls = backend({ claude: () => state });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Claude Agent" }));
-    expect(screen.getByText("Login kept by").nextElementSibling?.textContent).toBe("Claude Code");
-    expect(screen.queryByLabelText("API key")).toBeNull();
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("claude not found"));
-    expect(screen.getByRole("button", { name: "Sign in with Claude Code" }).hasAttribute("disabled")).toBe(true);
-    state = { state: "failed", error: "Claude Code could not report its sign-in: boom" };
-    await fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Claude Code could not report its sign-in: boom"));
-    expect(screen.getByTestId("claude-agent-status").classList.contains("error")).toBe(true);
-    state = { state: "signedIn", method: "claude.ai", plan: "max" };
-    await fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Signed in · claude.ai · max"));
-    // Signed in, the facts stand alone.
-    expect(screen.getByText("Login kept by").nextElementSibling?.textContent).toBe("Claude Code");
-    expect(calls.filter((call) => call.cmd === "claude_agent_status")).toHaveLength(3);
-    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
-    await screen.findByText("GPT Fake");
-    expect(calls.filter((call) => call.cmd === "models_list").at(-1)?.args).toEqual({ provider: "claude-agent" });
-  });
-
-  it("signs Claude Code in with a pasted code, then out", async () => {
-    let finish: (status: ClaudeAgentStatus) => void = () => {};
-    const calls = backend({ claudeWait: () => new Promise((done) => (finish = done)) });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Claude Agent" }));
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Not signed in"));
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in with Claude Code" }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Finish by hand" }));
-    await screen.findByText("https://claude.example/oauth/authorize?code=true");
-    expect(calls.find((call) => call.cmd === "claude_agent_login_wait")?.args).toEqual({ signIn: 9 });
-    const field = screen.getByLabelText("Code");
-    await fireEvent.input(field, { target: { value: " abc#def " } });
-    await fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(calls.find((call) => call.cmd === "claude_agent_login_paste")?.args).toEqual({ signIn: 9, code: "abc#def" });
-    finish({ state: "signedIn", method: "claude.ai", plan: "max" });
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Signed in · claude.ai · max"));
-    expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Sign out of Claude Code" }));
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Not signed in"));
-  });
-
-  it("cancels a Claude Code sign-in and shows the status Claude Code then reports", async () => {
-    let fail: (error: unknown) => void = () => {};
-    let state: ClaudeAgentStatus = { state: "signedOut" };
-    const calls = backend({ claude: () => state, claudeWait: () => new Promise((_, reject) => (fail = reject)) });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "Claude Agent" }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Sign in with Claude Code" }));
-    await waitFor(() => expect(calls.find((call) => call.cmd === "claude_agent_login_wait")?.args).toEqual({ signIn: 9 }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
-    expect(calls.find((call) => call.cmd === "claude_agent_login_cancel")?.args).toEqual({ signIn: 9 });
-    // Claude Code was signed in elsewhere meanwhile: only a status read after the cancellation shows it.
-    state = { state: "signedIn", method: "claude.ai", plan: "max" };
-    fail({ kind: "account", message: "Claude Code sign-in was cancelled." });
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Claude Code sign-in was cancelled."));
-    expect(screen.queryByText("Signed in · claude.ai · max")).toBeNull();
-    expect(screen.getByText("Login kept by").nextElementSibling?.textContent).toBe("Claude Code");
-    await fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-    await waitFor(() => expect(screen.getByTestId("claude-agent-status").textContent?.trim()).toBe("Signed in · claude.ai · max"));
-    expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-  });
-
-  it("shows each status Antigravity reports under Chat Agents and does not offer it as a custom alias", async () => {
-    let state: AntigravityStatus = { ...AGY, path: null, version: null, state: "missing" };
-    const calls = backend({ antigravity: () => state });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(screen.getByRole("tab", { name: "Chat Agents" }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Antigravity" }));
-    const account = screen.getByRole("region", { name: "Antigravity" });
-    const fact = within(account).getByTestId("antigravity-status");
-    await waitFor(() => expect(fact.textContent?.trim()).toBe("agy not found"));
-    const signIn = within(account).getByRole("button", { name: "Sign in with Antigravity" });
-    expect(signIn.hasAttribute("disabled")).toBe(true);
-    expect(screen.queryByLabelText("API key")).toBeNull();
-    // Antigravity's own setup still names the preset's native isolation (D-SET-9).
-    expect(within(account).getByText("Isolation").nextElementSibling?.textContent).toBe("Runs natively in the worktree via agy acp.");
-
-    const oldError = "Antigravity CLI 1.4.0 is too old; update `agy` to 1.5.1 or newer.";
-    const transitions: [AntigravityStatus, string][] = [
-      [{ ...AGY, state: "tooOld", version: "1.4.0", error: oldError }, oldError],
-      [AGY_OUT, "Not signed in"],
-      [AGY_IN, "Signed in with Google"],
-      [{ ...AGY_IN, account: "reviewer@example.test" }, "Signed in with Google · reviewer@example.test"],
-      [{ ...AGY, state: "quota", error: "Google account quota exhausted." }, "Google account quota exhausted."],
-      [{ ...AGY, state: "rateLimited", error: "Antigravity rate limited this account." }, "Antigravity rate limited this account."],
-      [{ ...AGY, state: "failed", error: "Antigravity's account probe timed out." }, "Antigravity's account probe timed out."],
-    ];
-    for (const [next, text] of transitions) {
-      state = next;
-      await fireEvent.click(within(account).getByRole("button", { name: "Check again" }));
-      await waitFor(() => expect(fact.textContent?.trim()).toBe(text));
-      expect(fact.classList.contains("error")).toBe("error" in state);
-      expect(within(account).getByText("Antigravity CLI")).toBeTruthy();
-      expect(within(account).getByText("Chat only")).toBeTruthy();
-      if (state.state === "tooOld") {
-        expect(within(account).getByText("/fixture/bin/agy · 1.4.0 · requires 1.5.1 or newer")).toBeTruthy();
-        expect(signIn.hasAttribute("disabled")).toBe(true);
-      } else {
-        expect(within(account).getByText("/fixture/bin/agy · 1.5.14")).toBeTruthy();
-      }
-    }
-    expect(calls.filter(({ cmd }) => cmd === "antigravity_status").length).toBeGreaterThanOrEqual(transitions.length + 1);
-
-    await fireEvent.click(screen.getByRole("tab", { name: "Providers" }));
-    const nav = screen.getByRole("navigation", { name: "Providers" });
-    await fireEvent.click(within(nav).getByRole("button", { name: "Custom provider" }));
-    await fireEvent.click(screen.getByRole("radio", { name: "alias of a built-in provider" }));
-    const choices = within(screen.getByRole("combobox", { name: "Provider" })).getAllByRole("option");
-    expect(choices.map((option) => option.textContent?.trim())).toEqual(["Codex", "OpenAI", "Anthropic", "Gemini"]);
-  });
-
-  it("opens the Antigravity prompt, signs in by hand, probes agent config, and signs out", async () => {
-    let finish: (status: AntigravityStatus) => void = () => {};
-    const calls = backend({ antigravityWait: () => new Promise((done) => (finish = done)) });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(screen.getByRole("tab", { name: "Chat Agents" }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Antigravity" }));
-    const fact = screen.getByTestId("antigravity-status");
-    await waitFor(() => expect(fact.textContent?.trim()).toBe("Not signed in"));
-    const probe = await screen.findByRole("button", { name: "Probe agent" });
-    await fireEvent.click(probe);
-    expect((await screen.findByText("Not signed in.")).classList.contains("muted")).toBe(true);
-
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in with Antigravity" }));
-    const manual = await screen.findByRole("button", { name: "Finish by hand" });
-    expect(fact.textContent?.trim()).toBe("sign-in in progress");
-    expect(fact.classList.contains("warn")).toBe(true);
-    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
-    expect(screen.queryByText(AGY_URL)).toBeNull();
-    expect(screen.queryByLabelText("Code")).toBeNull();
-    expect(calls.find(({ cmd }) => cmd === "chat_open_link")?.args).toEqual({ url: AGY_URL });
-    expect(calls.find(({ cmd }) => cmd === "antigravity_login_wait")?.args).toEqual({ signIn: 11 });
-    await fireEvent.click(manual);
-    await screen.findByText(AGY_URL);
-    const field = screen.getByRole<HTMLInputElement>("textbox", { name: "Code" });
-    await fireEvent.input(field, { target: { value: " test-code " } });
-    await fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(calls.find(({ cmd }) => cmd === "antigravity_login_paste")?.args).toEqual({ signIn: 11, code: "test-code" });
-    expect(field.value).toBe("");
-    finish(AGY_IN);
-
-    const signOut = await screen.findByRole("button", { name: "Sign out of Antigravity" });
-    expect(fact.textContent?.trim()).toBe("Signed in with Google");
-    expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-    expect(screen.queryByText("Not signed in.")).toBeNull();
-    await fireEvent.click(probe);
-    // The account's live models, each with its ID and efforts, under their own section (D-SET-9).
-    const modelsList = await screen.findByRole("list", { name: "Models" });
-    expect(within(modelsList).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "Gemini Demogemini-demolow · high",
-      "Gemini Litegemini-lite",
-    ]);
-    // The other configOptions as facts, the current choice marked; the model option names its current model.
-    expect(screen.getByText("Model").nextElementSibling?.textContent).toBe("Gemini Demo");
-    const thinking = screen.getByRole("list", { name: "Thinking choices" });
-    expect(within(thinking).getAllByRole("listitem").map((item) => [item.textContent, item.getAttribute("aria-current")])).toEqual([
-      ["Low", null],
-      ["High", "true"],
-    ]);
-    await fireEvent.click(signOut);
-    await waitFor(() => expect(fact.textContent?.trim()).toBe("Not signed in"));
-    expect(calls.filter(({ cmd }) => cmd === "antigravity_logout")).toHaveLength(1);
-  });
-
-  it.each([true, false])("cancels Antigravity while the CLI is pending (before prompt: %s)", async (beforePrompt) => {
-    let fail: (failure: unknown) => void = () => {};
-    const pending = <T,>() => new Promise<T>((_, reject) => (fail = reject));
-    const calls = backend(beforePrompt ? { antigravityPrompt: pending } : { antigravityWait: pending });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(screen.getByRole("tab", { name: "Chat Agents" }));
-    await fireEvent.click(await screen.findByRole("button", { name: "Antigravity" }));
-    await screen.findByText("Not signed in");
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in with Antigravity" }));
-    if (!beforePrompt) await screen.findByRole("button", { name: "Finish by hand" });
-    await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
-    expect(calls.find(({ cmd }) => cmd === "antigravity_login_cancel")?.args).toEqual({ signIn: 11 });
-    fail({ kind: "account", message: "Antigravity sign-in was cancelled." });
-    await waitFor(() => expect(screen.getByTestId("antigravity-status").textContent?.trim()).toBe("Antigravity sign-in was cancelled."));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in with Antigravity" }).hasAttribute("disabled")).toBe(false));
-    expect(screen.queryByRole("button", { name: "Finish by hand" })).toBeNull();
-    expect(calls.filter(({ cmd }) => cmd === "antigravity_status").length).toBeGreaterThanOrEqual(2);
-  });
-
-  it.each([
-    { name: "Antigravity", tab: "Chat Agents", provider: "Antigravity", prefix: "antigravity", fact: "Signed in with Google" },
-    { name: "Claude Code", tab: "Providers", provider: "Claude Agent", prefix: "claude_agent", fact: "Signed in · claude.ai · max" },
-  ])("shows $name signing in without ever needing a prompt", async ({ name, tab, provider, prefix, fact }) => {
-    const calls = backend({
-      antigravityPrompt: async () => AGY_IN,
-      claudeComplete: { state: "signedIn", method: "claude.ai", plan: "max" },
-    });
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(screen.getByRole("tab", { name: tab }));
-    await fireEvent.click(await screen.findByRole("button", { name: provider }));
-    await screen.findByText("Not signed in");
-    await fireEvent.click(screen.getByRole("button", { name: `Sign in with ${name}` }));
-    await screen.findByText(fact);
-    expect(screen.getByRole("button", { name: `Sign out of ${name}` })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Cancel sign-in" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Finish by hand" })).toBeNull();
-    expect(calls.filter(({ cmd }) => cmd.startsWith(`${prefix}_login_`)).map(({ cmd }) => cmd)).toEqual([
-      `${prefix}_login_start`, `${prefix}_login_prompt`,
-    ]);
-    expect(calls.some(({ cmd }) => cmd === "chat_open_link")).toBe(false);
-  });
-
-  it("lists models and shows the CLI's error for a provider without its key", async () => {
-    backend({});
-    renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("button", { name: "OpenAI" }));
-    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
-    await screen.findByText("GPT Fake");
-    await fireEvent.click(screen.getByRole("button", { name: "Anthropic" }));
-    expect(screen.queryByText("GPT Fake")).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "List models" }));
-    await screen.findByText("The provider refused to list models.");
-  });
-
   it("masks the store token and drops it from the screen once submitted, refused or not", async () => {
     let attempts = 0;
     const calls = backend({ login: () => (++attempts === 1 ? new Error("Invalid or revoked token.") : signedIn) });
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("tab", { name: "Remote" }));
+    await fireEvent.click(await screen.findByRole("tab", { name: "Remote store" }));
     const token = await screen.findByLabelText<HTMLInputElement>("Token");
     expect(token.type).toBe("password");
     expect(token.autocomplete).toBe("off");
@@ -721,9 +615,11 @@ describe("Settings", () => {
     mockIPC((cmd) => {
       switch (cmd) {
         case "providers_list":
-          return { builtin: [], keys: [], custom: [] };
-        case "codex_status":
-          return { state: "absent" };
+          return { builtin: [], aliasTargets: [], keys: [], custom: [] };
+        case "agents_catalog":
+        case "chat_agents_list":
+        case "chat_trust_list":
+          return [];
         case "remote_status":
           return slow ? new Promise((done) => (answer = done)) : signedIn;
         case "remote_logout":
@@ -733,7 +629,7 @@ describe("Settings", () => {
       }
     });
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("tab", { name: "Remote" }));
+    await fireEvent.click(await screen.findByRole("tab", { name: "Remote store" }));
     await screen.findByTestId("remote-principal");
     slow = true;
     const store = screen.getByRole("region", { name: "Shared review store" });

@@ -494,6 +494,19 @@ impl Recorded {
     }
 }
 
+/// Give `command` an empty Codex CLI home unless it names one; it lives as long as the guard.
+fn codex_home(command: &mut Command) -> std::io::Result<Option<tempfile::TempDir>> {
+    if command
+        .get_envs()
+        .any(|(name, value)| name == "CODEX_HOME" && value.is_some())
+    {
+        return Ok(None);
+    }
+    let home = super::os::tempdir();
+    command.env("CODEX_HOME", home.path());
+    Ok(Some(home))
+}
+
 pub trait RecordOutput {
     fn recorded(&mut self) -> std::io::Result<Recorded>;
 
@@ -503,6 +516,9 @@ pub trait RecordOutput {
 }
 impl RecordOutput for Command {
     fn recorded(&mut self) -> std::io::Result<Recorded> {
+        // The Codex CLI's store is the person's own: a command that does not name one gets an
+        // empty one, so no test reads or refreshes a real sign-in.
+        let _codex_home = codex_home(self)?;
         let args = self
             .get_args()
             .map(|arg| arg.to_os_string())

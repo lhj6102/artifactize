@@ -162,7 +162,7 @@ impl<'de> Deserialize<'de> for ToolResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLine {
     pub repo: PathBuf,
-    pub kind: HumanToolKind,
+    pub kind: crate::config::CommandKind,
     pub program: OsString,
     pub args: Vec<String>,
     pub(crate) shown_args: Vec<String>,
@@ -371,17 +371,18 @@ impl<'a> Registry<'a> {
             return ToolResult::error("Human tool call was cancelled.");
         }
         match declaration.kind {
-            HumanToolKind::Viewer => unreachable!("command tool cannot be a viewer"),
-            HumanToolKind::Launch => match process::launch_watched(&program, &args, &cwd, run) {
-                Ok(()) => ToolResult::success(Content::Launch { launched: true }),
-                Err((error, run)) => failed(
-                    run,
-                    error
-                        .argument_refusal()
-                        .unwrap_or_else(|| "Human tool could not be launched.".into()),
-                ),
-            },
-            HumanToolKind::Output => {
+            crate::config::CommandKind::Launch => {
+                match process::launch_watched(&program, &args, &cwd, run) {
+                    Ok(()) => ToolResult::success(Content::Launch { launched: true }),
+                    Err((error, run)) => failed(
+                        run,
+                        error
+                            .argument_refusal()
+                            .unwrap_or_else(|| "Human tool could not be launched.".into()),
+                    ),
+                }
+            }
+            crate::config::CommandKind::Output => {
                 let command = process::Command {
                     program,
                     args: args.into_iter().map(Into::into).collect(),

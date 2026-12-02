@@ -184,4 +184,3 @@ Write declarations once using `/` for logical paths; Artifactize runs them acros
 
 - **Program lookup**: bare executable names (`python3`, `cargo`) resolve on `PATH` (using `PATHEXT` on Windows, so `npx` finds `npx.cmd`). Relative executables with `/` (`./tools/check`) resolve inside the Artifact's admitted scope for folders and aspects, beneath the containing folder for file Artifacts, and beneath the project root for Live targets (always rejecting `..` and symlinks).
 - **Path case sensitivity**: logical paths are matched case-sensitively on every OS; on macOS and Windows case-insensitive volumes, Artifactize also verifies that the entry's exact on-disk spelling matches.
-- **Opening files and URLs**: `artifactize login codex` opens the system browser to complete sign-in.

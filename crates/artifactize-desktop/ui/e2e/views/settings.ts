@@ -1,20 +1,25 @@
-// Settings as a person reads it: a modal over the screen with its tabs (Providers, Chat Agents,
-// Remote, Limits), each provider's and chat agent's setup, the shared review store and the
-// limits; each action waits for what it shows.
+// Settings as a person reads it: a modal over the screen with its tabs (Agents, Limits, Remote
+// store), the Agents tab's one list of agents and API providers with each one's setup, the shared
+// review store and the limits; each action waits for what it shows.
 import { clickAt, pointerGapClick, visibleCenter } from "../input.ts";
 import { fill } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
 
 const SETTINGS = '[role="dialog"].settings-dialog';
-/** The Registry install's consent, over Settings. */
+/** A pinned install's consent, over Settings. */
 const CONSENT = '[role="dialog"].registry-consent';
+/** The Agents tab's list. */
+const LIST = 'nav[aria-label="Agents and API providers"]';
 
-/** Settings as read: its tabs with the shown one, the providers and chat agents listed with the
- * chosen one, and the text of what the shown tab shows. */
+/** One row of the Agents tab's list: its name, whether it is chosen, its connection (as its dot
+ * says it) and what it can do, each it cannot do yet in brackets (`["Chat", "(Review)"]`). */
+export type Entry = { name: string; chosen: boolean; group: string; connection: string | null; caps: string[] };
+
+/** Settings as read: its tabs with the shown one, the Agents tab's list with the chosen row,
+ * and the text of what the shown tab shows. */
 export type Shown = {
   tabs: { name: string; selected: boolean }[];
-  providers: { name: string; chosen: boolean }[];
-  chatAgents: { name: string; chosen: boolean }[];
+  entries: Entry[];
   text: string;
 };
 
@@ -27,22 +32,26 @@ export class Settings {
 
   /** Settings, or null while it is closed. */
   read(): Promise<Shown | null> {
-    return this.browser.execute((selector) => {
+    return this.browser.execute((selector, list) => {
       const dialog = document.querySelector<HTMLElement>(selector);
       if (!dialog) return null;
       return {
         tabs: [...dialog.querySelectorAll('[role="tablist"][aria-label="Settings"] [role="tab"]')].map((tab) => ({
           name: tab.textContent?.trim() ?? "", selected: tab.getAttribute("aria-selected") === "true",
         })),
-        providers: [...dialog.querySelectorAll('nav[aria-label="Providers"] button')].map((button) => ({
-          name: button.textContent?.replace(/\s+/g, " ").trim() ?? "", chosen: button.getAttribute("aria-current") === "true",
-        })),
-        chatAgents: [...dialog.querySelectorAll('nav[aria-label="Chat agents"] button')].map((button) => ({
-          name: button.textContent?.replace(/\s+/g, " ").trim() ?? "", chosen: button.getAttribute("aria-current") === "true",
-        })),
+        entries: [...dialog.querySelectorAll(`${list} ul`)].flatMap((group) => {
+          const label = document.getElementById(group.getAttribute("aria-labelledby") ?? "")?.textContent?.trim() ?? "";
+          return [...group.querySelectorAll("button")].map((button) => ({
+            name: (button.querySelector(".label") ?? button).textContent?.replace(/\s+/g, " ").trim() ?? "",
+            chosen: button.getAttribute("aria-current") === "true",
+            group: label,
+            connection: button.querySelector(".dot")?.getAttribute("aria-label") ?? null,
+            caps: [...button.querySelectorAll(".caps > span")].map((cap) => (cap.classList.contains("off") ? `(${cap.textContent})` : cap.textContent ?? "")),
+          }));
+        }),
         text: (dialog.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')?.innerText ?? "").replace(/\s+/g, " ").trim(),
       };
-    }, SETTINGS);
+    }, SETTINGS, LIST);
   }
 
   /** Settings once `ok` holds for it. */
@@ -50,7 +59,7 @@ export class Settings {
     return (await until(this.browser, () => this.read(), (shown) => !!shown && ok(shown), what, timeout))!;
   }
 
-  /** Click the header's Settings: Settings opens on its Providers tab. */
+  /** Click the bar's Settings: Settings opens on its Agents tab. */
   async open(): Promise<Shown> {
     await this.browser.$('footer[aria-label="Bottom bar"] button[aria-label="Settings"]').click();
     return this.until((shown) => shown.tabs.some((tab) => tab.selected), "Settings opened");
@@ -79,40 +88,38 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Providers" | "Chat Agents" | "Remote" | "Limits"): Promise<Shown> {
+  async tab(name: "Agents" | "Limits" | "Remote store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
   }
 
-  /** Click the provider `name` in the list: its setup shows. */
-  async provider(name: string): Promise<Shown> {
-    const buttons = await this.browser.$$(`${SETTINGS} nav[aria-label="Providers"] button`).getElements();
+  /** Click the row `name` of the Agents tab's list (an agent, an API provider, or Add from
+   * Registry, Custom agent or Custom provider): its setup shows. */
+  async entry(name: string): Promise<Shown> {
+    const buttons = await this.browser.$$(`${SETTINGS} ${LIST} button`).getElements();
     for (const button of buttons) {
-      if ((await button.getText()).replace(/\s+/g, " ").trim() !== name) continue;
+      const label = await button.$(".label");
+      const text = (await label.isExisting()) ? await label.getText() : await button.getText();
+      if (text.replace(/\s+/g, " ").trim() !== name) continue;
       // A dialog that just closed can keep the page from taking the pointer for a moment.
       await clickAt(this.browser, await visibleCenter(this.browser, button));
-      return this.until((shown) => shown.providers.some((each) => each.name === name && each.chosen), `${name}'s setup shown`);
+      return this.until((shown) => shown.entries.some((each) => each.name === name && each.chosen), `${name}'s setup shown`);
     }
-    throw new Error(`Settings lists no provider ${name}`);
+    throw new Error(`Settings lists no ${name}`);
   }
 
-  /** Click the chat agent `name` in the Chat Agents list: its setup shows. */
-  async chatAgent(name: string): Promise<Shown> {
-    const buttons = await this.browser.$$(`${SETTINGS} nav[aria-label="Chat agents"] button`).getElements();
-    for (const button of buttons) {
-      if ((await button.getText()).replace(/\s+/g, " ").trim() !== name) continue;
-      await clickAt(this.browser, await visibleCenter(this.browser, button));
-      return this.until((shown) => shown.chatAgents.some((each) => each.name === name && each.chosen), `${name}'s setup shown`);
-    }
-    throw new Error(`Settings lists no chat agent ${name}`);
-  }
-
-  /** Click Install… beside the Registry entry `name`: its consent dialog opens, and its facts
-   * (Agent, Pinned version, Platform, Distribution, Source, Environment, SHA-256) are read. */
+  /** Choose the Registry entry `name` and click its Install: the consent dialog opens, and its
+   * facts (Agent, Pinned version, Platform, Distribution, Source, Environment, SHA-256) are read. */
   async registryInstall(name: string): Promise<Record<string, string>> {
-    const item = this.browser.$(SETTINGS).$(".registry-list").$(`li*=${name}`);
-    await item.waitForDisplayed({ timeoutMsg: `the Registry lists ${name}` });
-    await item.$("button=Install…").click();
+    const entry = this.browser.$(SETTINGS).$('ul[aria-label="Registry agents"]').$(`button*=${name}`);
+    await entry.waitForDisplayed({ timeoutMsg: `the Registry lists ${name}` });
+    await entry.click();
+    await this.button("Install");
+    return this.consent();
+  }
+
+  /** The consent dialog's facts, once it is open. */
+  async consent(): Promise<Record<string, string>> {
     await this.browser.$(CONSENT).waitForDisplayed({ timeoutMsg: "the install consent dialog opened" });
     return this.browser.execute((selector) => {
       const facts: Record<string, string> = {};
@@ -130,7 +137,16 @@ export class Settings {
     await dialog.waitForDisplayed({ reverse: true, timeout: 30000, timeoutMsg: "the consent dialog closed once the agent was installed" });
   }
 
-  /** The text of what the test id `id` marks (`key-openai`, `codex-status`, `remote-status`). */
+  /** The chosen setup's fact `term` (`CLI`, `Login kept by`, `Chat`, `Review`, `Key`). */
+  setupFact(term: string): Promise<string | null> {
+    return this.browser.execute((selector, name) => {
+      const terms = [...document.querySelectorAll(`${selector} .setup dl.facts > dt`)];
+      const found = terms.find((each) => each.textContent?.trim() === name);
+      return found?.nextElementSibling?.textContent?.replace(/\s+/g, " ").trim() ?? null;
+    }, SETTINGS, term);
+  }
+
+  /** The text of what the test id `id` marks (`key-openai`, `agent-state`, `remote-status`). */
   fact(id: string): Promise<string> {
     return this.browser.execute((selector, testid) => document.querySelector(`${selector} [data-testid="${testid}"]`)?.textContent?.replace(/\s+/g, " ").trim() ?? "", SETTINGS, id);
   }
@@ -146,7 +162,7 @@ export class Settings {
   }
 
   async enterCode(text: string): Promise<void> {
-    await fill(this.browser, `${SETTINGS} input[aria-label="Code"]`, text);
+    await fill(this.browser, `${SETTINGS} input[aria-label="Sign-in code"]`, text);
   }
 
   /** Choose `option` of the choice field `id`. */

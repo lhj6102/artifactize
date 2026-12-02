@@ -1,7 +1,5 @@
 use std::{
     env,
-    ffi::OsStr,
-    io,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -9,8 +7,7 @@ use std::{
 
 use artifactize_provider::{
     auth::{
-        Location,
-        codex::{self, AUTH_URL_VARIABLE, CallbackPort},
+        Location, codex,
         providers::{self, Custom, KeyChange},
     },
     llm::{
@@ -30,7 +27,7 @@ use rig_core::message::{AssistantContent, ReasoningContent};
 
 use super::{
     ACCESS_TOKEN, ANTHROPIC_KEY, Endpoint, OPENAI_KEY, REFRESH_TOKEN, Reply, child_root,
-    in_isolation, location, submit_oauth_callback,
+    codex_signed_in, in_isolation, location,
 };
 use crate::support::{run, temp_in};
 
@@ -361,28 +358,15 @@ fn final_reply() -> Reply {
 
 #[test]
 pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_tool_arguments() {
-    let auth = Endpoint::new([Reply::json(format!(
-        r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
-    ))]);
     scenario_with(
-        |command| {
-            command.env(AUTH_URL_VARIABLE, auth.root());
-        },
+        |_| {},
         |root| {
             run(async {
                 let location = location(root);
                 providers::save_key(&location, HttpProvider::Openai, OPENAI_KEY.parse().unwrap())
                     .await
                     .unwrap();
-                codex::login_with(
-                    &location,
-                    None,
-                    None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                    CallbackPort::Ephemeral,
-                    |prompt| submit_oauth_callback(&prompt.url),
-                )
-                .await
-                .unwrap();
+                codex_signed_in(root, ACCESS_TOKEN);
                 let protected = [
                     ROUTE_KEY,
                     OPENAI_KEY,
@@ -487,7 +471,7 @@ pub(super) fn prv_withheld_managed_credentials_are_not_exported_in_listings_or_t
                 }
                 for public_view in [
                     serde_json::to_string(&providers::list(&location).unwrap()).unwrap(),
-                    serde_json::to_string(&codex::status(Ok(&location)).unwrap()).unwrap(),
+                    serde_json::to_string(&codex::status().unwrap()).unwrap(),
                 ] {
                     assert!(protected.iter().all(|value| !public_view.contains(value)));
                     assert!(!public_view.contains("fixture-%64irect-key-398"));
@@ -763,7 +747,7 @@ pub(super) fn prv_scrub_short_key_authenticates_without_hiding_ordinary_text() {
             providers::save_key(&location, HttpProvider::Openai, SCRUB_KEY.parse().unwrap())
                 .await
                 .unwrap();
-            let inventory = Inventory::read(Some(&location), None);
+            let inventory = Inventory::read(Some(&location));
             assert_eq!(inventory.diagnostic(ORDINARY, 100), ORDINARY);
             let scrubbed = inventory.scrub(&text);
             assert!(scrubbed.contains(ORDINARY));
@@ -815,7 +799,7 @@ pub(super) fn prv_scrub_inventory_and_stream_remove_multiple_managed_values() {
                 .unwrap();
             let (client, model) = client(&endpoint, &location).await;
             let text = format!("before {ROUTE_KEY} then {OPENAI_KEY} and {ANTHROPIC_KEY} after");
-            let inventory = Inventory::read(Some(&location), None);
+            let inventory = Inventory::read(Some(&location));
             assert_scrubbed(&inventory.scrub(&text));
 
             let mut stream = inventory.stream();
