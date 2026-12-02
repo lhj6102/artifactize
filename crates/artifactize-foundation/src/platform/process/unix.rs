@@ -516,6 +516,7 @@ pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process
     command.spawn()
 }
 
+/// A background process of the caller's own program that outlives its requester.
 pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }

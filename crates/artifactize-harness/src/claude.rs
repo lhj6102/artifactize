@@ -70,6 +70,7 @@ pub async fn probe(host: Host<'_>, cancellation: &CancellationToken) -> Result<P
                 format!("Cannot create isolated directory for Claude Code probe: {error}."),
             )
         })?;
+    let cli_host = host.cli();
     let (mut channel, running) =
         channel::start(&Launch::default(), cwd_dir.path(), host.environment).await?;
     let running = running.with_tempdir(cwd_dir);
@@ -80,8 +81,17 @@ pub async fn probe(host: Host<'_>, cancellation: &CancellationToken) -> Result<P
         initialized = channel.initialize(None) => initialized,
     };
     let initialized = after_stop(initialized, running.stop(channel).await, with_stderr)?;
+    let version = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(Failure::cancelled()),
+        _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
+        version = channel::checked_version(
+            initialized.claude_code_version.as_deref(),
+            auth::cli_version(cli_host),
+        ) => version,
+    }?;
     Ok(Probe {
-        version: initialized.claude_code_version,
+        version: Some(version.to_string()),
         account: initialized.account,
         models: initialized.models,
     })
@@ -166,7 +176,15 @@ pub struct Host<'a> {
     pub markers: probe::Markers<'a>,
 }
 
-impl Host<'_> {
+impl<'a> Host<'a> {
+    /// Where `claude --version` runs, when a session's `initialize` leaves the version out.
+    fn cli(&self) -> auth::Host<'a> {
+        auth::Host {
+            directory: self.temporary_parent,
+            environment: self.environment.clone(),
+        }
+    }
+
     fn directory(&self, prefix: &str) -> Result<PrivateTempDir, probe::Error> {
         probe::directory(
             prefix,
@@ -253,6 +271,7 @@ impl Turn<'_> {
             tools: self.tools.iter().map(|tool| tool.name.as_str()).collect(),
             schema,
         };
+        let cli_host = host.cli();
         let (channel, running) = channel::start(&launch, cwd_dir.path(), host.environment).await?;
         let running = running.with_tempdir(cwd_dir);
         let session = Session {
@@ -264,7 +283,7 @@ impl Turn<'_> {
             io,
         };
         let mut conversation = Conversation::new(session, channel);
-        match conversation.initialize().await {
+        match conversation.initialize(auth::cli_version(cli_host)).await {
             Ok(()) => Ok((conversation, running)),
             Err(failure) => Err(close::<(), I>(conversation, running, Err(failure))
                 .await

@@ -96,6 +96,8 @@ fn append_argument(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
         match unit {
             SLASH => slashes += 1,
             QUOTE => {
+                // With the push below, an embedded quote becomes `""`, as in std: cmd.exe
+                // toggles its quote state twice and stays inside the quoted argument.
                 line.extend(std::iter::repeat_n(SLASH, slashes));
                 line.push(QUOTE);
                 slashes = 0;

@@ -25,8 +25,8 @@ use windows_sys::Win32::{
     },
     System::{
         Console::{
-            CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetStdHandle, STD_ERROR_HANDLE,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleCP, GetStdHandle,
+            STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
         },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -281,6 +281,19 @@ impl IdentifiedGate {
     }
 }
 
+/// The creation flags that keep a console program from opening a window: none while this
+/// process has a console, which the program then shares, shown or hidden; `CREATE_NO_WINDOW`
+/// when it has none, as a GUI program, where Windows would give the program a new console
+/// that the default terminal shows.
+pub fn console_flags() -> u32 {
+    // SAFETY: no arguments; it fails, returning zero, only when no console is attached.
+    if unsafe { GetConsoleCP() } == 0 {
+        CREATE_NO_WINDOW
+    } else {
+        0
+    }
+}
+
 /// Spawn a program suspended in an owned Job until the gate admits it.
 pub fn spawn_gated(command: ResolvedCommand) -> io::Result<(Gate, JoinHandle<io::Result<Child>>)> {
     spawn_gated_with(command, 0)
@@ -294,7 +307,7 @@ fn spawn_gated_with(
     let job = Job::new()?;
     command
         .command
-        .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | flags)
+        .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | console_flags() | flags)
         .kill_on_drop(false);
     // The application passed to std has already been made exact, including batch shims.
     let spawned = {
@@ -441,11 +454,19 @@ fn resume(pid: u32) -> io::Result<()> {
 /// outlives it: a terminal, IDE or CI runner may hold artifactize in a kill-on-close job. A
 /// job that forbids breakaway refuses that spawn with access denied; the handoff then starts
 /// inside the job, as it did before.
-pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+///
+/// The handoff, another program, gets a hidden console of its own rather than none
+/// (`DETACHED_PROCESS`): a console program it starts, such as the one a batch shim's
+/// `cmd.exe` runs, then shares that console instead of opening a window of its own.
+pub fn spawn_detached(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+    spawn_outside(command, CREATE_NO_WINDOW)
+}
+
+fn spawn_outside(mut command: ResolvedCommand, console: u32) -> io::Result<tokio::process::Child> {
     command.check_working_directory()?;
     let _guard = SPAWN.lock().unwrap();
     let _suppressed = SuppressedStdio::new();
-    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    let detached = console | CREATE_NEW_PROCESS_GROUP;
     command
         .command
         .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB);
@@ -518,10 +539,15 @@ impl Drop for SuppressedStdio {
     }
 }
 
-/// Run workers also detach from their requester when its enclosing Job forbids breakaway;
-/// that Job's lifetime remains an OS-imposed bound, just as for a desktop handoff.
+/// A background process of the caller's own program that outlives its requester. It also
+/// detaches from its requester when its enclosing Job forbids breakaway; that Job's lifetime
+/// remains an OS-imposed bound, just as for a desktop handoff.
+///
+/// It starts without a console (`DETACHED_PROCESS`). Each console program it starts then
+/// gets a hidden console of its own ([`console_flags`]) rather than sharing one with it, so
+/// a Ctrl-Break that stops one of those programs never reaches the background process.
 pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
-    spawn_detached(command)
+    spawn_outside(command, DETACHED_PROCESS)
 }
 
 /// A desktop handoff whose output pipes a Tool log drains. A write to a pipe nobody reads

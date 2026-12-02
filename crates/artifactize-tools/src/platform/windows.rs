@@ -73,7 +73,10 @@ pub(crate) fn spawn_tree(command: &mut tokio::process::Command) -> io::Result<Tr
     {
         return Err(io::Error::last_os_error());
     }
-    command.creation_flags(CREATE_SUSPENDED);
+    // Without a console of its own, a console program would open a window.
+    command.creation_flags(
+        CREATE_SUSPENDED | artifactize_foundation::platform::process::console_flags(),
+    );
     // Pass the argument vector, not a shell string. For batch shims, Rust std
     // (>= 1.77.2, CVE-2024-24576) quotes it for cmd.exe and returns InvalidInput
     // if an argument cannot be quoted safely.

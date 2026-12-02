@@ -906,3 +906,19 @@ fn claude_agent_signs_in_and_out_through_claude_codes_own_commands() {
         json!({"error": "Claude Code (`claude`) is not on PATH; install it to use the claude-agent backend."})
     );
 }
+
+#[test]
+fn a_claude_code_whose_session_omits_its_version_is_judged_by_claude_version() {
+    let root = owned_run::Root::from(support::os::tempdir());
+    let state = root.path().join("state");
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    // Its session lists the models, and `claude --version` names a release new enough.
+    support::claude_code::unversioned(&bin, "2.1.283");
+    let listed = claude_agent(&state, &bin, &["models", "claude-agent"], "");
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed.stderr));
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["models"][0]["slug"], "claude-opus-5-5", "{listed}");
+}
