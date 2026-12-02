@@ -151,11 +151,11 @@ it("keeps a whole minimized on every graph of its branch, and only there", async
   const prior = node("a:suite");
   await rerender({ source: { kind: "run", run: "run-b" }, revision: 2 });
   await waitFor(() => expect(node("a:suite")).not.toBe(prior));
-  expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true);
+  await waitFor(() => expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true));
   const fromRun = node("a:suite");
   await rerender({ source: { kind: "current", branch: BRANCH }, revision: 3 });
   await waitFor(() => expect(node("a:suite")).not.toBe(fromRun));
-  expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true);
+  await waitFor(() => expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true));
 
   // Another branch's graph draws its box.
   const other: BranchKey = { kind: "branch", common: "/work/app/.git", branch: "feature" };
