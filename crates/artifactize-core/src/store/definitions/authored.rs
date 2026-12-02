@@ -135,7 +135,7 @@ impl From<&config::HumanTool> for HumanTool {
             }),
             config::HumanTool::Command(tool) => Self::Command(HumanCommandTool {
                 description: tool.description.clone(),
-                kind: tool.kind,
+                kind: tool.kind.into(),
                 command: crate::platform::program_text(&tool.command),
                 args: tool.args.iter().map(ToString::to_string).collect(),
                 extra: tool

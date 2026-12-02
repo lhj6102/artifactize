@@ -531,6 +531,13 @@ fn human_builtin_arguments_parse_at_the_declaration_edge_and_keep_saved_bytes() 
             "{invalid}"
         );
     }
+    // A viewer is never a command, so a command cannot declare that kind.
+    assert!(
+        serde_json::from_value::<HumanCommandTool>(json!({
+            "description":"View", "kind":"viewer", "command":"viewer-program", "args":[]
+        }))
+        .is_err()
+    );
     let saved = r#"{"a-b_9":"target","artifactPath":"owner"}"#;
     let references: BTreeMap<ReferenceName, artifactize_core::types::ArtifactName> =
         serde_json::from_str(saved).unwrap();

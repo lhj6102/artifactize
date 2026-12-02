@@ -259,7 +259,7 @@ pub enum ViewerKind {
 )]
 pub struct HumanCommandTool {
     pub description: String,
-    pub kind: HumanToolKind,
+    pub kind: CommandKind,
     #[serde(serialize_with = "crate::platform::serialize_program")]
     pub command: String,
     pub args: Vec<crate::scope::Argument>,
@@ -328,6 +328,23 @@ pub enum HumanToolKind {
     Viewer,
 }
 
+/// What a declared command does: a viewer is never a command, so a command cannot say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandKind {
+    Launch,
+    Output,
+}
+
+impl From<CommandKind> for HumanToolKind {
+    fn from(kind: CommandKind) -> Self {
+        match kind {
+            CommandKind::Launch => Self::Launch,
+            CommandKind::Output => Self::Output,
+        }
+    }
+}
+
 impl HumanTool {
     pub fn description(&self) -> &str {
         match self {
@@ -338,7 +355,7 @@ impl HumanTool {
     }
     pub fn kind(&self) -> HumanToolKind {
         match self {
-            Self::Command(tool) => tool.kind,
+            Self::Command(tool) => tool.kind.into(),
             Self::Builtin(tool) => tool.kind(),
             Self::Viewer(_) => HumanToolKind::Viewer,
         }
