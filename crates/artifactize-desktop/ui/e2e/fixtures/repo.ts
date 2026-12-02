@@ -1,5 +1,7 @@
 // Repositories and state for the scenarios, made only through the real `artifactize` CLI and
 // Git, each in its scenario's own folder with an environment that never reaches the person's.
+import { copyFileSync, existsSync, symlinkSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { readCandidate, workspace } from "../build.ts";
 import { folderHoldsCommand, isolatedEnvironment, portablePath, stopChatDaemons, withPathFirst, type Environment } from "../platform.ts";
 import { makeDirectory, nativePath, readText, readTextIfExists, removeTree, runProgram, runProgramAsync, runProgramOk, serveLoopbackHttp, updateDatabase, writeText, type NativePath } from "../portable.ts";
@@ -45,6 +47,20 @@ function holdsChatAgent(folder: string): boolean {
   return holds;
 }
 
+/** A folder of `fixture` that holds this Node alone, when Node's own folder also holds an agent
+ * CLI (as npm installs them beside it) and so leaves PATH; otherwise none. */
+function nodeAlone(fixture: Pick<Fixture, "root">): string[] {
+  const node = process.execPath;
+  if (!holdsChatAgent(dirname(node))) return [];
+  const folder = makeDirectory(nativePath(fixture.root, "node"));
+  const linked = nativePath(folder, basename(node));
+  if (!existsSync(linked)) {
+    try { symlinkSync(node, linked); }
+    catch { copyFileSync(node, linked); }
+  }
+  return [folder];
+}
+
 /** The environment the app, the CLI and Git get for `fixture`: the person's own homes,
  * credentials, Git settings and agents replaced by the fixture's. The fixture's own Gemini key
  * answers on a closed loopback port: an API provider is set up, so the app does not take the
@@ -58,8 +74,9 @@ export function environment(fixture: Pick<Fixture, "root">): Environment {
   }
   return {
     // A person's own agent, installed on this machine, never answers a scenario's Chat; a
-    // scenario that needs one puts its stand-in first on PATH.
-    ...withPathFirst(isolatedEnvironment(fixture.root, personal), [], (folder) => !holdsChatAgent(folder)),
+    // scenario that needs one puts its stand-in first on PATH. Node stays on PATH, as in the
+    // person's terminal, even when its folder is left out for an agent CLI installed beside it.
+    ...withPathFirst(isolatedEnvironment(fixture.root, personal), nodeAlone(fixture), (folder) => !holdsChatAgent(folder)),
     ARTIFACTIZE_REMOTE: "off", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config, GIT_TERMINAL_PROMPT: "0",
     GEMINI_API_KEY: "fixture-not-a-secret", ARTIFACTIZE_GEMINI_BASE_URL: "http://127.0.0.1:9",
   };
