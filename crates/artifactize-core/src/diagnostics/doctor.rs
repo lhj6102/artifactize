@@ -369,7 +369,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
         ),
         Err(error) => report.add("providers", CheckStatus::Fail, &error, Details::None),
     }
-    let (status, message, details) = codex(&state, repo);
+    let (status, message, details) = codex();
     report.add("codex", status, &message, details);
     // Offline: only where `claude` is; its login and version are checked when a review or a
     // model listing starts it.
@@ -378,7 +378,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
         &crate::platform::temporary_directory(),
     ) {
         Ok(program) => report.add(
-            "claude-agent",
+            "claude",
             CheckStatus::Pass,
             &format!(
                 "Claude Code is on PATH: {}; it signs in on its own (`claude auth status`).",
@@ -389,9 +389,9 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
             },
         ),
         Err(_) => report.add(
-            "claude-agent",
+            "claude",
             CheckStatus::Warn,
-            "Claude Code (`claude`) is not on PATH; the claude-agent backend needs it, signed in with `claude auth login`.",
+            "Claude Code (`claude`) is not on PATH; the claude backend needs it, signed in with `claude auth login`.",
             Details::ClaudeAgent { program: None },
         ),
     }
@@ -571,26 +571,23 @@ fn sessions(state: &Path) -> (CheckStatus, String, Details) {
     (CheckStatus::Pass, message, details)
 }
 
-/// The Codex sign-in, read offline: no lock, refresh or network, and an auth file is
-/// only read.
-fn codex(state: &Path, repo: Option<&Path>) -> (CheckStatus, String, Details) {
+/// The Codex CLI's sign-in, read offline from its store: no lock, refresh or network.
+fn codex() -> (CheckStatus, String, Details) {
     let endpoints = llm::test_endpoint(Provider::Codex).and_then(|base| {
         Ok((
             base,
             llm::variable_endpoint(auth::codex::AUTH_URL_VARIABLE)?,
         ))
     });
-    let ((base, sign_in), status) = match (endpoints, auth::codex::status(Some(state), repo)) {
+    let ((base, sign_in), status) = match (endpoints, auth::codex::status()) {
         (Err(error), _) | (_, Err(error)) => return (CheckStatus::Fail, error, Details::None),
         (Ok(endpoints), Ok(status)) => (endpoints, status),
     };
-    use auth::codex::{FileExpiry, Status, StoredExpiry};
+    use auth::codex::{FileExpiry, Status};
     let (mut level, mut message) = match &status {
-        Status::Refused { reason } => (CheckStatus::Warn, reason.clone()),
         Status::Absent => (
             CheckStatus::Warn,
-            "No Codex sign-in; run `artifactize login codex` or set ARTIFACTIZE_CODEX_AUTH_FILE."
-                .to_owned(),
+            "The Codex CLI is not signed in; run `codex login`.".to_owned(),
         ),
         Status::File {
             path,
@@ -598,7 +595,7 @@ fn codex(state: &Path, repo: Option<&Path>) -> (CheckStatus, String, Details) {
         } => (
             CheckStatus::Pass,
             format!(
-                "ARTIFACTIZE_CODEX_AUTH_FILE is read, never refreshed: {}.",
+                "The Codex CLI's sign-in in {} is used, and refreshed there when it expires.",
                 crate::platform::path_text(path)
             ),
         ),
@@ -608,22 +605,9 @@ fn codex(state: &Path, repo: Option<&Path>) -> (CheckStatus, String, Details) {
         } => (
             CheckStatus::Warn,
             format!(
-                "The Codex access token in {} has expired; sign in with Codex again.",
+                "The Codex CLI's sign-in in {} has expired; run `codex login` again.",
                 crate::platform::path_text(path)
             ),
-        ),
-        Status::Stored {
-            expiry: StoredExpiry::Usable { .. },
-        } => (
-            CheckStatus::Pass,
-            "Codex sign-in is present; no provider validation or refresh was attempted.".to_owned(),
-        ),
-        Status::Stored {
-            expiry: StoredExpiry::Expired { .. },
-        } => (
-            CheckStatus::Pass,
-            "Codex sign-in is present; its access token has expired and is refreshed on next use."
-                .to_owned(),
         ),
     };
     for (variable, endpoint) in [

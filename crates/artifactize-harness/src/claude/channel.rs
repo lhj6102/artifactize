@@ -153,7 +153,7 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
         _ => Err(Failure::new(
             Code::AgentError,
             format!(
-                "Claude Code {} is older than {MINIMUM_VERSION}, which the claude-agent backend needs; run `claude update`.",
+                "Claude Code {} is older than {MINIMUM_VERSION}, which the claude backend needs; run `claude update`.",
                 version.unwrap_or("of an unknown version")
             ),
         )),

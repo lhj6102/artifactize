@@ -173,6 +173,5 @@ pub fn managed_secrets(
     repo: Option<&Path>,
 ) -> Result<ManagedSecrets, String> {
     let providers = credential_location(state, repo, Tokens::Providers)?;
-    let codex = credential_location(state, repo, Tokens::Codex)?;
-    ManagedSecrets::try_read(Some(&providers), Some(&codex))
+    ManagedSecrets::try_read(Some(&providers))
 }

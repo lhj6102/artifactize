@@ -51,7 +51,7 @@ impl State {
 
     pub(crate) fn inventory(&self) -> Inventory {
         let location = self.credentials.as_ref();
-        Inventory::read(location, location)
+        Inventory::read(location)
     }
 }
 

@@ -47,8 +47,8 @@ fn backend_errors_keep_previously_emitted_messages() {
             "backends: backend must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}.",
         ),
         (
-            r#"{"backends":{"claude":2}}"#,
-            "backends: backend \"claude\" was removed in 0.5.0; use \"openai\", \"anthropic\" or \"gemini\" with an API key, \"codex\" with a ChatGPT/Codex sign-in, or \"claude-agent\" with your Claude Code login",
+            r#"{"backends":{"chatgpt":2}}"#,
+            "backends: backend \"chatgpt\" was removed in 0.5.0; use \"openai\", \"anthropic\" or \"gemini\" with an API key, \"codex\" with the Codex CLI's sign-in, or \"claude\" with your Claude Code login",
         ),
         (
             r#"{"backends":{"openai":0}}"#,

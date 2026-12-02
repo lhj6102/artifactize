@@ -709,46 +709,35 @@ async fn acp_agent_is_rejected_in_declarations_profiles_and_run_admission() {
     .unwrap();
     check_acp_rejected("an unreferenced profile", "A profile is `: agent`");
 
-    let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
-    // A bare name may refer to a custom HTTP registration on another machine. An
-    // executable on PATH is not that registration, even if its name matches exactly.
+    // An agent of the agent catalog without a reviewer harness is Chat only: its name is
+    // refused as a backend, and no custom HTTP provider can take it.
     agent_project(&project, ACP_AGENT, 1);
-    assert!(run(&["config", "check", "--json"]).status.success());
+    check_acp_rejected("a Chat-only agent as a backend", "is Chat only");
     let refused = run(&["verify", "--all", "--wait", "--json"]);
     assert_eq!(
         refused.status.code(),
         Some(2),
-        "VE-BACKENDS-CLOSED: the ACP executable is not an eval backend: {refused:?}"
+        "VE-BACKENDS-CLOSED: the Chat-only agent is not an eval backend: {refused:?}"
     );
-    let request = &json_output(&refused)["requests"][0];
-    assert_eq!(
-        request["status"], "ERROR",
-        "VE-BACKENDS-CLOSED: admission rejected the eval"
-    );
+    let provider = Provider::start(Vec::new()).await;
+    let add = run(&[
+        "provider",
+        "add",
+        ACP_AGENT,
+        "--api",
+        "openai-responses",
+        "--url",
+        &provider.url,
+        "--json",
+    ]);
     assert!(
-        request["errorCode"] == "AUTHENTICATION"
-            && request["startedAt"].is_null()
-            && request["executionId"].is_null(),
-        "VE-BACKENDS-CLOSED: admission fails before creating an execution or starting the request: {request}"
+        !add.status.success(),
+        "VE-BACKENDS-CLOSED: a custom provider cannot take a catalog agent's name: {add:?}"
     );
-    assert!(
-        !marker.exists(),
-        "VE-BACKENDS-CLOSED: Run admission never started the available ACP executable"
-    );
-
     assert!(provider.requests().is_empty());
-    register(&project, ACP_AGENT, &provider);
-    let allowed = run(&["verify", "--all", "--wait", "--json"]);
-    assert!(allowed.status.success(), "VE-BACKENDS-CLOSED: {allowed:?}");
-    assert_eq!(json_output(&allowed)["status"], "GREEN");
-    assert_eq!(
-        provider.requests().len(),
-        1,
-        "VE-BACKENDS-CLOSED: the same name with an HTTP registration reaches the HTTP provider"
-    );
     assert!(
         !marker.exists(),
-        "VE-BACKENDS-CLOSED: a successful HTTP eval did not start the ACP executable"
+        "VE-BACKENDS-CLOSED: no seam started the available ACP executable"
     );
 }
 

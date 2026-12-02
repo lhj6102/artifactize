@@ -1,9 +1,5 @@
 use std::{
-    env,
-    ffi::OsStr,
-    fs,
-    io::{self, Write},
-    net::{Ipv4Addr, TcpStream},
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,7 +7,7 @@ use std::{
 use artifactize_provider::{
     auth::{
         Location,
-        codex::{self, AUTH_URL_VARIABLE, CallbackPort, Status, StoredExpiry},
+        codex::{self, AUTH_URL_VARIABLE, CODEX_HOME_VARIABLE, FileExpiry, Status},
         providers::{self, KeySource},
     },
     llm::{HttpRoute, base_url_variable, models},
@@ -29,13 +25,13 @@ const CHILD_CASE: &str = "BASE_CONTRACT_CHILD_CASE";
 const OPENAI_KEY: &str = "fixture-openai-key-41a";
 const ANTHROPIC_KEY: &str = "fixture-anthropic-key-5cb";
 const GEMINI_KEY: &str = "fixture-gemini-key-598";
-// A synthetic, unsigned JWT with only the account claim needed by Codex's login.
+// A synthetic, unsigned JWT with only the account claim the Codex backend needs; it names no
+// expiry, so it never expires.
 const ACCESS_TOKEN: &str = "fixture.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50In19.signature";
+// The same account's access token that expired in 1970, so it is refreshed before any use.
+const EXPIRED_TOKEN: &str = "fixture.eyJleHAiOjEsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJmaXh0dXJlLWFjY291bnQifX0.signature";
 const REFRESH_TOKEN: &str = "fixture-refresh-token-63e";
-const OAUTH_CODE: &str = "fixture-authorization-code";
 const ROTATED: &str = "fixture-rotated-refresh-token-17f";
-// The token endpoint declares the public lifetime; no credential file is opened by tests.
-const EXPIRES_SOON: u64 = 1;
 
 thread_local! { static CHILD_ROOT: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() }; }
 
@@ -52,9 +48,8 @@ fn isolated_case() {
     CHILD_ROOT.with(|root| root.set(env::current_dir().unwrap()).unwrap());
     match case.as_str() {
         "provider::prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog" => prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog(),
-        "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens(),
+        "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_clis_sign_in_in_place" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_clis_sign_in_in_place(),
         "provider::prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart" => prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart(),
-        "provider::prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin" => prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin(),
         "provider::prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin" => prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin(),
         "provider::prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation" => prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation(),
         "provider::driver::prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool" => driver::prv_owns_prv_tools_injected_prv_credential_use_driver_invokes_only_the_supplied_tool(),
@@ -97,6 +92,8 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
     command.env("NO_PROXY", "127.0.0.1,localhost");
     platform::socket_environment(&mut command);
     platform::user_environment(&mut command, &home);
+    // The Codex CLI's store of this case, never the developer's.
+    command.env(CODEX_HOME_VARIABLE, codex_home(root));
     configure(&mut command);
     let output = command.output().expect("run the isolated contract case");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -117,8 +114,8 @@ fn in_isolation(root: &Path, configure: impl FnOnce(&mut Command)) {
             ANTHROPIC_KEY,
             GEMINI_KEY,
             ACCESS_TOKEN,
+            EXPIRED_TOKEN,
             REFRESH_TOKEN,
-            OAUTH_CODE,
             driver::ROUTE_KEY,
             driver::MID_CALL_KEY,
             driver::REPLACEMENT_KEY,
@@ -172,6 +169,32 @@ fn trap_agent_commands(directory: &Path) {
 
 fn location(root: &Path) -> Location {
     Location::beside(&root.join("profile")).unwrap()
+}
+
+/// The Codex home every isolated case of `root` runs with.
+fn codex_home(root: &Path) -> PathBuf {
+    root.join("codex home")
+}
+
+/// Sign the Codex CLI in, as `codex login` saves it, with `access` and [`REFRESH_TOKEN`].
+fn codex_signed_in(root: &Path, access: &str) {
+    let home = codex_home(root);
+    fs::create_dir_all(&home).unwrap();
+    let store = serde_json::json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {
+            "id_token": "fixture-id-token",
+            "access_token": access,
+            "refresh_token": REFRESH_TOKEN,
+            "account_id": "fixture-account",
+        },
+        "last_refresh": "2026-10-01T00:00:00Z",
+    });
+    fs::write(home.join("auth.json"), store.to_string()).unwrap();
+}
+
+fn codex_store(root: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(codex_home(root).join("auth.json")).unwrap()).unwrap()
 }
 
 #[test]
@@ -318,31 +341,18 @@ fn prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog()
 }
 
 #[test]
-fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_and_forgets_tokens() {
-    const PHASE: &str = "BASE_CONTRACT_OAUTH_PHASE";
+fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_clis_sign_in_in_place()
+{
+    const PHASE: &str = "BASE_CONTRACT_CODEX_PHASE";
     if let Some(root) = child_root() {
         let location = location(&root);
         match env::var(PHASE).unwrap().as_str() {
-            "save" => run(async {
-                assert!(matches!(
-                    codex::status(Ok(&location)).unwrap(),
-                    Status::Absent
-                ));
-                codex::login_with(
-                    &location,
-                    None,
-                    None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                    CallbackPort::Ephemeral,
-                    |prompt| submit_oauth_callback(&prompt.url),
-                )
-                .await
-                .unwrap();
-            }),
             "use" => {
                 assert!(matches!(
-                    codex::status(Ok(&location)).unwrap(),
-                    Status::Stored {
-                        expiry: StoredExpiry::Usable { .. }
+                    codex::status().unwrap(),
+                    Status::File {
+                        expiry: FileExpiry::Usable { .. },
+                        ..
                     }
                 ));
                 run(async {
@@ -355,17 +365,15 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
                     );
                     let text =
                         format!("start {ACCESS_TOKEN} + {REFRESH_TOKEN} then {ACCESS_TOKEN} end");
-                    let cleaned = Inventory::read(None, Some(&location)).scrub(&text);
+                    let cleaned = Inventory::read(Some(&location)).scrub(&text);
                     assert!(cleaned.starts_with("start ") && cleaned.ends_with(" end"));
                     assert!(!cleaned.contains(ACCESS_TOKEN) && !cleaned.contains(REFRESH_TOKEN));
-                    codex::logout(Ok(&location)).await.unwrap();
+                    let status = serde_json::to_string(&codex::status().unwrap()).unwrap();
+                    assert!(!status.contains(ACCESS_TOKEN) && !status.contains(REFRESH_TOKEN));
                 });
             }
             "removed" => run(async {
-                assert!(matches!(
-                    codex::status(Ok(&location)).unwrap(),
-                    Status::Absent
-                ));
+                assert!(matches!(codex::status().unwrap(), Status::Absent));
                 if let Some(route) = HttpRoute::resolve(
                     &DirectBackend::Builtin {
                         provider: HttpProvider::Codex,
@@ -376,7 +384,8 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
                 .ok()
                 .flatten()
                 {
-                    let _ = models::list(&route, Ok(&location)).await;
+                    let error = models::list(&route, Ok(&location)).await.unwrap_err();
+                    assert!(error.contains("codex login"), "{error}");
                 }
             }),
             _ => panic!("unknown fixture phase"),
@@ -385,60 +394,34 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
     }
 
     let root = temp_in(&env::temp_dir());
-    let unrelated = Endpoint::new([]);
-    let auth = Endpoint::new([
-        // A fresh one-hour token keeps this login test off the expiry/refresh boundary.
-        Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":3600}}"#
-        )),
-        // Revocation is optional: if attempted, a 307 must not forward credentials.
-        Reply::redirect(format!("{}/unrelated-origin", unrelated.root())),
-    ]);
+    codex_signed_in(root.path(), ACCESS_TOKEN);
+    let before = codex_store(root.path());
+    let auth = Endpoint::new([]);
     let catalog = Endpoint::new([Reply::json(
         r#"{"models":[{"slug":"fixture-codex-model","display_name":"Fixture Codex","visibility":"list"}]}"#,
     )]);
     let removed_catalog = Endpoint::new([]);
-    let removed_auth = Endpoint::new([]);
-    for (phase, catalog, auth) in [
-        ("save", &catalog, &auth),
-        ("use", &catalog, &auth),
-        ("removed", &removed_catalog, &removed_auth),
-    ] {
-        in_isolation(root.path(), |command| {
-            command
-                .env(PHASE, phase)
-                .env(AUTH_URL_VARIABLE, auth.root())
-                .env(base_url_variable(HttpProvider::Codex), catalog.root());
-        });
-    }
-    assert!(
-        removed_catalog
-            .finish()
-            .into_iter()
-            .chain(removed_auth.finish())
-            .all(|request| { !request.contains(ACCESS_TOKEN) && !request.contains(REFRESH_TOKEN) })
-    );
-    let outbound = auth.finish();
-    let exchange = outbound
-        .iter()
-        .find(|request| request.method_path() == ("POST", "/oauth/token"))
-        .expect("authorization code exchange");
-    assert!(
-        exchange
-            .body
-            .split('&')
-            .any(|pair| pair == format!("code={OAUTH_CODE}"))
-    );
-    assert!(
-        outbound
-            .iter()
-            .all(|request| !request.contains(ACCESS_TOKEN))
-    );
-    assert!(unrelated.finish().iter().all(|request| {
-        ![ACCESS_TOKEN, REFRESH_TOKEN, OAUTH_CODE]
-            .iter()
-            .any(|value| request.contains(value))
-    }));
+    in_isolation(root.path(), |command| {
+        command
+            .env(PHASE, "use")
+            .env(AUTH_URL_VARIABLE, auth.root())
+            .env(base_url_variable(HttpProvider::Codex), catalog.root());
+    });
+    // A usable sign-in is only read: the Codex CLI's store is left as it was.
+    assert_eq!(codex_store(root.path()), before);
+    // Signing out of the Codex CLI removes its store.
+    fs::remove_file(codex_home(root.path()).join("auth.json")).unwrap();
+    in_isolation(root.path(), |command| {
+        command
+            .env(PHASE, "removed")
+            .env(AUTH_URL_VARIABLE, auth.root())
+            .env(
+                base_url_variable(HttpProvider::Codex),
+                removed_catalog.root(),
+            );
+    });
+    assert!(auth.finish().is_empty());
+    assert!(removed_catalog.finish().is_empty());
     let outbound = catalog.finish();
     let [listing] = outbound.as_slice() else {
         panic!("unexpected model catalog requests: {outbound:?}")
@@ -449,18 +432,6 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_oauth_persists_scopes_an
         Some(format!("Bearer {ACCESS_TOKEN}").as_str())
     );
     assert!(!listing.contains(REFRESH_TOKEN));
-}
-
-fn submit_oauth_callback(prompt: &str) {
-    let oauth = url::Url::parse(&env::var(AUTH_URL_VARIABLE).unwrap()).unwrap();
-    let prompt_url = url::Url::parse(prompt).unwrap();
-    assert_eq!(prompt_url.origin(), oauth.origin());
-    assert_eq!(prompt_url.path(), "/oauth/authorize");
-    let query: std::collections::BTreeMap<_, _> = prompt_url.query_pairs().collect();
-    let callback = prompt_url.join(&query["redirect_uri"]).unwrap();
-    let port = callback.port().unwrap();
-    let mut browser = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    write!(browser, "GET {}?code={OAUTH_CODE}&state={} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n", callback.path(), query["state"]).unwrap();
 }
 
 #[test]
@@ -547,79 +518,11 @@ fn prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart() {
 }
 
 #[test]
-fn prv_credential_use_oauth_exchange_does_not_forward_a_code_to_an_unrelated_origin() {
-    if let Some(root) = child_root() {
-        run(async {
-            let _ = codex::login_with(
-                &location(&root),
-                None,
-                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                CallbackPort::Ephemeral,
-                |prompt| submit_oauth_callback(&prompt.url),
-            )
-            .await;
-        });
-        return;
-    }
-    let root = temp_in(&env::temp_dir());
-    let unrelated = Endpoint::new([]);
-    let auth = Endpoint::new([Reply::redirect(format!(
-        "{}/unrelated-origin",
-        unrelated.root()
-    ))]);
-    in_isolation(root.path(), |command| {
-        command.env(AUTH_URL_VARIABLE, auth.root());
-    });
-    assert!(
-        auth.finish()
-            .iter()
-            .any(|request| request.method_path() == ("POST", "/oauth/token")
-                && request.contains(OAUTH_CODE))
-    );
-    assert!(
-        unrelated
-            .finish()
-            .iter()
-            .all(|request| !request.contains(OAUTH_CODE))
-    );
-}
-
-async fn await_fixture_expiry(location: &Location) {
-    use std::time::{Duration, Instant};
-
-    // Wait on the actual, public state transition for the declared short OAuth lifetime.
-    // Check the state first: host scheduling cannot make a completed expiry fail.
-    let deadline = Instant::now() + Duration::from_secs(EXPIRES_SOON + 2);
-    loop {
-        match codex::status(Ok(location)).unwrap() {
-            Status::Stored {
-                expiry: StoredExpiry::Expired { .. },
-            } => return,
-            Status::Stored {
-                expiry: StoredExpiry::Usable { .. },
-            } => (),
-            state => panic!("expected the fixture sign-in: {state:?}"),
-        }
-        assert!(Instant::now() < deadline, "fixture token did not expire");
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
-}
-
-#[test]
 fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
     if let Some(root) = child_root() {
         run(async {
             let location = location(&root);
-            codex::login_with(
-                &location,
-                None,
-                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                CallbackPort::Ephemeral,
-                |prompt| submit_oauth_callback(&prompt.url),
-            )
-            .await
-            .unwrap();
-            await_fixture_expiry(&location).await;
+            assert!(matches!(codex::status().unwrap(), Status::File { .. }));
             let route = builtin(HttpProvider::Codex, &location);
             if let Err(error) = models::list(&route, Ok(&location)).await {
                 assert!(!error.contains(REFRESH_TOKEN) && !error.contains(ACCESS_TOKEN));
@@ -628,13 +531,13 @@ fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
         return;
     }
     let root = temp_in(&env::temp_dir());
+    codex_signed_in(root.path(), EXPIRED_TOKEN);
+    let before = codex_store(root.path());
     let unrelated = Endpoint::new([]);
-    let auth = Endpoint::new([
-        Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":{EXPIRES_SOON}}}"#
-        )),
-        Reply::redirect(format!("{}/unrelated-origin", unrelated.root())),
-    ]);
+    let auth = Endpoint::new([Reply::redirect(format!(
+        "{}/unrelated-origin",
+        unrelated.root()
+    ))]);
     let model = Endpoint::new([]);
     in_isolation(root.path(), |command| {
         command
@@ -657,8 +560,10 @@ fn prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin() {
         unrelated
             .finish()
             .iter()
-            .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(ACCESS_TOKEN))
+            .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(EXPIRED_TOKEN))
     );
+    // A failed refresh keeps the Codex CLI's sign-in as it was.
+    assert_eq!(codex_store(root.path()), before);
 }
 
 #[test]
@@ -669,15 +574,7 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
             use artifactize_provider::llm::Client;
 
             let location = location(&root);
-            codex::login_with(
-                &location,
-                None,
-                None::<fn(&OsStr) -> std::future::Ready<io::Result<()>>>,
-                CallbackPort::Ephemeral,
-                |prompt| submit_oauth_callback(&prompt.url),
-            )
-            .await
-            .unwrap();
+            // The client exists before the expired sign-in is refreshed and rotated.
             let model = MODEL.parse().unwrap();
             let client = Client::at(
                 builtin(HttpProvider::Codex, &location),
@@ -685,7 +582,6 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
                 Ok(location.clone()),
             )
             .unwrap();
-            await_fixture_expiry(&location).await;
             let mut caller = driver::Caller::default();
             let answer = driver::ask(&client, &model, &mut caller).await.unwrap();
             let artifactize_provider::llm::driver::Answer::Final(answer) = answer else {
@@ -698,21 +594,17 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
                 assert!(!caller.delivered_text().contains(value));
             }
             let cleaned =
-                Inventory::read(None, Some(&location)).scrub(&format!("before {ROTATED} after"));
+                Inventory::read(Some(&location)).scrub(&format!("before {ROTATED} after"));
             assert!(cleaned.starts_with("before ") && cleaned.ends_with(" after"));
             assert!(!cleaned.contains(ROTATED));
         });
         return;
     }
     let root = temp_in(&env::temp_dir());
-    let auth = Endpoint::new([
-        Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","expires_in":{EXPIRES_SOON}}}"#
-        )),
-        Reply::json(format!(
-            r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#
-        )),
-    ]);
+    codex_signed_in(root.path(), EXPIRED_TOKEN);
+    let auth = Endpoint::new([Reply::json(format!(
+        r#"{{"access_token":"{ACCESS_TOKEN}","refresh_token":"{ROTATED}","expires_in":3600}}"#
+    ))]);
     let answer = serde_json::json!({
         "type":"response.completed", "sequence_number":0, "response":{
             "id":"resp_fixture", "object":"response", "created_at":1, "model":MODEL, "status":"completed",
@@ -738,4 +630,10 @@ fn prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_c
             .iter()
             .all(|request| !request.contains(REFRESH_TOKEN) && !request.contains(ROTATED))
     );
+    // The refresh is written back to the Codex CLI's store, which keeps the rest of it.
+    let store = codex_store(root.path());
+    assert_eq!(store["tokens"]["access_token"], ACCESS_TOKEN);
+    assert_eq!(store["tokens"]["refresh_token"], ROTATED);
+    assert_eq!(store["tokens"]["account_id"], "fixture-account");
+    assert_eq!(store["tokens"]["id_token"], "fixture-id-token");
 }

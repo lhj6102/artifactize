@@ -213,7 +213,7 @@ fn a_custom_endpoint_reviews_by_name_with_its_saved_key() {
 }
 
 #[test]
-fn gemini_reviews_with_a_saved_key_and_its_thinking_level() {
+fn gemini_reviews_with_its_key_and_thinking_level() {
     let project = Project::new(json!({
         "kind":"agent", "backend":"gemini", "model":"fake-gemini", "reasoning":"high",
     }));
@@ -243,10 +243,11 @@ fn gemini_reviews_with_a_saved_key_and_its_thinking_level() {
         "{missing}"
     );
 
-    assert_eq!(
-        project.with_stdin(&["login", "gemini"], GEMINI_KEY),
-        json!({"provider":"gemini","saved":true})
-    );
+    // GEMINI_API_KEY gives the key.
+    let gemini_base = |command: &mut Command| {
+        gemini_base(command);
+        command.env("GEMINI_API_KEY", GEMINI_KEY);
+    };
     let mut command = project.command(&["verify", "--wait", "--all", "--force"]);
     gemini_base(&mut command);
     let run = project.verify(&mut command, 0);
@@ -270,7 +271,7 @@ fn gemini_reviews_with_a_saved_key_and_its_thinking_level() {
         "application/json"
     );
 
-    // A set variable is the key in use; an invalid one never falls back to the saved key.
+    // A set variable is the key in use, and an invalid one is refused.
     let mut command = project.command(&["models", "gemini"]);
     gemini_base(&mut command);
     command.env("GEMINI_API_KEY", "not a key");
@@ -294,25 +295,6 @@ fn gemini_reviews_with_a_saved_key_and_its_thinking_level() {
     let check = support::os::run(&mut project.command(&["config", "check"]));
     assert_ne!(check.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&check.stdout).contains("Unsupported reasoning"));
-
-    assert_eq!(
-        parsed(
-            support::os::run(&mut project.command(&["logout", "gemini"])),
-            0
-        ),
-        json!({"provider":"gemini","saved":false})
-    );
-    let list = parsed(
-        support::os::run(&mut project.command(&["provider", "list"])),
-        0,
-    );
-    let gemini = list["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|key| key["provider"] == "gemini")
-        .unwrap();
-    assert_eq!(gemini["source"], "absent");
 }
 
 #[test]

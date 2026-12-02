@@ -456,9 +456,9 @@ fn cli_reports_only_its_own_stack() {
     assert_eq!(
         commands,
         [
-            "monitor", "review", "tools", "mcp", "login", "logout", "provider", "plugin", "remote",
-            "doctor", "prune", "limits", "models", "verify", "status", "run", "request", "session",
-            "cache", "config", "server", "help"
+            "monitor", "review", "tools", "mcp", "provider", "plugin", "remote", "doctor", "prune",
+            "limits", "models", "verify", "status", "run", "request", "session", "cache", "config",
+            "server", "help"
         ]
         .into_iter()
         .collect(),
@@ -516,7 +516,7 @@ fn cli_reports_only_its_own_stack() {
         checks,
         [
             "anthropic",
-            "claude-agent",
+            "claude",
             "codex",
             "config",
             "desktop",
