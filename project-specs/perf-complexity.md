@@ -2,10 +2,11 @@
 
 Measure the operation people ask for, not the size of the project around it.
 
-- **W**: declared Artifacts, with a fixed number of declarations and relations per Artifact. Adding unrelated Artifacts must not increase declaration work after the caller has sites for the scope. A workspace check and the first graph shape load deliberately read workspace declarations. A fresh CLI has no such index: `.artf` bindings and macros can be named in any definition file, and composition can depend on targets declared in another file. Cold CLI status and Run admission discover the workspace once when there is no declaration index. Once a graph is open or a Run has recorded its declaration scope, rereading unrelated declarations is not permitted on the normal path.
+- **W**: declared Artifacts, with a fixed number of declarations and relations per Artifact. Adding unrelated Artifacts must not increase declaration work after the caller has sites for the scope. A workspace check and the first graph shape load deliberately read workspace declarations. A fresh CLI has no such index: `.artf` bindings and macros can be named in any definition file, and composition can depend on targets declared in another file. Cold CLI status and Run admission discover the workspace once when there is no declaration index. Once a graph is open or a Run has recorded its declaration scope, rereading unrelated declarations is not permitted on the normal path. For repeated admission, select one Artifact whose parts nest every other Artifact, admit it once, and measure the bytes the state adds to hold a second, identical admission's saved definitions (`definition-bytes`).
 - **S**: the requested Artifacts and the transitive declarations needed for the operation, including parts, eval inputs and referenced language symbols. An unchanged recorded site is the scoped-read case; a missing or moved site may require discovery.
 - **F**: unique content files hashed by Artifactize's built-in fingerprint in the operation's scope. Count declaration reads separately and vary F without adding Artifacts. Count a file more than once if the built-in hasher reads it more than once during one scan. An opaque fingerprint command is a separate cost. Artifactize can bound and parallelize these invocations; it cannot share file reads inside arbitrary programs.
 - **R**: saved Runs. Replay planning for the same admitted Run against more unrelated history, without changing the workspace, selected Run, or its declarations. Measure the bytes stored for that Run after planning, not the size of the whole store.
+- **Q**: saved requests across all Runs, all matching the Review query. Read one Review page from the start, or count every match, against more saved requests. Measure the SQL rows the request reads step through (`sql-steps`), not the requests they return.
 - **N**: repeated actions against the same visible scope, including repeated clicks or completed Runs. They must not accumulate live heap bytes (`retained-bytes`) after the operation returns and its transient results are dropped. Measure the change from before the loop for N = 1, 2, 4 and 8.
 
 The table below is input to the benchmark. `order` is the maximum log–log slope before tolerance. `max` is a direct limit; `min` is a direct floor. Vary one axis per series, holding the others fixed. Use W = 1,000, 2,000, 4,000 and 8,000 for the workspace series. For per-call counters use work, not latency, as the primary result. Floor a zero sample to one only when fitting a slope. An `order` of zero permits constant work; a `max` of zero with no tolerance forbids even one occurrence. Count each read of a declaration file outside the fixture's required declarations and symbol files as an `unrelated-declaration-reads` occurrence, even when no workspace discovery took place. Measure ownership and release of memory at the operation boundary, not the peak itself as if it were retained. Do not average a failing operation with a cheaper one.
@@ -31,6 +32,7 @@ The table below is input to the benchmark. `order` is the maximum log–log slop
 | scoped-plan | workspace-reads | W | max | 0 | 0 | even one workspace read after Run admission |
 | scoped-plan | declaration-reads | S | order | 1 | 0.15 | repeated traversal of the scope |
 | scoped-plan | stored-bytes | R | order | 0 | 0.15 | storing a copy of earlier Runs |
+| repeat-admission | definition-bytes | W | order | 0 | 0.15 | storing another copy of unchanged declarations for each Run |
 | full-status | content-reads | F | order | 1 | 0.15 | eval count multiplied by files in scope |
 | full-status | reads-per-file | F | max | 1 | 0 | hashing the same unchanged file twice |
 | human-open | workspace-reads | W | max | 0 | 0 | falling back with unchanged recorded sites |
@@ -43,6 +45,8 @@ The table below is input to the benchmark. `order` is the maximum log–log slop
 | detail-source | unrelated-declaration-reads | W | max | 0 | 0 | reading even one unrelated declaration file |
 | detail-tools | declared-workspace-reads | W | max | 0 | 0 | reading the workspace after its sites are known |
 | detail-source | declared-workspace-reads | W | max | 0 | 0 | reading the workspace after its sites are known |
+| review-page | sql-steps | Q | order | 0 | 0.15 | sorting or stepping past every saved request to read one page |
+| review-count | sql-steps | Q | order | 1 | 0.15 | stepping again past earlier requests for each later batch |
 | graph-open | content-reads | W | max | 0 | 0 | fingerprinting just to draw the shape |
 | graph-run-finished | workspace-scans | W | max | 0 | 0 | scanning Current whenever a Run finishes |
 | detail-open | retained-bytes | N | order | 0 | 0.2 | retaining more heap after each definition, Tools and Source read |
