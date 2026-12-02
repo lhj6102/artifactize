@@ -68,6 +68,27 @@ exit 2
         super::os::write_script(&dir.join("claude"), &script);
     }
 
+    /// A signed-in Claude Code `version` whose session `initialize` names no version, as
+    /// Claude Code 2.1.283 answers: only `claude --version` tells it. The session answers at
+    /// once and reads its input to the end.
+    pub fn unversioned(dir: &Path, version: &str) {
+        let input = super::os::path_text(&dir.join("session-input"));
+        let script = r#"if test "$1" = --version; then
+  printf '%s\n' 'VERSION (Claude Code)'
+  exit 0
+fi
+if test "$2" = status; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'
+  exit 0
+fi
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"}]}}}'
+cat > "INPUT"
+"#
+        .replace("VERSION", version)
+        .replace("INPUT", &input);
+        super::os::write_script(&dir.join("claude"), &script);
+    }
+
     /// `PATH` for a spawned artifactize that finds the scripted Claude Code in `dir` first.
     pub fn path(dir: &Path) -> std::ffi::OsString {
         super::os::prepend_path(dir)

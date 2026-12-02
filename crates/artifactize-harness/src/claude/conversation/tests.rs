@@ -19,6 +19,9 @@ use crate::{
 
 const MODEL: &str = "claude-opus-5-5";
 const VERSION: &str = "2.1.322";
+/// What `claude --version` prints, asked only when `initialize` leaves the version out: a
+/// release whose `initialize` does.
+const CLI_VERSION: semver::Version = semver::Version::new(2, 1, 283);
 
 /// Claude Code's end of the channel: what artifactize wrote, and what Claude Code writes.
 struct Claude {
@@ -70,9 +73,13 @@ impl Claude {
         reply["response"]["response"]["mcp_response"].clone()
     }
 
-    /// Set up the MCP server, answer `initialize` as Claude Code `version`, and return the
-    /// offered tools' names.
-    async fn start(&mut self, version: &str) -> Vec<String> {
+    /// Set up the MCP server, answer `initialize` as Claude Code `version`, or without a
+    /// version for `None`, and return the offered tools' names.
+    async fn start<'v>(&mut self, version: impl Into<Option<&'v str>>) -> Vec<String> {
+        let mut initialized = json!({"models": []});
+        if let Some(version) = version.into() {
+            initialized["claude_code_version"] = json!(version);
+        }
         let initialize = self.read().await;
         assert_eq!(initialize["request"]["subtype"], "initialize");
         assert_eq!(
@@ -90,7 +97,7 @@ impl Claude {
             .await;
         self.write(json!({
             "type": "control_response",
-            "response": {"subtype": "success", "request_id": initialize["request_id"], "response": {"claude_code_version": version, "models": []}},
+            "response": {"subtype": "success", "request_id": initialize["request_id"], "response": initialized},
         }))
         .await;
         tools["result"]["tools"]
@@ -280,7 +287,8 @@ where
         async move {
             // Close both pipe halves on early return so the scripted peer sees EOF.
             let mut conversation = conversation;
-            let result = match conversation.initialize().await {
+            let cli = std::future::ready(Ok(Some(CLI_VERSION)));
+            let result = match conversation.initialize(cli).await {
                 Ok(()) => run(&mut conversation).await,
                 Err(failure) => Err(failure),
             };
@@ -424,6 +432,21 @@ async fn an_old_claude_code_is_refused_before_the_review() {
     let failure = outcome.result.unwrap_err();
     assert_eq!(failure.code, Code::AgentError);
     assert!(failure.message.contains("claude update"), "{failure}");
+}
+
+#[tokio::test]
+async fn a_claude_code_whose_initialize_omits_its_version_runs_by_its_cli_version() {
+    let outcome = review(limits(None), |mut claude| async move {
+        claude.start(None).await;
+        claude.prompt().await;
+        claude.verdict("msg-1", json!({"issues": []})).await;
+    })
+    .await;
+    let result = outcome.result.unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!({"verdict": "GREEN", "issues": []})
+    );
 }
 
 #[tokio::test]

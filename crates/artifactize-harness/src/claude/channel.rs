@@ -97,7 +97,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
     }
 
     /// Start the session: answer the MCP server's setup, then return what `initialize`
-    /// reported. `server` is the MCP server of a review, `None` for a probe.
+    /// reported. `server` is the MCP server of a review, `None` for a probe. Its version is
+    /// checked by the caller, which can ask `claude --version` when it is missing.
     pub async fn initialize(&mut self, server: Option<&Server>) -> Result<Initialized, Failure> {
         self.send(&wire::initialize(server.map(|_| command::SERVER)))
             .await?;
@@ -125,9 +126,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
                 Some(Line::ControlResponse {
                     response: ControlResponse::Success { response, .. },
                 }) => {
-                    let initialized = response.unwrap_or_default();
-                    check_version(initialized.claude_code_version.as_deref())?;
-                    return Ok(initialized);
+                    return Ok(response.unwrap_or_default());
                 }
                 Some(Line::ControlResponse {
                     response: ControlResponse::Error { error, .. },
@@ -146,15 +145,29 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
 /// Older Claude Code ignores verbatim prompts and would add its own context to the review's.
 pub const MINIMUM_VERSION: semver::Version = semver::Version::new(2, 1, 248);
 
-fn check_version(version: Option<&str>) -> Result<(), Failure> {
-    let parsed = version.and_then(|text| semver::Version::parse(text).ok());
-    match parsed {
-        Some(version) if version >= MINIMUM_VERSION => Ok(()),
+/// Claude Code's version as `initialize` reported it, else as `cli` (`claude --version`)
+/// tells, which runs only then: some releases, 2.1.283 among them, leave it out of
+/// `initialize`. A Claude Code older than [`MINIMUM_VERSION`] is refused.
+pub(super) async fn checked_version(
+    reported: Option<&str>,
+    cli: impl Future<Output = Result<Option<semver::Version>, String>>,
+) -> Result<semver::Version, Failure> {
+    let version = match reported.and_then(|text| semver::Version::parse(text).ok()) {
+        Some(version) => Some(version),
+        None => cli
+            .await
+            .map_err(|error| Failure::new(Code::AgentError, error))?,
+    };
+    match version {
+        Some(version) if version >= MINIMUM_VERSION => Ok(version),
         _ => Err(Failure::new(
             Code::AgentError,
             format!(
                 "Claude Code {} is older than {MINIMUM_VERSION}, which the claude-agent backend needs; run `claude update`.",
-                version.unwrap_or("of an unknown version")
+                version.map_or_else(
+                    || "of an unknown version".into(),
+                    |version| version.to_string()
+                )
             ),
         )),
     }

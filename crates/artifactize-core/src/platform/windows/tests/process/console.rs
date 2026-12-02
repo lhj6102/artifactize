@@ -1,14 +1,23 @@
+use std::process::Stdio;
+
+use artifactize_foundation::platform::process::{
+    ResolvedCommand, resolved_command, spawn_now, spawn_run,
+};
+use tokio::io::AsyncReadExt;
 use windows_sys::Win32::{
     System::Console::GetConsoleWindow, UI::WindowsAndMessaging::IsWindowVisible,
 };
 
 const WINDOW_PROBE: &str = "platform::windows::process::console_tests::console_window_probe";
-const HIDDEN: &str = "console window: hidden";
+const WORKER_PROBE: &str = "platform::windows::process::console_tests::run_worker_probe";
+const WINDOW: &str = "console window: ";
 
-/// The desktop app has no console, so the probe runs from a detached process: the case in
-/// which Windows gives a console program a window of its own.
+/// The desktop app has no console, so the probes run from a detached process: the case in
+/// which Windows gives a console program a window of its own. A host probe, a program
+/// artifactize owns (a Human output tool, a chat child), and a program a Run worker starts
+/// (an eval's git or claude) each show none.
 #[test]
-fn a_probe_from_a_process_without_a_console_shows_no_window() {
+fn console_programs_started_without_a_console_show_no_window() {
     let mut parent = crate::test_os::test_command(
         "platform::windows::process::console_tests::detached_parent_probe",
         &[],
@@ -17,36 +26,81 @@ fn a_probe_from_a_process_without_a_console_shows_no_window() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(HIDDEN),
-        "{output:?}"
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for started in ["host probe", "owned", "run worker"] {
+        assert!(
+            stdout.contains(&format!("{started}: {WINDOW}hidden")),
+            "{started}: {output:?}"
+        );
+    }
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "launched detached by the console window test"]
-fn detached_parent_probe() {
+async fn detached_parent_probe() {
     // SAFETY: GetConsoleWindow only reads this process's console attachment.
     assert!(
         unsafe { GetConsoleWindow() }.is_null(),
         "the parent has no console"
     );
     let exe = std::env::current_exe().unwrap();
-    let stdout = crate::platform::program::tool_output(
+    let host = crate::platform::program::tool_output(
         exe.to_str().unwrap(),
         ["--exact", WINDOW_PROBE, "--ignored", "--nocapture"].map(std::ffi::OsStr::new),
     )
     .expect("the window probe runs");
-    print!("{}", String::from_utf8_lossy(&stdout));
+    println!("host probe: {}", window(&host));
+    println!("owned: {}", owned_window().await);
+
+    let mut worker = spawn_run(probe(WORKER_PROBE)).unwrap();
+    let mut stdout = Vec::new();
+    let mut pipe = worker.stdout.take().unwrap();
+    pipe.read_to_end(&mut stdout).await.unwrap();
+    assert!(worker.wait().await.unwrap().success());
+    println!("run worker: {}", window(&stdout));
+}
+
+/// A Run worker: it reports what the console program it owns saw.
+#[tokio::test]
+#[ignore = "launched as a Run worker by the detached parent"]
+async fn run_worker_probe() {
+    println!("{WINDOW}{}", owned_window().await);
 }
 
 #[test]
-#[ignore = "launched as a host probe by the detached parent"]
+#[ignore = "launched as a console program by the probes above"]
 fn console_window_probe() {
     // SAFETY: both calls only read; IsWindowVisible accepts a null window.
     let visible = unsafe { IsWindowVisible(GetConsoleWindow()) } != 0;
-    println!(
-        "console window: {}",
-        if visible { "visible" } else { "hidden" }
-    );
+    println!("{WINDOW}{}", if visible { "visible" } else { "hidden" });
+}
+
+/// Start the window probe as artifactize starts a program it owns, and return what it saw.
+async fn owned_window() -> String {
+    let mut child = spawn_now(probe(WINDOW_PROBE)).await.unwrap();
+    let mut stdout = Vec::new();
+    let mut pipe = child.stdout().take().unwrap();
+    pipe.read_to_end(&mut stdout).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    window(&stdout).to_owned()
+}
+
+fn probe(test: &str) -> ResolvedCommand {
+    let exe = std::env::current_exe().unwrap();
+    let mut command =
+        resolved_command(&exe, ["--exact", test, "--ignored", "--nocapture"]).unwrap();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+/// What a probe's output says of its console window: `visible`, `hidden`, or the whole
+/// output when it says nothing.
+fn window(stdout: &[u8]) -> &str {
+    let text = std::str::from_utf8(stdout).unwrap_or("not UTF-8");
+    text.lines()
+        .find_map(|line| line.strip_prefix(WINDOW))
+        .unwrap_or(text)
 }

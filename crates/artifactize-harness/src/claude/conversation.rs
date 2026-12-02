@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{Session, record, record::Counters};
 use super::{
-    channel::Channel,
+    channel::{self, Channel},
     command, mcp,
     wire::{
         self, Block, ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId, Delta, Finished, Line,
@@ -76,13 +76,22 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
         }
     }
 
-    pub(super) async fn initialize(&mut self) -> Result<(), Failure> {
+    /// Start the session with a Claude Code new enough for the review; `cli` reads its
+    /// version from `claude --version` when `initialize` does not report it.
+    pub(super) async fn initialize(
+        &mut self,
+        cli: impl Future<Output = Result<Option<semver::Version>, String>>,
+    ) -> Result<(), Failure> {
         let (deadline, cancellation) = (self.session.limits.deadline, self.session.cancellation);
+        let started = async {
+            let initialized = self.channel.initialize(Some(&self.session.server)).await?;
+            channel::checked_version(initialized.claude_code_version.as_deref(), cli).await
+        };
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(Failure::cancelled()),
             _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
-            initialized = self.channel.initialize(Some(&self.session.server)) => initialized.map(|_| ()),
+            started = started => started.map(drop),
         }
     }
 
