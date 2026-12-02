@@ -4,6 +4,7 @@
 mod owned_run;
 
 use std::{
+    fmt::Write as _,
     fs,
     path::PathBuf,
     process::{Command, Output},
@@ -216,6 +217,60 @@ fn folders_and_parts_compose_artifacts_and_a_failing_part_fails_each_whole_only(
     );
     let run = fixture.json(&["verify", "game", "--wait", "--json"], 0);
     assert_eq!(status(&run, "artifacts", "game"), "GREEN");
+}
+
+#[test]
+fn a_whole_accepts_and_verifies_more_than_64_explicit_parts() {
+    // One more than the former declaration cap.
+    const PART_COUNT: usize = 65;
+    let fixture = Fixture::new();
+    let parts: Vec<_> = (0..PART_COUNT)
+        .map(|index| format!("part-{index:02}"))
+        .collect();
+    fixture.write("whole/overview.txt", "whole");
+    let mut definitions = format!(
+        "artf whole = {{ path = \"whole/\", parts = [{}] }}\n",
+        parts.join(", ")
+    );
+    let command = json!(support::os::true_program());
+    for part in &parts {
+        fixture.write(&format!("{part}.txt"), part);
+        writeln!(
+            definitions,
+            r#"artf {part} = {{
+  path = "{part}.txt"
+  eval check : runtime(command = {command}, args = []) = {{ title = "Check the part" }}
+}}"#
+        )
+        .unwrap();
+    }
+    fixture.write(".artifactize/composition.artf", &definitions);
+
+    let check = fixture.json(&["config", "check", "--json"], 0);
+    assert_eq!(
+        check,
+        json!({"ok": true, "artifacts": PART_COUNT + 1, "evals": PART_COUNT})
+    );
+    let run = fixture.json(&["verify", "whole", "--wait", "--json"], 0);
+    let mut ran = executed(&run);
+    ran.sort();
+    let expected: Vec<_> = parts.iter().map(|part| format!("{part}/check")).collect();
+    assert_eq!(ran, expected);
+}
+
+#[test]
+fn parts_reject_duplicate_names() {
+    let fixture = Fixture::new();
+    fixture.write(
+        ".artifactize/composition.artf",
+        r#"artf whole = { path = "whole/", parts = [leaf, leaf] }
+artf leaf = { path = "leaf/" }"#,
+    );
+    assert!(
+        fixture
+            .error(&["config", "check"])
+            .contains("parts names leaf twice")
+    );
 }
 
 #[test]

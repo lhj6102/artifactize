@@ -452,12 +452,6 @@ fn artifact(
     }
     validation::tags(&lowered.tags).map_err(|message| fail(lowered.binding, message))?;
     let mut parts = BTreeSet::new();
-    if lowered.parts.len() > MAX_DECLARED_ITEMS {
-        return Err(fail(
-            lowered.parts[0].1,
-            "parts must name at most 64 Artifacts.".into(),
-        ));
-    }
     for (part, span) in &lowered.parts {
         if *part == lowered.name {
             return Err(fail(*span, format!("{name} cannot be a part of itself.")));
