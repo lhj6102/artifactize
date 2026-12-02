@@ -566,7 +566,7 @@ fn declared(
                 .flatten()
                 .map(move |(operation, tool)| {
                     let (kind, description) = match tool {
-                        HumanTool::Command(tool) => (tool.kind.into(), &tool.description),
+                        HumanTool::Command(tool) => (tool.kind, &tool.description),
                         HumanTool::Builtin(tool) => (tool.kind, &tool.description),
                         HumanTool::Viewer(tool) => (HumanToolKind::Viewer, &tool.description),
                     };
