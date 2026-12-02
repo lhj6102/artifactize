@@ -283,7 +283,7 @@ impl IdentifiedGate {
 
 /// The creation flags that keep a console program from opening a window: none while this
 /// process has a console, which the program then shares, shown or hidden; `CREATE_NO_WINDOW`
-/// when it has none, as the desktop app, where Windows would give the program a new console
+/// when it has none, as a GUI program, where Windows would give the program a new console
 /// that the default terminal shows.
 pub fn console_flags() -> u32 {
     // SAFETY: no arguments; it fails, returning zero, only when no console is attached.
@@ -456,8 +456,8 @@ fn resume(pid: u32) -> io::Result<()> {
 /// inside the job, as it did before.
 ///
 /// The handoff, another program, gets a hidden console of its own rather than none
-/// (`DETACHED_PROCESS`): a console program it starts, such as the `node` behind an `npx`
-/// shim's `cmd.exe`, then shares that console instead of opening a window of its own.
+/// (`DETACHED_PROCESS`): a console program it starts, such as the one a batch shim's
+/// `cmd.exe` runs, then shares that console instead of opening a window of its own.
 pub fn spawn_detached(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_outside(command, CREATE_NO_WINDOW)
 }
@@ -539,13 +539,13 @@ impl Drop for SuppressedStdio {
     }
 }
 
-/// Run workers also detach from their requester when its enclosing Job forbids breakaway;
-/// that Job's lifetime remains an OS-imposed bound, just as for a desktop handoff.
+/// A background process of the caller's own program that outlives its requester. It also
+/// detaches from its requester when its enclosing Job forbids breakaway; that Job's lifetime
+/// remains an OS-imposed bound, just as for a desktop handoff.
 ///
-/// artifactize's own background processes, Run workers and the chat daemon, start without
-/// a console (`DETACHED_PROCESS`). Each console program they start then gets a hidden
-/// console of its own ([`console_flags`]) rather than sharing one with them, so a Ctrl-Break
-/// that stops one of those programs never reaches the worker or the daemon.
+/// It starts without a console (`DETACHED_PROCESS`). Each console program it starts then
+/// gets a hidden console of its own ([`console_flags`]) rather than sharing one with it, so
+/// a Ctrl-Break that stops one of those programs never reaches the background process.
 pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_outside(command, DETACHED_PROCESS)
 }
