@@ -1,6 +1,7 @@
 artf brand = {
   path = "brand/"
 
+  // Check that brand/logo.svg parses as XML.
   eval logo : runtime(
       command = "python3",
       args = [
@@ -11,6 +12,5 @@ artf brand = {
       timeout_ms = 10000,
     ) = {
     title = "The logo is well-formed SVG"
-    instruction = "Check that brand/logo.svg parses as XML."
   }
 }

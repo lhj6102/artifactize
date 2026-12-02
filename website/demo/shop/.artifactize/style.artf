@@ -1,8 +1,8 @@
 artf style = {
   path = "style/"
 
+  // Check that every custom property in style/tokens.css is a hex color.
   eval tokens : runtime(command = "python3", args = ["check_tokens.py", "tokens.css"], timeout_ms = 10000) = {
     title = "Every color token is a hex color"
-    instruction = "Check that every custom property in style/tokens.css is a hex color."
   }
 }
