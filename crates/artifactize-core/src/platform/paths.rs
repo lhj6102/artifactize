@@ -49,6 +49,53 @@ pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> 
     Ok(found)
 }
 
+/// Make `name` a directory in `parent` unless a real directory of that exact name is there.
+pub(crate) fn ensure_directory(parent: &Path, name: &str) -> io::Result<()> {
+    if reusable_directory(parent, name)? {
+        return Ok(());
+    }
+    match std::fs::create_dir(parent.join(name)) {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && reusable_directory(parent, name)? =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Create the missing directories of `path` beneath `root` one at a time, each a real
+/// directory of the exact name, so no link or reparse point on the way is followed.
+pub(crate) fn create_dirs_beneath(root: &Path, path: &Path) -> io::Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The directory must be inside the project.",
+        )
+    })?;
+    let mut parent = root.to_path_buf();
+    for component in relative.components() {
+        let name = match component {
+            Component::Normal(name) => name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "A directory name must be Unicode.",
+                )
+            })?,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The directory must be a plain path inside the project.",
+                ));
+            }
+        };
+        ensure_directory(&parent, name)?;
+        parent.push(name);
+    }
+    Ok(())
+}
+
 /// Remove a regular file, refusing links and other special entries. The unlink itself never
 /// follows the final component, including if the entry changes after the type probe.
 pub(crate) fn remove_regular(path: &Path) -> io::Result<()> {

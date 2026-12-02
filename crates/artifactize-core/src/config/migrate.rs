@@ -134,7 +134,8 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
             .filter(|(path, _)| !current.contains_key(path)),
     ) {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| ConfigError::new(parent, error))?;
+            crate::platform::paths::create_dirs_beneath(&root, parent)
+                .map_err(|error| ConfigError::new(parent, error))?;
         }
         crate::platform::paths::restore_file(&path, text.as_bytes())
             .map_err(|error| ConfigError::new(&path, error))?;
