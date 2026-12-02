@@ -215,4 +215,13 @@ fn the_store_tokens_are_managed_secrets() {
     let values = auth_file::secret_values(&path).unwrap();
     assert!(values.contains(&access));
     assert!(values.contains(&"refresh-secret-value".to_owned()));
+    // The ID token and an API key saved by `codex login --with-api-key` are credentials too.
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["tokens"]["id_token"] = json!("id-token-secret-value");
+    saved["OPENAI_API_KEY"] = json!("api-key-secret-value");
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let values = auth_file::secret_values(&path).unwrap();
+    assert!(values.contains(&"id-token-secret-value".to_owned()));
+    assert!(values.contains(&"api-key-secret-value".to_owned()));
 }

@@ -4,10 +4,13 @@ use std::io::Read;
 
 #[derive(Default)]
 struct AuthFile {
+    /// The key `codex login --with-api-key` saves in place of tokens.
+    api_key: crate::json::Optional<String>,
     tokens: crate::json::Optional<crate::json::Object<AuthFileTokens>>,
 }
 #[derive(Default)]
 struct AuthFileTokens {
+    id_token: crate::json::Optional<String>,
     access_token: crate::json::Optional<String>,
     refresh_token: crate::json::Optional<String>,
     account_id: crate::json::Optional<String>,
@@ -28,6 +31,8 @@ impl<'de> Deserialize<'de> for AuthFile {
                 while let Some(field) = map.next_key::<String>()? {
                     if field == "tokens" {
                         auth.tokens = map.next_value()?;
+                    } else if field == "OPENAI_API_KEY" {
+                        auth.api_key = map.next_value()?;
                     } else {
                         map.next_value::<crate::json::Ignored>()?;
                     }
@@ -53,6 +58,7 @@ impl<'de> Deserialize<'de> for AuthFileTokens {
                 let mut tokens = AuthFileTokens::default();
                 while let Some(field) = map.next_key::<String>()? {
                     match field.as_str() {
+                        "id_token" => tokens.id_token = map.next_value()?,
                         "access_token" => tokens.access_token = map.next_value()?,
                         "refresh_token" => tokens.refresh_token = map.next_value()?,
                         "account_id" => tokens.account_id = map.next_value()?,
@@ -143,6 +149,14 @@ fn read_file(
     path: &Path,
     unreadable: impl Fn(&str) -> AuthFileError,
 ) -> Result<Option<AuthFileTokens>, AuthFileError> {
+    Ok(read_store(path, unreadable)?
+        .and_then(|auth| auth.tokens.0.map(|crate::json::Object(tokens)| tokens)))
+}
+
+fn read_store(
+    path: &Path,
+    unreadable: impl Fn(&str) -> AuthFileError,
+) -> Result<Option<AuthFile>, AuthFileError> {
     let file = match crate::platform::open_regular(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         result => result.map_err(|error| unreadable(&error.to_string()))?,
@@ -160,17 +174,26 @@ fn read_file(
     }
     let auth: crate::json::Optional<crate::json::Object<AuthFile>> =
         serde_json::from_slice(&data).map_err(|_| unreadable("it is not a Codex auth file"))?;
-    Ok(auth
-        .0
-        .and_then(|crate::json::Object(auth)| auth.tokens.0)
-        .map(|crate::json::Object(tokens)| tokens))
+    Ok(auth.0.map(|crate::json::Object(auth)| auth))
 }
 
 pub(super) fn secret_values(path: &Path) -> Result<Vec<String>, AuthFileError> {
-    let tokens = read_file(path, |reason| AuthFileError::Unreadable(reason.to_owned()))?;
+    let Some(auth) = read_store(path, |reason| AuthFileError::Unreadable(reason.to_owned()))?
+    else {
+        return Ok(Vec::new());
+    };
+    // Every credential the store holds: its tokens, and an API key saved in their place.
+    let tokens = auth.tokens.0.map(|crate::json::Object(tokens)| tokens);
     Ok(tokens
         .into_iter()
-        .flat_map(|tokens| [tokens.access_token.0, tokens.refresh_token.0])
+        .flat_map(|tokens| {
+            [
+                tokens.id_token.0,
+                tokens.access_token.0,
+                tokens.refresh_token.0,
+            ]
+        })
+        .chain([auth.api_key.0])
         .flatten()
         .collect())
 }
