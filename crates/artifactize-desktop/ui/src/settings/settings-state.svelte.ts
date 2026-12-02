@@ -3,18 +3,15 @@ import { SvelteMap } from "svelte/reactivity";
 import {
   call,
   message,
-  type AntigravityPrompt,
-  type AntigravityStatus,
+  type AgentInfo,
+  type AgentPrompt,
+  type AgentStatus,
   type ChatAgentAvailability,
   type ChatAgentCatalogEntry,
   type ChatRegistryEntry,
   type ChatRegistryInstallSpec,
   type ChatTrustRecord,
   type ChatTrustScope,
-  type ClaudeAgentPrompt,
-  type ClaudeAgentStatus,
-  type CodexPrompt,
-  type CodexStatus,
   type Commands,
   type CustomProvider,
   type EndpointApi,
@@ -29,13 +26,24 @@ import {
   type Target,
 } from "../ipc/client";
 
-/** Which item is shown in the Chat Agents tab. */
-export type ChatAgentChoice =
+/** What the Agents tab shows at its right (J-SET-AGENTS): an agent (built-in, from the
+ * Registry or custom), the Registry's entries, a new custom agent, a built-in API provider, a
+ * custom provider by name, or a new custom provider. */
+export type Choice =
   | { kind: "agent"; id: string }
   | { kind: "registry" }
-  | { kind: "new" };
+  | { kind: "newAgent" }
+  | { kind: "provider"; provider: Provider }
+  | { kind: "custom"; name: string }
+  | { kind: "newProvider" };
 
-/** Draft form for a machine-local custom ACP Chat agent; secret values are write-only. */
+export const sameChoice = (a: Choice, b: Choice): boolean =>
+  a.kind === b.kind &&
+  (a.kind !== "agent" || (b.kind === "agent" && a.id === b.id)) &&
+  (a.kind !== "provider" || (b.kind === "provider" && a.provider === b.provider)) &&
+  (a.kind !== "custom" || (b.kind === "custom" && a.name === b.name));
+
+/** Draft form for a machine-local custom ACP agent; secret values are write-only. */
 export type CustomAgentDraft = {
   id: string;
   name: string;
@@ -83,10 +91,6 @@ function customAgentDraftOf(entry: ChatAgentCatalogEntry): CustomAgentDraft {
   };
 }
 
-/** The provider whose setup the Providers tab shows: a built-in one, a custom one by name, or
- * a new custom provider being written. */
-export type Choice = { kind: "builtin"; provider: Provider } | { kind: "custom"; name: string } | { kind: "new" };
-
 /** A custom provider as its form holds it. The key is only ever typed here, never read back. */
 export type Draft = {
   name: string;
@@ -104,7 +108,7 @@ export type Draft = {
 const blank = (): Draft => ({
   name: "",
   kind: "endpoint",
-  provider: "codex",
+  provider: "openai",
   api: "openaiChat",
   url: "",
   key: "",
@@ -123,6 +127,26 @@ function draftOf(custom: CustomProvider): Draft {
 export const principalOf = (status: RemoteStatus | null) =>
   status?.state === "configured" && status.connection.state === "signedIn" ? status.connection.principal : null;
 
+/** An agent's sign-in in progress: the URL its CLI printed once it has, and the code typed to
+ * finish it by hand. */
+export type SigningIn = { agent: string; attempt: number | null; prompt: AgentPrompt | null; code: string };
+
+/** A pinned install waiting for the person's consent to its full spec: a Registry agent, or a
+ * built-in agent's Chat adapter. */
+export type Consent = { kind: "registry"; spec: ChatRegistryInstallSpec } | { kind: "adapter"; agent: string; spec: ChatRegistryInstallSpec };
+
+/** One model of an agent's or API provider's Models, and what it serves there. */
+export type ListedModel = { slug: string; displayName: string; chat: boolean; review: boolean };
+export type ModelsListing =
+  | { kind: "models"; models: ListedModel[] }
+  | { kind: "note"; text: string }
+  | { kind: "failed"; error: string };
+
+/** Whether an agent or API provider is connected, and what it can do now (J-SET-AGENTS). */
+export type Row = { connected: boolean; signingIn: boolean; error: boolean; chat: boolean | null; review: boolean | null };
+
+const LOADING = { kind: "loading" } as const;
+
 /** What the Settings modal holds: the snapshots it read, what is typed and what is under way,
  * and the library commands that change them. */
 export class SettingsState {
@@ -130,62 +154,44 @@ export class SettingsState {
   remoteCalls = $state(0);
   /** Outstanding store reads or mutations, for the section's accessible busy state. */
   remotePending = $state(0);
+  /** The built-in agents as the agent catalog describes them; read once. */
+  agentInfos = $state.raw<AgentInfo[]>([]);
+  /** Chat's agents: the built-in ones, the Registry installs and the custom agents. */
+  chatAgents = $state.raw<ChatAgentCatalogEntry[]>([]);
+  /** Each built-in agent's sign-in, as its CLI last reported it. */
+  readonly agentStatuses = new SvelteMap<string, AgentStatus | typeof LOADING>();
+  /** Each agent's Chat, as an ACP probe last found it. */
+  readonly chatAgentProbes = new SvelteMap<string, ChatAgentAvailability | typeof LOADING>();
+  trustRecords = $state.raw<ChatTrustRecord[]>([]);
   providers = $state.raw<Providers | null>(null);
-  providersError = $state<string | null>(null);
-  choice = $state.raw<Choice>({ kind: "builtin", provider: "codex" });
-  /** The name `models` and an eval's `backend` use for the chosen provider. */
-  backend = $derived(this.choice.kind === "builtin" ? this.choice.provider : this.choice.kind === "custom" ? this.choice.name : null);
-  /** A built-in provider's key while typed; cleared the moment it is submitted. */
+  choice = $state.raw<Choice>({ kind: "agent", id: "claude" });
+  /** What the chosen setup's last action said went wrong. */
+  error = $state<string | null>(null);
+  /** What a terminal-only sign-in asks the person to do. */
+  notice = $state<string | null>(null);
+  signingIn = $state<SigningIn | null>(null);
+  /** What finishes a sign-in by hand is unfolded; every sign-in starts with it folded. */
+  byHand = $state(false);
+  /** A built-in agent is being asked, signed in or out, or its adapter installed. */
+  agentBusy = $state(false);
+  /** An API provider's key while typed; cleared the moment it is submitted. */
   key = $state("");
   draft = $state<Draft>(blank());
   saving = $state(false);
-  codex = $state.raw<CodexStatus | null>(null);
-  codexError = $state<string | null>(null);
-  /** A sign-out whose revocation the provider did not confirm: said as a warning. */
-  codexWarning = $state<string | null>(null);
-  prompt = $state.raw<CodexPrompt | null>(null);
-  /** What finishes a sign-in by hand is unfolded; every sign-in starts with it folded. */
-  byHand = $state(false);
-  redirect = $state("");
-  busy = $state(false);
-  /** Claude Code's sign-in as Claude Code last reported it; asked whenever Claude Agent is
-   * chosen. */
-  claude = $state.raw<ClaudeAgentStatus | null>(null);
-  claudeError = $state<string | null>(null);
-  claudePrompt = $state.raw<ClaudeAgentPrompt | null>(null);
-  /** The code Claude Code's sign-in page gives, while typed. */
-  claudeCode = $state("");
-  /** Claude Code is being asked, signed in or signed out. */
-  claudeBusy = $state(false);
-  /** Antigravity's own sign-in, read when its setup is chosen under Chat Agents. */
-  antigravity = $state.raw<AntigravityStatus | null>(null);
-  antigravityError = $state<string | null>(null);
-  antigravityAttempt = $state<number | null>(null);
-  antigravityPrompt = $state.raw<AntigravityPrompt | null>(null);
-  antigravityByHand = $state(false);
-  antigravityCode = $state("");
-  antigravityBusy = $state(false);
-  /** Chat Agents tab: 3-tier ACP catalog, probe results, Registry, custom draft, and Workspace Trust. */
-  chatAgents = $state.raw<ChatAgentCatalogEntry[]>([]);
-  chatAgentsError = $state<string | null>(null);
-  chatAgentChoice = $state.raw<ChatAgentChoice>({ kind: "agent", id: "antigravity" });
-  readonly chatAgentProbes = new SvelteMap<string, ChatAgentAvailability | { kind: "loading" }>();
-  trustRecords = $state.raw<ChatTrustRecord[]>([]);
   registryEntries = $state.raw<ChatRegistryEntry[] | null>(null);
   registryLoading = $state(false);
-  registryError = $state<string | null>(null);
-  registryConfirm = $state.raw<ChatRegistryInstallSpec | null>(null);
-  registryInstalling = $state(false);
+  consent = $state.raw<Consent | null>(null);
+  installing = $state(false);
+  consentError = $state<string | null>(null);
   customAgentDraft = $state<CustomAgentDraft>(blankCustomAgent());
-  customAgentSaving = $state(false);
   #modelReads = 0;
-  models = $state.raw<ModelsResult | null>(null);
+  /** Cancel sign-in was pressed before the CLI's sign-in had an ID to cancel. */
+  #cancelling = false;
+  models = $state.raw<ModelsListing | null>(null);
   listing = $state(false);
   remote = $state.raw<RemoteStatus | null>(null);
   remoteError = $state<string | null>(null);
   remoteNotice = $state.raw<{ text: string; dryRun: boolean } | null>(null);
-  /** When the remote status was last read, in milliseconds since 1970: what was pushed today
-   * counts from the local midnight before it. */
   url = $state("");
   share = $state<Share>("summary");
   token = $state("");
@@ -203,103 +209,266 @@ export class SettingsState {
     this.#commands = commands;
   }
 
-
   /** Read everything again: another process may have signed in, saved a key or changed a
    * custom provider. */
   async load() {
-    await Promise.all([
-      this.loadProviders(),
-      this.loadChatAgents(),
-      this.loadCodex(),
-      this.loadRemote(),
-      this.loadGrace(),
-    ]);
+    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace()]);
   }
 
-  async loadChatAgents() {
+  /** The chosen built-in agent, from the agent catalog. */
+  get info(): AgentInfo | null {
+    const choice = this.choice;
+    return choice.kind === "agent" ? (this.agentInfos.find((agent) => agent.id === choice.id) ?? null) : null;
+  }
+
+  /** The chosen agent as Chat lists it. */
+  get chatAgent(): ChatAgentCatalogEntry | null {
+    const choice = this.choice;
+    return choice.kind === "agent" ? (this.chatAgents.find((agent) => agent.id === choice.id) ?? null) : null;
+  }
+
+  /** The Registry installs and the custom agents, after the built-in ones. */
+  get otherAgents(): ChatAgentCatalogEntry[] {
+    return this.chatAgents.filter((agent) => agent.tier !== "preset");
+  }
+
+  async loadAgents() {
     try {
+      if (this.agentInfos.length === 0) this.agentInfos = await this.#commands.agentsCatalog();
       const [agents, trust] = await Promise.all([
         call(this.#commands.chatAgentsList()),
         call(this.#commands.chatTrustList()),
       ]);
       this.chatAgents = agents;
       this.trustRecords = trust;
-      this.chatAgentsError = null;
-      if (this.chatAgentChoice.kind === "agent") {
-        const selected = this.chatAgentChoice.id;
-        if (!agents.some((a) => a.id === selected) && agents.length > 0) {
-          this.chatAgentChoice = { kind: "agent", id: agents[0].id };
-        }
-      }
     } catch (failure) {
-      this.chatAgentsError = message(failure);
+      this.error = message(failure);
     }
+    await Promise.all([
+      ...this.agentInfos.map((agent) => this.readStatus(agent.id)),
+      ...this.otherAgents.map((agent) => this.probe(agent.id, false)),
+    ]);
   }
 
-  chooseChatAgent(choice: ChatAgentChoice) {
-    this.chatAgentChoice = choice;
-    this.chatAgentsError = null;
-    if (choice.kind === "new") {
-      this.customAgentDraft = blankCustomAgent();
-    } else if (choice.kind === "registry") {
-      if (this.registryEntries === null && !this.registryLoading) void this.loadRegistry();
-    } else if (choice.kind === "agent") {
-      if (choice.id === "antigravity") void this.loadAntigravity();
-      if (!this.chatAgentProbes.has(choice.id)) void this.probeChatAgent(choice.id, false);
-    }
-  }
-
-  editCustomAgent(entry: ChatAgentCatalogEntry) {
-    this.customAgentDraft = customAgentDraftOf(entry);
-    this.chatAgentChoice = { kind: "new" };
-    this.chatAgentsError = null;
-  }
-
-  async probeChatAgent(id: string, refresh = false) {
-    this.chatAgentProbes.set(id, { kind: "loading" });
+  /** Ask an agent's CLI again whether it is signed in. */
+  async readStatus(id: string) {
+    if (this.signingIn?.agent === id) return;
+    this.agentStatuses.set(id, LOADING);
     try {
-      const result = await call(this.#commands.chatAgentProbe(id, refresh));
-      this.chatAgentProbes.set(id, result);
+      this.agentStatuses.set(id, await call(this.#commands.agentStatus(id)));
+    } catch (failure) {
+      this.agentStatuses.set(id, { path: null, version: null, requiredVersion: null, state: "failed", error: message(failure) });
+    }
+  }
+
+  async probe(id: string, refresh: boolean) {
+    this.chatAgentProbes.set(id, LOADING);
+    try {
+      this.chatAgentProbes.set(id, await call(this.#commands.chatAgentProbe(id, refresh)));
     } catch (failure) {
       this.chatAgentProbes.set(id, { kind: "failed", executable: null, version: null, error: message(failure) });
     }
   }
 
+  /** Whether `id`, an agent, is connected and what it can do now. */
+  agentRow(id: string): Row {
+    const info = this.agentInfos.find((agent) => agent.id === id);
+    const probe = this.chatAgentProbes.get(id);
+    const ready = probe?.kind === "ready";
+    if (!info) return { connected: ready, signingIn: false, error: probe?.kind === "failed", chat: ready, review: null };
+    const status = this.agentStatuses.get(id);
+    const signedIn = status !== undefined && "state" in status && status.state === "signedIn";
+    const adapter = this.chatAgents.find((agent) => agent.id === id)?.adapter ?? null;
+    const chat = signedIn && (info.chat.kind === "native" || adapter?.installedVersion != null || ready);
+    // The CLI's own error, as the setup's header shows it.
+    const failed = status !== undefined && "state" in status && !["signedIn", "signedOut", "missing", "tooOld"].includes(status.state);
+    return {
+      connected: signedIn,
+      signingIn: this.signingIn?.agent === id,
+      error: failed,
+      chat,
+      review: info.review.kind === "harness" ? signedIn : null,
+    };
+  }
+
+  /** Whether an API provider has its key or endpoint, and so runs Chat and Review. */
+  providerRow(choice: Extract<Choice, { kind: "provider" | "custom" }>): Row {
+    const keyed = (provider: Provider) =>
+      this.providers?.keys.some((key) => key.provider === provider && key.source !== "absent") ?? false;
+    let connected: boolean;
+    if (choice.kind === "provider") {
+      connected = keyed(choice.provider);
+    } else {
+      const custom = this.providers?.custom.find((one) => one.name === choice.name);
+      connected = custom ? custom.target.kind === "endpoint" || keyed(custom.target.provider) : false;
+    }
+    return { connected, signingIn: false, error: false, chat: connected, review: connected };
+  }
+
+  /** Show `choice`'s setup. */
+  choose(choice: Choice) {
+    this.choice = choice;
+    this.key = "";
+    this.error = null;
+    this.notice = null;
+    this.#clearModels();
+    const custom = choice.kind === "custom" ? this.providers?.custom.find((one) => one.name === choice.name) : undefined;
+    this.draft = custom ? draftOf(custom) : blank();
+    if (choice.kind === "newAgent") this.customAgentDraft = blankCustomAgent();
+    if (choice.kind === "registry" && this.registryEntries === null && !this.registryLoading) void this.loadRegistry();
+    if (choice.kind === "agent" && !this.chatAgentProbes.has(choice.id)) void this.probe(choice.id, false);
+  }
+
+  /** Check again: the CLI's sign-in and the agent's Chat. */
+  async checkAgain(id: string) {
+    this.error = null;
+    this.notice = null;
+    await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id) : null, this.probe(id, true)]);
+  }
+
+  /** Run the agent CLI's own sign-in; its status shows again when it ends. */
+  async signIn(info: AgentInfo) {
+    if (info.signIn.kind === "terminal") {
+      this.notice = `${info.name} signs in in its own terminal: run ${info.signIn.command} there, then Check again.`;
+      return;
+    }
+    if (this.signingIn) return;
+    this.error = null;
+    this.notice = null;
+    this.byHand = false;
+    const signing: SigningIn = { agent: info.id, attempt: null, prompt: null, code: "" };
+    this.signingIn = signing;
+    this.#cancelling = false;
+    try {
+      signing.attempt = await call(this.#commands.agentLoginStart(info.id));
+      this.signingIn = { ...signing };
+      if (this.#cancelling) void this.#commands.agentLoginCancel(signing.attempt);
+      const started = await call(this.#commands.agentLoginPrompt(info.id, signing.attempt));
+      if ("signIn" in started) {
+        this.signingIn = { ...signing, prompt: started };
+        // A browser that cannot open must not stop Finish by hand or hold up the wait.
+        void call(this.#commands.chatOpenLink(started.url)).catch((failure: unknown) => {
+          if (this.signingIn?.prompt === started) this.error = message(failure);
+        });
+        this.agentStatuses.set(info.id, await call(this.#commands.agentLoginWait(info.id, started.signIn)));
+      } else {
+        this.agentStatuses.set(info.id, started);
+      }
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.signingIn = null;
+    }
+    // Signed in or not, the CLI's Chat may answer differently now.
+    void this.probe(info.id, true);
+    if (this.error !== null) await this.readStatus(info.id);
+  }
+
+  async paste() {
+    const signing = this.signingIn;
+    const code = signing?.code.trim();
+    if (!signing?.prompt || !code) return;
+    this.signingIn = { ...signing, code: "" };
+    try {
+      await call(this.#commands.agentLoginPaste(signing.prompt.signIn, code));
+    } catch (failure) {
+      this.error = message(failure);
+    }
+  }
+
+  cancelSignIn() {
+    const attempt = this.signingIn?.attempt;
+    if (attempt != null) void this.#commands.agentLoginCancel(attempt);
+    else this.#cancelling = true;
+  }
+
+  async signOut(info: AgentInfo) {
+    if (info.signIn.kind === "terminal") {
+      this.notice = `${info.name} signs out in its own terminal; then Check again.`;
+      return;
+    }
+    this.error = null;
+    this.agentBusy = true;
+    try {
+      this.agentStatuses.set(info.id, await call(this.#commands.agentLogout(info.id)));
+      void this.probe(info.id, true);
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.agentBusy = false;
+    }
+  }
+
+  async openLink(url: string) {
+    try {
+      await call(this.#commands.chatOpenLink(url));
+    } catch (failure) {
+      this.error = message(failure);
+    }
+  }
+
+  /** Ask the Registry for the adapter's pinned spec, for the person to consent to. */
+  async askAdapter(agent: string) {
+    this.error = null;
+    this.agentBusy = true;
+    try {
+      this.consent = { kind: "adapter", agent, spec: await call(this.#commands.agentAdapterSpec(agent)) };
+      this.consentError = null;
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.agentBusy = false;
+    }
+  }
+
   async revokeTrust(agentId: string, scope: ChatTrustScope) {
-    this.chatAgentsError = null;
+    this.error = null;
     try {
       await call(this.#commands.chatTrustRevoke(agentId, scope));
       this.trustRecords = await call(this.#commands.chatTrustList());
     } catch (failure) {
-      this.chatAgentsError = message(failure);
+      this.error = message(failure);
     }
   }
 
   async loadRegistry() {
     this.registryLoading = true;
-    this.registryError = null;
+    this.error = null;
     try {
       this.registryEntries = await call(this.#commands.chatAgentRegistryList());
     } catch (failure) {
-      this.registryError = message(failure);
+      this.error = message(failure);
     } finally {
       this.registryLoading = false;
     }
   }
 
-  async installRegistry(spec: ChatRegistryInstallSpec) {
-    this.registryInstalling = true;
-    this.registryError = null;
+  /** Install what the person consented to; the agent's setup shows it once installed. */
+  async install(consent: Consent) {
+    this.installing = true;
+    this.consentError = null;
     try {
-      const installed = await call(this.#commands.chatAgentRegistryInstall(spec));
-      this.registryConfirm = null;
-      await this.loadChatAgents();
-      this.chooseChatAgent({ kind: "agent", id: installed.id });
+      let shown: string;
+      if (consent.kind === "registry") {
+        shown = (await call(this.#commands.chatAgentRegistryInstall(consent.spec))).id;
+      } else {
+        await call(this.#commands.agentAdapterInstall(consent.agent, consent.spec));
+        shown = consent.agent;
+      }
+      this.consent = null;
+      this.chatAgents = await call(this.#commands.chatAgentsList());
+      this.choose({ kind: "agent", id: shown });
+      void this.probe(shown, true);
     } catch (failure) {
-      this.registryError = message(failure);
+      this.consentError = message(failure);
     } finally {
-      this.registryInstalling = false;
+      this.installing = false;
     }
+  }
+
+  editCustomAgent(entry: ChatAgentCatalogEntry) {
+    this.choose({ kind: "newAgent" });
+    this.customAgentDraft = customAgentDraftOf(entry);
   }
 
   async saveCustomAgent() {
@@ -314,7 +483,7 @@ export class SettingsState {
       if (!line) continue;
       const eq = line.indexOf("=");
       if (eq <= 0) {
-        this.chatAgentsError = `Environment line "${line}" must use KEY=VALUE syntax.`;
+        this.error = `Environment line "${line}" must use KEY=VALUE syntax.`;
         return;
       }
       env[line.slice(0, eq).trim()] = line.slice(eq + 1);
@@ -325,11 +494,9 @@ export class SettingsState {
     // Secret value leaves frontend state before the IPC call starts.
     this.customAgentDraft.secretKey = "";
     this.customAgentDraft.secretValue = "";
-    if (secretKey) {
-      setSecrets[secretKey] = secretValue;
-    }
-    this.customAgentSaving = true;
-    this.chatAgentsError = null;
+    if (secretKey) setSecrets[secretKey] = secretValue;
+    this.saving = true;
+    this.error = null;
     try {
       const saved = await call(
         this.#commands.chatAgentCustomSave({
@@ -343,27 +510,27 @@ export class SettingsState {
           mcpStdio: draft.mcpStdio,
         }),
       );
-      await this.loadChatAgents();
-      this.chooseChatAgent({ kind: "agent", id: saved.id });
+      this.chatAgents = await call(this.#commands.chatAgentsList());
+      this.choose({ kind: "agent", id: saved.id });
     } catch (failure) {
-      this.chatAgentsError = message(failure);
+      this.error = message(failure);
     } finally {
-      this.customAgentSaving = false;
+      this.saving = false;
     }
   }
 
-  async removeCustomAgent(id: string) {
-    this.customAgentSaving = true;
-    this.chatAgentsError = null;
+  async removeAgent(id: string) {
+    this.saving = true;
+    this.error = null;
     try {
       await call(this.#commands.chatAgentCustomRemove(id));
       this.chatAgentProbes.delete(id);
-      await this.loadChatAgents();
-      this.chooseChatAgent({ kind: "agent", id: this.chatAgents[0]?.id ?? "antigravity" });
+      this.chatAgents = await call(this.#commands.chatAgentsList());
+      this.choose({ kind: "agent", id: this.agentInfos[0]?.id ?? "claude" });
     } catch (failure) {
-      this.chatAgentsError = message(failure);
+      this.error = message(failure);
     } finally {
-      this.customAgentSaving = false;
+      this.saving = false;
     }
   }
 
@@ -399,21 +566,9 @@ export class SettingsState {
   async loadProviders() {
     try {
       this.providers = await call(this.#commands.providersList());
-      this.providersError = null;
     } catch (failure) {
-      this.providersError = message(failure);
+      this.error = message(failure);
     }
-  }
-
-  /** Show `choice`'s setup; a custom provider's form starts from what is saved. */
-  choose(choice: Choice) {
-    this.choice = choice;
-    this.key = "";
-    this.#clearModels();
-    this.providersError = null;
-    const custom = choice.kind === "custom" ? this.providers?.custom.find((one) => one.name === choice.name) : undefined;
-    this.draft = custom ? draftOf(custom) : blank();
-    if (choice.kind === "builtin" && choice.provider === "claude-agent" && !this.claudeBusy) void this.loadClaude();
   }
 
   async saveKey(provider: Provider) {
@@ -421,11 +576,11 @@ export class SettingsState {
     const typed = this.key;
     this.key = "";
     this.saving = true;
-    this.providersError = null;
+    this.error = null;
     try {
       await call(this.#commands.providerKeySave(provider, typed));
     } catch (failure) {
-      this.providersError = message(failure);
+      this.error = message(failure);
     } finally {
       this.saving = false;
       await this.loadProviders();
@@ -434,11 +589,11 @@ export class SettingsState {
 
   async removeKey(provider: Provider) {
     this.saving = true;
-    this.providersError = null;
+    this.error = null;
     try {
       await call(this.#commands.providerKeyRemove(provider));
     } catch (failure) {
-      this.providersError = message(failure);
+      this.error = message(failure);
     } finally {
       this.saving = false;
       await this.loadProviders();
@@ -463,13 +618,13 @@ export class SettingsState {
     // The key leaves this state before the library is even asked.
     this.draft.key = "";
     this.saving = true;
-    this.providersError = null;
+    this.error = null;
     try {
       await call(this.#commands.providerCustomSave(name, target, key));
       await this.loadProviders();
       this.choose({ kind: "custom", name });
     } catch (failure) {
-      this.providersError = message(failure);
+      this.error = message(failure);
     } finally {
       this.saving = false;
     }
@@ -477,13 +632,13 @@ export class SettingsState {
 
   async removeCustom(name: string) {
     this.saving = true;
-    this.providersError = null;
+    this.error = null;
     try {
       await call(this.#commands.providerCustomRemove(name));
       await this.loadProviders();
-      this.choose({ kind: "builtin", provider: "codex" });
+      this.choose({ kind: "provider", provider: "openai" });
     } catch (failure) {
-      this.providersError = message(failure);
+      this.error = message(failure);
     } finally {
       this.saving = false;
     }
@@ -495,15 +650,16 @@ export class SettingsState {
     this.listing = false;
   }
 
+  /** List models: an agent's Chat models from its ACP probe and, for one that reviews, its
+   * Review models from the library; an API provider's serve both (J-SET-MODELS). */
   async listModels() {
-    const backend = this.backend;
-    if (!backend) return;
+    const choice = this.choice;
     this.#clearModels();
     const read = this.#modelReads;
     this.listing = true;
     try {
-      const models = await call(this.#commands.modelsList(backend));
-      if (read === this.#modelReads) this.models = models;
+      const listing = await this.#readModels(choice);
+      if (read === this.#modelReads) this.models = listing;
     } catch (failure) {
       if (read === this.#modelReads) this.models = { kind: "failed", error: message(failure) };
     } finally {
@@ -511,232 +667,35 @@ export class SettingsState {
     }
   }
 
-  async loadCodex() {
-    try {
-      this.codex = await call(this.#commands.codexStatus());
-      this.codexError = null;
-    } catch (failure) {
-      this.codexError = message(failure);
+  async #readModels(choice: Choice): Promise<ModelsListing> {
+    if (choice.kind === "provider" || choice.kind === "custom") {
+      const name = choice.kind === "provider" ? choice.provider : choice.name;
+      return fromEngine(await call(this.#commands.modelsList(name)), true);
     }
-  }
-
-  codexAttempt = $state<number | null>(null);
-  claudeAttempt = $state<number | null>(null);
-
-  async signIn() {
-    this.codexError = null;
-    this.codexWarning = null;
-    this.byHand = false;
-    this.busy = true;
-    try {
-      this.codexAttempt = await call(this.#commands.codexLoginStart(true));
-      this.prompt = await call(this.#commands.codexLoginPrompt(this.codexAttempt));
-      this.codex = await call(this.#commands.codexLoginWait(this.prompt.signIn));
-    } catch (failure) {
-      await this.loadCodex();
-      const error = message(failure);
-      if (error !== "Codex sign-in was cancelled." || this.codex?.state === "absent") this.codexError = error;
-    } finally {
-      this.prompt = null;
-      this.codexAttempt = null;
-      this.redirect = "";
-      this.busy = false;
+    if (choice.kind !== "agent") return { kind: "note", text: "No models listed." };
+    const info = this.info;
+    const status = this.agentStatuses.get(choice.id);
+    if (info && status && "state" in status && status.state !== "signedIn") {
+      return { kind: "note", text: `${info.name} is not signed in.` };
     }
-  }
-
-  async paste() {
-    const text = this.redirect.trim();
-    if (!text || !this.prompt) return;
-    try {
-      await call(this.#commands.codexLoginPaste(this.prompt.signIn, text));
-    } catch (failure) {
-      this.codexError = message(failure);
+    const [probe, review] = await Promise.all([
+      call(this.#commands.chatAgentProbe(choice.id, true)),
+      info?.review.kind === "harness" ? call(this.#commands.modelsList(choice.id)) : Promise.resolve(null),
+    ]);
+    this.chatAgentProbes.set(choice.id, probe);
+    // Chat's models first, as the agent offers them; Review's after, each listed once.
+    const models: ListedModel[] =
+      probe.kind === "ready" ? probe.models.map((model) => ({ slug: model.slug, displayName: model.displayName, chat: true, review: false })) : [];
+    for (const model of review?.kind === "models" ? review.models : []) {
+      const known = models.find((each) => each.slug === model.slug);
+      if (known) known.review = true;
+      else models.push({ slug: model.slug, displayName: model.displayName, chat: false, review: true });
     }
-  }
-
-  cancelSignIn() {
-    if (this.codexAttempt !== null) void this.#commands.codexLoginCancel(this.codexAttempt);
-  }
-
-  async signOut() {
-    this.codexError = null;
-    this.codexWarning = null;
-    this.busy = true;
-    try {
-      const out = await call(this.#commands.codexLogout());
-      this.codex = out.status;
-      if (!out.revoked) this.codexWarning = "Local tokens removed; their revocation was not confirmed.";
-    } catch (failure) {
-      this.codexError = message(failure);
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  /** Ask Claude Code again whether it is signed in. */
-  async loadClaude() {
-    this.claudeBusy = true;
-    this.claudeError = null;
-    try {
-      this.claude = await call(this.#commands.claudeAgentStatus());
-    } catch (failure) {
-      this.claudeError = message(failure);
-    } finally {
-      this.claudeBusy = false;
-    }
-  }
-
-  /** Run Claude Code's own sign-in; its status shows again when it ends. */
-  async claudeSignIn() {
-    this.claudeError = null;
-    this.byHand = false;
-    this.claudeBusy = true;
-    try {
-      this.claudeAttempt = await call(this.#commands.claudeAgentLoginStart());
-      const started = await call(this.#commands.claudeAgentLoginPrompt(this.claudeAttempt));
-      if ("signIn" in started) {
-        this.claudePrompt = started;
-        this.claude = await call(this.#commands.claudeAgentLoginWait(started.signIn));
-      } else {
-        this.claude = started;
-      }
-    } catch (failure) {
-      this.claudeError = message(failure);
-    } finally {
-      this.claudePrompt = null;
-      this.claudeAttempt = null;
-      this.claudeCode = "";
-      this.claudeBusy = false;
-    }
-    if (this.claudeError !== null) await this.#refreshClaude();
-  }
-
-  /** The status after a failed or cancelled sign-in, keeping the error shown. */
-  async #refreshClaude() {
-    try {
-      this.claude = await call(this.#commands.claudeAgentStatus());
-    } catch {
-      // The sign-in's own error stays shown.
-    }
-  }
-
-  async claudePaste() {
-    const code = this.claudeCode.trim();
-    if (!code || !this.claudePrompt) return;
-    try {
-      await call(this.#commands.claudeAgentLoginPaste(this.claudePrompt.signIn, code));
-    } catch (failure) {
-      this.claudeError = message(failure);
-    }
-  }
-
-  cancelClaudeSignIn() {
-    if (this.claudeAttempt !== null) void this.#commands.claudeAgentLoginCancel(this.claudeAttempt);
-  }
-
-  async claudeSignOut() {
-    this.claudeError = null;
-    this.claudeBusy = true;
-    try {
-      this.claude = await call(this.#commands.claudeAgentLogout());
-    } catch (failure) {
-      this.claudeError = message(failure);
-    } finally {
-      this.claudeBusy = false;
-    }
-  }
-
-  #showAntigravity(status: AntigravityStatus) {
-    if (this.antigravity && this.antigravity.state !== status.state) {
-      this.chatAgentProbes.delete("antigravity");
-    }
-    this.antigravity = status;
-  }
-
-  /** Ask the Antigravity CLI again; keep its result separate from a sign-in or sign-out error. */
-  async #readAntigravity() {
-    this.#showAntigravity(await call(this.#commands.antigravityStatus()));
-  }
-
-  async loadAntigravity() {
-    if (this.antigravityBusy) return;
-    this.antigravityBusy = true;
-    this.antigravityError = null;
-    try {
-      await this.#readAntigravity();
-    } catch (failure) {
-      this.antigravityError = message(failure);
-    } finally {
-      this.antigravityBusy = false;
-    }
-  }
-
-  async antigravitySignIn() {
-    if (this.antigravityBusy) return;
-    this.antigravityBusy = true;
-    this.antigravityError = null;
-    this.antigravityByHand = false;
-    try {
-      this.antigravityAttempt = await call(this.#commands.antigravityLoginStart());
-      const started = await call(this.#commands.antigravityLoginPrompt(this.antigravityAttempt));
-      if ("signIn" in started) {
-        this.antigravityPrompt = started;
-        // A browser that cannot open must not stop Finish by hand or hold up the wait.
-        void call(this.#commands.chatOpenLink(started.url)).catch((failure: unknown) => {
-          if (this.antigravityPrompt === started) this.antigravityError = message(failure);
-        });
-        this.#showAntigravity(await call(this.#commands.antigravityLoginWait(started.signIn)));
-      } else {
-        this.#showAntigravity(started);
-      }
-      this.antigravityError = null;
-    } catch (failure) {
-      this.antigravityError = message(failure);
-      this.antigravityPrompt = null;
-      this.antigravityAttempt = null;
-      // Even if sign-in failed or was cancelled, the CLI may now report another status.
-      await this.#readAntigravity().catch(() => {});
-    } finally {
-      this.antigravityPrompt = null;
-      this.antigravityAttempt = null;
-      this.antigravityCode = "";
-      this.antigravityBusy = false;
-    }
-  }
-
-  async antigravityPaste() {
-    const code = this.antigravityCode.trim();
-    const prompt = this.antigravityPrompt;
-    if (!code || !prompt) return;
-    this.antigravityCode = "";
-    this.antigravityError = null;
-    try {
-      await call(this.#commands.antigravityLoginPaste(prompt.signIn, code));
-    } catch (failure) {
-      if (this.antigravityPrompt === prompt) this.antigravityError = message(failure);
-    }
-  }
-
-  async cancelAntigravitySignIn() {
-    const attempt = this.antigravityAttempt;
-    if (attempt === null) return;
-    try {
-      await this.#commands.antigravityLoginCancel(attempt);
-    } catch (failure) {
-      if (this.antigravityAttempt === attempt) this.antigravityError = message(failure);
-    }
-  }
-
-  async antigravitySignOut() {
-    this.antigravityError = null;
-    this.antigravityBusy = true;
-    try {
-      this.#showAntigravity(await call(this.#commands.antigravityLogout()));
-    } catch (failure) {
-      this.antigravityError = message(failure);
-    } finally {
-      this.antigravityBusy = false;
-    }
+    if (models.length > 0) return { kind: "models", models };
+    if (review && review.kind !== "models") return fromEngine(review, false);
+    if (probe.kind === "failed") return { kind: "failed", error: probe.error };
+    if (probe.kind === "missing" || probe.kind === "notSetUp" || probe.kind === "tooOld") return { kind: "note", text: probe.reason };
+    return { kind: "models", models: [] };
   }
 
   /** Each remote call is numbered; only the newest one may show what it found, so a slow
@@ -792,6 +751,24 @@ export class SettingsState {
     } finally {
       this.working = false;
     }
+  }
+}
+
+/** The library's model listing, each model serving Chat and, for an API provider, Review. */
+function fromEngine(result: ModelsResult, both: boolean): ModelsListing {
+  switch (result.kind) {
+    case "models":
+      return {
+        kind: "models",
+        models: result.models.map((model) => ({ slug: model.slug, displayName: model.displayName, chat: both, review: true })),
+      };
+    case "failed":
+      return { kind: "failed", error: result.error };
+    case "cliTooOld":
+      return { kind: "failed", error: result.error };
+    case "notSetUp":
+    case "cliMissing":
+      return { kind: "note", text: result.reason };
   }
 }
 

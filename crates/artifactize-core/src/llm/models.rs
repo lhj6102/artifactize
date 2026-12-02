@@ -96,13 +96,12 @@ pub async fn availability(
         }
         Route::Http(route) => {
             if route.api() == artifactize_provider::llm::Api::Codex {
-                match codex::status(state, repo) {
+                match codex::status() {
                     Ok(codex::Status::Absent) => {
                         return NotSetUp {
-                            reason: "Sign in to Codex.".into(),
+                            reason: "Sign in with `codex login`.".into(),
                         };
                     }
-                    Ok(codex::Status::Refused { reason }) => return Failed { error: reason },
                     Err(error) => return Failed { error },
                     Ok(_) => {}
                 }
@@ -147,9 +146,7 @@ fn model_credentials(
     state: Option<&Path>,
     repo: Option<&Path>,
 ) -> Result<artifactize_provider::auth::Location, String> {
-    if route.api() == artifactize_provider::llm::Api::Codex
-        && crate::auth::codex::auth_file().is_none()
-    {
+    if route.api() == artifactize_provider::llm::Api::Codex {
         super::codex_location(state, repo)
     } else {
         crate::auth::credential_location(state, repo, crate::auth::storage::Tokens::Codex)

@@ -110,7 +110,7 @@ impl Codex {
     /// Callers must never print or log the token it carries.
     pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
         let location = self.location.as_ref().map_err(String::as_str);
-        let before = crate::secret::Inventory::read(None, location.ok());
+        let before = crate::secret::Inventory::read(None);
         self.known
             .lock()
             .expect("known credentials lock")
@@ -403,9 +403,7 @@ fn describe_text(
         status,
         Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
     ) {
-        message.push_str(
-            " Sign in again with `artifactize login codex`, or with Codex when ARTIFACTIZE_CODEX_AUTH_FILE is set.",
-        );
+        message.push_str(" Sign in again with `codex login`.");
     }
     super::clean_text(&message)
 }

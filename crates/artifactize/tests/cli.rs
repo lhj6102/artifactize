@@ -301,11 +301,8 @@ async fn exit_codes_cover_outcomes_waits_and_usage_errors() {
         vec!["run", "show", run, "--wait", "--timeout-ms", "0"],
         vec!["run", "show", "missing"],
         vec!["monitor", "--all"], // The fixture already passes --repo.
-        // Removed in 0.5.0 with the chatgpt and claude backends.
-        vec!["login", "chatgpt"],
-        vec!["logout", "chatgpt"],
+        // Removed in 0.5.0 with the chatgpt backend.
         vec!["models", "chatgpt"],
-        vec!["models", "claude"],
     ] {
         let error = fixture.json(&args, 2)["error"].as_str().unwrap().to_owned();
         assert!(

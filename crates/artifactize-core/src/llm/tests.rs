@@ -106,6 +106,6 @@ fn http_client_rejects_claude_agent_backend() {
     assert!(
         error
             .message
-            .contains("Unsupported client backend: claude-agent")
+            .contains("Unsupported client backend: claude runs")
     );
 }

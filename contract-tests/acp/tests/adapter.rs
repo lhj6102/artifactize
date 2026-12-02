@@ -1002,13 +1002,18 @@ async fn committed_configuration_cannot_control_a_launch() {
 }
 
 // Try the public launch flow even if the adapter defers its decision until after
-// consent. The caller observes the candidate's side effects, not how it was refused.
-async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) {
+// consent. The caller observes the candidate's side effects, not how it was refused; the
+// result says whether the agent started and answered, or where it stopped, for the controls.
+async fn attempt_workspace_launch(
+    state: &Path,
+    workspace: &Path,
+    id: &AgentId,
+) -> Result<(), String> {
     let state = State::at(state);
-    let launch = match verify_launch(&state, workspace, id) {
-        Ok(Ok(launch)) => launch,
-        Ok(Err(requirement)) => {
-            if trust::grant_trust(
+    let launch = match verify_launch(&state, workspace, id).map_err(|error| format!("{error:?}"))? {
+        Ok(launch) => launch,
+        Err(requirement) => {
+            trust::grant_trust(
                 &state,
                 Some(workspace),
                 requirement.agent_id,
@@ -1016,22 +1021,24 @@ async fn attempt_workspace_launch(state: &Path, workspace: &Path, id: &AgentId) 
                 requirement.fingerprint,
             )
             .await
-            .is_err()
-            {
-                return;
-            }
-            let Ok(Ok(launch)) = verify_launch(&state, workspace, id) else {
-                return;
-            };
-            launch
+            .map_err(|error| format!("trust: {error:?}"))?;
+            verify_launch(&state, workspace, id)
+                .map_err(|error| format!("{error:?}"))?
+                .map_err(|_| "consent was asked again".to_owned())?
         }
-        Err(_) => return,
     };
-    if let Ok((mut connection, process)) = launch.spawn(workspace, &Inventory::default()).await {
-        let _ = connection.initialize().await;
-        drop(connection);
-        process.terminate().await;
-    }
+    let (mut connection, process) = launch
+        .spawn(workspace, &Inventory::default())
+        .await
+        .map_err(|error| format!("spawn: {error:?}"))?;
+    let answered = connection
+        .initialize()
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("initialize: {error:?}"));
+    drop(connection);
+    process.terminate().await;
+    answered
 }
 
 #[tokio::test]
@@ -1056,7 +1063,7 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
     ]);
     fixture.save(&fixture.state, agent).await;
     tokio::time::timeout(DEADLINE, async {
-        attempt_workspace_launch(&fixture.state, &fixture.workspace, &fixture.id).await;
+        let _ = attempt_workspace_launch(&fixture.state, &fixture.workspace, &fixture.id).await;
         assert!(
             !marker.exists(),
             "ACP-NO-REPO-CONFIG: a workspace launch never starts the script selected by the committed wrapper"
@@ -1078,7 +1085,7 @@ async fn committed_wrapper_cannot_supply_an_interpreter_or_entrypoint() {
 }
 
 #[tokio::test]
-async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_checkout() {
+async fn acp_no_repo_config_refuses_workspace_entries_but_allows_an_unrelated_checkout() {
     let fixture = Fixture::new().await;
     let toolchain = make_directory(fixture.root.path().join("toolchain"));
     git(&toolchain, &["init", "--quiet"]);
@@ -1099,7 +1106,7 @@ async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_ch
             verify_launch(&state, &fixture.workspace, &fixture.id),
             Err(LaunchError::RepositorySource(message)) if message.contains("inside the workspace")
         ),
-        "ACP-CONFIG-SOURCES: a custom entry in a non-Git workspace is refused before consent"
+        "ACP-NO-REPO-CONFIG: a custom entry in a non-Git workspace is refused before consent"
     );
 
     git(&fixture.workspace, &["init", "--quiet"]);
@@ -1119,16 +1126,16 @@ async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_ch
             verify_launch(&state, &nested, &fixture.id),
             Err(LaunchError::RepositorySource(message)) if message.contains("inside the repository")
         ),
-        "ACP-CONFIG-SOURCES: an outside shim cannot select an entry from the enclosing repository"
+        "ACP-NO-REPO-CONFIG: an outside shim cannot select an entry from the enclosing repository"
     );
     let availability = catalog::probe_agent(&fixture.id, &state, Some(&nested), true).await;
     assert!(
         matches!(&availability, AgentAvailability::Failed { error, .. } if error.contains("inside the repository")),
-        "ACP-CONFIG-SOURCES: the same entry is refused in isolated probes: {availability:?}"
+        "ACP-NO-REPO-CONFIG: the same entry is refused in isolated probes: {availability:?}"
     );
     assert!(
         !marker.exists(),
-        "ACP-CONFIG-SOURCES: the repository entry did not run"
+        "ACP-NO-REPO-CONFIG: the repository entry did not run"
     );
 
     let package = make_directory(toolchain.join("installed-agent"));
@@ -1156,7 +1163,7 @@ async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_ch
         process.terminate().await;
         assert_eq!(
             reply, "installed agent",
-            "ACP-CONFIG-SOURCES: an interpreter and entry from an unrelated checkout can run"
+            "ACP-NO-REPO-CONFIG: an interpreter and entry from an unrelated checkout can run"
         );
         fixture.assert_workspace_spawn(1);
     })
@@ -1174,11 +1181,11 @@ async fn acp_config_sources_refuses_workspace_entries_but_allows_an_unrelated_ch
                 .await,
             Err(Problem::LaunchRefused(_))
         ),
-        "ACP-CONFIG-SOURCES: source validation is repeated before a consented launch"
+        "ACP-NO-REPO-CONFIG: source validation is repeated before a consented launch"
     );
     assert!(
         !marker.exists(),
-        "ACP-CONFIG-SOURCES: no repository entry ran during admission"
+        "ACP-NO-REPO-CONFIG: no repository entry ran during admission"
     );
 }
 
@@ -1255,11 +1262,21 @@ fn run_native_case(case: &str, bin_dir: &Path, fixture_root: &Path) {
 }
 
 fn run_catalog_case(case: &str, directories: &[&Path], fixture_root: &Path) {
+    run_catalog_case_with(case, directories, fixture_root, &[]);
+}
+
+fn run_catalog_case_with(
+    case: &str,
+    directories: &[&Path],
+    fixture_root: &Path,
+    environment: &[(&str, String)],
+) {
     // Keep the supplied candidates isolated from any locally installed agent.
     let path = std::env::join_paths(directories).unwrap();
     let probes = make_directory(fixture_root.join("probes"));
     let mut child = Command::new(std::env::current_exe().unwrap());
     redirect_temporary_directory(&mut child, &probes);
+    child.envs(environment.iter().map(|(name, value)| (name, value)));
     let output = child
         .current_dir(fixture_root.join("workspace"))
         .env(
@@ -1329,6 +1346,25 @@ fn builtin_preset_refuses_workspace_executable() {
     );
 }
 
+// The control for the refusals around it: the same built-in preset, found the same way with
+// its executable outside the workspace, starts and answers. A refusal case cannot pass because
+// the preset is missing or the launch fails for an unrelated reason.
+#[test]
+fn builtin_preset_runs_an_executable_outside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    run_native_case("outside", &tools, root.path());
+    let entries = observations(&root.path().join("events.jsonl"));
+    let workspace = serde_json::json!(std::fs::canonicalize(workspace).unwrap());
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["operation"] == "status" && entry["cwd"] == workspace),
+        "the outside preset answered ACP in the workspace: {entries:?}"
+    );
+}
+
 #[test]
 fn builtin_preset_refuses_workspace_interpreter_for_an_outside_shim() {
     let root = tempfile::tempdir().unwrap();
@@ -1390,13 +1426,18 @@ fn install_preset_shim(root: &Path) -> PathBuf {
         include_str!("../fixture/script.mjs"),
     )
     .unwrap();
+    std::fs::write(
+        package.join("message.mjs"),
+        "export default 'preset agent';",
+    )
+    .unwrap();
     write_npm_shim(&bin, "agy");
     bin
 }
 
 #[test]
 fn antigravity_uses_native_login_and_isolated_status_and_models() {
-    for case in ["login", "status", "models"] {
+    for case in ["login", "status", "models", "logout"] {
         let root = tempfile::tempdir().unwrap();
         let workspace = make_directory(root.path().join("workspace"));
         // Run from a directory which must not be passed to the native probes.
@@ -1410,16 +1451,237 @@ fn antigravity_uses_native_login_and_isolated_status_and_models() {
                     .any(|e| e["operation"] == "login" && e["detail"] == "contract-native-code"),
                 "ACP-OWNS: native CLI received the pasted code"
             );
+        } else if case == "logout" {
+            let workspace = workspace.canonicalize().unwrap();
+            let logouts: Vec<_> = entries
+                .iter()
+                .filter(|e| e["operation"] == "logout")
+                .collect();
+            assert!(
+                !logouts.is_empty(),
+                "ACP-OWNS: the CLI signed out through its own ACP sign-out"
+            );
+            assert!(
+                logouts
+                    .iter()
+                    .all(|e| !Path::new(e["cwd"].as_str().unwrap()).starts_with(&workspace)),
+                "ACP-PROBES-ISOLATED: sign-out runs outside the workspace"
+            );
         } else {
             check_probe_locations(&entries, &workspace);
         }
     }
 }
 
+// A status read, sign-in or sign-out for a workspace never runs a CLI found inside it, even through an absolute
+// PATH entry: the isolated probe directory is not the boundary, the workspace is.
+#[test]
+fn sign_in_never_runs_a_cli_inside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    copy_native("claude", &workspace);
+    run_catalog_case("status-inside", &[&workspace], root.path());
+    assert!(
+        !root.path().join("events.jsonl").exists(),
+        "ACP-PRESET-OUTSIDE: the workspace CLI never ran for its status, sign-in or sign-out"
+    );
+}
+
+#[test]
+fn claude_signs_in_and_out_with_its_own_commands() {
+    let root = tempfile::tempdir().unwrap();
+    make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    copy_native("claude", &tools);
+    run_catalog_case("claude-commands", &[&tools], root.path());
+    let entries = observations(&root.path().join("events.jsonl"));
+    let logins = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "auth" && entry["detail"][1] == "login")
+        .count();
+    assert_eq!(
+        logins, 3,
+        "ACP-OWNS: each sign-in ran Claude Code's own login"
+    );
+    let ran = |step: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry["operation"] == "auth" && entry["detail"][1] == step)
+            .count()
+    };
+    assert!(
+        ran("status") >= 4,
+        "ACP-OWNS: each status read ran Claude Code's own `auth status`"
+    );
+    assert_eq!(ran("logout"), 1, "ACP-OWNS: Claude Code's own logout ran");
+    assert!(!root.path().join("claude-signed-in").exists());
+}
+
+// A local ACP Registry: its index and the one binary both entries download.
+fn serve_registry(binary: Vec<u8>) -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let digest: String = Sha256::digest(&binary)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let target = |name: &str| {
+        serde_json::json!({ artifactize_acp::platform::registry_platform(): {
+            "archive": format!("{root}/{name}"), "args": ["acp"], "sha256": digest,
+        }})
+    };
+    let index = serde_json::json!({ "agents": [
+        { "id": "contract-registry", "name": "Contract Registry Agent", "version": "1.2.3",
+          "distribution": { "binary": target("contract-registry") } },
+        { "id": "claude-acp", "name": "Claude adapter", "version": "0.9.1",
+          "distribution": { "binary": target("claude-acp") } },
+    ]})
+    .to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let body: &[u8] = if request.starts_with("GET /index.json ") {
+                index.as_bytes()
+            } else {
+                &binary
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    format!("{root}/index.json")
+}
+
+#[test]
+fn registry_agents_and_chat_adapters_install_pinned() {
+    let root = tempfile::tempdir().unwrap();
+    make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    let binary = std::fs::read(copy_native("contract-download", root.path())).unwrap();
+    let index = serve_registry(binary);
+    run_catalog_case_with(
+        "installs",
+        &[&tools],
+        root.path(),
+        &[
+            ("ARTIFACTIZE_ACP_REGISTRY_URL", index),
+            ("NO_PROXY", "127.0.0.1,localhost".into()),
+        ],
+    );
+    // Installing downloads and pins; it starts nothing.
+    assert!(!root.path().join("events.jsonl").exists());
+}
+
+async fn pinned_installs(root: &Path, state: &State) {
+    let runtimes = root.join("runtimes");
+    let pinned = |command: &str, id: &str, version: &str| {
+        let directory = std::fs::canonicalize(&runtimes)
+            .unwrap()
+            .join(id)
+            .join(version);
+        Path::new(command).starts_with(directory)
+    };
+    let entries = catalog::discover_registry().await.unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.id.as_str() == "claude-acp"),
+        "a built-in agent's Chat adapter is set up from the agent"
+    );
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.id.as_str() == "contract-registry")
+        .expect("the Registry entry");
+    assert_eq!(entry.spec.exact_version, "1.2.3");
+    // Only the exact version and the listed digest install.
+    let mut latest = entry.spec.clone();
+    latest.exact_version = "latest".into();
+    assert!(
+        catalog::install_registry_agent(state, &runtimes, None, latest)
+            .await
+            .is_err()
+    );
+    let mut tampered = entry.spec.clone();
+    tampered.artifact_sha256 = Some("0".repeat(64));
+    assert!(
+        catalog::install_registry_agent(state, &runtimes, None, tampered)
+            .await
+            .is_err()
+    );
+    let agent = catalog::install_registry_agent(state, &runtimes, None, entry.spec.clone())
+        .await
+        .unwrap();
+    assert!(
+        pinned(&agent.command, "contract-registry", "1.2.3"),
+        "{}",
+        agent.command
+    );
+    let listed = catalog::list_catalog(state, None).unwrap();
+    let installed = listed.iter().find(|listed| listed.id == agent.id).unwrap();
+    assert_eq!(
+        installed.tier,
+        AgentTier::Registry,
+        "ACP-OWNS: a Registry install"
+    );
+    assert_eq!(
+        installed
+            .registry
+            .as_ref()
+            .map(|spec| spec.exact_version.as_str()),
+        Some("1.2.3")
+    );
+
+    let claude: AgentId = "claude".parse().unwrap();
+    let spec = catalog::adapter_spec(&claude).await.unwrap();
+    assert_eq!(
+        (spec.registry_id.as_str(), spec.exact_version.as_str()),
+        ("claude-acp", "0.9.1")
+    );
+    assert!(
+        catalog::install_adapter(state, &runtimes, None, &claude, entry.spec)
+            .await
+            .is_err(),
+        "another entry is not Claude's adapter"
+    );
+    let install = catalog::install_adapter(state, &runtimes, None, &claude, spec)
+        .await
+        .unwrap();
+    assert!(
+        pinned(&install.command, "claude-acp", "0.9.1"),
+        "{}",
+        install.command
+    );
+    let listed = catalog::list_catalog(state, None).unwrap();
+    let claude_entry = listed.iter().find(|listed| listed.id == claude).unwrap();
+    assert_eq!(
+        claude_entry
+            .adapter
+            .as_ref()
+            .and_then(|adapter| adapter.installed_version.as_deref()),
+        Some("0.9.1"),
+        "ACP-OWNS: Chat starts the pinned adapter"
+    );
+}
+
 #[tokio::test]
 #[ignore = "a test subprocess sets fixture-local program lookup and observations"]
 async fn native_catalog_fixture() {
-    use artifactize_acp::antigravity;
+    use artifactize_acp::sign_in;
     let root = PathBuf::from(std::env::var_os("ACP_CONTRACT_ROOT").unwrap());
     let workspace = root.join("workspace");
     let state = root.join("state");
@@ -1428,8 +1690,41 @@ async fn native_catalog_fixture() {
     tokio::time::timeout(DEADLINE, async {
         match case.as_str() {
             "inside" | "script-inside" => {
-                attempt_workspace_launch(&state, &workspace, &id).await;
+                // Found as the built-in preset, and stopped by the workspace policy itself.
+                assert!(catalog::is_builtin_preset(id.as_str()));
+                let stopped = attempt_workspace_launch(&state, &workspace, &id).await.unwrap_err();
+                assert!(
+                    stopped.starts_with("RepositorySource(") && stopped.contains("located inside the workspace"),
+                    "ACP-PRESET-OUTSIDE: refused by the workspace policy, not by another failure: {stopped}"
+                );
             }
+            "outside" => {
+                assert!(catalog::is_builtin_preset(id.as_str()));
+                if let Err(stopped) = attempt_workspace_launch(&state, &workspace, &id).await {
+                    panic!("the built-in preset outside the workspace starts and answers: {stopped}");
+                }
+            }
+            "logout" => sign_in::logout(&id, &State::at(&state), None, &Inventory::default()).await.unwrap(),
+            "status-inside" => {
+                let claude: AgentId = "claude".parse().unwrap();
+                let status = sign_in::status(&claude, &State::at(&state), Some(&workspace), &Inventory::default()).await;
+                assert!(
+                    !matches!(status.state, sign_in::State::SignedIn { .. }),
+                    "ACP-PRESET-OUTSIDE: no status read from a workspace CLI: {:?}",
+                    status.state
+                );
+                let (_code, pasted) = tokio::sync::oneshot::channel::<String>();
+                let inventory = Inventory::default();
+                let login = sign_in::login_with(&claude, Some(&workspace), pasted, &inventory, |_| {
+                    panic!("ACP-PRESET-OUTSIDE: no sign-in prompt from a workspace CLI")
+                });
+                assert!(login.await.is_err(), "ACP-PRESET-OUTSIDE: no sign-in with a workspace CLI");
+                assert!(
+                    sign_in::logout(&claude, &State::at(&state), Some(&workspace), &Inventory::default()).await.is_err(),
+                    "ACP-PRESET-OUTSIDE: no sign-out with a workspace CLI"
+                );
+            }
+            "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();
                 let state = State::at(&state);
@@ -1452,11 +1747,51 @@ async fn native_catalog_fixture() {
                     process.terminate().await;
                 }
             }
-            "status" => assert!(matches!(antigravity::status(&Inventory::default()).await.state, antigravity::State::SignedIn { .. }), "ACP-OWNS: native status"),
-            "models" => assert!(antigravity::models(Some(&workspace), &Inventory::default()).await.unwrap().iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models"),
+            "status" => assert!(matches!(sign_in::status(&id, &State::at(&state), None, &Inventory::default()).await.state, sign_in::State::SignedIn { .. }), "ACP-OWNS: native status"),
+            "models" => {
+                let availability = catalog::probe_agent(&id, &State::at(&state), Some(&workspace), true).await;
+                let AgentAvailability::Ready { models, .. } = availability else {
+                    panic!("ACP-OWNS: native models probe: {availability:?}")
+                };
+                assert!(models.iter().any(|m| m.slug.as_str() == "fixture-model"), "ACP-OWNS: native models");
+            }
+            "claude-commands" => {
+                let claude: AgentId = "claude".parse().unwrap();
+                let state = State::at(&state);
+                let inventory = Inventory::default();
+                let status = || sign_in::status(&claude, &state, None, &inventory);
+                assert_eq!(status().await.state, sign_in::State::SignedOut, "ACP-OWNS: Claude Code's status");
+                // Cancelled: the paste never comes, Claude Code stops before signing in.
+                let (code, pasted) = tokio::sync::oneshot::channel::<String>();
+                let cancelled = sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |prompt| {
+                    assert_eq!(prompt.url.as_str(), "https://claude.example/oauth/authorize?code=true");
+                    assert!(prompt.by_hand, "Claude Code's sign-in finishes with a pasted code");
+                    drop(code);
+                }).await;
+                assert_eq!(cancelled.unwrap_err(), "Claude sign-in was cancelled.");
+                assert_eq!(status().await.state, sign_in::State::SignedOut);
+                // Refused: Claude Code's own error.
+                let (code, pasted) = tokio::sync::oneshot::channel();
+                let refused = sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |_| {
+                    code.send("bad-code".into()).unwrap();
+                }).await.unwrap_err();
+                assert!(refused.contains("Login failed: That code was not accepted."), "{refused}");
+                // Accepted, then signed out with Claude Code's own logout.
+                let (code, pasted) = tokio::sync::oneshot::channel();
+                sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |_| {
+                    code.send(" good-code\n".into()).unwrap();
+                }).await.unwrap();
+                assert_eq!(
+                    status().await.state,
+                    sign_in::State::SignedIn { account: Some("person@example.com".into()) },
+                    "ACP-OWNS: the account Claude Code names"
+                );
+                sign_in::logout(&claude, &state, None, &Inventory::default()).await.unwrap();
+                assert_eq!(status().await.state, sign_in::State::SignedOut);
+            }
             "login" => {
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                antigravity::login_with(pasted, &Inventory::default(), |prompt| {
+                sign_in::login_with(&id, None, pasted, &Inventory::default(), |prompt| {
                     assert_eq!(prompt.url.host_str(), Some("accounts.google.com"), "ACP-OWNS: URL from native CLI");
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();

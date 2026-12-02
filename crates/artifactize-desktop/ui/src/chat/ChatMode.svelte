@@ -441,7 +441,7 @@
     {#if current.legacyMigrationNotice}
       <div class="legacy-banner" role="status">
         {#if current.target?.engine === "legacyClaudeAgent"}
-          <span>Legacy Claude Agent Chat has been retired. Choose <strong>Claude ACP</strong> or a direct provider below to continue this conversation with an automatic handoff.</span>
+          <span>Legacy Claude Agent Chat has been retired. Choose <strong>Claude</strong> or an API provider below to continue this conversation with an automatic handoff.</span>
         {:else}
           <span>Migrated from legacy Antigravity Chat to the unified ACP engine; sending continues with a deterministic handoff.</span>
         {/if}
@@ -731,9 +731,9 @@
               {:else if starting}
                 {targetSummary(starting, c.agents.map((item) => item.entry))}
               {:else if reading}
-                Checking available agents and providers…
+                Reading the models…
               {:else}
-                No agent or provider is ready. The session starts without one; set up a Chat agent or provider in Settings to send.
+                No target is available. The session starts without one; set up an agent or an API provider in Settings to send.
               {/if}
             </p>
           </div>

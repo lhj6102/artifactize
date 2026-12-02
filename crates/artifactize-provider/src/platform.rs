@@ -8,7 +8,6 @@ use std::{
 };
 
 pub(crate) mod credential_files;
-pub(crate) mod net;
 pub(crate) use artifactize_foundation::platform::{
     files::{open_no_follow, open_regular, path_from_text, path_text},
     paths::{is_within, paths_equal, resolve_target},
@@ -43,6 +42,14 @@ pub(crate) fn env_path(value: OsString) -> std::path::PathBuf {
         return path;
     }
     value.into()
+}
+
+/// The Codex CLI's home: its own `CODEX_HOME`, else `.codex` in the user's home.
+pub(crate) fn codex_home() -> Option<std::path::PathBuf> {
+    var(crate::auth::codex::CODEX_HOME_VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(env_path)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
 }
 
 pub(crate) fn entry_missing(path: &Path) -> bool {

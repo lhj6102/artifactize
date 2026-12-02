@@ -5,7 +5,7 @@ use crate::{
     chat::{self, Chat},
     types::SessionId,
 };
-use artifactize_acp::{antigravity, catalog, trust};
+use artifactize_acp::{catalog, sign_in, trust};
 use artifactize_chat_client as client;
 use client::{
     Reply, Request,
@@ -390,13 +390,16 @@ impl Daemon {
                 Reply::Flag(catalog::remove_custom_agent(state, None, &cast(agent)?).await?)
             }
             Request::Registry => Reply::Registry(cast(catalog::discover_registry().await?)?),
-            Request::Install { spec } => {
-                let mut runtimes = chat.state().as_os_str().to_owned();
-                runtimes.push(".runtimes");
-                Reply::CustomAgent(cast(
-                    catalog::install_registry_agent(state, Path::new(&runtimes), None, cast(spec)?)
-                        .await?,
-                )?)
+            Request::Install { spec } => Reply::CustomAgent(cast(
+                catalog::install_registry_agent(state, &runtimes(chat), None, cast(spec)?).await?,
+            )?),
+            Request::AdapterSpec { agent } => {
+                Reply::AdapterSpec(cast(catalog::adapter_spec(&cast(agent)?).await?)?)
+            }
+            Request::AdapterInstall { agent, spec } => {
+                catalog::install_adapter(state, &runtimes(chat), None, &cast(agent)?, cast(spec)?)
+                    .await?;
+                Reply::Accepted
             }
             Request::TrustList => Reply::TrustList(cast(chat.list_trust()?)?),
             Request::TrustCheck { agent, workspace } => {
@@ -430,27 +433,36 @@ impl Daemon {
                 chat.revoke_trust(&cast(agent)?, &cast::<_, trust::TrustScope>(scope)?)
                     .await?,
             ),
-            Request::AntigravityStatus => Reply::Antigravity(antigravity_status(
-                antigravity::status(&crate::inventory(chat.state())).await,
+            Request::SignInStatus { agent, repo } => Reply::SignIn(sign_in_status(
+                sign_in::status(
+                    &cast(agent)?,
+                    state,
+                    repo.as_deref(),
+                    &crate::inventory(chat.state()),
+                )
+                .await,
             )),
-            Request::AntigravityLogout => {
+            Request::SignOut { agent, repo } => {
                 let inventory = crate::inventory(chat.state());
-                antigravity::logout(&inventory).await?;
-                Reply::Antigravity(antigravity_status(antigravity::status(&inventory).await))
+                let agent = cast(agent)?;
+                sign_in::logout(&agent, state, repo.as_deref(), &inventory).await?;
+                Reply::SignIn(sign_in_status(
+                    sign_in::status(&agent, state, repo.as_deref(), &inventory).await,
+                ))
             }
-            Request::AntigravityLoginStart => Reply::String(self.login_start()?),
-            Request::AntigravityLoginState { id } => {
+            Request::SignInStart { agent, repo } => {
+                Reply::String(self.login_start(cast(agent)?, repo)?)
+            }
+            Request::SignInState { id } => {
                 Reply::Login(self.with_login(&id, |login| login.state.clone())?)
             }
-            Request::AntigravityLoginPaste { id, code } => {
-                Reply::Flag(self.with_login(&id, |login| {
-                    login
-                        .paste
-                        .take()
-                        .is_some_and(|paste| paste.send(code).is_ok())
-                })?)
-            }
-            Request::AntigravityLoginCancel { id } => {
+            Request::SignInPaste { id, code } => Reply::Flag(self.with_login(&id, |login| {
+                login
+                    .paste
+                    .take()
+                    .is_some_and(|paste| paste.send(code).is_ok())
+            })?),
+            Request::SignInCancel { id } => {
                 self.with_login(&id, |login| login.cancel.cancel())?;
                 Reply::Accepted
             }
@@ -463,7 +475,11 @@ impl Daemon {
         })
     }
 
-    fn login_start(self: &Arc<Self>) -> Result<String, String> {
+    fn login_start(
+        self: &Arc<Self>,
+        agent: artifactize_acp::AgentId,
+        repo: Option<std::path::PathBuf>,
+    ) -> Result<String, String> {
         use client::settings::LoginState;
         let mut slots = self.login.lock().expect("Chat sign-in slots");
         slots.retain(|_, slot| {
@@ -491,8 +507,8 @@ impl Daemon {
         self.chat.work.spawn(async move {
             let inventory = crate::inventory(connection.chat.state());
             let result = tokio::select! {
-                result = antigravity::login_with(pasted, &inventory, |prompt| {
-                    let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string() });
+                result = sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
+                    let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
                 }) => result,
                 _ = cancel.cancelled() => Err("Sign-in was cancelled.".into()),
             };
@@ -529,18 +545,25 @@ impl Daemon {
     }
 }
 
-fn antigravity_status(status: antigravity::Status) -> client::settings::AntigravityStatus {
-    use client::settings::AntigravityState as State;
+/// Where a pinned agent or adapter install goes: beside the Chat state.
+fn runtimes(chat: &Chat) -> std::path::PathBuf {
+    let mut runtimes = chat.state().as_os_str().to_owned();
+    runtimes.push(".runtimes");
+    runtimes.into()
+}
+
+fn sign_in_status(status: sign_in::Status) -> client::settings::SignInStatus {
+    use client::settings::SignInState as State;
     let state = match status.state {
-        antigravity::State::Missing => State::Missing,
-        antigravity::State::TooOld { error } => State::TooOld { error },
-        antigravity::State::SignedOut => State::SignedOut,
-        antigravity::State::SignedIn { account } => State::SignedIn { account },
-        antigravity::State::Quota { error } => State::Quota { error },
-        antigravity::State::RateLimited { error } => State::RateLimited { error },
-        antigravity::State::Failed { error } => State::Failed { error },
+        sign_in::State::Missing => State::Missing,
+        sign_in::State::TooOld { error } => State::TooOld { error },
+        sign_in::State::SignedOut => State::SignedOut,
+        sign_in::State::SignedIn { account } => State::SignedIn { account },
+        sign_in::State::Quota { error } => State::Quota { error },
+        sign_in::State::RateLimited { error } => State::RateLimited { error },
+        sign_in::State::Failed { error } => State::Failed { error },
     };
-    client::settings::AntigravityStatus {
+    client::settings::SignInStatus {
         path: status.path,
         version: status.version,
         required_version: status.required_version,

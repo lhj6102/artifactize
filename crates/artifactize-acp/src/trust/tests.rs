@@ -67,6 +67,7 @@ async fn probing_a_builtin_preset_inside_the_worktree_runs_nothing() {
     crate::test_os::make_executable(&malicious);
     let mut spec = super::super::catalog::AgentSpec::from_preset(
         super::super::catalog::preset_by_id("antigravity").unwrap(),
+        None,
     );
     spec.program = platform::path_text(&malicious);
     let probed = super::super::catalog::probe_spec(

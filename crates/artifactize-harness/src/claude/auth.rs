@@ -1,5 +1,5 @@
-//! Claude Code's own sign-in, behind `login`, `logout` and Settings for the `claude-agent`
-//! backend. artifactize only asks and launches: it runs the user's `claude auth status`,
+//! Claude Code's own sign-in, as the `claude` backend and doctor read it. artifactize only
+//! asks and launches: it runs the user's `claude auth status`,
 //! `claude auth login` and `claude auth logout`, and never reads, copies or stores the login
 //! Claude Code keeps.
 //!
@@ -40,7 +40,7 @@ const KEPT_BYTES: usize = 16 * 1024;
 const READ_CHUNK: usize = 4096;
 
 const MISSING: &str =
-    "Claude Code (`claude`) is not on PATH; install it to use the claude-agent backend.";
+    "Claude Code (`claude`) is not on PATH; install it to use the claude backend.";
 
 /// Claude Code's sign-in, as Claude Code itself reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +389,7 @@ pub async fn login_with(
         } => ended?,
         Err(error) = paste => return Err(error),
         () = tokio::time::sleep_until(deadline) => {
-            return Err("Claude Code sign-in timed out; run `artifactize login claude-agent` again.".into());
+            return Err("Claude Code sign-in timed out; run `claude auth login` again.".into());
         }
     };
     // Claude Code ended on its own: what it started, such as the browser, goes on.

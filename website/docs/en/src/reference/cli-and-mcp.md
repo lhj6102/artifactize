@@ -42,12 +42,11 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `cache list` | `--history` | Lists latest (or all) cached reuse-key records. | `0` |
 | `cache show KEY` | `--history` | Prints cached record JSON for 64-hex `KEY`. | `0` (`4` missing) |
 | `cache rm KEY` | — | Deletes local cache records for `KEY`. | `0` |
-| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent` | Saves/removes API keys (stdin) or signs in/out of Codex or Claude Code. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Manages custom providers that Agent evals and direct Chat models can use. | `0` |
-| `models PROVIDER` | built-in or custom provider name | Lists available model IDs and display names from the provider. | `0` |
+| `models BACKEND` | `claude`, `codex`, an API provider or a custom provider | Lists available model IDs and display names from the backend. | `0` |
 | `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | Configures and syncs with a team review store (`summary` shares top-level `executionPaths` and omits the full `execution` object including `execution.provenance.repoPath` and `execution.provenance.executionPaths`; `full` includes `execution`). | `0` (`1` not signed in on `status`) |
 | `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | Runs and administers the team review store. | `0` |
-| `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, credentials, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
+| `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, the agents' sign-ins and API keys, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
 | `limits` | `--signoff-idle-grace SECONDS` | Shows or sets limits in `$STATE/limits.json` (shared by Runs using that state directory). | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | Removes scratch output folders of finished `GREEN`/`RED`/`ERROR`/`INCOMPLETE` Runs that have no unsettled requests (omitting `--older-than` prunes all eligible finished Runs regardless of age; `YELLOW` and open Runs are skipped) and trims Agent sessions. | `0` |
 | `monitor [PATH \| --repo PATH \| --all]` | `--json` | Opens the desktop app in **Verify**. `PATH` or `--repo PATH` selects an initial branch or project folder; `--all` (the default) starts without a selection. With `--json`, prints a snapshot of the live catalog instead of opening the app: `branches` with their Runs, `selected` (or `null`), and `unreadable`. | `0` |
@@ -57,7 +56,7 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 
 ## State, cache, and `limits.json` {#state-cache-and-limits}
 
-Verify state holds local Runs, cache entries, saved Agent review conversations, and team review store settings. It lives outside any repository: `--state-dir PATH`, else `$ARTIFACTIZE_STATE_HOME`, else `$XDG_STATE_HOME/artifactize`, else `%LOCALAPPDATA%\artifactize` on Windows or `~/.local/state/artifactize` on Linux and macOS (the Microsoft Store package keeps an isolated package-private state). Chat conversations and saved provider credentials are kept separately from Verify state. Claude Code keeps its own sign-in.
+Verify state holds local Runs, cache entries, saved Agent review conversations, and team review store settings. It lives outside any repository: `--state-dir PATH`, else `$ARTIFACTIZE_STATE_HOME`, else `$XDG_STATE_HOME/artifactize`, else `%LOCALAPPDATA%\artifactize` on Windows or `~/.local/state/artifactize` on Linux and macOS (the Microsoft Store package keeps an isolated package-private state). Chat conversations and API keys saved in the desktop app are kept separately from Verify state. Each agent's CLI keeps its own sign-in, such as Claude Code's and the Codex CLI's.
 
 Optional `$STATE/limits.json` configures bounds across all Runs sharing that state directory:
 
@@ -132,7 +131,7 @@ Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The
 | `request_show` | **`id`** | Full saved request JSON. |
 | `session_show` | **`reference`**, optional `summary` (boolean, default `false`) | Reads a saved Agent review conversation (or summary). |
 | `tools_check` | optional `eval`, or `artifact`, `audience` (`"agent"\|"human"`), `tool` | Static validation of declared review tools. |
-| `doctor` | none | Checks Verify readiness: local state, credentials, remote store, desktop app, and latest release. |
+| `doctor` | none | Checks Verify readiness: local state, the agents' sign-ins and API keys, remote store, desktop app, and latest release. |
 | `models` | **`provider`** | Lists model IDs for a built-in or custom provider. |
 | `remote_status` | none | Checks remote review store configuration and reachability. |
 | `cache_show` | **`key`**, optional `history` (boolean, default `false`) | Reads cached record(s) for a 64-hex reuse key. |
@@ -147,7 +146,7 @@ MCP never prompts for a Human sign-off; the Task never becomes `input_required`.
 
 Every tool declares a `title` and an `outputSchema` for its structured result; a result with `isError` carries `{"code":...,"message":...}` instead. The server hides managed credentials in results, errors, and logs. Inspection tools return CLI JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same call until `next_cursor` is `null`. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
-MCP deliberately omits credential login/logout, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
+MCP deliberately omits signing in and out, saving keys, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
 
 ## Chat CLI
 
@@ -172,7 +171,7 @@ For `run` and `send`, you can select an ACP coding agent with `--agent AGENT` or
 | `chat-agent registry` / `chat-agent install DESCRIPTOR` | Lists registry entries or installs the exact agent described by a reviewed JSON descriptor. |
 | `chat-agent trust list` / `chat-agent trust check AGENT WORKSPACE` | Lists Workspace Trust records or checks whether a launcher is trusted in that workspace. |
 | `chat-agent trust grant WORKSPACE REQUIREMENT` / `chat-agent trust revoke AGENT SCOPE` | Grants trust using the reviewed requirement JSON file or revokes trust using a scope JSON file. |
-| `login antigravity` / `logout antigravity` | Signs in to or out of Antigravity on the Chat host. |
+| `login AGENT` / `logout AGENT` | Runs the agent CLI's own sign-in or sign-out on the Chat host, as **Settings → Agents** does. |
 | `models AGENT` | Checks an ACP agent's available models and configuration options. |
 | `doctor` | Shows Chat's agent catalog and Workspace Trust records, without starting an agent. |
 | `plugins [--configure FILE]` | Lists configured Chat plugins or replaces the list from a JSON array. See [Connect Chat to Verify](../guides/interfaces.md#connect-chat-to-verify). |

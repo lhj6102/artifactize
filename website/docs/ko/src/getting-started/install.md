@@ -48,17 +48,17 @@ Artifactize는 [Apache License 2.0](https://github.com/lhj6102/artifactize/blob/
 
 ## 2. AI 백엔드 연결 (선택 사항) {#2-connect-ai-backends-optional}
 
-Runtime eval과 Human eval에는 모델 서비스가 필요하지 않으므로 바로 [5분 만에 첫 프로젝트 만들어 보기](guide.md)로 넘어가도 됩니다. Agent eval을 쓸 때는 해당 eval에 지정한 백엔드만 터미널 명령이나 데스크톱 앱의 **Settings → Providers**에서 연결하세요.
+Runtime eval과 Human eval에는 모델 서비스가 필요하지 않으므로 바로 [5분 만에 첫 프로젝트 만들어 보기](guide.md)로 넘어가도 됩니다. Agent eval을 쓸 때는 해당 eval에 지정한 백엔드만 준비하세요. 에이전트는 자기 CLI로 로그인하고, Artifactize는 그 로그인을 그대로 씁니다. API 프로바이더는 환경 변수에 넣은 키를 씁니다. 데스크톱 앱의 **Settings → Agents**에서는 두 가지를 모두 할 수 있습니다. 에이전트의 로그인을 실행하고 API 키를 저장합니다.
 
-| 백엔드 | 로그인 및 API 키 설정 | 모델 목록 확인 |
+| 백엔드 | 준비 방법 | 모델 목록 확인 |
 |---|---|---|
-| `codex` | `artifactize login codex` (브라우저에서 ChatGPT 계정으로 로그인, 또는 `ARTIFACTIZE_CODEX_AUTH_FILE=~/.codex/auth.json` 지정) | `artifactize models codex` |
-| `claude-agent` | `artifactize login claude-agent` (`PATH`의 `claude` 2.1.248 이상에서 `claude auth login` 실행) | `artifactize models claude-agent` |
-| `openai` | `artifactize login openai` (표준 입력에 키 붙여 넣기) 또는 `OPENAI_API_KEY` 설정 | `artifactize models openai` |
-| `anthropic` | `artifactize login anthropic` 또는 `ANTHROPIC_API_KEY` 설정 | `artifactize models anthropic` |
-| `gemini` | `artifactize login gemini` 또는 `GEMINI_API_KEY` 설정 | `artifactize models gemini` |
+| `claude` | Claude Code 2.1.248 이상에서 `claude auth login`으로 로그인 | `artifactize models claude` |
+| `codex` | Codex CLI에서 `codex login`으로 로그인(Artifactize는 이 로그인을 읽고, 만료되면 그 자리에서 갱신합니다) | `artifactize models codex` |
+| `openai` | `OPENAI_API_KEY` 설정 | `artifactize models openai` |
+| `anthropic` | `ANTHROPIC_API_KEY` 설정 | `artifactize models anthropic` |
+| `gemini` | `GEMINI_API_KEY` 설정 | `artifactize models gemini` |
 
-`artifactize doctor`를 실행하면 상태 디렉터리, 자격 증명, 데스크톱 앱 설치 여부를 한 번에 점검합니다. 새 릴리스가 있으면 함께 알려 줍니다. 사용자 지정 프로바이더와 `logout`은 [Agent eval](../concepts/evals.md#agent-evals)을 참고하세요.
+`artifactize doctor`를 실행하면 상태 디렉터리, 이 로그인과 키, 데스크톱 앱 설치 여부를 한 번에 점검합니다. 새 릴리스가 있으면 함께 알려 줍니다. 사용자 지정 프로바이더는 [Agent eval](../concepts/evals.md#agent-evals)을 참고하세요.
 
 Antigravity를 비롯한 Chat 설정은 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. `artifactize doctor`는 Chat을 점검하지 않습니다.
 

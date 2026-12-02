@@ -48,7 +48,7 @@ fn a_refused_provider_document_does_not_hide_its_intact_keys_from_scrubbing() {
         list(&location).is_err(),
         "invalid configuration stays refused"
     );
-    let inventory = crate::secret::Inventory::read(Some(&location), None);
+    let inventory = crate::secret::Inventory::read(Some(&location));
     assert_eq!(
         inventory.scrub("before fixture-saved-secret after"),
         "before [REDACTED] after"

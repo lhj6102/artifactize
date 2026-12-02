@@ -1,12 +1,12 @@
-//! Codex (ChatGPT) sign-in: artifactize's own OAuth tokens in provider-owned private storage,
-//! or a Codex auth file that artifactize only reads.
+//! Codex (ChatGPT) sign-in: the Codex CLI's own, which `codex login` saved in that CLI's
+//! store (`$CODEX_HOME/auth.json`, else `~/.codex/auth.json`). artifactize keeps no Codex
+//! sign-in of its own.
 //!
-//! The protocol follows Pi's `openai-codex` provider (pi-mono
-//! `packages/ai/src/auth/oauth/openai-codex.ts`): the Codex public OAuth client, PKCE
-//! with S256, the `localhost:1455` callback or a pasted redirect URL, the
-//! authorization-code and refresh-token grants, and the ChatGPT account ID from the
-//! access token's `https://api.openai.com/auth` claim. Revocation on logout follows the
-//! Codex CLI (`codex-rs/login/src/auth/revoke.rs`). Callers must never print or log a
+//! The access token is used as the Codex CLI uses it. When it is about to expire it is
+//! refreshed with the Codex public OAuth client, as the CLI refreshes it, and the new tokens
+//! are written back to the CLI's store, since a refresh token is used once: keeping the new
+//! one elsewhere would sign the CLI out. The ChatGPT account ID comes from the store or from
+//! the access token's `https://api.openai.com/auth` claim. Callers must never print or log a
 //! token.
 
 use std::{
@@ -20,74 +20,33 @@ use base64::{
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 mod auth_file;
-mod callback;
-mod interactive;
 pub(crate) use auth_file::import_stamp;
-use auth_file::{AuthFileError, FileToken, read_auth_file_at};
-#[cfg(test)]
-use interactive::*;
-pub use interactive::{CALLBACK_PATH, CALLBACK_PORT, CallbackPort, Prompt, login_with};
-#[cfg(test)]
-use sha2::{Digest, Sha256};
-#[cfg(test)]
-use std::{collections::BTreeMap, ffi::OsStr};
-#[cfg(test)]
-use tokio::sync::oneshot;
+use auth_file::{FileToken, read_auth_file_at};
 mod timestamp;
-use callback::Callback;
 pub use timestamp::Timestamp;
 
 use super::storage::{Location, MAX_CREDENTIAL_BYTES, Storage};
 
-/// The Codex CLI's public OAuth client, which Pi's provider uses too.
+/// The Codex CLI's public OAuth client, which refreshes the CLI's tokens.
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_ROOT: &str = "https://auth.openai.com";
 /// A loopback test endpoint replacing the sign-in root, beside the backends' own.
 pub const AUTH_URL_VARIABLE: &str = "ARTIFACTIZE_CODEX_AUTH_URL";
-/// A Codex auth file (for example `~/.codex/auth.json`) to read instead of
-/// artifactize's own tokens. It is never written, copied or refreshed.
-pub const AUTH_FILE_VARIABLE: &str = "ARTIFACTIZE_CODEX_AUTH_FILE";
-/// The `originator` that sign-in and every Codex request name.
+/// The Codex CLI's own variable naming its home, where `auth.json` lives.
+pub const CODEX_HOME_VARIABLE: &str = "CODEX_HOME";
+/// The `originator` that every Codex request names.
 pub const ORIGINATOR: &str = "artifactize";
 #[cfg(test)]
 const CLAIM: &str = "https://api.openai.com/auth";
-pub(crate) const CREDENTIALS: &str = "codex.json";
+/// The lock that serializes artifactize's own refreshes of the CLI's store.
 const LOCK: &str = "codex";
 /// Refresh this many seconds before expiry, as the Codex CLI's refresh window does.
 const REFRESH_MARGIN: Duration = Duration::from_secs(300);
-/// Bound individual token-exchange HTTP calls independently of the interactive login wait.
+/// Bound individual token-exchange HTTP calls.
 const AUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Best-effort logout should finish sooner than an ordinary token exchange.
-const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
-const LOGIN_REQUIRED: &str =
-    "Codex is not signed in; run `artifactize login codex` or set ARTIFACTIZE_CODEX_AUTH_FILE.";
-
-#[derive(Deserialize, Serialize)]
-struct Credentials {
-    access_token: String,
-    refresh_token: String,
-    account_id: crate::names::CodexAccountId,
-    #[serde(with = "timestamp::seconds")]
-    expires_at: Timestamp,
-    #[serde(with = "timestamp::seconds")]
-    saved_at: Timestamp,
-}
-
-impl Credentials {
-    fn values(&self) -> [&str; 2] {
-        [&self.access_token, &self.refresh_token]
-    }
-
-    fn publish(&self, storage: &Storage) -> Result<(), String> {
-        crate::secret::history::publish(storage, self.values())
-    }
-}
-
-fn read_stored(storage: &Storage) -> Result<Option<Credentials>, String> {
-    storage.read(CREDENTIALS)
-}
+pub(crate) const LOGIN_REQUIRED: &str = "Codex is not signed in; run `codex login`.";
+const LOGIN_EXPIRED: &str = "The Codex CLI's sign-in has expired; run `codex login` again.";
 
 /// Why no token is available. A transient failure (the token endpoint unreachable or
 /// failing with 429 or 5xx) may succeed on a retry; any other means signing in again.
@@ -143,11 +102,9 @@ fn endpoint(root: &Url, route: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-/// The configured read-only auth file, if any.
+/// The Codex CLI's store: `auth.json` in its home. `None` only when no home is known.
 pub fn auth_file() -> Option<PathBuf> {
-    crate::platform::var(AUTH_FILE_VARIABLE)
-        .filter(|value| !value.is_empty())
-        .map(crate::platform::env_path)
+    crate::platform::codex_home().map(|home| home.join("auth.json"))
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -159,8 +116,8 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|_| "Cannot initialize the Codex sign-in HTTP client.".into())
 }
 
-/// The JSON claims of a JWT, read without verifying its signature, as Pi does: the
-/// token came over TLS from the token endpoint or from the user's own auth file.
+/// The JSON claims of a JWT, read without verifying its signature: the token came over TLS
+/// from the token endpoint or from the Codex CLI's own store.
 fn claims(token: &str) -> Option<JwtClaims> {
     let mut parts = token.split('.');
     let (_, payload, _, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else {
@@ -196,34 +153,15 @@ struct AccountClaim {
 struct TokenResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "timestamp::optional_duration::deserialize"
-    )]
-    expires_in: Option<Duration>,
+    id_token: Option<String>,
 }
 
-fn credentials(tokens: TokenResponse, saved_at: Timestamp) -> Result<Credentials, String> {
-    let invalid = || "Invalid Codex token response; nothing was saved.".to_owned();
-    let access_token = tokens.access_token.filter(|token| !token.is_empty());
-    let refresh_token = tokens.refresh_token.filter(|token| !token.is_empty());
-    let (Some(access_token), Some(refresh_token), Some(expires_in)) = (
-        access_token,
-        refresh_token,
-        tokens.expires_in.filter(|duration| !duration.is_zero()),
-    ) else {
-        return Err(invalid());
-    };
-    let account_id = claims(&access_token)
-        .and_then(JwtClaims::account_id)
-        .ok_or("The Codex access token names no ChatGPT account; nothing was saved.")?;
-    Ok(Credentials {
-        access_token,
-        refresh_token,
-        account_id,
-        expires_at: saved_at.checked_add(expires_in).ok_or_else(invalid)?,
-        saved_at,
-    })
+/// The tokens a refresh returned: a new access token, and a new refresh token unless the
+/// endpoint kept the old one.
+struct Refreshed {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -278,187 +216,128 @@ fn terminal(code: &str) -> bool {
     )
 }
 
-enum Exchange {
-    Authorization,
-    Refresh,
-}
-
-enum ExchangeError {
-    TerminalRefresh,
-    Unavailable(TokenError),
-}
-
-impl From<TokenError> for ExchangeError {
-    fn from(error: TokenError) -> Self {
-        Self::Unavailable(error)
+fn rejected(status: reqwest::StatusCode, code: Option<&str>) -> TokenError {
+    if code.is_some_and(terminal) {
+        return LOGIN_EXPIRED.into();
     }
-}
-
-impl ExchangeError {
-    fn diagnostic(self) -> TokenError {
-        match self {
-            Self::TerminalRefresh => {
-                "The Codex refresh token is no longer valid; run `artifactize login codex`.".into()
-            }
-            Self::Unavailable(error) => error,
-        }
-    }
-}
-
-fn rejected(exchange: Exchange, status: reqwest::StatusCode, code: Option<&str>) -> ExchangeError {
-    let number = status.as_u16();
-    let message = match exchange {
-        Exchange::Refresh if code.is_some_and(terminal) => return ExchangeError::TerminalRefresh,
-        Exchange::Refresh => {
-            format!("Codex token refresh failed (HTTP {number}); the stored sign-in was kept.")
-        }
-        Exchange::Authorization if code == Some("invalid_grant") => {
-            "The Codex authorization code was rejected; run `artifactize login codex` again.".into()
-        }
-        Exchange::Authorization => format!("Codex sign-in failed (HTTP {number})."),
-    };
-    ExchangeError::Unavailable(TokenError {
+    TokenError {
         transient: status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
-        message,
-    })
+        message: format!(
+            "Codex token refresh failed (HTTP {}); the Codex CLI's sign-in was kept.",
+            status.as_u16()
+        ),
+    }
 }
 
-/// POST a form to the token endpoint. Neither error body nor error code is diagnostic text.
-async fn token_request(
-    root: &Url,
-    form: &[(&str, &str)],
-    exchange: Exchange,
-) -> Result<TokenResponse, ExchangeError> {
-    let response = client()
-        .map_err(TokenError::from)?
-        .post(endpoint(root, "token").map_err(TokenError::from)?)
-        .form(form)
+/// Exchange a refresh token at the token endpoint. Neither error body nor error code is
+/// diagnostic text.
+async fn refresh(root: &Url, refresh_token: &str) -> Result<Refreshed, TokenError> {
+    let response = client()?
+        .post(endpoint(root, "token")?)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", CLIENT_ID),
+        ])
         .send()
         .await
         .map_err(|_| TokenError {
             transient: true,
-            message:
-                "Codex token request failed; check your connection. The stored sign-in was kept."
-                    .into(),
+            message: "Codex token refresh failed; check your connection. The Codex CLI's sign-in was kept."
+                .into(),
         })?;
     let status = response.status();
     if !status.is_success() {
         let body: OAuthError = response.json().await.unwrap_or_default();
-        return Err(rejected(exchange, status, body.code()));
+        return Err(rejected(status, body.code()));
     }
-    response
-        .json()
-        .await
-        .map_err(|_| TokenError::from("Invalid Codex token response; nothing was saved.").into())
-}
-
-/// A usable token: from the read-only auth file when one is set, else artifactize's own,
-/// refreshed under a cross-process lock when it is about to expire.
-pub(crate) async fn access_token(location: Result<&Location, &str>) -> Result<Token, TokenError> {
-    if let Some(path) = auth_file() {
-        return Ok(read_auth_file_at(&path, now()?)?.token);
-    }
-    stored_token(&Storage::new(location?)?, &auth_root()?).await
-}
-
-async fn stored_token(storage: &Storage, root: &Url) -> Result<Token, TokenError> {
-    stored_token_at(storage, root, now).await
-}
-
-async fn stored_token_at(
-    storage: &Storage,
-    root: &Url,
-    clock: impl Fn() -> Result<Timestamp, String>,
-) -> Result<Token, TokenError> {
-    let _lock = storage.lock(LOCK).await?;
-    let stored = read_stored(storage)?.ok_or(LOGIN_REQUIRED)?;
-    if stored.expires_at > clock()?.saturating_add(REFRESH_MARGIN) {
-        return Ok(Token {
-            access_token: stored.access_token,
-            refresh_token: Some(stored.refresh_token),
-            account_id: stored.account_id,
-        });
-    }
-    stored.publish(storage)?;
-    let tokens = token_request(
-        root,
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &stored.refresh_token),
-            ("client_id", CLIENT_ID),
-        ],
-        Exchange::Refresh,
-    )
-    .await;
-    let tokens = match tokens {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            if matches!(error, ExchangeError::TerminalRefresh) {
-                storage.remove(CREDENTIALS)?;
-            }
-            let mut failure = error.diagnostic();
-            failure.message = crate::secret::Inventory::new(stored.values().map(str::to_owned))
-                .scrub(&failure.message);
-            return Err(failure);
-        }
-    };
-    let refreshed = credentials(tokens, clock()?)?;
-    if refreshed.account_id != stored.account_id {
-        return Err(
-            "The refreshed Codex token is for another ChatGPT account; run `artifactize login codex`."
-                .into(),
-        );
-    }
-    refreshed.publish(storage)?;
-    storage.save(CREDENTIALS, &refreshed)?;
-    Ok(Token {
-        access_token: refreshed.access_token,
-        refresh_token: Some(refreshed.refresh_token),
-        account_id: refreshed.account_id,
+    let invalid = || TokenError::from("Invalid Codex token response; nothing was saved.");
+    let tokens: TokenResponse = response.json().await.map_err(|_| invalid())?;
+    let nonempty = |token: Option<String>| token.filter(|token| !token.is_empty());
+    Ok(Refreshed {
+        access_token: nonempty(tokens.access_token).ok_or_else(invalid)?,
+        refresh_token: nonempty(tokens.refresh_token),
+        id_token: nonempty(tokens.id_token),
     })
 }
 
-/// Known read-only import fields. Wrong-typed optional fields retain the old missing/null
-/// behavior; extra fields are ignored and no credential data is echoed in parse errors.
-/// A read-only file can carry a usable token without an expiry claim. An expired
-/// file reports no timestamp because the existing reader refuses it before returning a token.
+/// A usable token from the Codex CLI's store, refreshed there when it is about to expire.
+pub(crate) async fn access_token(location: Result<&Location, &str>) -> Result<Token, TokenError> {
+    let path = auth_file().ok_or(LOGIN_REQUIRED)?;
+    current_token_at(&Storage::new(location?)?, &path, &auth_root()?, now).await
+}
+
+fn usable(file: &FileToken, now: Timestamp) -> bool {
+    file.expires_at
+        .is_none_or(|expires_at| expires_at > now.saturating_add(REFRESH_MARGIN))
+}
+
+async fn current_token_at(
+    storage: &Storage,
+    path: &Path,
+    root: &Url,
+    clock: impl Fn() -> Result<Timestamp, String>,
+) -> Result<Token, TokenError> {
+    let read = || read_auth_file_at(path)?.ok_or_else(|| TokenError::from(LOGIN_REQUIRED));
+    let file = read()?;
+    if usable(&file, clock()?) {
+        return Ok(file.token);
+    }
+    // Refresh once across artifactize's processes; one may have refreshed while we waited.
+    let _lock = storage.lock(LOCK).await?;
+    let file = read()?;
+    if usable(&file, clock()?) {
+        return Ok(file.token);
+    }
+    let old = file.token;
+    let refresh_token = old.refresh_token.clone().ok_or(LOGIN_EXPIRED)?;
+    crate::secret::history::publish(storage, [old.access_token.as_str(), &refresh_token])?;
+    let refreshed = refresh(root, &refresh_token).await.map_err(|mut error| {
+        error.message =
+            crate::secret::Inventory::new([old.access_token.clone(), refresh_token.clone()])
+                .scrub(&error.message);
+        error
+    })?;
+    let account_id = claims(&refreshed.access_token)
+        .and_then(JwtClaims::account_id)
+        .unwrap_or_else(|| old.account_id.clone());
+    if account_id != old.account_id {
+        return Err(
+            "The refreshed Codex token is for another ChatGPT account; run `codex login` again."
+                .into(),
+        );
+    }
+    let refresh_token = refreshed.refresh_token.clone().unwrap_or(refresh_token);
+    crate::secret::history::publish(storage, [refreshed.access_token.as_str(), &refresh_token])?;
+    auth_file::write_back(path, &refreshed, &refresh_token)?;
+    Ok(Token {
+        access_token: refreshed.access_token,
+        refresh_token: Some(refresh_token),
+        account_id,
+    })
+}
+
+/// Whether the Codex CLI's store holds a token that can still be used: its access token, or
+/// its refresh token once the access token has expired.
 #[derive(Debug)]
 pub enum FileExpiry {
     Usable { expires_at: Option<Timestamp> },
     Expired,
 }
 
-/// Owned credentials always carry the expiry saved by the token exchange.
-#[derive(Debug)]
-pub enum StoredExpiry {
-    Usable { expires_at: Timestamp },
-    Expired { expires_at: Timestamp },
-}
-
-/// Offline sign-in states: only file states have a path, only stored states have
-/// a mandatory expiry, and a storage refusal can only accompany an absent sign-in.
+/// The Codex CLI's sign-in as its store holds it, read offline.
 pub enum Status {
     Absent,
-    Refused { reason: String },
     File { path: PathBuf, expiry: FileExpiry },
-    Stored { expiry: StoredExpiry },
 }
 
 impl std::fmt::Debug for Status {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Absent => formatter.write_str("Absent"),
-            Self::Refused { reason } => formatter
-                .debug_struct("Refused")
-                .field("reason", reason)
-                .finish(),
             Self::File { path, expiry } => formatter
                 .debug_struct("File")
                 .field("path", &crate::platform::path_text(path))
-                .field("expiry", expiry)
-                .finish(),
-            Self::Stored { expiry } => formatter
-                .debug_struct("Stored")
                 .field("expiry", expiry)
                 .finish(),
         }
@@ -468,180 +347,81 @@ impl std::fmt::Debug for Status {
 impl Serialize for Status {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        // Keep the pre-enum JSON contract exactly at the serialization boundary.
-        let (source, file, expires_at, expired, refused) = match self {
-            Self::Absent => ("none", None, None, false, None),
-            Self::Refused { reason } => ("none", None, None, false, Some(reason)),
+        let (source, file, expires_at, expired) = match self {
+            Self::Absent => ("none", None, None, false),
             Self::File {
                 path,
                 expiry: FileExpiry::Usable { expires_at },
-            } => ("file", Some(path), *expires_at, false, None),
+            } => ("file", Some(path), *expires_at, false),
             Self::File {
                 path,
                 expiry: FileExpiry::Expired,
-            } => ("file", Some(path), None, true, None),
-            Self::Stored {
-                expiry: StoredExpiry::Usable { expires_at },
-            } => ("stored", None, Some(*expires_at), false, None),
-            Self::Stored {
-                expiry: StoredExpiry::Expired { expires_at },
-            } => ("stored", None, Some(*expires_at), true, None),
+            } => ("file", Some(path), None, true),
         };
-        let mut wire = serializer.serialize_struct(
-            "Status",
-            3 + usize::from(file.is_some()) + usize::from(refused.is_some()),
-        )?;
+        let mut wire = serializer.serialize_struct("Status", 3 + usize::from(file.is_some()))?;
         wire.serialize_field("source", source)?;
         if let Some(file) = file {
             wire.serialize_field("authFile", &crate::platform::path_text(file))?;
         }
         wire.serialize_field("expiresAt", &expires_at)?;
         wire.serialize_field("expired", &expired)?;
-        if let Some(reason) = refused {
-            wire.serialize_field("refused", reason)?;
-        }
         wire.end()
     }
 }
 
 /// Inspect the sign-in offline: no lock, refresh, network or writes.
-pub fn status(location: Result<&Location, &str>) -> Result<Status, String> {
-    let mut managed = crate::secret::Inventory::read(location.ok(), location.ok());
-    let status = read_status(location);
-    managed.merge(crate::secret::Inventory::read(location.ok(), location.ok()));
-    status
+pub fn status() -> Result<Status, String> {
+    let managed = crate::secret::Inventory::new(secret_values()?);
+    read_status()
         .map_err(|error| managed.scrub(&error))
-        .and_then(|status| public_status(status, &managed))
+        .map(|status| public_status(status, &managed))
 }
 
-fn public_status(mut status: Status, managed: &crate::secret::Inventory) -> Result<Status, String> {
-    let expires_at = match &mut status {
-        Status::Absent => None,
-        Status::Refused { reason } => {
-            *reason = managed.scrub(reason);
-            None
+fn public_status(mut status: Status, managed: &crate::secret::Inventory) -> Status {
+    if let Status::File { path, expiry } = &mut status {
+        if managed.contains(&crate::platform::path_text(path)) {
+            // This is a presentation path, never the path used to read the store.
+            *path = PathBuf::new();
         }
-        Status::File { path, expiry } => {
-            let display = crate::platform::path_text(path);
-            if managed.contains(&display) {
-                // This is a presentation path, never the path used to read the import.
-                *path = PathBuf::new();
-            }
-            if let FileExpiry::Usable { expires_at } = expiry {
-                *expires_at =
-                    expires_at.filter(|time| !managed.contains(&time.seconds().to_string()));
-            }
-            None
+        if let FileExpiry::Usable { expires_at } = expiry {
+            *expires_at = expires_at.filter(|time| !managed.contains(&time.seconds().to_string()));
         }
-        Status::Stored { expiry } => match expiry {
-            StoredExpiry::Usable { expires_at } | StoredExpiry::Expired { expires_at } => {
-                Some(*expires_at)
-            }
-        },
+    }
+    status
+}
+
+fn read_status() -> Result<Status, String> {
+    match auth_file() {
+        Some(path) => read_status_at(path, now()?),
+        None => Ok(Status::Absent),
+    }
+}
+
+fn read_status_at(path: PathBuf, now: Timestamp) -> Result<Status, String> {
+    let Some(file) = read_auth_file_at(&path)? else {
+        return Ok(Status::Absent);
     };
-    if expires_at.is_some_and(|time| managed.contains(&time.seconds().to_string())) {
-        return Err(managed.scrub("Cannot show Codex sign-in expiry safely."));
-    }
-    Ok(status)
-}
-
-fn read_status(location: Result<&Location, &str>) -> Result<Status, String> {
-    let now = now()?;
-    if let Some(path) = auth_file() {
-        // Reading fails on an expiring token; that is a state to report, not an error.
-        let expiry = match read_auth_file_at(&path, now) {
-            Ok(FileToken { expires_at, .. }) => FileExpiry::Usable { expires_at },
-            Err(AuthFileError::Expired(_)) => FileExpiry::Expired,
-            Err(error) => return Err(error.into()),
-        };
-        return Ok(Status::File { path, expiry });
-    }
-    let location = location?;
-    if let Some(reason) = location.refusal(CREDENTIALS)? {
-        return Ok(Status::Refused { reason });
-    }
-    let stored = read_stored(&Storage::inspect(location)?)?;
-    Ok(match stored {
-        None => Status::Absent,
-        Some(stored) => Status::Stored {
-            expiry: if stored.expires_at <= now {
-                StoredExpiry::Expired {
-                    expires_at: stored.expires_at,
-                }
-            } else {
-                StoredExpiry::Usable {
-                    expires_at: stored.expires_at,
-                }
-            },
+    let expired = file.expires_at.is_some_and(|expires_at| expires_at <= now)
+        && file.token.refresh_token.is_none();
+    Ok(Status::File {
+        path,
+        expiry: if expired {
+            FileExpiry::Expired
+        } else {
+            FileExpiry::Usable {
+                expires_at: file.expires_at,
+            }
         },
     })
-}
-
-/// Revoke and remove artifactize's own tokens; a read-only auth file is left alone.
-/// Returns whether the revocation was confirmed.
-pub async fn logout(location: Result<&Location, &str>) -> Result<bool, String> {
-    sign_out(
-        &Storage::new(location.map_err(str::to_owned)?)?,
-        &auth_root()?,
-    )
-    .await
-}
-
-async fn sign_out(storage: &Storage, root: &Url) -> Result<bool, String> {
-    let _lock = storage.lock(LOCK).await?;
-    let Some(stored) = read_stored(storage)? else {
-        return Ok(true);
-    };
-    stored.publish(storage)?;
-    let revoked = revoke(root, &stored.refresh_token).await;
-    storage.remove(CREDENTIALS)?;
-    Ok(revoked)
-}
-
-async fn revoke(root: &Url, refresh_token: &str) -> bool {
-    let Ok(client) = client() else {
-        return false;
-    };
-    let Ok(url) = endpoint(root, "revoke") else {
-        return false;
-    };
-    client
-        .post(url)
-        .timeout(REVOCATION_TIMEOUT)
-        .json(
-            &json!({"token":refresh_token,"token_type_hint":"refresh_token","client_id":CLIENT_ID}),
-        )
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
 }
 
 #[cfg(test)]
 mod tests;
 
-/// Inventory stored values without refreshing, revoking or sending anything.
-pub(crate) fn secret_values(location: Option<&Location>) -> Result<Vec<String>, String> {
-    // Inventory extraction is independent of timestamps, account identifiers and
-    // expiry rules needed to use the credentials for sign-in.
-    #[derive(Deserialize)]
-    struct StoredTokens {
-        #[serde(default)]
-        access_token: crate::json::Optional<String>,
-        #[serde(default)]
-        refresh_token: crate::json::Optional<String>,
+/// The token values the Codex CLI's store holds, read without refreshing or sending anything.
+pub(crate) fn secret_values() -> Result<Vec<String>, String> {
+    match auth_file() {
+        Some(path) => Ok(auth_file::secret_values(&path)?),
+        None => Ok(Vec::new()),
     }
-    let saved = location
-        .filter(|location| !location.is_refused())
-        .map(|location| Storage::inspect(location)?.read::<StoredTokens>(CREDENTIALS))
-        .transpose()?
-        .flatten();
-    let mut known = saved
-        .into_iter()
-        .flat_map(|tokens| [tokens.access_token.0, tokens.refresh_token.0])
-        .flatten()
-        .collect::<Vec<_>>();
-    if let Some(path) = auth_file() {
-        known.extend(auth_file::secret_values(&path)?);
-    }
-    Ok(known)
 }

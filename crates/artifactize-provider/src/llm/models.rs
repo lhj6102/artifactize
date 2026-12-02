@@ -62,7 +62,7 @@ pub async fn list(
         .map_err(|_| "Cannot protect credentials during model listing.".to_owned())?;
     let key = route.key.as_ref().map_or("", |key| key.expose());
     let managed = || {
-        let mut inventory = Inventory::read(route.location.as_ref(), location.ok());
+        let mut inventory = Inventory::read(route.location.as_ref());
         inventory.include(key.to_owned());
         history.update(inventory)
     };

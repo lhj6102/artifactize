@@ -366,7 +366,7 @@ Inspect {{input}}."""
 
 #[test]
 fn config_check_names_the_replacements_for_removed_backends() {
-    for backend in ["chatgpt", "claude"] {
+    for backend in ["chatgpt"] {
         let agent = json!({"kind":"agent","backend":backend,"model":"m"});
         let openai = json!({"kind":"agent","backend":"openai","model":"m"});
         for (profile, variants) in [(agent.clone(), json!({})), (openai, json!({"old":agent}))] {

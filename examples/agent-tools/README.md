@@ -95,7 +95,7 @@ use:
 |---|---|---|---|
 | `openai` (default) | `OPENAI_API_KEY` | `artifactize models openai` | `artifactize verify --eval spec/review` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `artifactize models anthropic` | `REVIEW_PROVIDER=anthropic artifactize verify --eval spec/review` |
-| `codex` | `artifactize login codex` (a ChatGPT plan with Codex) | `artifactize models codex` | `REVIEW_PROVIDER=codex artifactize verify --eval spec/review` |
+| `codex` | `codex login` (the Codex CLI's sign-in, a ChatGPT plan with Codex) | `artifactize models codex` | `REVIEW_PROVIDER=codex artifactize verify --eval spec/review` |
 
 `artifactize doctor` reports which keys and sign-ins are present, without calling
 any provider.

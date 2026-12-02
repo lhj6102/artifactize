@@ -69,17 +69,9 @@ impl Project {
             repo,
             _root: root,
         };
-        // A Codex sign-in, for the codex evals.
-        let auth = project.state.join("auth");
-        support::os::create_private_dir_all(&auth);
-        let credentials = json!({
-            "access_token":codex::jwt("account-1", codex::VALID_EXPIRY),
-            "refresh_token":"refresh",
-            "account_id":"account-1",
-            "expires_at":codex::VALID_EXPIRY,
-            "saved_at":1,
-        });
-        support::os::write_private_file(&auth.join("codex.json"), credentials.to_string());
+        support::os::create_private_dir_all(&project.state);
+        // The Codex CLI signed in, for the codex evals.
+        codex::sign_in(&project.state.with_file_name("codex-home"));
         project
     }
 
@@ -110,7 +102,7 @@ impl Project {
             .env("ARTIFACTIZE_ANTHROPIC_BASE_URL", provider.anthropic_base())
             .env("ARTIFACTIZE_CODEX_BASE_URL", provider.codex_base())
             .env("ARTIFACTIZE_CODEX_AUTH_URL", &provider.url)
-            .env_remove("ARTIFACTIZE_CODEX_AUTH_FILE");
+            .env("CODEX_HOME", self.state.with_file_name("codex-home"));
         if json {
             command.arg("--json");
         }

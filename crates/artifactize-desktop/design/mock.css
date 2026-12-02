@@ -1439,11 +1439,18 @@
   font-size: var(--text-small);
 }
 
-/* Settings: a wide dialog with text tabs; Providers is a list beside a setup. */
+/* Settings: a wide dialog with text tabs; Agents is a list beside a setup. */
+/* Settings keeps one size on every tab and in every state; only a smaller window shrinks it. */
 .m-settings {
   top: 48px;
   width: min(900px, 94%);
+  height: min(640px, calc(100% - 80px));
   padding: 12px 16px;
+}
+.m-dialog > .m-setup {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 .m-settings-head {
   display: flex;
@@ -1485,6 +1492,43 @@
 .m-choice.current {
   background: var(--selection);
   color: var(--ink);
+}
+/* The Agents tab: a wider list, each row its connection dot, its name and what it can do. */
+.m-providers.m-agents {
+  grid-template-columns: 240px minmax(0, 1fr);
+}
+.m-agents .m-group-label {
+  padding: 8px 8px 2px;
+}
+.m-agents .m-group-label:first-child {
+  padding-top: 0;
+}
+.m-agent {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.m-caps {
+  display: flex;
+  gap: 8px;
+  font-size: var(--text-small);
+  color: var(--ink-2);
+}
+.m-caps .off {
+  color: var(--ink-3);
+}
+.m-setup h3 .m-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-weight: 400;
+}
+.m-models .m-roles {
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: var(--text-small);
 }
 .m-setup section {
   padding: 0 0 10px;
@@ -2100,7 +2144,7 @@
   color: var(--ink-bright);
 }
 /* The model menu: raised, opening upward from the selector; a group label per provider, a row
-   per model, the session's on the selection; Connect provider after a group line. */
+   per model, the session's on the selection; Manage agents after a group line. */
 .m-menu {
   position: absolute;
   width: 300px;

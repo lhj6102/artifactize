@@ -133,6 +133,20 @@ pub struct CatalogEntry {
     pub install_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
+    /// For a built-in agent whose Chat runs through an adapter: that adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<Adapter>,
+}
+
+/// A built-in agent's Chat adapter: its program, its ACP Registry ID and, once installed at a
+/// pinned version, that version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapter {
+    pub program: String,
+    pub registry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,8 +188,9 @@ pub enum AgentAvailability {
     },
 }
 
+/// An agent CLI's sign-in as the CLI reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AntigravityState {
+pub enum SignInState {
     Missing,
     TooOld { error: String },
     SignedOut,
@@ -186,12 +201,12 @@ pub enum AntigravityState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AntigravityStatus {
+pub struct SignInStatus {
     #[serde(with = "crate::platform::path_serde::option")]
     pub path: Option<PathBuf>,
     pub version: Option<semver::Version>,
-    pub required_version: semver::Version,
-    pub state: AntigravityState,
+    pub required_version: Option<semver::Version>,
+    pub state: SignInState,
 }
 
 /// A user-configured, native-stdio MCP server. Only variables explicitly named in `env` and
@@ -225,7 +240,13 @@ pub struct Skill {
 )]
 pub enum LoginState {
     Waiting,
-    Prompt { url: String },
+    /// The URL the CLI printed; `by_hand` when the code its page gives finishes the sign-in.
+    Prompt {
+        url: String,
+        by_hand: bool,
+    },
     Completed,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }

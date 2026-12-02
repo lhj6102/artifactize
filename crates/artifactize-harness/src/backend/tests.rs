@@ -44,11 +44,29 @@ fn reserved_and_removed_names_never_reach_a_provider_lookup() {
             .admit(|_| panic!("a forbidden name cannot be registered"))
             .is_err()
     );
-    for name in ["chatgpt", "claude"] {
-        assert!(
-            name.parse::<Backend>()
-                .unwrap_err()
-                .contains("removed in 0.5.0")
-        );
+    assert!(
+        "chatgpt"
+            .parse::<Backend>()
+            .unwrap_err()
+            .contains("removed in 0.5.0")
+    );
+}
+
+#[test]
+fn claude_and_its_earlier_name_run_claude_code_and_chat_only_agents_are_refused() {
+    for name in ["claude", "claude-agent"] {
+        let backend: Backend = name.parse().unwrap();
+        assert_eq!(backend.builtin(), Some(Provider::ClaudeAgent));
+        assert!(matches!(backend.selection(), Ok(Selection::ClaudeAgent)));
+    }
+    assert_eq!(Provider::ClaudeAgent.as_str(), "claude");
+    for name in ["opencode", "cursor", "pi"] {
+        let error = name
+            .parse::<Backend>()
+            .unwrap()
+            .validate_eval()
+            .unwrap_err();
+        assert!(error.contains("is Chat only"), "{error}");
+        assert!(error.contains("no reviewer harness"), "{error}");
     }
 }

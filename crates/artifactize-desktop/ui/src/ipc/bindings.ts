@@ -281,54 +281,51 @@ branch: string } |
 	/**  `provider list`: the built-in keys and the custom providers, never a key's value. */
 	providersList: () => typedError<Providers, Failure>(__TAURI_INVOKE("providers_list")),
 	/**
-	 *  `login <provider>`: save an API key. The key arrives in the IPC body only; it is never
-	 *  logged, echoed or returned.
+	 *  Save an API provider's key. The key arrives in the IPC body only; it is never logged, echoed
+	 *  or returned.
 	 */
 	providerKeySave: (provider: Provider, key: string) => typedError<null, Failure>(__TAURI_INVOKE("provider_key_save", { provider, key })),
-	/**  `logout <provider>`: forget the saved key; the environment variable is untouched. */
+	/**  Forget an API provider's saved key; the environment variable is untouched. */
 	providerKeyRemove: (provider: Provider) => typedError<null, Failure>(__TAURI_INVOKE("provider_key_remove", { provider })),
 	/**  `provider add`: add the custom provider `name`, or replace it. */
 	providerCustomSave: (name: string, target: Target, key: KeyInput) => typedError<null, Failure>(__TAURI_INVOKE("provider_custom_save", { name, target, key })),
 	/**  `provider remove`: remove the custom provider `name`. */
 	providerCustomRemove: (name: string) => typedError<null, Failure>(__TAURI_INVOKE("provider_custom_remove", { name })),
-	/**  The Codex sign-in state, offline. */
-	codexStatus: () => typedError<CodexStatus, Failure>(__TAURI_INVOKE("codex_status")),
-	/**  Start sign-in and return its ID immediately, so it can be cancelled before any prompt. */
-	codexLoginStart: (browser: boolean) => typedError<SignInId, Failure>(__TAURI_INVOKE("codex_login_start", { browser })),
-	/**  Read the attempt's prompt or the updated status if it already signed in. */
-	codexLoginPrompt: (signIn: SignInId) => typedError<CodexPrompt, Failure>(__TAURI_INVOKE("codex_login_prompt", { signIn })),
+	/**  The built-in agents, in the order Settings lists them. */
+	agentsCatalog: () => __TAURI_INVOKE<AgentInfo[]>("agents_catalog"),
 	/**
-	 *  Wait for sign-in `sign_in` (from [`codex_login_start`]) to finish; returns the new state.
-	 *  The sign-in stays reachable meanwhile, so a paste or a cancel still reaches it; one that a
-	 *  newer start replaced reads as cancelled and never touches the newer one.
+	 *  Whether anything can run Chat or Review yet: an API provider with a key, a custom provider,
+	 *  or an agent signed in to its CLI. While nothing is, the app takes the person as new and
+	 *  opens Settings on Agents when it starts.
 	 */
-	codexLoginWait: (signIn: SignInId) => typedError<CodexStatus, Failure>(__TAURI_INVOKE("codex_login_wait", { signIn })),
-	/**  Finish the sign-in with the URL the browser was sent to, as the CLI accepts on stdin. */
-	codexLoginPaste: (signIn: SignInId, redirect: string) => typedError<null, Failure>(__TAURI_INVOKE("codex_login_paste", { signIn, redirect })),
-	/**  Stop the sign-in in progress; nothing is saved, even if the browser returns later. */
-	codexLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("codex_login_cancel", { signIn }),
-	/**  `logout codex`: revoke and remove artifactize's own tokens. */
-	codexLogout: () => typedError<SignedOut, Failure>(__TAURI_INVOKE("codex_logout")),
-	/**  Ask Antigravity whether it is signed in (an ACP probe without a prompt). */
-	antigravityStatus: () => typedError<AntigravityStatus, Failure>(__TAURI_INVOKE("antigravity_status")),
-	/**  Start sign-in and return its ID immediately, so it can be cancelled before any prompt. */
-	antigravityLoginStart: () => typedError<SignInId, Failure>(__TAURI_INVOKE("antigravity_login_start")),
-	/**  Read the attempt's prompt or the updated status if it already signed in. */
-	antigravityLoginPrompt: (signIn: SignInId) => typedError<NativeStart<AntigravityPrompt, AntigravityStatus>, Failure>(__TAURI_INVOKE("antigravity_login_prompt", { signIn })),
+	agentsSetUp: () => typedError<boolean, Failure>(__TAURI_INVOKE("agents_set_up")),
+	/**  Ask the agent's CLI whether it is signed in, without signing in or sending a prompt. */
+	agentStatus: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_status", { agent })),
 	/**
-	 *  Wait for sign-in `sign_in` (from [`antigravity_login_start`]) to end; returns Antigravity's
-	 *  sign-in as it then reports it.
+	 *  Start the agent's sign-in and return its ID at once, so it can be cancelled before any
+	 *  prompt. Another sign-in in progress stops.
 	 */
-	antigravityLoginWait: (signIn: SignInId) => typedError<AntigravityStatus, Failure>(__TAURI_INVOKE("antigravity_login_wait", { signIn })),
-	/**  Give the sign-in the code Antigravity's sign-in page shows, as the CLI accepts on stdin. */
-	antigravityLoginPaste: (signIn: SignInId, code: string) => typedError<null, Failure>(__TAURI_INVOKE("antigravity_login_paste", { signIn, code })),
-	/**  Stop the sign-in in progress: Antigravity is stopped before it saves a login. */
-	antigravityLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("antigravity_login_cancel", { signIn }),
+	agentLoginStart: (agent: string) => typedError<SignInId, Failure>(__TAURI_INVOKE("agent_login_start", { agent })),
+	/**  Read the attempt's prompt, or the agent's sign-in if it already ended without one. */
+	agentLoginPrompt: (agent: string, signIn: SignInId) => typedError<NativeStart<AgentPrompt, AgentStatus>, Failure>(__TAURI_INVOKE("agent_login_prompt", { agent, signIn })),
 	/**
-	 *  `logout antigravity`: run ACP `logout`; returns the sign-in as Antigravity then
-	 *  reports it.
+	 *  Wait for sign-in `sign_in` (from [`agent_login_start`]) to end; returns the agent's sign-in
+	 *  as its CLI then reports it.
 	 */
-	antigravityLogout: () => typedError<AntigravityStatus, Failure>(__TAURI_INVOKE("antigravity_logout")),
+	agentLoginWait: (agent: string, signIn: SignInId) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_login_wait", { agent, signIn })),
+	/**  Give the sign-in the code its page shows, as the CLI takes it on its input. */
+	agentLoginPaste: (signIn: SignInId, code: string) => typedError<null, Failure>(__TAURI_INVOKE("agent_login_paste", { signIn, code })),
+	/**  Stop the sign-in in progress: the CLI is stopped before it saves a login. */
+	agentLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("agent_login_cancel", { signIn }),
+	/**  Sign the agent's CLI out with its own command; returns its sign-in as it then reports it. */
+	agentLogout: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_logout", { agent })),
+	/**
+	 *  The pinned spec of a built-in agent's Chat adapter, as the ACP Registry lists it, for the
+	 *  person to consent to before [`agent_adapter_install`].
+	 */
+	agentAdapterSpec: (agent: string) => typedError<ChatRegistryInstallSpec, Failure>(__TAURI_INVOKE("agent_adapter_spec", { agent })),
+	/**  Install a built-in agent's Chat adapter at the pinned version the person consented to. */
+	agentAdapterInstall: (agent: string, spec: ChatRegistryInstallSpec) => typedError<null, Failure>(__TAURI_INVOKE("agent_adapter_install", { agent, spec })),
 	/**  List all built-in ACP presets, Registry-installed, and custom ACP Chat agents. */
 	chatAgentsList: () => typedError<ChatAgentCatalogEntry[], Failure>(__TAURI_INVOKE("chat_agents_list")),
 	/**  Probe one ACP Chat agent strictly inside an empty private tempdir. */
@@ -341,26 +338,6 @@ branch: string } |
 	chatAgentRegistryList: () => typedError<ChatRegistryEntry[], Failure>(__TAURI_INVOKE("chat_agent_registry_list")),
 	/**  Install a pinned official ACP Registry entry after explicit user consent. */
 	chatAgentRegistryInstall: (spec: ChatRegistryInstallSpec) => typedError<ChatAgentCatalogEntry, Failure>(__TAURI_INVOKE("chat_agent_registry_install", { spec })),
-	/**  Ask Claude Code whether it is signed in (`claude auth status`). */
-	claudeAgentStatus: () => typedError<ClaudeAgentStatus, Failure>(__TAURI_INVOKE("claude_agent_status")),
-	/**  Start sign-in and return its ID immediately, so it can be cancelled before any prompt. */
-	claudeAgentLoginStart: () => typedError<SignInId, Failure>(__TAURI_INVOKE("claude_agent_login_start")),
-	/**  Read the attempt's prompt or the updated status if it already signed in. */
-	claudeAgentLoginPrompt: (signIn: SignInId) => typedError<NativeStart<ClaudeAgentPrompt, ClaudeAgentStatus>, Failure>(__TAURI_INVOKE("claude_agent_login_prompt", { signIn })),
-	/**
-	 *  Wait for sign-in `sign_in` (from [`claude_agent_login_start`]) to end; returns Claude Code's
-	 *  sign-in as it then reports it.
-	 */
-	claudeAgentLoginWait: (signIn: SignInId) => typedError<ClaudeAgentStatus, Failure>(__TAURI_INVOKE("claude_agent_login_wait", { signIn })),
-	/**  Give the sign-in the code Claude Code's sign-in page shows, as the CLI accepts on stdin. */
-	claudeAgentLoginPaste: (signIn: SignInId, code: string) => typedError<null, Failure>(__TAURI_INVOKE("claude_agent_login_paste", { signIn, code })),
-	/**  Stop the sign-in in progress: Claude Code is stopped before it saves a login. */
-	claudeAgentLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("claude_agent_login_cancel", { signIn }),
-	/**
-	 *  `logout claude-agent`: run `claude auth logout`; returns the sign-in as Claude Code then
-	 *  reports it.
-	 */
-	claudeAgentLogout: () => typedError<ClaudeAgentStatus, Failure>(__TAURI_INVOKE("claude_agent_logout")),
 	/**  `models <provider>`: this provider's models or why it could not list them. */
 	modelsList: (provider: string) => typedError<ModelsResult, Failure>(__TAURI_INVOKE("models_list", { provider })),
 	/**  `remote status`: URL, share level, token source, reachability, principal and scopes. */
@@ -420,21 +397,60 @@ export type ActiveReviewChanged = {
 	request: string | null,
 };
 
-/**  The Google authorization URL. Its Antigravity callback page gives a code to paste. */
-export type AntigravityPrompt = {
+/**  How an agent's Chat runs over ACP. */
+export type AgentChat = 
+/**  The CLI's own ACP mode: the command Chat starts. */
+{ kind: "native"; command: string } | 
+/**  An adapter program speaks ACP for the CLI. */
+{ kind: "adapter"; program: string; registryId: string };
+
+/**  A built-in agent as the provider's agent catalog describes it. */
+export type AgentInfo = {
+	id: string,
+	name: string,
+	program: string,
+	keptBy: string,
+	installUrl: string,
+	signIn: AgentSignIn,
+	chat: AgentChat,
+	review: AgentReview,
+};
+
+/**
+ *  The URL the agent's CLI printed, opened in the browser; `byHand` when the code its page
+ *  gives finishes the sign-in.
+ */
+export type AgentPrompt = {
 	url: string,
-	/**  The sign-in to wait for with [`antigravity_login_wait`]. */
+	byHand: boolean,
+	/**  The sign-in to wait for with [`agent_login_wait`]. */
 	signIn: SignInId,
 };
 
-export type AntigravityState = { state: "missing" } | { state: "tooOld"; error: string } | { state: "signedOut" } | { state: "signedIn"; account: string | null } | { state: "quota"; error: string } | { state: "rateLimited"; error: string } | { state: "failed"; error: string };
+/**  How an agent's Review runs. */
+export type AgentReview = 
+/**  artifactize's harness for this agent. */
+{ kind: "harness" } | 
+/**  It cannot review, for this reason. */
+{ kind: "chatOnly"; reason: string };
 
-/**  Antigravity's installation and sign-in, as the CLI reports them. */
-export type AntigravityStatus = {
+/**  How a person signs in to an agent's CLI. */
+export type AgentSignIn = 
+/**  Sign in and Sign out run the CLI's own commands. */
+{ kind: "commands" } | 
+/**  Sign in runs the CLI's ACP sign-in; Sign out its ACP logout. */
+{ kind: "acp" } | 
+/**  The CLI signs in only in its own terminal, with this command. */
+{ kind: "terminal"; command: string };
+
+export type AgentState = { state: "missing" } | { state: "tooOld"; error: string } | { state: "signedOut" } | { state: "signedIn"; account: string | null } | { state: "quota"; error: string } | { state: "rateLimited"; error: string } | { state: "failed"; error: string };
+
+/**  An agent CLI's installation and sign-in, as the CLI reports them. */
+export type AgentStatus = {
 	path: PathKey | null,
 	version: string | null,
-	requiredVersion: string,
-} & AntigravityState;
+	requiredVersion: string | null,
+} & AgentState;
 
 export type Attention = {
 	mark: Mark,
@@ -525,6 +541,13 @@ export type ChatActivity =
 /**  A turn runs and waits for an answer to a permission request. */
 "waitingPermission";
 
+/**  A built-in agent's Chat adapter, and its version once installed at a pinned version. */
+export type ChatAdapter = {
+	program: string,
+	registryId: string,
+	installedVersion: string | null,
+};
+
 export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
 
 export type ChatAgentCatalogEntry = {
@@ -542,6 +565,8 @@ export type ChatAgentCatalogEntry = {
 	loginAction: string,
 	installHint: string,
 	registry: ChatRegistryInstallSpec | null,
+	/**  For a built-in agent whose Chat runs through an adapter: that adapter. */
+	adapter: ChatAdapter | null,
 };
 
 export type ChatAgentModel = {
@@ -759,47 +784,6 @@ export type Claimant = {
 	mine: boolean,
 };
 
-/**
- *  What a Claude Code sign-in shows: the URL to open when the browser Claude Code opened did
- *  not, whose page then gives a code to paste.
- */
-export type ClaudeAgentPrompt = {
-	url: string,
-	/**  The sign-in to wait for with [`claude_agent_login_wait`]. */
-	signIn: SignInId,
-};
-
-/**  Claude Code's sign-in, as Claude Code reports it. */
-export type ClaudeAgentStatus = 
-/**  `claude` is not on `PATH`. */
-{ state: "missing" } | { state: "signedOut" } | 
-/**  Signed in with `method` (for example `claude.ai`), on `plan` (for example `max`). */
-{ state: "signedIn"; method: string; plan: string | null } | 
-/**  Claude Code could not tell, and why. */
-{ state: "failed"; error: string };
-
-/**
- *  What the sign-in asks for: open `url`; `callback` says whether the browser can return
- *  here (when the port is taken, only pasting the redirect URL finishes it).
- */
-export type CodexPrompt = {
-	url: string,
-	callback: boolean,
-	/**  The sign-in to wait for with [`codex_login_wait`]. */
-	signIn: SignInId,
-};
-
-/**  How Codex is signed in, read offline as the CLI does. */
-export type CodexStatus = 
-/**  Not signed in. */
-{ state: "absent" } | 
-/**  artifactize's own sign-in. */
-{ state: "stored"; expiry: Expiry } | 
-/**  A read-only Codex auth file from ARTIFACTIZE_CODEX_AUTH_FILE; never written here. */
-{ state: "file"; path: PathKey; expiry: FileExpiry } | 
-/**  Tokens cannot be stored where this state lives, and why. */
-{ state: "refused"; reason: string };
-
 /**  The completion of a search's last term. */
 export type Completion = {
 	/**  The search before the completed term; a candidate replaces the rest. */
@@ -956,13 +940,6 @@ export type Evidence = {
 	text: string,
 };
 
-/**  How long a stored sign-in's access token lasts. */
-export type Expiry = 
-/**  It still works. */
-{ state: "usable"; expiresAt: UnixSeconds } | 
-/**  It ran out; it refreshes on use unless the refresh token was revoked. */
-{ state: "expired"; expiresAt: UnixSeconds };
-
 export type Failure = 
 /**  Reading the state failed; the last snapshot stays on screen. */
 { kind: "read"; message: string } | 
@@ -983,9 +960,6 @@ export type Field = {
 	key: string,
 	value: string,
 };
-
-/**  What a read-only Codex auth file says of its token. */
-export type FileExpiry = { state: "usable"; expiresAt: UnixSeconds | null } | { state: "expired" };
 
 /**  What a text found: the first [`LISTED`] (50) in the graph's order, and how many more. */
 export type Finding = {
@@ -1101,7 +1075,7 @@ export type KeyInput =
 export type KeySource = 
 /**  Its environment variable, which is used first. */
 "environment" | 
-/**  Saved in Settings or with `artifactize login`. */
+/**  Saved in Settings. */
 "saved" | "absent";
 
 export type KeyStatus = {
@@ -1284,12 +1258,15 @@ export type PlanLine = {
 
 export type Profile = "runtime" | "agent" | "human";
 
-/**  A built-in provider, by the name the CLI and an eval's `backend` give it. */
-export type Provider = "codex" | "claude-agent" | "openai" | "anthropic" | "gemini";
+/**
+ *  A built-in API provider, by the name the CLI and an eval's `backend` give it. The agents,
+ *  Codex among them, sign in through their own CLIs instead (`agents_catalog`).
+ */
+export type Provider = "openai" | "anthropic" | "gemini";
 
 /**  The providers of this machine. */
 export type Providers = {
-	/**  The built-in providers, in the order Settings lists them. */
+	/**  The built-in API providers, in the order Settings lists them. */
 	builtin: Provider[],
 	aliasTargets: Provider[],
 	keys: KeyStatus[],
@@ -1545,12 +1522,6 @@ export type ShownRun =
 /**  A Codex sign-in in progress. */
 export type SignInId = number;
 
-export type SignedOut = {
-	/**  The store confirmed the revocation; otherwise only the local tokens were removed. */
-	revoked: boolean,
-	status: CodexStatus,
-};
-
 /**  The idle grace in force, and the longest one accepted, in whole seconds. */
 export type SignoffGrace = {
 	seconds: number,
@@ -1684,12 +1655,6 @@ export type TreeNode = {
 	upstream: UpstreamMark[],
 	children: TreeNode[],
 };
-
-/**
- *  A moment as the library counts it: whole seconds since 1970, as decimal text so no value of
- *  the library's range is rounded on the way to the frontend.
- */
-export type UnixSeconds = string;
 
 /**  What changed in a graph since the shape the caller holds. */
 export type Update = 

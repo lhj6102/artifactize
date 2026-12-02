@@ -28,6 +28,8 @@ use crate::{
     storage::{Storage, Tokens},
 };
 
+use artifactize_provider::agents::{self, Agent, Chat, SignIn};
+
 use super::{
     AgentId, ConfigOption, Inventory, Problem,
     trust::{self, LauncherFingerprint},
@@ -36,6 +38,9 @@ use super::{
 
 const AGENTS_FILE: &str = "agents.json";
 const AGENTS_LOCK: &str = "agents";
+/// The Chat adapters installed for built-in agents, beside the custom agents.
+const ADAPTERS_FILE: &str = "adapters.json";
+const ADAPTERS_LOCK: &str = "adapters";
 const SECRETS_FILE: &str = "secrets.json";
 const SECRETS_LOCK: &str = "secrets";
 const AGENTS_SCHEMA_VERSION: u32 = 1;
@@ -78,13 +83,12 @@ pub fn auth_generation() -> u64 {
     AUTH_GENERATION.load(Ordering::SeqCst)
 }
 
-/// Isolation and transport metadata declared by each built-in ACP preset.
+/// The ACP facts of a built-in agent. Its name, CLI, sign-in and how its Chat runs come from
+/// the provider's agent catalog ([`Agent`]); these are what only ACP needs.
 #[derive(Debug, Clone)]
 pub struct Preset {
+    /// The agent's ID in the provider's agent catalog.
     pub id: &'static str,
-    pub display_name: &'static str,
-    pub program: &'static str,
-    pub args: &'static [&'static str],
     pub version_args: &'static [&'static str],
     pub minimum_version: Option<semver::Version>,
     pub env_denylist: &'static [&'static str],
@@ -92,17 +96,36 @@ pub struct Preset {
     pub supports_same_child_load: bool,
     pub can_disable_project_config: bool,
     pub native_sandbox_note: &'static str,
-    pub install_hint: &'static str,
-    pub login_action: &'static str,
+    /// Whether the CLI's sign-in takes the code its page gives on its input.
+    pub finish_by_hand: bool,
 }
 
-/// Built-in ACP agent presets.
+/// The built-in agents, in the provider's catalog order.
 pub const PRESETS: &[Preset] = &[
     Preset {
+        id: "claude",
+        version_args: &["--version"],
+        minimum_version: None,
+        env_denylist: &[],
+        extra_env: &[],
+        supports_same_child_load: true,
+        can_disable_project_config: false,
+        native_sandbox_note: "Runs Claude Code's native harness through `claude-agent-acp` in the worktree. After launch, Claude Code itself may read repository `.claude/` settings and hooks. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        finish_by_hand: true,
+    },
+    Preset {
+        id: "codex",
+        version_args: &["--version"],
+        minimum_version: None,
+        env_denylist: &[],
+        extra_env: &[],
+        supports_same_child_load: true,
+        can_disable_project_config: false,
+        native_sandbox_note: "Runs Codex's native harness through `codex-acp` in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        finish_by_hand: false,
+    },
+    Preset {
         id: "antigravity",
-        display_name: "Antigravity",
-        program: "agy",
-        args: &["acp"],
         version_args: &["--version"],
         minimum_version: Some(ANTIGRAVITY_MINIMUM),
         env_denylist: ANTIGRAVITY_ALTERNATE_AUTH,
@@ -110,59 +133,10 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install the Antigravity CLI (`agy`), then sign in with your Google account.",
-        login_action: "agy acp --login",
-    },
-    Preset {
-        id: "claude-acp",
-        display_name: "Claude ACP",
-        program: "claude-agent-acp",
-        args: &[],
-        version_args: &["--version"],
-        minimum_version: None,
-        env_denylist: &[],
-        extra_env: &[],
-        supports_same_child_load: true,
-        can_disable_project_config: false,
-        native_sandbox_note: "Runs Claude Code's native harness via ACP in the worktree. After launch, Claude Code itself may read repository `.claude/` settings and hooks. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install `claude-agent-acp` directly or from the ACP Registry, then sign in with `claude auth login`.",
-        login_action: "claude auth login",
-    },
-    Preset {
-        id: "codex-acp",
-        display_name: "Codex ACP",
-        program: "codex-acp",
-        args: &[],
-        version_args: &["--version"],
-        minimum_version: None,
-        env_denylist: &[],
-        extra_env: &[],
-        supports_same_child_load: true,
-        can_disable_project_config: false,
-        native_sandbox_note: "Runs Codex's native harness via ACP in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install `codex-acp` directly or from the ACP Registry, then sign in with `codex login`.",
-        login_action: "codex login",
-    },
-    Preset {
-        id: "gemini-cli",
-        display_name: "Gemini CLI",
-        program: "gemini",
-        args: &["--experimental-acp"],
-        version_args: &["--version"],
-        minimum_version: None,
-        env_denylist: &[],
-        extra_env: &[],
-        supports_same_child_load: true,
-        can_disable_project_config: false,
-        native_sandbox_note: "Runs Gemini CLI natively via ACP in the worktree. After launch, Gemini CLI itself may read `.gemini/settings.json` in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install Gemini CLI (`gemini`) and complete its login in a terminal.",
-        login_action: "gemini",
+        finish_by_hand: true,
     },
     Preset {
         id: "opencode",
-        display_name: "OpenCode",
-        program: "opencode",
-        args: &["acp"],
         version_args: &["--version"],
         minimum_version: None,
         env_denylist: &[],
@@ -170,14 +144,10 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs OpenCode natively via ACP in the worktree. After launch, OpenCode itself may read `opencode.json` in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install OpenCode (`opencode`) and configure its credentials.",
-        login_action: "opencode auth login",
+        finish_by_hand: false,
     },
     Preset {
         id: "copilot",
-        display_name: "GitHub Copilot",
-        program: "copilot",
-        args: &["--acp"],
         version_args: &["--version"],
         minimum_version: None,
         env_denylist: &[],
@@ -185,14 +155,10 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs GitHub Copilot CLI natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install GitHub Copilot CLI (`copilot`) and sign in with GitHub.",
-        login_action: "copilot auth login",
+        finish_by_hand: false,
     },
     Preset {
         id: "cursor",
-        display_name: "Cursor Agent",
-        program: "cursor-agent",
-        args: &["acp"],
         version_args: &["--version"],
         minimum_version: None,
         env_denylist: &[],
@@ -200,14 +166,10 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Cursor Agent natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install Cursor Agent (`cursor-agent`) and sign in.",
-        login_action: "cursor-agent login",
+        finish_by_hand: false,
     },
     Preset {
         id: "goose",
-        display_name: "Goose",
-        program: "goose",
-        args: &["acp"],
         version_args: &["--version"],
         minimum_version: None,
         env_denylist: &[],
@@ -215,17 +177,93 @@ pub const PRESETS: &[Preset] = &[
         supports_same_child_load: true,
         can_disable_project_config: false,
         native_sandbox_note: "Runs Goose natively via ACP in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
-        install_hint: "Install Goose (`goose`) and run `goose configure`.",
-        login_action: "goose configure",
+        finish_by_hand: false,
+    },
+    Preset {
+        id: "pi",
+        version_args: &["--version"],
+        minimum_version: None,
+        env_denylist: &[],
+        extra_env: &[],
+        supports_same_child_load: true,
+        can_disable_project_config: false,
+        native_sandbox_note: "Runs pi through `pi-acp` natively in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        finish_by_hand: false,
     },
 ];
 
+impl Preset {
+    /// The provider's catalog entry of this agent.
+    pub fn agent(&self) -> &'static Agent {
+        agents::agent(self.id).expect("every preset is an agent of the provider's catalog")
+    }
+
+    /// The program Chat starts: the CLI itself, or its Chat adapter.
+    pub fn program(&self) -> &'static str {
+        match self.agent().chat {
+            Chat::Native { .. } => self.agent().program,
+            Chat::Adapter { program, .. } => program,
+        }
+    }
+
+    pub fn args(&self) -> &'static [&'static str] {
+        match self.agent().chat {
+            Chat::Native { args } => args,
+            Chat::Adapter { .. } => &[],
+        }
+    }
+
+    /// The Chat adapter's program and ACP Registry ID, for an agent whose CLI has none itself.
+    pub fn adapter(&self) -> Option<(&'static str, &'static str)> {
+        match self.agent().chat {
+            Chat::Native { .. } => None,
+            Chat::Adapter { program, registry } => Some((program, registry)),
+        }
+    }
+
+    /// How a person signs in to the agent's CLI, as words.
+    pub fn login_action(&self) -> String {
+        let agent = self.agent();
+        match agent.sign_in {
+            SignIn::Commands { login, .. } | SignIn::Acp { login } => {
+                std::iter::once(agent.program)
+                    .chain(login.iter().copied())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            SignIn::Terminal { command } => command.to_owned(),
+        }
+    }
+
+    /// What installs what Chat starts: the CLI, or its Chat adapter.
+    pub fn install_hint(&self) -> String {
+        let agent = self.agent();
+        match self.adapter() {
+            None => format!(
+                "Install {} (`{}`): {}",
+                agent.kept_by, agent.program, agent.install_url
+            ),
+            Some((program, _)) => format!(
+                "Install {} (`{}`) and its Chat adapter `{program}` in Settings, Agents.",
+                agent.kept_by, agent.program
+            ),
+        }
+    }
+}
+
+/// The built-in agent with this ID, or with an earlier name of it.
 pub fn preset_by_id(id: &str) -> Option<&'static Preset> {
+    let id = agents::agent(id)?.id;
     PRESETS.iter().find(|preset| preset.id == id)
 }
 
+/// Whether `id` names a built-in agent or its Chat adapter, under any name it had: no custom
+/// or Registry agent can take it.
 pub fn is_builtin_preset(id: &str) -> bool {
     preset_by_id(id).is_some()
+        || PRESETS
+            .iter()
+            .any(|preset| preset.adapter().is_some_and(|(_, registry)| registry == id))
 }
 
 /// Whether `name` matches a built-in ACP preset or a saved machine-local ACP agent.
@@ -362,13 +400,30 @@ pub struct AgentSpec {
 }
 
 impl AgentSpec {
-    pub fn from_preset(preset: &Preset) -> Self {
+    /// The spec of a built-in agent's Chat: its own ACP mode, or its Chat adapter, which is the
+    /// pinned install when there is one and otherwise the adapter on the `PATH`.
+    pub fn from_preset(preset: &Preset, adapter: Option<&AdapterInstall>) -> Self {
+        let (program, args) = match adapter {
+            Some(installed) => (installed.command.clone(), installed.args.clone()),
+            None => (
+                preset.program().to_owned(),
+                preset.args().iter().map(|arg| (*arg).to_owned()).collect(),
+            ),
+        };
+        let mut extra_env: BTreeMap<String, String> = preset
+            .extra_env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        if let Some(installed) = adapter {
+            extra_env.extend(installed.env.clone());
+        }
         Self {
             id: preset.id.parse().expect("built-in preset id is valid"),
-            name: preset.display_name.to_owned(),
+            name: preset.agent().name.to_owned(),
             tier: AgentTier::Preset,
-            program: preset.program.to_owned(),
-            args: preset.args.iter().map(|arg| (*arg).to_owned()).collect(),
+            program,
+            args,
             version_args: preset
                 .version_args
                 .iter()
@@ -380,17 +435,23 @@ impl AgentSpec {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
-            extra_env: preset
-                .extra_env
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
+            extra_env,
             secret_env: BTreeMap::new(),
             supports_same_child_load: preset.supports_same_child_load,
             native_sandbox_note: preset.native_sandbox_note.to_owned(),
             can_disable_project_config: preset.can_disable_project_config,
-            install_hint: preset.install_hint.to_owned(),
-            login_action: preset.login_action.to_owned(),
+            install_hint: preset.install_hint(),
+            login_action: preset.login_action(),
+        }
+    }
+
+    /// The spec that runs a built-in agent's own CLI, for its sign-in and version: the agent's
+    /// environment, with the CLI as its program.
+    pub fn of_cli(preset: &Preset) -> Self {
+        Self {
+            program: preset.agent().program.to_owned(),
+            args: Vec::new(),
+            ..Self::from_preset(preset, None)
         }
     }
 
@@ -528,6 +589,40 @@ pub struct CatalogEntry {
     pub install_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
+    /// For a built-in agent whose Chat runs through an adapter: that adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<Adapter>,
+}
+
+/// A built-in agent's Chat adapter: its program, its ACP Registry ID and, once installed at a
+/// pinned version, that version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapter {
+    pub program: String,
+    pub registry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+}
+
+/// A Chat adapter installed at a pinned version for a built-in agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterInstall {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub spec: RegistryInstallSpec,
+    pub entrypoint_sha256: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedAdapters {
+    #[serde(default)]
+    by_agent: BTreeMap<String, AdapterInstall>,
 }
 
 /// Result of probing an ACP agent in an empty private tempdir.
@@ -605,21 +700,31 @@ pub fn list_custom(state: &State, repo: Option<&Path>) -> Result<Vec<CustomAgent
 
 /// List the full 3-tier catalog (built-in presets + Registry-installed + custom agents).
 pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEntry>, String> {
+    let adapters = installed_adapters(&Storage::inspect(state, repo, Tokens::Agents)?)?;
     let mut entries: Vec<CatalogEntry> = PRESETS
         .iter()
-        .map(|preset| CatalogEntry {
-            id: preset.id.parse().expect("preset id is valid"),
-            name: preset.display_name.to_owned(),
-            tier: AgentTier::Preset,
-            command: preset.program.to_owned(),
-            args: preset.args.iter().map(|arg| (*arg).to_owned()).collect(),
-            env: BTreeMap::new(),
-            secret_env_keys: Vec::new(),
-            can_disable_project_config: preset.can_disable_project_config,
-            native_sandbox_note: preset.native_sandbox_note.to_owned(),
-            login_action: preset.login_action.to_owned(),
-            install_hint: preset.install_hint.to_owned(),
-            registry: None,
+        .map(|preset| {
+            let installed = adapters.get(preset.id);
+            let spec = AgentSpec::from_preset(preset, installed);
+            CatalogEntry {
+                id: spec.id,
+                name: spec.name,
+                tier: AgentTier::Preset,
+                command: spec.program,
+                args: spec.args,
+                env: BTreeMap::new(),
+                secret_env_keys: Vec::new(),
+                can_disable_project_config: preset.can_disable_project_config,
+                native_sandbox_note: preset.native_sandbox_note.to_owned(),
+                login_action: spec.login_action,
+                install_hint: spec.install_hint,
+                registry: None,
+                adapter: preset.adapter().map(|(program, registry)| Adapter {
+                    program: program.to_owned(),
+                    registry_id: registry.to_owned(),
+                    installed_version: installed.map(|install| install.spec.exact_version.clone()),
+                }),
+            }
         })
         .collect();
     for custom in list_custom(state, repo)? {
@@ -641,9 +746,18 @@ pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEnt
             login_action: String::new(),
             install_hint: String::new(),
             registry: custom.registry,
+            adapter: None,
         });
     }
     Ok(entries)
+}
+
+/// The Chat adapters installed for built-in agents, by agent ID.
+fn installed_adapters(storage: &Storage) -> Result<BTreeMap<String, AdapterInstall>, String> {
+    Ok(storage
+        .read::<SavedAdapters>(ADAPTERS_FILE)?
+        .unwrap_or_default()
+        .by_agent)
 }
 
 /// Resolve an `AgentId` to its launch configuration, including any separately stored secrets.
@@ -661,13 +775,14 @@ pub(crate) fn resolve_spec_with_sources(
     repo: Option<&Path>,
     sources: Option<&Sources>,
 ) -> Result<AgentSpec, LaunchError> {
-    if let Some(preset) = preset_by_id(agent_id.as_str()) {
-        return Ok(AgentSpec::from_preset(preset));
-    }
     let storage = match sources {
         Some(sources) => Storage::inspect_launch(state, repo, sources)?,
         None => Storage::inspect(state, repo, Tokens::Agents)?,
     };
+    if let Some(preset) = preset_by_id(agent_id.as_str()) {
+        let adapters = installed_adapters(&storage)?;
+        return Ok(AgentSpec::from_preset(preset, adapters.get(preset.id)));
+    }
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -715,7 +830,7 @@ pub async fn save_custom_agent(
 ) -> Result<CustomAgent, String> {
     if is_builtin_preset(agent.id.as_str()) {
         return Err(format!(
-            "{} is a built-in ACP preset and cannot be shadowed by a custom agent.",
+            "{} is a built-in agent and cannot be shadowed by a custom agent.",
             agent.id
         ));
     }
@@ -758,9 +873,7 @@ pub async fn remove_custom_agent(
     id: &AgentId,
 ) -> Result<bool, String> {
     if is_builtin_preset(id.as_str()) {
-        return Err(format!(
-            "{id} is a built-in ACP preset and cannot be removed."
-        ));
+        return Err(format!("{id} is a built-in agent and cannot be removed."));
     }
     let agents_storage = Storage::new(state, repo, Tokens::Agents)?;
     let _agents_lock = agents_storage.lock(AGENTS_LOCK).await?;
@@ -1023,22 +1136,33 @@ fn scrub_availability(
     }
 }
 
-/// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
-/// tempdir outside any Git checkout.
-pub(crate) async fn logout_spec(spec: &AgentSpec, inventory: &Inventory) -> Result<(), String> {
-    let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", None)
-        .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
+/// The arguments an isolated probe or ACP sign-out starts `spec` with: Antigravity leaves its
+/// default customizations out of the empty directory.
+fn probe_args(spec: &AgentSpec) -> Vec<String> {
     let mut args = spec.args.clone();
-    if spec.id.as_str() == "antigravity" {
+    if spec.tier == AgentTier::Preset && spec.id.as_str() == "antigravity" {
         args.push("--sandbox".into());
         args.push("--include-default-customizations=false".into());
     }
+    args
+}
+
+/// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
+/// tempdir outside any Git checkout.
+pub(crate) async fn logout_spec(
+    spec: &AgentSpec,
+    repo: Option<&Path>,
+    inventory: &Inventory,
+) -> Result<(), String> {
+    let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", repo)
+        .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
+    let args = probe_args(spec);
     let redactor = inventory.stream_with(spec.known_secrets());
     let (mut child, mut conn) = process::spawn_isolated_acp(
         spec,
         Arguments::Launch(&args),
         &probe_dir,
-        None,
+        repo,
         &spec.build_env(true),
         redactor.clone(),
     )
@@ -1148,12 +1272,7 @@ async fn run_live_probe(
         }
     };
 
-    let mut args = spec.args.clone();
-    // For Antigravity empty-tempdir probes, disable default customizations cleanly.
-    if spec.id.as_str() == "antigravity" {
-        args.push("--sandbox".into());
-        args.push("--include-default-customizations=false".into());
-    }
+    let args = probe_args(spec);
     let (mut child, mut conn) = match process::spawn_isolated_acp(
         spec,
         Arguments::Launch(&args),
@@ -1289,7 +1408,63 @@ async fn probe_version(
 }
 
 /// Discover official ACP Registry entries (`latest` is discovery-only; never auto-executed).
+/// Built-in agents and their Chat adapters are left out: they are set up from the agent.
 pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
+    let raw = registry_feed().await?;
+    let platform_key = current_platform_key();
+    Ok(raw
+        .agents
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.id.parse::<AgentId>().ok()?;
+            // A built-in agent and its Chat adapter are set up from the agent's own entry.
+            if is_builtin_preset(id.as_str()) {
+                return None;
+            }
+            let spec = resolve_registry_spec(&id, &item, platform_key)?;
+            Some(RegistryEntry {
+                id,
+                name: item.name,
+                version: item.version,
+                description: item.description.unwrap_or_default(),
+                spec,
+            })
+        })
+        .collect())
+}
+
+/// The full pinned spec of a built-in agent's Chat adapter, as the ACP Registry lists it now,
+/// for the person to consent to before [`install_adapter`].
+pub async fn adapter_spec(agent: &AgentId) -> Result<RegistryInstallSpec, String> {
+    let (preset, registry) = adapter_of(agent)?;
+    let raw = registry_feed().await?;
+    raw.agents
+        .iter()
+        .find(|item| item.id == registry)
+        .and_then(|item| {
+            resolve_registry_spec(&registry.parse().ok()?, item, current_platform_key())
+        })
+        .ok_or_else(|| {
+            format!(
+                "The ACP Registry lists no {registry} for this platform; install `{}` yourself.",
+                preset.program()
+            )
+        })
+}
+
+fn adapter_of(agent: &AgentId) -> Result<(&'static Preset, &'static str), String> {
+    let preset =
+        preset_by_id(agent.as_str()).ok_or_else(|| format!("{agent} is not a built-in agent."))?;
+    let (_, registry) = preset.adapter().ok_or_else(|| {
+        format!(
+            "{} speaks ACP itself and has no Chat adapter.",
+            preset.agent().name
+        )
+    })?;
+    Ok((preset, registry))
+}
+
+async fn registry_feed() -> Result<RawRegistryFeed, String> {
     let url = platform::environment::var_text(REGISTRY_URL_ENV)
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned());
@@ -1317,24 +1492,8 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let raw: RawRegistryFeed = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("Cannot parse ACP Registry feed: {error}."))?;
-    let platform_key = current_platform_key();
-    Ok(raw
-        .agents
-        .into_iter()
-        .filter_map(|item| {
-            let id = item.id.parse::<AgentId>().ok()?;
-            let spec = resolve_registry_spec(&id, &item, platform_key)?;
-            Some(RegistryEntry {
-                id,
-                name: item.name,
-                version: item.version,
-                description: item.description.unwrap_or_default(),
-                spec,
-            })
-        })
-        .collect())
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Cannot parse ACP Registry feed: {error}."))
 }
 
 /// Install a pinned ACP Registry entry into a private, agent- and version-specific directory
@@ -1348,10 +1507,65 @@ pub async fn install_registry_agent(
 ) -> Result<CustomAgent, String> {
     if is_builtin_preset(spec.registry_id.as_str()) {
         return Err(format!(
-            "{} matches a built-in ACP preset and cannot shadow it.",
+            "{} is a built-in agent or its Chat adapter; set it up from that agent.",
             spec.registry_id
         ));
     }
+    let (command, entrypoint_sha256) = install_pinned(state, runtimes_root, repo, &spec).await?;
+    let agent = CustomAgent {
+        id: spec.registry_id.clone(),
+        name: spec.display_name.clone(),
+        command,
+        args: spec.args.clone(),
+        env: spec.env_pairs.clone(),
+        secret_env_keys: Vec::new(),
+        registry: Some(spec),
+        entrypoint_sha256: Some(entrypoint_sha256),
+    };
+    save_custom_agent(state, repo, agent, BTreeMap::new(), &[]).await
+}
+
+/// Install a built-in agent's Chat adapter at the pinned version of `spec`, after the same
+/// full-spec consent as a Registry install; Chat then starts it in place of one on the `PATH`.
+pub async fn install_adapter(
+    state: &State,
+    runtimes_root: &Path,
+    repo: Option<&Path>,
+    agent: &AgentId,
+    spec: RegistryInstallSpec,
+) -> Result<AdapterInstall, String> {
+    let (preset, registry) = adapter_of(agent)?;
+    if spec.registry_id.as_str() != registry {
+        return Err(format!(
+            "{}'s Chat adapter is {registry}, not {}.",
+            preset.agent().name,
+            spec.registry_id
+        ));
+    }
+    let (command, entrypoint_sha256) = install_pinned(state, runtimes_root, repo, &spec).await?;
+    let install = AdapterInstall {
+        command,
+        args: spec.args.clone(),
+        env: spec.env_pairs.clone(),
+        spec,
+        entrypoint_sha256,
+    };
+    let storage = Storage::new(state, repo, Tokens::Agents)?;
+    let _lock = storage.lock(ADAPTERS_LOCK).await?;
+    let mut saved: SavedAdapters = storage.read(ADAPTERS_FILE)?.unwrap_or_default();
+    saved.by_agent.insert(preset.id.to_owned(), install.clone());
+    storage.save(ADAPTERS_FILE, &saved)?;
+    invalidate_probe_cache(&preset.id.parse().expect("built-in preset id is valid"));
+    Ok(install)
+}
+
+/// Install `spec` pinned into its own runtime directory: its entrypoint and that file's SHA-256.
+async fn install_pinned(
+    state: &State,
+    runtimes_root: &Path,
+    repo: Option<&Path>,
+    spec: &RegistryInstallSpec,
+) -> Result<(String, String), String> {
     if let Some(restriction) = platform::runtime_install_restriction() {
         return Err(restriction.into());
     }
@@ -1377,15 +1591,15 @@ pub async fn install_registry_agent(
     platform::create_private_dir_all(&target_dir).map_err(|e| e.to_string())?;
 
     let entrypoint = match spec.distribution_kind {
-        DistributionKind::Binary => install_pinned_binary(&spec, &target_dir).await?,
+        DistributionKind::Binary => install_pinned_binary(spec, &target_dir).await?,
         DistributionKind::Archive => {
             return Err(
                 "Archive extraction requires a verified binary or npm/uvx package entrypoint; unpack manually or choose a Binary/Npx/Uvx distribution."
                     .into(),
             );
         }
-        DistributionKind::Npx => install_pinned_npm(&spec, &target_dir, repo).await?,
-        DistributionKind::Uvx => install_pinned_uv(&spec, &target_dir, repo).await?,
+        DistributionKind::Npx => install_pinned_npm(spec, &target_dir, repo).await?,
+        DistributionKind::Uvx => install_pinned_uv(spec, &target_dir, repo).await?,
     };
 
     let distribution_kind = spec.distribution_kind;
@@ -1411,17 +1625,7 @@ pub async fn install_registry_agent(
     .await
     .map_err(|error| error.to_string())??;
 
-    let agent = CustomAgent {
-        id: spec.registry_id.clone(),
-        name: spec.display_name.clone(),
-        command: platform::path_text(&canonical_entry),
-        args: spec.args.clone(),
-        env: spec.env_pairs.clone(),
-        secret_env_keys: Vec::new(),
-        registry: Some(spec),
-        entrypoint_sha256: Some(entrypoint_sha256),
-    };
-    save_custom_agent(state, repo, agent, BTreeMap::new(), &[]).await
+    Ok((platform::path_text(&canonical_entry), entrypoint_sha256))
 }
 
 async fn install_pinned_binary(

@@ -1,5 +1,5 @@
-//! Providers: the built-in providers' keys, the custom providers of this machine, and the
-//! models each lists, as `login`, `logout`, `provider` and `models` do.
+//! API providers: the built-in ones' keys, the custom providers of this machine, and the models
+//! each lists, as their environment variables, `provider` and `models` do.
 use crate::{App, Failure};
 use artifactize_core::{
     auth::providers::{self, KeyChange},
@@ -8,12 +8,11 @@ use artifactize_core::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-/// A built-in provider, by the name the CLI and an eval's `backend` give it.
+/// A built-in API provider, by the name the CLI and an eval's `backend` give it. The agents,
+/// Codex among them, sign in through their own CLIs instead (`agents_catalog`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
-    Codex,
-    ClaudeAgent,
     Openai,
     Anthropic,
     Gemini,
@@ -22,8 +21,6 @@ pub enum Provider {
 impl From<Provider> for config::Provider {
     fn from(provider: Provider) -> Self {
         match provider {
-            Provider::Codex => Self::Codex,
-            Provider::ClaudeAgent => Self::ClaudeAgent,
             Provider::Openai => Self::Openai,
             Provider::Anthropic => Self::Anthropic,
             Provider::Gemini => Self::Gemini,
@@ -31,20 +28,14 @@ impl From<Provider> for config::Provider {
     }
 }
 
-impl From<config::HttpProvider> for Provider {
-    fn from(provider: config::HttpProvider) -> Self {
-        config::Provider::from(provider).into()
-    }
-}
-
-impl From<config::Provider> for Provider {
-    fn from(provider: config::Provider) -> Self {
+impl Provider {
+    /// The API provider an HTTP provider is, or `None` for Codex, which is an agent.
+    fn api(provider: config::HttpProvider) -> Option<Self> {
         match provider {
-            config::Provider::Codex => Self::Codex,
-            config::Provider::ClaudeAgent => Self::ClaudeAgent,
-            config::Provider::Openai => Self::Openai,
-            config::Provider::Anthropic => Self::Anthropic,
-            config::Provider::Gemini => Self::Gemini,
+            config::HttpProvider::Openai => Some(Self::Openai),
+            config::HttpProvider::Anthropic => Some(Self::Anthropic),
+            config::HttpProvider::Gemini => Some(Self::Gemini),
+            config::HttpProvider::Codex => None,
         }
     }
 }
@@ -87,7 +78,7 @@ impl From<llm::EndpointApi> for EndpointApi {
 pub enum KeySource {
     /// Its environment variable, which is used first.
     Environment,
-    /// Saved in Settings or with `artifactize login`.
+    /// Saved in Settings.
     Saved,
     Absent,
 }
@@ -133,7 +124,7 @@ pub struct CustomProvider {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Providers {
-    /// The built-in providers, in the order Settings lists them.
+    /// The built-in API providers, in the order Settings lists them.
     pub builtin: Vec<Provider>,
     pub alias_targets: Vec<Provider>,
     pub keys: Vec<KeyStatus>,
@@ -163,44 +154,52 @@ pub fn providers_list(app: tauri::State<'_, App>) -> Result<Providers, Failure> 
     let (state, repo) = location(&app);
     let list = providers::list(state, repo).map_err(Failure::Account)?;
     Ok(Providers {
-        builtin: config::Provider::ALL.into_iter().map(Into::into).collect(),
-        alias_targets: list.alias_targets.into_iter().map(Into::into).collect(),
+        builtin: vec![Provider::Openai, Provider::Anthropic, Provider::Gemini],
+        alias_targets: list
+            .alias_targets
+            .into_iter()
+            .filter_map(Provider::api)
+            .collect(),
         keys: list
             .keys
             .into_iter()
-            .map(|key| KeyStatus {
-                provider: key.provider().into(),
-                variable: key.variable().into(),
-                source: match key.source() {
-                    providers::KeySource::Environment => KeySource::Environment,
-                    providers::KeySource::Saved => KeySource::Saved,
-                    providers::KeySource::Absent => KeySource::Absent,
-                },
-                saved: key.saved(),
+            .filter_map(|key| {
+                Some(KeyStatus {
+                    provider: Provider::api(key.provider())?,
+                    variable: key.variable().into(),
+                    source: match key.source() {
+                        providers::KeySource::Environment => KeySource::Environment,
+                        providers::KeySource::Saved => KeySource::Saved,
+                        providers::KeySource::Absent => KeySource::Absent,
+                    },
+                    saved: key.saved(),
+                })
             })
             .collect(),
         custom: list
             .custom
             .into_iter()
-            .map(|(name, custom)| CustomProvider {
-                name: name.to_string(),
-                target: match custom {
-                    providers::CustomView::Alias { provider } => Target::Alias {
-                        provider: provider.into(),
+            .filter_map(|(name, custom)| {
+                Some(CustomProvider {
+                    name: name.to_string(),
+                    target: match custom {
+                        providers::CustomView::Alias { provider } => Target::Alias {
+                            provider: Provider::api(provider)?,
+                        },
+                        providers::CustomView::Endpoint { api, url, key } => Target::Endpoint {
+                            api: api.into(),
+                            url: url.as_str().to_owned(),
+                            key,
+                        },
                     },
-                    providers::CustomView::Endpoint { api, url, key } => Target::Endpoint {
-                        api: api.into(),
-                        url: url.as_str().to_owned(),
-                        key,
-                    },
-                },
+                })
             })
             .collect(),
     })
 }
 
-/// `login <provider>`: save an API key. The key arrives in the IPC body only; it is never
-/// logged, echoed or returned.
+/// Save an API provider's key. The key arrives in the IPC body only; it is never logged, echoed
+/// or returned.
 #[tauri::command]
 #[specta::specta]
 pub async fn provider_key_save(
@@ -215,7 +214,7 @@ pub async fn provider_key_save(
         .map_err(Failure::Account)
 }
 
-/// `logout <provider>`: forget the saved key; the environment variable is untouched.
+/// Forget an API provider's saved key; the environment variable is untouched.
 #[tauri::command]
 #[specta::specta]
 pub async fn provider_key_remove(
@@ -241,12 +240,9 @@ pub async fn provider_custom_save(
     let name: config::Backend = name.trim().parse().map_err(Failure::Invalid)?;
     let custom = match target {
         Target::Alias { provider } => providers::Custom::Alias {
-            provider: config::Provider::from(provider).try_into().map_err(|_| {
-                Failure::Invalid(format!(
-                    "{} uses a native CLI and cannot be aliased by a custom provider.",
-                    config::Provider::from(provider)
-                ))
-            })?,
+            provider: config::Provider::from(provider)
+                .try_into()
+                .map_err(Failure::Invalid)?,
         },
         Target::Endpoint { api, url, .. } => providers::Custom::Endpoint {
             api: api.into(),

@@ -272,7 +272,7 @@ export const scenarios: Scenario[] = [
     },
     run: async (app) => {
       const starting = await app.chat.createFromDialog("repo / master");
-      assert.match(starting, /No agent or provider is ready/, `targetless New chat explains why no target is set: ${starting}`);
+      assert.match(starting, /No target is available/, `targetless New chat explains why no target is set: ${starting}`);
       assert.equal(await app.chat.selected(), "Choose a model");
       await app.chat.show("Graph");
       await app.graph.node("a:other", (node) => node.label === "other: not checked", "a targetless session draws its declarations");

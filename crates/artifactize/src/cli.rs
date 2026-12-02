@@ -142,18 +142,6 @@ pub enum Command {
     VerifyWorker { run_id: RunId },
     #[command(name = "__execute", hide = true)]
     VerifyExecution { run_id: RunId },
-    /// Sign in with Codex (ChatGPT) in the system browser, or save an API key read from stdin.
-    /// Claude Agent runs its own CLI sign-in and keeps its own login.
-    Login {
-        #[arg(value_enum)]
-        provider: account::LoginTarget,
-    },
-    /// Revoke and remove artifactize's own Codex tokens, or forget a saved API key.
-    /// Claude Agent runs its own CLI logout.
-    Logout {
-        #[arg(value_enum)]
-        provider: account::LoginTarget,
-    },
     /// List, add or remove the custom providers an Agent profile's backend may name.
     Provider {
         #[command(subcommand)]

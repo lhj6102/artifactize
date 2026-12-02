@@ -70,36 +70,33 @@ impl Inventory {
         }
     }
 
-    /// Read the credentials of this profile without authenticating, refreshing, or initiating HTTP.
-    pub fn read(
-        providers: Option<&crate::auth::Location>,
-        codex: Option<&crate::auth::Location>,
-    ) -> Self {
-        Self::read_values(providers, codex).unwrap_or_else(|_| Self::withheld())
+    /// Read the credentials of this profile without authenticating, refreshing, or initiating
+    /// HTTP: the saved API keys and custom keys, and the tokens of the Codex CLI's own store.
+    pub fn read(providers: Option<&crate::auth::Location>) -> Self {
+        Self::read_values(providers).unwrap_or_else(|_| Self::withheld())
     }
 
     /// Read credentials for a boundary that must report an unavailable inventory.
-    pub fn try_read(
-        providers: Option<&crate::auth::Location>,
-        codex: Option<&crate::auth::Location>,
-    ) -> Result<Self, String> {
+    pub fn try_read(providers: Option<&crate::auth::Location>) -> Result<Self, String> {
         // A refused location is harmless only when it holds no credential file.
         if let Some(location) = providers {
             location.refusal(crate::auth::providers::FILE)?;
         }
-        if let Some(location) = codex {
-            location.refusal(crate::auth::codex::CREDENTIALS)?;
-        }
-        Self::read_values(providers, codex)
+        Self::read_values(providers)
     }
 
-    fn read_values(
-        providers: Option<&crate::auth::Location>,
-        codex: Option<&crate::auth::Location>,
-    ) -> Result<Self, String> {
+    fn read_values(providers: Option<&crate::auth::Location>) -> Result<Self, String> {
         let providers = crate::auth::providers::secret_values(providers)?;
-        let codex = crate::auth::codex::secret_values(codex)?;
+        let codex = crate::auth::codex::secret_values()?;
         Ok(Self::new(providers.chain(codex)))
+    }
+
+    /// The keys saved at `providers` only, for Chat: its agents keep their own sign-ins, which
+    /// artifactize does not read, while the Codex reviewer's sign-in is in [`Self::read`].
+    pub fn read_keys(providers: Option<&crate::auth::Location>) -> Self {
+        crate::auth::providers::secret_values(providers)
+            .map(Self::new)
+            .unwrap_or_else(|_| Self::withheld())
     }
 
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {

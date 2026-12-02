@@ -163,7 +163,7 @@ pub(super) async fn checked_version(
         _ => Err(Failure::new(
             Code::AgentError,
             format!(
-                "Claude Code {} is older than {MINIMUM_VERSION}, which the claude-agent backend needs; run `claude update`.",
+                "Claude Code {} is older than {MINIMUM_VERSION}, which the claude backend needs; run `claude update`.",
                 version.map_or_else(
                     || "of an unknown version".into(),
                     |version| version.to_string()

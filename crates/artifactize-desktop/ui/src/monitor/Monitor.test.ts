@@ -68,6 +68,10 @@ const saved = {
 } satisfies ChatSession;
 
 /** The backend: `snapshot` answers every browse; the calls are recorded. */
+/** What `agents_set_up` answers: whether an agent or API provider is set up (J-ONBOARD); unset,
+ * the app is never asked to onboard. */
+let setUp: boolean | null = null;
+
 function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: (scan: number) => CurrentView } = { view: current }, outside: string | null = null, latest: ChatSession | null = saved, open?: (id: string) => Promise<BrowseView> | undefined) {
   const calls: { command: string; args: unknown }[] = [];
   let scans = 0;
@@ -84,6 +88,12 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
       switch (command) {
         case "launch":
           return launch;
+        case "agents_set_up":
+          return setUp;
+        case "agents_catalog":
+        case "chat_agents_list":
+        case "chat_trust_list":
+          return [];
         case "human_search":
           return {
             reviews: snapshot().waiting.map((row) => ({
@@ -305,19 +315,39 @@ it("expands a clicked branch to its timeline and moves through the timelines wit
   expect(screen.queryByRole("listbox", { name: "Waiting reviews" })).toBeNull();
 });
 
-it("reopens Settings on Providers from the bar and shortcut", async () => {
+it("reopens Settings on Agents from the bar and shortcut", async () => {
   backend(monitor(), () => browseView(1));
   render(App);
   const gear = await screen.findByRole("button", { name: "Settings" });
   await fireEvent.click(gear);
   const settings = await screen.findByRole("dialog", { name: "Settings" });
-  await fireEvent.click(within(settings).getByRole("tab", { name: "Remote" }));
-  expect(within(settings).getByRole("tab", { name: "Remote" }).getAttribute("aria-selected")).toBe("true");
+  await fireEvent.click(within(settings).getByRole("tab", { name: "Remote store" }));
+  expect(within(settings).getByRole("tab", { name: "Remote store" }).getAttribute("aria-selected")).toBe("true");
   await fireEvent.click(within(settings).getByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
   await fireEvent.keyDown(window, { key: ",", ctrlKey: true });
   const reopened = await screen.findByRole("dialog", { name: "Settings" });
-  expect(within(reopened).getByRole("tab", { name: "Providers" }).getAttribute("aria-selected")).toBe("true");
+  expect(within(reopened).getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
+});
+
+it("opens Settings on Agents at start for a person with no agent or API provider set up, and only then", async () => {
+  try {
+    setUp = false;
+    backend(monitor(), () => browseView(1));
+    render(App);
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    expect(within(settings).getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
+    cleanup();
+    clearMocks();
+    setUp = true;
+    const { calls } = backend(monitor(), () => browseView(1));
+    render(App);
+    await waitFor(() => expect(calls.some((call) => call.command === "agents_set_up")).toBe(true));
+    await screen.findByRole("button", { name: "Settings" });
+    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+  } finally {
+    setUp = null;
+  }
 });
 
 it("lists the composer's shortcuts in Conversation Help instead of branch navigation", async () => {

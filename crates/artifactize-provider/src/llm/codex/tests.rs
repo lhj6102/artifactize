@@ -127,7 +127,7 @@ fn rejected_credentials_say_how_to_sign_in_again() {
         message.starts_with("Unauthorized (HTTP 401) Sign in again"),
         "{message}"
     );
-    assert!(message.contains("artifactize login codex"), "{message}");
+    assert!(message.contains("`codex login`"), "{message}");
     let failed = json!({
         "type":"response.failed",
         "response":{"error":{"code":"server_error","message":"Model failed"}},

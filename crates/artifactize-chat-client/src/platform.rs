@@ -425,7 +425,7 @@ pub(crate) fn ssh(target: &crate::Host) -> Result<crate::Channel, String> {
         "__relay".into(),
     ]);
     let mut daemon = ssh.command(args).map_err(|err| err.to_string())?;
-    let inventory = artifactize_provider::secret::Inventory::read(None, None);
+    let inventory = artifactize_provider::secret::Inventory::read_keys(None);
     daemon
         .env_clear()
         .envs(std::env::vars_os().filter(|(_, value)| !inventory.contains(&os_text(value))));

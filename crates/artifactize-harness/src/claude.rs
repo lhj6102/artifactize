@@ -1,4 +1,4 @@
-//! The `claude-agent` backend: the user's own Claude Code, signed in with `claude auth login`,
+//! The `claude` backend: the user's own Claude Code, signed in with `claude auth login`,
 //! runs each review. artifactize starts `claude -p` in stream-json mode, offers the eval's
 //! tools as one MCP server it hosts in its own process, and reads the conversation back. It
 //! never reads Claude Code's login, performs OAuth itself, or changes Claude Code's requests.
@@ -261,7 +261,7 @@ impl Turn<'_> {
         let cwd_dir = host.directory("artifactize-claude-").map_err(|error| {
             Failure::new(
                 Code::AgentError,
-                format!("Cannot create isolated directory for claude-agent eval: {error}."),
+                format!("Cannot create isolated directory for claude eval: {error}."),
             )
         })?;
         let launch = Launch {
