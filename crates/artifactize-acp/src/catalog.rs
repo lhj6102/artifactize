@@ -1149,8 +1149,12 @@ fn probe_args(spec: &AgentSpec) -> Vec<String> {
 
 /// Sign out an ACP agent cleanly via its ACP `logout` method inside an isolated empty private
 /// tempdir outside any Git checkout.
-pub(crate) async fn logout_spec(spec: &AgentSpec, inventory: &Inventory) -> Result<(), String> {
-    let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", None)
+pub(crate) async fn logout_spec(
+    spec: &AgentSpec,
+    repo: Option<&Path>,
+    inventory: &Inventory,
+) -> Result<(), String> {
+    let probe_dir = crate::workspace::isolated_probe("artifactize-acp-logout-", repo)
         .map_err(|error| format!("Cannot create {} logout directory: {error}.", spec.name))?;
     let args = probe_args(spec);
     let redactor = inventory.stream_with(spec.known_secrets());
@@ -1158,7 +1162,7 @@ pub(crate) async fn logout_spec(spec: &AgentSpec, inventory: &Inventory) -> Resu
         spec,
         Arguments::Launch(&args),
         &probe_dir,
-        None,
+        repo,
         &spec.build_env(true),
         redactor.clone(),
     )

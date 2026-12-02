@@ -1473,6 +1473,20 @@ fn antigravity_uses_native_login_and_isolated_status_and_models() {
     }
 }
 
+// A status read for a workspace never runs a CLI found inside it, even through an absolute
+// PATH entry: the isolated probe directory is not the boundary, the workspace is.
+#[test]
+fn sign_in_status_never_runs_a_cli_inside_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    copy_native("claude", &workspace);
+    run_catalog_case("status-inside", &[&workspace], root.path());
+    assert!(
+        !root.path().join("events.jsonl").exists(),
+        "ACP-PRESET-OUTSIDE: the workspace CLI never ran for its status"
+    );
+}
+
 #[test]
 fn claude_signs_in_and_out_with_its_own_commands() {
     let root = tempfile::tempdir().unwrap();
@@ -1691,6 +1705,15 @@ async fn native_catalog_fixture() {
                 }
             }
             "logout" => sign_in::logout(&id, &State::at(&state), None, &Inventory::default()).await.unwrap(),
+            "status-inside" => {
+                let claude: AgentId = "claude".parse().unwrap();
+                let status = sign_in::status(&claude, &State::at(&state), Some(&workspace), &Inventory::default()).await;
+                assert!(
+                    !matches!(status.state, sign_in::State::SignedIn { .. }),
+                    "ACP-PRESET-OUTSIDE: no status read from a workspace CLI: {:?}",
+                    status.state
+                );
+            }
             "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();

@@ -66,12 +66,16 @@ fn preset(agent: &AgentId) -> Result<&'static Preset, String> {
     preset_by_id(agent.as_str()).ok_or_else(|| format!("{agent} is not a built-in agent."))
 }
 
-/// Where the agent's CLI is and its version, or the status that says it cannot run.
-async fn cli(preset: &Preset) -> Result<(PathBuf, Option<semver::Version>), Box<Status>> {
+/// Where the agent's CLI is and its version, or the status that says it cannot run. A CLI
+/// that resolves inside `repo` is refused like any launch there (ACP-PRESET-OUTSIDE).
+async fn cli(
+    preset: &Preset,
+    repo: Option<&std::path::Path>,
+) -> Result<(PathBuf, Option<semver::Version>), Box<Status>> {
     let spec = AgentSpec::of_cli(preset);
     let environment = spec.build_env(true);
     let directory =
-        crate::workspace::isolated_probe("artifactize-acp-version-", None).map_err(|error| {
+        crate::workspace::isolated_probe("artifactize-acp-version-", repo).map_err(|error| {
             Box::new(Status::of(State::Failed {
                 error: format!("Cannot create a directory to check {}: {error}.", spec.name),
             }))
@@ -86,7 +90,7 @@ async fn cli(preset: &Preset) -> Result<(PathBuf, Option<semver::Version>), Box<
             version: &spec.version_args,
         },
         directory.path(),
-        None,
+        repo,
         &environment,
         PROBE_TIMEOUT,
         CancellationToken::new(),
@@ -137,12 +141,12 @@ pub async fn status(
         Ok(preset) => preset,
         Err(error) => return Status::of(State::Failed { error }),
     };
-    let (path, version) = match cli(preset).await {
+    let (path, version) = match cli(preset, repo).await {
         Ok(found) => found,
         Err(status) => return *status,
     };
     let state = match preset.agent().sign_in {
-        SignIn::Commands { status, .. } => command_status(preset, status, inventory).await,
+        SignIn::Commands { status, .. } => command_status(preset, status, repo, inventory).await,
         SignIn::Acp { .. } | SignIn::Terminal { .. } => {
             probe_status(preset, agent, acp, repo, inventory).await
         }
@@ -156,10 +160,15 @@ pub async fn status(
 }
 
 /// Run the CLI's own status command; its exit and words say whether it is signed in.
-async fn command_status(preset: &Preset, args: &[&str], inventory: &Inventory) -> State {
+async fn command_status(
+    preset: &Preset,
+    args: &[&str],
+    repo: Option<&std::path::Path>,
+    inventory: &Inventory,
+) -> State {
     let spec = AgentSpec::of_cli(preset);
     let redactor = inventory.stream_with(spec.known_secrets());
-    let output = match run_cli(&spec, args).await {
+    let output = match run_cli(&spec, args, repo).await {
         Ok(output) => output,
         Err(error) => return State::Failed { error },
     };
@@ -226,7 +235,7 @@ async fn probe_status(
         Ok(spec) => spec,
         Err(error) => return State::Failed { error },
     };
-    match probe_spec(&spec, None, true, inventory).await {
+    match probe_spec(&spec, repo, true, inventory).await {
         AgentAvailability::Ready { .. } => State::SignedIn { account: None },
         AgentAvailability::NotSetUp { .. } => State::SignedOut,
         AgentAvailability::Missing { reason } => match preset.adapter() {
@@ -250,15 +259,21 @@ async fn probe_status(
     }
 }
 
-async fn run_cli(spec: &AgentSpec, args: &[&str]) -> Result<process::Output, String> {
+/// Run the CLI's own command in an empty private directory; with `repo`, a CLI resolved
+/// inside it is refused.
+async fn run_cli(
+    spec: &AgentSpec,
+    args: &[&str],
+    repo: Option<&std::path::Path>,
+) -> Result<process::Output, String> {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let directory = crate::workspace::isolated_probe("artifactize-acp-sign-in-", None)
+    let directory = crate::workspace::isolated_probe("artifactize-acp-sign-in-", repo)
         .map_err(|error| format!("Cannot create a directory to run {}: {error}.", spec.name))?;
     process::run_isolated(
         spec,
         Arguments::Launch(&args),
         directory.path(),
-        None,
+        repo,
         &spec.build_env(true),
         PROBE_TIMEOUT,
         CancellationToken::new(),
@@ -280,7 +295,7 @@ pub async fn logout(
         SignIn::Commands { logout, .. } => {
             let spec = AgentSpec::of_cli(preset);
             let redactor = inventory.stream_with(spec.known_secrets());
-            let output = run_cli(&spec, logout).await?;
+            let output = run_cli(&spec, logout, repo).await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -293,7 +308,7 @@ pub async fn logout(
                 })
             }
         }
-        SignIn::Acp { .. } => logout_spec(&resolve_spec(agent, acp, repo)?, inventory).await,
+        SignIn::Acp { .. } => logout_spec(&resolve_spec(agent, acp, repo)?, repo, inventory).await,
         SignIn::Terminal { .. } => Err(format!(
             "{name} signs out only in its own terminal; sign out there, then check again."
         )),
@@ -331,11 +346,13 @@ pub async fn login_with(
             ));
         }
     };
-    cli(preset).await.map_err(|status| match status.state {
-        State::Missing => format!("{name} (`{}`) is not on the PATH.", preset.agent().program),
-        State::TooOld { error } | State::Failed { error } => error,
-        _ => format!("{name} cannot sign in."),
-    })?;
+    cli(preset, None)
+        .await
+        .map_err(|status| match status.state {
+            State::Missing => format!("{name} (`{}`) is not on the PATH.", preset.agent().program),
+            State::TooOld { error } | State::Failed { error } => error,
+            _ => format!("{name} cannot sign in."),
+        })?;
     let spec = AgentSpec::of_cli(preset);
     let redactor = inventory.stream_with(spec.known_secrets());
     let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", None)
