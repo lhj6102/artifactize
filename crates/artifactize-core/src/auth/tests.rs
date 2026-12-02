@@ -115,9 +115,9 @@ fn credential_storage_rejects_repositories_and_symlink_escapes() {
         panic!("auth storage inside --repo");
     };
     assert!(
-        refusal.starts_with("Codex sign-in storage ")
+        refusal.starts_with("Codex sign-in lock storage ")
             && refusal.contains("auth is inside the reviewed repository ")
-            && refusal.ends_with("or set ARTIFACTIZE_CODEX_AUTH_FILE."),
+            && refusal.ends_with("Use a state directory outside it."),
         "{refusal}"
     );
     crate::test_declaration::write(&(repo), repo.join("index.artf"), "{}").unwrap();

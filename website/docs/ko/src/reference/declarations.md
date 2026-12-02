@@ -184,4 +184,3 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 
 - **프로그램 찾기**: 경로 없는 실행 파일 이름(`python3`, `cargo`)은 `PATH`에서 찾습니다(Windows에서는 `PATHEXT`를 써서 `npx`로 `npx.cmd`를 찾습니다). `/`가 들어간 상대 실행 파일(`./tools/check`)은 폴더와 aspect라면 Artifact가 허용한 범위 안에서, 파일 Artifact라면 그 파일이 있는 폴더 아래에서, Live 대상이라면 프로젝트 루트 아래에서 찾습니다. `..`와 심볼릭 링크는 언제나 거부합니다.
 - **경로 대소문자**: 논리 경로는 모든 OS에서 대소문자를 구분해 맞춥니다. 대소문자를 구분하지 않는 macOS와 Windows 볼륨에서는 디스크에 실제로 적힌 철자까지 같은지 확인합니다.
-- **파일과 URL 열기**: `artifactize login codex`는 로그인을 마치도록 시스템 브라우저를 엽니다.

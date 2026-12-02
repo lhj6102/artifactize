@@ -48,17 +48,17 @@ The desktop app includes the `artifactize` CLI:
 
 ## 2. Connect AI backends (optional)
 
-Runtime and Human evals need no model service, so you can go straight to [First Project in 5 Minutes](guide.md) now. When you use Agent evals, connect only the backends they declare (or configure them in the desktop app under **Settings → Providers**):
+Runtime and Human evals need no model service, so you can go straight to [First Project in 5 Minutes](guide.md) now. When you use Agent evals, set up only the backends they declare. An agent signs in with its own CLI, and artifactize uses that sign-in; an API provider takes a key from its environment variable. In the desktop app, **Settings → Agents** does both: it runs an agent's own sign-in and saves API keys.
 
-| Backend | Sign-in / API key setup | List available models |
+| Backend | Set up | List available models |
 |---|---|---|
-| `codex` | `artifactize login codex` (ChatGPT plan sign-in via browser; or set `ARTIFACTIZE_CODEX_AUTH_FILE=~/.codex/auth.json`) | `artifactize models codex` |
-| `claude-agent` | `artifactize login claude-agent` (uses installed `claude` CLI 2.1.248+ and its `claude auth login`) | `artifactize models claude-agent` |
-| `openai` | `artifactize login openai` (paste key on stdin) or set `OPENAI_API_KEY` | `artifactize models openai` |
-| `anthropic` | `artifactize login anthropic` or set `ANTHROPIC_API_KEY` | `artifactize models anthropic` |
-| `gemini` | `artifactize login gemini` or set `GEMINI_API_KEY` | `artifactize models gemini` |
+| `claude` | Sign in to Claude Code 2.1.248+: `claude auth login` | `artifactize models claude` |
+| `codex` | Sign in to the Codex CLI: `codex login` (artifactize reads that sign-in and refreshes it there when it expires) | `artifactize models codex` |
+| `openai` | Set `OPENAI_API_KEY` | `artifactize models openai` |
+| `anthropic` | Set `ANTHROPIC_API_KEY` | `artifactize models anthropic` |
+| `gemini` | Set `GEMINI_API_KEY` | `artifactize models gemini` |
 
-Run `artifactize doctor` at any time to check your state directory, configured credentials, desktop app, and whether a newer release is available. See [Agent evals](../concepts/evals.md#agent-evals) for custom providers and `logout`.
+Run `artifactize doctor` at any time to check your state directory, these sign-ins and keys, your desktop app, and whether a newer release is available. See [Agent evals](../concepts/evals.md#agent-evals) for custom providers.
 
 To set up Chat, including Antigravity, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). `artifactize doctor` does not check Chat.
 

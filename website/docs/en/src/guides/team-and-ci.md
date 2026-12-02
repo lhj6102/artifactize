@@ -24,7 +24,7 @@ artifactize --state-dir /srv/artifactize server run --listen 127.0.0.1:8417
 
 ## 2. Sign in on developer machines (`artifactize remote`) {#remote-review-store-client}
 
-Configure the store client in your local state (or in the desktop app under **Settings → Remote**), never in `.artf` files:
+Configure the store client in your local state (or in the desktop app under **Settings → Remote store**), never in `.artf` files:
 
 ```sh
 printf '%s\n' "$TOKEN" | artifactize remote login https://reviews.example/

@@ -21,10 +21,10 @@ Click the brand or press `Ctrl+K` to open the command palette. Use **Show or hid
 
 ## Chat: work with an agent {#chat}
 
-A Chat session works in its branch's worktree. If you check out a different branch there, switch back or use **Move** to continue from a different checkout. An ACP coding agent uses its own tools; a direct provider model uses Chat's file and command tools. To work with Verify in Chat, use the [Artifactize MCP plugin](#connect-chat-to-verify).
+A Chat session works in its branch's worktree. If you check out a different branch there, switch back or use **Move** to continue from a different checkout. An agent runs over ACP with its own tools; an API provider's model uses Chat's file and command tools. To work with Verify in Chat, use the [Artifactize MCP plugin](#connect-chat-to-verify).
 
 1. Click **New chat** and choose a live branch. Chat suggests the branch's last available target or chooses an available model or agent. You can click **Create** without a target and use **Graph** to view Current. Choose a target in the composer before sending a message. The Pane lists sessions by project, with the newest first and the branch shown on each row. The first message gives a session its title.
-2. Open the selector below the message box to choose a Chat agent or a provider model for the next turn. Use **Manage chat agents** to open **Settings → Chat Agents**, or **Connect provider** for **Settings → Providers**.
+2. Open the selector below the message box to choose a model for the next turn: each ready agent and each API provider set up lists its models, in the order **Settings → Agents** lists them. **Manage agents** opens **Settings → Agents**.
 3. Write a message and click **Send** or press Enter; Shift+Enter starts a new line. If **Trust workspace** opens for an ACP agent, check the agent, scope and executable before choosing **Trust and continue**. The response appears as the turn runs. Answer any permission request in the conversation. **Stop** or Esc in the composer interrupts the turn without deleting the conversation or cancelling a Run that Verify already accepted.
 4. Switch the session to **Graph** to see its branch's Current: the worktree's current declarations and what would happen on the next verify, much like `artifactize status`. **Refresh** scans again, and Current is where you [read definitions](#read-definitions-in-current). The composer floats over the graph, so you can write to the agent while you look at it.
 5. With the MCP plugin connected, ask the agent to verify its work. Keep the returned Run ID and check the Run in **Verify**. Give pending sign-offs to a person in **Review**.
@@ -44,7 +44,7 @@ cargo install --path crates/artifactize-chat --locked
 cargo install --path crates/artifactize-chat-cli --locked
 ```
 
-Chat starts automatically when needed. Its conversations are separate from Verify state. For direct models, [connect Codex or an API-key provider](../getting-started/install.md#2-connect-ai-backends-optional). To use ACP instead, install a coding agent and choose it with `--agent`. `artifactize-chat doctor` shows the Chat agent catalog and Workspace Trust records; it does not launch an agent.
+Chat starts automatically when needed. Its conversations are separate from Verify state. For direct models, [set up an API provider](../getting-started/install.md#2-connect-ai-backends-optional). To use an agent, install its CLI, sign in with `artifactize-chat login AGENT` (or in the CLI itself), and choose it with `--agent`; Codex and Claude Code run over their ACP adapters. `artifactize-chat doctor` shows the Chat agent catalog and Workspace Trust records; it does not launch an agent.
 
 ```sh
 artifactize-chat run . "Summarize this project" --detach
@@ -66,7 +66,7 @@ Pass the same `--host` to other Chat commands. Workspace paths are on that machi
 
 ### Use Antigravity in Chat
 
-Install Google's Antigravity CLI (`agy` 1.5.1 or newer) on the Chat host and put it on `PATH`. If you already signed in with Google, Chat uses that sign-in. Otherwise, run `artifactize-chat login antigravity`, open the Google link and paste the code back in the terminal. Antigravity keeps its own sign-in. Use `artifactize-chat models antigravity` to see its models, `--agent antigravity` to select it, and `artifactize-chat logout antigravity` to sign out. For Agent evals, use the `gemini` API-key backend instead.
+Install Google's Antigravity CLI (`agy` 1.5.1 or newer) on the Chat host and put it on `PATH`. If you already signed in with Google, Chat uses that sign-in. Otherwise, run `artifactize-chat login antigravity`, open the Google link and paste the code back in the terminal. Antigravity keeps its own sign-in, and is Chat only: it allows no third-party harness. Use `artifactize-chat models antigravity` to see its models, `--agent antigravity` to select it, and `artifactize-chat logout antigravity` to sign out. For Agent evals, use the `gemini` API-key backend instead.
 
 ### Workspace Trust
 
@@ -120,7 +120,8 @@ Use [**Point**](viewer-plugins.md#point-into-the-active-review) in a supported v
 
 ## Settings {#settings}
 
-- **Providers** connects built-in or custom providers and lists their available models. A direct provider model can be selected in Chat; Agent evals declare a backend and model in their profile.
-- **Chat Agents** manages ACP coding agents and Workspace Trust. Select **Antigravity** here to sign in or out and list models.
-- **Remote** signs in to the [team review store](team-and-ci.md), checks status, previews a push, or pushes results.
-- **Limits** sets the sign-off idle grace for future Runs. The Settings header shows your reviewer name and, except on Microsoft Store installations (which update through the Store), a notice when a newer stable release is available that opens update instructions. Artifactize doesn't download or install updates for you.
+- **Agents** lists the agents (Claude, Codex, Antigravity and the other built-in ones, Registry installs and custom agents) and the API providers (OpenAI, Anthropic, Gemini API and custom providers), each with whether it is connected and whether it serves Chat and Review. An agent is set up by signing in to its own CLI: **Sign in** and **Sign out** run that CLI's own commands, and **Check again** asks it again. Its setup also says how Chat and Review run, offers **Install** for a missing Chat adapter after showing its pinned version, and lists the workspaces Chat trusted it in, each with **Revoke**. An API provider takes a key; a key in its environment variable is used first. **List models** lists what each one offers, and for which of Chat and Review. When the app starts with nothing set up, Settings opens here.
+- **Limits** sets the sign-off idle grace for future Runs.
+- **Remote store** signs in to the [team review store](team-and-ci.md), checks status, previews a push, or pushes results.
+
+The Settings header shows your reviewer name and, except on Microsoft Store installations (which update through the Store), a notice when a newer stable release is available that opens update instructions. Artifactize doesn't download or install updates for you.

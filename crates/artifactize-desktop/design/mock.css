@@ -1439,7 +1439,7 @@
   font-size: var(--text-small);
 }
 
-/* Settings: a wide dialog with text tabs; Providers is a list beside a setup. */
+/* Settings: a wide dialog with text tabs; Agents is a list beside a setup. */
 /* Settings keeps one size on every tab and in every state; only a smaller window shrinks it. */
 .m-settings {
   top: 48px;
@@ -2144,7 +2144,7 @@
   color: var(--ink-bright);
 }
 /* The model menu: raised, opening upward from the selector; a group label per provider, a row
-   per model, the session's on the selection; Connect provider after a group line. */
+   per model, the session's on the selection; Manage agents after a group line. */
 .m-menu {
   position: absolute;
   width: 300px;

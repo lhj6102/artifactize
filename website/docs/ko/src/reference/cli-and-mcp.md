@@ -42,12 +42,11 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `cache list` | `--history` | 각 재사용 키의 최신(또는 전체) 캐시 기록을 나열합니다. | `0` |
 | `cache show KEY` | `--history` | 64자리 16진수 `KEY`의 캐시 기록을 JSON으로 출력합니다. | `0` (`4` 기록 없음) |
 | `cache rm KEY` | — | 해당 `KEY`의 로컬 캐시 기록을 삭제합니다. | `0` |
-| `login` / `logout` | `openai\|anthropic\|gemini\|codex\|claude-agent` | 표준 입력으로 API 키를 저장/삭제하거나 Codex 또는 Claude Code에 로그인하거나 로그아웃합니다. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Agent eval과 Chat의 직접 연결에 쓸 사용자 지정 프로바이더를 관리합니다. | `0` |
-| `models PROVIDER` | 내장 또는 사용자 지정 프로바이더 이름 | 해당 프로바이더에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
+| `models BACKEND` | `claude`, `codex`, API 프로바이더나 사용자 지정 프로바이더 이름 | 해당 백엔드에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
 | `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | 팀 리뷰 저장소 연결을 설정하고 결과를 동기화합니다. `summary`는 최상위 `executionPaths`를 공유하고 `execution.provenance.repoPath` 및 `execution.provenance.executionPaths`가 포함된 전체 `execution` 객체는 제외합니다. `full`은 `execution` 객체를 포함합니다. | `0` (`status` 미로그인 시 `1`) |
 | `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | 팀 리뷰 저장소 서버를 실행하고 토큰과 기록을 관리합니다. | `0` |
-| `doctor` | `--repo PATH` | Verify를 실행할 준비가 됐는지 확인합니다. 상태 디렉터리, 스키마, 제한 설정, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱과 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
+| `doctor` | `--repo PATH` | Verify를 실행할 준비가 됐는지 확인합니다. 상태 디렉터리, 스키마, 제한 설정, 에이전트 로그인과 API 키, 팀 리뷰 저장소, 데스크톱 앱과 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
 | `limits` | `--signoff-idle-grace SECONDS` | 같은 상태 디렉터리를 쓰는 Run에 공통으로 적용할 한도를 `$STATE/limits.json`에서 조회하거나 설정합니다. | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | 처리할 요청이 남아 있지 않은 Run(`GREEN`/`RED`/`ERROR`/`INCOMPLETE`)의 임시 출력 폴더를 삭제하고 Agent 세션을 정리합니다. `--older-than`을 생략하면 정리 대상인 Run은 완료된 시점과 관계없이 모두 정리하며, `YELLOW` 및 실행 중 Run은 건너뜁니다. | `0` |
 | `monitor [PATH \| --repo PATH \| --all]` | `--json` | 데스크톱 앱의 **Verify**를 엽니다. `PATH`나 `--repo PATH`를 지정하면 처음에 해당 브랜치나 프로젝트 폴더를 선택합니다. 기본값인 `--all`은 아무 항목도 선택하지 않습니다. `--json`을 쓰면 앱을 열지 않고 현재 목록을 출력합니다. `branches`에는 브랜치별 Run 목록, `selected`에는 선택한 항목(없으면 `null`), `unreadable`에는 읽지 못한 항목이 담깁니다. | `0` |
@@ -57,7 +56,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 
 ## 상태 디렉터리, 캐시, `limits.json` {#state-cache-and-limits}
 
-Verify는 로컬 Run 기록, 캐시, Agent 리뷰 대화, 팀 리뷰 저장소 설정을 저장소 바깥의 상태 디렉터리에 보관합니다. 경로 우선순위는 `--state-dir PATH` → `$ARTIFACTIZE_STATE_HOME` → `$XDG_STATE_HOME/artifactize` → Windows의 `%LOCALAPPDATA%\artifactize` 또는 Linux·macOS의 `~/.local/state/artifactize`입니다. Microsoft Store 패키지는 별도 상태 디렉터리를 사용합니다. Chat 대화와 저장된 프로바이더 자격 증명은 Verify 상태와 별도로 보관합니다. Claude Code는 로그인 정보를 따로 보관합니다.
+Verify는 로컬 Run 기록, 캐시, Agent 리뷰 대화, 팀 리뷰 저장소 설정을 저장소 바깥의 상태 디렉터리에 보관합니다. 경로 우선순위는 `--state-dir PATH` → `$ARTIFACTIZE_STATE_HOME` → `$XDG_STATE_HOME/artifactize` → Windows의 `%LOCALAPPDATA%\artifactize` 또는 Linux·macOS의 `~/.local/state/artifactize`입니다. Microsoft Store 패키지는 별도 상태 디렉터리를 사용합니다. Chat 대화와 데스크톱 앱에 저장한 API 키는 Verify 상태와 별도로 보관합니다. 로그인 정보는 Claude Code, Codex CLI 같은 각 에이전트의 CLI가 따로 보관합니다.
 
 같은 상태 디렉터리를 사용하는 모든 Run에 공통으로 적용할 한도가 필요하면 `$STATE/limits.json`에서 설정하세요.
 
@@ -132,7 +131,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 | `request_show` | **`id`** | 저장된 요청의 전체 JSON을 조회합니다. |
 | `session_show` | **`reference`**, 선택적 `summary` (불리언, 기본 `false`) | 저장된 Agent 리뷰 대화(또는 요약)를 조회합니다. |
 | `tools_check` | 선택적 `eval`, 또는 `artifact`, `audience` (`"agent"\|"human"`), `tool` | 선언된 리뷰 도구를 정적으로 검증합니다. |
-| `doctor` | 없음 | Verify를 실행할 준비가 됐는지 확인합니다. 로컬 상태, 자격 증명, 팀 리뷰 저장소, 데스크톱 앱과 최신 릴리스를 점검합니다. |
+| `doctor` | 없음 | Verify를 실행할 준비가 됐는지 확인합니다. 로컬 상태, 에이전트 로그인과 API 키, 팀 리뷰 저장소, 데스크톱 앱과 최신 릴리스를 점검합니다. |
 | `models` | **`provider`** | 내장 또는 사용자 지정 프로바이더의 모델 ID 목록을 조회합니다. |
 | `remote_status` | 없음 | 팀 리뷰 저장소 설정과 연결 가능 여부를 확인합니다. |
 | `cache_show` | **`key`**, 선택적 `history` (불리언, 기본 `false`) | 64자리 16진수 재사용 키의 캐시 기록을 조회합니다. |
@@ -147,7 +146,7 @@ MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상
 
 모든 도구는 `title`과 구조화된 결과의 `outputSchema`를 선언합니다. `isError`인 결과에는 그 대신 `{"code":...,"message":...}`가 담깁니다. 서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
-백엔드 로그인이나 로그아웃, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
+로그인과 로그아웃, 키 저장, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
 
 ## Chat CLI {#chat-cli}
 
@@ -172,7 +171,7 @@ MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상
 | `chat-agent registry` / `chat-agent install DESCRIPTOR` | 레지스트리 항목을 표시하거나 검토한 JSON 파일에 적힌 에이전트를 그대로 설치합니다. |
 | `chat-agent trust list` / `chat-agent trust check AGENT WORKSPACE` | Workspace Trust 기록을 표시하거나, 해당 작업 공간에서 에이전트 실행을 신뢰하도록 설정했는지 확인합니다. |
 | `chat-agent trust grant WORKSPACE REQUIREMENT` / `chat-agent trust revoke AGENT SCOPE` | 검토한 요청 JSON 파일을 넘겨 신뢰를 허용하거나, 범위를 적은 JSON 파일을 넘겨 신뢰를 취소합니다. |
-| `login antigravity` / `logout antigravity` | Chat을 실행하는 컴퓨터에서 Antigravity에 로그인하거나 로그아웃합니다. |
+| `login AGENT` / `logout AGENT` | Chat을 실행하는 컴퓨터에서 에이전트 CLI의 로그인이나 로그아웃을 실행합니다. **Settings → Agents**와 같습니다. |
 | `models AGENT` | ACP 에이전트에서 제공하는 모델과 설정 옵션을 확인합니다. |
 | `doctor` | Chat 에이전트 목록과 Workspace Trust 기록을 표시합니다. 에이전트를 실행하지는 않습니다. |
 | `plugins [--configure FILE]` | Chat 플러그인 목록을 표시하거나 JSON 배열로 목록 전체를 바꿉니다. [Chat을 Verify에 연결하기](../guides/interfaces.md#connect-chat-to-verify)를 참고하세요. |
