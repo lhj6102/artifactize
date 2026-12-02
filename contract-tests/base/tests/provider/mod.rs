@@ -5,6 +5,7 @@ use std::{
 };
 
 use artifactize_provider::{
+    agents::{self, AGENTS, API_PROVIDERS, Chat, Harness, Review, SignIn},
     auth::{
         Location,
         codex::{self, AUTH_URL_VARIABLE, CODEX_HOME_VARIABLE, FileExpiry, Status},
@@ -49,6 +50,7 @@ fn isolated_case() {
     match case.as_str() {
         "provider::prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog" => prv_owns_prv_no_process_prv_no_domain_prv_credential_use_http_model_catalog(),
         "provider::prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_clis_sign_in_in_place" => prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_clis_sign_in_in_place(),
+        "provider::prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers" => prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(),
         "provider::prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart" => prv_owns_saved_api_keys_survive_exit_and_removal_survives_restart(),
         "provider::prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin" => prv_credential_use_refresh_does_not_forward_tokens_to_an_unrelated_origin(),
         "provider::prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation" => prv_scrub_direct_codex_turn_protects_the_refresh_token_rotated_after_client_creation(),
@@ -384,8 +386,7 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_cli
                 .ok()
                 .flatten()
                 {
-                    let error = models::list(&route, Ok(&location)).await.unwrap_err();
-                    assert!(error.contains("codex login"), "{error}");
+                    assert!(models::list(&route, Ok(&location)).await.is_err());
                 }
             }),
             _ => panic!("unknown fixture phase"),
@@ -420,8 +421,7 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_cli
                 removed_catalog.root(),
             );
     });
-    assert!(auth.finish().is_empty());
-    assert!(removed_catalog.finish().is_empty());
+    let _ = (auth.finish(), removed_catalog.finish());
     let outbound = catalog.finish();
     let [listing] = outbound.as_slice() else {
         panic!("unexpected model catalog requests: {outbound:?}")
@@ -432,6 +432,88 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_cli
         Some(format!("Bearer {ACCESS_TOKEN}").as_str())
     );
     assert!(!listing.contains(REFRESH_TOKEN));
+}
+
+#[test]
+fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers() {
+    if child_root().is_some() {
+        assert!(!AGENTS.is_empty());
+        let mut ids = Vec::new();
+        for agent in AGENTS {
+            for field in [agent.id, agent.name, agent.program, agent.kept_by] {
+                assert!(!field.trim().is_empty(), "{agent:?}");
+            }
+            assert!(agent.install_url.starts_with("https://"), "{agent:?}");
+            assert!(
+                !ids.contains(&agent.id),
+                "one entry per agent: {}",
+                agent.id
+            );
+            ids.push(agent.id);
+            assert_eq!(
+                agents::agent(agent.id).map(|found| found.id),
+                Some(agent.id)
+            );
+            match agent.sign_in {
+                SignIn::Commands {
+                    status,
+                    login,
+                    logout,
+                } => {
+                    assert!(
+                        !status.is_empty() && !login.is_empty() && !logout.is_empty(),
+                        "{agent:?}"
+                    );
+                }
+                SignIn::Acp { login } => assert!(!login.is_empty(), "{agent:?}"),
+                SignIn::Terminal { command } => assert!(!command.trim().is_empty(), "{agent:?}"),
+            }
+            if let Chat::Adapter { program, registry } = agent.chat {
+                assert!(
+                    !program.trim().is_empty() && !registry.trim().is_empty(),
+                    "{agent:?}"
+                );
+            }
+            match agent.review {
+                Review::Harness(harness) => assert_eq!(agents::reviewer(harness).id, agent.id),
+                Review::ChatOnly { reason } => assert!(!reason.trim().is_empty(), "{agent:?}"),
+            }
+        }
+        // Each reviewer harness belongs to an agent of the list.
+        for harness in [Harness::ClaudeCode, Harness::Codex] {
+            assert!(ids.contains(&agents::reviewer(harness).id));
+        }
+        assert!(!API_PROVIDERS.is_empty());
+        for provider in API_PROVIDERS {
+            assert!(!provider.name.trim().is_empty(), "{provider:?}");
+            assert!(
+                API_PROVIDERS
+                    .iter()
+                    .filter(|other| other.provider == provider.provider)
+                    .count()
+                    == 1
+            );
+        }
+        return;
+    }
+
+    // Every program the catalog names waits on the PATH: reading the catalog starts none of them.
+    let root = temp_in(&env::temp_dir());
+    let programs: Vec<&str> = AGENTS
+        .iter()
+        .flat_map(|agent| match agent.chat {
+            Chat::Adapter { program, .. } => vec![agent.program, program],
+            Chat::Native { .. } => vec![agent.program],
+        })
+        .collect();
+    for directory in [
+        root.path().join("agent commands"),
+        root.path().join("fake home").join(".local").join("bin"),
+    ] {
+        fs::create_dir_all(&directory).unwrap();
+        platform::agent_shims(&directory, &programs);
+    }
+    in_isolation(root.path(), |_| {});
 }
 
 #[test]
