@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}})
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{"logout":{}}}})
             }
             "session/new" => {
                 let declared = PathBuf::from(
@@ -158,6 +158,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ordered_events(&update, &prose, &secret);
                 }
                 json!({"stopReason":"end_turn"})
+            }
+            "logout" => {
+                observe("logout", json!(args))?;
+                json!({})
             }
             _ => continue,
         };
