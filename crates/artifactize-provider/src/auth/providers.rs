@@ -349,7 +349,7 @@ fn read(location: &Location) -> Result<Configuration, String> {
 
 /// What this profile has set up, without any key.
 pub fn list(location: &Location) -> Result<Providers, String> {
-    let mut inventory = Inventory::read(Some(location), Some(location));
+    let mut inventory = Inventory::read(Some(location));
     let configured = read(location).map_err(|error| inventory.scrub(&error))?;
     let (saved, refused) = match configured {
         Configuration::Saved(saved) => (saved, None),
@@ -365,7 +365,10 @@ pub fn list(location: &Location) -> Result<Providers, String> {
         })
         .collect::<Vec<_>>();
     Ok(Providers {
-        alias_targets: HttpProvider::ALL.to_vec(),
+        alias_targets: crate::agents::API_PROVIDERS
+            .iter()
+            .map(|api| api.provider)
+            .collect(),
         keys: available
             .into_iter()
             .map(|(provider, variable, key, in_environment)| {
@@ -441,7 +444,7 @@ pub async fn save_key(
 ) -> Result<(), String> {
     let Some(key_provider) = KeyProvider::of(provider) else {
         return Err(format!(
-            "{provider} signs in instead of using a key: artifactize login {provider}."
+            "{provider} signs in through its own CLI instead of using a key: codex login."
         ));
     };
     update(location, |saved| {
@@ -478,6 +481,15 @@ pub async fn save_custom(
     mut custom: Custom,
     key: KeyChange,
 ) -> Result<(), String> {
+    if let Custom::Alias { provider } = custom
+        && !crate::agents::API_PROVIDERS
+            .iter()
+            .any(|api| api.provider == provider)
+    {
+        return Err(format!(
+            "{provider} is an agent, not an API provider, and cannot be aliased."
+        ));
+    }
     update(location, |saved| {
         if let Custom::Endpoint { url, key: slot, .. } = &mut custom {
             if url.0.is_none() {

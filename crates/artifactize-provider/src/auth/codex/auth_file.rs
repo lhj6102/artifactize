@@ -1,9 +1,6 @@
-//! Parsing and inspecting a user's read-only Codex credentials.
+//! Reading the Codex CLI's store, and writing a refresh back into it.
 use super::*;
 use std::io::Read;
-
-/// A read-only auth file's token must outlive this many seconds.
-pub(super) const FILE_MARGIN: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct AuthFile {
@@ -71,22 +68,16 @@ impl<'de> Deserialize<'de> for AuthFileTokens {
     }
 }
 
-/// The access token of a Codex auth file (`{"tokens":{"access_token",...}}`), read
-/// once per use and never written. An expiring token is an error, never a refresh.
-/// Why a Codex auth file could not be read as a usable token: the expired case is a state
-/// callers may want to report on its own, so it is a variant rather than a message prefix.
+/// Why the Codex CLI's store could not be read; the message explains why.
 #[derive(Debug)]
 pub(super) enum AuthFileError {
-    /// The token in the file has expired; the message explains how to fix it.
-    Expired(String),
-    /// The file itself, or what it holds, could not be used; the message explains why.
     Unreadable(String),
 }
 
 impl std::fmt::Display for AuthFileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Expired(message) | Self::Unreadable(message) => write!(f, "{message}"),
+            Self::Unreadable(message) => write!(f, "{message}"),
         }
     }
 }
@@ -124,6 +115,9 @@ pub(crate) fn import_stamp() -> std::io::Result<Option<ImportStamp>> {
     let Some(path) = auth_file() else {
         return Ok(None);
     };
+    if crate::platform::entry_missing(&path) {
+        return Ok(None);
+    }
     let absolute = crate::platform::absolute(&path)?;
     let parent = absolute.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let file = crate::platform::open_regular(&absolute)?;
@@ -149,8 +143,10 @@ fn read_file(
     path: &Path,
     unreadable: impl Fn(&str) -> AuthFileError,
 ) -> Result<Option<AuthFileTokens>, AuthFileError> {
-    let file =
-        crate::platform::open_regular(path).map_err(|error| unreadable(&error.to_string()))?;
+    let file = match crate::platform::open_regular(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.map_err(|error| unreadable(&error.to_string()))?,
+    };
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return Err(unreadable("it is not a regular file"));
     }
@@ -179,39 +175,81 @@ pub(super) fn secret_values(path: &Path) -> Result<Vec<String>, AuthFileError> {
         .collect())
 }
 
-pub(super) fn read_auth_file_at(path: &Path, now: Timestamp) -> Result<FileToken, AuthFileError> {
+pub(super) fn read_auth_file_at(path: &Path) -> Result<Option<FileToken>, AuthFileError> {
     let name = crate::platform::path_text(path);
     let unreadable = |reason: &str| {
         AuthFileError::Unreadable(format!(
-            "{AUTH_FILE_VARIABLE}: cannot read {name}: {reason}."
+            "Cannot read the Codex CLI's sign-in in {name}: {reason}."
         ))
     };
-    let tokens = read_file(path, unreadable)?;
-    let access_token = tokens
-        .as_ref()
-        .and_then(|tokens| tokens.access_token.0.as_deref())
+    let Some(tokens) = read_file(path, unreadable)? else {
+        return Ok(None);
+    };
+    let Some(access_token) = tokens
+        .access_token
+        .0
+        .as_deref()
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| unreadable("it holds no ChatGPT sign-in tokens"))?;
+    else {
+        // An API key saved by `codex login --with-api-key` is not a ChatGPT sign-in.
+        return Ok(None);
+    };
     let claims = claims(access_token).unwrap_or_default();
     let expires_at = claims.exp.0;
-    if expires_at.is_some_and(|exp| exp <= now.saturating_add(FILE_MARGIN)) {
-        return Err(AuthFileError::Expired(format!(
-            "The Codex access token in {name} has expired; sign in with Codex again (for example `codex login`). artifactize never refreshes that file."
-        )));
-    }
     let account_id = tokens
-        .as_ref()
-        .and_then(|tokens| tokens.account_id.0.as_deref())
+        .account_id
+        .0
+        .as_deref()
         .filter(|id| !id.is_empty())
         .and_then(|id| id.parse().ok())
         .or_else(|| claims.account_id())
         .ok_or_else(|| unreadable("its token names no ChatGPT account"))?;
-    Ok(FileToken {
+    Ok(Some(FileToken {
         token: Token {
             access_token: access_token.to_owned(),
-            refresh_token: tokens.and_then(|tokens| tokens.refresh_token.0),
+            refresh_token: tokens.refresh_token.0.filter(|token| !token.is_empty()),
             account_id,
         },
         expires_at,
+    }))
+}
+
+/// Write a refresh back into the Codex CLI's store, keeping every other field the CLI wrote,
+/// as the CLI does after its own refresh.
+pub(super) fn write_back(
+    path: &Path,
+    refreshed: &Refreshed,
+    refresh_token: &str,
+) -> Result<(), TokenError> {
+    let failed =
+        || TokenError::from("Cannot save the refreshed Codex sign-in in the Codex CLI's store.");
+    let mut data = Vec::new();
+    crate::platform::open_regular(path)
+        .and_then(|file| {
+            file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+        })
+        .map_err(|_| failed())?;
+    let mut auth: serde_json::Value = serde_json::from_slice(&data).map_err(|_| failed())?;
+    let tokens = auth
+        .as_object_mut()
+        .and_then(|auth| auth.get_mut("tokens"))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(failed)?;
+    tokens.insert("access_token".into(), refreshed.access_token.clone().into());
+    tokens.insert("refresh_token".into(), refresh_token.into());
+    if let Some(id_token) = &refreshed.id_token {
+        tokens.insert("id_token".into(), id_token.clone().into());
+    }
+    let refreshed_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| failed())?;
+    auth["last_refresh"] = refreshed_at.into();
+    let bytes = serde_json::to_vec_pretty(&auth).map_err(|_| failed())?;
+    let directory = path.parent().ok_or_else(failed)?;
+    crate::platform::credential_files::replace(directory, path, |file| {
+        use std::io::Write;
+        file.write_all(&bytes).map_err(|error| error.to_string())
     })
+    .map_err(|_| failed())
 }

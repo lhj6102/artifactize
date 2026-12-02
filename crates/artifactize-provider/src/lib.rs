@@ -1,5 +1,6 @@
 //! Direct HTTP providers, credentials, and conversation turns.
 
+pub mod agents;
 pub mod auth;
 #[doc(hidden)]
 pub mod json;
