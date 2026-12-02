@@ -3,12 +3,32 @@ use super::ownership::Cleanup;
 use crate::{platform, process};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs::File,
     io::{self, BufReader},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+/// The session directories this process still supervises. A child forked while a
+/// session's lease was open holds a copy of that descriptor until it execs, which a
+/// gated child delays until its admission, so the lease lock cannot tell this
+/// process's finished sessions from its live ones. This set can.
+static LIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// A session's lease: the locked file other processes test, and this process's own
+/// entry in [`LIVE`]. Dropping it ends both.
+pub(super) struct Lease {
+    _file: File,
+    directory: PathBuf,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        LIVE.lock().expect("live sessions").remove(&self.directory);
+    }
+}
 
 pub(super) struct Record {
     directory: PathBuf,
@@ -134,7 +154,7 @@ fn read_record<T: DeserializeOwned>(directory: &File, name: &OsStr) -> io::Resul
     serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)
 }
 
-pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, File)> {
+pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Lease)> {
     platform::create_private_dir_all(root)?;
     let lock = platform::open_no_follow(
         platform::private_options()
@@ -145,6 +165,7 @@ pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Fil
     )?;
     crate::platform::paths::lock(&lock)?;
     // The allocation lock makes an owner-less directory unambiguously abandoned.
+    let this = process::child_identity(std::process::id())?;
     let sessions = platform::open_directory(root)?;
     for entry in platform::read_dir(&sessions)? {
         let entry = entry?;
@@ -160,7 +181,11 @@ pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Fil
             Err(error) => return Err(error),
         };
         if let Some(record) = record {
-            if process::is_alive(Some(record.owner))? {
+            if record.owner == this {
+                if LIVE.lock().expect("live sessions").contains(&path) {
+                    continue;
+                }
+            } else if process::is_alive(Some(record.owner))? {
                 match platform::open_no_follow(
                     platform::private_options().read(true).write(true),
                     &path.join("lease"),
@@ -206,6 +231,14 @@ pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Fil
         .open(directory.path().join("lease"))?;
     crate::platform::paths::lock(&lease)?;
     save_owner(directory.path(), None)?;
+    // Registered before the allocation lock is released, so no sweep sees it unowned.
+    LIVE.lock()
+        .expect("live sessions")
+        .insert(directory.path().to_owned());
+    let lease = Lease {
+        _file: lease,
+        directory: directory.path().to_owned(),
+    };
     Ok((directory, lease))
 }
 

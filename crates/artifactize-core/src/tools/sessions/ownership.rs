@@ -14,7 +14,7 @@ use std::{
 use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::journal::Record;
+use super::journal::{Lease, Record};
 use crate::process;
 
 /// Cleanup must survive the caller's executor shutting down, not just a dropped
@@ -42,7 +42,9 @@ pub(crate) fn executor() -> io::Result<&'static Handle> {
 
 pub(super) struct Ownership {
     directory: PathBuf,
-    _lease: std::fs::File,
+    /// Ended by [`Ownership::release`] once the supervisor is done, not by the last
+    /// `Arc`, which a finishing call may still hold after it reported itself finished.
+    lease: Mutex<Option<Lease>>,
     cleanup: Mutex<Cleanup>,
     pub ended: CancellationToken,
     active: AtomicUsize,
@@ -50,10 +52,10 @@ pub(super) struct Ownership {
 }
 
 impl Ownership {
-    pub fn new(directory: &Path, lease: std::fs::File) -> Arc<Self> {
+    pub fn new(directory: &Path, lease: Lease) -> Arc<Self> {
         Arc::new(Self {
             directory: directory.into(),
-            _lease: lease,
+            lease: Mutex::new(Some(lease)),
             cleanup: Mutex::new(Cleanup::default()),
             ended: CancellationToken::new(),
             active: AtomicUsize::new(0),
@@ -73,6 +75,12 @@ impl Ownership {
         } else {
             Some(call)
         }
+    }
+
+    /// End the lease once the supervisor has finished every call and its own cleanup,
+    /// so the next allocation sweeps a journal that cleanup had to keep.
+    pub fn release(&self) {
+        drop(self.lease.lock().expect("lease lock").take());
     }
 
     fn record_cleanup(&self, cleanup: Cleanup) {
