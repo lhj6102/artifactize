@@ -13,14 +13,14 @@ Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `ar
 
 ## Guarantees
 
-- **VE-BACKENDS-CLOSED**: the list of eval backends is closed. A backend outside it is rejected in a declaration, in a profile and when a Run admits an eval, so no ACP agent ever executes an eval.
+- **VE-BACKENDS-CLOSED**: the list of eval backends is closed: the agents of the provider's agent catalog that have a reviewer harness, the API providers and the custom providers. A backend outside it, such as an agent that is Chat only, is rejected in a declaration, in a profile and when a Run admits an eval, so no eval ever runs over ACP.
 - **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness.
 - **VE-STATE-SHARED**: processes that run the Verify binaries or link the Verify library use one Verify state directory at the same time, safely, with no daemon running.
 - **VE-OWN-RECORDS**: review session records are Verify's own format and carry no Chat or ACP event.
-- **VE-UNCHANGED**: the split changes no released behaviour of `.artf` projects, Runs, reuse or reviews. The MCP verification tools change as [mcp.md](mcp.md) states.
+- **VE-UNCHANGED**: the split changes no released behaviour of `.artf` projects, Runs, reuse or reviews. The MCP verification tools change as [mcp.md](mcp.md) states, and sign-in as [cli.md](cli.md) CLI-RELEASED states.
 
 ## Review invariants
 
 - **VE-ENGINE-OWNS**: `artifactize-engine` owns the `.artf` language, the Artifact graph, fingerprints and reuse, Runs and their scheduling, Human review, the team review store and the Verify state directory.
-- **VE-HARNESS-OWNS**: `verify-harness` runs Agent evals, through the provider's turn driver or an isolated `claude-agent`. It owns the verdict format, the budgets, format repair and the list of eval backends.
+- **VE-HARNESS-OWNS**: `verify-harness` runs Agent evals, through the provider's turn driver (the API providers, and Codex with the Codex CLI's own sign-in) or an isolated Claude Code under its own sign-in. It owns the verdict format, the budgets, format repair and the list of eval backends, which it reads from the provider's agent catalog.
 - **VE-NO-CHAT-KNOWLEDGE**: no Verify code names a Chat session, a Chat store, an ACP catalog or Workspace Trust.
