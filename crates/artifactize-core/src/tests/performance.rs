@@ -670,7 +670,9 @@ async fn repeat_admission(series: &mut Series) {
         // An Artifact names a bounded number of parts, so groups of parts nest every member.
         const PARTS: usize = 50;
         let fixture = Fixture::new(workspace, 0, 1);
-        let mut level: Vec<_> = (1..workspace).map(|n| format!("member-{n}")).collect();
+        let mut level: Vec<_> = std::iter::once("selected".to_owned())
+            .chain((1..workspace).map(|n| format!("member-{n}")))
+            .collect();
         let mut groups = Vec::new();
         while level.len() > PARTS {
             level = level
@@ -685,6 +687,8 @@ async fn repeat_admission(series: &mut Series) {
                 })
                 .collect();
         }
+        // Every declared Artifact: the fixture's, the groups and `whole`.
+        let declared = workspace + groups.len() + 1;
         let groups = groups.join("\n");
         fs::write(
             fixture.repo.join(".artifactize/whole.artf"),
@@ -710,7 +714,7 @@ async fn repeat_admission(series: &mut Series) {
             series,
             "repeat-admission",
             "W",
-            workspace,
+            declared,
             Sample(BTreeMap::from([("definition-bytes", added as f64)])),
         );
     }
@@ -747,9 +751,28 @@ async fn review_reads(series: &mut Series) {
 }
 
 fn open_detail(fixture: &Fixture, graph: &live::Current, selected: &ArtifactName) {
-    // The desktop's definition command reads the shown node; Tools and Source read its sites.
+    // The desktop's definition command answers from the shown node, copying what it shows:
+    // its name, file, binding, target, parts and tools. Tools and Source read its sites.
     let node = graph.artifact(selected).unwrap();
-    assert!(node.definition.ends_with("selected.artf"));
+    let definition = (
+        node.name.to_string(),
+        node.definition.clone(),
+        node.binding
+            .as_ref()
+            .map(|binding| (binding.line, binding.macro_name.clone())),
+        node.written_path.clone(),
+        node.target_missing,
+        node.parts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        node.tools.clone(),
+    );
+    assert!(definition.1.ends_with("selected.artf"));
+    assert_eq!(
+        definition.2.and_then(|(_, name)| name).as_deref(),
+        Some("reviewed!")
+    );
     let tools = ArtifactDeclarations::read_indexed(&fixture.repo, selected, &graph.sites)
         .unwrap()
         .tools()
