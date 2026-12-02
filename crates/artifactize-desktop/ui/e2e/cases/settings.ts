@@ -19,7 +19,8 @@ const TOKEN = "azt_e2esettingstoken0123456789abcdef";
 
 /** The keys and custom providers this machine has set up, as `provider list --json` prints them. */
 async function providers(fixture: Fixture): Promise<{ keys: { provider: string; source: string; saved: boolean }[]; custom: Record<string, unknown> }> {
-  const listed = await artifactizeAsync(fixture, ["provider", "list", "--json"], { OPENAI_API_KEY: KEY });
+  // The same environment the app has: no other API key, so a key the CLI lists is the one saved here.
+  const listed = await artifactizeAsync(fixture, ["provider", "list", "--json"], settingsEnvironment(fixture));
   assert.equal(listed.status, 0, listed.stderr);
   return JSON.parse(listed.stdout);
 }
