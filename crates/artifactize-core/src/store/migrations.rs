@@ -71,9 +71,34 @@ pub(super) fn apply(transaction: &Transaction<'_>) -> Result<(), Error> {
                 super::executions::index_eval_history(transaction)?;
                 version += 1;
             }
+            14 => {
+                transaction.execute_batch(super::receipts::SHARED_DEFINITIONS)?;
+                share_definitions(transaction)?;
+                version += 1;
+            }
             version => return Err(Error::Invalid(super::schema_error(version))),
         }
         transaction.pragma_update(None, "user_version", version)?;
+    }
+    Ok(())
+}
+
+/// Save each Run's definitions once: its row keeps its own head and names a shared body. A
+/// row whose text does not split keeps it whole, as an unreadable record stays readable as
+/// text. One row is held at a time, however many Runs the state has.
+fn share_definitions(transaction: &Transaction<'_>) -> Result<(), Error> {
+    let runs = transaction
+        .prepare("SELECT run_id FROM run_definitions WHERE body IS NULL")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut read = transaction.prepare("SELECT data FROM run_definitions WHERE run_id=?")?;
+    let mut write =
+        transaction.prepare("UPDATE run_definitions SET data=?,body=? WHERE run_id=?")?;
+    for run in runs {
+        let data: String = read.query_row([&run], |row| row.get(0))?;
+        if let (head, Some(body)) = super::run_record::share(transaction, &data)? {
+            write.execute(rusqlite::params![head.as_ref(), body.as_str(), run])?;
+        }
     }
     Ok(())
 }

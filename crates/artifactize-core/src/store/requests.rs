@@ -91,10 +91,40 @@ struct Filter<'a> {
     waiting: bool,
     session: Option<crate::types::SessionId>,
     statuses: &'a [crate::types::RequestStatus],
-    /// A bounded slice of the ordered requests: offset and count.
-    slice: Option<(u64, u32)>,
+    /// A bounded slice of the ordered requests: where it starts and how many it reads.
+    slice: Option<(Start, u32)>,
     shown: Shown,
     newest_waiting: bool,
+}
+
+/// Where a batch of the ordered requests starts.
+#[derive(Debug, Clone)]
+pub enum Start {
+    /// At a position from the first request.
+    Position(u64),
+    /// Just after a request the previous batch read, without stepping past the ones before it.
+    After(Mark),
+}
+
+/// A request's place in the order a batch reads in.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    listed: String,
+    /// The Run's rowid, which orders Runs newest first.
+    run: i64,
+    run_id: String,
+    ordinal: i64,
+}
+
+/// One batch of the ordered requests.
+#[derive(Debug, Default)]
+pub struct Batch {
+    /// The requests that read, each at its offset in the batch, with its Run's repository.
+    pub requests: Vec<(u32, RequestView, PathBuf)>,
+    /// How many requests the batch read, including those that did not read.
+    pub read: u32,
+    /// Where the next batch starts, when the batch read any request.
+    pub next: Option<Start>,
 }
 
 /// What the views of a read show besides their requests.
@@ -296,15 +326,15 @@ pub async fn read_waiting_originals(
 pub async fn read_request_batch(
     state: &Path,
     statuses: &[crate::types::RequestStatus],
-    offset: u64,
+    start: Start,
     limit: u32,
     shown: Shown,
-) -> Result<Vec<(RequestView, std::path::PathBuf)>, String> {
-    read_with_repo(
+) -> Result<Batch, String> {
+    read_batch(
         state,
         Filter {
             statuses,
-            slice: Some((offset, limit)),
+            slice: Some((start, limit)),
             shown,
             ..Filter::default()
         },
@@ -316,15 +346,15 @@ pub async fn read_request_batch(
 pub(crate) async fn read_review_batch(
     state: &Path,
     statuses: &[crate::types::RequestStatus],
-    offset: u64,
+    start: Start,
     limit: u32,
     shown: Shown,
-) -> Result<Vec<(RequestView, PathBuf)>, String> {
-    read_with_repo(
+) -> Result<Batch, String> {
+    read_batch(
         state,
         Filter {
             statuses,
-            slice: Some((offset, limit)),
+            slice: Some((start, limit)),
             shown,
             newest_waiting: true,
             ..Filter::default()
@@ -424,6 +454,15 @@ async fn read_with_repo(
     state: &Path,
     filter: Filter<'_>,
 ) -> Result<Vec<(RequestView, std::path::PathBuf)>, String> {
+    Ok(read_batch(state, filter)
+        .await?
+        .requests
+        .into_iter()
+        .map(|(_, view, repo)| (view, repo))
+        .collect())
+}
+
+async fn read_batch(state: &Path, filter: Filter<'_>) -> Result<Batch, String> {
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     let repo = filter
         .repo
@@ -446,14 +485,14 @@ async fn read_with_repo(
     let statuses = statuses.to_vec();
     let shown = filter.shown;
     let Some(connection) = open_read(&state).await? else {
-        return Ok(Vec::new());
+        return Ok(Batch::default());
     };
     let result = connection
         .call(move |db| -> Result<_, Error> {
             super::wait_when_busy(db)?;
             let transaction = db.transaction()?;
             if !schema_initialized(&transaction)? {
-                return Ok(Vec::new());
+                return Ok(Batch::default());
             }
             let filter = Query {
                 run,
@@ -469,8 +508,8 @@ async fn read_with_repo(
             let rows = rows(&transaction, &filter)?;
             let ids: std::collections::BTreeSet<_> = rows.iter().map(|row| &row.run).collect();
             let mut statement = transaction.prepare(match shown {
-                Shown::Definitions => "SELECT r.id,r.repo,r.data,d.data FROM runs r LEFT JOIN run_definitions d ON d.run_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))",
-                Shown::Requests => "SELECT r.id,r.repo,NULL,NULL FROM runs r WHERE r.id IN (SELECT value FROM json_each(?))",
+                Shown::Definitions => "SELECT r.id,r.repo,r.data,d.data,d.body FROM runs r LEFT JOIN run_definitions d ON d.run_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))",
+                Shown::Requests => "SELECT r.id,r.repo,NULL,NULL,NULL FROM runs r WHERE r.id IN (SELECT value FROM json_each(?))",
             })?;
             let runs = statement
                 .query_map([serde_json::to_string(&ids)?], |row| {
@@ -479,16 +518,24 @@ async fn read_with_repo(
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut indexes = std::collections::BTreeMap::new();
             let mut repos = Vec::new();
-            for (id, repo, state, definitions) in runs {
+            for (id, repo, state, definitions, body) in runs {
                 let index = match state {
                     None => DefinitionIndex::none(),
                     Some(state) => {
-                        match super::run_record::whole(&id, &state, definitions.as_deref()) {
+                        let read = definitions
+                            .map(|data| super::run_record::text(&transaction, &id, data, body))
+                            .transpose()?
+                            .transpose()
+                            .and_then(|definitions| {
+                                super::run_record::whole(&id, &state, definitions.as_deref())
+                            });
+                        match read {
                             Ok(run) => DefinitionIndex::apart(&run),
                             Err(unreadable) => {
                                 super::unreadable::skipped(&unreadable);
@@ -504,17 +551,22 @@ async fn read_with_repo(
             }
             crate::workspace::outside_workspaces(repos.iter().map(|repo| repo.as_path()), &state)
                 .map_err(|error| Error::Invalid(error.to_string()))?;
-            let views = rows
-                .into_iter()
-                .filter_map(|row| {
-                    indexes
-                        .get_mut(&row.run)
-                        .and_then(|(index, repo)| row.view(index).map(|view| (view, repo.clone())))
-                })
-                .collect();
+            let batch = Batch {
+                read: u32::try_from(rows.len()).expect("a batch reads at most its u32 limit"),
+                next: rows.last().map(|row| Start::After(row.mark.clone())),
+                requests: rows
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(offset, row)| {
+                        let (index, repo) = indexes.get_mut(&row.run)?;
+                        let view = row.view(index)?;
+                        Some((offset as u32, view, repo.clone()))
+                    })
+                    .collect(),
+            };
             drop(statement);
             transaction.commit()?;
-            Ok(views)
+            Ok(batch)
         })
         .await
         .map_err(|e| e.to_string());
@@ -530,7 +582,7 @@ pub(super) struct Query {
     pub waiting: bool,
     pub session: Option<crate::types::SessionId>,
     pub statuses: Vec<crate::types::RequestStatus>,
-    pub slice: Option<(u64, u32)>,
+    pub slice: Option<(Start, u32)>,
     pub newest_waiting: bool,
     /// Only these requests.
     pub ids: Option<Vec<crate::types::RequestId>>,
@@ -549,6 +601,8 @@ pub(super) struct Row {
         crate::types::ReviewerId,
         crate::types::Timestamp,
     )>,
+    /// Its place in the order it was read in.
+    pub mark: Mark,
 }
 
 pub(super) fn rows(db: &rusqlite::Connection, filter: &Query) -> Result<Vec<Row>, Error> {
@@ -585,36 +639,67 @@ pub(super) fn rows(db: &rusqlite::Connection, filter: &Query) -> Result<Vec<Row>
                 .map(|status| rusqlite::types::Value::from(status.as_str().to_owned())),
         );
     }
+    // Each order is an index's, so a batch steps through only the requests it reads: Review
+    // order is `request_listed`, newest Run first is the Runs' rowid and a Run's requests by
+    // ordinal (`request_marks`). Requests of Runs listed at the same moment, which only
+    // fixtures make, list by Run ID so the order stays one index. `after` selects what
+    // follows a [`Mark`] in that order, with the values it binds.
+    type After = fn(&Mark) -> (&'static str, Vec<rusqlite::types::Value>);
+    let (order, after): (_, After) = if filter.run.is_some() {
+        ("q.ordinal", |mark| {
+            ("q.ordinal>?", vec![mark.ordinal.into()])
+        })
+    } else if filter.newest_waiting {
+        ("q.listed DESC,q.run_id DESC,q.ordinal", |mark| {
+            (
+                "q.listed<=? AND (q.listed<? OR q.run_id<? OR (q.run_id=? AND q.ordinal>?))",
+                vec![
+                    mark.listed.clone().into(),
+                    mark.listed.clone().into(),
+                    mark.run_id.clone().into(),
+                    mark.run_id.clone().into(),
+                    mark.ordinal.into(),
+                ],
+            )
+        })
+    } else {
+        ("r.rowid DESC,q.ordinal", |mark| {
+            (
+                "r.rowid<=? AND (r.rowid<? OR q.ordinal>?)",
+                vec![mark.run.into(), mark.run.into(), mark.ordinal.into()],
+            )
+        })
+    };
+    let mut limit = "";
+    if let Some((start, count)) = &filter.slice {
+        let offset = match start {
+            Start::Position(offset) => *offset,
+            Start::After(mark) => {
+                let (predicate, bound) = after(mark);
+                predicates.push(predicate.into());
+                values.extend(bound);
+                0
+            }
+        };
+        values.push(i64::from(*count).into());
+        values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+        limit = " LIMIT ? OFFSET ?";
+    }
     let predicate = if predicates.is_empty() {
         String::new()
     } else {
         format!("WHERE {}", predicates.join(" AND "))
     };
-    let limit = match filter.slice {
-        Some((offset, count)) => {
-            values.push(i64::from(count).into());
-            values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
-            " LIMIT ? OFFSET ?"
-        }
-        None => "",
-    };
-    let order = if filter.run.is_some() {
-        "q.ordinal"
-    } else if filter.newest_waiting {
-        // Saved timestamps are UTC RFC3339. Remove the trailing Z so a whole second sorts
-        // before a fractional value in that second. Invalid records still reach decoding.
-        "CASE WHEN json_valid(q.data) THEN rtrim(coalesce(json_extract(q.data,'$.startedAt'),json_extract(q.data,'$.createdAt')),'Z') END DESC,r.rowid DESC,q.ordinal"
-    } else {
-        "r.rowid DESC,q.ordinal"
-    };
     let mut statement = db.prepare_cached(&format!(
-        "SELECT q.id,q.run_id,q.data,e.data,h.id,h.claimed_by,h.claimed_at,q.eval_id,e.id
+        "SELECT q.id,q.run_id,q.data,e.data,h.id,h.claimed_by,h.claimed_at,q.eval_id,e.id,q.listed,r.rowid,q.ordinal
         FROM requests q JOIN runs r ON r.id=q.run_id
         LEFT JOIN executions e ON e.id=q.execution_id
         LEFT JOIN requests h ON h.id=json_extract(e.data,'$.provenance.requestId') AND h.claimed_by IS NOT NULL
         {predicate} ORDER BY {order}{limit}"
     ))?;
-    Ok(statement
+    #[cfg(test)]
+    statement.reset_status(rusqlite::StatementStatus::VmStep);
+    let rows = statement
         .query_map(rusqlite::params_from_iter(values), |row| {
             let id = row.get::<_, Option<crate::types::RequestId>>(4)?;
             let reviewer = row.get::<_, Option<crate::types::ReviewerId>>(5)?;
@@ -630,9 +715,18 @@ pub(super) fn rows(db: &rusqlite::Connection, filter: &Query) -> Result<Vec<Row>
                     .zip(reviewer)
                     .zip(at)
                     .map(|((id, reviewer), at)| (id, reviewer, at)),
+                mark: Mark {
+                    listed: row.get(9)?,
+                    run: row.get(10)?,
+                    run_id: row.get(1)?,
+                    ordinal: row.get(11)?,
+                },
             })
         })?
-        .collect::<Result<_, _>>()?)
+        .collect::<Result<_, _>>()?;
+    #[cfg(test)]
+    crate::performance::sql_steps(statement.reset_status(rusqlite::StatementStatus::VmStep));
+    Ok(rows)
 }
 
 /// Saved definitions are decoded once per Run and indexed by position, never copied whole.

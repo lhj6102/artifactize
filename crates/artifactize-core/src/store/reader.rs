@@ -300,24 +300,31 @@ impl Cache {
     ) -> Result<Option<(RunView, Vec<RequestView>)>, Error> {
         let saved = self.selected.take().filter(|saved| &saved.run.id == id);
         // The state's text only when its revision moved, the definitions only on opening.
-        type RunRow = (std::path::PathBuf, i64, Option<String>, Option<String>);
+        type RunRow = (
+            std::path::PathBuf,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let decode = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RunRow> {
             Ok((
                 super::path_column(row, 0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
+                row.get(4)?,
             ))
         };
-        let (repo, revision, data, definitions) = match &saved {
+        let (repo, revision, data, definitions, body) = match &saved {
             Some(saved) => db.query_row(
-                "SELECT repo,revision,CASE WHEN revision IS ?2 THEN NULL ELSE data END,NULL
+                "SELECT repo,revision,CASE WHEN revision IS ?2 THEN NULL ELSE data END,NULL,NULL
                 FROM runs WHERE id=?1",
                 rusqlite::params![id, saved.revision],
                 decode,
             ),
             None => db.query_row(
-                "SELECT r.repo,r.revision,r.data,d.data
+                "SELECT r.repo,r.revision,r.data,d.data,d.body
                 FROM runs r LEFT JOIN run_definitions d ON d.run_id=r.id WHERE r.id=?1",
                 [id],
                 decode,
@@ -338,6 +345,11 @@ impl Cache {
             }
             (None, data) => {
                 let data = data.expect("an unopened Run reads its state");
+                let definitions = definitions
+                    .map(|definitions| super::run_record::text(db, id, definitions, body))
+                    .transpose()?
+                    .transpose()
+                    .map_err(Error::Unreadable)?;
                 let run = super::run_record::whole(id, &data, definitions.as_deref())
                     .map_err(Error::Unreadable)?;
                 let opened = Selected {

@@ -642,6 +642,7 @@ async fn c2_a_run_that_an_earlier_version_ended_signoffs_pending_reads_as_yellow
         [run.as_str()],
     )
     .unwrap();
+    support::schema::fourteen(&db);
     db.execute_batch(&format!("{} PRAGMA user_version=9;", support::schema::TEN))
         .unwrap();
     drop(db);

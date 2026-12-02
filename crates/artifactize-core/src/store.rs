@@ -63,9 +63,9 @@ pub use receipts::{
 pub(crate) use receipts::{read_attempts, read_deferred, regular_files as check_probe_files};
 pub use requests::read_request_repo;
 pub use requests::{
-    RequestView, Shown, read_optional_request, read_original, read_original_as, read_request,
-    read_request_as, read_request_batch, read_request_by_id, read_request_id, read_requests,
-    read_requests_in, read_review_owner, read_run_requests, read_run_requests_by_id,
+    Batch, Mark, RequestView, Shown, Start, read_optional_request, read_original, read_original_as,
+    read_request, read_request_as, read_request_batch, read_request_by_id, read_request_id,
+    read_requests, read_requests_in, read_review_owner, read_run_requests, read_run_requests_by_id,
     read_session_request, read_waiting, read_waiting_originals,
 };
 pub(crate) use requests::{
@@ -175,8 +175,9 @@ pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 /// and numbers every change of a Run, request or execution row; schema 10 adds the open
 /// WAITING_HUMAN Run and names a Run that ended with only sign-offs left YELLOW; schema 11
 /// adds review drafts; schema 13 saves results as `{ verdict, kind, issues }`; schema 14
-/// indexes attempts by repository and eval. Versions from schema 6 upgrade additively.
-pub const STATE_SCHEMA_VERSION: u32 = 14;
+/// indexes attempts by repository and eval; schema 15 saves Run definitions once in shared
+/// records and indexes requests in Review order. Versions from schema 6 upgrade additively.
+pub const STATE_SCHEMA_VERSION: u32 = 15;
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot resolve state home: set {}", state_home_variables())]

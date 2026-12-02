@@ -201,6 +201,7 @@ async fn schema_ten_reviews_keep_their_receipts_and_gain_drafts() {
     let run = fixture.verify(returning()).await;
     let id = &run.requests[0].id;
     let db = rusqlite::Connection::open(fixture.state.join(store::DATABASE)).unwrap();
+    support::schema::fourteen(&db);
     db.execute_batch(&format!("{} PRAGMA user_version=10;", support::schema::TEN))
         .unwrap();
     drop(db);

@@ -773,24 +773,28 @@ async fn read_matching(
 ) -> Result<(), String> {
     let statuses = query.statuses();
     let mut position = start;
+    // Only the first batch steps to `start`; each later one continues after the last request
+    // the batch before it read, so reading every batch steps through each request once.
+    let mut from = store::Start::Position(start);
     let mut exists = std::collections::BTreeMap::new();
     loop {
         let batch = if query.live {
-            store::read_review_batch(state, &statuses, position, BATCH, shown).await?
+            store::read_review_batch(state, &statuses, from, BATCH, shown).await?
         } else {
-            store::read_request_batch(state, &statuses, position, BATCH, shown).await?
+            store::read_request_batch(state, &statuses, from, BATCH, shown).await?
         };
-        let read = batch.len() as u64;
+        let read = u64::from(batch.read);
         let labels = if query.wants_labels() {
             let ids: BTreeSet<_> = batch
+                .requests
                 .iter()
-                .map(|(view, _)| view.request.run_id.clone())
+                .map(|(_, view, _)| view.request.run_id.clone())
                 .collect();
             labels(state, ids.into_iter().collect()).await?
         } else {
             Labels::new()
         };
-        for (offset, (view, repo)) in batch.into_iter().enumerate() {
+        for (offset, view, repo) in batch.requests {
             if (query.live
                 && !*exists
                     .entry(repo.clone())
@@ -801,14 +805,16 @@ async fn read_matching(
             }
             let mut entry = Entry::new(&view, &repo, reviewer);
             entry.label = labels.get(&view.request.run_id).cloned();
-            if query.matches(&entry) && found(view, entry, position + offset as u64).is_break() {
+            if query.matches(&entry) && found(view, entry, position + u64::from(offset)).is_break()
+            {
                 return Ok(());
             }
         }
-        if read < u64::from(BATCH) {
+        let Some(next) = batch.next.filter(|_| read == u64::from(BATCH)) else {
             return Ok(());
-        }
+        };
         position += read;
+        from = next;
     }
 }
 

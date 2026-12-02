@@ -1008,6 +1008,7 @@ fn schema_seven_live_claim_upgrades_without_starting_a_duplicate() {
     let suspended = Suspended::new(support::runs::worker_pid(&fixture.state, &source));
     // Supply the prior schema, including a genuinely live owner, at the upgrade seam.
     let db = Connection::open(fixture.state.join("state.sqlite")).unwrap();
+    support::schema::fourteen(&db);
     db.execute_batch(&format!("BEGIN IMMEDIATE;
         {}
         {}

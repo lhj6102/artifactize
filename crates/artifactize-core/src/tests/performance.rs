@@ -36,6 +36,7 @@ static UNRELATED: AtomicU64 = AtomicU64::new(0);
 static DECLARATION_SCOPE: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
 static WORKSPACES: AtomicU64 = AtomicU64::new(0);
 static CONTENT: AtomicU64 = AtomicU64::new(0);
+static SQL_STEPS: AtomicU64 = AtomicU64::new(0);
 static FILE_READS: Mutex<Option<BTreeMap<PathBuf, u64>>> = Mutex::new(None);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 // A block can predate the measurement and be freed during it. Track the live total
@@ -64,6 +65,11 @@ pub(crate) fn declaration_read(path: &Path) {
 
 pub(crate) fn workspace_read() {
     count(&WORKSPACES, 1);
+}
+
+/// Rows a Review read's request statement stepped through.
+pub(crate) fn sql_steps(steps: i32) {
+    count(&SQL_STEPS, u64::try_from(steps).unwrap_or_default());
 }
 
 pub(crate) fn content_read(path: &Path) {
@@ -114,7 +120,14 @@ impl Count {
         assert!(!COUNTING.load(Relaxed));
         let checks_scope = files.is_some();
         *DECLARATION_SCOPE.lock().unwrap() = files;
-        for counter in [&DECLARATIONS, &UNRELATED, &WORKSPACES, &CONTENT, &ALLOCATED] {
+        for counter in [
+            &DECLARATIONS,
+            &UNRELATED,
+            &WORKSPACES,
+            &CONTENT,
+            &SQL_STEPS,
+            &ALLOCATED,
+        ] {
             counter.store(0, Relaxed);
         }
         COUNTING.store(true, Relaxed);
@@ -129,6 +142,7 @@ impl Count {
             ("workspace-reads", WORKSPACES.load(Relaxed) as f64),
             ("declared-workspace-reads", WORKSPACES.load(Relaxed) as f64),
             ("content-reads", CONTENT.load(Relaxed) as f64),
+            ("sql-steps", SQL_STEPS.load(Relaxed) as f64),
             ("allocated-bytes", ALLOCATED.load(Relaxed) as f64),
         ]);
         if checks_scope {
@@ -488,10 +502,14 @@ async fn config_and_scope(series: &mut Series) {
             .insert("workspace-scans", sample.0["workspace-reads"]);
         record(series, "graph-run-finished", "W", workspace, sample);
     }
-    for scope in [1, 2, 4, 8] {
-        let fixture = Fixture::new(1_000, 8, 4);
+    // S counts every declaration in scope: the requested members, `selected` and the macro
+    // and tool declarations it uses.
+    const SCOPES: [usize; 4] = [8, 16, 32, 64];
+    for scope in SCOPES {
+        let fixture = Fixture::new(1_000, SCOPES[SCOPES.len() - 1], 4);
         let sites = Arc::new(config::SiteIndex::read(&fixture.repo).unwrap());
-        scoped(series, &fixture, sites, "S", scope, scope).await;
+        let size = fixture.declaration_files(scope).len();
+        scoped(series, &fixture, sites, "S", size, scope).await;
     }
 }
 
@@ -557,10 +575,20 @@ fn stored_bytes(state: &Path, run: &RunId) -> i64 {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
+    // The Run's rows, and the shared definition records its definitions use: its body and
+    // every record the body names.
     db.query_row(
-        "SELECT length(CAST(r.data AS BLOB)) + length(CAST(d.data AS BLOB)) +
-                COALESCE((SELECT sum(length(CAST(q.data AS BLOB))) FROM requests q WHERE q.run_id = r.id), 0)
-         FROM runs r JOIN run_definitions d ON d.run_id = r.id WHERE r.id = ?",
+        "WITH body(data) AS (SELECT data FROM definition_records
+            WHERE hash = (SELECT body FROM run_definitions WHERE run_id = ?1)),
+         named(hash) AS (
+            SELECT a.value ->> 1 FROM body, json_each(body.data, '$.artifacts') a
+            UNION SELECT e.value FROM body, json_each(body.data, '$.evals') e
+            UNION SELECT e.value FROM body, json_each(body.data, '$.relations') e)
+         SELECT length(CAST(r.data AS BLOB)) + length(CAST(d.data AS BLOB)) +
+                COALESCE((SELECT sum(length(CAST(q.data AS BLOB))) FROM requests q WHERE q.run_id = r.id), 0) +
+                COALESCE((SELECT sum(length(CAST(data AS BLOB))) FROM body), 0) +
+                COALESCE((SELECT sum(length(CAST(x.data AS BLOB))) FROM definition_records x JOIN named n ON n.hash = x.hash), 0)
+         FROM runs r JOIN run_definitions d ON d.run_id = r.id WHERE r.id = ?1",
         [run],
         |row| row.get(0),
     )
@@ -625,10 +653,137 @@ async fn run_history(series: &mut Series) {
     }
 }
 
+/// Bytes the state holds for the saved definitions of every Run.
+fn definition_bytes(state: &Path) -> i64 {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join(store::DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT (SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM run_definitions)
+            + (SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM definition_records)",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+async fn repeat_admission(series: &mut Series) {
+    for workspace in WORKSPACE_SIZES {
+        // An Artifact names a bounded number of parts, so the W declared Artifacts nest as a
+        // tree under `whole`: node i has nodes i*PARTS+1 ..= i*PARTS+PARTS as its parts.
+        // `selected` is declared by a macro call, so it comes last, where it has no parts.
+        const PARTS: usize = 50;
+        let fixture = Fixture::new(workspace - 1, 0, 1);
+        let nodes: Vec<_> = std::iter::once("whole".to_owned())
+            .chain((1..workspace - 1).map(|n| format!("member-{n}")))
+            .chain(std::iter::once("selected".to_owned()))
+            .collect();
+        let parts = |node: usize| {
+            nodes[(node * PARTS + 1).min(nodes.len())..(node * PARTS + PARTS + 1).min(nodes.len())]
+                .join(", ")
+        };
+        let definitions = fixture.repo.join(".artifactize");
+        for (node, name) in nodes.iter().enumerate().skip(1) {
+            let parts = parts(node);
+            if !parts.is_empty() {
+                fs::write(
+                    definitions.join(format!("{name}.artf")),
+                    format!("artf {name} = {{ path = \"inputs/\" parts = [{parts}] }}"),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(
+            definitions.join("whole.artf"),
+            format!(
+                r#"artf whole : files = {{
+                  path = "inputs/"
+                  parts = [{}]
+                  eval approve : human = {{ title = "Approve the whole" instruction = "Approve @{{artf self}}." }}
+                }}"#,
+                parts(0)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            config::read_workspace_config(&fixture.repo)
+                .unwrap()
+                .artifacts
+                .len(),
+            workspace
+        );
+        let whole = Selection::Artifact {
+            artifact_id: "whole".parse().unwrap(),
+        };
+        fixture.reserve(&whole).await;
+        let before = definition_bytes(&fixture.state);
+        fixture.reserve(&whole).await;
+        let added = definition_bytes(&fixture.state) - before;
+        record(
+            series,
+            "repeat-admission",
+            "W",
+            workspace,
+            Sample(BTreeMap::from([("definition-bytes", added as f64)])),
+        );
+    }
+}
+
+async fn review_reads(series: &mut Series) {
+    // Each admission saves this many unstarted Human requests, all matching the query.
+    const PER_RUN: usize = 500;
+    const REQUESTS: [usize; 4] = [2_000, 4_000, 8_000, 16_000];
+    let fixture = Fixture::new(PER_RUN, PER_RUN - 1, 1);
+    let selection = Fixture::selection(PER_RUN - 1);
+    let query: crate::review::search::Query = "type:human".parse().unwrap();
+    let query = query.for_live_repositories();
+    let reviewer = "alice".parse().unwrap();
+    let mut saved = 0;
+    for requests in REQUESTS {
+        while saved < requests {
+            fixture.reserve(&selection).await;
+            saved += PER_RUN;
+        }
+        let count = Count::start();
+        let page = crate::review::search::search(&fixture.state, &query, &reviewer, 0)
+            .await
+            .unwrap();
+        record(series, "review-page", "Q", requests, count.finish());
+        assert_eq!(page.requests.len(), crate::review::search::PAGE);
+        let count = Count::start();
+        let found = crate::review::search::count(&fixture.state, &query, &reviewer)
+            .await
+            .unwrap();
+        record(series, "review-count", "Q", requests, count.finish());
+        assert_eq!(found, requests as u64);
+    }
+}
+
 fn open_detail(fixture: &Fixture, graph: &live::Current, selected: &ArtifactName) {
-    // The desktop's definition command reads the shown node; Tools and Source read its sites.
+    // The desktop's definition command answers from the shown node, copying what it shows:
+    // its name, file, binding, target, parts and tools. Tools and Source read its sites.
     let node = graph.artifact(selected).unwrap();
-    assert!(node.definition.ends_with("selected.artf"));
+    let definition = (
+        node.name.to_string(),
+        node.definition.clone(),
+        node.binding
+            .as_ref()
+            .map(|binding| (binding.line, binding.macro_name.clone())),
+        node.written_path.clone(),
+        node.target_missing,
+        node.parts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        node.tools.clone(),
+    );
+    assert!(definition.1.ends_with("selected.artf"));
+    assert_eq!(
+        definition.2.and_then(|(_, name)| name).as_deref(),
+        Some("reviewed!")
+    );
     let tools = ArtifactDeclarations::read_indexed(&fixture.repo, selected, &graph.sites)
         .unwrap()
         .tools()
@@ -832,6 +987,8 @@ fn synthetic_performance_contract() {
             config_and_scope(&mut series).await;
             content(&mut series).await;
             run_history(&mut series).await;
+            repeat_admission(&mut series).await;
+            review_reads(&mut series).await;
         });
 
     // The earlier runtime has shut down. The retention trials need a stable worker

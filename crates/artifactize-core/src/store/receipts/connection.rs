@@ -13,14 +13,27 @@ pub const DATABASE: &str = "state.sqlite";
 /// shared SQLite contention deadline used by the outer initialization loop.
 const INITIALIZATION_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
-/// The five tables of a state and the indexes its lookups use.
+/// Where a request sorts in the Review list, newest first: when it started, else when
+/// it was created, or empty when its record does not read. Saved timestamps are UTC RFC3339;
+/// without the trailing Z, a whole second sorts before a fractional value in that second.
+macro_rules! listed {
+    () => {
+        "CASE WHEN json_valid(data) THEN coalesce(rtrim(coalesce(json_extract(data,'$.startedAt'),json_extract(data,'$.createdAt')),'Z'),'') ELSE '' END"
+    };
+}
+
+/// The six tables of a state and the indexes its lookups use.
 ///
 /// - `runs`: one row per Run, its changing state without its definitions.
 /// - `run_definitions`: one row per Run with definitions: the Artifacts, evals and relations it
 ///   was started with. They are fixed for the Run's life, written once with the Run and never
-///   updated, so a change of the Run never rewrites them.
+///   updated, so a change of the Run never rewrites them. `data` holds what is the Run's own,
+///   and `body` names the rest in `definition_records`; without a body, `data` holds them all.
+/// - `definition_records`: saved definition text by its SHA-256, written once however many
+///   Runs share it: definition bodies, and the Artifacts, evals and relations they name.
 /// - `requests`: one row per eval of a Run, at its `ordinal` in the Run's selection order;
-///   `claimed_by` and `claimed_at` hold the Human claim of a waiting request.
+///   `claimed_by` and `claimed_at` hold the Human claim of a waiting request, and `listed`
+///   its place in the Review order (`listed!`).
 /// - `executions`: one row per execution. `backend` names the Agent backend it runs on, and
 ///   a RUNNING execution with a backend holds one of that backend's machine-wide slots. A
 ///   completed GREEN/RED execution with a key is a record of the key's history while
@@ -31,18 +44,33 @@ const INITIALIZATION_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 ///
 /// `runs`, `requests` and `executions` carry a `revision` that [`REVISIONS`] raises on every
 /// update of the row, so a reader learns which rows changed by comparing numbers.
-const SCHEMA: &str =
+const SCHEMA: &str = concat!(
     "CREATE TABLE runs(id TEXT PRIMARY KEY, repo TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, request_key TEXT, revision INTEGER NOT NULL DEFAULT 0);
     CREATE UNIQUE INDEX run_request_key ON runs(repo,request_key) WHERE request_key IS NOT NULL;
-    CREATE TABLE run_definitions(run_id TEXT PRIMARY KEY REFERENCES runs(id), data TEXT NOT NULL);
-    CREATE TABLE requests(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), eval_id TEXT NOT NULL, ordinal INTEGER NOT NULL, execution_id TEXT REFERENCES executions(id), status TEXT NOT NULL, claimed_by TEXT, claimed_at TEXT, data TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, UNIQUE(run_id, eval_id), UNIQUE(run_id, ordinal));
+    CREATE TABLE run_definitions(run_id TEXT PRIMARY KEY REFERENCES runs(id), data TEXT NOT NULL, body TEXT);
+    CREATE TABLE definition_records(hash TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE requests(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), eval_id TEXT NOT NULL, ordinal INTEGER NOT NULL, execution_id TEXT REFERENCES executions(id), status TEXT NOT NULL, claimed_by TEXT, claimed_at TEXT, data TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, listed TEXT GENERATED ALWAYS AS (",
+    listed!(),
+    ") VIRTUAL, UNIQUE(run_id, eval_id), UNIQUE(run_id, ordinal));
+    CREATE INDEX request_listed ON requests(listed DESC, run_id DESC, ordinal);
     CREATE TABLE executions(id TEXT PRIMARY KEY, key TEXT, eval_def_hash TEXT NOT NULL, status TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_time INTEGER NOT NULL, backend TEXT, profile_identity TEXT, completed_at TEXT, bytes INTEGER, last_used TEXT, data TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE state_meta(name TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE INDEX active_request_execution ON requests(execution_id) WHERE status IN ('QUEUED','RUNNING','WAITING_HUMAN');
     CREATE UNIQUE INDEX active_key ON executions(key,profile_identity) WHERE key IS NOT NULL AND status IN ('RUNNING','WAITING_HUMAN');
     CREATE INDEX key_history ON executions(key, completed_at);
     CREATE INDEX definition_history ON executions(eval_def_hash, completed_at);
-    CREATE INDEX running_backend ON executions(backend) WHERE status='RUNNING';";
+    CREATE INDEX running_backend ON executions(backend) WHERE status='RUNNING';"
+);
+
+/// Shared Run definitions and the Review order of requests, added in state schema 15.
+pub(in crate::store) const SHARED_DEFINITIONS: &str = concat!(
+    "CREATE TABLE definition_records(hash TEXT PRIMARY KEY, data TEXT NOT NULL);
+    ALTER TABLE run_definitions ADD COLUMN body TEXT;
+    ALTER TABLE requests ADD COLUMN listed TEXT GENERATED ALWAYS AS (",
+    listed!(),
+    ") VIRTUAL;
+    CREATE INDEX request_listed ON requests(listed DESC, run_id DESC, ordinal);"
+);
 
 /// Raise a row's `revision` on every update that does not set it. Writers need not know about
 /// it: the trigger's own update leaves `revision` changed, so it never fires again. The indexes
