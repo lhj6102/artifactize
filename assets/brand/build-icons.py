@@ -152,6 +152,39 @@ def ico_bytes(svg):
     return output.getvalue()
 
 
+# The Windows package's logos, named as Microsoft's MSIX icon construction guide lists them
+# (learn.microsoft.com/windows/apps/design/iconography/app-icon-construction). The manifest names
+# each base file (Assets\Square44x44Logo.png); the package's resources.pri picks a variant.
+MSIX_SCALES = (100, 125, 150, 200, 400)
+MSIX_LOGOS = {"Square44x44Logo": 44, "Square150x150Logo": 150, "StoreLogo": 50}
+# The app icon's exact sizes for the taskbar, Start and Alt+Tab. Without the unplated forms
+# Windows draws the icon smaller on a plate; it wants all three forms even when identical.
+MSIX_TARGET_SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256)
+MSIX_TARGET_FORMS = ("", "_altform-unplated", "_altform-lightunplated")
+
+
+def msix_assets(icon):
+    """Transparent logos that fill their square like the favicon: the Store listing shows
+    the package's own logos, and Windows 11 draws no tile around them."""
+    rendered = {}
+
+    def png(size):
+        if size not in rendered:
+            image = rasterize(icon, size, size)
+            assert image.getchannel("A").getextrema()[0] == 0, "MSIX logos must be transparent"
+            rendered[size] = png_bytes(image)
+        return rendered[size]
+
+    assets = {}
+    for name, base in MSIX_LOGOS.items():
+        for scale in MSIX_SCALES:
+            assets[f"msix/{name}.scale-{scale}.png"] = png(math.ceil(base * scale / 100))
+    for size in MSIX_TARGET_SIZES:
+        for form in MSIX_TARGET_FORMS:
+            assets[f"msix/Square44x44Logo.targetsize-{size}{form}.png"] = png(size)
+    return assets
+
+
 def generated_assets():
     source = (BRAND / "artifactize-icon.svg").read_text(encoding="utf-8")
     bounds = artwork_bounds(source)
@@ -168,6 +201,7 @@ def generated_assets():
         "favicon.png": png_bytes(rasterize(favicon, 48, 48)),
         "artifactize-icon.ico": ico_bytes(favicon),
         "apple-touch-icon.png": png_bytes(apple.convert("RGB")),
+        **msix_assets(favicon),
         **{name: social_card(OTHERS / graph, size) for name, (graph, size) in CARDS.items()},
     }
 
@@ -213,6 +247,7 @@ def main():
             if not path.is_file() or path.read_bytes() != data:
                 changed.append(filename)
         else:
+            path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
         if path.suffix == ".svg":
             dimensions = ET.fromstring(data).attrib["viewBox"]

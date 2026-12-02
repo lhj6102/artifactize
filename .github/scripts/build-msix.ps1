@@ -27,25 +27,27 @@ try {
     Copy-Item (Join-Path $repo 'LICENSE') $stage
     $manifest = [IO.File]::ReadAllText((Join-Path $repo '.github/packaging/AppxManifest.xml'))
     [IO.File]::WriteAllText((Join-Path $stage 'AppxManifest.xml'), $manifest.Replace('@VERSION@', $msixVersion))
-    # Use the existing raster brand mark; S8 can replace these visual assets.
-    Add-Type -AssemblyName System.Drawing
+    # The transparent logos build-icons.py derives from the brand icon, each in the scale and
+    # target sizes Windows picks from; resources.pri maps the manifest's base names to them.
     $assets = Join-Path $stage 'Assets'
     New-Item -ItemType Directory -Path $assets | Out-Null
-    $source = [Drawing.Image]::FromFile((Join-Path $repo 'assets/brand/apple-touch-icon.png'))
-    try {
-        foreach ($logo in @(@('StoreLogo', 50), @('Square44x44Logo', 44), @('Square150x150Logo', 150))) {
-            $bitmap = New-Object Drawing.Bitmap ([int]$logo[1]), ([int]$logo[1])
-            $graphics = [Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $graphics.DrawImage($source, 0, 0, [int]$logo[1], [int]$logo[1])
-                $bitmap.Save((Join-Path $assets "$($logo[0]).png"), [Drawing.Imaging.ImageFormat]::Png)
-            } finally { $graphics.Dispose(); $bitmap.Dispose() }
-        }
-    } finally { $source.Dispose() }
+    Copy-Item (Join-Path $repo 'assets/brand/msix/*.png') $assets
     $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
         Sort-Object FullName -Descending | Select-Object -First 1
     if (-not $sdk) { throw 'Windows SDK makeappx.exe is required' }
+    $makepri = Join-Path $sdk.DirectoryName 'makepri.exe'
+    if (-not (Test-Path -LiteralPath $makepri)) { throw 'Windows SDK makepri.exe is required' }
+    $priconfig = Join-Path $root 'priconfig.xml'
+    & $makepri createconfig /cf $priconfig /dq en-US /o
+    if ($LASTEXITCODE -ne 0) { throw 'makepri createconfig failed' }
+    # One resources.pri inside the package: drop the default config's split into resource packs,
+    # which only a bundle carries.
+    [xml] $config = [IO.File]::ReadAllText($priconfig)
+    $packaging = $config.DocumentElement.SelectSingleNode('packaging')
+    if ($packaging) { [void] $config.DocumentElement.RemoveChild($packaging) }
+    $config.Save($priconfig)
+    & $makepri new /pr $stage /cf $priconfig /mn (Join-Path $stage 'AppxManifest.xml') /of (Join-Path $stage 'resources.pri') /o
+    if ($LASTEXITCODE -ne 0) { throw 'makepri new failed' }
     $package = Join-Path $Output "artifactize-v$Version-x64.msix"
     & $sdk.FullName pack /d $stage /p $package /o
     if ($LASTEXITCODE -ne 0) { throw 'makeappx validation/pack failed' }

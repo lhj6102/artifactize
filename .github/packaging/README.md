@@ -139,8 +139,14 @@ Launching Artifactize from Start or Explorer with no arguments shows the normal
 help, a terminal hint and waits for Enter only when stdin/stdout are consoles and
 this process is the console's only attached process. Terminal launches, arguments
 and redirection never add a pause.
-Required PNG logos are resized from the existing brand raster.
-S8 may replace these placeholder package visuals.
+The package logos are the transparent PNGs in `assets/brand/msix/`, which
+`assets/brand/build-icons.py` derives from the brand icon in the scale and target sizes of
+Microsoft's [icon construction guide](https://learn.microsoft.com/en-us/windows/apps/design/iconography/app-icon-construction),
+with the `altform-unplated` and `altform-lightunplated` forms so the taskbar and Start draw
+no plate behind the app icon. `build-msix.ps1` copies them into `Assets` and indexes them
+with the SDK's `makepri.exe` into one `resources.pri`, which maps the manifest's base names
+(`Assets\Square44x44Logo.png` and so on) to those files. A Store listing without its own
+logo images shows these package logos.
 
 Microsoft references used for the package and API:
 
