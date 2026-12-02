@@ -280,7 +280,16 @@ async fn run(cli: Cli) -> Result<u8, String> {
         )?,
         Command::ChatAgent { command } => settings::agent(&client, command).await?,
         Command::Login { agent } => settings::login(&client, agent).await?,
-        Command::Logout { agent } => output(&request(&client, Request::SignOut { agent }).await?)?,
+        Command::Logout { agent } => output(
+            &request(
+                &client,
+                Request::SignOut {
+                    agent,
+                    repo: std::env::current_dir().ok(),
+                },
+            )
+            .await?,
+        )?,
         Command::Models { agent } => output(
             &request(
                 &client,

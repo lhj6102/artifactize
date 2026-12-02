@@ -134,12 +134,21 @@ pub enum Request {
     /// A built-in agent's CLI sign-in, as the CLI reports it.
     SignInStatus {
         agent: AgentId,
+        /// The workspace the sign-in is read for: a CLI found inside it never runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<PathBuf>,
     },
     SignOut {
         agent: AgentId,
+        /// The workspace the sign-in is read for: a CLI found inside it never runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<PathBuf>,
     },
     SignInStart {
         agent: AgentId,
+        /// The workspace the sign-in is read for: a CLI found inside it never runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<PathBuf>,
     },
     SignInState {
         id: String,

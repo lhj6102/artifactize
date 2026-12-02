@@ -433,18 +433,26 @@ impl Daemon {
                 chat.revoke_trust(&cast(agent)?, &cast::<_, trust::TrustScope>(scope)?)
                     .await?,
             ),
-            Request::SignInStatus { agent } => Reply::SignIn(sign_in_status(
-                sign_in::status(&cast(agent)?, state, None, &crate::inventory(chat.state())).await,
+            Request::SignInStatus { agent, repo } => Reply::SignIn(sign_in_status(
+                sign_in::status(
+                    &cast(agent)?,
+                    state,
+                    repo.as_deref(),
+                    &crate::inventory(chat.state()),
+                )
+                .await,
             )),
-            Request::SignOut { agent } => {
+            Request::SignOut { agent, repo } => {
                 let inventory = crate::inventory(chat.state());
                 let agent = cast(agent)?;
-                sign_in::logout(&agent, state, None, &inventory).await?;
+                sign_in::logout(&agent, state, repo.as_deref(), &inventory).await?;
                 Reply::SignIn(sign_in_status(
-                    sign_in::status(&agent, state, None, &inventory).await,
+                    sign_in::status(&agent, state, repo.as_deref(), &inventory).await,
                 ))
             }
-            Request::SignInStart { agent } => Reply::String(self.login_start(cast(agent)?)?),
+            Request::SignInStart { agent, repo } => {
+                Reply::String(self.login_start(cast(agent)?, repo)?)
+            }
             Request::SignInState { id } => {
                 Reply::Login(self.with_login(&id, |login| login.state.clone())?)
             }
@@ -467,7 +475,11 @@ impl Daemon {
         })
     }
 
-    fn login_start(self: &Arc<Self>, agent: artifactize_acp::AgentId) -> Result<String, String> {
+    fn login_start(
+        self: &Arc<Self>,
+        agent: artifactize_acp::AgentId,
+        repo: Option<std::path::PathBuf>,
+    ) -> Result<String, String> {
         use client::settings::LoginState;
         let mut slots = self.login.lock().expect("Chat sign-in slots");
         slots.retain(|_, slot| {
@@ -495,7 +507,7 @@ impl Daemon {
         self.chat.work.spawn(async move {
             let inventory = crate::inventory(connection.chat.state());
             let result = tokio::select! {
-                result = sign_in::login_with(&agent, pasted, &inventory, |prompt| {
+                result = sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
                     let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
                 }) => result,
                 _ = cancel.cancelled() => Err("Sign-in was cancelled.".into()),

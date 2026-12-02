@@ -177,7 +177,14 @@ pub async fn agent_status(
     agent: String,
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
-    status(&app, Request::SignInStatus { agent }).await
+    status(
+        &app,
+        Request::SignInStatus {
+            agent,
+            repo: workspace(&app),
+        },
+    )
+    .await
 }
 
 /// Sign the agent's CLI out with its own command; returns its sign-in as it then reports it.
@@ -188,7 +195,14 @@ pub async fn agent_logout(
     agent: String,
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
-    status(&app, Request::SignOut { agent }).await
+    status(
+        &app,
+        Request::SignOut {
+            agent,
+            repo: workspace(&app),
+        },
+    )
+    .await
 }
 
 /// What the sign-in asks the person to open.
@@ -196,6 +210,12 @@ pub async fn agent_logout(
 pub(super) struct Prompt {
     url: String,
     by_hand: bool,
+}
+
+/// The workspace the app was opened for: an agent CLI found inside it never runs for a
+/// sign-in or its status (ACP-PRESET-OUTSIDE).
+fn workspace(app: &App) -> Option<std::path::PathBuf> {
+    app.launch.settings_repo().map(ToOwned::to_owned)
 }
 
 /// An agent CLI's sign-in, which shows the URL the CLI printed and may take a pasted code.
@@ -230,10 +250,11 @@ pub async fn agent_login_start(
 ) -> Result<SignInId, Failure> {
     let agent = agent_id(&agent)?;
     let chat = app.chat.client().map_err(Failure::Account)?;
+    let repo = workspace(&app);
     Ok(app
         .settings
         .agent_sign_ins
-        .start(|pasted, shown| tokio::spawn(sign_in(chat, agent, pasted, shown))))
+        .start(|pasted, shown| tokio::spawn(sign_in(chat, agent, repo, pasted, shown))))
 }
 
 /// Chat's sign-in `id`, cancelled on Chat's host when this attempt stops before it ended.
@@ -258,6 +279,7 @@ impl Drop for Attempt {
 async fn sign_in(
     chat: client::Client,
     agent: AgentId,
+    repo: Option<std::path::PathBuf>,
     mut pasted: oneshot::Receiver<String>,
     shown: oneshot::Sender<Prompt>,
 ) -> Result<(), String> {
@@ -265,7 +287,7 @@ async fn sign_in(
         let chat = chat.clone();
         async move { chat.call(request).await.map_err(|error| error.to_string()) }
     };
-    let Reply::String(id) = call(Request::SignInStart { agent }).await? else {
+    let Reply::String(id) = call(Request::SignInStart { agent, repo }).await? else {
         return Err(crate::chat::unexpected());
     };
     let mut attempt = Attempt {
@@ -327,7 +349,16 @@ pub async fn agent_login_prompt(
             by_hand: prompt.by_hand,
             sign_in,
         }),
-        None => NativeStart::Complete(status(&app, Request::SignInStatus { agent }).await?),
+        None => NativeStart::Complete(
+            status(
+                &app,
+                Request::SignInStatus {
+                    agent,
+                    repo: workspace(&app),
+                },
+            )
+            .await?,
+        ),
     })
 }
 
@@ -342,7 +373,14 @@ pub async fn agent_login_wait(
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
     app.settings.agent_sign_ins.wait(sign_in).await?;
-    status(&app, Request::SignInStatus { agent }).await
+    status(
+        &app,
+        Request::SignInStatus {
+            agent,
+            repo: workspace(&app),
+        },
+    )
+    .await
 }
 
 /// Give the sign-in the code its page shows, as the CLI takes it on its input.
@@ -425,7 +463,14 @@ pub async fn agents_set_up(app: tauri::State<'_, App>) -> Result<bool, Failure> 
     }
     for agent in agents::AGENTS {
         let agent = agent_id(agent.id)?;
-        if let Ok(status) = status(&app, Request::SignInStatus { agent }).await
+        if let Ok(status) = status(
+            &app,
+            Request::SignInStatus {
+                agent,
+                repo: workspace(&app),
+            },
+        )
+        .await
             && matches!(status.state, AgentState::SignedIn { .. })
         {
             return Ok(true);

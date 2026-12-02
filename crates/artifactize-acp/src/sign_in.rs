@@ -329,6 +329,7 @@ pub struct Prompt {
 /// future stops the CLI; finishing successfully leaves its own login in place.
 pub async fn login_with(
     agent: &AgentId,
+    repo: Option<&std::path::Path>,
     pasted: oneshot::Receiver<String>,
     inventory: &Inventory,
     show: impl FnOnce(&Prompt),
@@ -346,7 +347,7 @@ pub async fn login_with(
             ));
         }
     };
-    cli(preset, None)
+    cli(preset, repo)
         .await
         .map_err(|status| match status.state {
             State::Missing => format!("{name} (`{}`) is not on the PATH.", preset.agent().program),
@@ -355,13 +356,13 @@ pub async fn login_with(
         })?;
     let spec = AgentSpec::of_cli(preset);
     let redactor = inventory.stream_with(spec.known_secrets());
-    let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", None)
+    let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", repo)
         .map_err(|error| format!("Cannot create a {name} sign-in directory: {error}."))?;
     let mut cli = process::spawn_isolated(
         &spec,
         Arguments::Launch(&login),
         login_dir.path(),
-        None,
+        repo,
         &spec.build_env(true),
         process::Invocation::SignIn,
     )

@@ -1473,17 +1473,17 @@ fn antigravity_uses_native_login_and_isolated_status_and_models() {
     }
 }
 
-// A status read for a workspace never runs a CLI found inside it, even through an absolute
+// A status read, sign-in or sign-out for a workspace never runs a CLI found inside it, even through an absolute
 // PATH entry: the isolated probe directory is not the boundary, the workspace is.
 #[test]
-fn sign_in_status_never_runs_a_cli_inside_the_workspace() {
+fn sign_in_never_runs_a_cli_inside_the_workspace() {
     let root = tempfile::tempdir().unwrap();
     let workspace = make_directory(root.path().join("workspace"));
     copy_native("claude", &workspace);
     run_catalog_case("status-inside", &[&workspace], root.path());
     assert!(
         !root.path().join("events.jsonl").exists(),
-        "ACP-PRESET-OUTSIDE: the workspace CLI never ran for its status"
+        "ACP-PRESET-OUTSIDE: the workspace CLI never ran for its status, sign-in or sign-out"
     );
 }
 
@@ -1713,6 +1713,16 @@ async fn native_catalog_fixture() {
                     "ACP-PRESET-OUTSIDE: no status read from a workspace CLI: {:?}",
                     status.state
                 );
+                let (_code, pasted) = tokio::sync::oneshot::channel::<String>();
+                let inventory = Inventory::default();
+                let login = sign_in::login_with(&claude, Some(&workspace), pasted, &inventory, |_| {
+                    panic!("ACP-PRESET-OUTSIDE: no sign-in prompt from a workspace CLI")
+                });
+                assert!(login.await.is_err(), "ACP-PRESET-OUTSIDE: no sign-in with a workspace CLI");
+                assert!(
+                    sign_in::logout(&claude, &State::at(&state), Some(&workspace), &Inventory::default()).await.is_err(),
+                    "ACP-PRESET-OUTSIDE: no sign-out with a workspace CLI"
+                );
             }
             "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
@@ -1753,7 +1763,7 @@ async fn native_catalog_fixture() {
                 assert_eq!(status().await.state, sign_in::State::SignedOut, "ACP-OWNS: Claude Code's status");
                 // Cancelled: the paste never comes, Claude Code stops before signing in.
                 let (code, pasted) = tokio::sync::oneshot::channel::<String>();
-                let cancelled = sign_in::login_with(&claude, pasted, &Inventory::default(), move |prompt| {
+                let cancelled = sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |prompt| {
                     assert_eq!(prompt.url.as_str(), "https://claude.example/oauth/authorize?code=true");
                     assert!(prompt.by_hand, "Claude Code's sign-in finishes with a pasted code");
                     drop(code);
@@ -1762,13 +1772,13 @@ async fn native_catalog_fixture() {
                 assert_eq!(status().await.state, sign_in::State::SignedOut);
                 // Refused: Claude Code's own error.
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                let refused = sign_in::login_with(&claude, pasted, &Inventory::default(), move |_| {
+                let refused = sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |_| {
                     code.send("bad-code".into()).unwrap();
                 }).await.unwrap_err();
                 assert!(refused.contains("Login failed: That code was not accepted."), "{refused}");
                 // Accepted, then signed out with Claude Code's own logout.
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                sign_in::login_with(&claude, pasted, &Inventory::default(), move |_| {
+                sign_in::login_with(&claude, None, pasted, &Inventory::default(), move |_| {
                     code.send(" good-code\n".into()).unwrap();
                 }).await.unwrap();
                 assert_eq!(
@@ -1781,7 +1791,7 @@ async fn native_catalog_fixture() {
             }
             "login" => {
                 let (code, pasted) = tokio::sync::oneshot::channel();
-                sign_in::login_with(&id, pasted, &Inventory::default(), |prompt| {
+                sign_in::login_with(&id, None, pasted, &Inventory::default(), |prompt| {
                     assert_eq!(prompt.url.host_str(), Some("accounts.google.com"), "ACP-OWNS: URL from native CLI");
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();
