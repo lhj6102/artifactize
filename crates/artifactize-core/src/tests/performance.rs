@@ -502,10 +502,14 @@ async fn config_and_scope(series: &mut Series) {
             .insert("workspace-scans", sample.0["workspace-reads"]);
         record(series, "graph-run-finished", "W", workspace, sample);
     }
-    for scope in [1, 2, 4, 8] {
-        let fixture = Fixture::new(1_000, 8, 4);
+    // S counts every declaration in scope: the requested members, `selected` and the macro
+    // and tool declarations it uses.
+    const SCOPES: [usize; 4] = [8, 16, 32, 64];
+    for scope in SCOPES {
+        let fixture = Fixture::new(1_000, SCOPES[SCOPES.len() - 1], 4);
         let sites = Arc::new(config::SiteIndex::read(&fixture.repo).unwrap());
-        scoped(series, &fixture, sites, "S", scope, scope).await;
+        let size = fixture.declaration_files(scope).len();
+        scoped(series, &fixture, sites, "S", size, scope).await;
     }
 }
 
@@ -667,42 +671,49 @@ fn definition_bytes(state: &Path) -> i64 {
 
 async fn repeat_admission(series: &mut Series) {
     for workspace in WORKSPACE_SIZES {
-        // An Artifact names a bounded number of parts, so groups of parts nest every member.
+        // An Artifact names a bounded number of parts, so the W declared Artifacts nest as a
+        // tree under `whole`: node i has nodes i*PARTS+1 ..= i*PARTS+PARTS as its parts.
+        // `selected` is declared by a macro call, so it comes last, where it has no parts.
         const PARTS: usize = 50;
-        let fixture = Fixture::new(workspace, 0, 1);
-        let mut level: Vec<_> = std::iter::once("selected".to_owned())
-            .chain((1..workspace).map(|n| format!("member-{n}")))
+        let fixture = Fixture::new(workspace - 1, 0, 1);
+        let nodes: Vec<_> = std::iter::once("whole".to_owned())
+            .chain((1..workspace - 1).map(|n| format!("member-{n}")))
+            .chain(std::iter::once("selected".to_owned()))
             .collect();
-        let mut groups = Vec::new();
-        while level.len() > PARTS {
-            level = level
-                .chunks(PARTS)
-                .map(|parts| {
-                    let name = format!("group-{}", groups.len());
-                    groups.push(format!(
-                        "artf {name} = {{ path = \"inputs/\" parts = [{}] }}",
-                        parts.join(", ")
-                    ));
-                    name
-                })
-                .collect();
+        let parts = |node: usize| {
+            nodes[(node * PARTS + 1).min(nodes.len())..(node * PARTS + PARTS + 1).min(nodes.len())]
+                .join(", ")
+        };
+        let definitions = fixture.repo.join(".artifactize");
+        for (node, name) in nodes.iter().enumerate().skip(1) {
+            let parts = parts(node);
+            if !parts.is_empty() {
+                fs::write(
+                    definitions.join(format!("{name}.artf")),
+                    format!("artf {name} = {{ path = \"inputs/\" parts = [{parts}] }}"),
+                )
+                .unwrap();
+            }
         }
-        // Every declared Artifact: the fixture's, the groups and `whole`.
-        let declared = workspace + groups.len() + 1;
-        let groups = groups.join("\n");
         fs::write(
-            fixture.repo.join(".artifactize/whole.artf"),
+            definitions.join("whole.artf"),
             format!(
-                r#"{groups}
-                artf whole : files = {{
+                r#"artf whole : files = {{
                   path = "inputs/"
                   parts = [{}]
                   eval approve : human = {{ title = "Approve the whole" instruction = "Approve @{{artf self}}." }}
                 }}"#,
-                level.join(", ")
+                parts(0)
             ),
         )
         .unwrap();
+        assert_eq!(
+            config::read_workspace_config(&fixture.repo)
+                .unwrap()
+                .artifacts
+                .len(),
+            workspace
+        );
         let whole = Selection::Artifact {
             artifact_id: "whole".parse().unwrap(),
         };
@@ -714,7 +725,7 @@ async fn repeat_admission(series: &mut Series) {
             series,
             "repeat-admission",
             "W",
-            declared,
+            workspace,
             Sample(BTreeMap::from([("definition-bytes", added as f64)])),
         );
     }
