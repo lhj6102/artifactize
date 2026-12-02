@@ -41,7 +41,7 @@ const SECRETS_LOCK: &str = "secrets";
 const AGENTS_SCHEMA_VERSION: u32 = 1;
 /// Official ACP Registry discovery URL (latest is discovery-only; installs pin exact versions).
 pub const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/agentclientprotocol/registry/main/registry.json";
+    "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 /// Environment override for offline Registry discovery tests.
 const REGISTRY_URL_ENV: &str = "ARTIFACTIZE_ACP_REGISTRY_URL";
 /// Probe results are cached per `(agent_id, resolved_executable, args_hash, mtime_or_version, auth_generation)`.
