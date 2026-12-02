@@ -76,7 +76,7 @@
     align-items: start;
     margin-top: 8px;
   }
-  .fields > label, .fields .label { padding-top: 4px; color: var(--ink-2); }
+  .fields > label, .fields .label { padding-top: 4px; color: var(--label); }
   .fields .row { grid-column: 2; }
   textarea.input { height: auto; padding: 4px 8px; }
   .secret-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

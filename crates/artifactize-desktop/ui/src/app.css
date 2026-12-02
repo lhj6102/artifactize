@@ -112,6 +112,11 @@ kbd {
   color: var(--ink-3);
   cursor: default;
 }
+/* An unavailable primary action loses its bright edge too: the group's face and line. */
+.button.primary:disabled {
+  background: var(--surface-group);
+  border-color: var(--line-group);
+}
 /* A quiet button: no face and no edge until the pointer is on it (D-SYS-7). */
 .button.quiet {
   background: transparent;
@@ -386,6 +391,7 @@ kbd {
 .settings-dialog {
   --dialog-top: min(24px, 6vh);
   width: min(900px, 94vw);
+  height: 640px;
   max-height: min(calc(100dvh - 80px), calc(100dvh - var(--bar-height) - var(--dialog-top) - var(--pad)));
 }
 

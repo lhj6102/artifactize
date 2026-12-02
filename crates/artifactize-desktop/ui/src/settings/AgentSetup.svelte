@@ -13,7 +13,7 @@
   const signing = $derived(info !== null && s.signingIn?.agent === info.id);
 
   /** The state in the header row, as the CLI reports it, and its tone. */
-  const header = $derived.by((): { text: string; tone: "ink" | "muted" | "yellow" | "red"; dot: "on" | "off" | "signing" } | null => {
+  const header = $derived.by((): { text: string; tone: "ink" | "muted" | "yellow" | "red"; dot: "on" | "off" | "signing" | "error" } | null => {
     if (signing) return { text: "Signing in", tone: "yellow", dot: "signing" };
     if (!status || !("state" in status)) return null;
     switch (status.state) {
@@ -26,7 +26,7 @@
       case "tooOld":
         return { text: "Too old", tone: "muted", dot: "off" };
       default:
-        return { text: status.error, tone: "red", dot: "off" };
+        return { text: status.error, tone: "red", dot: "error" };
     }
   });
 
@@ -108,7 +108,7 @@
     {#if signing && s.signingIn?.prompt?.byHand}
       {@const prompt = s.signingIn.prompt}
       <button class="fold" type="button" aria-expanded={s.byHand} onclick={() => (s.byHand = !s.byHand)}>
-        <Icon name={s.byHand ? "fold" : "unfold"} />Finish by hand
+        <Icon name={s.byHand ? "unfold" : "fold"} />Finish by hand
       </button>
       {#if s.byHand}
         <pre class="url" aria-label="Sign-in URL">{prompt.url}</pre>
@@ -204,6 +204,7 @@
   }
   .dot.on { background: var(--ink); box-shadow: none; }
   .dot.signing { background: var(--yellow); box-shadow: none; }
+  .dot.error { background: var(--red); box-shadow: none; }
   .muted-text { color: var(--ink-2); }
   .error-text { color: var(--red); }
   .mono { font-family: var(--mono); }
@@ -223,4 +224,5 @@
     color: var(--ink);
     cursor: pointer;
   }
+  .fold :global(svg) { color: var(--ink-2); }
 </style>

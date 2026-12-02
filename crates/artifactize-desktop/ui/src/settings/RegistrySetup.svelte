@@ -44,8 +44,18 @@
       <dd class="mono">{spec.distributionKind}</dd>
       <dt>Source</dt>
       <dd class="mono">{spec.packageOrUrl}</dd>
+      <dt>Arguments</dt>
+      <dd class="mono">{(spec.args ?? []).length > 0 ? (spec.args ?? []).join(" ") : "None"}</dd>
+      <dt>Environment</dt>
+      <dd class="mono">
+        {Object.keys(spec.envPairs ?? {}).length > 0
+          ? Object.entries(spec.envPairs ?? {}).map(([key, value]) => `${key}=${value}`).join(", ")
+          : "None"}
+      </dd>
       <dt>SHA-256</dt>
       <dd class="mono">{spec.artifactSha256 ?? "Not published by the Registry"}</dd>
+      <dt>Build scripts</dt>
+      <dd>{spec.distributionKind === "npx" || spec.distributionKind === "uvx" ? "Off unless allowed at Install" : "None"}</dd>
     </dl>
     <div class="row">
       <button class="button" type="button" onclick={() => (s.consent = { kind: "registry", spec: { ...spec } })}>Install</button>
@@ -66,13 +76,13 @@
     border: 0;
     border-radius: var(--radius-control);
     background: none;
-    color: var(--ink);
+    color: var(--ink-2);
     font: inherit;
     text-align: left;
     cursor: pointer;
   }
   .entry:not([aria-current="true"]):hover { background: var(--surface-group); }
-  .entry[aria-current="true"] { background: var(--selection); }
+  .entry[aria-current="true"] { background: var(--selection); color: var(--ink); }
   .version { color: var(--ink-2); }
   .mono { font-family: var(--mono); }
 </style>

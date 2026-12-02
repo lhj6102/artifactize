@@ -23,7 +23,8 @@
         class="dot"
         class:on={state.connected}
         class:signing={state.signingIn}
-        aria-label={state.signingIn ? "Signing in" : state.connected ? "Connected" : "Not connected"}
+        class:error={!state.signingIn && state.error}
+        aria-label={state.signingIn ? "Signing in" : state.error ? "Error" : state.connected ? "Connected" : "Not connected"}
       ></span>
       <span class="label">{label}</span>
       <span class="caps">
@@ -118,8 +119,10 @@
   nav h3 {
     margin: 8px 0 2px;
     padding: 0 8px;
-    font-size: var(--text-small);
+    font-size: var(--text-label);
     font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
     color: var(--ink-2);
   }
   nav h3:first-child { margin-top: 0; }
@@ -161,6 +164,7 @@
   }
   .dot.on { background: var(--ink); box-shadow: none; }
   .dot.signing { background: var(--yellow); box-shadow: none; }
+  .dot.error { background: var(--red); box-shadow: none; }
   /* What it can do: shown, never switched; one it cannot use yet in --ink-3. */
   .caps { display: flex; gap: 8px; flex: none; font-size: var(--text-small); color: var(--ink-2); }
   .caps .off { color: var(--ink-3); }

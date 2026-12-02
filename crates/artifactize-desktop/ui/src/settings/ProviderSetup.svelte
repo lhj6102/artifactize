@@ -191,5 +191,5 @@
     margin-top: 8px;
   }
   .fields .row { grid-column: 2; }
-  .label { color: var(--ink-2); }
+  .label { color: var(--label); }
 </style>

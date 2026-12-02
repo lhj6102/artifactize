@@ -87,6 +87,7 @@
 </Dialog.Root>
 
 <style>
+  :global(.dialog.registry-consent) { width: min(480px, 92vw); }
   /* The dialog renders outside Settings, so it carries Settings' facts grid itself. */
   .dialog-body .facts {
     display: grid;

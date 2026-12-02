@@ -143,7 +143,7 @@ export type ModelsListing =
   | { kind: "failed"; error: string };
 
 /** Whether an agent or API provider is connected, and what it can do now (J-SET-AGENTS). */
-export type Row = { connected: boolean; signingIn: boolean; chat: boolean | null; review: boolean | null };
+export type Row = { connected: boolean; signingIn: boolean; error: boolean; chat: boolean | null; review: boolean | null };
 
 const LOADING = { kind: "loading" } as const;
 
@@ -275,14 +275,17 @@ export class SettingsState {
     const info = this.agentInfos.find((agent) => agent.id === id);
     const probe = this.chatAgentProbes.get(id);
     const ready = probe?.kind === "ready";
-    if (!info) return { connected: ready, signingIn: false, chat: ready, review: null };
+    if (!info) return { connected: ready, signingIn: false, error: probe?.kind === "failed", chat: ready, review: null };
     const status = this.agentStatuses.get(id);
     const signedIn = status !== undefined && "state" in status && status.state === "signedIn";
     const adapter = this.chatAgents.find((agent) => agent.id === id)?.adapter ?? null;
     const chat = signedIn && (info.chat.kind === "native" || adapter?.installedVersion != null || ready);
+    // The CLI's own error, as the setup's header shows it.
+    const failed = status !== undefined && "state" in status && !["signedIn", "signedOut", "missing", "tooOld"].includes(status.state);
     return {
       connected: signedIn,
       signingIn: this.signingIn?.agent === id,
+      error: failed,
       chat,
       review: info.review.kind === "harness" ? signedIn : null,
     };
@@ -299,7 +302,7 @@ export class SettingsState {
       const custom = this.providers?.custom.find((one) => one.name === choice.name);
       connected = custom ? custom.target.kind === "endpoint" || keyed(custom.target.provider) : false;
     }
-    return { connected, signingIn: false, chat: connected, review: connected };
+    return { connected, signingIn: false, error: false, chat: connected, review: connected };
   }
 
   /** Show `choice`'s setup. */
