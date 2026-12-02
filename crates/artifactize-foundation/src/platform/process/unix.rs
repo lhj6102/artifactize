@@ -516,6 +516,7 @@ pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process
     command.spawn()
 }
 
+/// artifactize's own background processes, Run workers and the chat daemon, as a handoff.
 pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
     spawn_detached(command)
 }

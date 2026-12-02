@@ -400,7 +400,7 @@ fn spawn_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = process::spawn_detached(command)?;
+    let mut child = process::spawn_run(command)?;
     Ok(tokio::spawn(async move {
         let _ = child.wait().await;
     }))

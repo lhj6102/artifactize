@@ -1,7 +1,7 @@
 use std::process::Stdio;
 
 use artifactize_foundation::platform::process::{
-    ResolvedCommand, resolved_command, spawn_now, spawn_run,
+    ResolvedCommand, resolved_command, spawn_detached, spawn_now, spawn_run,
 };
 use tokio::io::AsyncReadExt;
 use windows_sys::Win32::{
@@ -10,12 +10,14 @@ use windows_sys::Win32::{
 
 const WINDOW_PROBE: &str = "platform::windows::process::console_tests::console_window_probe";
 const WORKER_PROBE: &str = "platform::windows::process::console_tests::run_worker_probe";
+const HANDOFF_PROBE: &str = "platform::windows::process::console_tests::handoff_probe";
 const WINDOW: &str = "console window: ";
 
 /// The desktop app has no console, so the probes run from a detached process: the case in
 /// which Windows gives a console program a window of its own. A host probe, a program
-/// artifactize owns (a Human output tool, a chat child), and a program a Run worker starts
-/// (an eval's git or claude) each show none.
+/// artifactize owns (a Human output tool, a chat child), a program a Run worker starts (an
+/// eval's git or claude), and a console program a handoff starts as any program would (the
+/// `node` an `npx` Launch tool's `cmd.exe` starts) each show none.
 #[test]
 fn console_programs_started_without_a_console_show_no_window() {
     let mut parent = crate::test_os::test_command(
@@ -27,7 +29,7 @@ fn console_programs_started_without_a_console_show_no_window() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for started in ["host probe", "owned", "run worker"] {
+    for started in ["host probe", "owned", "run worker", "handoff"] {
         assert!(
             stdout.contains(&format!("{started}: hidden")),
             "{started}: {output:?}"
@@ -52,12 +54,23 @@ async fn detached_parent_probe() {
     println!("host probe: {}", window(&host));
     println!("owned: {}", owned_window().await);
 
-    let mut worker = spawn_run(probe(WORKER_PROBE)).unwrap();
+    println!(
+        "run worker: {}",
+        relayed(spawn_run(probe(WORKER_PROBE)).unwrap()).await
+    );
+    println!(
+        "handoff: {}",
+        relayed(spawn_detached(probe(HANDOFF_PROBE)).unwrap()).await
+    );
+}
+
+/// What the console program a detached `child` started saw, as the child relays it.
+async fn relayed(mut child: tokio::process::Child) -> String {
     let mut stdout = Vec::new();
-    let mut pipe = worker.stdout.take().unwrap();
+    let mut pipe = child.stdout.take().unwrap();
     pipe.read_to_end(&mut stdout).await.unwrap();
-    assert!(worker.wait().await.unwrap().success());
-    println!("run worker: {}", window(&stdout));
+    assert!(child.wait().await.unwrap().success());
+    window(&stdout).to_owned()
 }
 
 /// A Run worker: it reports what the console program it owns saw.
@@ -65,6 +78,21 @@ async fn detached_parent_probe() {
 #[ignore = "launched as a Run worker by the detached parent"]
 async fn run_worker_probe() {
     println!("{WINDOW}{}", owned_window().await);
+}
+
+/// A handed-off program: it starts the window probe as any program does, with no flags of
+/// artifactize's, and reports what the probe saw.
+#[test]
+#[ignore = "launched as a desktop handoff by the detached parent"]
+fn handoff_probe() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", WINDOW_PROBE, "--ignored", "--nocapture"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    println!("{WINDOW}{}", window(&output.stdout));
 }
 
 #[test]

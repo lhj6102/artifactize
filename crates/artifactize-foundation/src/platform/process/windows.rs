@@ -33,7 +33,7 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-            CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread,
+            CREATE_SUSPENDED, DETACHED_PROCESS, GetProcessTimes, OpenProcess, OpenThread,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
             THREAD_SUSPEND_RESUME, WaitForSingleObject,
         },
@@ -455,14 +455,18 @@ fn resume(pid: u32) -> io::Result<()> {
 /// job that forbids breakaway refuses that spawn with access denied; the handoff then starts
 /// inside the job, as it did before.
 ///
-/// The handoff gets a hidden console of its own rather than none (`DETACHED_PROCESS`): every
-/// console program it starts, such as the `node` behind an `npx` shim or the git and claude
-/// a Run worker starts, then shares that console instead of opening a window of its own.
-pub fn spawn_detached(mut command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+/// The handoff, another program, gets a hidden console of its own rather than none
+/// (`DETACHED_PROCESS`): a console program it starts, such as the `node` behind an `npx`
+/// shim's `cmd.exe`, then shares that console instead of opening a window of its own.
+pub fn spawn_detached(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
+    spawn_outside(command, CREATE_NO_WINDOW)
+}
+
+fn spawn_outside(mut command: ResolvedCommand, console: u32) -> io::Result<tokio::process::Child> {
     command.check_working_directory()?;
     let _guard = SPAWN.lock().unwrap();
     let _suppressed = SuppressedStdio::new();
-    let detached = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    let detached = console | CREATE_NEW_PROCESS_GROUP;
     command
         .command
         .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB);
@@ -537,8 +541,13 @@ impl Drop for SuppressedStdio {
 
 /// Run workers also detach from their requester when its enclosing Job forbids breakaway;
 /// that Job's lifetime remains an OS-imposed bound, just as for a desktop handoff.
+///
+/// artifactize's own background processes, Run workers and the chat daemon, start without
+/// a console (`DETACHED_PROCESS`). Each console program they start then gets a hidden
+/// console of its own ([`console_flags`]) rather than sharing one with them, so a Ctrl-Break
+/// that stops one of those programs never reaches the worker or the daemon.
 pub fn spawn_run(command: ResolvedCommand) -> io::Result<tokio::process::Child> {
-    spawn_detached(command)
+    spawn_outside(command, DETACHED_PROCESS)
 }
 
 /// A desktop handoff whose output pipes a Tool log drains. A write to a pipe nobody reads
