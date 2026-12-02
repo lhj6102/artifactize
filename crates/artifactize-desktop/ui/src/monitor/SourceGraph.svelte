@@ -4,8 +4,9 @@
   // or scan recolours the graph in place: while its Artifacts and edges keep their shape, only
   // their lights come again (a Current's notes with them), and only a new shape is laid out, so
   // nodes never jump on a state change. While a new shape lays out, the graph shown before stays
-  // until its layout is ready. Minimizing or expanding a whole lays the shape out again with the
-  // wholes minimized on its branch.
+  // until its layout is ready; another source's graph never shows: a new source shows nothing
+  // but its own graph once laid out. Minimizing or expanding a whole lays the shape out again
+  // with the wholes minimized on its branch.
   import { SvelteFlowProvider } from "@xyflow/svelte";
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -53,13 +54,26 @@
   setSourceGraphState(g);
   const current = $derived(source.kind === "current");
   const key = $derived(keyOf(source));
+  /** The graph shown, and why it is not, only while they are this source's. */
+  const shown = $derived(g.shown && keyOf(g.shown.source) === key ? g.shown : null);
+  const error = $derived(g.source === key ? g.error : null);
 
   /** Read the graph again for every new snapshot or scan and for another source: the lights of
    * the shape shown, or a new shape to lay out. Only the newest read shows what it read. */
   const reread: Attachment<HTMLElement> = () => {
     const [at, wanted, atRevision] = [key, source, revision];
     // What it holds and its count of reads are its own: showing a read must not read again.
-    const [read, held] = untrack(() => [++g.reads, g.shown && keyOf(g.shown.source) === at ? g.shown : null] as const);
+    const [read, held] = untrack(() => {
+      // Another source's graph, its error and its revision drawn go with the first read of
+      // this one: the graph left never comes back while this one lays out.
+      if (g.source !== at) {
+        g.source = at;
+        if (g.shown && keyOf(g.shown.source) !== at) g.shown = null;
+        g.error = null;
+        g.drawn = -1;
+      }
+      return [++g.reads, g.shown] as const;
+    });
     call(commands.graph(wanted, held?.shape ?? null)).then(
       (next) => {
         if (read !== g.reads) return;
@@ -113,19 +127,19 @@
 
 <!-- The revision the graph was read at, and the one drawn: equal once the newest read shows. -->
 <div class="host" data-read={revision} data-drawn={g.drawn} {@attach reread}>
-{#if g.error}
+{#if error}
   <!-- Why stands in the header's notice; the graph's place says only that it is not drawn. -->
   <div class="pending"><GraphTools /><p class="note">The graph could not be read.</p></div>
-{:else if !g.shown}
+{:else if !shown}
   <div class="pending"><GraphTools /><p class="note">Laying out…</p></div>
 {:else}
-  {#key keyOf(g.shown.source)}
+  {#key key}
     <SvelteFlowProvider>
       <GraphView
-        source={g.shown.source}
-        graph={g.shown.graph}
-        minimized={g.shown.minimized}
-        positions={g.shown.positions}
+        source={shown.source}
+        graph={shown.graph}
+        minimized={shown.minimized}
+        positions={shown.positions}
         {branch}
         {current}
         {workspace}

@@ -260,6 +260,43 @@ describe("SourceGraph", () => {
     expect(node("a:other")).toBeNull();
   });
 
+  it("shows nothing of the Run left, its graph or its failure, while the Run chosen lays out", async () => {
+    // Run A answers at once (or fails, once the test says so); Run B's answer waits until the
+    // test releases it.
+    let release!: () => void;
+    const held = new Promise<void>((done) => (release = done));
+    let failA = false;
+    mockIPC(async (cmd, args) => {
+      if (cmd !== "graph") return null;
+      const { run, known } = runOf(args);
+      if (run === "run-b") {
+        await held;
+        return answer("run-b", { nodes: [{ id: "a:other", name: "other", light: "red", tally: null, note: null, parts: [] }], edges: [] }, known);
+      }
+      if (failA) throw { kind: "read", message: "The Run's records cannot be read." };
+      return answer(run, graph("active"), known);
+    });
+    layout.mockImplementation(async (laid: Shape) => new Map(laid.nodes.map((node, index) => [node.id, { x: index * 240, y: 0 }])));
+    const { app, rerender } = render(SourceGraph, { source: source("run-a"), revision: 1, onopen: vi.fn(), onclose: vi.fn() });
+    await waitFor(() => expect(node("a:release")).not.toBeNull());
+
+    await rerender({ source: source("run-b"), revision: 2 });
+    expect(node("a:release")).toBeNull();
+    expect(screen.getByText("Laying out…")).toBeTruthy();
+    await act(async () => { release(); await held; });
+    await waitFor(() => expect(node("a:other")).not.toBeNull());
+    expect(node("a:release")).toBeNull();
+
+    // A Run that could not be read leaves no failure behind for the next one.
+    failA = true;
+    await rerender({ source: source("run-a"), revision: 3 });
+    await screen.findByText("The graph could not be read.");
+    await rerender({ source: source("run-b"), revision: 4 });
+    expect(screen.queryByText("The graph could not be read.")).toBeNull();
+    expect(app.monitor.graph.error).toBeNull();
+    await waitFor(() => expect(node("a:other")).not.toBeNull());
+  });
+
   it("explains a Run without Artifacts", async () => {
     setup(() => ({ nodes: [], edges: [] }));
     await screen.findByText("This Run has no Artifacts.");

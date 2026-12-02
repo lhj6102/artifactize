@@ -19,6 +19,9 @@ export class SourceGraphState {
   error = $state<string | null>(null);
   /** The snapshot's or scan's revision the graph shown was read at; -1 before one shows. */
   drawn = $state(-1);
+  /** The key of the source read last: what is shown, its error and its revision drawn are of
+   * that source alone. */
+  source = $state<string | null>(null);
   /** Each read of the graph; only the newest one may show what it read. */
   reads = 0;
   /** Layouts by source, shape and minimized wholes, finished or in flight: a read of a shape
