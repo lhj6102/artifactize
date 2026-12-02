@@ -21,8 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Open https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
         );
         std::io::stdout().flush()?;
+        // Like a CLI that reads until its input ends: the sign-in must close it after the code.
         let mut code = String::new();
-        std::io::stdin().read_line(&mut code)?;
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut code)?;
         observe("login", json!(code.trim()))?;
         if code.trim() != "contract-native-code" {
             return Err("fixture received the wrong code".into());

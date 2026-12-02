@@ -350,7 +350,7 @@ pub async fn login_with(
     )
     .await
     .map_err(|error| redactor.redact_all(&format!("Cannot start {name}: {error}.")))?;
-    let mut input = cli.stdin().take().expect("sign-in stdin is piped");
+    let input = cli.stdin().take().expect("sign-in stdin is piped");
     let mut output = ProgramLines::new(
         BufReader::new(cli.stdout().take().expect("sign-in stdout is piped")),
         LOGIN_LINE_BYTES,
@@ -405,7 +405,11 @@ pub async fn login_with(
                 {
                     return Err(format!("Paste the {name} sign-in code on one line."));
                 }
+                // The code, then the end of the CLI's input: a CLI that reads until its input
+                // ends finishes as one that reads one line does.
+                let mut input = input;
                 let _ = input.write_all(format!("{code}\n").as_bytes()).await;
+                drop(input);
                 std::future::pending::<Result<(), String>>().await
             };
             let exited = finish_login(

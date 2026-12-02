@@ -165,7 +165,7 @@ export const scenarios: Scenario[] = [
       await app.settings.factUntil("agent-state", (text) => text === "Not signed in", "Claude Code reports it is not signed in");
       assert.equal(await app.settings.setupFact("Login kept by"), "Claude Code");
       assert.equal(await app.settings.setupFact("Review"), "artifactize harness");
-      await app.until(async () => (await app.settings.setupFact("Chat")) === "claude-agent-acp is not installed.Install", "the missing Chat adapter offers Install");
+      await app.until(async () => (await app.settings.setupFact("Chat")) === "claude-agent-acp is not installed. Install", "the missing Chat adapter offers Install");
       await app.settings.button("Sign in");
       await app.settings.factUntil("agent-state", (text) => text === "Signed in", "signed in through the browser");
       assert.equal(await app.settings.setupFact("Account"), "person@example.com");
