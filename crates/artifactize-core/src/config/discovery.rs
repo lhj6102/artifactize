@@ -327,13 +327,10 @@ fn artifact(
     let select = match &lowered.select {
         None => Vec::new(),
         Some((select, span)) => {
-            if select.is_empty()
-                || select.len() > MAX_DECLARED_ITEMS
-                || select.iter().collect::<BTreeSet<_>>().len() != select.len()
-            {
+            if select.is_empty() || select.iter().collect::<BTreeSet<_>>().len() != select.len() {
                 return Err(fail(
                     *span,
-                    "select must contain 1–64 unique paths relative to the folder.".into(),
+                    "select must contain one or more unique paths relative to the folder.".into(),
                 ));
             }
             select
