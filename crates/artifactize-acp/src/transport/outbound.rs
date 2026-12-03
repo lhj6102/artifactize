@@ -17,6 +17,7 @@ const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) enum Authority {
     Workspace(Arc<WorkspaceAuthority>),
+    Bundled(Arc<super::bundled::Authority>),
     Isolated(IsolatedAuthority),
 }
 
@@ -33,6 +34,7 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
     pub(crate) fn cwd(&self) -> &Path {
         match &self.authority {
             Authority::Workspace(workspace) => workspace.cwd(),
+            Authority::Bundled(workspace) => workspace.cwd(),
             Authority::Isolated(isolated) => isolated.cwd(),
         }
     }
@@ -60,6 +62,17 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
                 let workspace = workspace.clone();
                 let redact = redactor.clone();
                 crate::task::blocking(move || workspace.check(&redact))
+                    .await
+                    .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;
+            }
+            Authority::Bundled(workspace) => {
+                let workspace = workspace.clone();
+                let redact = redactor.clone();
+                // These requests may create or replace a child; the native admission
+                // gate checks the replacement independently before it can run.
+                let require_live =
+                    !matches!(value["method"].as_str(), Some("initialize" | "session/new"));
+                crate::task::blocking(move || workspace.check(&redact, require_live))
                     .await
                     .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;
             }

@@ -235,11 +235,17 @@ fn settings_command_probe() {
             "id": "claude", "name": "Claude", "program": "claude", "keptBy": "Claude Code",
             "installUrl": "https://docs.anthropic.com/en/docs/claude-code/setup",
             "signIn": {"kind": "commands"},
-            "chat": {"kind": "adapter", "program": "claude-agent-acp", "registryId": "claude-acp"},
+            "chat": {"kind": "bundled"},
             "review": {"kind": "harness"},
         })
     );
+    assert_eq!(agents[1]["chat"], json!({"kind": "bundled"}));
+    assert_eq!(
+        agents[2]["chat"],
+        json!({"kind": "native", "command": "agy acp"})
+    );
     assert_eq!(agents[2]["review"]["kind"], "chatOnly");
+    assert_eq!(agents[7]["chat"], json!({"kind": "bundled"}));
     // An API key in the environment is set up: nothing asks the agents' CLIs.
     assert_eq!(call("agents_set_up", json!({})).unwrap(), json!(true));
 

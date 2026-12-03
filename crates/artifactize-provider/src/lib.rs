@@ -3,6 +3,8 @@
 pub mod agents;
 pub mod auth;
 #[doc(hidden)]
+pub mod claude_stream;
+#[doc(hidden)]
 pub mod json;
 pub mod llm;
 pub mod names;

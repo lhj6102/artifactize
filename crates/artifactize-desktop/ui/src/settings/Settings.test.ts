@@ -1,5 +1,5 @@
 // Settings against a mocked command boundary: the Agents tab (the agents' CLI sign-ins, their
-// Chat adapters and models, the API providers' key sources without values, saved keys and
+// Chat readiness, Registry consent and models, the API providers' key sources without values, saved keys and
 // custom providers), the Remote store tab (the store's masked token, which leaves the screen's
 // state when submitted) and the Limits tab (the sign-off idle grace the next Runs take).
 import { renderHosted } from "../test-host";
@@ -53,7 +53,7 @@ const AGENTS: AgentInfo[] = [
     keptBy: "Claude Code",
     installUrl: "https://docs.anthropic.com/en/docs/claude-code/setup",
     signIn: { kind: "commands" },
-    chat: { kind: "adapter", program: "claude-agent-acp", registryId: "claude-acp" },
+    chat: { kind: "bundled" },
     review: { kind: "harness" },
   },
   {
@@ -63,7 +63,7 @@ const AGENTS: AgentInfo[] = [
     keptBy: "Codex CLI",
     installUrl: "https://developers.openai.com/codex/cli",
     signIn: { kind: "commands" },
-    chat: { kind: "adapter", program: "codex-acp", registryId: "codex-acp" },
+    chat: { kind: "bundled" },
     review: { kind: "harness" },
   },
   {
@@ -78,7 +78,7 @@ const AGENTS: AgentInfo[] = [
   },
 ];
 
-const entry = (id: string, name: string, command: string, adapter: ChatAgentCatalogEntry["adapter"]): ChatAgentCatalogEntry => ({
+const entry = (id: string, name: string, command: string): ChatAgentCatalogEntry => ({
   id,
   name,
   tier: "preset",
@@ -92,21 +92,20 @@ const entry = (id: string, name: string, command: string, adapter: ChatAgentCata
   loginAction: "",
   installHint: "",
   registry: null,
-  adapter,
 });
 
-const ADAPTER_SPEC: ChatRegistryInstallSpec = {
-  registryId: "codex-acp",
-  displayName: "Codex ACP",
+const REGISTRY_SPEC: ChatRegistryInstallSpec = {
+  registryId: "fixture-acp",
+  displayName: "Fixture ACP",
   exactVersion: "0.9.1",
   platform: "linux-x86_64",
   distributionKind: "npx",
-  packageOrUrl: "@zed-industries/codex-acp@0.9.1",
+  packageOrUrl: "@example/fixture-acp@0.9.1",
   args: [],
   envPairs: {},
   artifactSha256: "a".repeat(64),
   buildScriptsAllowed: false,
-} as ChatRegistryInstallSpec;
+};
 
 const CLI = (program: string) => ({ path: `/fixture/bin/${program}`, version: "2.1.0", requiredVersion: null });
 
@@ -127,7 +126,7 @@ function backend(
     opencode: { path: null, version: null, requiredVersion: null, state: "missing" },
     ...options.statuses,
   };
-  let codexAdapter: string | null = null;
+  let installed: ChatAgentCatalogEntry | null = null;
   let remote = none;
   let grace = 120;
   const environment = new Set(["openai"]);
@@ -153,11 +152,11 @@ function backend(
         );
       case "agent_logout":
         return (statuses[payload.agent as string] = { ...CLI(payload.agent as string), state: "signedOut" });
-      case "agent_adapter_spec":
-        return ADAPTER_SPEC;
-      case "agent_adapter_install":
-        codexAdapter = "0.9.1";
-        return null;
+      case "chat_agent_registry_list":
+        return [{ id: REGISTRY_SPEC.registryId, name: REGISTRY_SPEC.displayName, version: REGISTRY_SPEC.exactVersion, description: "", spec: REGISTRY_SPEC }];
+      case "chat_agent_registry_install":
+        installed = { ...entry(REGISTRY_SPEC.registryId, REGISTRY_SPEC.displayName, "fixture-acp"), tier: "registry", registry: REGISTRY_SPEC };
+        return installed;
       case "providers_list":
         return {
           builtin: ["openai", "anthropic", "gemini"],
@@ -172,17 +171,17 @@ function backend(
         };
       case "chat_agents_list":
         return [
-          entry("claude", "Claude", "claude-agent-acp", { program: "claude-agent-acp", registryId: "claude-acp", installedVersion: "0.31.0" }),
-          entry("codex", "Codex", "codex-acp", { program: "codex-acp", registryId: "codex-acp", installedVersion: codexAdapter }),
-          entry("opencode", "OpenCode", "opencode", null),
+          entry("claude", "Claude", "claude"),
+          entry("codex", "Codex", "codex"),
+          entry("opencode", "OpenCode", "opencode"),
+          ...(installed ? [installed] : []),
         ];
       case "chat_trust_list":
         return [];
       case "chat_agent_probe": {
         const agent = payload.agent as string;
-        if (agent === "codex" && codexAdapter === null) return { kind: "missing", reason: "codex-acp is not installed." };
         if (agent === "opencode") return { kind: "missing", reason: "opencode is not installed." };
-        if (statuses[agent]?.state !== "signedIn") {
+        if (statuses[agent]?.state !== "signedIn" && agent !== installed?.id) {
           return { kind: "notSetUp", executable: null, version: null, reason: "Not signed in.", loginAction: "" };
         }
         return {
@@ -302,8 +301,8 @@ describe("Settings", () => {
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Limits", "Remote store"]);
-    // Codex is signed in, but its Chat adapter is not installed yet.
-    await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex (Chat) Review"));
+    // Codex already signed in: Chat and Review are both ready.
+    await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
     // A Chat-only agent shows no Review at all.
     expect(rowText("OpenCode")).toBe("Not connected OpenCode (Chat)");
@@ -335,7 +334,7 @@ describe("Settings", () => {
     ]);
     expect(fact("CLI")).toBe("/fixture/bin/claude · 2.1.0");
     expect(fact("Login kept by")).toBe("Claude Code");
-    expect(fact("Chat")).toBe("ACP · claude-agent-acp 0.31.0");
+    expect(fact("Chat")).toBe("ACP · built into artifactize");
     expect(fact("Review")).toBe("artifactize harness");
     expect(screen.queryByLabelText("API key")).toBeNull();
 
@@ -355,6 +354,7 @@ describe("Settings", () => {
     await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Signed in"));
     expect(fact("Account")).toBe("me@example.com");
     await waitFor(() => expect(rowText("Claude")).toBe("Connected Claude Chat Review"));
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in"));
@@ -381,6 +381,7 @@ describe("Settings", () => {
     renderHosted(Settings, { active: true });
     await choose("OpenCode");
     await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in"));
+    expect(fact("Chat")).toBe("ACP · opencode acp");
     expect(fact("Review")).toBe("Chat only. artifactize has no reviewer harness for OpenCode.");
     await fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await screen.findByText("OpenCode signs in in its own terminal: run opencode auth login there, then Check again.");
@@ -396,19 +397,23 @@ describe("Settings", () => {
     expect(missing.find((call) => call.cmd === "chat_open_link")?.args).toEqual({ url: "https://opencode.ai/docs/" });
   });
 
-  it("installs a missing Chat adapter only after consent to its pinned spec", async () => {
+  it("still installs a Registry agent only after consent to the pinned spec", async () => {
     const calls = backend();
     renderHosted(Settings, { active: true });
-    await choose("Codex");
-    await screen.findByText("codex-acp is not installed.");
+    await choose("Add from Registry");
+    await fireEvent.click(await screen.findByRole("button", { name: /Fixture ACP/ }));
     await fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: "Install the agent from the Registry" });
     expect(within(dialog).getByText("a".repeat(64))).toBeTruthy();
-    expect(calls.some((call) => call.cmd === "agent_adapter_install")).toBe(false);
+    expect(calls.some((call) => call.cmd === "chat_agent_registry_install")).toBe(false);
+    const scripts = within(dialog).getByRole<HTMLInputElement>("checkbox", { name: /Allow package build scripts/ });
+    expect(scripts.checked).toBe(false);
+    await fireEvent.click(scripts);
     await fireEvent.click(within(dialog).getByRole("button", { name: "Install" }));
-    await waitFor(() => expect(calls.find((call) => call.cmd === "agent_adapter_install")?.args).toEqual({ agent: "codex", spec: ADAPTER_SPEC }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
+    await waitFor(() => expect(calls.find((call) => call.cmd === "chat_agent_registry_install")?.args).toEqual({
+      spec: { ...REGISTRY_SPEC, buildScriptsAllowed: true },
+    }));
+    await waitFor(() => expect(rowText("Fixture ACP")).toBe("Connected Fixture ACP Chat"));
   });
 
   it("lists an agent's models with what each serves: Chat from its ACP probe, Review from the library", async () => {

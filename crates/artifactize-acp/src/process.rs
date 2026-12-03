@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalog::AgentSpec,
     launcher::{Arguments, Launcher, Sources},
+    native,
     platform::{self, image::Image, script_stage::Stage},
     redactor::StreamRedactor,
     task::blocking,
@@ -166,13 +167,16 @@ pub(crate) async fn spawn_isolated(
     let (child, ()) = spawn_isolated_with(
         spec,
         arguments,
-        cwd,
-        worktree,
-        environment,
+        Location {
+            cwd,
+            worktree,
+            environment,
+        },
         match invocation {
             Invocation::Probe => Console::Inherit,
             Invocation::SignIn => Console::Hidden,
         },
+        &[],
         async |_| Ok(()),
     )
     .await?;
@@ -209,13 +213,23 @@ pub(crate) async fn spawn_isolated_acp(
     redactor: StreamRedactor,
 ) -> io::Result<(IsolatedChild, IsolatedConnection)> {
     let cwd = directory.path();
+    let bundled = native::Kind::of(spec)
+        .map(|kind| kind.invocation(None).map(|invocation| (kind, invocation)))
+        .transpose()
+        .map_err(io::Error::other)?;
+    let session_args = bundled
+        .as_ref()
+        .map_or(&[][..], |(_, invocation)| invocation.args.as_slice());
     let (mut child, live) = spawn_isolated_with(
         spec,
         arguments,
-        cwd,
-        worktree,
-        environment,
+        Location {
+            cwd,
+            worktree,
+            environment,
+        },
         Console::Inherit,
+        session_args,
         async |admission| LiveChild::identify(admission),
     )
     .await?;
@@ -227,17 +241,26 @@ pub(crate) async fn spawn_isolated_acp(
     };
     let stdout = child.stdout().take().expect("isolated ACP stdout is piped");
     let stdin = child.stdin().take().expect("isolated ACP stdin is piped");
-    let connection = IsolatedConnection::new(spec, stdout, stdin, redactor, authority);
+    let connection = IsolatedConnection::new(spec, stdout, stdin, redactor, authority, bundled);
     Ok((child, connection))
+}
+
+struct Location<'a> {
+    cwd: &'a Path,
+    worktree: Option<&'a Path>,
+    environment: &'a BTreeMap<OsString, OsString>,
 }
 
 async fn spawn_isolated_with<T, F>(
     spec: &AgentSpec,
     arguments: Arguments<'_>,
-    cwd: &Path,
-    worktree: Option<&Path>,
-    environment: &BTreeMap<OsString, OsString>,
+    Location {
+        cwd,
+        worktree,
+        environment,
+    }: Location<'_>,
     console: Console,
+    session_args: &[OsString],
     before_admit: impl FnOnce(Admission) -> F,
 ) -> io::Result<(IsolatedChild, T)>
 where
@@ -251,7 +274,7 @@ where
     let probe_path = cwd.to_owned();
     let worktree = worktree.map(Path::to_owned);
     let env = environment.clone();
-    let (executable, args, stage, directory) = blocking(move || {
+    let (executable, mut args, stage, directory) = blocking(move || {
         let arguments =
             version_args
                 .as_deref()
@@ -272,6 +295,7 @@ where
         ))
     })
     .await??;
+    args.extend_from_slice(session_args);
     let script = stage.as_ref();
     let registered = |admission| async move {
         if let Some(script) = script {

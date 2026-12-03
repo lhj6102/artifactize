@@ -1,14 +1,35 @@
-// The stand-in `claude` program (claude.ts installs it). Run as `claude auth status|login|logout`.
+// The stand-in `claude` program, reached through CLI sign-in commands and stream-json.
 import { spawn } from "node:child_process";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 
 const NL = String.fromCharCode(10);
-const [group, command] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [group, command] = args;
 const signedIn = process.env.DESKTOP_TEST_CLAUDE_SIGNED_IN;
-if (group !== "auth" || !signedIn) process.exit(2);
+if (!signedIn) process.exit(2);
 
-if (command === "status") {
+if (group === "--version") {
+  process.stdout.write(`2.1.332 (Claude Code)${NL}`);
+} else if ((args.includes("-p") || args.includes("--print")) && args.includes("stream-json") && existsSync(signedIn)) {
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of input) {
+    const message = JSON.parse(line);
+    if (message.type !== "control_request") process.exit(2);
+    const request = message.request?.subtype;
+    if (request !== "initialize" && request !== "get_settings") process.exit(2);
+    const response = request === "initialize"
+      ? { models: [{ value: "default", displayName: "Default" }, { value: "sonnet", displayName: "Fixture Sonnet" }] }
+      : {};
+    process.stdout.write(JSON.stringify({
+      type: "control_response",
+      response: { subtype: "success", request_id: message.request_id, response },
+    }) + NL);
+  }
+} else if (group !== "auth") {
+  process.exit(2);
+} else if (command === "status") {
   const signed = existsSync(signedIn);
   process.stdout.write(JSON.stringify(signed ? { loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", email: "person@example.com" }
     : { loggedIn: false, authMethod: "none" }) + NL);

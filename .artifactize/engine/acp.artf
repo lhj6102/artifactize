@@ -1,23 +1,78 @@
-artf acp-adapter = rust-crate!(
+artf acp-adapter = rust-crate-whole!(
   package = "artifactize-acp",
   contract = "acp",
   contract_artifact = acp-contract-tests,
   contract_builds_with = [base-foundation, base-provider],
-  role = standard,
-  review = {
-    eval review-invariants : strict = {
-      title = "The ACP adapter upholds its review invariants"
-      red_at = "P1"
-      instruction = """
-        Read the Review invariants of @{artf spec-acp-adapter}. Trace production code of
-        @{artf self} for ACP-TRUST-IDENTITY on fresh and reused processes, ACP-CONFIG-SOURCES
-        on every configuration source, and ACP-SELF-REPORT at permission and security
-        decisions. Each issue names the clause and the path that violates it. Boundary and
-        Guarantee clauses have their own checks.
-      """
+  parts = [acp-admission, acp-wire, acp-native],
+  extra_evals = {
+    eval review-partition : runtime(command = "node", args = ["@{path review-inputs}", "check", "rust-production", "acp-adapter", "follows-style", "follows-platform", "review-invariants"], timeout_ms = 30000) = {
+      title = "Every ACP production file belongs to exactly one checklist part"
     }
   },
 )
+
+// The parts each judge a bounded set of source files. Context follows cross-part calls
+// without putting another review's verdict in the dependency path.
+artf acp-review-source : files = {
+  path = "crates/artifactize-acp/"
+  select = ["Cargo.toml", "src"]
+  basis = true
+  fingerprint = script(command = "node", args = ["@{path review-inputs}", "hash", "rust-production"], timeout_ms = 10000)
+}
+
+artf! acp-review-part(paths) : files = {
+  path = "crates/artifactize-acp/"
+  select = paths
+  fingerprint = { files = paths, ignore = ["/tests/", "src/**/tests.rs", "src/**/tests/"] }
+
+  eval follows-style : standard = {
+    title = "The crate's production code follows the code checklist"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-code-style} and review the production Rust code and manifest of
+      @{artf self}. Follow module references into @{artf acp-review-source} for context only.
+      Skip tests/ and every tests.rs and tests/ under src/; TEST- rules and
+      M-TAUTOLOGICAL-TESTS are checked separately. Formatting and compiler lints are checked
+      by runtime evals. Each issue names the rule and code that violates it; a preference
+      the checklist does not require is not an issue.
+    """
+  }
+
+  eval follows-platform : standard = {
+    title = "The crate's production code follows the platform checklist"
+    red_at = "P1"
+    instruction = """
+      Read @{artf rules-platform} and review the production Rust code and manifest of
+      @{artf self} against the P- rules. Skip tests/ and every tests.rs and tests/ under
+      src/; the test Artifact has its own platform review. Follow module references into
+      @{artf acp-review-source} for context only. Each issue names the rule and code that
+      violates it.
+    """
+  }
+
+  eval review-invariants : strict = {
+    title = "The ACP adapter upholds its review invariants"
+    red_at = "P1"
+    instruction = """
+      Read the Review invariants of @{artf spec-acp-adapter}. Trace production code of
+      @{artf self} for ACP-TRUST-IDENTITY on fresh and reused processes, ACP-CONFIG-SOURCES
+      on every configuration source, and ACP-SELF-REPORT at permission and security
+      decisions. Follow module references into @{artf acp-review-source} for context only.
+      Each issue names the clause and the path that violates it. Boundary and Guarantee
+      clauses have their own checks.
+    """
+  }
+}
+
+artf acp-admission = acp-review-part!(paths = [
+  "Cargo.toml", "src/catalog", "src/catalog.rs", "src/launcher", "src/launcher.rs",
+  "src/lib.rs", "src/platform", "src/platform.rs", "src/process.rs", "src/sign_in",
+  "src/sign_in.rs", "src/storage", "src/storage.rs", "src/task.rs", "src/transport",
+  "src/transport.rs", "src/trust", "src/trust.rs", "src/workspace.rs",
+])
+
+artf acp-wire = acp-review-part!(paths = ["src/redactor.rs", "src/wire", "src/wire.rs"])
+artf acp-native = acp-review-part!(paths = ["src/native"])
 
 artf acp-adapter-internal-tests = rust-internal-tests!(
   package = "artifactize-acp", implementation = acp-adapter,

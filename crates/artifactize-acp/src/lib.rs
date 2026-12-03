@@ -2,6 +2,7 @@
 
 pub mod catalog;
 mod launcher;
+mod native;
 pub mod sign_in;
 pub use launcher::LaunchError;
 #[doc(hidden)]

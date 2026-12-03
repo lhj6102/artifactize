@@ -133,20 +133,6 @@ pub struct CatalogEntry {
     pub install_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
-    /// For a built-in agent whose Chat runs through an adapter: that adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapter: Option<Adapter>,
-}
-
-/// A built-in agent's Chat adapter: its program, its ACP Registry ID and, once installed at a
-/// pinned version, that version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Adapter {
-    pub program: String,
-    pub registry_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

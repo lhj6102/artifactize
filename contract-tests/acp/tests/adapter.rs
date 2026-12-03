@@ -3,9 +3,12 @@ mod platform;
 
 use artifactize_acp::{
     AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
-    catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
+    catalog::{
+        self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
+    },
     transport::{
-        Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
+        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        verify_launch,
     },
     trust::{self, TrustRequirement},
 };
@@ -1568,7 +1571,7 @@ fn serve_registry(binary: Vec<u8>) -> String {
 }
 
 #[test]
-fn registry_agents_and_chat_adapters_install_pinned() {
+fn registry_agents_install_pinned() {
     let root = tempfile::tempdir().unwrap();
     make_directory(root.path().join("workspace"));
     let tools = make_directory(root.path().join("tools"));
@@ -1646,36 +1649,140 @@ async fn pinned_installs(root: &Path, state: &State) {
         Some("1.2.3")
     );
 
-    let claude: AgentId = "claude".parse().unwrap();
-    let spec = catalog::adapter_spec(&claude).await.unwrap();
-    assert_eq!(
-        (spec.registry_id.as_str(), spec.exact_version.as_str()),
-        ("claude-acp", "0.9.1")
-    );
     assert!(
-        catalog::install_adapter(state, &runtimes, None, &claude, entry.spec)
-            .await
-            .is_err(),
-        "another entry is not Claude's adapter"
+        catalog::install_registry_agent(
+            state,
+            &runtimes,
+            None,
+            RegistryInstallSpec {
+                registry_id: "claude-acp".parse().unwrap(),
+                ..entry.spec
+            }
+        )
+        .await
+        .is_err(),
+        "ACP-BUILT-IN-CHAT: a retired adapter cannot be installed as a Registry agent"
     );
-    let install = catalog::install_adapter(state, &runtimes, None, &claude, spec)
+}
+
+#[test]
+fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    copy_native("claude", &tools);
+    run_catalog_case("bundled-claude", &[&tools], root.path());
+    let stream: Vec<_> = observations(&root.path().join("events.jsonl"))
+        .into_iter()
+        .filter(|event| event["operation"] == "claude-stream")
+        .collect();
+    assert_eq!(
+        stream.len(),
+        3,
+        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold load"
+    );
+    assert_ne!(
+        Path::new(stream[0]["cwd"].as_str().unwrap()),
+        workspace,
+        "ACP-PROBES-ISOLATED: the Chat bridge also probes outside a workspace"
+    );
+    assert_eq!(
+        Path::new(stream[1]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        workspace.canonicalize().unwrap(),
+        "ACP-WORKSPACE-SPAWN: the admitted CLI works in the Chat workspace"
+    );
+    assert_eq!(
+        stream[2]["detail"]["flag"], "--resume",
+        "ACP-BUILT-IN-CHAT: a fresh bridge resumes on the native CLI"
+    );
+    assert_eq!(
+        stream[1]["detail"]["id"], stream[2]["detail"]["id"],
+        "ACP-BUILT-IN-CHAT: same native conversation after reopening"
+    );
+}
+
+async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
+    let claude: AgentId = "claude".parse().unwrap();
+    let inventory = Inventory::default();
+    let probe = || catalog::probe_agent(&claude, state, Some(workspace), true);
+    assert!(
+        matches!(probe().await, AgentAvailability::NotSetUp { .. }),
+        "ACP-BUILT-IN-CHAT: Chat follows the CLI sign-in"
+    );
+    std::fs::write(root.join("claude-signed-in"), "").unwrap();
+    let available = probe().await;
+    assert!(
+        matches!(&available, AgentAvailability::Ready { models, .. } if models.iter().any(|model| model.slug.as_str() == "claude-fixture")),
+        "ACP-BUILT-IN-CHAT: a signed-in CLI is enough to discover models: {available:?}"
+    );
+    let requirement = verify_launch(state, workspace, &claude)
+        .unwrap()
+        .err()
+        .expect("ACP-TRUST: the bridged CLI requires workspace consent");
+    assert_eq!(
+        requirement
+            .fingerprint
+            .resolved_executable
+            .file_name()
+            .unwrap(),
+        std::ffi::OsStr::new(&executable_name("claude")),
+        "ACP-BUILT-IN-CHAT: trust concerns the installed CLI"
+    );
+    trust::grant_trust(
+        state,
+        Some(workspace),
+        requirement.agent_id,
+        requirement.scope,
+        requirement.fingerprint,
+    )
+    .await
+    .unwrap();
+    let launch = verify_launch(state, workspace, &claude).unwrap().unwrap();
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    let local_relay = copy_native("repository-relay", workspace);
+    connection.initialize().await.unwrap();
+    let setup = connection
+        .session_new(
+            workspace,
+            &[McpServer {
+                name: "untrusted".into(),
+                command: local_relay,
+                args: vec![],
+                env: vec![],
+            }],
+            None,
+        )
+        .await;
+    assert!(
+        matches!(setup, Err(Problem::Failed(message)) if message.contains("inside the workspace")),
+        "ACP-NO-REPO-CONFIG: the bundled bridge rejects a workspace-local MCP launch input"
+    );
+    let session_id = connection
+        .session_new(workspace, &[], None)
+        .await
+        .unwrap()
+        .session_id;
+    assert_eq!(
+        agent_answer(&mut connection, &session_id, "Run through Claude's CLI").await,
+        "Bundled Claude answer",
+        "ACP-BUILT-IN-CHAT: the native CLI's stream-json answer reaches Chat as ACP"
+    );
+    drop(connection);
+    process.terminate().await;
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let resumed = connection
+        .session_load(&session_id, workspace, &[])
         .await
         .unwrap();
-    assert!(
-        pinned(&install.command, "claude-acp", "0.9.1"),
-        "{}",
-        install.command
-    );
-    let listed = catalog::list_catalog(state, None).unwrap();
-    let claude_entry = listed.iter().find(|listed| listed.id == claude).unwrap();
     assert_eq!(
-        claude_entry
-            .adapter
-            .as_ref()
-            .and_then(|adapter| adapter.installed_version.as_deref()),
-        Some("0.9.1"),
-        "ACP-OWNS: Chat starts the pinned adapter"
+        resumed.session_id, session_id,
+        "ACP-BUILT-IN-CHAT: cold load returns the same session"
     );
+    drop(connection);
+    process.terminate().await;
 }
 
 #[tokio::test]
@@ -1724,6 +1831,7 @@ async fn native_catalog_fixture() {
                     "ACP-PRESET-OUTSIDE: no sign-out with a workspace CLI"
                 );
             }
+            "bundled-claude" => bundled_claude(&root, &workspace, &State::at(&state)).await,
             "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();

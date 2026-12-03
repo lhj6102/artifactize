@@ -44,7 +44,7 @@ cargo install --path crates/artifactize-chat --locked
 cargo install --path crates/artifactize-chat-cli --locked
 ```
 
-Chat starts automatically when needed. Its conversations are separate from Verify state. For direct models, [set up an API provider](../getting-started/install.md#2-connect-ai-backends-optional). To use an agent, install its CLI, sign in with `artifactize-chat login AGENT` (or in the CLI itself), and choose it with `--agent`; Codex and Claude Code run over their ACP adapters. `artifactize-chat doctor` shows the Chat agent catalog and Workspace Trust records; it does not launch an agent.
+Chat starts automatically when needed. Its conversations are separate from Verify state. For direct models, [set up an API provider](../getting-started/install.md#2-connect-ai-backends-optional). To use an agent, install its CLI, sign in with `artifactize-chat login AGENT` (or in the CLI itself), and choose it with `--agent`. For Claude Code, Codex and pi, ACP support is built into Artifactize. Chat needs no separate adapter or Node.js installation for that support. `artifactize-chat doctor` shows the Chat agent catalog and Workspace Trust records; it does not launch an agent.
 
 ```sh
 artifactize-chat run . "Summarize this project" --detach
@@ -120,7 +120,7 @@ Use [**Point**](viewer-plugins.md#point-into-the-active-review) in a supported v
 
 ## Settings {#settings}
 
-- **Agents** lists the agents (Claude, Codex, Antigravity and the other built-in ones, Registry installs and custom agents) and the API providers (OpenAI, Anthropic, Gemini API and custom providers), each with whether it is connected and whether it serves Chat and Review. An agent is set up by signing in to its own CLI: **Sign in** and **Sign out** run that CLI's own commands, and **Check again** asks it again. Its setup also says how Chat and Review run, offers **Install** for a missing Chat adapter after showing its pinned version, and lists the workspaces Chat trusted it in, each with **Revoke**. An API provider takes a key; a key in its environment variable is used first. **List models** lists what each one offers, and for which of Chat and Review. When the app starts with nothing set up, Settings opens here.
+- **Agents** lists the agents (Claude, Codex, Antigravity and the other built-in ones, Registry installs and custom agents) and the API providers (OpenAI, Anthropic, Gemini API and custom providers), each with whether it is connected and whether it serves Chat and Review. For a built-in agent, signing in to its CLI is all the setup you need. **Sign in** and **Sign out** use the CLI's own commands, and **Check again** reads its status. The setup shows how Chat and Review run and where you've trusted Chat to use the agent; you can **Revoke** each trust. If you add an agent from the ACP Registry, you still review and approve the pinned installation before anything is installed. An API provider takes a key; a key in its environment variable is used first. **List models** lists what each one offers, and for which of Chat and Review. When the app starts with nothing set up, Settings opens here.
 - **Limits** sets the sign-off idle grace for future Runs.
 - **Remote store** signs in to the [team review store](team-and-ci.md), checks status, previews a push, or pushes results.
 

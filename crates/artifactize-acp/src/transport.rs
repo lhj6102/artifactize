@@ -3,6 +3,7 @@ use crate::{
     AgentId, ConfigChoice, ConfigOption, Inventory, LaunchError, Problem, State,
     catalog::{self, AgentSpec},
     launcher::{Arguments, Launcher, Sources},
+    native::{self, CliIo},
     platform,
     process::LiveChild,
     task::blocking,
@@ -19,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+mod bundled;
 pub(crate) mod outbound;
 
 use crate::redactor::StreamRedactor;
@@ -251,13 +253,10 @@ impl VerifiedAcpLaunch {
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        let admitted = &process.authority;
-        Ok(admitted.launch.spec.id == self.spec.id
-            && admitted.launch.scope == self.scope
-            && admitted.launch.runtime_fingerprint == self.runtime_fingerprint
-            && admitted.workspace == workspace
-            && matches!(process.child.try_wait_leader(), Ok(None))
-            && admitted.check_live().is_ok())
+        Ok(match &mut process.kind {
+            ProcessKind::Direct(process) => process.reusable(self, workspace),
+            ProcessKind::Bundled(process) => process.reusable(self, workspace),
+        })
     }
 
     /// Start the verified executable, with the workspace and executable handles pinned.
@@ -275,8 +274,36 @@ impl VerifiedAcpLaunch {
         &self,
         worktree: &Path,
         inventory: &Inventory,
-        register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
+        register: impl Fn(process::ChildIdentity) -> std::io::Result<R> + Send + Sync + 'static,
     ) -> Result<(Connection, AgentProcess), Problem> {
+        if let Some(kind) = native::Kind::of(&self.spec) {
+            return bundled::start(self, worktree, inventory, kind, register).await;
+        }
+        let (io, process, redactor) = self.admit(worktree, inventory, &[], None, register).await?;
+        let connection = Connection::with_workspace_authority(
+            &self.spec,
+            io.stdout,
+            io.stdin,
+            redactor,
+            process.authority.clone(),
+        );
+        Ok((
+            connection,
+            AgentProcess {
+                kind: ProcessKind::Direct(Box::new(process)),
+            },
+        ))
+    }
+
+    /// Prepare and register the exact installed CLI (direct ACP or bundled native wire).
+    async fn admit<R: Send + 'static>(
+        &self,
+        worktree: &Path,
+        inventory: &Inventory,
+        session_args: &[OsString],
+        expected_workspace: Option<platform::FileIdentity>,
+        register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
+    ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
         let spec = &self.spec;
         let mut inventory = inventory.clone();
         inventory.merge(self.state.inventory());
@@ -285,7 +312,7 @@ impl VerifiedAcpLaunch {
         let launch = self.clone();
         let candidate = worktree.to_owned();
         let env = environment.clone();
-        let (launcher, directory) = blocking(move || {
+        let (mut launcher, directory) = blocking(move || {
             launch.open_and_reverify_before_exec(&candidate, &env, true, &inventory)
         })
         .await
@@ -296,8 +323,16 @@ impl VerifiedAcpLaunch {
         })?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
+        if expected_workspace.is_some_and(|expected| expected != workspace) {
+            return Err(Problem::Failed(
+                "ACP worktree changed before opening the bundled session.".into(),
+            ));
+        }
         let stage = launcher.stage.map(Arc::new);
         let script = stage.as_ref();
+        // Only typed native session selectors are added; the executable, launch flags,
+        // staging, and worktree all came from the checked launch plan.
+        launcher.args.extend_from_slice(session_args);
         let launch = Launch {
             executable: launcher.executable,
             cwd: worktree,
@@ -359,16 +394,15 @@ impl VerifiedAcpLaunch {
             stage,
             live,
         });
-        let connection =
-            Connection::with_workspace_authority(spec, stdout, stdin, redactor, authority.clone());
         Ok((
-            connection,
-            AgentProcess {
+            CliIo { stdin, stdout },
+            DirectProcess {
                 child,
                 stderr,
                 authority,
                 _registration: Box::new(registration),
             },
+            redactor,
         ))
     }
 }
@@ -417,16 +451,44 @@ impl WorkspaceAuthority {
 
 /// Owns an agent process tree and its sanitized, bounded diagnostic stream.
 pub struct AgentProcess {
+    kind: ProcessKind,
+}
+
+enum ProcessKind {
+    Direct(Box<DirectProcess>),
+    Bundled(bundled::Process),
+}
+
+struct DirectProcess {
     child: process::Child,
     stderr: tokio::task::JoinHandle<String>,
     _registration: Box<dyn Send>,
     authority: Arc<WorkspaceAuthority>,
 }
 
-impl AgentProcess {
-    pub async fn terminate(mut self) -> String {
+impl DirectProcess {
+    fn reusable(&mut self, launch: &VerifiedAcpLaunch, workspace: platform::FileIdentity) -> bool {
+        let admitted = &self.authority;
+        admitted.launch.spec.id == launch.spec.id
+            && admitted.launch.scope == launch.scope
+            && admitted.launch.runtime_fingerprint == launch.runtime_fingerprint
+            && admitted.workspace == workspace
+            && matches!(self.child.try_wait_leader(), Ok(None))
+            && admitted.check_live().is_ok()
+    }
+
+    async fn terminate(mut self) -> String {
         let _ = process::terminate(&mut self.child).await;
         self.stderr.await.expect("ACP stderr reader task")
+    }
+}
+
+impl AgentProcess {
+    pub async fn terminate(self) -> String {
+        match self.kind {
+            ProcessKind::Direct(process) => process.terminate().await,
+            ProcessKind::Bundled(process) => process.terminate().await,
+        }
     }
 }
 /// Redact and bound agent-advertised option text before exposing it to a caller.

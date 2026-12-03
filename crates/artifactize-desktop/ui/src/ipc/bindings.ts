@@ -319,13 +319,6 @@ branch: string } |
 	agentLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("agent_login_cancel", { signIn }),
 	/**  Sign the agent's CLI out with its own command; returns its sign-in as it then reports it. */
 	agentLogout: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_logout", { agent })),
-	/**
-	 *  The pinned spec of a built-in agent's Chat adapter, as the ACP Registry lists it, for the
-	 *  person to consent to before [`agent_adapter_install`].
-	 */
-	agentAdapterSpec: (agent: string) => typedError<ChatRegistryInstallSpec, Failure>(__TAURI_INVOKE("agent_adapter_spec", { agent })),
-	/**  Install a built-in agent's Chat adapter at the pinned version the person consented to. */
-	agentAdapterInstall: (agent: string, spec: ChatRegistryInstallSpec) => typedError<null, Failure>(__TAURI_INVOKE("agent_adapter_install", { agent, spec })),
 	/**  List all built-in ACP presets, Registry-installed, and custom ACP Chat agents. */
 	chatAgentsList: () => typedError<ChatAgentCatalogEntry[], Failure>(__TAURI_INVOKE("chat_agents_list")),
 	/**  Probe one ACP Chat agent strictly inside an empty private tempdir. */
@@ -401,8 +394,8 @@ export type ActiveReviewChanged = {
 export type AgentChat = 
 /**  The CLI's own ACP mode: the command Chat starts. */
 { kind: "native"; command: string } | 
-/**  An adapter program speaks ACP for the CLI. */
-{ kind: "adapter"; program: string; registryId: string };
+/**  artifactize speaks ACP for the CLI. */
+{ kind: "bundled" };
 
 /**  A built-in agent as the provider's agent catalog describes it. */
 export type AgentInfo = {
@@ -541,13 +534,6 @@ export type ChatActivity =
 /**  A turn runs and waits for an answer to a permission request. */
 "waitingPermission";
 
-/**  A built-in agent's Chat adapter, and its version once installed at a pinned version. */
-export type ChatAdapter = {
-	program: string,
-	registryId: string,
-	installedVersion: string | null,
-};
-
 export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
 
 export type ChatAgentCatalogEntry = {
@@ -565,8 +551,6 @@ export type ChatAgentCatalogEntry = {
 	loginAction: string,
 	installHint: string,
 	registry: ChatRegistryInstallSpec | null,
-	/**  For a built-in agent whose Chat runs through an adapter: that adapter. */
-	adapter: ChatAdapter | null,
 };
 
 export type ChatAgentModel = {

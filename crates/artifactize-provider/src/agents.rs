@@ -43,12 +43,8 @@ pub enum SignIn {
 pub enum Chat {
     /// The CLI speaks ACP itself, with these arguments after its program.
     Native { args: &'static [&'static str] },
-    /// A separate adapter program speaks ACP for the CLI; `registry` is its official ACP
-    /// Registry ID, from which a pinned version is installed when it is not on the `PATH`.
-    Adapter {
-        program: &'static str,
-        registry: &'static str,
-    },
+    /// artifactize speaks ACP for the installed CLI; no additional install is needed.
+    Bundled,
 }
 
 /// How an agent's Review runs.
@@ -82,10 +78,7 @@ pub const AGENTS: &[Agent] = &[
             login: &["auth", "login"],
             logout: &["auth", "logout"],
         },
-        chat: Chat::Adapter {
-            program: "claude-agent-acp",
-            registry: "claude-acp",
-        },
+        chat: Chat::Bundled,
         review: Review::Harness(Harness::ClaudeCode),
     },
     Agent {
@@ -99,10 +92,7 @@ pub const AGENTS: &[Agent] = &[
             login: &["login"],
             logout: &["logout"],
         },
-        chat: Chat::Adapter {
-            program: "codex-acp",
-            registry: "codex-acp",
-        },
+        chat: Chat::Bundled,
         review: Review::Harness(Harness::Codex),
     },
     Agent {
@@ -186,10 +176,7 @@ pub const AGENTS: &[Agent] = &[
         sign_in: SignIn::Terminal {
             command: "pi, then /login",
         },
-        chat: Chat::Adapter {
-            program: "pi-acp",
-            registry: "pi-acp",
-        },
+        chat: Chat::Bundled,
         review: Review::ChatOnly {
             reason: "artifactize has no reviewer harness for pi yet.",
         },

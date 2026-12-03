@@ -2,7 +2,6 @@
 //! which Chat's host runs through the CLI's own commands. The app asks through the Chat client
 //! and keeps only the sign-in in progress reachable from its commands; it never reads, copies
 //! or stores an agent's login.
-use super::chat_agents::ChatRegistryInstallSpec;
 use super::sign_in::{Flow, NativeStart};
 use crate::ids::SignInId;
 use crate::{App, Failure};
@@ -41,11 +40,8 @@ pub enum AgentSignIn {
 pub enum AgentChat {
     /// The CLI's own ACP mode: the command Chat starts.
     Native { command: String },
-    /// An adapter program speaks ACP for the CLI.
-    Adapter {
-        program: String,
-        registry_id: String,
-    },
+    /// artifactize speaks ACP for the CLI.
+    Bundled,
 }
 
 /// How an agent's Review runs.
@@ -98,10 +94,7 @@ pub fn agents_catalog() -> Vec<AgentInfo> {
                         .collect::<Vec<_>>()
                         .join(" "),
                 },
-                Chat::Adapter { program, registry } => AgentChat::Adapter {
-                    program: program.into(),
-                    registry_id: registry.into(),
-                },
+                Chat::Bundled => AgentChat::Bundled,
             },
             review: match agent.review {
                 Review::Harness(_) => AgentReview::Harness,
@@ -399,47 +392,6 @@ pub fn agent_login_paste(
 #[specta::specta]
 pub fn agent_login_cancel(app: tauri::State<'_, App>, sign_in: SignInId) {
     app.settings.agent_sign_ins.cancel(sign_in);
-}
-
-/// The pinned spec of a built-in agent's Chat adapter, as the ACP Registry lists it, for the
-/// person to consent to before [`agent_adapter_install`].
-#[tauri::command]
-#[specta::specta]
-pub async fn agent_adapter_spec(
-    app: tauri::State<'_, App>,
-    agent: String,
-) -> Result<ChatRegistryInstallSpec, Failure> {
-    let agent = agent_id(&agent)?;
-    match app
-        .chat
-        .call(Request::AdapterSpec { agent })
-        .await
-        .map_err(Failure::Account)?
-    {
-        Reply::AdapterSpec(spec) => Ok((*spec).into()),
-        _ => Err(Failure::Account(crate::chat::unexpected())),
-    }
-}
-
-/// Install a built-in agent's Chat adapter at the pinned version the person consented to.
-#[tauri::command]
-#[specta::specta]
-pub async fn agent_adapter_install(
-    app: tauri::State<'_, App>,
-    agent: String,
-    spec: ChatRegistryInstallSpec,
-) -> Result<(), Failure> {
-    let agent = agent_id(&agent)?;
-    let spec = Box::new(spec.try_into()?);
-    match app
-        .chat
-        .call(Request::AdapterInstall { agent, spec })
-        .await
-        .map_err(Failure::Account)?
-    {
-        Reply::Accepted => Ok(()),
-        _ => Err(Failure::Account(crate::chat::unexpected())),
-    }
 }
 
 /// Whether anything can run Chat or Review yet: an API provider with a key, a custom provider,

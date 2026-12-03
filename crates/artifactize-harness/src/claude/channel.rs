@@ -2,9 +2,9 @@
 
 use std::{io, path::Path, time::Duration};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     task::JoinHandle,
 };
 
@@ -18,9 +18,6 @@ use crate::{
     platform::{self, Environment},
 };
 
-/// One line holds at most one message, tool result or verdict: artifactize's own tool
-/// results stay below 16 MiB, so a longer line is not Claude Code's.
-const LINE_LIMIT: usize = 32 * 1024 * 1024;
 /// Keep the end of Claude Code's stderr for an error; it rarely writes more.
 const STDERR_LIMIT: usize = 16 * 1024;
 /// Read stderr a page at a time; it is small and only its end is kept.
@@ -28,80 +25,38 @@ const STDERR_READ: usize = 4096;
 /// Claude Code exits on its own once its input closes; past this it is stopped.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// The lines between artifactize and Claude Code: `reader` is Claude Code's output, `writer`
-/// its input.
-pub struct Channel<R, W> {
-    reader: BufReader<R>,
-    // `next` can lose a select! to a delivery tick after reading part of a line.
-    partial: Vec<u8>,
-    writer: Option<W>,
-}
+/// Claude Code's stream, with failures and initialization for a Review run.
+pub struct Channel<R, W>(wire::Channel<R, W>);
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-            partial: Vec::new(),
-            writer: Some(writer),
-        }
+        Self(wire::Channel::new(reader, writer))
     }
 
     pub async fn send(&mut self, line: &Value) -> Result<(), Failure> {
-        let writer = self
-            .writer
-            .as_mut()
-            .expect("input is closed only at the end");
-        let mut bytes = line.to_string().into_bytes();
-        bytes.push(b'\n');
-        let written = async {
-            writer.write_all(&bytes).await?;
-            writer.flush().await
-        };
-        written
+        self.0
+            .send(line)
             .await
-            .map_err(|error| failure(format!("Claude Code stopped reading its input: {error}.")))
+            .map_err(|error| failure(error.to_string()))
     }
 
-    /// The next line, or `None` once Claude Code's output ended.
     pub async fn next(&mut self) -> Result<Option<Line>, Failure> {
-        loop {
-            let remaining = LINE_LIMIT + 1 - self.partial.len();
-            (&mut self.reader)
-                .take(remaining as u64)
-                .read_until(b'\n', &mut self.partial)
-                .await
-                .map_err(|error| failure(format!("Cannot read Claude Code's output: {error}.")))?;
-            if self.partial.is_empty() {
-                return Ok(None);
-            }
-            if self.partial.len() > LINE_LIMIT {
-                return Err(failure("Claude Code wrote a line over 32 MiB.".into()));
-            }
-            if self.partial.iter().all(u8::is_ascii_whitespace) {
-                self.partial.clear();
-                continue;
-            }
-            let parsed = serde_json::from_slice(&self.partial);
-            self.partial.clear();
-            return parsed.map(Some).map_err(|error| {
-                failure(format!(
-                    "Claude Code wrote a line artifactize cannot read: {error}."
-                ))
-            });
-        }
-    }
-
-    /// Close Claude Code's input, after which it finishes and exits.
-    pub fn close(&mut self) {
-        self.writer = None;
+        self.0
+            .next()
+            .await
+            .map_err(|error| failure(error.to_string()))
     }
 
     /// Start the session: answer the MCP server's setup, then return what `initialize`
     /// reported. `server` is the MCP server of a review, `None` for a probe. Its version is
     /// checked by the caller, which can ask `claude --version` when it is missing.
     pub async fn initialize(&mut self, server: Option<&Server>) -> Result<Initialized, Failure> {
-        self.send(&wire::initialize(server.map(|_| command::SERVER)))
-            .await?;
+        let sdk_servers: Vec<_> = server.map(|_| command::SERVER).into_iter().collect();
+        self.send(&wire::control(
+            "initialize",
+            json!({"subtype": "initialize", "sdkMcpServers": sdk_servers}),
+        ))
+        .await?;
         loop {
             match self.next().await? {
                 None => return Err(failure("Claude Code exited while starting.".into())),
@@ -111,9 +66,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
                 }) => {
                     let reply = match (server, request) {
                         (Some(server), wire::ControlRequest::McpMessage { message, .. }) => {
-                            match server.answer(message) {
-                                mcp::Answer::Reply(reply) => wire::mcp_reply(&request_id, reply),
-                                mcp::Answer::Call { id, .. } => wire::mcp_reply(
+                            match server.answer(mcp_request(message)?) {
+                                mcp::Answer::Reply(reply) => mcp_reply(&request_id, reply),
+                                mcp::Answer::Call { id, .. } => mcp_reply(
                                     &request_id,
                                     mcp::call_error(&id, "The review has not started."),
                                 ),
@@ -126,7 +81,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
                 Some(Line::ControlResponse {
                     response: ControlResponse::Success { response, .. },
                 }) => {
-                    return Ok(response.unwrap_or_default());
+                    return response
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                        .map_err(|error| {
+                            failure(format!("Cannot read Claude Code initialization: {error}."))
+                        });
                 }
                 Some(Line::ControlResponse {
                     response: ControlResponse::Error { error, .. },
@@ -140,6 +101,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
             }
         }
     }
+}
+
+pub(super) fn mcp_reply(request_id: &wire::ClaudeRequestId, reply: Value) -> Value {
+    wire::reply(request_id, json!({"mcp_response": reply}))
+}
+
+pub(super) fn mcp_request(message: Value) -> Result<crate::stdio_mcp::Rpc, Failure> {
+    serde_json::from_value(message)
+        .map_err(|error| failure(format!("Cannot read Claude Code MCP request: {error}.")))
 }
 
 /// Older Claude Code ignores verbatim prompts and would add its own context to the review's.
@@ -261,8 +231,7 @@ impl Running {
 
     /// Let Claude Code exit after its input closed, stop it past a grace, and return the end
     /// of what it wrote on stderr.
-    pub async fn stop(self, mut channel: ProcessChannel) -> Result<String, Failure> {
-        channel.close();
+    pub async fn stop(self, channel: ProcessChannel) -> Result<String, Failure> {
         drop(channel);
         let stderr = self.reap().await.map_err(|error| {
             Failure::new(

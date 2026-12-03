@@ -11,8 +11,8 @@ use super::{
     channel::{self, Channel},
     command, mcp,
     wire::{
-        self, Block, ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId, Delta, Finished, Line,
-        StreamEvent, System,
+        self, Block, ClaudeMessageId, ClaudeRequestId, ClaudeToolUseId, Delta, Line, StreamEvent,
+        System,
     },
 };
 use crate::{
@@ -98,7 +98,7 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
     /// Send one user message and follow the conversation to its answer: the final answer's
     /// structured output, or its text.
     pub(super) async fn ask(&mut self, text: &str) -> Result<String, Failure> {
-        self.channel.send(&wire::user(text)).await?;
+        self.channel.send(&wire::verbatim(text)).await?;
         let mut cadence = tokio::time::interval(delivery::CADENCE);
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -133,8 +133,8 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
                 request_id,
                 request,
             } => self.control(&request_id, request).await?,
-            Line::System(System::Init { model }) => self.check_model(model.as_ref())?,
-            Line::StreamEvent { event } => self.stream(event)?,
+            Line::System(System::Init { model, .. }) => self.check_model(model.as_ref())?,
+            Line::StreamEvent { event, .. } => self.stream(event)?,
             Line::Assistant(assistant) if assistant.parent_tool_use_id.is_none() => {
                 if let Some(error) = assistant.error {
                     let text: String = assistant
@@ -195,13 +195,7 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
             Line::Result(finished) => {
                 self.end_response(None);
                 self.deliver();
-                return match finished {
-                    Finished::Structured(output) => Ok(Some(output.to_string())),
-                    Finished::Text(text) => Ok(Some(text)),
-                    Finished::Failed { ending, errors } => {
-                        Err(record::finish_failure(&ending, &errors))
-                    }
-                };
+                return record::turn_answer(finished).map(Some);
             }
             _ => {}
         }
@@ -230,7 +224,11 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
                 .send(&wire::refusal(request_id, "Unknown MCP server."))
                 .await;
         }
-        let reply = match self.session.server.answer(message) {
+        let reply = match self
+            .session
+            .server
+            .answer(super::channel::mcp_request(message)?)
+        {
             mcp::Answer::Reply(reply) => reply,
             mcp::Answer::Call {
                 id,
@@ -241,12 +239,17 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
                 Err(failure) => {
                     let reply = mcp::call_error(&id, &failure.message);
                     // Answer the call so Claude Code is not left waiting, then stop.
-                    let _ = self.channel.send(&wire::mcp_reply(request_id, reply)).await;
+                    let _ = self
+                        .channel
+                        .send(&super::channel::mcp_reply(request_id, reply))
+                        .await;
                     return Err(failure);
                 }
             },
         };
-        self.channel.send(&wire::mcp_reply(request_id, reply)).await
+        self.channel
+            .send(&super::channel::mcp_reply(request_id, reply))
+            .await
     }
 
     /// Run one tool call, counted against `maxToolCalls`.

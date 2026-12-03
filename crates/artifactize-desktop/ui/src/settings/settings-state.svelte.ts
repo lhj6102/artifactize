@@ -131,10 +131,6 @@ export const principalOf = (status: RemoteStatus | null) =>
  * finish it by hand. */
 export type SigningIn = { agent: string; attempt: number | null; prompt: AgentPrompt | null; code: string };
 
-/** A pinned install waiting for the person's consent to its full spec: a Registry agent, or a
- * built-in agent's Chat adapter. */
-export type Consent = { kind: "registry"; spec: ChatRegistryInstallSpec } | { kind: "adapter"; agent: string; spec: ChatRegistryInstallSpec };
-
 /** One model of an agent's or API provider's Models, and what it serves there. */
 export type ListedModel = { slug: string; displayName: string; chat: boolean; review: boolean };
 export type ModelsListing =
@@ -172,7 +168,7 @@ export class SettingsState {
   signingIn = $state<SigningIn | null>(null);
   /** What finishes a sign-in by hand is unfolded; every sign-in starts with it folded. */
   byHand = $state(false);
-  /** A built-in agent is being asked, signed in or out, or its adapter installed. */
+  /** A built-in agent is signing out. */
   agentBusy = $state(false);
   /** An API provider's key while typed; cleared the moment it is submitted. */
   key = $state("");
@@ -180,7 +176,8 @@ export class SettingsState {
   saving = $state(false);
   registryEntries = $state.raw<ChatRegistryEntry[] | null>(null);
   registryLoading = $state(false);
-  consent = $state.raw<Consent | null>(null);
+  /** The pinned Registry install waiting for consent to its full spec. */
+  consent = $state.raw<ChatRegistryInstallSpec | null>(null);
   installing = $state(false);
   consentError = $state<string | null>(null);
   customAgentDraft = $state<CustomAgentDraft>(blankCustomAgent());
@@ -278,15 +275,13 @@ export class SettingsState {
     if (!info) return { connected: ready, signingIn: false, error: probe?.kind === "failed", chat: ready, review: null };
     const status = this.agentStatuses.get(id);
     const signedIn = status !== undefined && "state" in status && status.state === "signedIn";
-    const adapter = this.chatAgents.find((agent) => agent.id === id)?.adapter ?? null;
-    const chat = signedIn && (info.chat.kind === "native" || adapter?.installedVersion != null || ready);
     // The CLI's own error, as the setup's header shows it.
     const failed = status !== undefined && "state" in status && !["signedIn", "signedOut", "missing", "tooOld"].includes(status.state);
     return {
       connected: signedIn,
       signingIn: this.signingIn?.agent === id,
       error: failed,
-      chat,
+      chat: signedIn,
       review: info.review.kind === "harness" ? signedIn : null,
     };
   }
@@ -316,7 +311,7 @@ export class SettingsState {
     this.draft = custom ? draftOf(custom) : blank();
     if (choice.kind === "newAgent") this.customAgentDraft = blankCustomAgent();
     if (choice.kind === "registry" && this.registryEntries === null && !this.registryLoading) void this.loadRegistry();
-    if (choice.kind === "agent" && !this.chatAgentProbes.has(choice.id)) void this.probe(choice.id, false);
+    if (choice.kind === "agent" && !this.info && !this.chatAgentProbes.has(choice.id)) void this.probe(choice.id, false);
   }
 
   /** Check again: the CLI's sign-in and the agent's Chat. */
@@ -407,20 +402,6 @@ export class SettingsState {
     }
   }
 
-  /** Ask the Registry for the adapter's pinned spec, for the person to consent to. */
-  async askAdapter(agent: string) {
-    this.error = null;
-    this.agentBusy = true;
-    try {
-      this.consent = { kind: "adapter", agent, spec: await call(this.#commands.agentAdapterSpec(agent)) };
-      this.consentError = null;
-    } catch (failure) {
-      this.error = message(failure);
-    } finally {
-      this.agentBusy = false;
-    }
-  }
-
   async revokeTrust(agentId: string, scope: ChatTrustScope) {
     this.error = null;
     try {
@@ -444,21 +425,15 @@ export class SettingsState {
   }
 
   /** Install what the person consented to; the agent's setup shows it once installed. */
-  async install(consent: Consent) {
+  async install(spec: ChatRegistryInstallSpec) {
     this.installing = true;
     this.consentError = null;
     try {
-      let shown: string;
-      if (consent.kind === "registry") {
-        shown = (await call(this.#commands.chatAgentRegistryInstall(consent.spec))).id;
-      } else {
-        await call(this.#commands.agentAdapterInstall(consent.agent, consent.spec));
-        shown = consent.agent;
-      }
+      const { id } = await call(this.#commands.chatAgentRegistryInstall(spec));
       this.consent = null;
       this.chatAgents = await call(this.#commands.chatAgentsList());
-      this.choose({ kind: "agent", id: shown });
-      void this.probe(shown, true);
+      this.choose({ kind: "agent", id });
+      void this.probe(id, true);
     } catch (failure) {
       this.consentError = message(failure);
     } finally {

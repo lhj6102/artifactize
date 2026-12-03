@@ -2,7 +2,6 @@ use artifactize_provider::llm::delivery::CADENCE;
 use tokio::io::{self, AsyncWriteExt};
 
 use super::{Channel, Line};
-use crate::claude::wire::Finished;
 
 #[tokio::test(start_paused = true)]
 async fn a_line_split_across_delivery_ticks_is_read_in_full() {
@@ -24,9 +23,10 @@ async fn a_line_split_across_delivery_ticks_is_read_in_full() {
     peer.write_all(b"\xa9\"}\r\n\n").await.unwrap();
     drop(peer);
 
-    let Some(Line::Result(Finished::Text(answer))) = channel.next().await.unwrap() else {
-        panic!("the complete line must be the turn's answer");
+    let Some(Line::Result(result)) = channel.next().await.unwrap() else {
+        panic!("the complete line must be the turn's result");
     };
-    assert_eq!(answer, "café");
+    assert_eq!(result.subtype, "success");
+    assert_eq!(result.result.as_deref(), Some("café"));
     assert!(channel.next().await.unwrap().is_none());
 }

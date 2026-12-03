@@ -468,11 +468,8 @@ fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(
                 SignIn::Acp { login } => assert!(!login.is_empty(), "{agent:?}"),
                 SignIn::Terminal { command } => assert!(!command.trim().is_empty(), "{agent:?}"),
             }
-            if let Chat::Adapter { program, registry } = agent.chat {
-                assert!(
-                    !program.trim().is_empty() && !registry.trim().is_empty(),
-                    "{agent:?}"
-                );
+            if let Chat::Native { args } = agent.chat {
+                assert!(!args.is_empty(), "{agent:?}");
             }
             match agent.review {
                 Review::Harness(harness) => assert_eq!(agents::reviewer(harness).id, agent.id),
@@ -499,13 +496,7 @@ fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(
 
     // Every program the catalog names waits on the PATH: reading the catalog starts none of them.
     let root = temp_in(&env::temp_dir());
-    let programs: Vec<&str> = AGENTS
-        .iter()
-        .flat_map(|agent| match agent.chat {
-            Chat::Adapter { program, .. } => vec![agent.program, program],
-            Chat::Native { .. } => vec![agent.program],
-        })
-        .collect();
+    let programs: Vec<&str> = AGENTS.iter().map(|agent| agent.program).collect();
     for directory in [
         root.path().join("agent commands"),
         root.path().join("fake home").join(".local").join("bin"),

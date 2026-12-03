@@ -148,7 +148,7 @@ pub async fn status(
     let state = match preset.agent().sign_in {
         SignIn::Commands { status, .. } => command_status(preset, status, repo, inventory).await,
         SignIn::Acp { .. } | SignIn::Terminal { .. } => {
-            probe_status(preset, agent, acp, repo, inventory).await
+            probe_status(agent, acp, repo, inventory).await
         }
     };
     Status {
@@ -160,7 +160,7 @@ pub async fn status(
 }
 
 /// Run the CLI's own status command; its exit and words say whether it is signed in.
-async fn command_status(
+pub(crate) async fn command_status(
     preset: &Preset,
     args: &[&str],
     repo: Option<&std::path::Path>,
@@ -225,7 +225,6 @@ fn signed_in(success: bool, text: &str) -> State {
 
 /// A CLI that signs in through ACP or its own terminal is signed in when its Chat answers.
 async fn probe_status(
-    preset: &Preset,
     agent: &AgentId,
     acp: &crate::State,
     repo: Option<&std::path::Path>,
@@ -238,15 +237,7 @@ async fn probe_status(
     match probe_spec(&spec, repo, true, inventory).await {
         AgentAvailability::Ready { .. } => State::SignedIn { account: None },
         AgentAvailability::NotSetUp { .. } => State::SignedOut,
-        AgentAvailability::Missing { reason } => match preset.adapter() {
-            Some((program, _)) => State::Failed {
-                error: format!(
-                    "Install its Chat adapter `{program}` to read {}'s sign-in.",
-                    spec.name
-                ),
-            },
-            None => State::Failed { error: reason },
-        },
+        AgentAvailability::Missing { .. } => State::Missing,
         AgentAvailability::TooOld { reason, .. } => State::TooOld { error: reason },
         AgentAvailability::Failed { error, .. } => {
             match Problem::classify_text(&spec.name, "", &error) {
