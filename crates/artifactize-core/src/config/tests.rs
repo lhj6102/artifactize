@@ -525,3 +525,36 @@ fn expand_shows_the_binding_as_written_and_the_declaration_it_makes() {
         core.expanded
     );
 }
+
+#[test]
+fn an_aspect_selects_any_number_of_unique_paths() {
+    let files: Vec<String> = (0..100).map(|index| format!("page-{index}.md")).collect();
+    let project = Project::new(&[]);
+    for file in &files {
+        fs::write(project.0.path().join("docs").join(file), "# Page\n").unwrap();
+    }
+    let list = |paths: &[String]| {
+        paths
+            .iter()
+            .map(|path| format!("\"{path}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let declare = |select: String| {
+        project.write(
+            "docs.artf",
+            &format!("artf pages = {{ path = \"docs/\", select = [{select}] }}\n"),
+        );
+    };
+    declare(list(&files));
+    assert_eq!(
+        project.read().artifacts[&name("pages")].select().len(),
+        files.len()
+    );
+    // A selection still names something, and names it once.
+    for select in [String::new(), list(&[files[0].clone(), files[0].clone()])] {
+        declare(select);
+        let error = project.error();
+        assert!(error.contains("select must contain"), "{error}");
+    }
+}
