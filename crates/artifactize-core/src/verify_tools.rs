@@ -65,17 +65,17 @@ impl ActionWait {
 }
 
 impl Call {
-    /// Take an initial action wait so an asynchronous transport can own its observation.
-    pub fn into_action_wait(self) -> Result<ActionWait, Self> {
-        match self.command {
+    /// Extract an initial action wait so an asynchronous transport can own its observation.
+    pub fn action_wait(&self) -> Option<ActionWait> {
+        match &self.command {
             Command::Inspect(Inspection {
                 read: Read::Run(show),
                 page,
-            }) if show.wait_for_action && page.is_initial() => Ok(ActionWait {
-                run: show.run,
-                page,
+            }) if show.wait_for_action && page.is_initial() => Some(ActionWait {
+                run: show.run.clone(),
+                page: page.clone(),
             }),
-            _ => Err(self),
+            _ => None,
         }
     }
 
@@ -85,16 +85,13 @@ impl Call {
         context: &runs::Context,
         cancel: CancellationToken,
     ) -> Result<Output, Error> {
-        let call = match self.into_action_wait() {
-            Ok(wait) => {
-                return Ok(Output::Inspection(
-                    wait.wait(context, runs::ActionWaitBound::Inline, cancel)
-                        .await?,
-                ));
-            }
-            Err(call) => call,
-        };
-        let command = match call.command {
+        if let Some(wait) = self.action_wait() {
+            return Ok(Output::Inspection(
+                wait.wait(context, runs::ActionWaitBound::Inline, cancel)
+                    .await?,
+            ));
+        }
+        let command = match self.command {
             Command::Verify(command) => command,
             Command::Plugin(plugin) => {
                 use crate::config::plugins;

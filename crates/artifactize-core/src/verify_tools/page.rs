@@ -35,6 +35,7 @@ impl fmt::Display for CursorError {
 
 /// Keep elapsed fields stable between pages without storing a result snapshot.
 /// Every continuation still hashes freshly read authoritative records.
+#[derive(Clone)]
 pub(super) struct Cursor {
     revision: Sha256Digest,
     offset: NonZeroUsize,
@@ -89,6 +90,7 @@ impl Serialize for Cursor {
 }
 
 /// Identify a tool and its exact arguments, excluding the separately bound project and cursor.
+#[derive(Clone)]
 pub(super) struct QueryKey(Sha256Digest);
 
 impl QueryKey {
@@ -97,11 +99,13 @@ impl QueryKey {
     }
 }
 
+#[derive(Clone)]
 enum Position {
     Initial(OffsetDateTime),
     Continuation(Cursor),
 }
 
+#[derive(Clone)]
 pub(super) struct Query {
     key: QueryKey,
     position: Position,

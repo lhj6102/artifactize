@@ -125,20 +125,13 @@ impl Server {
         let tasks_supported = transport
             .client_capabilities()
             .is_some_and(|caps| caps.supports_tasks());
-        let call = if tasks_supported {
-            match call.into_action_wait() {
-                Ok(wait) => {
-                    return Ok(CallToolResponse::Task(
-                        self.tasks
-                            .watch_action(context, wait, secrets, transport.peer)
-                            .await,
-                    ));
-                }
-                Err(call) => call,
-            }
-        } else {
-            call
-        };
+        if tasks_supported && let Some(wait) = call.action_wait() {
+            return Ok(CallToolResponse::Task(
+                self.tasks
+                    .watch_action(context, wait, secrets, transport.peer)
+                    .await,
+            ));
+        }
         let result = call.execute(&context, transport.ct).await;
         match result {
             Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
