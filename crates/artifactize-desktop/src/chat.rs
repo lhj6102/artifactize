@@ -1074,7 +1074,7 @@ pub struct ChatAgentSessions {
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum OpenAgentChat {
     Opened(String),
-    TrustRequired(ChatTrustRequirement),
+    TrustRequired(Box<ChatTrustRequirement>),
 }
 
 /// List agent-owned sessions for one folder, subject to Workspace Trust.
@@ -1134,9 +1134,9 @@ pub async fn chat_open_agent_session(
                 .watch(std::slice::from_ref(session.as_ref()));
             Ok(OpenAgentChat::Opened(session.id.to_string()))
         }
-        Reply::TrustRequired(requirement) => {
-            Ok(OpenAgentChat::TrustRequired((*requirement).into()))
-        }
+        Reply::TrustRequired(requirement) => Ok(OpenAgentChat::TrustRequired(Box::new(
+            (*requirement).into(),
+        ))),
         _ => Err(Failure::Action(service::unexpected())),
     }
 }
