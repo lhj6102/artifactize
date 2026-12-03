@@ -246,6 +246,7 @@
                     role="button"
                     tabindex={notRun ? -1 : 0}
                     aria-disabled={notRun}
+                    aria-current={isOpened(declares, opened) ? "true" : undefined}
                     aria-haspopup={declares.kind === "shared" ? "listbox" : undefined}
                     aria-expanded={declares.kind === "shared" ? s.menu === key : undefined}
                     onclick={() => act(declares, key)}
@@ -305,6 +306,7 @@
                       role="button"
                       tabindex={mark.verdict === null ? -1 : 0}
                       aria-disabled={mark.verdict === null}
+                      aria-current={opened?.tab === mark.tab ? "true" : undefined}
                       onclick={() => openMark(mark, key)}
                       onkeydown={(event) => keyOn(event, () => openMark(mark, key))}
                     >
