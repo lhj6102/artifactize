@@ -8,6 +8,7 @@
 
 mod browse;
 mod chat;
+mod code;
 mod definitions;
 mod detail;
 #[cfg(feature = "e2e")]
@@ -99,6 +100,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             graph::current::current_view,
             definitions::definition,
             definitions::definition_source,
+            code::run_code,
             tools::artifact_tools,
             tools::artifact_tool_run,
             viewer::viewer_context,
@@ -182,6 +184,7 @@ pub struct App {
     chat: chat::Chat,
     chat_worktrees: watch::ChatWorktrees,
     browse: browse::Browse,
+    code: code::Saved,
     human: human::Reviews,
     currents: Arc<graph::current::Currents>,
     sites: tools::Sites,
@@ -196,6 +199,7 @@ impl App {
     pub fn new(launch: Launch) -> Self {
         Self {
             browse: browse::Browse::new(launch.repo.clone()),
+            code: code::Saved::default(),
             chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
             chat_worktrees: watch::ChatWorktrees::default(),
             launch,

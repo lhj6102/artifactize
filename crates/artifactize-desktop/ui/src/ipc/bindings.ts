@@ -221,6 +221,8 @@ branch: string } |
 	definition: (branch: BranchKey, artifact: string) => typedError<DefinitionNode, Failure>(__TAURI_INVOKE("definition", { branch, artifact })),
 	/**  The code that binds `artifact` in `branch`'s worktree now. */
 	definitionSource: (branch: BranchKey, artifact: string) => typedError<DefinitionSource, Failure>(__TAURI_INVOKE("definition_source", { branch, artifact })),
+	/**  The shown Run's code, lit by the shown snapshot. */
+	runCode: (run: string) => typedError<RunCode, Failure>(__TAURI_INVOKE("run_code", { run })),
 	/**
 	 *  The Human tools Artifact `artifact` declares in `branch`'s worktree as it is now, with
 	 *  what running each does.
@@ -787,6 +789,61 @@ export type Claimant = {
 	reviewer: string,
 	mine: boolean,
 };
+
+/**  What a line declares, with the Run's verdict on it. */
+export type CodeDeclares = 
+/**  An `artf` binding; a macro call's line lists the evals the call expands to. */
+{ kind: "artifact"; 
+/**  The Artifact's node, whose Detail opens. */
+node: string; name: string; light: Light | null; tally: Tally | null; made: CodeMark[] } | 
+/**  An `eval` written for one Artifact. */
+{ kind: "eval"; mark: CodeMark } | 
+/**  An `eval` written in a macro, one for each Artifact the macro made. */
+{ kind: "shared"; light: Light | null; tally: Tally | null; evals: CodeMark[] };
+
+/**  A row of the explorer: a folder or a file. */
+export type CodeEntry = {
+	path: PathKey,
+	/**  Its last name. */
+	name: string,
+	depth: number,
+	folder: boolean,
+	/**  The first light of the evals declared in it or under it; none without any of the Run's. */
+	light: Light | null,
+	tally: Tally | null,
+};
+
+export type CodeFile = {
+	path: PathKey,
+	text: string,
+	/**  The lines that declare something, by number. */
+	lines: CodeLine[],
+};
+
+export type CodeLine = {
+	/**  From 1, as in the file. */
+	number: number,
+	declares: CodeDeclares,
+};
+
+/**  An eval and its verdict; none when the Run did not select it. */
+export type CodeMark = {
+	/**  Its Artifact's node, whose Detail opens, and its own tab there. */
+	node: string,
+	tab: string,
+	/**  `{Artifact} / {eval}`. */
+	name: string,
+	verdict: CodeVerdict | null,
+};
+
+export type CodeVerdict = {
+	word: CodeWord,
+	/**  What its status says after its word, then its time; empty when the word says it all. */
+	detail: string,
+};
+
+/**  The word a verdict is read by; each has its icon and colour. */
+export type CodeWord = "green" | "red" | "error" | "running" | "human" | "waiting" | "blocked";
 
 /**  The completion of a search's last term. */
 export type Completion = {
@@ -1395,6 +1452,13 @@ export type Row = {
 	group: boolean,
 	/**  Under the subdued Thinking label. */
 	thinking: boolean,
+};
+
+/**  A Run's code: the explorer's rows and the files they show. */
+export type RunCode = {
+	entries: CodeEntry[],
+	/**  In the explorer's order. */
+	files: CodeFile[],
 };
 
 /**  A saved Run finished, even if Verify is not showing its branch. */

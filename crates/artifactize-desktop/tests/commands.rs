@@ -2164,6 +2164,129 @@ fn the_run_graph_lights_artifacts_and_edges_and_follows_a_submission() {
 
 #[test]
 #[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
+fn the_run_code_shows_the_files_it_read_with_verdicts_on_their_lines() {
+    let fixture = fixture();
+    let monitor = window(&fixture, Mode::Monitor);
+    let view = invoke(&monitor, "browse", json!({"navigate": STILL()})).unwrap();
+    let run = view["branches"][0]["chips"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    invoke(&monitor, "browse", json!({"navigate": open_run(&run)})).unwrap();
+    // The files change after the Run: its code is still what it read.
+    let ship = fixture.repo.join(".artifactize/ship.artf");
+    let read = fs::read_to_string(&ship).unwrap();
+    fs::write(&ship, format!("// edited after the Run\n{read}")).unwrap();
+    let code = invoke(&monitor, "run_code", json!({"run": run})).unwrap();
+
+    // The explorer: each folder, then its file, lit by the evals declared there.
+    let entries: Vec<_> = code["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap().to_owned(),
+                entry["depth"].as_u64().unwrap(),
+                entry["folder"].as_bool().unwrap(),
+                entry["light"].clone(),
+                entry["tally"].clone(),
+            )
+        })
+        .collect();
+    let tally = |passed: u64, of: u64| json!({"passed": passed, "of": of});
+    assert_eq!(
+        entries[..3],
+        [
+            (".artifactize".into(), 0, true, json!("active"), tally(1, 2)),
+            (
+                ".artifactize/release.artf".into(),
+                1,
+                false,
+                json!("active"),
+                tally(0, 1)
+            ),
+            (
+                ".artifactize/ship.artf".into(),
+                1,
+                false,
+                json!("green"),
+                tally(1, 1)
+            ),
+        ]
+    );
+    // The built-in plugins' files it read declare none of its evals: no light.
+    assert!(
+        entries[3..]
+            .iter()
+            .all(|entry| entry.0.starts_with("plugins") && entry.3.is_null() && entry.4.is_null())
+    );
+
+    // Each file as the Run read it, its `artf` and `eval` lines with the Run's verdicts.
+    let file = |path: &str| {
+        code["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == path)
+            .unwrap()
+            .clone()
+    };
+    let declared = |file: &Value| -> Vec<(String, Value)> {
+        let text = file["text"].as_str().unwrap();
+        file["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                let number = line["number"].as_u64().unwrap() as usize;
+                let declares = &line["declares"];
+                let verdict = match declares["kind"].as_str().unwrap() {
+                    "artifact" => declares["light"].clone(),
+                    _ => declares["mark"]["verdict"]["word"].clone(),
+                };
+                (
+                    text.lines().nth(number - 1).unwrap().trim().to_owned(),
+                    verdict,
+                )
+            })
+            .collect()
+    };
+    let release = file(".artifactize/release.artf");
+    let lines = declared(&release);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].0.starts_with("artf release") && lines[0].1 == "active",
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].0.starts_with("eval signoff") && lines[1].1 == "human",
+        "{lines:?}"
+    );
+    let shipped = file(".artifactize/ship.artf");
+    assert_eq!(shipped["text"], read);
+    // Its node waits for release, its eval is GREEN: each as the graph shows it.
+    let lines = declared(&shipped);
+    assert!(
+        lines[0].0.starts_with("artf ship") && lines[0].1 == "waiting",
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].0.starts_with("eval check") && lines[1].1 == "green",
+        "{lines:?}"
+    );
+    let mark = &shipped["lines"][1]["declares"]["mark"];
+    assert_eq!(mark["node"], "a:ship");
+    assert_eq!(mark["tab"], "e:ship/check");
+    assert_eq!(mark["name"], "ship / check");
+
+    // Another Run than the shown one is refused.
+    let missing = invoke(&monitor, "run_code", json!({"run": "run-gone"}));
+    assert_eq!(missing.unwrap_err()["kind"], "missing");
+}
+
+#[test]
+#[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
 fn the_run_graph_lights_an_error_and_blocks_what_follows_it() {
     // A private, absent path cannot become an installed command through the user's PATH.
     // Neither eval needs an executable: broken errors on launch, and after must not launch.
