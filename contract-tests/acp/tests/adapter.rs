@@ -1276,7 +1276,8 @@ fn run_catalog_case_with(
 ) {
     // Keep the supplied candidates isolated from any locally installed agent.
     let path = std::env::join_paths(directories).unwrap();
-    let probes = make_directory(fixture_root.join("probes"));
+    let probes = fixture_root.join("probes");
+    std::fs::create_dir_all(&probes).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     redirect_temporary_directory(&mut child, &probes);
     child.envs(environment.iter().map(|(name, value)| (name, value)));
@@ -1370,7 +1371,7 @@ fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() 
     let probes = root.path().join("probes").canonicalize().unwrap();
     assert!(
         steps.iter().all(|entry| {
-            let cwd = canonical_json_path(&entry["cwd"]);
+            let cwd = Path::new(entry["cwd"].as_str().unwrap());
             cwd.starts_with(&probes) && !cwd.starts_with(&workspace)
         }),
         "ACP-UPDATE-ISOLATED: update and version use private probe directories"
