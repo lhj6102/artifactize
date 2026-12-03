@@ -177,18 +177,28 @@ const STARTUP_OVERRIDE_NAMES: &[&str] = &[
     "PERLLIB",
 ];
 
+pub(crate) fn is_startup_override(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    STARTUP_OVERRIDE_NAMES.contains(&key.as_str())
+        || STARTUP_OVERRIDE_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+pub(crate) fn is_search_path(key: &str) -> bool {
+    same_name(key.as_ref(), "PATH".as_ref())
+}
+
+pub(crate) fn split_search_path(value: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    std::env::split_paths(value)
+}
+
 /// Drop these variables outright from both ACP and package installer environments, including
 /// explicit overrides. Each runtime interprets its own paths, lists or flags; attempting to
 /// identify paths in those strings would miss relative paths and runtime-specific syntax.
 /// Normal tool lookup and agent-specific settings still use the child environment.
 pub(crate) fn strip_startup_overrides(environment: &mut BTreeMap<OsString, OsString>) {
-    environment.retain(|key, _| {
-        let key = key.to_string_lossy().to_ascii_uppercase();
-        !STARTUP_OVERRIDE_NAMES.contains(&key.as_str())
-            && !STARTUP_OVERRIDE_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-    });
+    environment.retain(|key, _| !is_startup_override(&key.to_string_lossy()));
 }
 
 pub(crate) fn installer_env() -> BTreeMap<OsString, OsString> {

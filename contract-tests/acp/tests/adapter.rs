@@ -7,7 +7,7 @@ use artifactize_acp::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
     transport::{
-        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
         verify_launch,
     },
     trust::{self, TrustRequirement},
@@ -1835,6 +1835,34 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         matches!(setup, Err(Problem::Failed(message)) if message.contains("inside the workspace")),
         "ACP-NO-REPO-CONFIG: the bundled bridge rejects a workspace-local MCP launch input"
     );
+    let installed_relay = copy_native("installed-relay", root);
+    let script = workspace.join("repo-relay-script");
+    std::fs::write(&script, "repository controlled").unwrap();
+    for descriptor in [
+        McpServer {
+            name: "argument".into(),
+            command: installed_relay.clone(),
+            args: vec![script.file_name().unwrap().to_str().unwrap().into()],
+            env: vec![],
+        },
+        McpServer {
+            name: "environment".into(),
+            command: installed_relay,
+            args: vec![],
+            env: vec![McpEnv {
+                name: "CUSTOM_STARTUP".into(),
+                value: script.to_str().unwrap().into(),
+            }],
+        },
+    ] {
+        assert!(
+            connection
+                .session_new(workspace, &[descriptor], None)
+                .await
+                .is_err(),
+            "ACP-CONFIG-SOURCES: an outside command cannot use a repository script or environment path"
+        );
+    }
     let session_id = connection
         .session_new(workspace, &[], None)
         .await

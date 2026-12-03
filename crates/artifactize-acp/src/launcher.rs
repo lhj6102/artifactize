@@ -135,7 +135,7 @@ impl Sources {
                 continue;
             }
             self.check_operand(cwd, Path::new(operand))?;
-            for path in std::env::split_paths(operand) {
+            for path in platform::environment::split_search_path(operand) {
                 if !path.as_os_str().is_empty() && path != Path::new(operand) {
                     self.check_operand(cwd, &path)?;
                 }
@@ -144,16 +144,39 @@ impl Sources {
         Ok(())
     }
 
+    pub(crate) fn check_environment(
+        &self,
+        cwd: &Path,
+        key: &str,
+        value: &str,
+    ) -> Result<(), LaunchError> {
+        use platform::environment;
+        if environment::is_startup_override(key) {
+            return Err(
+                "Refusing a bundled ACP MCP environment override that loads startup code.".into(),
+            );
+        }
+        if environment::is_search_path(key) {
+            for path in environment::split_search_path(value) {
+                if !path.is_absolute() {
+                    return Err(
+                        "A bundled ACP MCP search path cannot include relative entries.".into(),
+                    );
+                }
+                self.check_operand(cwd, &path)?;
+            }
+            return Ok(());
+        }
+        self.check_operands(cwd, value)
+    }
+
     fn check_operand(&self, cwd: &Path, path: &Path) -> Result<(), LaunchError> {
         let absolute = cwd.join(path);
-        if path.is_absolute()
-            || path.components().count() > 1
-            || platform::entry_exists(&absolute).map_err(|error| error.to_string())?
-        {
+        let exists = platform::entry_exists(&absolute).map_err(|error| error.to_string())?;
+        if exists {
+            self.resolve(&absolute)?;
+        } else if path.is_absolute() || path.components().count() > 1 {
             self.check(&absolute)?;
-            if platform::entry_exists(&absolute).map_err(|error| error.to_string())? {
-                self.resolve(&absolute)?;
-            }
         }
         Ok(())
     }
