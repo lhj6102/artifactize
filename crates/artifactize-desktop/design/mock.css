@@ -881,6 +881,7 @@
 .light-run { --light: var(--running); --light-icon: var(--i-run); }
 .light-reused { --light: var(--reused); --light-icon: var(--i-reused); }
 .light-checking { --light: var(--checking); --light-icon: var(--i-checking); }
+.light-human { --light: var(--human); --light-icon: var(--i-human); }
 
 /* The Detail: the inspector, a panel docked at the graph's right edge over the canvas, from the
    canvas's top, under the graph's tool strip, to its bottom, meeting the graph at a line. */
@@ -1683,6 +1684,192 @@
   margin-right: 8px;
   color: var(--ink-2);
   text-align: right;
+}
+
+/* A Run's Code view: the .artf code the Run read, one scrolling column of its files under the
+   stage header, read-only, each `artf` and `eval` line carrying the Run's verdict at its left
+   (the mark) and after its code (the lens), as a test runner's editor gutter does. */
+.m-code {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-app);
+}
+.m-code-lines {
+  font: var(--text-small) / 20px var(--mono);
+  color: var(--ink);
+}
+.m-stage-head + .m-code {
+  border-top: 0;
+}
+.m-code-status {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  right: var(--pad);
+  font: var(--text-small) / 16px var(--font);
+  color: var(--ink-2);
+}
+.m-code-file {
+  display: flex;
+  font-size: var(--text-small);
+  align-items: center;
+  gap: 8px;
+  height: var(--row-head);
+  padding: 0 var(--pad);
+  border-bottom: 1px solid var(--line-section);
+  background: var(--surface-panel);
+  font-family: var(--font);
+  color: var(--ink);
+}
+.m-code-file .m-path {
+  font-family: var(--mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-code-file .m-roll {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.m-code-file .m-tally {
+  color: var(--ink-2);
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+.m-code-file .m-light {
+  color: var(--light);
+  --icon-src: var(--light-icon);
+}
+.m-code-file.folded + .m-code-file {
+  border-top: 0;
+}
+.m-code-lines {
+  padding: 4px 0 8px;
+}
+.m-code-line {
+  position: relative;
+  display: grid;
+  grid-template-columns: 20px 36px minmax(0, max-content) minmax(0, 1fr);
+  align-items: center;
+  height: 20px;
+  white-space: pre;
+}
+.m-code-line .m-mark {
+  display: grid;
+  place-items: center;
+  height: 20px;
+}
+.m-code-line .m-mark .m-light {
+  color: var(--light);
+  --icon-src: var(--light-icon);
+}
+.m-code-line .m-no {
+  padding-right: 12px;
+  color: var(--ink-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.m-code-line .m-src {
+  overflow: hidden;
+}
+.m-code-line .m-comment {
+  color: var(--ink-2);
+}
+/* The lens after a declaration's code: the verdict's icon and word in its colour, then what
+   the Detail's summary says first, in secondary ink, cut at the line's end. */
+.m-code-line .m-lens {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: 24px;
+  overflow: hidden;
+  font: var(--text-small) / 20px var(--font);
+  color: var(--ink-2);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.m-code-line .m-lens .m-light {
+  color: var(--light);
+  --icon-src: var(--light-icon);
+}
+.m-code-line .m-lens .m-word {
+  color: var(--light);
+}
+.m-code-line .m-lens .m-tally {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+/* A declaration line takes the pointer across the view; other lines do not. */
+.m-code-line.decl.hovered {
+  background: var(--surface-group);
+}
+/* The opened declaration: the selection row with the current mark along its left edge, as the
+   Pane's shown entry is. */
+.m-code-line.opened {
+  background: var(--selection);
+  box-shadow: inset 2px 0 0 var(--current-mark);
+}
+.m-code-line.opened .m-src {
+  color: var(--ink-bright);
+}
+/* The evals a macro call expands to, listed under the call's line as lines of their own without
+   a number: each a declaration line of the Run, with its mark and its lens. */
+.m-code-line.made .m-src {
+  color: var(--ink-2);
+  font-family: var(--font);
+}
+.m-code-line.made .m-src::before {
+  content: "";
+  display: inline-block;
+  width: 1px;
+  height: 20px;
+  margin: 0 10px 0 2px;
+  vertical-align: top;
+  background: var(--line-group);
+}
+/* A raised list of a macro's eval line: the Artifacts the macro made it for, each a row with
+   its verdict; a click on one opens that eval's Detail. */
+.m-code-menu {
+  position: absolute;
+  z-index: 3;
+  width: 320px;
+  padding: 4px 0;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  box-shadow: 0 2px 8px var(--scrim);
+  font: var(--text-small) / 16px var(--font);
+}
+.m-code-menu > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--row-dense);
+  padding: 0 10px;
+  color: var(--ink);
+}
+.m-code-menu > span .m-mono {
+  font-family: var(--mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-code-menu > span .m-light {
+  color: var(--light);
+  --icon-src: var(--light-icon);
+}
+.m-code-menu > span.active {
+  background: var(--selection);
+}
+.m-code-menu > span .m-word {
+  margin-left: auto;
+  color: var(--light);
 }
 
 /* A reference's way back or onward: a link chip, its icon and words in the accent inside a
