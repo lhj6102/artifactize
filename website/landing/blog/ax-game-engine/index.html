@@ -20,8 +20,11 @@
 <meta property="og:title" content="Not everyone needs to learn AI" data-ko-content="모두가 AI를 배울 필요는 없습니다">
 <meta property="og:description" content="What AI transformation needs is not a better conversation with AI but an engine, like a game engine, that weaves together each person's judgment."
       data-ko-content="AX에 필요한 것은 AI와의 더 나은 대화가 아니라, 게임 엔진처럼 사람들의 판단을 하나로 엮는 엔진입니다.">
-<!-- DRAFT: replace with the post's lead figure (and add og:image:alt) once the figures exist. -->
-<meta property="og:image" content="https://artifactize.dev/media/og.jpg" data-ko-content="https://artifactize.dev/media/og.ko.jpg">
+<meta property="og:image" content="https://artifactize.dev/blog/ax-game-engine/figures/hero.webp">
+<meta property="og:image:width" content="1600">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="Four contributions, a document, colour swatches, a balance scale and code, flow into one engine that holds a runtime test, an agent review and a person's review, and one finished result comes out with a green check."
+      data-ko-content="문서, 색 견본, 저울, 코드 네 가지 기여가 런타임 테스트, 에이전트 리뷰, 사람의 리뷰를 담은 엔진 하나로 모이고, 초록 체크가 붙은 결과물 하나가 나옵니다.">
 <meta property="article:published_time" content="2026-12-03">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -74,7 +77,13 @@
     <p data-locale="ko">개인의 생산성은 조금 오를 수 있습니다. 하지만 사람마다 다른 프롬프트와 다른 맥락으로 일하니, 각자의 결과물이 하나로 모이지 않습니다. 대화가 편해질수록 개인의 작업은 빨라지지만, 조직의 협업은 그대로입니다.</p>
     <p data-locale="en">Companies that already collaborate digitally take another path. They extend their CI/CD pipelines, the automated build and test systems behind their code, and spend more tokens. It works, but it fits AI into a way of working built around code. Planning, design, legal and marketing, the roles that don't touch code, still stand outside the pipeline.</p>
     <p data-locale="ko">디지털 협업 기반을 이미 갖춘 선도 기업은 다른 길을 갑니다. 코드를 자동으로 빌드하고 테스트하는 CI/CD 파이프라인을 고도화하고, 토큰을 더 써서 문제를 풉니다. 효과는 있지만, 코드 중심의 협업 체계에 AI를 끼워 넣은 방식입니다. 코드를 다루지 않는 기획, 디자인, 법무, 마케팅은 여전히 파이프라인 밖에 있습니다.</p>
-    <!-- FIGURE (two-blind-spots): left, people each stuck on their own chat island with different prompts and no links between them; right, a code pipeline with an AI icon bolted on and planning, design and legal standing outside it; between them, "Where is the shared layer?" -->
+    <figure>
+      <img src="/blog/ax-game-engine/figures/two-blind-spots.en.webp" width="1600" height="900" alt="Left, the conversation layer: three people, each writing a different prompt to their own AI, with no links between them. Right, the code pipeline: Code, Test and Deploy with an AI attached to Code, while Planning, Design and Legal stand greyed out outside the pipeline."
+           data-ko-src="/blog/ax-game-engine/figures/two-blind-spots.ko.webp"
+           data-ko-alt="왼쪽은 대화 레이어입니다. 세 사람이 각자 다른 프롬프트로 자기 AI에게 말하고, 사람들 사이에는 연결이 없습니다. 오른쪽은 코드 파이프라인입니다. 코드, 테스트, 배포로 이어지고 코드에 AI가 붙어 있으며, 기획, 디자인, 법무는 흐리게 파이프라인 밖에 있습니다.">
+      <figcaption data-locale="en">Two blind spots: everyone talks to AI alone, or AI joins a pipeline that only code passes through.</figcaption>
+      <figcaption data-locale="ko">두 맹점: 각자 따로 AI와 대화하거나, 코드만 지나가는 파이프라인에 AI를 붙입니다.</figcaption>
+    </figure>
 
     <h2 data-locale="en" id="bottleneck">The bottleneck is the layer, not the model</h2>
     <h2 data-locale="ko" id="bottleneck">병목은 모델이 아니라 협업 레이어입니다</h2>
@@ -82,7 +91,13 @@
     <p data-locale="ko">AI의 성능은 앞으로 더 좋아지면 좋아졌지 나빠지지 않습니다. 지금 겪는 어려움은 성능이 부족해서가 아닙니다. 여러 사람이 함께 일할 수 있는 협업 레이어, 즉 Control Plane이 없어서 생깁니다.</p>
     <p data-locale="en">So the question to answer now is not "How can we talk to AI more easily?" It is "How do we build a layer where many roles can work together, and what should it do?"</p>
     <p data-locale="ko">그래서 지금 물어야 할 질문은 "AI와 어떻게 더 편하게 대화할까"가 아닙니다. "여러 직군이 함께 일할 수 있는 협업 레이어를 어떤 구조로 만들까"입니다.</p>
-    <!-- FIGURE (missing-layer): three layers; bottom, AI models with a rising arrow; middle, the collaboration layer drawn as an empty dashed box; top, many roles. -->
+    <figure>
+      <img src="/blog/ax-game-engine/figures/missing-layer.en.webp" width="1600" height="900" alt="Three layers. At the top, Planning, Design, Legal, Marketing and Engineering, whose lines stop short of the layer below. In the middle, an empty dashed band labelled Collaboration layer. At the bottom, AI models with a rising green arrow."
+           data-ko-src="/blog/ax-game-engine/figures/missing-layer.ko.webp"
+           data-ko-alt="세 층이 쌓여 있습니다. 맨 위에는 기획, 디자인, 법무, 마케팅, 개발이 있고, 이들에게서 내려온 선은 아래층에 닿지 못하고 끊깁니다. 가운데는 협업 레이어라고 적힌 빈 점선 띠입니다. 맨 아래에는 초록 상승 화살표가 붙은 AI 모델이 있습니다.">
+      <figcaption data-locale="en">The models keep improving; the layer between them and the people is still empty.</figcaption>
+      <figcaption data-locale="ko">모델은 계속 좋아지지만, 모델과 사람 사이의 층은 아직 비어 있습니다.</figcaption>
+    </figure>
 
     <h2 data-locale="en" id="game-engine">A game engine lets people collaborate without knowing its insides</h2>
     <h2 data-locale="ko" id="game-engine">게임 엔진은 내부를 몰라도 협업하게 해 줍니다</h2>
@@ -92,7 +107,13 @@
     <p data-locale="ko">그래도 협업이 됩니다. 기획자는 데이터 테이블을 고치고, 아티스트는 텍스처를 만들고, 엔지니어는 시스템을 짭니다. 엔진은 보이지 않는 곳에서 규칙과 정합성을 지킵니다. 규격에 맞지 않는 에셋은 들어오는 순간 걸러지고, 빌드가 깨지면 바로 드러납니다. 각자 자기 전문성만 발휘해도 결과물이 게임 하나로 합쳐집니다.</p>
     <p data-locale="en">That is the point. An engine doesn't teach everyone the engine. It gives them a structure in which each person's expertise comes together naturally.</p>
     <p data-locale="ko">핵심은 이것입니다. 엔진은 모두에게 엔진을 가르치지 않습니다. 각자의 전문성이 자연스럽게 하나로 합쳐지는 구조를 제공합니다.</p>
-    <!-- FIGURE (game-engine): a planner's data table, an artist's texture and an engineer's script flow into the engine; inside it, unseen rules (import checks, naming rules, build checks) filter them; one game comes out. -->
+    <figure>
+      <img src="/blog/ax-game-engine/figures/game-engine.en.webp" width="1600" height="900" alt="A planner's data table, an artist's texture and an engineer's script flow into the Engine, which checks them with an import check, naming rules and a build check. An off-spec asset is stopped with a red cross at the engine's edge. One game comes out with a green check."
+           data-ko-src="/blog/ax-game-engine/figures/game-engine.ko.webp"
+           data-ko-alt="기획자의 데이터 테이블, 아티스트의 텍스처, 엔지니어의 스크립트가 엔진으로 들어가고, 엔진은 임포트 검증, 네이밍 규칙, 빌드 체크로 이들을 확인합니다. 규격 밖 에셋은 엔진 입구에서 빨간 X로 막힙니다. 초록 체크가 붙은 게임 하나가 나옵니다.">
+      <figcaption data-locale="en">Each role brings its own work; the engine's rules decide what fits, and one game comes out.</figcaption>
+      <figcaption data-locale="ko">직군마다 자기 결과물을 가져오면, 엔진의 규칙이 맞는지 가리고 게임 하나가 나옵니다.</figcaption>
+    </figure>
 
     <h2 data-locale="en" id="engine-for-ai">An engine for the AI era: declarative <em>composable</em> evaluations</h2>
     <h2 data-locale="ko" id="engine-for-ai">AI 시대의 엔진: 선언적 <em>Composable</em> Evaluations</h2>
@@ -102,23 +123,20 @@
     <p data-locale="ko">Artifactize는 이 엔진을 평가로 만듭니다. 기획서, 디자인, 코드, 번역문처럼 이름을 붙인 결과물을 아티팩트라고 부르고, 아티팩트마다 통과해야 할 평가(eval)를 선언합니다. 평가에는 세 종류가 있습니다. 명령을 실행해 종료 코드로 판단하는 runtime eval, 적어 둔 기준으로 AI 에이전트가 리뷰하는 Agent eval, 사람의 승인을 기다리는 Human eval입니다.</p>
     <p data-locale="en">This is why a domain expert doesn't need to know AI. A legal specialist writes the rules in their own words, and an agent reviews results against that document. A designer opens the result in Review, the desktop app's workspace for sign-offs, and approves it with their own eye. Agents and tests take on the repeated checking, and people step in only where there is no single right answer. When the rules document changes, only the evals that read it run again. Just as an engine keeps its asset rules, the evaluation graph keeps the overall direction and consistency.</p>
     <p data-locale="ko">도메인 전문가가 AI를 몰라도 되는 이유가 여기 있습니다. 법무 담당자는 자기 언어로 규정 문서를 쓰고, 그 문서를 기준으로 결과물을 리뷰하는 일은 에이전트가 맡습니다. 디자이너는 데스크톱 앱에서 승인을 모아 두는 Review 화면에서 결과물을 보고 자기 안목으로 승인합니다. 반복해서 확인하는 일은 에이전트와 테스트가 맡고, 사람은 정답이 없는 판단에만 들어갑니다. 규정 문서가 바뀌면 그 문서를 읽는 평가만 다시 실행됩니다. 엔진이 에셋 규칙을 지키듯, 평가 그래프가 전체 방향과 정합성을 지킵니다.</p>
-    <div class="post-table">
-      <table>
-        <thead>
-          <tr><th scope="col" data-locale="en">Game engine</th><th scope="col" data-locale="ko">게임 엔진</th><th scope="col">Artifactize</th></tr>
-        </thead>
-        <tbody>
-          <tr><td data-locale="en">Asset</td><td data-locale="ko">에셋</td><td data-locale="en">Artifact</td><td data-locale="ko">아티팩트</td></tr>
-          <tr><td data-locale="en">Import checks, build checks</td><td data-locale="ko">임포트 검증, 빌드 체크</td><td>runtime eval</td></tr>
-          <tr><td data-locale="en">Rules and style guides an artist follows</td><td data-locale="ko">아티스트가 따르는 규칙과 스타일 가이드</td><td data-locale="en">An Agent eval's criteria</td><td data-locale="ko">Agent eval의 기준</td></tr>
-          <tr><td data-locale="en">The director's approval</td><td data-locale="ko">디렉터의 승인</td><td>Human eval</td></tr>
-          <tr><td data-locale="en">An editor for each role</td><td data-locale="ko">직군별 에디터</td><td data-locale="en">Tools for people and agents attached to each artifact</td><td data-locale="ko">아티팩트마다 붙는 사람 도구와 에이전트 도구</td></tr>
-          <tr><td data-locale="en">A passing build</td><td data-locale="ko">빌드 성공</td><td data-locale="en">Every eval passes (GREEN)</td><td data-locale="ko">모든 평가 통과(GREEN)</td></tr>
-          <tr><td data-locale="en">Technical artist</td><td data-locale="ko">테크니컬 아티스트(TA)</td><td data-locale="en">The person who declares the evaluation graph</td><td data-locale="ko">평가 그래프를 선언하는 사람</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <!-- FIGURE (org-graph): an organization's evaluation graph; planning approves the Spec, design approves the Design, legal writes the rules an agent reviews against, engineering writes the tests; each role in its own color, all feeding the product. -->
+    <figure>
+      <img src="/blog/ax-game-engine/figures/engine-mapping.en.webp" width="1600" height="900" alt="Two lanes side by side. Game engine: Asset, import and build checks, style rules, director's approval, passing build. Artifactize: Artifact, runtime eval, Agent eval, Human eval, GREEN. Dotted ties pair each stage with its counterpart."
+           data-ko-src="/blog/ax-game-engine/figures/engine-mapping.ko.webp"
+           data-ko-alt="두 줄이 나란히 있습니다. 게임 엔진 줄은 에셋, 임포트·빌드 검증, 스타일 규칙, 디렉터 승인, 빌드 성공으로 이어집니다. Artifactize 줄은 아티팩트, runtime eval, Agent eval, Human eval, GREEN으로 이어집니다. 단계마다 점선이 서로 짝을 짓습니다.">
+      <figcaption data-locale="en">The same rhythm: what a game engine checks for assets, Artifactize checks for artifacts.</figcaption>
+      <figcaption data-locale="ko">같은 흐름입니다. 게임 엔진이 에셋에 하는 확인을 Artifactize는 아티팩트에 합니다.</figcaption>
+    </figure>
+    <figure>
+      <img src="/blog/ax-game-engine/figures/org-graph.en.webp" width="1600" height="900" alt="An organization's evaluation graph. Planning approves the Spec and Design approves the Design through human reviews; Legal writes the Rules; Engineering writes the Tests. Agent reviews check the Product against the Spec, the Design and the Rules, and a runtime test runs the Tests against it."
+           data-ko-src="/blog/ax-game-engine/figures/org-graph.ko.webp"
+           data-ko-alt="조직의 평가 그래프입니다. 기획은 스펙을, 디자인은 디자인을 사람의 리뷰로 승인하고, 법무는 규정을, 개발은 테스트를 씁니다. 에이전트 리뷰가 제품이 스펙, 디자인, 규정을 만족하는지 확인하고, 런타임 테스트가 테스트로 제품을 실행합니다.">
+      <figcaption data-locale="en">Each role contributes in its own medium, and evaluations tie every contribution to one product.</figcaption>
+      <figcaption data-locale="ko">직군마다 자기 방식으로 기여하고, 평가가 그 기여를 모두 제품 하나에 엮습니다.</figcaption>
+    </figure>
 
     <h2 data-locale="en" id="team">A layer for the team, not a tool for one person</h2>
     <h2 data-locale="ko" id="team">혼자 쓰는 도구가 아니라 팀의 레이어</h2>
@@ -133,7 +151,13 @@
     <p class="post-quote" data-locale="ko">AI를 배우지 않아도 됩니다. 자기 분야에서 쌓은 판단으로 기준을 세우고, 취향으로 승인하고, 디렉션으로 방향을 잡으면 됩니다.</p>
     <p data-locale="en">Weaving those contributions together and keeping AI at work until all of them are met is the engine's job.</p>
     <p data-locale="ko">그 기여를 하나로 엮어 AI가 끝까지 일하게 만드는 것이 엔진의 몫입니다.</p>
-    <!-- FIGURE (before-after): before, "Learn AI", each person alone in front of an AI adapting to it; after, "Fill in what AI can't do", each person puts judgment, taste and direction into the engine and an agent works until all of it is met. -->
+    <figure>
+      <img src="/blog/ax-game-engine/figures/before-after.en.webp" width="1600" height="900" alt="Left, Learn AI: three people, each alone, reaching toward their own AI. Right, Fill in what AI can't do: three people put judgment, taste and direction into the Engine, where an agent works in a loop around a green check."
+           data-ko-src="/blog/ax-game-engine/figures/before-after.ko.webp"
+           data-ko-alt="왼쪽은 AI를 배워라입니다. 세 사람이 각자 따로 자기 AI를 향합니다. 오른쪽은 AI가 못하는 일을 채우라입니다. 세 사람이 판단, 취향, 디렉션을 엔진에 넣고, 엔진 안에서는 에이전트가 초록 체크를 중심으로 반복해서 일합니다.">
+      <figcaption data-locale="en">People bring judgment, taste and direction; the agent works until all of it is met.</figcaption>
+      <figcaption data-locale="ko">사람은 판단과 취향, 디렉션을 내고, 에이전트는 그 모두를 만족할 때까지 일합니다.</figcaption>
+    </figure>
     <p data-locale="en">Then who runs this engine inside an organization? Large studios keep their own engine teams, and small studios use a commercial engine with outside support. Organizations in the AI era will likely take a similar path. That is the next post.</p>
     <p data-locale="ko">그렇다면 이 엔진은 조직에서 누가 운영할까요? 큰 스튜디오는 자체 엔진팀을 두고, 작은 스튜디오는 상용 엔진과 외부 지원을 씁니다. AI 시대의 조직도 비슷한 길을 갈 것입니다. 이 이야기는 다음 글에서 이어 가겠습니다.</p>
     <p data-locale="en">To see how evaluations are declared and composed, read the post on composable evaluations. To set this up for a team, read the guide to the team review store and CI.</p>
