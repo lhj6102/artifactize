@@ -105,9 +105,10 @@ export function newFixture(own: Owned): Fixture {
 export const cli = () => readCandidate().cli;
 export const app = () => readCandidate().app;
 
-/** Run the CLI on `repo` (the fixture's by default) and the fixture's state. */
-export function artifactize(fixture: Fixture, args: string[], repo = fixture.repo): ReturnType<typeof runProgram> {
-  return runProgram(cli(), ["--repo", repo, "--state-dir", fixture.state, ...args], { env: environment(fixture) });
+/** Run the CLI with the fixture's state. Use the fixture's repo by default; null omits --repo. */
+export function artifactize(fixture: Fixture, args: string[], repo: NativePath | null = fixture.repo): ReturnType<typeof runProgram> {
+  const scope = repo === null ? [] : ["--repo", repo];
+  return runProgram(cli(), [...scope, "--state-dir", fixture.state, ...args], { env: environment(fixture) });
 }
 
 /** As `artifactize`, without blocking a server the calling scenario serves. */
@@ -116,7 +117,7 @@ export function artifactizeAsync(fixture: Fixture, args: string[], env: Environm
 }
 
 /** The CLI's JSON answer to `args`; a failure is an error. */
-export function cliJson<T>(fixture: Fixture, args: string[], repo = fixture.repo, ok = [0]): T {
+export function cliJson<T>(fixture: Fixture, args: string[], repo: NativePath | null = fixture.repo, ok = [0]): T {
   const result = artifactize(fixture, [...args, "--json"], repo);
   if (!ok.includes(result.status)) throw new Error(`artifactize ${args.join(" ")} exited ${result.status}: ${result.stderr}${result.stdout}`);
   return JSON.parse(result.stdout) as T;
@@ -129,8 +130,11 @@ export type Saved = {
   result: { verdict: string; kind: string; issues: { reason: string }[] } | null;
 };
 
+// Fixture enumeration visits all repositories in its private state, not just the newest page.
+const FULL_LIST_LIMIT = "4294967295";
+
 export function requests(fixture: Fixture): Saved[] {
-  return cliJson<Saved[]>(fixture, ["request", "list"]);
+  return cliJson<Saved[]>(fixture, ["request", "list", "--limit", FULL_LIST_LIMIT], null);
 }
 
 /** The saved request of the eval `evalId` (the release's sign-off by default). */
@@ -142,7 +146,7 @@ export function request(fixture: Fixture, evalId = "release/signoff"): Saved {
 
 /** Every saved Run, newest first. */
 export function savedRuns(fixture: Fixture): { id: string; status: string }[] {
-  return cliJson(fixture, ["run", "list", "--all", "--limit", "4294967295"]);
+  return cliJson(fixture, ["run", "list", "--all", "--limit", FULL_LIST_LIMIT]);
 }
 
 /** Cancel every Run of the fixture's state still open and wait until each has ended. */
