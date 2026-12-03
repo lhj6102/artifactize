@@ -47,9 +47,10 @@ impl WarmChild {
         worktree: &Path,
         (managed, owner): (&Inventory, &artifactize_chat_client::platform::Owner),
     ) -> Result<Self, Problem> {
+        let owner = owner.clone();
         let (connection, child) = launch
-            .spawn_registered(worktree, managed, |identity| {
-                Registration::new(owner, identity)
+            .spawn_registered(worktree, managed, move |identity| {
+                Registration::new(&owner, identity)
             })
             .await?;
         let executable_sha256 = launch.fingerprint().executable_sha256.clone();

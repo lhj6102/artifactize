@@ -133,8 +133,6 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::agent_login_paste,
             settings::agent_login_cancel,
             settings::agent_logout,
-            settings::agent_adapter_spec,
-            settings::agent_adapter_install,
             settings::chat_agents_list,
             settings::chat_agent_probe,
             settings::chat_agent_custom_save,

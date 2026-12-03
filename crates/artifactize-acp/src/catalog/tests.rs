@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn agent_environment_drops_runtime_startup_overrides_even_when_explicit() {
-    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap(), None);
+    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap());
     let blocked = [
         "BASH_ENV",
         "ENV",
@@ -167,11 +167,10 @@ fn the_built_in_agents_are_the_provider_catalogs_and_keep_their_earlier_names() 
     for adapter in ["claude-acp", "codex-acp", "pi-acp"] {
         assert!(is_builtin_preset(adapter), "{adapter}");
     }
-    let claude = AgentSpec::from_preset(preset_by_id("claude").unwrap(), None);
-    assert_eq!(claude.program, "claude-agent-acp");
-    assert!(claude.args.is_empty());
+    let claude = AgentSpec::from_preset(preset_by_id("claude").unwrap());
+    assert_eq!(claude.program, "claude");
     assert_eq!(claude.login_action, "claude auth login");
-    let antigravity = AgentSpec::from_preset(preset_by_id("antigravity").unwrap(), None);
+    let antigravity = AgentSpec::from_preset(preset_by_id("antigravity").unwrap());
     assert_eq!(antigravity.program, "agy");
     assert_eq!(antigravity.args, ["acp"]);
     assert_eq!(AgentSpec::of_cli(preset_by_id("pi").unwrap()).program, "pi");

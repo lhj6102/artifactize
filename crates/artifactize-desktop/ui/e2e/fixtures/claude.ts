@@ -1,7 +1,6 @@
-// Claude Code's stand-in for the Claude Agent provider: the program Settings runs as `claude
-// auth status|login|logout`. Its sign-in is a file in the fixture; `login` serves a loopback
-// sign-in page, opens the system browser on it (the fixture's stand-in) and signs in when the
-// browser comes back to its callback.
+// The Claude Code CLI that Settings signs in to and artifactize's built-in ACP support starts.
+// `login` opens a loopback sign-in page in the stand-in browser; its callback records the sign-in
+// in the fixture before the CLI can list the account's models.
 import { folderHoldsCommand, nodeProgram, withPathFirst, writeNodeCommand, type Environment } from "../platform.ts";
 import { makeDirectory, nativePath, suitePath } from "../portable.ts";
 import type { Fixture } from "./repo.ts";

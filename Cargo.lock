@@ -160,6 +160,7 @@ version = "0.0.0-dev"
 dependencies = [
  "artifactize-foundation",
  "artifactize-provider",
+ "base64 0.22.1",
  "jsonschema",
  "libc",
  "reqwest",
@@ -173,6 +174,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

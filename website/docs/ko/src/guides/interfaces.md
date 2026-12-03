@@ -44,7 +44,7 @@ cargo install --path crates/artifactize-chat --locked
 cargo install --path crates/artifactize-chat-cli --locked
 ```
 
-Chat은 필요할 때 자동으로 시작합니다. 대화 기록은 Verify 상태와 별도로 보관합니다. 모델에 직접 연결하려면 [API 프로바이더를 준비하세요](../getting-started/install.md#2-connect-ai-backends-optional). 에이전트를 쓰려면 그 CLI를 설치하고 `artifactize-chat login AGENT`(또는 CLI 자체)로 로그인한 뒤 `--agent`로 선택하세요. Codex와 Claude Code는 각자의 ACP 어댑터로 실행됩니다. `artifactize-chat doctor`는 Chat 에이전트 목록과 Workspace Trust 기록을 보여 줍니다. 에이전트를 실행하지는 않습니다.
+Chat은 필요할 때 자동으로 시작합니다. 대화 기록은 Verify 상태와 별도로 보관합니다. 모델에 직접 연결하려면 [API 프로바이더를 준비하세요](../getting-started/install.md#2-connect-ai-backends-optional). 에이전트를 쓰려면 그 CLI를 설치하고 `artifactize-chat login AGENT`(또는 CLI 자체)로 로그인한 뒤 `--agent`로 선택하세요. Claude Code, Codex, pi의 ACP 지원은 Artifactize에 내장되어 있습니다. 이 기능을 위해 별도의 어댑터나 Node.js를 설치할 필요는 없습니다. `artifactize-chat doctor`는 Chat 에이전트 목록과 Workspace Trust 기록을 보여 줍니다. 에이전트를 실행하지는 않습니다.
 
 ```sh
 artifactize-chat run . "Summarize this project" --detach
@@ -120,7 +120,7 @@ Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artif
 
 ## Settings {#settings}
 
-- **Agents**는 에이전트(Claude, Codex, Antigravity 등 내장 에이전트, Registry에서 설치한 에이전트, 사용자 지정 에이전트)와 API 프로바이더(OpenAI, Anthropic, Gemini API, 사용자 지정 프로바이더)를 한 목록으로 보여 줍니다. 각 항목에는 연결 여부와 Chat, Review에 쓸 수 있는지가 함께 나옵니다. 에이전트는 자기 CLI에 로그인하면 준비가 끝납니다. **Sign in**과 **Sign out**은 그 CLI의 명령을 그대로 실행하고, **Check again**은 CLI에 다시 묻습니다. 에이전트 설정에는 Chat과 Review가 어떻게 실행되는지도 나옵니다. Chat 어댑터가 없으면 고정 버전을 보여 준 뒤 **Install**로 설치할 수 있고, Chat이 신뢰한 작업 공간마다 **Revoke**가 있습니다. API 프로바이더에는 키를 넣습니다. 환경 변수에 키가 있으면 그 키를 먼저 씁니다. **List models**는 각 항목이 제공하는 모델과 그 모델을 Chat, Review 중 어디에 쓰는지 보여 줍니다. 아무것도 준비하지 않은 채 앱을 시작하면 Settings가 이 탭으로 열립니다.
+- **Agents**는 에이전트(Claude, Codex, Antigravity 등 내장 에이전트, Registry에서 설치한 에이전트, 사용자 지정 에이전트)와 API 프로바이더(OpenAI, Anthropic, Gemini API, 사용자 지정 프로바이더)를 한 목록으로 보여 줍니다. 각 항목에는 연결 여부와 Chat, Review에 쓸 수 있는지가 함께 나옵니다. 내장 에이전트는 해당 CLI에 로그인하면 바로 쓸 수 있습니다. **Sign in**과 **Sign out**은 CLI 자체 명령을 실행하고, **Check again**은 상태를 다시 확인합니다. 설정에서 Chat과 Review를 실행하는 방식과 Chat에서 신뢰한 작업 공간을 확인할 수 있습니다. 각 작업 공간의 **Revoke**를 누르면 신뢰를 취소합니다. ACP Registry에서 에이전트를 추가할 때는 설치할 버전과 세부 정보를 확인한 뒤 승인해야 합니다. API 프로바이더에는 키를 넣습니다. 환경 변수에 키가 있으면 그 키를 먼저 씁니다. **List models**는 각 항목이 제공하는 모델과 그 모델을 Chat, Review 중 어디에 쓰는지 보여 줍니다. 아무것도 준비하지 않은 채 앱을 시작하면 Settings가 이 탭으로 열립니다.
 - **Limits**에서는 앞으로 실행할 Run에 적용할 승인 요청 대기 시간을 설정합니다.
 - **Remote store**에서는 [팀 리뷰 저장소](team-and-ci.md)에 로그인하고, 상태를 확인하고, 업로드할 결과를 미리 보거나 업로드합니다.
 

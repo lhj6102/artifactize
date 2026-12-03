@@ -152,12 +152,12 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-agent-sign-in",
-    title: "an agent shows its CLI's own sign-in and how each capability runs: Claude signs in by Claude Code's own login, which opens the browser, Check again asks again, its Chat adapter not installed offers Install, and it signs out by Claude Code's logout",
+    title: "Claude signs in through its CLI, then Chat and Review are ready and the CLI's model appears in the Chat picker without installing an adapter; the CLI also signs out and Check again reads a sign-in done elsewhere",
     journeys: ["J-SET-SIGN-IN", "J-SET-CAPABILITIES"],
     prepare: async (own) => {
-      const fixture = createEmpty(own);
+      const fixture = await createRelease(own);
       const env = claudeCode(fixture, standInBrowser(fixture, environment(fixture)));
-      return { fixture, env, data: { signedIn: nativePath(own.root, "claude-signed-in") } };
+      return { fixture, args: ["--repo", fixture.repo], env, data: { signedIn: nativePath(own.root, "claude-signed-in") } };
     },
     run: async (app, { data: { signedIn } }) => {
       await app.settings.open();
@@ -165,11 +165,24 @@ export const scenarios: Scenario[] = [
       await app.settings.factUntil("agent-state", (text) => text === "Not signed in", "Claude Code reports it is not signed in");
       assert.equal(await app.settings.setupFact("Login kept by"), "Claude Code");
       assert.equal(await app.settings.setupFact("Review"), "artifactize harness");
-      await app.until(async () => (await app.settings.setupFact("Chat")) === "claude-agent-acp is not installed. Install", "the missing Chat adapter offers Install");
+      assert.match((await app.settings.setupFact("CLI")) ?? "", / · 2\.1\.332$/, "the version belongs to the Claude CLI");
+      assert.equal(await app.settings.setupFact("Chat"), "ACP · built into artifactize");
       await app.settings.button("Sign in");
       await app.settings.factUntil("agent-state", (text) => text === "Signed in", "signed in through the browser");
       assert.equal(await app.settings.setupFact("Account"), "person@example.com");
-      await app.settings.until((each) => each.entries.find((entry) => entry.name === "Claude")?.connection === "Connected", "Claude connected in the list");
+      await app.settings.until((each) => {
+        const claude = each.entries.find((entry) => entry.name === "Claude");
+        return claude?.connection === "Connected" && claude.caps.join(" ") === "Chat Review";
+      }, "Claude is connected and ready for Chat and Review");
+      assert.equal(await app.settings.setupFact("Chat"), "ACP · built into artifactize");
+      await app.settings.close("Close");
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model("Fixture Sonnet");
+      assert.match(await app.chat.selected(), /^Claude · Fixture Sonnet(?: · |$)/);
+      await app.settings.open();
+      await app.settings.entry("Claude");
+      await app.settings.factUntil("agent-state", (text) => text === "Signed in", "the same Claude CLI is signed in");
       await app.settings.button("Sign out");
       await app.settings.factUntil("agent-state", (text) => text === "Not signed in", "signed out");
       // Signed in elsewhere, in a terminal: Check again asks Claude Code again.

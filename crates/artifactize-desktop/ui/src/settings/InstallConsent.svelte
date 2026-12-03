@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Consent to a pinned install (J-SET-REGISTRY, J-SET-ADAPTER, D-OVL-8): a Registry agent or a
-  // built-in agent's Chat adapter, its full spec and SHA-256 shown before anything is installed.
+  // Consent to a pinned Registry install (J-SET-REGISTRY, D-OVL-8): its full spec and SHA-256
+  // shown before anything is installed.
   import { Dialog } from "bits-ui";
   import { getSettingsState } from "./settings-state.svelte";
 
@@ -16,17 +16,16 @@
   <Dialog.Portal>
     <Dialog.Overlay class="overlay" />
     <Dialog.Content class="dialog registry-consent">
-      <Dialog.Title class="dialog-title">{s.consent?.kind === "adapter" ? "Install the Chat adapter" : "Install the agent from the Registry"}</Dialog.Title>
+      <Dialog.Title class="dialog-title">Install the agent from the Registry</Dialog.Title>
       {#if s.consent}
-        {@const consent = s.consent}
-        {@const spec = consent.spec}
+        {@const spec = s.consent}
         <!-- Nothing is installed without the SHA-256 shown here (D-SET-9, D-OVL-8). -->
         {@const undigested = !spec.artifactSha256}
         <form
           class="dialog-layout"
           onsubmit={(event) => {
             event.preventDefault();
-            if (!undigested) void s.install(consent);
+            if (!undigested) void s.install(spec);
           }}
         >
           <div class="dialog-body">
@@ -64,7 +63,7 @@
                   type="checkbox"
                   checked={spec.buildScriptsAllowed}
                   onchange={(event) => {
-                    if (s.consent) s.consent = { ...s.consent, spec: { ...s.consent.spec, buildScriptsAllowed: event.currentTarget.checked } };
+                    if (s.consent) s.consent = { ...s.consent, buildScriptsAllowed: event.currentTarget.checked };
                   }}
                 /> Allow package build scripts (off by default)
               </label>

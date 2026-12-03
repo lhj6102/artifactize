@@ -393,14 +393,6 @@ impl Daemon {
             Request::Install { spec } => Reply::CustomAgent(cast(
                 catalog::install_registry_agent(state, &runtimes(chat), None, cast(spec)?).await?,
             )?),
-            Request::AdapterSpec { agent } => {
-                Reply::AdapterSpec(cast(catalog::adapter_spec(&cast(agent)?).await?)?)
-            }
-            Request::AdapterInstall { agent, spec } => {
-                catalog::install_adapter(state, &runtimes(chat), None, &cast(agent)?, cast(spec)?)
-                    .await?;
-                Reply::Accepted
-            }
             Request::TrustList => Reply::TrustList(cast(chat.list_trust()?)?),
             Request::TrustCheck { agent, workspace } => {
                 let id = cast(agent)?;
@@ -545,7 +537,7 @@ impl Daemon {
     }
 }
 
-/// Where a pinned agent or adapter install goes: beside the Chat state.
+/// Where a pinned Registry agent install goes: beside the Chat state.
 fn runtimes(chat: &Chat) -> std::path::PathBuf {
     let mut runtimes = chat.state().as_os_str().to_owned();
     runtimes.push(".runtimes");

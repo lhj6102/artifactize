@@ -9,7 +9,7 @@ pub mod command;
 mod conversation;
 mod record;
 use crate::stdio_mcp as mcp;
-mod wire;
+use artifactize_provider::claude_stream as wire;
 pub use wire::{Account, Model};
 
 use std::{path::Path, time::Duration};

@@ -19,7 +19,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     process::{ChildStdin, ChildStdout},
     sync::mpsc,
     task::JoinHandle,
@@ -374,10 +374,11 @@ pub struct Connection {
     agent_name: String,
     auth_hint: String,
     redactor: StreamRedactor,
-    outbound: Outbound,
+    outbound: Outbound<Box<dyn AsyncWrite + Send + Unpin>>,
     frames: mpsc::Receiver<WireFrame>,
     buffered_frames: std::collections::VecDeque<WireFrame>,
     reader_task: JoinHandle<()>,
+    bridge_task: Option<JoinHandle<()>>,
     signals: Arc<ReaderSignals>,
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
@@ -402,15 +403,17 @@ impl Connection {
             spec,
             stdout,
             redactor,
-            Outbound::new(stdin, Authority::Workspace(authority)),
+            Authority::Workspace(authority),
+            stdin,
         )
     }
 
-    fn new(
+    pub(crate) fn new(
         spec: &AgentSpec,
-        stdout: ChildStdout,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
         redactor: StreamRedactor,
-        outbound: Outbound,
+        authority: Authority,
+        stdin: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
         let agent_name = safe_label(&redactor, &spec.name);
         let auth_hint = safe_label(&redactor, &spec.install_hint);
@@ -428,10 +431,11 @@ impl Connection {
             agent_name,
             auth_hint,
             redactor,
-            outbound,
+            outbound: Outbound::new(Box::new(stdin), authority),
             frames: rx,
             buffered_frames: std::collections::VecDeque::new(),
             reader_task,
+            bridge_task: None,
             signals,
             parked_rx_lines: None,
             next_request_id: 0,
@@ -1673,9 +1677,39 @@ impl IsolatedConnection {
         stdin: ChildStdin,
         redactor: StreamRedactor,
         authority: IsolatedAuthority,
+        bundled: Option<(crate::native::Kind, crate::native::Invocation)>,
     ) -> Self {
-        let outbound = Outbound::new(stdin, Authority::Isolated(authority));
-        Self(Connection::new(spec, stdout, redactor, outbound))
+        if let Some((kind, invocation)) = bundled {
+            let mut io = Some(crate::native::CliIo { stdout, stdin });
+            let (stdout, stdin, task) =
+                crate::native::start(
+                    kind,
+                    authority.cwd().to_owned(),
+                    move |_| {
+                        std::future::ready(io.take().ok_or_else(|| {
+                            "The isolated CLI has already opened its session.".into()
+                        }))
+                    },
+                    invocation.session_id,
+                );
+            let mut connection = Connection::new(
+                spec,
+                stdout,
+                redactor,
+                Authority::Isolated(authority),
+                stdin,
+            );
+            connection.bridge_task = Some(task);
+            Self(connection)
+        } else {
+            Self(Connection::new(
+                spec,
+                stdout,
+                redactor,
+                Authority::Isolated(authority),
+                stdin,
+            ))
+        }
     }
 
     pub(crate) async fn inspect_models(
@@ -1693,6 +1727,9 @@ impl IsolatedConnection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.reader_task.abort();
+        if let Some(task) = &self.bridge_task {
+            task.abort();
+        }
     }
 }
 
@@ -1743,7 +1780,7 @@ pub enum PromptFrame {
 
 /// Single stdout reader task enforcing strict FIFO receive-order barriers.
 async fn stdout_reader_loop(
-    stdout: ChildStdout,
+    stdout: impl AsyncRead + Unpin,
     tx: mpsc::Sender<WireFrame>,
     redactor: StreamRedactor,
     signals: Arc<ReaderSignals>,

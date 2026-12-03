@@ -22,9 +22,8 @@ function personal(name: string): boolean {
       "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR"].includes(name);
 }
 
-/** The programs Settings and Chat look up on PATH for an agent: each built-in agent's CLI and
- * its Chat adapter, read from the product's own agent catalog so that an agent added there is
- * left out here too. */
+/** The built-in agents' CLIs, read from the product's catalog so that a CLI added there is
+ * left out of the fixture's PATH too. */
 function chatAgentPrograms(): string[] {
   const catalog = readText(nativePath(workspace, "crates", "artifactize-provider", "src", "agents.rs"));
   const agents = /\bpub const AGENTS: &\[Agent\] = &\[([\s\S]*?)\n\];/.exec(catalog)?.[1] ?? "";

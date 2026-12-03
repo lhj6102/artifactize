@@ -73,6 +73,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("contract-agent 2.0.0");
         return Ok(());
     }
+    if args.iter().any(|argument| argument == "stream-json") {
+        return claude_stream(&args);
+    }
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -237,4 +240,45 @@ fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) 
         );
     }
     prose("four");
+}
+
+/// Claude's wire, not ACP: the contract only succeeds if the real bridge translates it.
+fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let selector = args
+        .windows(2)
+        .find(|pair| matches!(pair[0].as_str(), "--session-id" | "--resume"));
+    let Some([flag, id]) = selector else {
+        return Err("missing Claude session selection".into());
+    };
+    observe("claude-stream", json!({"flag": flag, "id": id}))?;
+    for line in std::io::stdin().lock().lines() {
+        let input: Value = serde_json::from_str(&line?)?;
+        match input["type"].as_str() {
+            Some("control_request") => {
+                println!(
+                    "{}",
+                    json!({"type":"control_response", "response":{
+                        "subtype":"success", "request_id":input["request_id"], "response":{
+                            "models":[{"value":"claude-fixture","displayName":"Fixture Claude","description":"Contract fixture"}],
+                            "model":"claude-fixture", "account":{"email":"person@example.com","subscriptionType":"max"}
+                        }
+                    }})
+                );
+            }
+            Some("user") => {
+                observe("claude-prompt", input["message"]["content"].clone())?;
+                for event in [
+                    json!({"type":"stream_event", "session_id":id, "event": {
+                        "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Bundled Claude answer"}
+                    }}),
+                    json!({"type":"result", "subtype":"success", "session_id":id, "result":"Bundled Claude answer", "is_error":false}),
+                ] {
+                    println!("{event}");
+                }
+            }
+            _ => return Err("unexpected Claude wire input".into()),
+        }
+        std::io::stdout().flush()?;
+    }
+    Ok(())
 }

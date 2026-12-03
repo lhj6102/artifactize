@@ -12,8 +12,8 @@ use crate::{
     claude::{
         command, shown,
         wire::{
-            AssistantError, Block, ClaudeMessageId, ClaudeToolUseId, Ending, LimitStatus,
-            RateLimit, ResultBlock, ResultContent, Usage,
+            AssistantError, Block, ClaudeMessageId, ClaudeToolUseId, LimitStatus, RateLimit,
+            ResultBlock, ResultContent, TurnResult, Usage,
         },
     },
     error::{Code, Failure},
@@ -52,7 +52,7 @@ pub fn assistant(id: &ClaudeMessageId, blocks: &[Block]) -> Option<Message> {
                 ToolName::new(tool_name(name)).ok()?,
                 input.clone(),
             )),
-            Block::Other => None,
+            Block::ToolResult { .. } | Block::Other => None,
         })
         .collect();
     (!content.is_empty()).then(|| Message::Assistant {
@@ -69,6 +69,7 @@ pub fn tool_result(
 ) -> Option<UserContent> {
     let content = match content {
         ResultContent::Text(text) => vec![ToolResultContent::text(text)],
+        ResultContent::Other(_) => Vec::new(),
         ResultContent::Blocks(blocks) => blocks
             .into_iter()
             .filter_map(|block| match block {
@@ -220,24 +221,28 @@ pub fn reached(limit: &RateLimit) -> bool {
     limit.status == LimitStatus::Rejected
 }
 
-/// The end of a turn that did not succeed.
-pub fn finish_failure(ending: &Ending, errors: &[String]) -> Failure {
-    let detail = shown(&errors.join(" "));
-    let subtype = match ending {
-        Ending::NoStructuredOutput => {
-            return Failure::new(
-                Code::InvalidResult,
-                format!("Claude Code gave no answer matching the verdict schema. {detail}"),
-            );
-        }
-        Ending::Other(subtype) => subtype,
-    };
-    Failure::new(
+/// Take the Review answer, or why the CLI did not produce one matching the request.
+pub fn turn_answer(result: TurnResult) -> Result<String, Failure> {
+    if result.subtype == "success" && !result.is_error {
+        return Ok(result.structured_output.map_or_else(
+            || result.result.unwrap_or_default(),
+            |output| output.to_string(),
+        ));
+    }
+    let detail = shown(&result.errors.join(" "));
+    let subtype = result.subtype;
+    if subtype == "error_max_structured_output_retries" {
+        return Err(Failure::new(
+            Code::InvalidResult,
+            format!("Claude Code gave no answer matching the verdict schema. {detail}"),
+        ));
+    }
+    Err(Failure::new(
         Code::ProviderError,
         format!("Claude Code ended the turn with {subtype}. {detail}")
             .trim_end()
             .to_owned(),
-    )
+    ))
 }
 
 #[cfg(test)]

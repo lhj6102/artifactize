@@ -85,7 +85,6 @@ const AGY_ENTRY: ChatAgentCatalogEntry = {
   loginAction: "artifactize login antigravity",
   installHint: "Install agy.",
   registry: null,
-  adapter: null,
 };
 
 function chatViewOf(s: ChatSession, running: boolean, turns: ChatTurn[], handoffFrom: string | null = null): ChatView {

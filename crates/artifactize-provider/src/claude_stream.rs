@@ -5,8 +5,10 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::stdio_mcp::Rpc;
-use artifactize_provider::names::ModelId;
+use crate::names::ModelId;
+
+mod channel;
+pub use channel::{Channel, ChannelError};
 
 /// One line from Claude Code.
 #[derive(Debug, Deserialize)]
@@ -26,11 +28,13 @@ pub enum Line {
     User(User),
     StreamEvent {
         event: StreamEvent,
+        #[serde(default)]
+        parent_tool_use_id: Option<ClaudeToolUseId>,
     },
     RateLimitEvent {
         rate_limit_info: RateLimit,
     },
-    Result(Finished),
+    Result(TurnResult),
     #[serde(other)]
     Other,
 }
@@ -40,7 +44,12 @@ pub enum Line {
 pub enum ControlRequest {
     McpMessage {
         server_name: String,
-        message: Rpc,
+        message: Value,
+    },
+    CanUseTool {
+        tool_name: String,
+        tool_use_id: ClaudeToolUseId,
+        input: Value,
     },
     #[serde(other)]
     Other,
@@ -50,14 +59,12 @@ pub enum ControlRequest {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum ControlResponse {
     Success {
-        #[serde(rename = "request_id")]
-        _request_id: ClaudeRequestId,
+        request_id: ClaudeRequestId,
         #[serde(default)]
-        response: Option<Initialized>,
+        response: Option<Value>,
     },
     Error {
-        #[serde(rename = "request_id")]
-        _request_id: ClaudeRequestId,
+        request_id: ClaudeRequestId,
         #[serde(default)]
         error: String,
     },
@@ -73,6 +80,8 @@ pub struct Initialized {
     pub account: Option<Account>,
     #[serde(default)]
     pub claude_code_version: Option<String>,
+    #[serde(default)]
+    pub current_permission_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +115,14 @@ pub enum System {
     Init {
         #[serde(default, deserialize_with = "reported_model")]
         model: Option<ModelId>,
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
+    },
+    Status {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default, rename = "permissionMode")]
+        permission_mode: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -158,42 +175,22 @@ pub enum Block {
         #[serde(default)]
         signature: String,
     },
+    #[serde(alias = "server_tool_use", alias = "mcp_tool_use")]
     ToolUse {
         id: ClaudeToolUseId,
         name: String,
         #[serde(default)]
         input: Value,
     },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct User {
-    pub message: UserMessage,
-    #[serde(default)]
-    pub parent_tool_use_id: Option<ClaudeToolUseId>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UserMessage {
-    pub content: UserContent,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum UserContent {
-    Text(#[serde(deserialize_with = "ignore_text")] ()),
-    Blocks(Vec<UserBlock>),
-}
-
-fn ignore_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    String::deserialize(deserializer).map(drop)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum UserBlock {
+    #[serde(
+        alias = "mcp_tool_result",
+        alias = "web_fetch_tool_result",
+        alias = "web_search_tool_result",
+        alias = "tool_search_tool_result",
+        alias = "code_execution_tool_result",
+        alias = "bash_code_execution_tool_result",
+        alias = "text_editor_code_execution_tool_result"
+    )]
     ToolResult {
         tool_use_id: ClaudeToolUseId,
         #[serde(default)]
@@ -206,10 +203,58 @@ pub enum UserBlock {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct User {
+    pub message: UserMessage,
+    #[serde(default)]
+    pub tool_use_result: Option<Value>,
+    #[serde(default)]
+    pub parent_tool_use_id: Option<ClaudeToolUseId>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UserMessage {
+    pub content: UserContent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum UserContent {
+    Text(String),
+    Blocks(Vec<UserBlock>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UserBlock {
+    Text {
+        text: String,
+    },
+    #[serde(
+        alias = "mcp_tool_result",
+        alias = "web_fetch_tool_result",
+        alias = "web_search_tool_result",
+        alias = "tool_search_tool_result",
+        alias = "code_execution_tool_result",
+        alias = "bash_code_execution_tool_result",
+        alias = "text_editor_code_execution_tool_result"
+    )]
+    ToolResult {
+        tool_use_id: ClaudeToolUseId,
+        #[serde(default)]
+        content: ResultContent,
+        #[serde(default)]
+        is_error: bool,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum ResultContent {
     Text(String),
     Blocks(Vec<ResultBlock>),
+    Other(Value),
 }
 
 impl Default for ResultContent {
@@ -218,7 +263,7 @@ impl Default for ResultContent {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResultBlock {
     Text {
@@ -231,7 +276,7 @@ pub enum ResultBlock {
     Other,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ImageSource {
     pub media_type: String,
     pub data: String,
@@ -342,70 +387,30 @@ pub enum LimitStatus {
     Other,
 }
 
-/// The end of one user turn: the answer, or why there is none.
-#[derive(Debug)]
-pub enum Finished {
-    /// The final answer's structured output, when a schema asked for one.
-    Structured(Value),
-    /// The final answer's text.
-    Text(String),
-    Failed {
-        ending: Ending,
-        errors: Vec<String>,
-    },
+/// What the CLI reports for a terminal turn. Consumers decide which endings count as success.
+#[derive(Debug, Deserialize)]
+pub struct TurnResult {
+    #[serde(default)]
+    pub subtype: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub structured_output: Option<Value>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub terminal_reason: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
 }
 
-/// Why a turn ended without an answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ending {
-    /// Claude Code gave up getting an answer that matches the schema.
-    NoStructuredOutput,
-    /// Any other ending, by Claude Code's name for it.
-    Other(String),
-}
-
-/// The success subtype; every other one is an ending without an answer.
-const SUCCESS: &str = "success";
-/// The subtype of a turn whose answer never matched the schema.
-const MAX_STRUCTURED_OUTPUT_RETRIES: &str = "error_max_structured_output_retries";
-
-impl<'de> Deserialize<'de> for Finished {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            #[serde(default)]
-            subtype: String,
-            #[serde(default)]
-            is_error: bool,
-            #[serde(default)]
-            result: Option<String>,
-            #[serde(default)]
-            structured_output: Option<Value>,
-            #[serde(default)]
-            errors: Vec<String>,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        Ok(match raw {
-            Raw {
-                ref subtype,
-                is_error: false,
-                ..
-            } if subtype == SUCCESS => match raw.structured_output {
-                Some(output) => Self::Structured(output),
-                None => Self::Text(raw.result.unwrap_or_default()),
-            },
-            Raw {
-                subtype, errors, ..
-            } => Self::Failed {
-                ending: if subtype == MAX_STRUCTURED_OUTPUT_RETRIES {
-                    Ending::NoStructuredOutput
-                } else {
-                    Ending::Other(subtype)
-                },
-                errors,
-            },
-        })
-    }
+#[derive(Debug, Deserialize)]
+pub struct Origin {
+    pub kind: String,
 }
 
 /// An id that may be absent or empty: `None` then.
@@ -470,34 +475,38 @@ identity!(ClaudeMessageId);
 identity!(ClaudeToolUseId);
 identity!(ClaudeRequestId);
 
-/// The id of the one control request artifactize sends.
-pub const INITIALIZE: &str = "initialize";
-
-/// `initialize`, naming the MCP server artifactize hosts in this process.
-pub fn initialize(server: Option<&str>) -> Value {
-    json!({
-        "type": "control_request",
-        "request_id": INITIALIZE,
-        "request": {"subtype": "initialize", "sdkMcpServers": server.into_iter().collect::<Vec<_>>()},
-    })
+/// A host control request, correlated by its opaque request id.
+pub fn control(request_id: &str, request: Value) -> Value {
+    json!({"type": "control_request", "request_id": request_id, "request": request})
 }
 
-/// A user message sent verbatim: Claude Code adds none of its per-turn context to it.
-pub fn user(text: &str) -> Value {
+/// A user message with native CLI context enabled and human provenance.
+pub fn human_message(session_id: &str, content: Vec<Value>) -> Value {
+    let mut message = user_message(session_id, content);
+    message["origin"] = json!({"kind": "human"});
+    message
+}
+
+/// A user message sent verbatim, without CLI-supplied context for this turn.
+pub fn verbatim(text: &str) -> Value {
+    let mut message = user_message("", vec![json!({"type": "text", "text": text})]);
+    message["client_composed"] = json!(true);
+    message
+}
+
+fn user_message(session_id: &str, content: Vec<Value>) -> Value {
     json!({
-        "type": "user",
-        "session_id": "",
-        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        "type": "user", "session_id": session_id,
+        "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
-        "client_composed": true,
     })
 }
 
-/// The answer to an MCP control request: the server's JSON-RPC `reply`.
-pub fn mcp_reply(request_id: &ClaudeRequestId, reply: Value) -> Value {
+/// A successful control reply. Its data is specific to the request subtype.
+pub fn reply(request_id: &ClaudeRequestId, response: Value) -> Value {
     json!({
         "type": "control_response",
-        "response": {"subtype": "success", "request_id": request_id, "response": {"mcp_response": reply}},
+        "response": {"subtype": "success", "request_id": request_id, "response": response},
     })
 }
 

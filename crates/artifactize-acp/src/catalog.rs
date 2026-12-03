@@ -38,9 +38,6 @@ use super::{
 
 const AGENTS_FILE: &str = "agents.json";
 const AGENTS_LOCK: &str = "agents";
-/// The Chat adapters installed for built-in agents, beside the custom agents.
-const ADAPTERS_FILE: &str = "adapters.json";
-const ADAPTERS_LOCK: &str = "adapters";
 const SECRETS_FILE: &str = "secrets.json";
 const SECRETS_LOCK: &str = "secrets";
 const AGENTS_SCHEMA_VERSION: u32 = 1;
@@ -106,11 +103,11 @@ pub const PRESETS: &[Preset] = &[
         id: "claude",
         version_args: &["--version"],
         minimum_version: None,
-        env_denylist: &[],
+        env_denylist: &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SIMPLE"],
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs Claude Code's native harness through `claude-agent-acp` in the worktree. After launch, Claude Code itself may read repository `.claude/` settings and hooks. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        native_sandbox_note: "Runs Claude Code's native harness through a built-in ACP bridge in the worktree. After launch, Claude Code itself may read repository `.claude/` settings and hooks. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         finish_by_hand: true,
     },
     Preset {
@@ -121,7 +118,7 @@ pub const PRESETS: &[Preset] = &[
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs Codex's native harness through `codex-acp` in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        native_sandbox_note: "Runs Codex's native harness through a built-in ACP bridge in the worktree; native sandbox/approval modes are exposed via `configOptions`. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         finish_by_hand: false,
     },
     Preset {
@@ -187,7 +184,7 @@ pub const PRESETS: &[Preset] = &[
         extra_env: &[],
         supports_same_child_load: true,
         can_disable_project_config: false,
-        native_sandbox_note: "Runs pi through `pi-acp` natively in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
+        native_sandbox_note: "Runs pi through a built-in ACP bridge in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
         finish_by_hand: false,
     },
 ];
@@ -198,26 +195,17 @@ impl Preset {
         agents::agent(self.id).expect("every preset is an agent of the provider's catalog")
     }
 
-    /// The program Chat starts: the CLI itself, or its Chat adapter.
+    /// The agent's own CLI, also when bridged by artifactize.
     pub fn program(&self) -> &'static str {
-        match self.agent().chat {
-            Chat::Native { .. } => self.agent().program,
-            Chat::Adapter { program, .. } => program,
-        }
+        self.agent().program
     }
 
     pub fn args(&self) -> &'static [&'static str] {
         match self.agent().chat {
             Chat::Native { args } => args,
-            Chat::Adapter { .. } => &[],
-        }
-    }
-
-    /// The Chat adapter's program and ACP Registry ID, for an agent whose CLI has none itself.
-    pub fn adapter(&self) -> Option<(&'static str, &'static str)> {
-        match self.agent().chat {
-            Chat::Native { .. } => None,
-            Chat::Adapter { program, registry } => Some((program, registry)),
+            Chat::Bundled => crate::native::Kind::preset(self.id)
+                .expect("every bundled preset has a driver")
+                .args(),
         }
     }
 
@@ -235,19 +223,13 @@ impl Preset {
         }
     }
 
-    /// What installs what Chat starts: the CLI, or its Chat adapter.
+    /// How to install the agent's CLI.
     pub fn install_hint(&self) -> String {
         let agent = self.agent();
-        match self.adapter() {
-            None => format!(
-                "Install {} (`{}`): {}",
-                agent.kept_by, agent.program, agent.install_url
-            ),
-            Some((program, _)) => format!(
-                "Install {} (`{}`) and its Chat adapter `{program}` in Settings, Agents.",
-                agent.kept_by, agent.program
-            ),
-        }
+        format!(
+            "Install {} (`{}`): {}",
+            agent.kept_by, agent.program, agent.install_url
+        )
     }
 }
 
@@ -260,10 +242,8 @@ pub fn preset_by_id(id: &str) -> Option<&'static Preset> {
 /// Whether `id` names a built-in agent or its Chat adapter, under any name it had: no custom
 /// or Registry agent can take it.
 pub fn is_builtin_preset(id: &str) -> bool {
-    preset_by_id(id).is_some()
-        || PRESETS
-            .iter()
-            .any(|preset| preset.adapter().is_some_and(|(_, registry)| registry == id))
+    // pi-acp was a reserved Registry ID, but never a built-in session target.
+    preset_by_id(id).is_some() || id == "pi-acp"
 }
 
 /// Whether `name` matches a built-in ACP preset or a saved machine-local ACP agent.
@@ -400,30 +380,14 @@ pub struct AgentSpec {
 }
 
 impl AgentSpec {
-    /// The spec of a built-in agent's Chat: its own ACP mode, or its Chat adapter, which is the
-    /// pinned install when there is one and otherwise the adapter on the `PATH`.
-    pub fn from_preset(preset: &Preset, adapter: Option<&AdapterInstall>) -> Self {
-        let (program, args) = match adapter {
-            Some(installed) => (installed.command.clone(), installed.args.clone()),
-            None => (
-                preset.program().to_owned(),
-                preset.args().iter().map(|arg| (*arg).to_owned()).collect(),
-            ),
-        };
-        let mut extra_env: BTreeMap<String, String> = preset
-            .extra_env
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        if let Some(installed) = adapter {
-            extra_env.extend(installed.env.clone());
-        }
+    /// The spec of a built-in agent's Chat, running the same CLI it uses to sign in.
+    pub fn from_preset(preset: &Preset) -> Self {
         Self {
             id: preset.id.parse().expect("built-in preset id is valid"),
             name: preset.agent().name.to_owned(),
             tier: AgentTier::Preset,
-            program,
-            args,
+            program: preset.program().to_owned(),
+            args: preset.args().iter().map(|arg| (*arg).to_owned()).collect(),
             version_args: preset
                 .version_args
                 .iter()
@@ -435,7 +399,11 @@ impl AgentSpec {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
-            extra_env,
+            extra_env: preset
+                .extra_env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
             secret_env: BTreeMap::new(),
             supports_same_child_load: preset.supports_same_child_load,
             native_sandbox_note: preset.native_sandbox_note.to_owned(),
@@ -451,7 +419,7 @@ impl AgentSpec {
         Self {
             program: preset.agent().program.to_owned(),
             args: Vec::new(),
-            ..Self::from_preset(preset, None)
+            ..Self::from_preset(preset)
         }
     }
 
@@ -589,40 +557,6 @@ pub struct CatalogEntry {
     pub install_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
-    /// For a built-in agent whose Chat runs through an adapter: that adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapter: Option<Adapter>,
-}
-
-/// A built-in agent's Chat adapter: its program, its ACP Registry ID and, once installed at a
-/// pinned version, that version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Adapter {
-    pub program: String,
-    pub registry_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_version: Option<String>,
-}
-
-/// A Chat adapter installed at a pinned version for a built-in agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdapterInstall {
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    pub spec: RegistryInstallSpec,
-    pub entrypoint_sha256: String,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedAdapters {
-    #[serde(default)]
-    by_agent: BTreeMap<String, AdapterInstall>,
 }
 
 /// Result of probing an ACP agent in an empty private tempdir.
@@ -700,12 +634,10 @@ pub fn list_custom(state: &State, repo: Option<&Path>) -> Result<Vec<CustomAgent
 
 /// List the full 3-tier catalog (built-in presets + Registry-installed + custom agents).
 pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEntry>, String> {
-    let adapters = installed_adapters(&Storage::inspect(state, repo, Tokens::Agents)?)?;
     let mut entries: Vec<CatalogEntry> = PRESETS
         .iter()
         .map(|preset| {
-            let installed = adapters.get(preset.id);
-            let spec = AgentSpec::from_preset(preset, installed);
+            let spec = AgentSpec::from_preset(preset);
             CatalogEntry {
                 id: spec.id,
                 name: spec.name,
@@ -719,11 +651,6 @@ pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEnt
                 login_action: spec.login_action,
                 install_hint: spec.install_hint,
                 registry: None,
-                adapter: preset.adapter().map(|(program, registry)| Adapter {
-                    program: program.to_owned(),
-                    registry_id: registry.to_owned(),
-                    installed_version: installed.map(|install| install.spec.exact_version.clone()),
-                }),
             }
         })
         .collect();
@@ -746,18 +673,9 @@ pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEnt
             login_action: String::new(),
             install_hint: String::new(),
             registry: custom.registry,
-            adapter: None,
         });
     }
     Ok(entries)
-}
-
-/// The Chat adapters installed for built-in agents, by agent ID.
-fn installed_adapters(storage: &Storage) -> Result<BTreeMap<String, AdapterInstall>, String> {
-    Ok(storage
-        .read::<SavedAdapters>(ADAPTERS_FILE)?
-        .unwrap_or_default()
-        .by_agent)
 }
 
 /// Resolve an `AgentId` to its launch configuration, including any separately stored secrets.
@@ -775,14 +693,13 @@ pub(crate) fn resolve_spec_with_sources(
     repo: Option<&Path>,
     sources: Option<&Sources>,
 ) -> Result<AgentSpec, LaunchError> {
+    if let Some(preset) = preset_by_id(agent_id.as_str()) {
+        return Ok(AgentSpec::from_preset(preset));
+    }
     let storage = match sources {
         Some(sources) => Storage::inspect_launch(state, repo, sources)?,
         None => Storage::inspect(state, repo, Tokens::Agents)?,
     };
-    if let Some(preset) = preset_by_id(agent_id.as_str()) {
-        let adapters = installed_adapters(&storage)?;
-        return Ok(AgentSpec::from_preset(preset, adapters.get(preset.id)));
-    }
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -1261,6 +1178,31 @@ async fn run_live_probe(
         }
     }
 
+    if crate::native::Kind::of(spec).is_some()
+        && let Some(preset) = preset_by_id(spec.id.as_str())
+        && let SignIn::Commands { status, .. } = preset.agent().sign_in
+    {
+        match crate::sign_in::command_status(preset, status, worktree, inventory).await {
+            crate::sign_in::State::SignedIn { .. } => {}
+            crate::sign_in::State::SignedOut => {
+                return AgentAvailability::NotSetUp {
+                    executable: Some(executable.to_owned()),
+                    version: detected_version.map(|v| v.to_string()),
+                    reason: format!("Sign in to {}.", spec.name),
+                    login_action: spec.login_action.clone(),
+                };
+            }
+            crate::sign_in::State::Failed { error } => {
+                return AgentAvailability::Failed {
+                    executable: Some(executable.to_owned()),
+                    version: detected_version.map(|v| v.to_string()),
+                    error,
+                };
+            }
+            _ => unreachable!("CLI status only reports signed in, signed out or an error"),
+        }
+    }
+
     let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-models-", worktree) {
         Ok(dir) => dir,
         Err(error) => {
@@ -1433,37 +1375,6 @@ pub async fn discover_registry() -> Result<Vec<RegistryEntry>, String> {
         .collect())
 }
 
-/// The full pinned spec of a built-in agent's Chat adapter, as the ACP Registry lists it now,
-/// for the person to consent to before [`install_adapter`].
-pub async fn adapter_spec(agent: &AgentId) -> Result<RegistryInstallSpec, String> {
-    let (preset, registry) = adapter_of(agent)?;
-    let raw = registry_feed().await?;
-    raw.agents
-        .iter()
-        .find(|item| item.id == registry)
-        .and_then(|item| {
-            resolve_registry_spec(&registry.parse().ok()?, item, current_platform_key())
-        })
-        .ok_or_else(|| {
-            format!(
-                "The ACP Registry lists no {registry} for this platform; install `{}` yourself.",
-                preset.program()
-            )
-        })
-}
-
-fn adapter_of(agent: &AgentId) -> Result<(&'static Preset, &'static str), String> {
-    let preset =
-        preset_by_id(agent.as_str()).ok_or_else(|| format!("{agent} is not a built-in agent."))?;
-    let (_, registry) = preset.adapter().ok_or_else(|| {
-        format!(
-            "{} speaks ACP itself and has no Chat adapter.",
-            preset.agent().name
-        )
-    })?;
-    Ok((preset, registry))
-}
-
 async fn registry_feed() -> Result<RawRegistryFeed, String> {
     let url = platform::environment::var_text(REGISTRY_URL_ENV)
         .filter(|value| !value.trim().is_empty())
@@ -1523,40 +1434,6 @@ pub async fn install_registry_agent(
         entrypoint_sha256: Some(entrypoint_sha256),
     };
     save_custom_agent(state, repo, agent, BTreeMap::new(), &[]).await
-}
-
-/// Install a built-in agent's Chat adapter at the pinned version of `spec`, after the same
-/// full-spec consent as a Registry install; Chat then starts it in place of one on the `PATH`.
-pub async fn install_adapter(
-    state: &State,
-    runtimes_root: &Path,
-    repo: Option<&Path>,
-    agent: &AgentId,
-    spec: RegistryInstallSpec,
-) -> Result<AdapterInstall, String> {
-    let (preset, registry) = adapter_of(agent)?;
-    if spec.registry_id.as_str() != registry {
-        return Err(format!(
-            "{}'s Chat adapter is {registry}, not {}.",
-            preset.agent().name,
-            spec.registry_id
-        ));
-    }
-    let (command, entrypoint_sha256) = install_pinned(state, runtimes_root, repo, &spec).await?;
-    let install = AdapterInstall {
-        command,
-        args: spec.args.clone(),
-        env: spec.env_pairs.clone(),
-        spec,
-        entrypoint_sha256,
-    };
-    let storage = Storage::new(state, repo, Tokens::Agents)?;
-    let _lock = storage.lock(ADAPTERS_LOCK).await?;
-    let mut saved: SavedAdapters = storage.read(ADAPTERS_FILE)?.unwrap_or_default();
-    saved.by_agent.insert(preset.id.to_owned(), install.clone());
-    storage.save(ADAPTERS_FILE, &saved)?;
-    invalidate_probe_cache(&preset.id.parse().expect("built-in preset id is valid"));
-    Ok(install)
 }
 
 /// Install `spec` pinned into its own runtime directory: its entrypoint and that file's SHA-256.

@@ -6,7 +6,7 @@ use crate::{
 use std::fs;
 
 fn custom(program: &Path, args: Vec<String>) -> AgentSpec {
-    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap(), None);
+    let mut spec = AgentSpec::from_preset(preset_by_id("antigravity").unwrap());
     spec.tier = AgentTier::Custom;
     spec.program = platform::path_text(program);
     spec.args = args;

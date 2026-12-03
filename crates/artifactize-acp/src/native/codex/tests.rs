@@ -1,0 +1,241 @@
+use super::*;
+use std::sync::{Arc, atomic::AtomicU64};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, duplex, split},
+    sync::{Semaphore, mpsc},
+};
+use tokio_util::sync::CancellationToken;
+
+// A paired stream is the app-server's newline protocol without a shell or installed fixture.
+const PIPE: usize = 16 * 1024;
+const UPDATES: usize = 16;
+
+type Frames = mpsc::Receiver<super::super::Frame>;
+
+async fn acp(frames: &mut Frames) -> Value {
+    serde_json::from_slice(&frames.recv().await.unwrap().bytes).unwrap()
+}
+
+fn turn() -> (Turn, Frames) {
+    let (output, incoming) = mpsc::channel(UPDATES);
+    (
+        Turn {
+            session_id: "thread".into(),
+            output: super::super::Output {
+                tx: output,
+                memory: Arc::new(Semaphore::new(PIPE)),
+            },
+            cancel: CancellationToken::new(),
+            next_permission: Arc::new(AtomicU64::new(1)),
+            permission: Default::default(),
+            config: Default::default(),
+        },
+        incoming,
+    )
+}
+
+async fn write(writer: &mut (impl AsyncWrite + Unpin), frame: Value) {
+    let mut line = serde_json::to_vec(&frame).unwrap();
+    line.push(b'\n');
+    writer.write_all(&line).await.unwrap();
+}
+
+async fn read(reader: &mut BufReader<impl AsyncRead + Unpin>) -> Value {
+    let mut line = String::new();
+    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+    serde_json::from_str(&line).unwrap()
+}
+
+fn event(method: &str, turn_id: &str, fields: Value) -> Value {
+    let mut fields = fields.as_object().unwrap().clone();
+    fields.insert("threadId".into(), json!("thread"));
+    fields.insert("turnId".into(), json!(turn_id));
+    json!({"method": method, "params": fields})
+}
+
+fn turn_start(read: &Value) -> Value {
+    assert_eq!(read["method"], "turn/start");
+    json!({"id": read["id"], "result": {"turn": {"id": "live"}}})
+}
+
+fn request(id: &str, turn: &str, decisions: Value) -> Value {
+    json!({"id": id, "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "thread", "turnId": turn, "itemId": "item", "command": "inspect artifact",
+        "reason": "requires workspace access", "availableDecisions": decisions,
+    }})
+}
+
+#[tokio::test]
+async fn translates_ordered_updates_and_grants_only_the_selected_live_request() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, mut updates) = turn();
+    let app_server =
+        async {
+            let start = turn_start(&read(&mut server).await);
+            write(
+                &mut write_end,
+                event(
+                    "item/agentMessage/delta",
+                    "live",
+                    json!({"itemId": "answer", "delta": "Before"}),
+                ),
+            )
+            .await;
+            write(&mut write_end, start).await;
+            let choices = json!(["accept", "decline", "cancel"]);
+            write(&mut write_end, request("stale", "prior", choices.clone())).await;
+            assert_eq!(
+                read(&mut server).await["result"],
+                json!({"decision":"cancel"})
+            );
+            write(&mut write_end, request("current", "live", choices)).await;
+            let reply = read(&mut server).await;
+            assert_eq!(reply["id"], "current");
+            assert_eq!(reply["result"], json!({"decision":"accept"}));
+            write(&mut write_end, event("item/completed", "live", json!({
+            "item": {"id": "answer", "type": "agentMessage", "text": "Before and after"},
+        }))).await;
+            write(
+                &mut write_end,
+                event(
+                    "turn/completed",
+                    "live",
+                    json!({
+                        "turn": {"id": "live", "status": "completed", "items": []},
+                    }),
+                ),
+            )
+            .await;
+        };
+    let acp_client = async {
+        assert_eq!(
+            acp(&mut updates).await["params"]["update"]["content"]["text"],
+            "Before"
+        );
+        let prompt = acp(&mut updates).await;
+        assert_eq!(prompt["method"], "session/request_permission");
+        assert_eq!(prompt["params"]["options"][0]["optionId"], "allow_once");
+        turn.receive_permission(
+            &prompt["id"],
+            json!({"outcome":{"outcome":"selected", "optionId":"allow_once"}}),
+        );
+        assert_eq!(
+            acp(&mut updates).await["params"]["update"]["content"]["text"],
+            " and after"
+        );
+    };
+    let (outcome, (), ()) = tokio::join!(
+        run(&mut rpc, "thread", json!({}), &turn),
+        app_server,
+        acp_client
+    );
+    assert_eq!(outcome.unwrap(), "end_turn");
+    assert!(updates.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stop_interrupts_the_native_turn_instead_of_granting_an_open_request() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, mut updates) = turn();
+    let app_server = async {
+        let start = turn_start(&read(&mut server).await);
+        write(&mut write_end, start).await;
+        write(
+            &mut write_end,
+            request("awaiting", "live", json!(["accept", "cancel"])),
+        )
+        .await;
+        let interrupt = read(&mut server).await;
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        assert_eq!(
+            interrupt["params"],
+            json!({"threadId":"thread", "turnId":"live"})
+        );
+        write(&mut write_end, json!({"id": interrupt["id"], "result":{}})).await;
+        write(
+            &mut write_end,
+            event(
+                "turn/completed",
+                "live",
+                json!({
+                    "turn": {"id":"live", "status":"interrupted", "items": []},
+                }),
+            ),
+        )
+        .await;
+    };
+    let acp_client = async {
+        let prompt = acp(&mut updates).await;
+        assert_eq!(prompt["method"], "session/request_permission");
+        turn.cancel.cancel();
+        turn.receive_permission(
+            &prompt["id"],
+            json!({"outcome":{"outcome":"selected", "optionId":"allow_once"}}),
+        );
+    };
+    let (outcome, (), ()) = tokio::join!(
+        run(&mut rpc, "thread", json!({}), &turn),
+        app_server,
+        acp_client
+    );
+    assert_eq!(outcome.unwrap(), "cancelled");
+}
+
+#[tokio::test]
+async fn app_server_loss_is_not_reported_as_an_end_turn() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, _) = turn();
+    let app_server = async move {
+        let start = turn_start(&read(&mut server).await);
+        write(&mut write_end, start).await;
+    };
+    let (outcome, ()) = tokio::join!(run(&mut rpc, "thread", json!({}), &turn), app_server);
+    assert!(outcome.unwrap_err().contains("closed its output"));
+}
+
+#[test]
+fn maps_native_prompt_content_and_file_edit_hunks() {
+    let inputs = session::inputs(vec![
+        json!({"type":"text", "text":"Describe the image"}),
+        json!({"type":"image", "mimeType":"image/png", "data":"QkM="}),
+        json!({"type":"resource_link", "name":"guide", "uri":"file:///guide"}),
+    ])
+    .unwrap();
+    assert_eq!(
+        json!(inputs),
+        json!([
+            {"type":"text", "text":"Describe the image", "text_elements":[]},
+            {"type":"image", "url":"data:image/png;base64,QkM="},
+            {"type":"text", "text":"[@guide](file:///guide)", "text_elements":[]},
+        ])
+    );
+    let mut events = Events::default();
+    let changes = json!({"item": {"id":"file", "type":"fileChange", "status":"completed",
+        "changes":[{"path":"guide.txt", "kind":{"type":"update"}, "diff":"@@ -1,2 +1,2 @@\n same\n-old\n+new\n"}],
+    }});
+    let update = events
+        .notification(
+            "item/completed",
+            event("item/completed", "live", changes)["params"].clone(),
+            "thread",
+            "live",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        update["content"][0],
+        json!({"type":"diff", "path":"guide.txt", "oldText":"same\nold\n", "newText":"same\nnew\n"})
+    );
+}

@@ -29,19 +29,6 @@
         return { text: status.error, tone: "red", dot: "error" };
     }
   });
-
-  /** How Chat runs, or why it cannot. */
-  const chat = $derived.by((): { text: string; install: boolean } | null => {
-    if (!info) return null;
-    if (info.chat.kind === "native") return { text: `ACP · ${info.chat.command}`, install: false };
-    const adapter = entry?.adapter;
-    const version = adapter?.installedVersion ?? (probe?.kind === "ready" ? probe.version : null);
-    if (adapter?.installedVersion || probe?.kind === "ready") {
-      return { text: `ACP · ${info.chat.program}${version ? ` ${version}` : ""}`, install: false };
-    }
-    if (probe?.kind === "missing") return { text: `${info.chat.program} is not installed.`, install: true };
-    return { text: `ACP · ${info.chat.program}`, install: false };
-  });
 </script>
 
 {#if info}
@@ -68,17 +55,8 @@
         {/if}
         <dt>Login kept by</dt>
         <dd>{info.keptBy}</dd>
-        {#if chat}
-          <dt>Chat</dt>
-          {#if chat.install}
-            <dd>
-              <span class="muted-text">{chat.text}</span>
-              <button class="button" type="button" disabled={s.agentBusy} onclick={() => void s.askAdapter(info.id)}>Install</button>
-            </dd>
-          {:else}
-            <dd>{chat.text}</dd>
-          {/if}
-        {/if}
+        <dt>Chat</dt>
+        <dd>ACP · {info.chat.kind === "native" ? info.chat.command : "built into artifactize"}</dd>
         <dt>Review</dt>
         {#if info.review.kind === "harness"}
           <dd>artifactize harness</dd>
@@ -208,7 +186,6 @@
   .muted-text { color: var(--ink-2); }
   .error-text { color: var(--red); }
   .mono { font-family: var(--mono); }
-  dd .button { margin-left: 8px; }
   /* Finish by hand: a header row with the fold icon (D-INS-9). */
   .fold {
     display: flex;

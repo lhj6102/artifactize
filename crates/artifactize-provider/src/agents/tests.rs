@@ -40,13 +40,7 @@ fn only_claude_and_codex_review_and_antigravity_says_why_it_cannot() {
 
 #[test]
 fn pi_chats_through_its_registry_adapter() {
-    assert_eq!(
-        agent("pi").map(|agent| agent.chat),
-        Some(Chat::Adapter {
-            program: "pi-acp",
-            registry: "pi-acp"
-        })
-    );
+    assert_eq!(agent("pi").map(|agent| agent.chat), Some(Chat::Bundled));
 }
 
 #[test]

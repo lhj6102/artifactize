@@ -160,14 +160,6 @@ pub enum Request {
     SignInCancel {
         id: String,
     },
-    /// The pinned spec of a built-in agent's Chat adapter, for consent before it is installed.
-    AdapterSpec {
-        agent: AgentId,
-    },
-    AdapterInstall {
-        agent: AgentId,
-        spec: Box<RegistryInstallSpec>,
-    },
     #[doc(hidden)]
     PluginPipe {
         token: String,
@@ -226,7 +218,6 @@ pub enum Reply {
     CustomAgent(Box<CustomAgent>),
     Registry(Vec<RegistryEntry>),
     SignIn(SignInStatus),
-    AdapterSpec(Box<RegistryInstallSpec>),
     Login(LoginState),
     Plugins(Vec<Plugin>),
 }

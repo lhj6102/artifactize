@@ -58,7 +58,7 @@
       <dd>{spec.distributionKind === "npx" || spec.distributionKind === "uvx" ? "Off unless allowed at Install" : "None"}</dd>
     </dl>
     <div class="row">
-      <button class="button" type="button" onclick={() => (s.consent = { kind: "registry", spec: { ...spec } })}>Install</button>
+      <button class="button" type="button" onclick={() => (s.consent = { ...spec })}>Install</button>
     </div>
   </section>
 {/if}
