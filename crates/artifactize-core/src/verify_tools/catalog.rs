@@ -81,8 +81,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             VerifyTool::Start,
             "Verify",
-            "Submit a durable Run and return its reference; acceptance is not approval. A request key retries the same attempt in this project; different arguments for the same key are refused. A comment, a short note on what you are working on, is shown to people with the Run and changes nothing it does. Speculation defaults off; concurrency is unlimited unless jobs is explicitly given; backend limits still apply. Sign-offs the Run selected never hold up other evals (one outside the scope does, and the Run ends incomplete until the scope includes it): the Run stays waiting_human while one is claimed or its idle grace runs, then ends yellow when only sign-offs remain, which is not full approval.",
-            object!({"scope":scope,"jobs":{"type":"integer","minimum":1,"maximum":u32::MAX},"request_key":{"type":"string","pattern":format!("^[A-Za-z0-9._:-]{{1,{REQUEST_KEY_CHARS}}}$")},"comment":{"type":"string","minLength":1,"maxLength":MAX_RUN_COMMENT_CHARS},"speculate":{"type":"boolean","default":false}}),
+            "Submit a durable Run and return its reference; acceptance is not approval. A request key retries the same attempt in this project; different arguments for the same key are refused. Set profile_variables to override declared .artfprofiles match variables for this Run only; use null for a default branch. A comment, a short note on what you are working on, is shown to people with the Run and changes nothing it does. Speculation defaults off; concurrency is unlimited unless jobs is explicitly given; backend limits still apply. Sign-offs the Run selected never hold up other evals (one outside the scope does, and the Run ends incomplete until the scope includes it): the Run stays waiting_human while one is claimed or its idle grace runs, then ends yellow when only sign-offs remain, which is not full approval.",
+            object!({"scope":scope,"jobs":{"type":"integer","minimum":1,"maximum":u32::MAX},"request_key":{"type":"string","pattern":format!("^[A-Za-z0-9._:-]{{1,{REQUEST_KEY_CHARS}}}$")},"comment":{"type":"string","minLength":1,"maxLength":MAX_RUN_COMMENT_CHARS},"speculate":{"type":"boolean","default":false},"profile_variables":{"type":"object","additionalProperties":{"type":["string","null"]}}}),
             &["scope"],
         ),
         tool(
@@ -146,8 +146,8 @@ pub fn tools() -> Vec<Tool> {
         tool(
             ReadTool::Run,
             "Show a Run",
-            "Read saved Run audit, same JSON as CLI run show. With seconds greater than 0, wait up to that bound for a change or settlement before reading. Cancelling the read never cancels the Run.",
-            object!({"run":string,"seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0}}),
+            "Read the saved Run audit or, with summary, just the state, profile variables, request counts, requests needing action, waiting sign-offs and unmet obligations. With seconds greater than 0, wait for a change or settlement. Alternatively wait_for_action implies summary and waits until a failure, no machine work remains, or settlement. It returns a Task when supported; otherwise it returns the latest summary at the inline deadline. Cancelling the read never cancels the Run.",
+            object!({"run":string,"seconds":{"type":"integer","minimum":0,"maximum":MAX_WAIT_SECONDS,"default":0},"summary":{"type":"boolean","default":false},"wait_for_action":{"type":"boolean","default":false}}),
             &["run"],
         ),
         tool(
@@ -220,7 +220,7 @@ fn tool(
     let description = if matches!(id, ToolId::Read(_)) {
         properties.insert("cursor".into(), json!({"type":"string"}));
         format!(
-            "{description} Returns bounded pages of exact CLI JSON: concatenate entries.text, following next_cursor, then parse JSON."
+            "{description} Returns bounded JSON text pages: concatenate entries.text, following next_cursor, then parse JSON."
         ).into()
     } else {
         description
@@ -241,7 +241,7 @@ fn tool(
 }
 
 /// What each tool's successful structured result conforms to. Every inspection returns a
-/// page of CLI JSON text: the schema bounds the page, the CLI owns the text.
+/// page of JSON text: the schema bounds the page and the library owns the text.
 fn output(id: ToolId) -> Map<String, Value> {
     let string = json!({"type":"string"});
     match id {

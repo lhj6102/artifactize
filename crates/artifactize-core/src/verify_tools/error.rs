@@ -10,6 +10,7 @@ pub enum ArgumentsError {
     UnknownTool(String),
     Decode(serde_json::Error),
     CursorType,
+    ConflictingWait,
     Cursor(CursorError),
     ToolOptions(String),
     LogOptions(String),
@@ -22,6 +23,9 @@ impl fmt::Display for ArgumentsError {
             Self::ProjectType => out.write_str("Invalid arguments: project must be a string."),
             Self::UnknownTool(name) => write!(out, "Unknown tool: {name}"),
             Self::Decode(error) => write!(out, "Invalid arguments: {error}"),
+            Self::ConflictingWait => {
+                out.write_str("wait_for_action and seconds cannot be combined.")
+            }
             Self::CursorType => out.write_str("cursor must be a string"),
             Self::Cursor(error) => error.fmt(out),
             Self::ToolOptions(message) | Self::LogOptions(message) => out.write_str(message),

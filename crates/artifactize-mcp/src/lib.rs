@@ -125,6 +125,20 @@ impl Server {
         let tasks_supported = transport
             .client_capabilities()
             .is_some_and(|caps| caps.supports_tasks());
+        let call = if tasks_supported {
+            match call.into_action_wait() {
+                Ok(wait) => {
+                    return Ok(CallToolResponse::Task(
+                        self.tasks
+                            .watch_action(context, wait, secrets, transport.peer)
+                            .await,
+                    ));
+                }
+                Err(call) => call,
+            }
+        } else {
+            call
+        };
         let result = call.execute(&context, transport.ct).await;
         match result {
             Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
@@ -149,7 +163,7 @@ impl ServerHandler for Server {
                 .build(),
         )
             .with_server_info(Implementation::new("artifactize", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show, optionally waiting a bounded number of seconds. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page the exact CLI JSON as UTF-8 text; append entries.text until next_cursor is null. A Run link (artifactize:run/<id>) a tool returns reads with resources/read.")
+            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show. Use summary for the state and requests that need action; wait_for_action returns that summary when a request fails, machine work is done, or the Run settles. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page JSON as UTF-8 text; append entries.text until next_cursor is null. A Run link (artifactize:run/<id>) a tool returns reads with resources/read.")
     }
 
     async fn list_tools(
@@ -306,13 +320,17 @@ pub async fn serve_io(
 ) -> Result<(), ServeError> {
     let server = Server::new(launch);
     let resolver = server.resolver.clone();
+    let tasks = server.tasks.clone();
+    let _shutdown = tasks.shutdown_token().drop_guard();
     let transport = wire::Wire {
         transport: AsyncRwTransport::new_server(reader, writer),
         resolver: resolver.clone(),
     };
     match server.serve(transport).await {
         Ok(service) => {
-            service.waiting().await.map_err(ServeError::Task)?;
+            let closed = service.waiting().await.map_err(ServeError::Task);
+            tasks.close().await;
+            closed?;
             Ok(())
         }
         // A modern discovery probe can finish without opening an inline session.

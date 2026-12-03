@@ -6,7 +6,7 @@ use super::WATCHDOG;
 use rmcp::{
     ClientHandler, ErrorData, RoleClient, ServiceExt,
     model::*,
-    service::{RequestContext, RunningService},
+    service::{NotificationContext, RequestContext, RunningService},
     transport::TokioChildProcess,
 };
 use serde_json::Value;
@@ -27,6 +27,7 @@ pub(crate) struct Host {
     elicited: Arc<AtomicBool>,
     /// Each listed tool's declared `outputSchema`, which every successful result must match.
     outputs: HashMap<String, Value>,
+    task_updates: tokio::sync::mpsc::UnboundedReceiver<DetailedTask>,
 }
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ pub(crate) struct Client {
     info: ClientConfig,
     roots: Arc<Mutex<Vec<Root>>>,
     elicited: Arc<AtomicBool>,
+    task_updates: tokio::sync::mpsc::UnboundedSender<DetailedTask>,
 }
 
 impl ClientHandler for Client {
@@ -48,6 +50,14 @@ impl ClientHandler for Client {
     ) -> Result<ElicitResult, ErrorData> {
         self.elicited.store(true, Ordering::SeqCst);
         Ok(ElicitResult::new(ElicitationAction::Decline))
+    }
+
+    async fn on_task_status(
+        &self,
+        update: TaskStatusNotificationParams,
+        _: NotificationContext<RoleClient>,
+    ) {
+        let _ = self.task_updates.send(update.task);
     }
 
     async fn list_roots(
@@ -101,10 +111,12 @@ impl Host {
         }
         let roots = Arc::new(Mutex::new(roots_uris));
         let elicited = Arc::new(AtomicBool::new(false));
+        let (updates, task_updates) = tokio::sync::mpsc::unbounded_channel();
         let client = Client {
             info,
             roots: roots.clone(),
             elicited: elicited.clone(),
+            task_updates: updates,
         };
         let peer = tokio::time::timeout(WATCHDOG, client.serve(transport))
             .await
@@ -126,6 +138,7 @@ impl Host {
             roots,
             elicited,
             outputs,
+            task_updates,
         }
     }
 
@@ -150,6 +163,19 @@ impl Host {
 
     pub fn asked_for_input(&self) -> bool {
         self.elicited.load(Ordering::SeqCst)
+    }
+
+    pub async fn task_update(&mut self, id: &str) -> DetailedTask {
+        tokio::time::timeout(WATCHDOG, async {
+            while let Some(update) = self.task_updates.recv().await {
+                if update.task.task_id == id {
+                    return update;
+                }
+            }
+            panic!("MCP-WAIT-FOR-ACTION: the Task notification stream closed");
+        })
+        .await
+        .expect("MCP-WAIT-FOR-ACTION: a Task notifies on action without tasks/get")
     }
 
     pub async fn change_roots(&self, paths: &[&Path]) {

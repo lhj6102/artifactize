@@ -67,6 +67,6 @@ Start the CLI commands below without `--wait`. Keep the printed Run ID and inspe
 Inspect requests and evidence even while a Run is `WAITING_HUMAN`:
 
 1. Handle `RED` or `ERROR` first, without waiting for other work. A sign-off superseded by a newer Run is unanswered rather than failed; use the newer request.
-2. If no request failed and machine work can still run, keep observing. In MCP, use `run_show` with a bounded wait (`seconds`) and inspect the returned Run before waiting again.
+2. If no request failed and machine work can still run, keep observing. In MCP, call `run_show` with `wait_for_action: true` to get the Run summary at the next failure, when only sign-offs remain, or at settlement. If an inline wait returns `action: null`, continue observing.
 3. Once machine work is done, check the settled Run's `validation.obligations`. If the Run is open, also use `config_graph` or `status` to check for bare Artifacts. Resolve unmet non-sign-off obligations before sweeping again, or stop and report the blocker if you cannot resolve it.
 4. When all machine checks pass and only sign-offs remain, stop observing and hand off their request IDs for a person to answer in Review. A person can open one with `artifactize review REQUEST_ID` if the desktop app is installed, or use the [`artifactize request` commands](../reference/cli-and-mcp.md#command-reference). The builder never submits a sign-off.

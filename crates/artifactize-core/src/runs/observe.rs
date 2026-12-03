@@ -61,7 +61,7 @@ fn seconds<S: serde::Serializer>(duration: &Duration, serializer: S) -> Result<S
     serializer.serialize_u64(duration.as_secs())
 }
 
-fn counts(states: impl IntoIterator<Item = (RequestStatus, u64)>) -> Counts {
+pub(super) fn counts(states: impl IntoIterator<Item = (RequestStatus, u64)>) -> Counts {
     states
         .into_iter()
         .fold(Counts::default(), |mut counts, (state, count)| {
@@ -135,14 +135,7 @@ pub async fn view(context: &Context, id: &RunId) -> Result<RunView, String> {
 }
 pub async fn status(context: &Context, id: &RunId) -> Result<RunObservation, String> {
     const NEXT_CHECK: Duration = Duration::from_secs(30); // One ordinary bounded observation, not a polling cadence.
-    let mut saved = store::run_control::observe(&context.state, id).await?;
-    if !crate::platform::paths_equal(&saved.repo, &context.repo) {
-        return Err("Run not found in this repository.".into());
-    }
-    if super::owner_died(saved.status, saved.control.as_ref())? {
-        view(context, id).await?;
-        saved = store::run_control::observe(&context.state, id).await?;
-    }
+    let saved = read(context, id, false).await?;
     let counts = counts(saved.counts);
     let state = state_for(saved.status, saved.control.as_ref(), &counts);
     Ok(RunObservation {
@@ -159,6 +152,22 @@ pub async fn status(context: &Context, id: &RunId) -> Result<RunObservation, Str
             NEXT_CHECK
         },
     })
+}
+
+pub(super) async fn read(
+    context: &Context,
+    id: &RunId,
+    errors: bool,
+) -> Result<store::run_control::Observation, String> {
+    let mut saved = store::run_control::observe_with_errors(&context.state, id, errors).await?;
+    if !crate::platform::paths_equal(&saved.repo, &context.repo) {
+        return Err("Run not found in this repository.".into());
+    }
+    if super::owner_died(saved.status, saved.control.as_ref())? {
+        view(context, id).await?;
+        saved = store::run_control::observe_with_errors(&context.state, id, errors).await?;
+    }
+    Ok(saved)
 }
 
 /// Reconcile a known open Run if its owning process died without committing a result.
@@ -192,7 +201,7 @@ pub async fn wait_observing(
     cancellation: CancellationToken,
     mut observe: impl FnMut(&RunObservation),
 ) -> Result<RunObservation, String> {
-    wait_until(context, id, bound, cancellation, |snapshot, _| {
+    wait_until(context, id, bound, cancellation, status, |snapshot, _| {
         observe(snapshot);
         snapshot.state.is_terminal()
     })
@@ -212,6 +221,7 @@ pub async fn wait_for_change(
         id,
         Some(bound),
         cancellation,
+        status,
         |snapshot, change| {
             let signature = (snapshot.state, snapshot.counts.clone());
             snapshot.state.is_terminal()
@@ -222,15 +232,16 @@ pub async fn wait_for_change(
     .await
 }
 
-async fn wait_until(
+pub(super) async fn wait_until<T>(
     context: &Context,
     id: &RunId,
     bound: Option<Duration>,
     cancellation: CancellationToken,
-    mut stop: impl FnMut(&RunObservation, Option<&Change>) -> bool,
-) -> Result<RunObservation, String> {
+    read: impl AsyncFn(&Context, &RunId) -> Result<T, String>,
+    mut stop: impl FnMut(&T, Option<&Change>) -> bool,
+) -> Result<T, String> {
     if bound.is_some_and(|bound| bound.is_zero()) {
-        let snapshot = status(context, id).await?;
+        let snapshot = read(context, id).await?;
         stop(&snapshot, None);
         return Ok(snapshot);
     }
@@ -249,7 +260,7 @@ async fn wait_until(
                 subscription.insert(crate::changes::Subscription::new(&context.state).await);
             let mut change = None;
             loop {
-                let current = status(context, id).await?;
+                let current = read(context, id).await?;
                 let ended = stop(&current, change.as_ref());
                 last = Some(current);
                 if ended {
@@ -275,7 +286,7 @@ async fn wait_until(
         (Ok(()), Ok(())) => match last {
             Some(snapshot) => Ok(snapshot),
             None => {
-                let snapshot = status(context, id).await?;
+                let snapshot = read(context, id).await?;
                 stop(&snapshot, None);
                 Ok(snapshot)
             }

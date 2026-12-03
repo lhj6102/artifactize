@@ -1,7 +1,7 @@
 use crate::support::{
     Host, Project, WATCHDOG, artifact, checked_output, json_output, platform,
     provider::{Provider, call, message},
-    verify_session_events,
+    runtime, verify_session_events,
 };
 use artifactize_core::{
     config, inspect,
@@ -60,6 +60,128 @@ pub(crate) fn register(project: &Project, name: &str, provider: &Provider) {
             "--json",
         ],
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_profile_variables_choose_only_the_runs_profiles_and_preserve_reuse() {
+    let project = Project::new();
+    agent_project(&project, "offline", 1);
+    fs::write(
+        project.repo.join(".artifactize/profiles.artfprofiles"),
+        r#"profile reviewer : agent = match REVIEW_TIER {
+          default => { backend = "offline", model = "default-model" },
+          cheap => { backend = "offline", model = "cheap-model" },
+          heavy => { backend = "offline", model = "heavy-model" },
+        }"#,
+    )
+    .unwrap();
+    project.declare(&format!(
+        "{DECLARATION}{}",
+        artifact("runtime", &runtime("env", "profile-env"))
+    ));
+    let provider = Provider::start(vec![message(r#"{"issues":[]}"#)]).await;
+    register(&project, "offline", &provider);
+    let mut command = project.command();
+    command.env("REVIEW_TIER", "heavy");
+    let host = Host::start(command, false, None).await;
+    let scope = json!({"kind":"all"});
+    for variables in [
+        json!({"OTHER":"cheap"}),
+        json!({"REVIEW_TIER":"not-a-branch"}),
+    ] {
+        let rejected = host
+            .result(
+                "verify",
+                json!({"scope":scope,"profile_variables":variables}),
+            )
+            .await;
+        assert_eq!(
+            rejected.is_error,
+            Some(true),
+            "VE-RUN-PROFILES: reject undeclared inputs"
+        );
+    }
+    assert_eq!(
+        host.read("VE-RUN-PROFILES", "run_list", json!({})).await,
+        json!([])
+    );
+
+    let cheap = json!({"scope":scope,"request_key":"cheap-attempt","profile_variables":{"REVIEW_TIER":"cheap"}});
+    let accepted = host
+        .tool("MCP-RETRY / VE-RUN-PROFILES", "verify", cheap.clone())
+        .await;
+    let run = accepted["run"].as_str().unwrap();
+    assert_eq!(host.tool("MCP-RETRY", "verify", cheap).await["run"], run);
+    let conflict = host.result("verify", json!({"scope":scope,"request_key":"cheap-attempt","profile_variables":{"REVIEW_TIER":"heavy"}})).await;
+    assert_eq!(
+        conflict.is_error,
+        Some(true),
+        "MCP-RETRY: different overrides differ for a retry"
+    );
+    let summary = host
+        .read(
+            "MCP-WAIT-FOR-ACTION",
+            "run_show",
+            json!({"run":run,"wait_for_action":true}),
+        )
+        .await;
+    assert_eq!(
+        summary["state"], "green",
+        "the runtime eval still saw the original environment"
+    );
+    assert_eq!(summary["profile_variables"], json!({"REVIEW_TIER":"cheap"}));
+    assert_eq!(
+        provider.requests()[0]["model"],
+        "cheap-model",
+        "VE-RUN-PROFILES: the worker used the Run snapshot"
+    );
+    let shown = project.json("VE-RUN-PROFILES", &["run", "show", run, "--json"]);
+    assert_eq!(
+        shown["definitions"]["environment"],
+        json!({"REVIEW_TIER":"cheap"})
+    );
+
+    for (arguments, value, model) in [
+        (json!({"scope":scope}), json!("heavy"), "heavy-model"),
+        (
+            json!({"scope":scope,"profile_variables":{"REVIEW_TIER":null}}),
+            Value::Null,
+            "default-model",
+        ),
+    ] {
+        let accepted = host.tool("VE-RUN-PROFILES", "verify", arguments).await;
+        let run = &accepted["run"];
+        let summary = host
+            .read(
+                "VE-RUN-PROFILES",
+                "run_show",
+                json!({"run":run,"wait_for_action":true}),
+            )
+            .await;
+        assert_eq!(summary["state"], "green");
+        let full = host
+            .read("VE-RUN-PROFILES", "run_show", json!({"run":run}))
+            .await;
+        assert_eq!(
+            full["definitions"]["environment"],
+            json!({"REVIEW_TIER":value})
+        );
+        let request = full["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["evalId"] == "app/review")
+            .unwrap();
+        assert_eq!(request["requestedProfile"]["model"], model);
+        assert_eq!(request["profile"]["model"], "cheap-model");
+        assert_eq!(request["source"]["kind"], "cache");
+    }
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "VE-RUN-PROFILES: changing tiers alone retains reuse"
+    );
+    host.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

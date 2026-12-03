@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     broker::{self, now},
     cache,
-    config::{ProfileKind, read_workspace_declarations},
+    config::{self, ProfileKind, read_workspace_declarations_with},
     graph::{EvalStatus, Evidence, Graph},
     project::selection::Selection,
     remote::Session,
@@ -34,6 +34,8 @@ pub struct VerifyOptions {
     pub force: bool,
     /// What the requester is working on, shown with the Run; it changes nothing it does.
     pub comment: Option<crate::types::RunComment>,
+    /// Override only declared profile matches for this Run. `None` selects the default branch.
+    pub profile_variables: BTreeMap<String, Option<String>>,
 }
 
 /// Submit to artifactize and observe settlement. Cancelling this future/token only stops watching.
@@ -64,7 +66,26 @@ pub(crate) async fn reserve(
         return Err("jobs must be at least 1.".into());
     }
     let parallelism = super::fingerprint_parallelism(options)?;
-    let config = read_workspace_declarations(repo).map_err(|e| e.to_string())?;
+    let config =
+        read_workspace_declarations_with(repo, &|name| match options.profile_variables.get(name) {
+            Some(value) => value.clone(),
+            None => config::lang::process_environment(name),
+        })
+        .map_err(|e| e.to_string())?;
+    for (name, value) in &options.profile_variables {
+        if !config
+            .program
+            .as_ref()
+            .is_some_and(|program| program.environment.contains_key(name))
+        {
+            return Err(format!("No profile matches variable `{name}`."));
+        }
+        if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!(
+                "Profile variable `{name}` needs a branch name or null."
+            ));
+        }
+    }
     let graph = Graph::new(&config).map_err(|e| e.to_string())?;
     let plan = selection.plan(&config, &graph, options.recursive)?;
     let selected_ids: BTreeSet<_> = plan.selected.iter().map(|eval| &eval.id).collect();
@@ -232,6 +253,7 @@ pub(crate) async fn execute(
         recursive: run.recursive,
         force: run.force,
         comment: run.comment.clone(),
+        ..VerifyOptions::default()
     };
     let repo = &run.repo_path;
     let state_dir = Some(run.state_dir.as_path());
@@ -506,7 +528,9 @@ pub(crate) async fn execute(
     {
         // A blocked result cannot be retracted from a team store. Publish survivors only
         // after scheduling/withdrawal finishes, while the owned Run still owns failures.
-        run.control.as_mut().expect("owned Run").activity = crate::runs::Activity::Publishing;
+        let control = run.control.as_mut().expect("owned Run");
+        control.activity = crate::runs::Activity::Publishing;
+        control.only_signoffs = false;
         let mut publishing = run.clone();
         publishing.state = crate::store::RunState::Running;
         receipts.save_run(&publishing).await?;

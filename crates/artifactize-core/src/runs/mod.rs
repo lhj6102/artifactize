@@ -6,6 +6,7 @@ mod lifetime_tests;
 mod observe;
 mod reference;
 mod result;
+mod summary;
 mod watch;
 mod worker;
 pub use crate::store::{RunSummary, RunView};
@@ -27,6 +28,10 @@ pub use result::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+pub use summary::{
+    Action, ActionRequest, ActionStatus, ActionWaitBound, INLINE_WAIT_SECONDS, RunActionSummary,
+    SignoffStatus, WaitingSignoff, summary, wait_for_action,
+};
 pub use watch::{RunEvent, watch};
 #[doc(hidden)]
 pub use worker::{execute, supervise, supervise_observing_launch};
@@ -82,6 +87,8 @@ pub struct Control {
     /// The supervisor keeps worker files open until its executor has exited and been checked.
     pub supervisor: Option<process::ChildIdentity>,
     pub activity: Activity,
+    /// The scheduler has reached its sign-off idle grace, not a machine admission wait.
+    pub(crate) only_signoffs: bool,
     pub failure_code: Option<FailureCode>,
 }
 
@@ -92,6 +99,8 @@ struct ControlWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supervisor: Option<process::ChildIdentity>,
     activity: Activity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only_signoffs: bool,
     #[serde(default)]
     cancellation_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +118,7 @@ impl From<ControlWire> for Control {
                 wire.activity
             },
             failure_code: wire.failure_code,
+            only_signoffs: wire.only_signoffs,
         }
     }
 }
@@ -119,6 +129,7 @@ impl From<Control> for ControlWire {
             worker: control.worker,
             supervisor: control.supervisor,
             activity: control.activity,
+            only_signoffs: control.only_signoffs,
             cancellation_requested: control.is_cancelling(),
             failure_code: control.failure_code,
         }
@@ -138,6 +149,7 @@ impl Control {
             supervisor: None,
             activity: Activity::Preparing,
             failure_code: None,
+            only_signoffs: false,
         })
     }
     pub(crate) fn legacy() -> Self {
@@ -146,6 +158,7 @@ impl Control {
             supervisor: None,
             activity: Activity::Executing,
             failure_code: None,
+            only_signoffs: false,
         }
     }
 }

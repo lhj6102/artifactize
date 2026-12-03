@@ -2,7 +2,7 @@
 use super::{Receipts, Request, Run, receipts::Error};
 use crate::{
     runs::{Activity, Control, Worker},
-    types::{RequestKey, RunId, RunStatus},
+    types::{FailureCode, RequestKey, RequestStatus, RunId, RunStatus},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -295,10 +295,11 @@ pub(crate) struct Observation {
     pub repo: std::path::PathBuf,
     pub created_at: crate::types::Timestamp,
     pub completed_at: Option<crate::types::Timestamp>,
-    pub counts: std::collections::BTreeMap<crate::types::RequestStatus, u64>,
+    pub counts: std::collections::BTreeMap<RequestStatus, u64>,
+    pub error_codes: Vec<Option<FailureCode>>,
 }
 
-fn snapshot(state: &std::path::Path, id: &RunId) -> Result<Observation, Error> {
+fn snapshot(state: &std::path::Path, id: &RunId, errors: bool) -> Result<Observation, Error> {
     let mut db = rusqlite::Connection::open_with_flags(
         state.join(super::DATABASE),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -312,7 +313,7 @@ fn snapshot(state: &std::path::Path, id: &RunId) -> Result<Observation, Error> {
         "SELECT repo,status,json_extract(data,'$.control'),json_extract(data,'$.createdAt'),json_extract(data,'$.completedAt') FROM runs WHERE id=?", [id],
         |row| Ok((Observation {
             repo: super::path_column(row, 0)?, status: row.get(1)?, control: None,
-            created_at: row.get(3)?, completed_at: row.get(4)?, counts: Default::default(),
+            created_at: row.get(3)?, completed_at: row.get(4)?, counts: Default::default(), error_codes: Vec::new(),
         }, row.get(2)?))).optional()?.ok_or_else(|| Error::Invalid("Run not found.".into()))?;
     crate::workspace::outside_workspace(&saved.repo, state)
         .map_err(|e| Error::Invalid(e.to_string()))?;
@@ -328,6 +329,14 @@ fn snapshot(state: &std::path::Path, id: &RunId) -> Result<Observation, Error> {
             })?
             .collect::<Result<_, _>>()?
     };
+    if errors && saved.counts.contains_key(&RequestStatus::Error) {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT json_extract(data,'$.errorCode') FROM requests WHERE run_id=? AND status=?",
+        )?;
+        saved.error_codes = statement
+            .query_map(params![id, RequestStatus::Error], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+    }
     saved.status = saved
         .status
         .with_signoffs(saved.counts.keys().any(|status| status.is_human_wait()));
@@ -339,12 +348,20 @@ fn snapshot(state: &std::path::Path, id: &RunId) -> Result<Observation, Error> {
 }
 
 pub(crate) async fn observe(state: &std::path::Path, id: &RunId) -> Result<Observation, String> {
+    observe_with_errors(state, id, false).await
+}
+
+pub(crate) async fn observe_with_errors(
+    state: &std::path::Path,
+    id: &RunId,
+    errors: bool,
+) -> Result<Observation, String> {
     let state = state.to_path_buf();
     let id = id.clone();
     crate::task::joined(
         tokio::task::spawn_blocking(move || {
             super::receipts::check_files(&state)?;
-            snapshot(&state, &id).map_err(|e| e.to_string())
+            snapshot(&state, &id, errors).map_err(|e| e.to_string())
         })
         .await,
     )

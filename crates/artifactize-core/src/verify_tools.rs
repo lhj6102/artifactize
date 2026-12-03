@@ -14,8 +14,8 @@ pub use page::{CursorError, Page};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{project::VerifyOptions, runs};
-use input::{Command, Plugin, Verify};
+use crate::{project::VerifyOptions, runs, types::RunId};
+use input::{Command, Inspection, Plugin, Read, Verify};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -46,14 +46,55 @@ pub async fn run_json(context: &runs::Context, run: &crate::types::RunId) -> Res
     read::run(context, run).await
 }
 
+/// An initial action wait; a cursor only reads the next page, never starts another wait.
+pub struct ActionWait {
+    pub run: RunId,
+    page: page::Query,
+}
+
+impl ActionWait {
+    pub async fn wait(
+        self,
+        context: &runs::Context,
+        bound: runs::ActionWaitBound,
+        cancel: CancellationToken,
+    ) -> Result<Page, Error> {
+        let summary = runs::wait_for_action(context, &self.run, bound, cancel).await?;
+        read::project_page(context, self.page, serde_json::to_string(&summary)?)
+    }
+}
+
 impl Call {
+    /// Take an initial action wait so an asynchronous transport can own its observation.
+    pub fn into_action_wait(self) -> Result<ActionWait, Self> {
+        match self.command {
+            Command::Inspect(Inspection {
+                read: Read::Run(show),
+                page,
+            }) if show.wait_for_action && page.is_initial() => Ok(ActionWait {
+                run: show.run,
+                page,
+            }),
+            _ => Err(self),
+        }
+    }
+
     /// Execute an operation in the scope resolved by its transport.
     pub async fn execute(
         self,
         context: &runs::Context,
         cancel: CancellationToken,
     ) -> Result<Output, Error> {
-        let command = match self.command {
+        let call = match self.into_action_wait() {
+            Ok(wait) => {
+                return Ok(Output::Inspection(
+                    wait.wait(context, runs::ActionWaitBound::Inline, cancel)
+                        .await?,
+                ));
+            }
+            Err(call) => call,
+        };
+        let command = match call.command {
             Command::Verify(command) => command,
             Command::Plugin(plugin) => {
                 use crate::config::plugins;
@@ -76,15 +117,16 @@ impl Call {
         };
         Ok(match command {
             Verify::Start(args) => {
+                let fingerprint = args.request_key.as_ref().map(|_| args.fingerprint());
                 let options = VerifyOptions {
                     jobs: args.jobs.map(|limit| limit.get() as usize),
                     modes: runs::RunModes {
                         speculate: args.speculate,
                     },
-                    comment: args.comment.clone(),
+                    comment: args.comment,
+                    profile_variables: args.profile_variables,
                     ..Default::default()
                 };
-                let fingerprint = args.request_key.as_ref().map(|_| args.fingerprint());
                 Output::Observation(
                     runs::start_with_args_hash(
                         context,

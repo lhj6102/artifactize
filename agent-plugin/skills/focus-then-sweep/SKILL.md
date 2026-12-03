@@ -30,16 +30,20 @@ verification, run `artifactize run show RUN_ID --json` to inspect the saved Run 
 individual requests. The watch is optional: `run show` can inspect an open Run directly.
 
 **MCP:** Submit with `verify` and keep the returned Run ID (from the Task metadata if
-supported by the host). Read a first snapshot with `run_show` using that ID as `run`.
-While the Run is preparing or machine work can still run, use a bounded wait, for example
-`run_show` with `{"run": "RUN_ID", "seconds": 30}`. This returns at a change, settlement,
-or the timeout; inspect the result before deciding whether to wait again. For paged
-inspection results, concatenate `entries[].text`, passing `next_cursor` back as
-`cursor` until it is `null`. For `YELLOW`, identify the waiting requests and hand
-those sign-offs to people in Review, never through MCP.
+supported by the host). Read `run_show` with `{"run": "RUN_ID", "summary": true}`
+for the state, counts, failing or blocked requests, and sign-offs. While machine work
+can still run, use `run_show` with `{"run": "RUN_ID", "wait_for_action": true}`
+to get the summary when a failure appears, no runnable machine work remains, or the
+Run settles. A host with Tasks reports completion of the wait Task; without Tasks,
+a reply with `action: null` means the bounded wait expired with nothing to act on.
+For paged results, concatenate `entries[].text`, passing `next_cursor` as `cursor`
+until it is `null`. Continue a paged action wait with `summary: true`, not a new wait.
+Hand off outstanding sign-offs to people in Review, never through MCP. If asked to use
+a named profile branch, pass its declared match variable in `profile_variables` on `verify`
+(for example, `{"REVIEW_TIER": "cheap"}`).
 
 On either surface, if the Run ends ERROR without a failed request (for example failed
-preparation or cancellation), read the Run's `error`, remedy the cause, and repeat the
+preparation or cancellation), read `error` in the full Run audit (`run_show` without `summary`, or CLI `run show --json`), remedy the cause, and repeat the
 same selection. A saved GREEN request on a cancelled Run does not mean the selection
 finished. If you cannot remedy the cause, stop and report the blocker.
 
@@ -110,8 +114,8 @@ RUN_ID` in the CLI), move on to the next RED eval or the sweep without waiting f
 **Sweep.** Once the RED evals you focused on are passing (or waiting on a replacement sign-off),
 run everything once:
 
-- MCP: `verify` with `scope: {"kind": "all"}`. Inspect the result of each bounded
-  `run_show` read, even when the Run is `WAITING_HUMAN`.
+- MCP: `verify` with `scope: {"kind": "all"}`. Use `run_show` with
+  `wait_for_action: true`, even when the Run is `WAITING_HUMAN`.
 - CLI: `artifactize verify --all`. Observe the printed Run ID as above, using
   `artifactize run show RUN_ID --json` to inspect requests and obligations. Stop the
   watch when returning to focus or handing off.
@@ -124,8 +128,9 @@ On either surface, decide in this order:
    is in the newer Run.
 2. **Otherwise wait for runnable machine work.** Keep observing during Run preparation
    and while a machine request is `RUNNING`, `QUEUED`, or in `WAIT_DEPENDENCY` and can
-   still run. Use `run_show` with `seconds` in MCP rather than short polling.
-3. **Check what remains.** Read the Run's `requests`, `evidence`, and, at settlement,
+   still run. Use `run_show` with `wait_for_action: true` in MCP rather than polling for every change.
+3. **Check what remains.** Start with `waiting_signoffs` and `unmet_obligations` in the MCP
+   summary. For details, read the full Run audit: `requests`, `evidence`, and, at settlement,
    `validation.obligations`. While the Run is open, use `config_graph` or `status`
    (CLI: `artifactize config graph` or `artifactize status`) to check for bare Artifacts
    with no evals, `parts`, or `basis = true`. Resolve any non-sign-off unmet obligation

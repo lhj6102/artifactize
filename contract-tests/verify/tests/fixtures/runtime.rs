@@ -24,9 +24,13 @@ fn main() -> ExitCode {
     }
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {
-        "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" | "gate-first" => {
+        "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" | "gate-first"
+        | "gate-first-red" => {
             if action.starts_with("gate") {
-                let marker = action.strip_prefix("gate").unwrap();
+                let marker = action
+                    .strip_prefix("gate")
+                    .unwrap()
+                    .trim_end_matches("-red");
                 let ready = format!("ready{marker}");
                 fs::write(&ready, "ready").expect("publish fixture readiness");
                 const MARKER_POLL: Duration = Duration::from_millis(10);
@@ -35,7 +39,7 @@ fn main() -> ExitCode {
                 const GATE_WATCHDOG: Duration = Duration::from_secs(120);
                 let deadline = Instant::now() + GATE_WATCHDOG;
                 while !(Path::new("release").is_file()
-                    || action == "gate-first" && Path::new("release-first").is_file())
+                    || marker == "-first" && Path::new("release-first").is_file())
                 {
                     if !Path::new(&ready).is_file() || Instant::now() >= deadline {
                         return ExitCode::FAILURE;
@@ -48,7 +52,11 @@ fn main() -> ExitCode {
             } else {
                 println!("contract runtime ran");
             }
-            ExitCode::SUCCESS
+            if action.ends_with("-red") {
+                ExitCode::from(7)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         "mark" => {
             let marker = env::args_os().nth(2).expect("absolute tool marker");
@@ -72,6 +80,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "red" => ExitCode::from(7),
+        "profile-env" => {
+            assert_eq!(env::var("REVIEW_TIER").as_deref(), Ok("heavy"));
+            ExitCode::SUCCESS
+        }
         _ => panic!("unknown fixture action: {action}"),
     }
 }

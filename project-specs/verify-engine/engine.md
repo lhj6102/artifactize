@@ -14,6 +14,7 @@ Packages: `verify-harness` is `artifactize-harness`; `artifactize-engine` is `ar
 ## Guarantees
 
 - **VE-BACKENDS-CLOSED**: the list of eval backends is closed: the agents of the provider's agent catalog that have a reviewer harness, the API providers and the custom providers. A backend outside it, such as an agent that is Chat only, is rejected in a declaration, in a profile and when a Run admits an eval, so no eval ever runs over ACP.
+- **VE-RUN-PROFILES**: a Run resolves profile matches once at admission. A caller can override only the names declared by the project's profiles, and a string override must name one of their branches for that variable. Overrides change only profile matching, not process or tool environments. The Run records the effective match values (including `null` for default), and its worker uses that snapshot. Reuse continues to distinguish the profiles that requested and produced a result, not the way a branch was selected.
 - **VE-TOOLS-FROM-ENGINE**: the engine builds each eval's tools from the declarations and hands them to the harness.
 - **VE-STATE-SHARED**: processes that run the Verify binaries or link the Verify library use one Verify state directory at the same time, safely, with no daemon running.
 - **VE-OWN-RECORDS**: review session records are Verify's own format and carry no Chat or ACP event.
