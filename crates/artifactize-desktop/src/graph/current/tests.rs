@@ -153,8 +153,13 @@ fn refresh_and_full_status_keep_the_opening_ticket() {
 async fn resetting_stops_the_old_graph_and_joins_its_owned_work() {
     let currents = Currents::default();
     let place = Place::Folder("repo".into());
-    let active = request(&currents, &place, Read::Shape);
+    open(&currents, &place);
+    let active = request(&currents, &place, Read::Status(Selection::All));
     let stopped = currents.stop();
+    assert!(matches!(
+        view(&currents, BranchKey::new(&place)),
+        Err(Failure::Missing(_))
+    ));
     assert!(active.token.is_cancelled());
     assert!(!currents.end(&place, active.scan, None));
     drop(active);

@@ -92,11 +92,11 @@ afterEach(() => {
 });
 
 /** Lay out the canvas and report every size change. */
-function layOut(canvas: HTMLElement, width: number, height: number, at: DOMRect) {
+function layOut(canvas: HTMLElement, width: number, height: number, at: DOMRect, notify = true) {
   Object.defineProperty(canvas, "clientWidth", { configurable: true, value: width });
   Object.defineProperty(canvas, "clientHeight", { configurable: true, value: height });
   canvas.getBoundingClientRect = () => at;
-  for (const observer of observers.filter((each) => each.live)) observer.callback([], {} as ResizeObserver);
+  if (notify) for (const observer of observers.filter((each) => each.live)) observer.callback([], {} as ResizeObserver);
 }
 
 /** Where the Artifact `name` shows in the window under the camera's viewport. */
@@ -115,7 +115,7 @@ const within = (name: string, right: number) => {
 const served = (shape: Shape): Graph => ({ source: { kind: "run", run: "run-a" }, shape: 1, update: { kind: "shape", ...shape } });
 
 /** The Run's graph drawn and laid out; `find` answers the find field, given the text. */
-async function drawn(find: (text: string) => Finding = () => ({ found: [], more: 0 })) {
+async function drawn(find: (text: string) => Finding = () => ({ found: [], more: 0 }), notify = true) {
   const graph = served({
     nodes: Object.keys(PLACED).map((name) => ({ id: `a:${name}`, name, light: "green" as const, tally: null, note: null, parts: [] })),
     edges: [{ source: "a:release", target: "a:ship", light: "green" }],
@@ -129,7 +129,7 @@ async function drawn(find: (text: string) => Finding = () => ({ found: [], more:
   const shown = renderHosted(SourceGraph, { source: { kind: "run", run: "run-a" }, revision: 1, onopen, onclose: vi.fn() });
   await screen.findByLabelText("publish: GREEN");
   const canvas = document.querySelector<HTMLElement>(".canvas")!;
-  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
+  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS, notify);
   await tick();
   return { ...shown, canvas, onopen };
 }
@@ -294,6 +294,25 @@ it("keeps a found Artifact in the middle left of the Detail as the Detail settle
   layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
   expect(camera.setViewport).not.toHaveBeenCalled();
   expect(viewport).toEqual(moved);
+});
+
+it("does not let the first size notification displace a found Artifact", async () => {
+  const { app, canvas, rerender, onopen } = await drawn(() => PUBLISH, false);
+  const dock = document.createElement("div");
+  dock.getBoundingClientRect = () => DETAIL;
+  fixtureElements.push(dock);
+  document.body.append(dock);
+  app.monitor.panes.detail = dock;
+  onopen.mockImplementation((id: string) => void rerender({ opened: id }));
+  await typeFind(app, "pub");
+  const [own] = await screen.findAllByRole("option");
+  await fireEvent.click(own);
+  expect(onopen).toHaveBeenCalledExactlyOnceWith("a:publish", null);
+  // The graph had a box when Find opened the Detail, but its size observer has not reported yet.
+  layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
+  const at = onScreen("publish");
+  expect((at.left + at.right) / 2).toBeCloseTo((CANVAS.left + DETAIL.left) / 2);
+  expect((at.top + at.bottom) / 2).toBeCloseTo(CANVAS.top + 32 + (CANVAS.height - 32) / 2);
 });
 
 it("opens a found Artifact on its own tab with a click, keeping a zoom that reads", async () => {

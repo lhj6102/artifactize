@@ -112,8 +112,6 @@
   const FIT: Fit = { minZoom: MIN_ZOOM, maxZoom: 1, padding: 0.1 };
   /** The smallest grid cell, in screen pixels, still drawn: further out the grid is left out. */
   const GRID_SHOWN = 8;
-  /** Fit View, the first fit included, fits the whole canvas. */
-  const fitViewOptions = { minZoom: FIT.minZoom, maxZoom: FIT.maxZoom, padding: FIT.padding };
   /** The status line's room at the canvas's top, kept free of the graph (D-MAIN-2). */
   const STATUS_ROOM = 32;
   /** The protected view: the canvas less the status line's room and the floating chat's band. */
@@ -263,7 +261,9 @@
   function first() {
     if (v.fitted || !v.initialized || !v.area) return;
     v.fitted = true;
-    fitAll();
+    // The first size notification can follow a Find or a Detail link. Do not fit over it.
+    if (aim && opened === aim.node) aimAt(aim.node, aim.point);
+    else fitAll();
   }
 
   /** Fit View: every Artifact, kept as an element or not, in the canvas as it is now, left of a
@@ -413,15 +413,15 @@
   /** The found Artifact kept in the middle of the graph left of the Detail: its point on the
    * graph and the camera that put it there. A Detail that opens narrower and then takes its
    * width moves the middle; the point follows it while the camera stays where it was put and
-   * that Artifact's Detail stays open. */
-  let aim: { node: string; point: Point; viewport: Viewport } | null = null;
+   * that Artifact's Detail stays open. A null viewport waits for the first sized canvas. */
+  let aim: { node: string; point: Point; viewport: Viewport | null } | null = null;
 
   /** Bring `point` of the Artifact `node` to the middle of the graph left of the Detail as it
    * is docked now, and keep it there as the Detail changes width. */
   function aimAt(node: string, point: Point) {
     const canvas = v.canvas;
-    if (!canvas) {
-      aim = null;
+    if (!canvas || !v.initialized || !v.area) {
+      aim = { node, point, viewport: null };
       return;
     }
     const cover = m.panes.detail?.getBoundingClientRect() ?? null;
@@ -433,7 +433,7 @@
   /** The Detail changed width: the found Artifact follows the middle, unless the camera moved
    * since or another Detail is open, which ends the aim. */
   function keepAim() {
-    if (!aim) return;
+    if (!aim?.viewport) return;
     const now = flow.getViewport();
     const kept = Math.abs(now.x - aim.viewport.x) < 0.5 && Math.abs(now.y - aim.viewport.y) < 0.5 && Math.abs(now.zoom - aim.viewport.zoom) < 1e-6;
     if (kept && opened === aim.node) aimAt(aim.node, aim.point);
@@ -600,8 +600,6 @@
       bind:nodes
       bind:edges
       {nodeTypes}
-      fitView={!large}
-      {fitViewOptions}
       minZoom={MIN_ZOOM}
       maxZoom={MAX_ZOOM}
       nodesDraggable={false}
