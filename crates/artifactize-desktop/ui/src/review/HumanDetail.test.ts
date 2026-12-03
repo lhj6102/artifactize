@@ -215,6 +215,41 @@ describe("HumanDetail", () => {
     await screen.findByRole("group", { name: "Result" });
   });
 
+  it("in Review opens an Artifact its instruction names in that Artifact's viewer once the tools can run, and links nothing without a viewer tool", async () => {
+    let stage: "claim" | "review" = "claim";
+    const shown = () => humanView(stage, {
+      instruction: [
+        { kind: "text", text: "Read " }, { kind: "artifact", name: "release", path: "release/" },
+        { kind: "text", text: " against " }, { kind: "artifact", name: "docs", path: "docs/" }, { kind: "text", text: "." },
+      ],
+      tools: [
+        { name: "notes_release", artifact: "release", operation: "notes", kind: "output", description: "Print the notes.", action: "$ cat notes.md", error: null },
+        { name: "files_view_release", artifact: "release", operation: "files.view", kind: "viewer", description: "View the files.", action: "opens the File Explorer", error: null },
+        { name: "notes_docs", artifact: "docs", operation: "notes", kind: "output", description: "Print the docs' notes.", action: "$ cat notes.md", error: null },
+      ],
+    });
+    const calls = backend("claim", undefined, draftLibrary(), (cmd) => {
+      if (cmd === "human_open") return shown();
+      if (cmd === "human_claim") {
+        stage = "review";
+        return { notice: { text: "Claimed.", error: false }, view: shown() };
+      }
+      if (cmd === "human_run") return { text: "■ launched", error: false };
+      return undefined;
+    });
+    renderHosted(HumanDetail, { review: new Review("run-a-2", new Jobs()), onback: () => {} });
+    await screen.findByRole("button", { name: "Claim to review (c)" });
+    // Before a claim no tool runs, so the reference cannot open yet.
+    expect(screen.getByRole("region", { name: "Instruction" }).querySelector(".text")?.textContent).toBe("Read release against docs.");
+    expect(screen.queryByRole("link", { name: "release" })).toBeNull();
+    expect(screen.getByTitle("release/").textContent).toBe("release");
+    await fireEvent.click(screen.getByRole("button", { name: "Claim to review (c)" }));
+    const link = await screen.findByRole("link", { name: "release" });
+    expect(screen.queryByRole("link", { name: "docs" })).toBeNull();
+    await fireEvent.click(link);
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "human_run").map((call) => call.args.tool)).toEqual(["files_view_release"]));
+  });
+
   it("Esc leaves the issues field first, then cancels running work, then leaves the review", async () => {
     let stop!: () => void;
     backend("review", undefined, draftLibrary(), (cmd) => {

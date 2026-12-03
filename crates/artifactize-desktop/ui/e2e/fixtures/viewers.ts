@@ -27,13 +27,16 @@ export async function createNotes(own: Owned): Promise<Fixture> {
  * repository as a project's own plugin. */
 export async function createViewed(own: Owned): Promise<Fixture> {
   const fixture = newFixture(own);
-  declareArtifact(fixture.repo, ["guide"], "guide", { tools: "markdown", body: signoff("the guide") });
+  // The guide's sign-off names the guide itself: in Review that reference opens its viewer.
+  declareArtifact(fixture.repo, ["guide"], "guide", { tools: "markdown", body: humanEval("signoff", "A person reads the guide", "Read @{artf self}; submit RED with an issue for each problem.") });
   writeText(nativePath(fixture.repo, "guide", "install.md"), "# Install\n\nRun the `installer`.\n\n- one\n- two\n");
   writeText(nativePath(fixture.repo, "guide", "usage.md"), "# Usage\n\nOpen the app.\n");
   // The system: its two Artifacts' definitions in a folder of .artifactize/, which the system covers.
   const definitions = makeDirectory(nativePath(fixture.repo, ".artifactize", "system"));
-  writeText(nativePath(definitions, "front.artf"), `artf front = {\n  path = "front/"\n${indent(check("lint", "front"))}\n}\n`);
-  writeText(nativePath(definitions, "back.artf"), `artf back = {\n  path = "back/"\n${indent(check("serves", "back", "pass", "Check that {front} is served."))}\n}\n`);
+  writeText(nativePath(definitions, "front.artf"), `artf front : files = {\n  path = "front/"\n${indent(check("lint", "front"))}\n}\n`);
+  // back's sign-off names front: in the Artifactize Viewer that reference opens front's panel.
+  // A Human eval needs Human tools on every Artifact it reads: both compose the File Explorer.
+  writeText(nativePath(definitions, "back.artf"), `artf back : files = {\n  path = "back/"\n${indent(check("serves", "back", "pass", "Check that {front} is served."))}\n${indent(humanEval("reads", "A person reads back", "Read @{artf self} as it serves @{artf front}."))}\n}\n`);
   for (const folder of ["front", "back"]) writeText(nativePath(makeDirectory(nativePath(fixture.repo, folder)), ".gitkeep"), "");
   writeText(nativePath(fixture.repo, ".artifactize", "system.artf"), `artf system : artifactize = {\n  path = ".artifactize/system/"\n${indent(signoff("the system"))}\n}\n`);
   declareArtifact(fixture.repo, ["checkout"], "page", { tools: "html", body: signoff("the page") });

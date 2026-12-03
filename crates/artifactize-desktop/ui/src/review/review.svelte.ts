@@ -350,6 +350,15 @@ export class Review {
   }
 
 
+  /** The first viewer tool of Artifact `artifact` among the request's tools, by its index,
+   * while a tool can run now: the way an Artifact reference in its instruction opens that
+   * Artifact (D-REV-13); `null` when none can. */
+  viewerOf(artifact: string): number | null {
+    if (!this.owned || this.busy || this.settled) return null;
+    const index = this.view?.tools.findIndex((tool) => tool.kind === "viewer" && tool.artifact === artifact) ?? -1;
+    return index < 0 ? null : index;
+  }
+
   /** Run a tool at once; the backend checks the claim when it starts. What the tool prints
    * reaches the Tool log as it runs ([`logged`](#logged)); a launch tool returns at once. */
   async run(index = this.tool): Promise<void> {

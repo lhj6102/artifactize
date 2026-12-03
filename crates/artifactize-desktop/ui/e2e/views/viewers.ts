@@ -78,6 +78,17 @@ export class Windows {
     return until(this.browser, async () => (await this.viewers()).find((label) => !before.includes(label)) ?? "", (label) => label !== "", `${name} opened an Artifact Viewer`);
   }
 
+  /** Click the link to the Artifact `name` in the shown review's instruction: the Artifact
+   * Viewer it opened, by its window's label. */
+  async openReference(name: string): Promise<string> {
+    await this.main();
+    const before = await this.viewers();
+    const link = this.browser.$(REVIEW).$(`[aria-label="Instruction"] [role="link"][data-reference="${name}"]`);
+    await link.waitForExist({ timeout: 15000, timeoutMsg: `timed out: the review's instruction links ${name}` });
+    await link.click();
+    return until(this.browser, async () => (await this.viewers()).find((label) => !before.includes(label)) ?? "", (label) => label !== "", `the reference to ${name} opened an Artifact Viewer`);
+  }
+
   /** The shown review's Points as read once `ok` holds. */
   async pointsUntil(ok: (points: string[]) => boolean, what: string): Promise<string[]> {
     await this.main();
@@ -194,6 +205,20 @@ export class Windows {
       };
     }, name);
     return until(this.browser, read, (shown) => shown.head !== "", `${name}'s panel opened`);
+  }
+
+  /** Click the link to the Artifact `name` in the criteria of the shown panel's eval `evalId`:
+   * `name`'s panel opens, as read by `openNode`. */
+  async followReference(evalId: string, name: string): Promise<{ head: string; evals: string[] }> {
+    await this.browser.$(`section.eval[aria-label="${evalId}"] [role="link"][data-reference="${name}"]`).click();
+    const read = () => this.browser.execute((artifact) => {
+      const panel = document.querySelector(`section[aria-label="Artifact ${artifact}"]`);
+      return {
+        head: panel?.querySelector<HTMLElement>("header")?.innerText.replace(/\s+/g, " ").trim() ?? "",
+        evals: [...(panel?.querySelectorAll<HTMLElement>("section.eval") ?? [])].map((each) => each.innerText.replace(/\s+/g, " ").trim()),
+      };
+    }, name);
+    return until(this.browser, read, (shown) => shown.head !== "", `${name}'s panel opened from its reference`);
   }
 
   /** A plugin's page: its frame's sandbox and where it loads from. */

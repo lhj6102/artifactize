@@ -388,11 +388,27 @@
     onopen(found.node, found.tab);
     m.finding = false;
     await tick();
-    const first = keys.get(found.node)?.[0];
-    const at = first === undefined ? undefined : rects.get(first);
-    if (at) aimAt(found.node, { x: at.x + at.width / 2, y: at.y + at.height / 2 });
+    bring(found.node);
     m.panes.detail?.focus();
   }
+
+  /** Bring the Artifact `node` (its first copy) to the middle of the graph left of the Detail,
+   * once its Detail is there. */
+  function bring(node: string) {
+    const first = keys.get(node)?.[0];
+    const at = first === undefined ? undefined : rects.get(first);
+    if (at) aimAt(node, { x: at.x + at.width / 2, y: at.y + at.height / 2 });
+  }
+
+  /** Lend `bring` to the workspace while this graph is mounted: an Artifact reference in the
+   * Detail brings its Artifact here as Find does (D-INS-13). */
+  const lend: Attachment = () => {
+    const workspace = m;
+    workspace.bring = bring;
+    return () => {
+      if (workspace.bring === bring) workspace.bring = null;
+    };
+  };
 
   /** The found Artifact kept in the middle of the graph left of the Detail: its point on the
    * graph and the camera that put it there. A Detail that opens narrower and then takes its
@@ -572,6 +588,7 @@
     {@attach measure}
     {@attach docked}
     {@attach grid}
+    {@attach lend}
     onkeydown={keydown}
     onfocusin={focusIn}
     onfocusout={() => (v.focused = null)}

@@ -63,6 +63,10 @@ pub struct Eval {
     pub title: String,
     pub criteria: Criteria,
     pub instruction: Option<String>,
+    /// The instruction with the Artifacts it names, as people read it. Left out of the
+    /// structure and its fingerprint: the instruction's text and the relations already are.
+    #[serde(skip)]
+    pub shown_instruction: crate::scope::Instruction,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<ArtifactName>,
     /// Artifactize Viewer names external inputs without importing their definitions.
@@ -181,6 +185,7 @@ fn extract_where(
                     title: declaration.title.clone(),
                     criteria,
                     instruction: declaration.instruction().map(str::to_owned),
+                    shown_instruction: crate::scope::Instruction::declared(config, eval),
                     inputs: declaration.inputs().to_vec(),
                     reads: Vec::new(),
                 },

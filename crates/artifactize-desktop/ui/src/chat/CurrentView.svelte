@@ -102,6 +102,7 @@
       onfocus={() => (workspace.focus = "detail")}
       ontab={tab}
       onopen={open}
+      reference={(name) => workspace.reference(name, (shown) => keyOf(shown) === keyOf(source), open)}
       onback={() => void close()}
       ongone={() => (workspace.opened = null)}
     />

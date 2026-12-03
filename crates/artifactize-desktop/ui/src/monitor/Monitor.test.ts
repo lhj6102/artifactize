@@ -284,6 +284,9 @@ it("expands a clicked branch to its timeline and moves through the timelines wit
   await waitFor(() => expect(header()).toBe("run-2"));
   expect(navigations().at(-1)).toMatchObject({ run: { kind: "open", id: "run-2" } });
   const timeline = screen.getByRole("group", { name: "Runs of app feat/x" });
+  // One selected row: the shown Run's entry, not the branch's head as well (D-PANE-3).
+  expect(timeline.querySelector(".entry.filled")).not.toBeNull();
+  expect(entries.querySelector(".head.selected")).toBeNull();
   // Each entry: its status and age, then its comment, or else its ID.
   expect(within(timeline).getAllByRole("button").map((entry) => entry.textContent?.replace(/\s+/g, " ").trim())).toEqual([
     "Running 5m Fixing the login form",

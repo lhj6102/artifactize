@@ -170,6 +170,26 @@ export class Detail {
     await holds(this.browser, () => this.browser.execute(drawsEdge, `${DETAIL} [aria-label="Neighbours"]`, from, to), `the Neighbours draw the edge from ${from} to ${to}`);
   }
 
+  /** The Artifacts the shown instruction names, in order: each by its name, whether it is a
+   * link, and the path its title gives. */
+  references(): Promise<{ name: string; link: boolean; path: string }[]> {
+    return this.browser.execute((detail) => [...document.querySelectorAll<HTMLElement>(`${detail} [data-reference]`)].map((reference) => ({
+      name: reference.dataset.reference ?? "", link: reference.getAttribute("role") === "link", path: reference.title,
+    })), DETAIL);
+  }
+
+  /** The Artifacts the shown instruction names once `ok` holds for them. */
+  referencesUntil(ok: (references: Awaited<ReturnType<Detail["references"]>>) => boolean, what: string): Promise<Awaited<ReturnType<Detail["references"]>>> {
+    return until(this.browser, () => this.references(), ok, what);
+  }
+
+  /** Click the link to the Artifact `name` in the shown instruction: its Detail opens, titled
+   * `title`. */
+  async openReference(name: string, title: string): Promise<void> {
+    await this.browser.$(`${DETAIL} [role="link"][data-reference="${name}"]`).click();
+    await this.until((shown) => shown.title === title, `${name}'s Detail opened from its reference`);
+  }
+
   /** Click the neighbour `id` in the Neighbours drawing: its Detail opens, titled `title`. */
   async openNeighbour(id: string, title: string): Promise<void> {
     await this.browser.$(`${DETAIL} [aria-label="Neighbours"] .svelte-flow__node[data-id="${id}"]`).click();

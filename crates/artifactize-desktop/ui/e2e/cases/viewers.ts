@@ -91,8 +91,8 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "viewer-builtins-plugin",
-    title: "the Markdown viewer renders a guide of two files and switches between them; the Artifactize Viewer draws the declared Artifacts and opens one's evals; the html plugin's page loads sandboxed from the viewer's own scheme",
-    journeys: ["J-VIEWER-MARKDOWN", "J-VIEWER-ARTIFACTIZE", "J-VIEWER-PLUGIN"],
+    title: "the guide named in its review's instruction opens in the Markdown viewer, which renders its two files and switches between them; the Artifactize Viewer draws the declared Artifacts, opens one's evals and, from an Artifact their criteria name, that Artifact's; the html plugin's page loads sandboxed from the viewer's own scheme",
+    journeys: ["J-HUMAN-REF", "J-VIEWER-MARKDOWN", "J-VIEWER-ARTIFACTIZE", "J-VIEWER-PLUGIN"],
     alone: true,
     prepare: async (own) => {
       const fixture = await createViewed(own);
@@ -101,7 +101,8 @@ export const scenarios: Scenario[] = [
     run: async () => {
       const w = windows();
       await w.claimReview("guide/signoff");
-      await w.viewer(await w.runTool("markdown.view"));
+      // The guide its instruction names opens in the guide's viewer, as its markdown.view would.
+      assert.equal(await w.viewer(await w.openReference("guide")), "guide — Markdown");
       assert.deepEqual(await w.entriesUntil("Markdown files", (entries) => entries.length === 2, "the guide's files listed"), ["install.md", "usage.md"]);
       const install = await w.documentUntil((doc) => doc.headings.includes("Install"), "install.md rendered");
       assert.deepEqual(install.items, ["one", "two"], "a list renders as a list");
@@ -112,13 +113,18 @@ export const scenarios: Scenario[] = [
       await w.claimReview("system/signoff");
       await w.viewer(await w.runTool("artifactize.view"));
       const nodes = await w.nodesUntil((drawn) => drawn.length === 2, "the declared Artifacts drawn");
-      assert.deepEqual(nodes.toSorted(), ["back", "front"], "no verdicts, only names, and no tag where no toolset is composed");
+      assert.deepEqual(nodes.toSorted(), ["back files", "front files"], "no verdicts: names and the toolsets they compose");
       await w.edge("front", "back");
       const back = await w.openNode("back");
-      assert.equal(back.head, "back");
-      assert.equal(back.evals.length, 1);
+      assert.equal(back.head, "back files", "its name and the toolset it composes");
+      assert.equal(back.evals.length, 2);
+      assert.match(back.evals[0], /^back\/reads human Title A person reads back Criteria Read back as it serves front\. Reads front$/i, "a Human eval's criteria are its instruction, the Artifacts it names among its words");
       // A runtime eval asks nothing: its criteria are the command it runs, the stand-in's Node.
-      assert.match(back.evals[0], /^back\/serves runtime Title Check back Criteria .+node(\.exe)? Reads front$/i);
+      assert.match(back.evals[1], /^back\/serves runtime Title Check back Criteria .+node(\.exe)? Reads front$/i);
+      // front, named in back's criteria, opens its own panel from there.
+      const front = await w.followReference("back/reads", "front");
+      assert.equal(front.head, "front files");
+      assert.match(front.evals[0] ?? "", /^front\/lint runtime/i);
 
       await w.mode("Review");
       await w.claimReview("page/signoff");

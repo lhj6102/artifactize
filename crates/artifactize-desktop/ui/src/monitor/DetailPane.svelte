@@ -45,6 +45,7 @@
     onfocus,
     ontab,
     onopen,
+    reference = () => null,
     onback,
     ongone,
   }: {
@@ -71,6 +72,9 @@
     ontab: (tab: string | null) => void;
     /** Open another Artifact's Detail: a neighbour in the Artifact tab. */
     onopen: (node: string) => void;
+    /** What opening the Artifact `name` an instruction names does: its Detail and its node
+     * brought into view; `null` for an Artifact the graph does not draw (D-INS-13). */
+    reference?: (name: string) => (() => void) | null;
     onback: () => void;
     /** The Run no longer has the node: the Detail has nothing left to show. */
     ongone: () => void;
@@ -173,6 +177,15 @@
     element?.focus();
   }
 
+  /** An Artifact reference opens its Artifact's tab, the keyboard staying in the Detail. */
+  function opener(name: string): (() => void) | null {
+    const open = reference(name);
+    return open && (() => {
+      open();
+      void tick().then(() => element?.focus());
+    });
+  }
+
   const toggleLast = () => sections.toggle(last);
   useCommands(() => [{ id: "graph.detail-debug", group: "Graph", label: `Toggle ${last}`, keys: "t", run: toggleLast }],
     () => active && detail !== null && !human && !log);
@@ -266,10 +279,10 @@
         {#key detail.request}
           {@const reviewing = review(detail.request)}
           {@const request = detail.request}
-          {#if reviewing}<HumanDetail review={reviewing} {active} {onback} onopenreview={() => app.showReview(request, app.mode === "verify")} />{/if}
+          {#if reviewing}<HumanDetail review={reviewing} {active} {onback} {opener} onopenreview={() => app.showReview(request, app.mode === "verify")} />{/if}
         {/key}
       {:else}
-        <RecordDetail {detail} {run} path={source.kind !== "current"} debugFacts={tab === null ? drawnIn : []} bind:log={() => log, (value) => (d.log = value ? target : null)} />
+        <RecordDetail {detail} {run} path={source.kind !== "current"} debugFacts={tab === null ? drawnIn : []} {opener} bind:log={() => log, (value) => (d.log = value ? target : null)} />
       {/if}
     </div>
   </div>

@@ -339,7 +339,7 @@ pub struct HumanView {
     pub meta: String,
     /// For a follower: which request and repository its actions go to.
     pub shared: Option<String>,
-    pub instruction: String,
+    pub instruction: Vec<crate::detail::InstructionPart>,
     /// Identifiers, the repository, the claim and the raw owner schemas.
     pub technical: Vec<Field>,
     pub mark: Mark,
@@ -434,7 +434,7 @@ fn view(
         artifact: request.target.to_string(),
         meta: review::meta(view, reviewer, now),
         shared: review::shared(view),
-        instruction: request.payload.instruction().to_owned(),
+        instruction: crate::detail::instruction(&review::instruction(request)),
         technical: review::technical(view, reviewer)
             .into_iter()
             .map(|(key, value)| Field {

@@ -221,7 +221,10 @@ describe("Artifactize Viewer", () => {
     nodes: [
       { name: "front", tools: "", evals: [] },
       { name: "front-design", tools: "files & html", evals: [
-        { id: "front-design/matches-layout", title: "The page matches the layout", kind: "agent", criteria: "Compare the page with the layout.", reads: ["front"] },
+        { id: "front-design/matches-layout", title: "The page matches the layout", kind: "agent", criteria: [
+          { kind: "text", text: "Compare the page of " }, { kind: "artifact", name: "front", path: "front/" },
+          { kind: "text", text: " with " }, { kind: "artifact", name: "layout", path: "design/layout.md" }, { kind: "text", text: "." },
+        ], reads: ["front", "layout"] },
       ] },
     ],
     edges: [{ source: "front", target: "front-design" }],
@@ -243,11 +246,35 @@ describe("Artifactize Viewer", () => {
     await fireEvent.click(node);
     const panel = await screen.findByRole("region", { name: "Artifact front-design" });
     const evaluation = within(panel).getByRole("region", { name: "front-design/matches-layout" });
-    expect(evaluation.textContent).toContain("Compare the page with the layout.");
+    expect(evaluation.textContent).toContain("Compare the page of front with layout.");
     expect(evaluation.textContent).toContain("agent");
+    // An Artifact the graph draws is a link titled with its path; one it does not draw is not.
+    const front = within(evaluation).getByRole("link", { name: "front" });
+    expect(front.getAttribute("title")).toBe("front/");
+    expect(within(evaluation).queryByRole("link", { name: "layout" })).toBeNull();
+    expect(within(evaluation).getByTitle("design/layout.md").textContent).toBe("layout");
     await fireEvent.click(screen.getByRole("button", { name: "Point" }));
     await fireEvent.click(evaluation);
     await waitFor(() => expect(pointed(calls)).toEqual(["front-design/matches-layout"]));
+    // While pointing, a reference points its Artifact, not the eval around it.
+    await fireEvent.click(screen.getByRole("button", { name: "Point" }));
+    await fireEvent.click(within(evaluation).getByRole("link", { name: "front" }));
+    await waitFor(() => expect(pointed(calls)).toEqual(["front-design/matches-layout", "front"]));
+  });
+
+  it("opens the panel of an Artifact the criteria name, by a click or Enter", async () => {
+    backend({ kind: "builtin", viewer: "artifactize" }, {}, context({ type: "artifactize", title: "Artifactize Viewer" }), graph);
+    const { container } = render(ViewerWindow, { session: 3 });
+    await waitFor(() => expect(container.querySelectorAll(".svelte-flow__node")).toHaveLength(2));
+    await fireEvent.click([...container.querySelectorAll<HTMLElement>(".svelte-flow__node")].find((each) => each.textContent?.includes("front-design"))!);
+    const panel = await screen.findByRole("region", { name: "Artifact front-design" });
+    await fireEvent.click(within(panel).getByRole("link", { name: "front" }));
+    expect(await screen.findByRole("region", { name: "Artifact front" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Artifact front-design" })).toBeNull();
+    await fireEvent.click([...container.querySelectorAll<HTMLElement>(".svelte-flow__node")].find((each) => each.textContent?.includes("front-design"))!);
+    const again = await screen.findByRole("region", { name: "Artifact front-design" });
+    await fireEvent.keyDown(within(again).getByRole("link", { name: "front" }), { key: "Enter" });
+    expect(await screen.findByRole("region", { name: "Artifact front" })).toBeTruthy();
   });
 });
 

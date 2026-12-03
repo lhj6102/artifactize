@@ -314,7 +314,8 @@ fn request_detail(view: &RequestView, now: OffsetDateTime) -> Detail {
 /// request stays in its [`Detail`]'s fields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Card {
-    pub instruction: String,
+    /// Its instruction, each Artifact it names with that Artifact's path.
+    pub instruction: crate::scope::Instruction,
     /// What the result says must change, numbered as shown; none before a result.
     pub issues: Option<Vec<crate::store::Issue>>,
     /// The whole result as saved, pretty-printed JSON.
@@ -334,10 +335,12 @@ pub(crate) fn raw(result: &crate::store::ExecutionResult) -> String {
     serde_json::to_string_pretty(&result.to_json()).expect("a saved result is JSON")
 }
 
-pub fn card(view: &RequestView, now: OffsetDateTime) -> Card {
+/// The Card of `view`, a request of `run`.
+pub fn card(run: &RunView, view: &RequestView, now: OffsetDateTime) -> Card {
     use crate::config::StoredProfile;
     use crate::store::ExecutionResult;
     let request = &view.request;
+    let saved = Saved { run, requests: &[] };
     let reused = reused(view);
     let result = request.result();
     let attempts = if reused {
@@ -347,7 +350,15 @@ pub fn card(view: &RequestView, now: OffsetDateTime) -> Card {
     };
     let tokens = attempts.and_then(|attempts| attempt_tokens(attempts));
     Card {
-        instruction: request.payload.instruction().to_owned(),
+        instruction: crate::scope::Instruction::saved(
+            request.payload.instruction(),
+            request.references.values(),
+            |name| {
+                saved
+                    .artifact(name)
+                    .and_then(crate::store::definitions::Artifact::shown_path)
+            },
+        ),
         issues: result.map(ExecutionResult::issues),
         raw: result.map(raw),
         exit_code: result.and_then(ExecutionResult::exit_code),
@@ -484,17 +495,8 @@ pub fn detail(
             detail.push(
                 "Path",
                 artifact
-                    .and_then(|artifact| artifact.path.value())
-                    .map_or_else(
-                        || "-".into(),
-                        |path| {
-                            if path.local().is_some_and(|path| path.as_os_str().is_empty()) {
-                                ".".into()
-                            } else {
-                                path.to_string()
-                            }
-                        },
-                    ),
+                    .and_then(crate::store::definitions::Artifact::shown_path)
+                    .unwrap_or_else(|| "-".into()),
             );
             // A Live Artifact is observed at the address its PATH names.
             if let Some(address) = artifact

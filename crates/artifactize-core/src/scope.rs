@@ -14,6 +14,9 @@ pub use argument::{Argument, LogicalSuffix, LogicalTarget};
 mod human;
 pub(crate) use human::{builtin_args, resolve_human_argv};
 
+mod instruction;
+pub use instruction::Instruction;
+
 pub use artifactize_tools::scope::{ArtifactId, ScopeError, ScopedPath, scoped_path};
 pub(crate) use artifactize_tools::scope::{logical_path, open_child, open_scoped};
 
@@ -285,6 +288,7 @@ pub fn argv_scope<'a>(
     artifact_scope(config, &roots)
 }
 
+/// A piece of an instruction: its own text, or an Artifact one of its `@{artf …}` slots names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstructionPart {
     Text(String),

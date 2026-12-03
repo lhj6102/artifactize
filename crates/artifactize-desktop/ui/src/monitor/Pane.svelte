@@ -101,8 +101,10 @@
         {@const open = m.expanded.has(key)}
         {@const newest = latest(branch)}
         <li role="treeitem" aria-expanded={open} aria-selected={isSelected(key)} class="branch" class:open data-key={key}>
-          <div class="head" class:selected={isSelected(key)}>
-            <button class="chevron" tabindex="-1" aria-label="{open ? 'Fold' : 'Expand'} {name(branch)}" onclick={() => ontoggle(branch)}
+          <!-- One selected row (D-PANE-3): a branch the keys are on paints the selection while
+               its timeline does not show the entry it opened; then that entry has it. -->
+          <div class="head" class:at={isSelected(key)} class:selected={isSelected(key) && !(open && filled(branch) !== null)}>
+            <button class="chevron" tabindex="-1" aria-label="{open ? 'Fold' : 'Expand'} {name(branch)}" title="{open ? 'Fold' : 'Expand'} {name(branch)}" onclick={() => ontoggle(branch)}
               ><Icon name={open ? "unfold" : "fold"} /></button
             >
             <button class="name" tabindex="-1" onclick={() => onselect(branch)}>
@@ -125,6 +127,7 @@
               class:on={branch.starred}
               tabindex="-1"
               aria-label="Star {name(branch)}"
+              title="Star {name(branch)}"
               aria-pressed={branch.starred}
               onclick={() => void browse.star(branch.key, !branch.starred)}><Icon name={branch.starred ? "star-on" : "star"} /></button
             >
@@ -164,8 +167,8 @@
     outline: none;
   }
   /* Keyboard focus follows the row; it is not part of its selection paint. */
-  .entries:focus-visible:not(:has(.head.selected, :global(li.selected))),
-  .entries:focus-visible .head.selected,
+  .entries:focus-visible:not(:has(.head.at, :global(li.selected))),
+  .entries:focus-visible .head.at,
   .entries:focus-visible :global(li.selected > .entry) {
     outline: 2px solid var(--focus);
     outline-offset: -2px;

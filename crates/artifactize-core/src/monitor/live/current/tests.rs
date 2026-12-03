@@ -69,6 +69,28 @@ async fn declarations_draw_the_graph_before_an_explicit_status_check() {
     );
     assert!(current.scanned_at.is_some());
     assert!(first.same_shape(&current));
+    // The Summary's instruction keeps the Artifact its slot names, with that Artifact's path,
+    // also once the scan has replaced the card.
+    let review = &current
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == "app")
+        .unwrap()
+        .evals[0]
+        .card
+        .instruction;
+    assert_eq!(
+        review.parts,
+        [
+            crate::scope::InstructionPart::Text("Review it with ".into()),
+            crate::scope::InstructionPart::Artifact("notes".parse().unwrap()),
+            crate::scope::InstructionPart::Text(".".into()),
+        ]
+    );
+    assert_eq!(
+        review.paths.get("notes").map(String::as_str),
+        Some("notes/")
+    );
 }
 
 #[tokio::test]

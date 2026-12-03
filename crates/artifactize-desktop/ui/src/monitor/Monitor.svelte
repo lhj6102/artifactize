@@ -295,6 +295,7 @@
       onfocus={() => (m.focus = "detail")}
       ontab={showTab}
       onopen={openNode}
+      reference={(name) => m.reference(name, (shown) => source !== null && keyOf(shown) === keyOf(source), openNode)}
       onback={closeDetail}
       ongone={() => (m.opened = null)}
     />
@@ -339,8 +340,8 @@
           {#snippet tools()}
             {#if shown.kind === "run"}
               <span class="tool-sep"></span>
-              <button class="tool" aria-pressed={runOpen} disabled={!run} onclick={toggleRun}>Run details</button>
-              <button class="tool" disabled={!run} onclick={() => void app.showBranchGraph(run?.chatBranch ?? shown.branch)}><Icon name="open" />Open in Chat</button>
+              <button class="tool" aria-pressed={runOpen} title={run ? undefined : "The Run is not read yet"} disabled={!run} onclick={toggleRun}>Run details</button>
+              <button class="tool" title={run ? undefined : "The Run is not read yet"} disabled={!run} onclick={() => void app.showBranchGraph(run?.chatBranch ?? shown.branch)}><Icon name="open" />Open in Chat</button>
             {/if}
           {/snippet}
           {#if shown.kind === "run"}

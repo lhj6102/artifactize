@@ -65,9 +65,9 @@
       review.cancel();
     }}>
         {#if review.owned}
-          <button class="button small" disabled={review.busy !== null} onclick={() => void review.release()}>Release claim</button>
+          <button class="button small" title={review.busy ? "The review's work is running" : undefined} disabled={review.busy !== null} onclick={() => void review.release()}>Release claim</button>
         {:else if review.claimable}
-          <button class="button small" disabled={review.busy !== null} onclick={() => void review.claim()}>Claim to review</button>
+          <button class="button small" title={review.busy ? "The review's work is running" : undefined} disabled={review.busy !== null} onclick={() => void review.claim()}>Claim to review</button>
         {/if}
         <Reference onclick={() => request && void app.showReview(request, app.mode === "verify")}>Open in Review</Reference>
         <ReviewProgress {review} />
