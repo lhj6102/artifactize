@@ -288,6 +288,25 @@ impl Daemon {
             Request::Sessions { worktree, query } => Reply::Sessions(sessions(
                 chat.list(worktree.as_deref(), query.as_deref()).await?,
             )?),
+            Request::AgentSessions { workspace } => {
+                Reply::AgentSessions(chat.agent_sessions(&workspace).await?)
+            }
+            Request::OpenAgentSession {
+                workspace,
+                agent,
+                id,
+            } => {
+                match chat
+                    .open_agent_session(&workspace, &cast(agent)?, &parse_id(&id)?)
+                    .await
+                {
+                    Ok(saved) => Reply::Session(Box::new(session(saved)?)),
+                    Err(artifactize_acp::Problem::TrustRequired(requirement)) => {
+                        Reply::TrustRequired(Box::new(cast(requirement)?))
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
             Request::Create {
                 workspace,
                 branch,
@@ -367,9 +386,13 @@ impl Daemon {
                     .await?,
             ),
             Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
-            Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
-                catalog::probe_agent(&cast(agent)?, state, None, refresh).await,
-            )?),
+            Request::Probe { agent, refresh } => {
+                let agent = cast(agent)?;
+                let _access = chat.agent_read(&agent).await;
+                Reply::AgentAvailability(cast(
+                    catalog::probe_agent(&agent, state, None, refresh).await,
+                )?)
+            }
             Request::AgentSave {
                 agent,
                 secrets,
@@ -425,18 +448,27 @@ impl Daemon {
                 chat.revoke_trust(&cast(agent)?, &cast::<_, trust::TrustScope>(scope)?)
                     .await?,
             ),
-            Request::SignInStatus { agent, repo } => Reply::SignIn(sign_in_status(
-                sign_in::status(
-                    &cast(agent)?,
-                    state,
-                    repo.as_deref(),
-                    &crate::inventory(chat.state()),
-                )
-                .await,
-            )),
+            Request::UpdateAgent { agent, repo } => Reply::AgentVersion(
+                chat.update_agent(&cast(agent)?, repo.as_deref(), &self.shutdown)
+                    .await?,
+            ),
+            Request::SignInStatus { agent, repo } => {
+                let agent = cast(agent)?;
+                let _access = chat.agent_read(&agent).await;
+                Reply::SignIn(sign_in_status(
+                    sign_in::status(
+                        &agent,
+                        state,
+                        repo.as_deref(),
+                        &crate::inventory(chat.state()),
+                    )
+                    .await,
+                ))
+            }
             Request::SignOut { agent, repo } => {
                 let inventory = crate::inventory(chat.state());
                 let agent = cast(agent)?;
+                let _access = chat.agent_read(&agent).await;
                 sign_in::logout(&agent, state, repo.as_deref(), &inventory).await?;
                 Reply::SignIn(sign_in_status(
                     sign_in::status(&agent, state, repo.as_deref(), &inventory).await,
@@ -499,9 +531,12 @@ impl Daemon {
         self.chat.work.spawn(async move {
             let inventory = crate::inventory(connection.chat.state());
             let result = tokio::select! {
-                result = sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
-                    let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
-                }) => result,
+                result = async {
+                    let _access = connection.chat.agent_read(&agent).await;
+                    sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
+                        let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
+                    }).await
+                } => result,
                 _ = cancel.cancelled() => Err("Sign-in was cancelled.".into()),
             };
             let _ = connection.with_login(&task_id, |login| {

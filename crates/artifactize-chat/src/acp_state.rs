@@ -85,6 +85,9 @@ pub(crate) struct AcpBinding {
     pub(crate) checkout: repository::Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote_session_id: Option<String>,
+    /// A fork replayed before the CLI has written a turn to that ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_fork: Option<String>,
     pub(crate) generation: u64,
     /// Last send confirmed durably saved with `Kind::Answer(Completed(_))`.
     #[serde(default)]

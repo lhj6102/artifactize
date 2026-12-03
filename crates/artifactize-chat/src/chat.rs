@@ -6,8 +6,10 @@
 //! `C-ONE-TURN-OWNERSHIP`, `C-ACP-EDGE-ISOLATION`).
 
 mod details;
+mod saved;
 pub(crate) mod tools;
 mod transcript;
+mod updating;
 
 use std::{
     collections::{BTreeMap, btree_map::Entry as Slot},
@@ -634,6 +636,8 @@ pub struct Chat {
     receipts: Receipts,
     acp_state: acp::State,
     active: Arc<ActiveTurns>,
+    agent_access: Arc<updating::AgentAccess>,
+    importing: Arc<tokio::sync::Mutex<()>>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
     pub(crate) changed: Arc<Notify>,
@@ -716,6 +720,8 @@ impl Chat {
                 .with_credentials(crate::credentials(owner.state()).ok()),
             receipts: Receipts::new(owner),
             active: Arc::default(),
+            agent_access: Arc::default(),
+            importing: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
@@ -823,8 +829,9 @@ impl Chat {
 
         // Prefer ready ACP Chat agents in catalog order.
         if let Ok(entries) = catalog::list_catalog(self.acp_state(), Some(worktree)) {
-            let probes = futures_util::future::join_all(entries.iter().map(|entry| {
-                catalog::probe_agent(&entry.id, self.acp_state(), Some(worktree), false)
+            let probes = futures_util::future::join_all(entries.iter().map(|entry| async {
+                let _access = self.agent_read(&entry.id).await;
+                catalog::probe_agent(&entry.id, self.acp_state(), Some(worktree), false).await
             }))
             .await;
             for (entry, availability) in entries.into_iter().zip(probes) {
@@ -1414,6 +1421,16 @@ impl Chat {
                     .or(previous_target.clone())
                     .ok_or(SendError::NoModel)?;
 
+                // Hold the CLI stable from trust verification through turn settlement. A Stop
+                // can cancel preparation while an updater has the CLI or is waiting for it.
+                let agent_access = match &effective_target {
+                    ChatTarget::Acp { agent, .. } => tokio::select! {
+                        _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
+                        access = self.agent_read(agent) => access,
+                    },
+                    _ => None,
+                };
+
                 // Validate target and enforce Workspace Trust BEFORE recording Kind::Send into JSONL.
                 let conversation = Conversation::load(self.owner(), id)?;
                 let send = conversation.as_ref().map(Conversation::sends).unwrap_or(0) + 1;
@@ -1559,7 +1576,7 @@ impl Chat {
                 let (_target, acp_binding) = receipts
                     .accept_chat(&session, Some(effective_target))
                     .await?;
-                Ok::<_, SendError>((session, recorder, send, history, engine, acp_binding))
+                Ok::<_, SendError>((session, recorder, send, history, engine, acp_binding, agent_access))
             }
             .await;
             if prepared.is_err() {
@@ -1568,7 +1585,7 @@ impl Chat {
             prepared
         }
         .await;
-        let (session, recorder, send, history, engine, acp_binding) = match prepared {
+        let (session, recorder, send, history, engine, acp_binding, agent_access) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return Err(error);
@@ -1583,6 +1600,7 @@ impl Chat {
             owner,
             recorder,
             history,
+            agent_access,
         })
     }
 
@@ -1596,6 +1614,7 @@ impl Chat {
             owner,
             mut recorder,
             history,
+            agent_access: _agent_access,
         } = prepared;
         let plugin_turn = crate::plugins::Turn {
             owner: self.owner().clone(),
@@ -2161,6 +2180,7 @@ struct Prepared {
     owner: store::chat::Owner,
     recorder: Recorder,
     history: Vec<rig_core::message::Message>,
+    agent_access: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 struct Active {

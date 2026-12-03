@@ -126,7 +126,7 @@ pub const PRESETS: &[Preset] = &[
         version_args: &["--version"],
         minimum_version: Some(ANTIGRAVITY_MINIMUM),
         env_denylist: ANTIGRAVITY_ALTERNATE_AUTH,
-        extra_env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "1")],
+        extra_env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
         supports_same_child_load: true,
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",
@@ -555,6 +555,8 @@ pub struct CatalogEntry {
     pub native_sandbox_note: String,
     pub login_action: String,
     pub install_hint: String,
+    #[serde(default)]
+    pub supports_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
 }
@@ -650,6 +652,7 @@ pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEnt
                 native_sandbox_note: preset.native_sandbox_note.to_owned(),
                 login_action: spec.login_action,
                 install_hint: spec.install_hint,
+                supports_update: preset.agent().update.is_some(),
                 registry: None,
             }
         })
@@ -672,6 +675,7 @@ pub fn list_catalog(state: &State, repo: Option<&Path>) -> Result<Vec<CatalogEnt
             native_sandbox_note: "Custom ACP agent running natively in the worktree. ACP client fs/terminal callbacks are disabled (not an OS sandbox).".into(),
             login_action: String::new(),
             install_hint: String::new(),
+            supports_update: false,
             registry: custom.registry,
         });
     }
@@ -1152,7 +1156,10 @@ async fn run_live_probe(
     .await;
     drop(version_dir);
     if let Some(minimum) = &spec.minimum_version {
-        match &detected_version {
+        match detected_version
+            .as_deref()
+            .filter(|version| semver::Version::parse(version).is_ok())
+        {
             None => {
                 return AgentAvailability::Failed {
                     executable: Some(executable.to_path_buf()),
@@ -1163,10 +1170,12 @@ async fn run_live_probe(
                     ),
                 };
             }
-            Some(found) if found < minimum => {
+            Some(found)
+                if semver::Version::parse(found).is_ok_and(|version| version < *minimum) =>
+            {
                 return AgentAvailability::TooOld {
                     executable: executable.to_path_buf(),
-                    version: found.to_string(),
+                    version: found.to_owned(),
                     required_version: minimum.to_string(),
                     reason: format!(
                         "{} {found} is too old; update to {minimum} or newer.",
@@ -1187,7 +1196,7 @@ async fn run_live_probe(
             crate::sign_in::State::SignedOut => {
                 return AgentAvailability::NotSetUp {
                     executable: Some(executable.to_owned()),
-                    version: detected_version.map(|v| v.to_string()),
+                    version: detected_version,
                     reason: format!("Sign in to {}.", spec.name),
                     login_action: spec.login_action.clone(),
                 };
@@ -1195,7 +1204,7 @@ async fn run_live_probe(
             crate::sign_in::State::Failed { error } => {
                 return AgentAvailability::Failed {
                     executable: Some(executable.to_owned()),
-                    version: detected_version.map(|v| v.to_string()),
+                    version: detected_version,
                     error,
                 };
             }
@@ -1208,7 +1217,7 @@ async fn run_live_probe(
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: Some(executable.to_path_buf()),
-                version: detected_version.map(|v| v.to_string()),
+                version: detected_version,
                 error: format!("Cannot create ACP model probe directory: {error}."),
             };
         }
@@ -1229,7 +1238,7 @@ async fn run_live_probe(
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: Some(executable.to_path_buf()),
-                version: detected_version.map(|v| v.to_string()),
+                version: detected_version,
                 error: format!("Cannot start {}: {error}.", spec.name),
             };
         }
@@ -1250,7 +1259,7 @@ async fn run_live_probe(
     let stderr_bytes = stderr_task.await.expect("ACP stderr reader task");
     let stderr_text = platform::output_text(&stderr_bytes);
 
-    let version_str = detected_version.map(|v| v.to_string());
+    let version_str = detected_version;
     match result {
         // Return agent-advertised models and options only after redaction.
         Ok((models, config_options)) => AgentAvailability::Ready {
@@ -1321,7 +1330,7 @@ async fn probe_version(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     inventory: &Inventory,
-) -> Option<semver::Version> {
+) -> Option<String> {
     if spec.version_args.is_empty() {
         return None;
     }
@@ -1344,9 +1353,35 @@ async fn probe_version(
     if !output.status.success() {
         return None;
     }
-    let text = platform::output_text(&output.stdout);
-    text.split_whitespace()
-        .find_map(|word| semver::Version::parse(word.trim_start_matches('v')).ok())
+    catalog_version(
+        &spec.id,
+        &inventory.scrub(&platform::output_text(&output.stdout)),
+    )
+}
+
+/// Keep the version as the CLI spells it. Cursor's dated builds can have leading zeroes
+/// (for example, `2026.02.27-e7d2ef6`), which SemVer rejects.
+pub(crate) fn catalog_version(agent: &AgentId, text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|word| {
+        let word = word.strip_prefix('v').unwrap_or(word);
+        if semver::Version::parse(word).is_ok() {
+            return Some(word.to_owned());
+        }
+        if agent.as_str() != "cursor" {
+            return None;
+        }
+        let (date, build) = word.split_once('-').unwrap_or((word, ""));
+        let mut fields = date.split('.');
+        let valid_date = [4, 2, 2].into_iter().all(|length| {
+            fields.next().is_some_and(|part| {
+                part.len() == length && part.bytes().all(|ch| ch.is_ascii_digit())
+            })
+        }) && fields.next().is_none();
+        let valid_build = build
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-');
+        (valid_date && valid_build).then(|| word.to_owned())
+    })
 }
 
 /// Discover official ACP Registry entries (`latest` is discovery-only; never auto-executed).

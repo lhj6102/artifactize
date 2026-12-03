@@ -27,6 +27,7 @@ mod conversation;
 mod permission;
 mod rpc;
 mod session;
+mod store;
 
 use std::{
     collections::VecDeque,
@@ -44,6 +45,7 @@ use conversation::{Conversation, Event, Message, Stop};
 use permission::PermissionRequest;
 use rpc::{Command, Frame, Rpc};
 use session::{Settings, State};
+pub(super) use store::list;
 
 pub(super) struct Pi {
     rpc: Rpc,
@@ -68,14 +70,14 @@ impl Driver for Pi {
         let mut rpc = Rpc::new(io.stdin, io.stdout);
         let cwd = context.cwd().to_owned();
         let mut state: State = rpc.request(Command::GetState, json!({})).await?;
-        let history = if let Some(id) = resume {
+        if let Some(id) = resume {
             let file = state
                 .session_file
                 .take()
                 .ok_or("Pi did not report its session directory.")?;
             let (wanted, workspace) = (id.to_owned(), cwd.clone());
             let path = tokio::task::spawn_blocking(move || {
-                session::find_session(&file, &wanted, &workspace)
+                store::find_session(&file, &wanted, &workspace)
             })
             .await
             .map_err(|_| "Pi session discovery stopped unexpectedly.")??;
@@ -91,6 +93,8 @@ impl Driver for Pi {
             if state.session_id != id {
                 return Err("Pi resumed a different session.".into());
             }
+        }
+        let history = if resume.is_some() && context.replay() {
             let Messages { messages } = rpc.request(Command::GetMessages, json!({})).await?;
             Conversation::replay(messages, &cwd)
         } else {

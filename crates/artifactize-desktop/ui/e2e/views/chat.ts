@@ -92,6 +92,22 @@ export class Chat {
     await this.browser.$('[role="dialog"].new-chat').waitForDisplayed({ timeoutMsg: "New chat opened" });
   }
 
+  /** Ask an installed agent to list the project's sessions, opening Workspace Trust. */
+  async discoverAgent(agent: string): Promise<void> {
+    const find = this.browser.$('[aria-label="Chats"]').$(`button=Find ${agent} chats`);
+    await find.waitForDisplayed();
+    await find.click();
+  }
+
+  /** Open a listed native conversation by its visible title and agent. */
+  async openAgentSession(title: string, agent: string): Promise<void> {
+    const row = this.browser.$('[aria-label="Chats"]').$(`button*=${title}`);
+    await row.waitForEnabled({ timeoutMsg: `the agent's saved session ${title} was listed` });
+    if (!(await row.getText()).includes(agent)) throw new Error(`The ${title} row does not name ${agent}`);
+    await row.click();
+    await this.viewShown("Conversation");
+  }
+
   /** The branch New chat's dialog shows chosen, if it is open. */
   newChatBranch(): Promise<string | null> {
     return this.browser.execute(newChatBranch);

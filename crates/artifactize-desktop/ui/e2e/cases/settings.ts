@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
 import { antigravity, AGY_ANSWER, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
+import { AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { check } from "../fixtures/declarations.ts";
@@ -189,6 +190,44 @@ export const scenarios: Scenario[] = [
       writeText(signedIn, "claude.ai");
       await app.settings.button("Check again");
       await app.settings.factUntil("agent-state", (text) => text === "Signed in", "Check again shows it signed in");
+    },
+  }),
+
+  scenario({
+    id: "terminal-chat-and-agent-update",
+    title: "Open a terminal session from the project’s Chat Pane, replay and continue it, then queue its agent’s update behind the active turn",
+    journeys: ["J-CHAT-AGENT-SESSIONS", "J-SET-AGENT-UPDATE"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], ...native, env: { ...native.env, DESKTOP_TEST_AGY_SAVED: "1" } };
+    },
+    run: async (app, { data: { version, answer } }) => {
+      await app.mode("Chat");
+      await app.chat.discoverAgent("Antigravity");
+      await app.chat.trustWorkspace();
+      await app.chat.openAgentSession(AGY_SAVED_TITLE, "Antigravity");
+      await app.chat.says(AGY_SAVED_PROMPT);
+      await app.chat.says(AGY_SAVED_REPLY);
+      await app.chat.send(AGY_PROMPT, false);
+      await app.chat.says(AGY_PARTIAL);
+      await app.chat.working();
+      await app.settings.open();
+      await app.settings.entry("Antigravity");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible");
+      await app.settings.button("Update");
+      await app.settings.until((shown) => shown.text.includes("Updates after this agent’s running Chat turns finish."), "the update is pending behind the turn");
+      assert.equal(readText(version), "1.5.22", "the CLI has not run its updater while Chat is active");
+      await app.settings.close("Close");
+      writeText(answer, "finish the ACP turn");
+      await app.chat.says(AGY_ANSWER);
+      await app.chat.finished();
+      await app.settings.open();
+      await app.settings.entry("Antigravity");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed");
     },
   }),
 

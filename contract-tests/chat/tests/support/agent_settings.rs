@@ -33,6 +33,79 @@ async fn sign_in_state(client: &Client, agent: &AgentId) -> SignInState {
 }
 
 #[tokio::test]
+async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-update",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(native_fixture(), bin.join(executable_name("claude"))).unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CHAT_FIXTURE_CLAUDE_LOGIN", root.join("cli-login"))
+                .env("CHAT_FIXTURE_AGENT_UPDATE", root);
+        },
+    )
+    .await;
+    let agent: AgentId = "claude".parse().unwrap();
+    let client = &fixture.client;
+    let version = || async {
+        let Reply::SignIn(status) = client
+            .call(Request::SignInStatus {
+                agent: agent.clone(),
+                repo: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected built-in CLI status");
+        };
+        status.version.unwrap()
+    };
+    assert_eq!(version().await, "2.1.335");
+    let refusal = client
+        .update_agent(agent.clone(), Some(fixture.root.path().join("commands")))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("inside the workspace"),
+        "{refusal}"
+    );
+    assert_eq!(version().await, "2.1.335");
+    assert_eq!(
+        client
+            .update_agent(agent.clone(), Some(fixture.worktree.clone()))
+            .await
+            .unwrap(),
+        "2.1.336",
+        "the reported version comes from the installed CLI, not the updater's stdout",
+    );
+    assert_eq!(version().await, "2.1.336");
+    std::fs::write(fixture.root.path().join("fail-update"), "").unwrap();
+    let failure = client.update_agent(agent.clone(), None).await.unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("the fixture package manager refused the update"),
+        "{failure}"
+    );
+    assert_eq!(
+        version().await,
+        "2.1.336",
+        "an unsuccessful update releases admission"
+    );
+    let unknown = client
+        .update_agent("not-built-in".parse().unwrap(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.to_string().contains("not a built-in agent"),
+        "{unknown}"
+    );
+}
+
+#[tokio::test]
 async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
     let fixture = Fixture::start_prepared(
         tempfile::tempdir().unwrap(),
@@ -51,7 +124,7 @@ async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
     let agent: AgentId = "claude".parse().unwrap();
     assert!(
         matches!(client.call(Request::Catalog).await.unwrap(), Reply::AgentCatalog(entries)
-        if entries.iter().any(|row| row.id == agent && row.tier == AgentTier::Preset && row.command == "claude")),
+        if entries.iter().any(|row| row.id == agent && row.tier == AgentTier::Preset && row.command == "claude" && row.supports_update)),
         "CC-OPERATIONS: catalog lists the built-in CLI"
     );
     assert_eq!(

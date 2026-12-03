@@ -1679,7 +1679,7 @@ fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
     assert_eq!(
         stream.len(),
         3,
-        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold load"
+        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold resume"
     );
     assert_ne!(
         Path::new(stream[0]["cwd"].as_str().unwrap()),
@@ -1774,12 +1774,12 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
     let resumed = connection
-        .session_load(&session_id, workspace, &[])
+        .session_resume(&session_id, workspace, &[])
         .await
         .unwrap();
     assert_eq!(
         resumed.session_id, session_id,
-        "ACP-BUILT-IN-CHAT: cold load returns the same session"
+        "ACP-BUILT-IN-CHAT: cold resume returns the same session"
     );
     drop(connection);
     process.terminate().await;

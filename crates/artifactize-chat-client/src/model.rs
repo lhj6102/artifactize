@@ -494,6 +494,24 @@ impl<'de> Deserialize<'de> for SessionId {
     }
 }
 
+/// A recent agent-owned conversation that does not yet have a Chat row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSession {
+    pub id: SessionId,
+    pub agent: AgentId,
+    pub agent_name: String,
+    pub title: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessions {
+    pub sessions: Vec<AgentSession>,
+    pub trust_required: Vec<crate::settings::TrustRequirement>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {

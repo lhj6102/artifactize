@@ -11,7 +11,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { Coalesced } from "../ipc/coalesced";
   import type { Attachment } from "svelte/attachments";
-  import { onSessionChanged, onStateChanged, type ChatRun, type ChatSession } from "../ipc/client";
+  import { onSessionChanged, onStateChanged, type BranchKey, type ChatRun, type ChatSession } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import { keyOf } from "../monitor/monitor-state.svelte";
   import Icon from "../shell/Icon.svelte";
@@ -36,16 +36,41 @@
   const FLOAT_GAP = 12;
 
   const branches = $derived(c.branches ?? []);
-  /** The sessions grouped by project, the projects and their sessions newest first. */
+  /** Keep saved rows and the agent's rows in the same project folder. */
   const projects = $derived.by(() => {
-    const byProject: [string, ChatSession[]][] = [];
-    for (const session of c.sessions) {
-      const group = byProject.find(([name]) => name === session.project);
-      if (group) group[1].push(session);
-      else byProject.push([session.project, [session]]);
+    type Folder = { members: ChatSession[]; worktrees: [string, string][]; branch: BranchKey };
+    const byProject: [string, Folder][] = [];
+    function folder(name: string, branch: BranchKey): Folder {
+      const shown = byProject.find(([key]) => key === name)?.[1];
+      if (shown) return shown;
+      const created: Folder = { members: [], worktrees: [], branch };
+      byProject.push([name, created]);
+      return created;
     }
+    function addWorktree(parent: Folder, worktree: string, label: string) {
+      if (!parent.worktrees.some(([path]) => path === worktree)) parent.worktrees.push([worktree, label]);
+    }
+    for (const item of c.sessions) {
+      const parent = folder(item.project, item.branchKey);
+      parent.members.push(item);
+      if (!item.unavailable) addWorktree(parent, item.worktree, item.branch ?? "");
+    }
+    for (const item of c.paneBranches) addWorktree(folder(item.project, item.key), item.workspace, item.name);
     return byProject;
   });
+  const searchWords = $derived(c.query.trim().toLowerCase().split(/\s+/));
+  const folders = $derived(projects.map(([project, folder]) => ({
+    project,
+    ...folder,
+    agents: [...folder.worktrees].map(([worktree, branch]) => {
+      const listing = c.agentSessions.get(worktree);
+      const visible = listing && listing !== "loading" && "sessions" in listing
+        ? listing.sessions.filter((item) => !c.sessions.some((saved) => saved.id === item.id) &&
+          searchWords.every((word) => `${item.title} ${item.agentName} ${project} ${branch}`.toLowerCase().includes(word)))
+        : [];
+      return { worktree, branch, listing, visible };
+    }),
+  })).filter((folder) => !c.query.trim() || folder.members.length > 0 || folder.agents.some((agent) => agent.visible.length > 0)));
   const view = $derived(c.view);
   const session = $derived(view?.session ?? null);
   const turns = $derived((view?.turns ?? []).map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
@@ -323,6 +348,7 @@
 
   onMount(() => {
     void c.list();
+    void c.listPaneFolders();
     const unsession = onSessionChanged((id) => {
       if (id === c.selected) rereading.request();
       listing.request();
@@ -547,15 +573,15 @@
             {/if}
           </div>
           <div class="sessions">
-            {#if c.listed && c.query.trim() && projects.length === 0}<p class="empty">No chat matches.</p>{/if}
-            {#if projects.length > 0}<p class="group">Projects</p>{/if}
-            {#each projects as [project, members] (project)}
+            {#if c.listed && c.query.trim() && folders.length === 0}<p class="empty">No chat matches.</p>{/if}
+            {#if folders.length > 0}<p class="group">Projects</p>{/if}
+            {#each folders as { project, members, agents, branch } (project)}
               {@const open = c.query.trim() !== "" || !c.folded.has(project)}
               <div class="project-row">
                 <button class="row-button project" aria-expanded={open} onclick={() => (c.folded.has(project) ? c.folded.delete(project) : c.folded.add(project))}>
                   <span class="lead"><Icon name={open ? "folder-open" : "folder-closed"} /></span><span class="name">{project}</span>
                 </button>
-                <button class="row-button new-here" aria-label="New chat in {project}" title="New chat in {project}" onclick={() => void c.newChat(members[0].branchKey, true, project)}><Icon name="new-chat" /></button>
+                <button class="row-button new-here" aria-label="New chat in {project}" title="New chat in {project}" onclick={() => void c.newChat(branch, true, project)}><Icon name="new-chat" /></button>
               </div>
               {#if open}
                 <ul aria-label="Sessions of {project}">
@@ -569,6 +595,35 @@
                         <span class="age" class:state class:running={state === "running"} class:waiting={state === "waiting"} class:failed={state === "failed"} class:finished={state === "finished"}>{state ?? ages.get(item.id)}</span>
                       </button>
                     </li>
+                  {/each}
+                  {#each agents as { worktree, branch, listing, visible } (worktree)}
+                    {#each visible as item (item.id)}
+                      <li>
+                        <button class="row-button session" disabled={c.openingAgentSessions.has(item.id)} onclick={() => void c.openAgentSession(worktree, item)}>
+                          <span class="title">{item.title}</span>
+                          <span class="branch">{item.agentName}{#if agents.length > 1 && branch} · {branch}{/if}</span>
+                          <span class="spacer"></span>
+                          {#if c.openingAgentSessions.has(item.id)}<span class="age" role="status">Opening…</span>
+                          {:else if item.updatedAt}<span class="age">{age(item.updatedAt, app.now)}</span>{/if}
+                        </button>
+                      </li>
+                    {/each}
+                    {#if !c.query.trim()}
+                      <li {@attach () => untrack(() => { void c.listAgentSessions(worktree); })}>
+                        {#if listing === "loading"}
+                          <p class="empty" role="status">Finding agent chats…</p>
+                        {:else if listing && "sessions" in listing}
+                          {#each listing.trustRequired as requirement (requirement.agentId)}
+                            <button class="row-button agent-discover" onclick={() => c.discoverWith(worktree, requirement)}>Find {requirement.agentName} chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                          {/each}
+                        {:else if listing}
+                          <p class="empty" role="status">{listing.error}</p>
+                        {/if}
+                        {#if listing && listing !== "loading"}
+                          <button class="row-button agent-discover" onclick={() => void c.listAgentSessions(worktree, true)}>Refresh agent chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                        {/if}
+                      </li>
+                    {/if}
                   {/each}
                 </ul>
               {/if}
@@ -875,6 +930,10 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
+  }
+  .agent-discover {
+    color: var(--ink-2);
+    font-size: var(--text-small);
   }
   .row-button:not(.selected):hover {
     background: var(--surface-group);

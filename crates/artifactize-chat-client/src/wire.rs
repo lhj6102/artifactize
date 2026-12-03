@@ -37,6 +37,16 @@ pub enum Request {
         worktree: Option<PathBuf>,
         query: Option<String>,
     },
+    AgentSessions {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+    },
+    OpenAgentSession {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+        agent: AgentId,
+        id: SessionId,
+    },
     Create {
         #[serde(with = "crate::platform::path_serde")]
         workspace: PathBuf,
@@ -131,6 +141,12 @@ pub enum Request {
         agent: AgentId,
         scope: TrustScope,
     },
+    /// Update a built-in CLI and read the installed version after it exits.
+    UpdateAgent {
+        agent: AgentId,
+        #[serde(default, with = "crate::platform::path_serde::option")]
+        repo: Option<PathBuf>,
+    },
     /// A built-in agent's CLI sign-in, as the CLI reports it.
     SignInStatus {
         agent: AgentId,
@@ -176,7 +192,10 @@ impl Request {
         match self {
             Self::Projects { launch } => launch.as_mut(),
             Self::Sessions { worktree, .. } => worktree.as_mut(),
+            Self::UpdateAgent { repo, .. } => repo.as_mut(),
             Self::Create { workspace, .. }
+            | Self::AgentSessions { workspace }
+            | Self::OpenAgentSession { workspace, .. }
             | Self::Move { workspace, .. }
             | Self::DefaultTarget { workspace, .. }
             | Self::UnavailableCheckout { workspace }
@@ -196,6 +215,7 @@ pub enum Reply {
     String(String),
     Projects(BranchListing),
     Sessions(Vec<Session>),
+    AgentSessions(AgentSessions),
     Session(Box<Session>),
     Latest(Option<Box<Session>>),
     Workspace(#[serde(with = "crate::platform::path_serde::option")] Option<PathBuf>),
@@ -215,6 +235,7 @@ pub enum Reply {
     TrustList(Vec<TrustRecord>),
     AgentCatalog(Vec<CatalogEntry>),
     AgentAvailability(Box<AgentAvailability>),
+    AgentVersion(String),
     CustomAgent(Box<CustomAgent>),
     Registry(Vec<RegistryEntry>),
     SignIn(SignInStatus),

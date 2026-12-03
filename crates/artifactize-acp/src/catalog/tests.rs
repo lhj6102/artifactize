@@ -175,3 +175,18 @@ fn the_built_in_agents_are_the_provider_catalogs_and_keep_their_earlier_names() 
     assert_eq!(antigravity.args, ["acp"]);
     assert_eq!(AgentSpec::of_cli(preset_by_id("pi").unwrap()).program, "pi");
 }
+
+#[test]
+fn version_probes_preserve_cursor_calendar_versions_and_normal_cli_versions() {
+    let cursor = "cursor".parse().unwrap();
+    let claude = "claude".parse().unwrap();
+    assert_eq!(
+        catalog_version(&cursor, "2026.02.07-02d5312\r\n").as_deref(),
+        Some("2026.02.07-02d5312")
+    );
+    assert_eq!(
+        catalog_version(&claude, "v2.1.336 (Claude Code)").as_deref(),
+        Some("2.1.336")
+    );
+    assert!(catalog_version(&claude, "2026.02.07-02d5312\r\n").is_none());
+}

@@ -63,6 +63,7 @@ pub struct AgentInfo {
     pub program: String,
     pub kept_by: String,
     pub install_url: String,
+    pub supports_update: bool,
     pub sign_in: AgentSignIn,
     pub chat: AgentChat,
     pub review: AgentReview,
@@ -80,6 +81,7 @@ pub fn agents_catalog() -> Vec<AgentInfo> {
             program: agent.program.into(),
             kept_by: agent.kept_by.into(),
             install_url: agent.install_url.into(),
+            supports_update: agent.update.is_some(),
             sign_in: match agent.sign_in {
                 SignIn::Commands { .. } => AgentSignIn::Commands,
                 SignIn::Acp { .. } => AgentSignIn::Acp,
@@ -143,7 +145,7 @@ impl From<chat::SignInStatus> for AgentStatus {
         };
         Self {
             path: status.path.as_deref().map(crate::browse::PathKey::new),
-            version: status.version.map(|version| version.to_string()),
+            version: status.version,
             required_version: status.required_version.map(|version| version.to_string()),
             state,
         }
@@ -178,6 +180,19 @@ pub async fn agent_status(
         },
     )
     .await
+}
+
+/// Queue the CLI’s own updater on the Chat host and return the freshly read version.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_update(app: tauri::State<'_, App>, agent: String) -> Result<String, Failure> {
+    let agent = agent_id(&agent)?;
+    app.chat
+        .client()
+        .map_err(Failure::Account)?
+        .update_agent(agent, workspace(&app))
+        .await
+        .map_err(|error| Failure::Account(error.to_string()))
 }
 
 /// Sign the agent's CLI out with its own command; returns its sign-in as it then reports it.

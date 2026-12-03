@@ -162,12 +162,12 @@ fn session_discovery_checks_the_native_header_and_workspace() {
     let current = dir.path().join("record_new.jsonl");
     let current = current.to_str().unwrap();
     write_header(&path, "foo", foreign.path());
-    assert!(session::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::find_session(current, "foo", workspace.path()).is_err());
     write_header(&path, "bar", workspace.path());
-    assert!(session::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::find_session(current, "foo", workspace.path()).is_err());
     write_header(&path, "foo", workspace.path());
     assert_eq!(
-        session::find_session(current, "foo", workspace.path()).unwrap(),
+        store::find_session(current, "foo", workspace.path()).unwrap(),
         path
     );
 }

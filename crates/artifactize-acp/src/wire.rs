@@ -40,6 +40,10 @@ use artifactize_provider::llm::models::ListedModel;
 
 use super::redactor::StreamRedactor;
 
+mod saved;
+use saved::RawSessionPage;
+pub use saved::{ListedSession, ReplayedSession, SessionPage};
+
 use super::{
     ConfigCategory, ConfigChoice, ConfigOption, ConfigSelection, PermissionOption,
     PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolDiff, ToolLocation, ToolStatus,
@@ -151,6 +155,8 @@ pub struct McpEnv {
 #[derive(Debug, Clone, Default)]
 pub struct AgentCapabilities {
     pub load_session: bool,
+    pub list_sessions: bool,
+    pub resume_session: bool,
     pub logout_supported: bool,
     pub system_prompt_append: bool,
 }
@@ -196,8 +202,11 @@ pub struct IncomingPermission {
 }
 
 /// Typed ACP `session/update` event normalized at the edge (no raw `serde_json::Value`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub enum SessionEvent {
+    UserMessageChunk {
+        text: String,
+    },
     AgentMessageChunk {
         text: String,
     },
@@ -238,14 +247,6 @@ pub enum SessionEvent {
     Notice {
         text: String,
     },
-}
-
-/// Replay suppression state bound to `(connection_id, load_request_id, remote_session_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadPhase {
-    pub connection_id: u64,
-    pub load_request_id: u64,
-    pub remote_session_id: String,
 }
 
 /// Outcome of applying saved `configOptions` in dependency order before `session/prompt`.
@@ -290,6 +291,8 @@ enum Request {
     Initialize,
     New,
     Load,
+    Resume,
+    List,
     Config,
     Model,
     Mode,
@@ -303,6 +306,8 @@ impl Request {
             Self::Initialize => "initialize",
             Self::New => "session/new",
             Self::Load => "session/load",
+            Self::Resume => "session/resume",
+            Self::List => "session/list",
             Self::Config => "session/set_config_option",
             Self::Model => "session/set_model",
             Self::Mode => "session/set_mode",
@@ -318,7 +323,8 @@ impl Request {
         match self {
             Self::Initialize => decode(payload).map(Reply::Initialized),
             Self::New => decode(payload).map(Reply::Opened),
-            Self::Load => decode(payload).map(Reply::Loaded),
+            Self::Load | Self::Resume => decode(payload).map(Reply::Loaded),
+            Self::List => decode(payload).map(Reply::Listed),
             Self::Config => decode(payload).map(Reply::Configured),
             Self::Model => decode::<Option<RawLegacyReply>>(payload)
                 .map(|result| Reply::Model(result.and_then(RawLegacyReply::model))),
@@ -337,6 +343,7 @@ enum Reply {
     Initialized(RawInitialized),
     Opened(RawSession),
     Loaded(RawSessionLoadResult),
+    Listed(RawSessionPage),
     Configured(RawConfigOptionsReply),
     Model(Option<String>),
     Mode(Option<String>),
@@ -384,7 +391,6 @@ pub struct Connection {
     next_request_id: u64,
     last_prompt_id: Option<u64>,
     permission_ids: std::collections::BTreeSet<RpcId>,
-    replaying: Option<LoadPhase>,
     capabilities: Option<AgentCapabilities>,
     /// Option and mode changes the agent reported while a configuration request waited for its
     /// answer, for [`Self::apply_config_options`] to take into account.
@@ -441,7 +447,6 @@ impl Connection {
             next_request_id: 0,
             last_prompt_id: None,
             permission_ids: std::collections::BTreeSet::new(),
-            replaying: None,
             capabilities: None,
             config_updates: Vec::new(),
         }
@@ -624,7 +629,22 @@ impl Connection {
             )));
         }
         let capabilities = AgentCapabilities {
-            load_session: result.agent_capabilities.load_session,
+            load_session: result.agent_capabilities.load_session
+                || result
+                    .agent_capabilities
+                    .session_capabilities
+                    .load
+                    .is_some(),
+            list_sessions: result
+                .agent_capabilities
+                .session_capabilities
+                .list
+                .is_some(),
+            resume_session: result
+                .agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some(),
             logout_supported: result.agent_capabilities.auth.logout.is_some(),
             system_prompt_append: result
                 .agent_capabilities
@@ -680,98 +700,6 @@ impl Connection {
                 &self.redactor,
             ),
             ..session
-        })
-    }
-
-    /// Call `session/load` with replay suppression bound to `(connection_id, load_request_id, remote_session_id)`.
-    pub async fn session_load(
-        &mut self,
-        remote_session_id: &str,
-        cwd: &Path,
-        mcp_servers: &[McpServer],
-    ) -> Result<OpenedSession, Problem> {
-        self.outbound.require_cwd(cwd)?;
-        let params = serde_json::to_value(LoadSessionParams {
-            session_id: remote_session_id,
-            cwd,
-            mcp_servers,
-        })
-        .map_err(|error| {
-            Problem::Failed(format!(
-                "Cannot encode ACP session/load params for {}: {error}",
-                self.agent_name
-            ))
-        })?;
-        let request_id = self.send_request(Request::Load, params).await?;
-        self.replaying = Some(LoadPhase {
-            connection_id: self.id,
-            load_request_id: request_id,
-            remote_session_id: remote_session_id.to_owned(),
-        });
-        let outcome = tokio::time::timeout(SESSION_OPEN_TIMEOUT, async {
-            loop {
-                let frame = self.next_raw_frame("session/load").await?;
-                match frame {
-                    WireFrame::Update { session_id, .. }
-                        if self.is_suppressed_replay(&session_id, request_id) =>
-                    {
-                        // Suppress historical replay updates until `session/load` completes.
-                        continue;
-                    }
-                    WireFrame::UnknownServerRequest { id, .. } => {
-                        self.send_method_not_found(id).await?;
-                    }
-                    WireFrame::PermissionRequest(req) => {
-                        // Never grant permission during session/load replay.
-                        self.send_permission_cancelled(req.rpc_id).await?;
-                    }
-                    WireFrame::Response {
-                        id,
-                        reply: Reply::Loaded(raw),
-                    } if id == request_id => {
-                        return self.received_session(RawSession {
-                            session_id: raw
-                                .session_id
-                                .unwrap_or_else(|| remote_session_id.to_owned()),
-                            config_options: raw.config_options,
-                            models: raw.models,
-                            modes: raw.modes,
-                        });
-                    }
-                    WireFrame::Error {
-                        id,
-                        code,
-                        message,
-                        data,
-                    } if id == request_id => {
-                        return Err(self.rpc_error("session/load", code, &message, &data));
-                    }
-                    WireFrame::SignedOut => {
-                        return Err(Problem::SignedOut {
-                            agent: self.agent_name.clone(),
-                            hint: self.auth_hint.clone(),
-                        });
-                    }
-                    WireFrame::Eof => {
-                        return Err(Problem::Failed(format!(
-                            "{} exited while handling ACP session/load.",
-                            self.agent_name
-                        )));
-                    }
-                    WireFrame::ProtocolError(msg) => {
-                        return Err(Problem::Failed(self.redactor.redact_all(&msg)));
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await;
-        self.replaying = None;
-        outcome.unwrap_or_else(|_| {
-            Err(Problem::Failed(format!(
-                "{} timed out while handling ACP session/load.",
-                self.agent_name
-            )))
         })
     }
 
@@ -1558,14 +1486,6 @@ impl Connection {
         })
     }
 
-    fn is_suppressed_replay(&self, session_id: &str, request_id: u64) -> bool {
-        self.replaying.as_ref().is_some_and(|phase| {
-            phase.connection_id == self.id
-                && phase.load_request_id == request_id
-                && phase.remote_session_id == session_id
-        })
-    }
-
     fn rpc_error(&self, method: &str, code: i64, message: &str, data: &str) -> Problem {
         classify_rpc_error(
             &self.agent_name,
@@ -1857,6 +1777,14 @@ async fn stdout_reader_loop(
         match parsed {
             WireFrame::Update {
                 session_id,
+                event: SessionEvent::UserMessageChunk { text: chunk },
+            } => {
+                if !text.push(&tx, session_id, TextKind::User, &chunk).await {
+                    return;
+                }
+            }
+            WireFrame::Update {
+                session_id,
                 event: SessionEvent::AgentMessageChunk { text: chunk },
             } => {
                 if !text.push(&tx, session_id, TextKind::Message, &chunk).await {
@@ -1892,6 +1820,7 @@ async fn stdout_reader_loop(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextKind {
+    User,
     Message,
     Thought,
 }
@@ -1951,6 +1880,7 @@ impl TextStream {
         };
         let text = bound_text(&text, FINAL_ANSWER_BYTES).0;
         let event = match kind {
+            TextKind::User => SessionEvent::UserMessageChunk { text },
             TextKind::Message => SessionEvent::AgentMessageChunk { text },
             TextKind::Thought => SessionEvent::AgentThoughtChunk { text },
         };
@@ -2184,10 +2114,23 @@ struct RawCapabilities {
     #[serde(default)]
     load_session: bool,
     #[serde(default)]
+    session_capabilities: RawSessionCapabilities,
+    #[serde(default)]
     auth: RawAuthCapabilities,
     #[serde(default, rename = "_meta")]
     meta: RawAgentMeta,
 }
+
+#[derive(Default, Deserialize)]
+struct RawSessionCapabilities {
+    list: Option<Capability>,
+    load: Option<Capability>,
+    resume: Option<Capability>,
+}
+
+// ACP advertises each session method by including a capability object.
+#[derive(Deserialize)]
+struct Capability {}
 
 #[derive(Default, Deserialize)]
 struct RawAuthCapabilities {
@@ -2452,6 +2395,10 @@ struct RawUpdateNotification {
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum RawUpdate {
+    ArtifactizeReplayTruncated,
+    UserMessageChunk {
+        content: RawContentBlock,
+    },
     AgentMessageChunk {
         content: RawContentBlock,
     },
@@ -2753,6 +2700,12 @@ fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
 
 fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<SessionEvent> {
     match raw {
+        RawUpdate::ArtifactizeReplayTruncated => Some(SessionEvent::Notice {
+            text: "Only a bounded portion of the agent’s saved history could be shown.".into(),
+        }),
+        RawUpdate::UserMessageChunk {
+            content: RawContentBlock::Text { text },
+        } => Some(SessionEvent::UserMessageChunk { text }),
         RawUpdate::AgentMessageChunk {
             content: RawContentBlock::Text { text },
         } => Some(SessionEvent::AgentMessageChunk { text }),

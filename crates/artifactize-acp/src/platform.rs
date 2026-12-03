@@ -9,9 +9,13 @@ pub(crate) mod image;
 pub(crate) mod launch_source;
 pub mod path_serde;
 pub mod paths;
+mod process_start;
 pub mod program;
 mod script_parent;
 pub(crate) mod script_stage;
+
+pub(crate) use process_start::process_start_token;
+pub(crate) use std::env::home_dir as home_directory;
 
 pub use artifactize_foundation::platform::{
     executable::{

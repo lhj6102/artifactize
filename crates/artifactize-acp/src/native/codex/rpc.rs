@@ -1,11 +1,22 @@
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio_tungstenite::{
+    WebSocketStream, client_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 
 use super::approval::Request;
-use crate::wire::LINE_BYTES;
+use crate::wire::{INITIALIZE_TIMEOUT, LINE_BYTES};
+
+// A local WebSocket handshake should return immediately; reserve most of the
+// session-open deadline for the native stdio fallback if there is no daemon.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -72,38 +83,98 @@ impl Frame {
     }
 }
 
-pub(super) struct Rpc<R, W> {
-    stdout: BufReader<R>,
-    stdin: W,
-    // Keep a partially read frame across `select!` cancellation.
-    line: Vec<u8>,
+pub(in crate::native) struct Rpc<R, W> {
+    transport: Transport<R, W>,
     next_id: u64,
+}
+
+enum Transport<R, W> {
+    Stdio {
+        stdout: BufReader<R>,
+        stdin: W,
+        // Keep a partially read frame across `select!` cancellation.
+        line: Vec<u8>,
+    },
+    Proxy(Box<WebSocketStream<io::Join<R, W>>>),
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     pub(super) fn new(stdout: R, stdin: W) -> Self {
         Self {
-            stdout: BufReader::new(stdout),
-            stdin,
-            line: Vec::new(),
+            transport: Transport::Stdio {
+                stdout: BufReader::new(stdout),
+                stdin,
+                line: Vec::new(),
+            },
             next_id: 0,
         }
     }
 
+    pub(super) async fn proxy(stdout: R, stdin: W) -> Result<Self> {
+        let stream = io::join(stdout, stdin);
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(LINE_BYTES as usize))
+            .max_frame_size(Some(LINE_BYTES as usize));
+        // `app-server proxy` relays raw bytes to Codex's local control socket.
+        // This URL is only the HTTP upgrade request on those pipes, not a TCP dial.
+        let (socket, _) = tokio::time::timeout(
+            PROXY_TIMEOUT,
+            client_async_with_config("ws://localhost/", stream, Some(config)),
+        )
+        .await
+        .map_err(|_| Error::Protocol("Timed out connecting to the Codex daemon."))?
+        .map_err(|_| Error::Protocol("Could not connect to the Codex daemon."))?;
+        Ok(Self {
+            transport: Transport::Proxy(Box::new(socket)),
+            next_id: 0,
+        })
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        matches!(self.transport, Transport::Proxy(_))
+    }
+
+    pub(super) async fn initialize(&mut self) -> Result<()> {
+        let _: Value = self
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": { "name": "artifactize", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": { "experimentalApi": true }
+                }),
+                if self.shared() {
+                    PROXY_TIMEOUT
+                } else {
+                    INITIALIZE_TIMEOUT
+                },
+            )
+            .await?;
+        self.write(json!({ "jsonrpc": "2.0", "method": "initialized" }))
+            .await
+    }
+
     async fn write(&mut self, value: Value) -> Result<()> {
-        let mut line = serde_json::to_vec(&value).expect("a JSON value serializes");
-        line.push(b'\n');
-        if line.len() as u64 > LINE_BYTES {
+        let mut text = serde_json::to_string(&value).expect("a JSON value serializes");
+        if text.len() as u64 >= LINE_BYTES {
             return Err(Error::Protocol("Codex app-server request is too large."));
         }
-        self.stdin
-            .write_all(&line)
-            .await
-            .map_err(|_| Error::Protocol("Could not write to Codex app-server."))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|_| Error::Protocol("Could not flush Codex app-server input."))
+        match &mut self.transport {
+            Transport::Proxy(socket) => socket
+                .send(Message::Text(text.into()))
+                .await
+                .map_err(|_| Error::Protocol("Could not write to Codex daemon.")),
+            Transport::Stdio { stdin, .. } => {
+                text.push('\n');
+                stdin
+                    .write_all(text.as_bytes())
+                    .await
+                    .map_err(|_| Error::Protocol("Could not write to Codex app-server."))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|_| Error::Protocol("Could not flush Codex app-server input."))
+            }
+        }
     }
 
     pub(super) async fn send(&mut self, method: &'static str, params: Value) -> Result<u64> {
@@ -113,11 +184,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         )
         .await?;
         Ok(self.next_id)
-    }
-
-    pub(super) async fn initialized(&mut self) -> Result<()> {
-        self.write(json!({ "jsonrpc": "2.0", "method": "initialized" }))
-            .await
     }
 
     pub(super) async fn reply(&mut self, id: Id, result: Value) -> Result<()> {
@@ -136,30 +202,26 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         .await
     }
 
-    /// The line bound includes fragments kept from cancelled reads, not just the last read.
     pub(super) async fn receive(&mut self) -> Result<(Frame, usize)> {
-        loop {
-            let remaining = LINE_BYTES + 1 - self.line.len() as u64;
-            (&mut self.stdout)
-                .take(remaining)
-                .read_until(b'\n', &mut self.line)
-                .await
-                .map_err(|_| Error::Protocol("Could not read Codex app-server output."))?;
-            let size = self.line.len();
-            if size as u64 > LINE_BYTES {
-                return Err(Error::Protocol(
-                    "Codex app-server sent an oversized message.",
-                ));
-            }
-            if !self.line.ends_with(b"\n") {
-                return Err(Error::Protocol("Codex app-server closed its output."));
-            }
-            let frame =
-                (!self.line.iter().all(u8::is_ascii_whitespace)).then(|| Frame::parse(&self.line));
-            self.line.clear();
-            if let Some(frame) = frame {
-                return Ok((frame?, size));
-            }
+        match &mut self.transport {
+            Transport::Proxy(socket) => loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        return Ok((Frame::parse(text.as_bytes())?, text.len()));
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        return Err(Error::Protocol("Codex daemon sent a binary message."));
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err(Error::Protocol("Codex daemon closed its output."));
+                    }
+                    Some(Err(_)) => {
+                        return Err(Error::Protocol("Could not read Codex daemon output."));
+                    }
+                    Some(Ok(_)) => {}
+                }
+            },
+            Transport::Stdio { stdout, line, .. } => receive_line(stdout, line).await,
         }
     }
 
@@ -174,13 +236,46 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             loop {
                 match self.receive().await?.0 {
                     Frame::Reply(id, result) if id == expected => return decode(method, result),
-                    Frame::Request(id, method, _) => self.decline(id, &method).await?,
+                    // A shared server may replay the terminal client's pending permission
+                    // requests. Opening/reading a thread must not answer any of them.
+                    Frame::Request(id, method, _) if !self.shared() => {
+                        self.decline(id, &method).await?;
+                    }
                     _ => {}
                 }
             }
         })
         .await
         .map_err(|_| Error::Protocol("Codex app-server did not respond in time."))?
+    }
+}
+
+/// The line bound includes fragments kept from cancelled reads, not just the last read.
+async fn receive_line<R: AsyncRead + Unpin>(
+    stdout: &mut BufReader<R>,
+    line: &mut Vec<u8>,
+) -> Result<(Frame, usize)> {
+    loop {
+        let remaining = LINE_BYTES + 1 - line.len() as u64;
+        (&mut *stdout)
+            .take(remaining)
+            .read_until(b'\n', line)
+            .await
+            .map_err(|_| Error::Protocol("Could not read Codex app-server output."))?;
+        let size = line.len();
+        if size as u64 > LINE_BYTES {
+            return Err(Error::Protocol(
+                "Codex app-server sent an oversized message.",
+            ));
+        }
+        if !line.ends_with(b"\n") {
+            return Err(Error::Protocol("Codex app-server closed its output."));
+        }
+        let frame = (!line.iter().all(u8::is_ascii_whitespace)).then(|| Frame::parse(line));
+        line.clear();
+        if let Some(frame) = frame {
+            return Ok((frame?, size));
+        }
     }
 }
 

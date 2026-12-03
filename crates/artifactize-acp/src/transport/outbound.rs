@@ -39,6 +39,10 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         }
     }
 
+    pub(crate) fn is_bundled(&self) -> bool {
+        matches!(self.authority, Authority::Bundled(_))
+    }
+
     pub(crate) fn require_cwd(&self, cwd: &Path) -> Result<(), Problem> {
         if cwd != self.cwd() {
             return Err(Problem::Failed(
@@ -70,8 +74,16 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
                 let redact = redactor.clone();
                 // These requests may create or replace a child; the native admission
                 // gate checks the replacement independently before it can run.
-                let require_live =
-                    !matches!(value["method"].as_str(), Some("initialize" | "session/new"));
+                let require_live = !matches!(
+                    value["method"].as_str(),
+                    Some(
+                        "initialize"
+                            | "session/new"
+                            | "session/list"
+                            | "session/load"
+                            | "session/resume"
+                    )
+                );
                 crate::task::blocking(move || workspace.check(&redact, require_live))
                     .await
                     .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;

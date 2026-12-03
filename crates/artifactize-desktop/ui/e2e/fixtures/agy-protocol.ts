@@ -12,3 +12,8 @@ export const AGY_PERMISSION_TITLE = "Edit RELEASE.md";
 export const AGY_PERMISSION_OPTIONS = [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }];
 /** What the stand-in answers once the reviewer chose `optionId`. */
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
+
+/** A session the fixture's terminal started and the desktop can load through ACP. */
+export const AGY_SAVED_TITLE = "Terminal release planning";
+export const AGY_SAVED_PROMPT = "What should the next release include?";
+export const AGY_SAVED_REPLY = "Start with the migration notes.";

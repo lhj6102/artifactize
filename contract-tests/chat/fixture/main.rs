@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -11,6 +11,9 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("update" | "--version") if std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").is_some() => {
+            cli_update(&arguments)
+        }
         Some("auth") if std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").is_some() => {
             claude_auth(arguments.get(1).and_then(|arg| arg.to_str()))
         }
@@ -34,6 +37,41 @@ fn main() -> Result<()> {
         _ => ssh(&arguments),
     }
 }
+fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").ok_or("Missing update directory")?,
+    );
+    let version = root.join("updated-version");
+    match args {
+        [argument] if argument == "--version" => println!(
+            "{} (Claude Code)",
+            std::fs::read_to_string(version).unwrap_or_else(|_| "2.1.335".into())
+        ),
+        [argument] if argument == "update" => {
+            let image = std::env::current_exe()?;
+            if image.parent().and_then(std::path::Path::file_name)
+                != Some(std::ffi::OsStr::new("commands"))
+            {
+                return Err("updater launched away from its installation".into());
+            }
+            if std::env::current_dir()?.starts_with(&root)
+                || std::fs::read_dir(std::env::current_dir()?)?
+                    .next()
+                    .is_some()
+            {
+                return Err("updater did not run in an empty isolated directory".into());
+            }
+            if root.join("fail-update").exists() {
+                return Err("the fixture package manager refused the update".into());
+            }
+            std::fs::write(version, "2.1.336")?;
+            println!("Available release: 999.0.0");
+        }
+        _ => return Err("unexpected updater arguments".into()),
+    }
+    Ok(())
+}
+
 fn claude_auth(action: Option<&str>) -> Result<()> {
     let state =
         PathBuf::from(std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").ok_or("Missing login state")?);
@@ -121,6 +159,7 @@ fn agent() -> Result<()> {
     let mut output = std::io::stdout().lock();
     let mut servers = Vec::new();
     let cwd = std::env::current_dir()?;
+    let saved = cwd.join("native-sessions").is_file();
     let observations =
         PathBuf::from(std::env::var_os("MOCK_OBSERVATIONS").ok_or("Missing observations")?);
     exit_with_fixture(&observations);
@@ -147,17 +186,53 @@ fn agent() -> Result<()> {
             continue;
         }
         match request["method"].as_str() {
-            Some("initialize") => answer(
-                &mut output,
-                &request,
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-            )?,
-            Some("session/new" | "session/load") => {
+            Some("initialize") => {
+                let mut capabilities = json!({"loadSession":true});
+                if saved {
+                    capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
+                }
+                answer(
+                    &mut output,
+                    &request,
+                    json!({"protocolVersion":1,"agentCapabilities":capabilities}),
+                )?;
+            }
+            Some("session/list") if saved => {
+                let requested = &request["params"];
+                assert_eq!(
+                    Path::new(requested["cwd"].as_str().unwrap()).canonicalize()?,
+                    cwd.canonicalize()?
+                );
+                let page = if requested["cursor"] == "page-two" {
+                    json!({"sessions":[{"sessionId":"fixture", "cwd":requested["cwd"], "title":"Terminal planning", "updatedAt":"2026-12-01T12:00:00Z"}]})
+                } else {
+                    json!({"sessions":[{"sessionId":"another-cwd", "cwd":cwd.join("another-cwd"), "title":"Not in this folder"}], "nextCursor":"page-two"})
+                };
+                answer(&mut output, &request, page)?;
+            }
+            Some(method @ ("session/new" | "session/load" | "session/resume")) => {
                 servers = request["params"]["mcpServers"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+                if saved && method != "session/new" {
+                    assert_eq!(request["params"]["sessionId"], "fixture");
+                    record(
+                        &mut observations,
+                        json!({"role":"native-session", "method":method}),
+                    )?;
+                    if method == "session/load" {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"From the terminal"}}}}),
+                        )?;
+                        chunk(&mut output, "Terminal answer. ")?;
+                        chunk(&mut output, AGENT_SECRET)?;
+                    }
+                    answer(&mut output, &request, json!({}))?;
+                } else {
+                    answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+                }
             }
             Some("session/prompt") => {
                 let prompt = request["params"]["prompt"][0]["text"]

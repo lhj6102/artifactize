@@ -1053,6 +1053,94 @@ pub async fn chat_list(
     Ok(sessions.into_iter().map(Into::into).collect())
 }
 
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAgentSession {
+    pub id: String,
+    pub agent: String,
+    pub agent_name: String,
+    pub title: String,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAgentSessions {
+    pub sessions: Vec<ChatAgentSession>,
+    pub trust_required: Vec<ChatTrustRequirement>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(tag = "kind", content = "data", rename_all = "camelCase")]
+pub enum OpenAgentChat {
+    Opened(String),
+    TrustRequired(ChatTrustRequirement),
+}
+
+/// List agent-owned sessions for one folder, subject to Workspace Trust.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_agent_sessions(
+    app: tauri::State<'_, App>,
+    workspace: PathKey,
+) -> Result<ChatAgentSessions, Failure> {
+    let Reply::AgentSessions(listed) = app
+        .chat
+        .call(Request::AgentSessions {
+            workspace: workspace.to_path(),
+        })
+        .await
+        .map_err(Failure::Read)?
+    else {
+        return Err(Failure::Read(service::unexpected()));
+    };
+    Ok(ChatAgentSessions {
+        sessions: listed
+            .sessions
+            .into_iter()
+            .map(|session| ChatAgentSession {
+                id: session.id.to_string(),
+                agent: session.agent.to_string(),
+                agent_name: session.agent_name,
+                title: session.title,
+                updated_at: session.updated_at,
+            })
+            .collect(),
+        trust_required: listed.trust_required.into_iter().map(Into::into).collect(),
+    })
+}
+
+/// Open and save one agent-owned session before the common conversation view attaches.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_open_agent_session(
+    app: tauri::State<'_, App>,
+    workspace: PathKey,
+    agent: String,
+    id: SessionKey,
+) -> Result<OpenAgentChat, Failure> {
+    let reply = app
+        .chat
+        .call(Request::OpenAgentSession {
+            workspace: workspace.to_path(),
+            agent: agent.parse().map_err(Failure::Invalid)?,
+            id: session_id(id),
+        })
+        .await
+        .map_err(Failure::Action)?;
+    match reply {
+        Reply::Session(session) => {
+            app.chat_worktrees
+                .watch(std::slice::from_ref(session.as_ref()));
+            Ok(OpenAgentChat::Opened(session.id.to_string()))
+        }
+        Reply::TrustRequired(requirement) => {
+            Ok(OpenAgentChat::TrustRequired((*requirement).into()))
+        }
+        _ => Err(Failure::Action(service::unexpected())),
+    }
+}
+
 /// Navigate to the newest usable Chat of a branch, or its newest saved Chat if none can work.
 #[tauri::command]
 #[specta::specta]

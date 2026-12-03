@@ -6,6 +6,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    path::Path,
 };
 
 /// One variable of this process's environment; `None` when it is unset.
@@ -117,13 +118,18 @@ pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
 /// repository files. With no absolute entry left, `PATH` is removed: an empty `PATH` is itself
 /// one empty entry, which Unix searches as the current directory.
 pub fn strip_relative_path_entries(environment: &mut BTreeMap<OsString, OsString>) {
-    let Some(current) = lookup(environment, "PATH").map(ToOwned::to_owned) else {
+    retain_path_entries(environment, Path::is_absolute);
+}
+
+pub(crate) fn retain_path_entries(
+    environment: &mut BTreeMap<OsString, OsString>,
+    keep: impl Fn(&Path) -> bool,
+) {
+    let Some(current) = lookup(environment, "PATH") else {
         return;
     };
-    let absolute: Vec<_> = std::env::split_paths(&current)
-        .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
-        .collect();
-    match super::paths::join_search_path(&absolute) {
+    let kept = std::env::split_paths(current).filter(|entry| keep(entry));
+    match super::paths::join_search_path(kept) {
         Ok(joined) if !joined.is_empty() => set(environment, "PATH", joined),
         _ => remove(environment, "PATH"),
     }

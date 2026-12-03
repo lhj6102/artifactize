@@ -170,6 +170,7 @@ export class SettingsState {
   byHand = $state(false);
   /** A built-in agent is signing out. */
   agentBusy = $state(false);
+  updatingAgent = $state<string | null>(null);
   /** An API provider's key while typed; cleared the moment it is submitted. */
   key = $state("");
   draft = $state<Draft>(blank());
@@ -319,6 +320,24 @@ export class SettingsState {
     this.error = null;
     this.notice = null;
     await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id) : null, this.probe(id, true)]);
+  }
+
+  /** The library queues the update until idle; show the fresh status when it settles. */
+  async updateAgent(info: AgentInfo) {
+    if (this.updatingAgent || this.agentBusy || this.signingIn) return;
+    this.error = null;
+    this.notice = null;
+    this.updatingAgent = info.id;
+    try {
+      const version = await call(this.#commands.agentUpdate(info.id));
+      await this.checkAgain(info.id);
+      if (this.info?.id === info.id) this.notice = `${info.name} installed version: ${version}.`;
+    } catch (failure) {
+      await this.readStatus(info.id);
+      if (this.info?.id === info.id) this.error = message(failure);
+    } finally {
+      this.updatingAgent = null;
+    }
   }
 
   /** Run the agent CLI's own sign-in; its status shows again when it ends. */

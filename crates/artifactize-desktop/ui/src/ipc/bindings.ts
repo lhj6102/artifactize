@@ -60,6 +60,10 @@ branch: string } |
 { kind: "folder"; path: PathKey } | null) => typedError<{ engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null, Failure>(__TAURI_INVOKE("chat_default_target", { worktree, branch })),
 	/**  List saved sessions newest first. `null` applies no worktree or query filter. */
 	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
+	/**  List agent-owned sessions for one folder, subject to Workspace Trust. */
+	chatAgentSessions: (workspace: PathKey) => typedError<ChatAgentSessions, Failure>(__TAURI_INVOKE("chat_agent_sessions", { workspace })),
+	/**  Open and save one agent-owned session before the common conversation view attaches. */
+	chatOpenAgentSession: (workspace: PathKey, agent: string, id: string) => typedError<OpenAgentChat, Failure>(__TAURI_INVOKE("chat_open_agent_session", { workspace, agent, id })),
 	/**  Live branches known through Runs, launch, or saved Chat sessions; ignores Verify search. */
 	chatBranches: () => typedError<ChatBranch[], Failure>(__TAURI_INVOKE("chat_branches")),
 	/**  Acknowledge the latest settled outcome for this machine user. */
@@ -319,6 +323,8 @@ branch: string } |
 	agentLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("agent_login_cancel", { signIn }),
 	/**  Sign the agent's CLI out with its own command; returns its sign-in as it then reports it. */
 	agentLogout: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_logout", { agent })),
+	/**  Queue the CLI’s own updater on the Chat host and return the freshly read version. */
+	agentUpdate: (agent: string) => typedError<string, Failure>(__TAURI_INVOKE("agent_update", { agent })),
 	/**  List all built-in ACP presets, Registry-installed, and custom ACP Chat agents. */
 	chatAgentsList: () => typedError<ChatAgentCatalogEntry[], Failure>(__TAURI_INVOKE("chat_agents_list")),
 	/**  Probe one ACP Chat agent strictly inside an empty private tempdir. */
@@ -404,6 +410,7 @@ export type AgentInfo = {
 	program: string,
 	keptBy: string,
 	installUrl: string,
+	supportsUpdate: boolean,
 	signIn: AgentSignIn,
 	chat: AgentChat,
 	review: AgentReview,
@@ -558,6 +565,19 @@ export type ChatAgentModel = {
 	displayName: string,
 	efforts: string[],
 	defaultEffort: string | null,
+};
+
+export type ChatAgentSession = {
+	id: string,
+	agent: string,
+	agentName: string,
+	title: string,
+	updatedAt: string | null,
+};
+
+export type ChatAgentSessions = {
+	sessions: ChatAgentSession[],
+	trustRequired: ChatTrustRequirement[],
 };
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
@@ -1211,6 +1231,8 @@ export type Notice_Serialize = {
 	error: boolean,
 	viewer?: ViewerLaunch | null,
 };
+
+export type OpenAgentChat = { kind: "opened"; data: string } | { kind: "trustRequired"; data: ChatTrustRequirement };
 
 export type OpenReview = {
 	view: HumanView,

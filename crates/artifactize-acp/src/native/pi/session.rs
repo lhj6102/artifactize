@@ -1,16 +1,8 @@
-//! Pi session discovery and selectable native model/reasoning settings.
-
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
-};
+//! Pi selectable native model and reasoning settings.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-
-use crate::platform;
 
 use super::{
     Result,
@@ -19,9 +11,6 @@ use super::{
 
 pub(super) const MODEL: &str = "model";
 pub(super) const THINKING: &str = "thought_level";
-
-/// Only the first transcript record is needed for a lookup; a broken file must not drive reads.
-const MAX_HEADER: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,63 +127,4 @@ impl Settings {
     pub fn supports_level(&self, level: &str) -> bool {
         self.levels.iter().any(|candidate| candidate == level)
     }
-}
-
-#[derive(Deserialize)]
-struct Header {
-    #[serde(rename = "type")]
-    kind: String,
-    id: String,
-    #[serde(deserialize_with = "platform::path_serde::deserialize_external")]
-    cwd: PathBuf,
-}
-
-pub(super) fn find_session(current_file: &str, id: &str, cwd: &Path) -> Result<PathBuf> {
-    let session_file =
-        platform::external_path(current_file).map_err(|_| "Invalid Pi session path.")?;
-    let dir = session_file
-        .parent()
-        .filter(|path| path.is_absolute())
-        .ok_or("Invalid Pi session directory.")?;
-    let directory =
-        platform::open_directory(dir).map_err(|_| "Cannot open the Pi session directory.")?;
-    let files =
-        platform::read_dir(&directory).map_err(|_| "Cannot list the Pi session directory.")?;
-    let workspace =
-        platform::open_verified_worktree(cwd).map_err(|_| "Cannot open the Pi workspace.")?;
-    // Pi's default files are named <timestamp>_<session-id>.jsonl. An exact UUID suffix avoids
-    // opening unrelated transcripts. The header is authoritative for both the ID and the cwd.
-    let suffix = format!("_{id}.jsonl");
-    files
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with(&suffix))
-        })
-        .find_map(|entry| {
-            let name = entry.file_name();
-            let component = platform::files::EntryName::new(&name)?;
-            let file = platform::files::open_entry(&directory, &component).ok()?;
-            let header = header(file)?;
-            (header.kind == "session"
-                && header.id == id
-                && header.cwd.is_absolute()
-                && platform::same_directory(&workspace, &header.cwd).unwrap_or(false))
-            .then(|| dir.join(name))
-        })
-        .ok_or_else(|| "Pi session is not available in this workspace.".into())
-}
-
-fn header(file: File) -> Option<Header> {
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut reader = BufReader::new(file).take(MAX_HEADER);
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).ok()?;
-    line.ends_with(b"\n")
-        .then(|| serde_json::from_slice(&line).ok())
-        .flatten()
 }

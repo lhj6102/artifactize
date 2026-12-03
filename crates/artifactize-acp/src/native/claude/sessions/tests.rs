@@ -1,0 +1,122 @@
+use std::{
+    fs,
+    io::Write,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use super::*;
+
+const SESSION: &str = "412b4419-3269-4877-bfd2-257ed514954a";
+const FOREIGN: &str = "95377b8f-eb17-4b97-98dc-64786851129a";
+
+fn write_line(file: &mut File, line: Value) {
+    writeln!(file, "{line}").unwrap();
+}
+
+#[test]
+fn list_matches_the_transcript_cwd_even_when_project_slugs_collide() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = fixture.path().join("team-app");
+    let other = fixture.path().join("team").join("app");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let root = fixture.path().join("claude-config");
+    let paths = project_directories(&root, &workspace);
+    assert_eq!(paths, project_directories(&root, &other));
+    let dir = &paths[0];
+    fs::create_dir_all(dir).unwrap();
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"user", "sessionId": SESSION,
+        "cwd": platform::path_text(&workspace), "message": {"content":"Initial prompt"}}),
+    );
+    let padding = vec![b' '; 2 * SAMPLE_BYTES as usize];
+    file.write_all(&padding).unwrap();
+    writeln!(file).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"custom-title", "sessionId": SESSION,
+        "customTitle":"Native label"}),
+    );
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(1_735_689_600))
+        .unwrap();
+    let mut file = File::create(dir.join(format!("{FOREIGN}.jsonl"))).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"user", "sessionId":FOREIGN,
+        "cwd":platform::path_text(&other), "message":{"content":"Not for this workspace"}}),
+    );
+    let sessions = list_in(&root, &workspace).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, SESSION);
+    assert_eq!(sessions[0].title.as_deref(), Some("Native label"));
+    assert_eq!(
+        sessions[0].updated_at.as_deref(),
+        Some("2025-01-01T00:00:00Z")
+    );
+    assert!(replay_in(&root, &workspace, FOREIGN).is_err());
+}
+
+#[test]
+fn replay_emits_the_user_assistant_and_tool_history_but_not_sidechains() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("claude-config");
+    let cwd = fixture.path();
+    let dir = &project_directories(&root, cwd)[0];
+    fs::create_dir_all(dir).unwrap();
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"user", "cwd":platform::path_text(cwd), "sessionId":SESSION,
+        "message":{"content":[{"type":"text", "text":"Prior question"}]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"assistant", "message":{"content":[
+            {"type":"text", "text":"Prior reply"},
+            {"type":"tool_use", "id":"toolu_one", "name":"Bash", "input":{"command":"show"}}
+        ]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"user", "message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_one", "content":"Prior tool output"}
+        ]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"assistant", "isSidechain":true,
+        "message":{"content":[{"type":"text", "text":"Sidechain"}]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"user", "isMeta":true, "message":{"content":"Metadata"}}),
+    );
+    writeln!(file, "{{invalid").unwrap();
+    drop(file);
+
+    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let kinds: Vec<_> = updates
+        .iter()
+        .map(|update| update["sessionUpdate"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message_chunk",
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update"
+        ]
+    );
+    assert_eq!(updates[0]["content"]["text"], "Prior question");
+    assert_eq!(updates[1]["content"]["text"], "Prior reply");
+    assert_eq!(updates[3]["toolCallId"], "toolu_one");
+    assert_eq!(updates[3]["status"], "completed");
+}
+
+#[test]
+fn project_slug_uses_claude_ascii_replacement_of_utf16_units() {
+    assert_eq!(slug("/team app/project_🦀"), "-team-app-project---");
+}

@@ -47,6 +47,7 @@ pub(crate) struct Install {
 pub(crate) struct Output {
     pub status: ProcessOutcome,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// Bound each retained stream independently while continuing to drain noisy probes.
@@ -345,6 +346,64 @@ pub(crate) async fn run_isolated(
     collect(&mut child, deadline, cancel).await
 }
 
+/// Run an installed updater in place. The verified-image launch stages a copy; a self-updater
+/// must see its real executable or package path to find and replace the actual installation.
+pub(crate) async fn run_update(
+    spec: &AgentSpec,
+    args: &[&str],
+    cwd: &Path,
+    worktree: Option<&Path>,
+    environment: &BTreeMap<OsString, OsString>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> io::Result<Output> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let env = platform::environment::for_child(environment);
+    let program = process::resolve_with(Path::new(&spec.program), cwd, |name| {
+        platform::environment::lookup(&env, name).map(ToOwned::to_owned)
+    })?;
+    let sources = Sources::discover(worktree)?;
+    let check = |path: &Path| {
+        sources.check(path)?;
+        if platform::launch_source::repository_root(path)?.is_some() {
+            return Err(crate::LaunchError::from(
+                "Agent updates require a CLI installed outside repositories",
+            ));
+        }
+        Ok(())
+    };
+    check(program.path()).map_err(io::Error::other)?;
+    check(program.canonical_path()).map_err(io::Error::other)?;
+    platform::launch_source::check_aliases(program.path(), check).map_err(io::Error::other)?;
+    let mut env = env.into_owned();
+    // Package managers and other tools the updater looks up must not come from a project either.
+    platform::environment::retain_path_entries(&mut env, |entry| {
+        let Ok(target) = platform::canonicalize(entry) else {
+            return false;
+        };
+        [target.as_path(), entry].into_iter().all(|directory| {
+            sources.check(directory).is_ok()
+                && platform::launch_source::checkout_root(directory)
+                    .is_ok_and(|root| root.is_none())
+        })
+    });
+    let mut command = program.command(args)?;
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut child = process::spawn_windowless(command).await?;
+    collect(&mut child, deadline, cancel).await
+}
+
 pub(crate) async fn install(command: Install) -> io::Result<Output> {
     let mut child = process::spawn_now(installer_command(&command)?).await?;
     collect(&mut child, command.timeout, CancellationToken::new()).await
@@ -367,15 +426,15 @@ async fn collect(
 ) -> io::Result<Output> {
     child.stdin().take();
     let stdout = child.stdout().take().expect("probe stdout is piped");
-    let mut stderr = child.stderr().take().expect("probe stderr is piped");
+    let stderr = child.stderr().take().expect("probe stderr is piped");
     let reading = async {
-        let mut discarded = tokio::io::sink();
-        let (status, stdout, _) = tokio::try_join!(
-            child.wait_leader(),
-            capture(stdout),
-            tokio::io::copy(&mut stderr, &mut discarded),
-        )?;
-        Ok(Output { status, stdout })
+        let (status, stdout, stderr) =
+            tokio::try_join!(child.wait_leader(), capture(stdout), capture(stderr))?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
     let result = tokio::select! {
         _ = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),

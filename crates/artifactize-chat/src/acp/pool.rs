@@ -199,6 +199,19 @@ impl Pool {
             .collect()
     }
 
+    /// Remove the parked children of a CLI before it updates.
+    pub fn take_agent(&self, agent: &str) -> Vec<WarmChild> {
+        let mut entries = self.entries.lock().expect("ACP warm pool lock");
+        let ids: Vec<_> = entries
+            .iter()
+            .filter(|(_, child)| child.agent_id.as_str() == agent)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| entries.remove(&id))
+            .collect()
+    }
+
     /// Drain all warm children (called on `Chat::close()`).
     pub fn drain_all(&self) -> Vec<WarmChild> {
         let mut entries = self.entries.lock().expect("ACP warm pool lock");

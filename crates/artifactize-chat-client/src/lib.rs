@@ -215,6 +215,19 @@ impl Client {
             .ok_or_else(|| Error::Refused("The Chat daemon did not start.".into()))
     }
 
+    /// Run the built-in agent's own updater when its Chat turns are idle. Returns the
+    /// installed version read on the Chat host after the updater exits.
+    pub async fn update_agent(
+        &self,
+        agent: AgentId,
+        repo: Option<PathBuf>,
+    ) -> Result<String, Error> {
+        match self.call(Request::UpdateAgent { agent, repo }).await? {
+            Reply::AgentVersion(version) => Ok(version),
+            _ => Err(Error::Protocol),
+        }
+    }
+
     /// Send one typed request only to a daemon that already runs; `None` when none does. A
     /// client that only looks something up need not start Chat for it.
     pub async fn call_if_running(&self, request: Request) -> Result<Option<Reply>, Error> {
