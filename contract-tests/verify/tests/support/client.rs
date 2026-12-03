@@ -224,7 +224,28 @@ impl Host {
         tokio::time::timeout(WATCHDOG, async {
             let mut text = String::new();
             loop {
-                let page = self.tool(clause, name, args.clone()).await;
+                let result = self.result(name, args.clone()).await;
+                // A record that changed between pages expires the cursor; the error asks the
+                // client to restart the inspection, as any client of a live Run must.
+                if args.get("cursor").is_some()
+                    && result.is_error == Some(true)
+                    && result.structured_content.as_ref().is_some_and(|error| {
+                        error["message"].as_str().is_some_and(|message| {
+                            message.starts_with("Expired or foreign detail cursor")
+                        })
+                    })
+                {
+                    text.clear();
+                    args.as_object_mut()
+                        .expect("inspection arguments are an object")
+                        .remove("cursor");
+                    continue;
+                }
+                assert_ne!(result.is_error, Some(true), "{clause}: {name}: {result:?}");
+                let page = result
+                    .structured_content
+                    .expect("successful tool has structured content");
+                self.conforms(name, &page);
                 for entry in page["entries"]
                     .as_array()
                     .expect("inspection pages contain entries")

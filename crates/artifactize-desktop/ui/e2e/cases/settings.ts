@@ -208,7 +208,10 @@ export const scenarios: Scenario[] = [
     run: async (app, { data: { version, answer } }) => {
       await app.mode("Chat");
       await app.chat.discoverAgent("Antigravity");
-      await app.chat.trustWorkspace();
+      // Discovery waits for Workspace Trust: nothing of the agent's is listed before it.
+      await app.chat.trustWorkspace(async () => {
+        assert.equal(await app.chat.listsAgentSession(AGY_SAVED_TITLE), false, "the agent's sessions are not listed before the workspace is trusted");
+      });
       await app.chat.openAgentSession(AGY_SAVED_TITLE, "Antigravity");
       await app.chat.says(AGY_SAVED_PROMPT);
       await app.chat.says(AGY_SAVED_REPLY);

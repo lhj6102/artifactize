@@ -99,6 +99,11 @@ export class Chat {
     await find.click();
   }
 
+  /** Whether the Pane lists a native conversation with this visible title. */
+  listsAgentSession(title: string): Promise<boolean> {
+    return this.browser.execute((text) => [...document.querySelectorAll('[aria-label="Chats"] button')].some((row) => row.textContent?.includes(text)), title);
+  }
+
   /** Open a listed native conversation by its visible title and agent. */
   async openAgentSession(title: string, agent: string): Promise<void> {
     const row = this.browser.$('[aria-label="Chats"]').$(`button*=${title}`);
