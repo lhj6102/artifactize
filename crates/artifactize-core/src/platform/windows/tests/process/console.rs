@@ -85,8 +85,8 @@ async fn run_worker_probe() {
 #[test]
 #[ignore = "launched as a desktop handoff by the detached parent"]
 fn handoff_probe() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", WINDOW_PROBE, "--ignored", "--nocapture"])
+    let output = crate::test_os::isolated_test_command(WINDOW_PROBE, &[])
+        .arg("--ignored")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
