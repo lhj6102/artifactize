@@ -512,7 +512,7 @@ export type BuiltinViewer = "files" | "markdown" | "artifactize";
 
 /**  An eval at a glance, from the library's [`monitor::Card`]. */
 export type CardView = {
-	instruction: string,
+	instruction: InstructionPart[],
 	/**  `None` until the eval has a result. */
 	result: ResultEntry[] | null,
 	/**  The whole result as saved, for Debug. */
@@ -824,7 +824,7 @@ export type DeclaredEval = {
 	id: string,
 	kind: Profile,
 	title: string,
-	criteria: string | null,
+	criteria: InstructionPart[] | null,
 	reads: string[],
 };
 
@@ -1020,7 +1020,7 @@ export type HumanView = {
 	meta: string,
 	/**  For a follower: which request and repository its actions go to. */
 	shared: string | null,
-	instruction: string,
+	instruction: InstructionPart[],
 	/**  Identifiers, the repository, the claim and the raw owner schemas. */
 	technical: Field[],
 	mark: Mark,
@@ -1042,6 +1042,11 @@ export type HumanView = {
 	 */
 	read: number,
 };
+
+/**  A piece of an instruction as the window draws it: its own text, or an Artifact it names. */
+export type InstructionPart = { kind: "text"; text: string } | 
+/**  An Artifact the instruction names, with its path where it is known. */
+{ kind: "artifact"; name: string; path: string | null };
 
 /**  A cancellable job of one Human action, numbered by the frontend. */
 export type JobId = number;

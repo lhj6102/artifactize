@@ -11,6 +11,7 @@
   import type { Attachment } from "svelte/attachments";
   import { call, useIpc, type DetailView, type Field, type RunPanel } from "../ipc/client";
   import Icon from "../shell/Icon.svelte";
+  import Instruction from "../shell/Instruction.svelte";
   import Section from "../shell/Section.svelte";
   import { markIcon, statusIcon } from "../shell/icons";
   import { tone } from "../shell/tone";
@@ -22,6 +23,7 @@
     run = null,
     path = true,
     debugFacts = [],
+    opener = () => null,
     log = $bindable(),
   }: {
     detail: DetailView;
@@ -30,6 +32,9 @@
     debugFacts?: [string, string][];
     /** An Artifact's Path is shown: a Current shows its Definition instead. */
     path?: boolean;
+    /** What opening an Artifact its instruction names does here, or `null` when it cannot
+     * open here (D-INS-13). */
+    opener?: (name: string) => (() => void) | null;
     /** The log rather than the Summary; the caller owns it. */
     log: boolean;
   } = $props();
@@ -256,7 +261,7 @@
           {#if cost}<span class="cost">{cost}</span>{/if}
         </p>
       {/if}
-      {#if card.instruction}<p class="instruction">{card.instruction}</p>{/if}
+      {#if card.instruction.length > 0}<p class="instruction"><Instruction parts={card.instruction} {opener} /></p>{/if}
       <div class="sections">
         {#if hasResult}
           <Section name="Result">

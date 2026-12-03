@@ -295,6 +295,7 @@
       onfocus={() => (m.focus = "detail")}
       ontab={showTab}
       onopen={openNode}
+      reference={(name) => m.reference(name, (shown) => source !== null && keyOf(shown) === keyOf(source), openNode)}
       onback={closeDetail}
       ongone={() => (m.opened = null)}
     />

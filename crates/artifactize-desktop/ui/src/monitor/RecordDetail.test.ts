@@ -4,7 +4,7 @@
 // Path, with every other fact, what it waits for included, under Debug. A Run's leads with its
 // Outcome and what it waits for.
 import { cleanup, fireEvent, screen } from "@testing-library/svelte";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CardView, DetailView } from "../ipc/client";
 import { renderHosted } from "../test-host";
 import RecordDetail from "./RecordDetail.svelte";
@@ -12,14 +12,14 @@ import RecordDetail from "./RecordDetail.svelte";
 beforeEach(() => localStorage.clear());
 afterEach(cleanup);
 
-const render = (props: { detail: DetailView }) => renderHosted(RecordDetail, { log: false, ...props });
+const render = (props: { detail: DetailView; opener?: (name: string) => (() => void) | null }) => renderHosted(RecordDetail, { log: false, ...props });
 /** The header rows of the sections shown, in order, and whether each is unfolded. */
 const rows = () => screen.queryAllByRole("button", { expanded: true }).concat(screen.queryAllByRole("button", { expanded: false }))
   .sort((one, other) => (one.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
   .map((row) => `${row.textContent?.trim()}${row.getAttribute("aria-expanded") === "true" ? " ▾" : " ▸"}`);
 
 const card = (change: Partial<CardView> = {}): CardView => ({
-  instruction: "Check that the tests follow the test rules.",
+  instruction: [{ kind: "text", text: "Check that the tests follow the test rules." }],
   result: null,
   raw: null,
   exitCode: null,
@@ -104,6 +104,37 @@ it("shows the status with what running it cost, the instruction and the result's
   expect(screen.getByText("violations")).toBeTruthy();
   expect(screen.getByText("TEST-SEAMS · ui/src/Panel.test.ts:40")).toBeTruthy();
   expect(screen.getByText("Assert the rendered row.")).toBeTruthy();
+});
+
+it("draws each Artifact the instruction names as a link titled with its path that a click or Enter opens, and one that cannot open here without the link", async () => {
+  const opened: string[] = [];
+  const opener = vi.fn((name: string) => (name === "rules" ? () => void opened.push(name) : null));
+  render({
+    opener,
+    detail: detail({
+      card: card({
+        instruction: [
+          { kind: "text", text: "Check the tests against " },
+          { kind: "artifact", name: "rules", path: "project-rules/DEV-CODING.md" },
+          { kind: "text", text: " and " },
+          { kind: "artifact", name: "elsewhere", path: null },
+          { kind: "text", text: "." },
+        ],
+      }),
+    }),
+  });
+  const instruction = document.querySelector(".instruction")!;
+  expect(instruction.textContent).toBe("Check the tests against rules and elsewhere.");
+  const link = screen.getByRole("link", { name: "rules" });
+  expect(link.getAttribute("title")).toBe("project-rules/DEV-CODING.md");
+  expect(link.getAttribute("tabindex")).toBe("0");
+  expect(link.querySelector('[data-icon="artifact"]')).toBeTruthy();
+  // One that cannot open here is the mark and the name, titled with its name for want of a path.
+  expect(screen.queryByRole("link", { name: "elsewhere" })).toBeNull();
+  expect(screen.getByTitle("elsewhere").querySelector('[data-icon="artifact"]')).toBeTruthy();
+  await fireEvent.click(link);
+  await fireEvent.keyDown(link, { key: "Enter" });
+  expect(opened).toEqual(["rules", "rules"]);
 });
 
 it("marks a reused result REUSED in the status colour and shows what reuse saved", () => {

@@ -303,7 +303,8 @@ pub struct DeclarationEval {
     pub id: String,
     pub kind: crate::config::ProfileKind,
     pub title: String,
-    pub criteria: Option<String>,
+    /// An Agent or Human eval's instruction, a runtime eval's command.
+    pub criteria: Option<crate::scope::Instruction>,
     pub reads: Vec<String>,
 }
 
@@ -324,7 +325,11 @@ impl From<graph_structure::Structure> for DeclarationView {
                     id: id.to_string(),
                     kind,
                     title: eval.title,
-                    criteria: eval.instruction.or(command),
+                    criteria: if eval.instruction.is_some() {
+                        Some(eval.shown_instruction)
+                    } else {
+                        command.map(crate::scope::Instruction::text)
+                    },
                     reads: eval
                         .reads
                         .into_iter()

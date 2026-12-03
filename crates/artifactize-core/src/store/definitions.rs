@@ -149,6 +149,18 @@ pub struct Artifact {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+impl Artifact {
+    /// Its path as its PATH names it, `.` for the worktree's root; `None` when not saved.
+    pub fn shown_path(&self) -> Option<String> {
+        self.path.value().map(|path| {
+            if path.local().is_some_and(|path| path.as_os_str().is_empty()) {
+                ".".into()
+            } else {
+                path.to_string()
+            }
+        })
+    }
+}
 // Schema 10's older readers accept a null kind and preserve the URI path. The new reader
 // recovers Live from that typed path, whose spelling is the source of truth for its kind.
 fn saved_kind<S: Serializer>(

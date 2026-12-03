@@ -2,8 +2,9 @@
   // The Artifactize Viewer (J-VIEWER-ARTIFACTIZE, D-VIEW-5): what the project declares under the
   // Artifact, not a Run: a node per declared Artifact and its references as plain connections,
   // panned and zoomed as Verify's graph is. A click on an Artifact opens its panel at the right:
-  // its evals with their kind, title, criteria and the Artifacts they read. While pointing, a
-  // click on an Artifact or an eval appends its ID.
+  // its evals with their kind, title, criteria and the Artifacts they read; an Artifact the
+  // criteria name opens its panel. While pointing, a click on an Artifact or an eval appends its
+  // ID.
   import { SvelteFlow, useSvelteFlow, type Edge, type Node } from "@xyflow/svelte";
   import type { Attachment } from "svelte/attachments";
   import "@xyflow/svelte/dist/style.css";
@@ -11,6 +12,7 @@
   import GraphTools from "../monitor/GraphTools.svelte";
   import { layered } from "../monitor/layout";
   import DeclaredNode from "./DeclaredNode.svelte";
+  import Instruction from "../shell/Instruction.svelte";
   import { getViewerState } from "./viewer-state.svelte";
 
   const v = getViewerState();
@@ -57,6 +59,29 @@
     else state.selected = selected === name ? null : name;
   }
 
+  let canvas: HTMLElement | undefined;
+
+  /** An Artifact reference in an eval's criteria (D-VIEW-5): while pointing it points that
+   * Artifact; otherwise it opens that Artifact's panel and brings its node to the middle of the
+   * canvas left of the panel, the zoom kept. `null` for an Artifact this graph does not draw. */
+  function reference(name: string): (() => void) | null {
+    const at = places.get(name);
+    if (!graph?.nodes.some((node) => node.name === name) || !at) return null;
+    return () => {
+      if (v.pointing) {
+        void v.point(name);
+        return;
+      }
+      state.selected = name;
+      const box = canvas?.getBoundingClientRect();
+      if (!box) return;
+      const zoom = flow.getZoom();
+      const panel = canvas?.parentElement?.querySelector<HTMLElement>(":scope > .panel");
+      const left = box.width - (panel?.offsetWidth ?? 0);
+      void flow.setViewport({ x: left / 2 - (at.x + SIZE.width / 2) * zoom, y: box.height / 2 - (at.y + SIZE.height / 2) * zoom, zoom });
+    };
+  }
+
   function pointEval(event: MouseEvent, id: string) {
     if (!v.pointing) return;
     event.preventDefault();
@@ -76,6 +101,7 @@
       class="canvas"
       class:far={cell < GRID_SHOWN}
       aria-label="Declared graph"
+      bind:this={canvas}
       style:background-size="{cell}px {cell}px"
       style:background-position="{camera.x}px {camera.y}px"
       {@attach gridCell}
@@ -109,9 +135,9 @@
               <p class="id"><span class="mono">{each.id}</span><span class="tag">{each.kind}</span></p>
               <p class="label">Title</p>
               <p>{each.title}</p>
-              {#if each.criteria}
+              {#if each.criteria?.length}
                 <p class="label">Criteria</p>
-                <p class="criteria">{each.criteria}</p>
+                <p class="criteria"><Instruction parts={each.criteria} opener={reference} /></p>
               {/if}
               {#if each.reads?.length}
                 <p class="label">Reads</p>

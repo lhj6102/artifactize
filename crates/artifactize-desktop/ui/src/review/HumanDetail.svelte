@@ -23,6 +23,7 @@
   import { useCommands } from "../shell/commands.svelte";
   import { chord, composing, editable, plain } from "../shell/keys";
   import Icon from "../shell/Icon.svelte";
+  import Instruction from "../shell/Instruction.svelte";
 
   let {
     review,
@@ -32,6 +33,7 @@
     onback,
     onsubmitted,
     onopenreview,
+    opener = null,
   }: {
     review: Review;
     /** Its screen is shown: only then it offers palette commands. */
@@ -45,7 +47,17 @@
     onsubmitted?: (settled: Settled) => void;
     /** Shown outside Review (a Human eval's tab in the Detail): open it there (D-REV-11). */
     onopenreview?: () => void;
+    /** What opening an Artifact its instruction names does here (D-INS-13); by default, in
+     * Review, that Artifact's viewer tool runs while the tools can (D-REV-13). */
+    opener?: ((name: string) => (() => void) | null) | null;
   } = $props();
+  const opens = $derived(
+    opener ??
+      ((name: string) => {
+        const index = review.viewerOf(name);
+        return index === null ? null : () => void review.run(index);
+      }),
+  );
   const app = getAppState();
   const { sections } = app;
   const h = new HumanDetailState();
@@ -175,7 +187,7 @@
         {/if}
         <!-- The request asks, unboxed: the instruction, the tools, Debug. -->
         <div class="request" role="region" aria-label="Instruction" onfocusin={() => (review.area = "tools")}>
-          <p class="text">{view.instruction}</p>
+          <p class="text"><Instruction parts={view.instruction} opener={opens} /></p>
           {#if view.shared}<p class="shared">{view.shared}</p>{/if}
           {#if view.tools.length > 0}<Tools {review} />{/if}
           <div class="debug">

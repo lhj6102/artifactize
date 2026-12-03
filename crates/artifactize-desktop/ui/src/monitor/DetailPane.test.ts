@@ -397,7 +397,7 @@ it("folds an eval Summary's technical facts under Debug, which t shows and hides
       ? {
           ...view("e:app/lint", "app/lint · Check"),
           sections: [{ name: "request", title: "Request", fields: [{ key: "Status", value: "GREEN" }, { key: "Request", value: "run-a-3" }], waits: [] }],
-          card: { instruction: "Check lint.", result: null, raw: null, error: null, exitCode: 0, reused: false, took: "2s", tokens: null, model: null },
+          card: { instruction: [{ kind: "text", text: "Check lint." }], result: null, raw: null, error: null, exitCode: 0, reused: false, took: "2s", tokens: null, model: null },
         }
       : null,
   );
@@ -414,6 +414,36 @@ it("folds an eval Summary's technical facts under Debug, which t shows and hides
   expect(screen.getByRole("button", { name: /Debug/ }).getAttribute("aria-expanded")).toBe("true");
   await fireEvent.keyDown(heading, { key: "t" });
   await waitFor(() => expect(screen.queryByText("run-a-3")).toBeNull());
+});
+
+it("opens an Artifact its eval's instruction names as the caller says, the keyboard staying in the Detail, and links one the graph does not draw to nothing", async () => {
+  mockIPC((command, args) =>
+    command === "detail_row"
+      ? rowOf(args)
+      : command === "detail"
+      ? {
+          ...view("e:app/lint", "app/lint · Check"),
+          card: {
+            instruction: [{ kind: "text", text: "Check " }, { kind: "artifact", name: "core", path: "core/" }, { kind: "text", text: " and " }, { kind: "artifact", name: "gone", path: null }],
+            result: null, raw: null, error: null, exitCode: null, reused: false, took: null, tokens: null, model: null,
+          },
+        }
+      : null,
+  );
+  const opened: string[] = [];
+  const reference = vi.fn((name: string) => (name === "core" ? () => void opened.push(name) : null));
+  renderHosted(DetailPane, {
+    source: RUN, revision: 1, branch: null, node: "a:app", tab: "e:app/lint", focused: false, active: true, reference,
+    review: () => undefined, openReview: vi.fn(), onfocus: vi.fn(), ontab: vi.fn(), onback: vi.fn(), ongone: vi.fn(),
+  });
+  const link = await screen.findByRole("link", { name: "core" });
+  expect(screen.queryByRole("link", { name: "gone" })).toBeNull();
+  link.focus();
+  await fireEvent.click(link);
+  expect(opened).toEqual(["core"]);
+  // The keyboard goes to the Detail itself, which then shows the opened Artifact.
+  await waitFor(() => expect(document.activeElement).not.toBe(link));
+  expect(document.activeElement?.contains(link)).toBe(true);
 });
 
 it("lets go of a Detail whose node the Run no longer has", async () => {

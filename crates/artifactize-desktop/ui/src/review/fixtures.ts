@@ -54,7 +54,7 @@ export function humanView(stage: HumanView["stage"], overrides: Partial<HumanVie
     artifact: "release",
     meta: stage === "claim" ? "WAITING_HUMAN · unclaimed · waiting 3s" : "WAITING_HUMAN · claimed by you (alice) · waiting 3s",
     shared: null,
-    instruction: "Read the release notes and approve them.",
+    instruction: [{ kind: "text", text: "Read the release notes and approve them." }],
     technical: [{ key: "Request", value: "run-a-2" }],
     mark: { status: "WAITING_HUMAN", glyph: "?" },
     stage,

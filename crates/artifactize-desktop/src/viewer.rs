@@ -574,7 +574,7 @@ struct DeclaredEval {
     id: String,
     kind: crate::detail::Profile,
     title: String,
-    criteria: Option<String>,
+    criteria: Option<Vec<crate::detail::InstructionPart>>,
     reads: Vec<String>,
 }
 
@@ -604,7 +604,7 @@ pub async fn viewer_declarations(
                         id: eval.id,
                         kind: eval.kind.into(),
                         title: eval.title,
-                        criteria: eval.criteria,
+                        criteria: eval.criteria.as_ref().map(crate::detail::instruction),
                         reads: eval.reads,
                     })
                     .collect(),

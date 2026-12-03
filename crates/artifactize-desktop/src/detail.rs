@@ -10,6 +10,7 @@ use crate::{
 use artifactize_core::{
     config::ProfileKind,
     monitor::{self, NodeId, Section, Target},
+    scope::{self, Instruction},
 };
 use serde::Serialize;
 use specta::Type;
@@ -122,11 +123,40 @@ pub struct ResultItem {
     pub fields: Vec<Field>,
 }
 
+/// A piece of an instruction as the window draws it: its own text, or an Artifact it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum InstructionPart {
+    Text {
+        text: String,
+    },
+    /// An Artifact the instruction names, with its path where it is known.
+    Artifact {
+        name: String,
+        path: Option<String>,
+    },
+}
+
+/// The library's instruction as the window's parts.
+pub fn instruction(shown: &Instruction) -> Vec<InstructionPart> {
+    shown
+        .parts
+        .iter()
+        .map(|part| match part {
+            scope::InstructionPart::Text(text) => InstructionPart::Text { text: text.clone() },
+            scope::InstructionPart::Artifact(name) => InstructionPart::Artifact {
+                name: name.to_string(),
+                path: shown.paths.get(name).cloned(),
+            },
+        })
+        .collect()
+}
+
 /// An eval at a glance, from the library's [`monitor::Card`].
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CardView {
-    pub instruction: String,
+    pub instruction: Vec<InstructionPart>,
     /// `None` until the eval has a result.
     pub result: Option<Vec<ResultEntry>>,
     /// The whole result as saved, for Debug.
@@ -170,7 +200,7 @@ pub fn issue_entries(issues: &[artifactize_core::inspect::Issue]) -> Vec<ResultE
 impl From<monitor::Card> for CardView {
     fn from(card: monitor::Card) -> Self {
         Self {
-            instruction: card.instruction,
+            instruction: instruction(&card.instruction),
             result: card.issues.as_deref().map(issue_entries),
             raw: card.raw,
             exit_code: card.exit_code,
@@ -366,7 +396,7 @@ pub fn view(
         }),
         sections,
         evidence,
-        card: request.map(|view| monitor::card(view, now).into()),
+        card: request.map(|view| monitor::card(run, view, now).into()),
     }
 }
 

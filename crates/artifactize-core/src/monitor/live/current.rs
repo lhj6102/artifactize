@@ -395,7 +395,7 @@ fn declared(config: &RepoConfig) -> Current {
             state: EvalCondition::Unreviewed,
             reason: UNCHECKED.into(),
             card: card(
-                eval.declaration.instruction().unwrap_or(""),
+                crate::scope::Instruction::declared(config, eval),
                 profile,
                 Plan::Unchecked,
                 None,
@@ -454,7 +454,7 @@ fn profile(profile: &Profile) -> String {
 }
 
 fn card(
-    instruction: &str,
+    instruction: crate::scope::Instruction,
     profile: &Profile,
     plan: Plan,
     reused: Option<&Execution>,
@@ -462,7 +462,7 @@ fn card(
 ) -> Card {
     let result = reused.and_then(Execution::result);
     Card {
-        instruction: instruction.to_owned(),
+        instruction,
         issues: result.map(ExecutionResult::issues),
         raw: result.map(model::raw),
         exit_code: result.and_then(ExecutionResult::exit_code),
@@ -757,7 +757,8 @@ fn forecast(
     found.observed_at = Some(now);
     found.state = eval.state;
     found.reason.clone_from(&eval.reason);
-    found.card = card(&found.card.instruction, &eval.profile, plan, reused, now);
+    let instruction = std::mem::take(&mut found.card.instruction);
+    found.card = card(instruction, &eval.profile, plan, reused, now);
     found.facts = facts;
 }
 

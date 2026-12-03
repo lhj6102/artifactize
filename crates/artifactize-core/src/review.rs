@@ -408,6 +408,24 @@ impl Job {
     }
 }
 
+/// The request's instruction with the Artifacts it names, each with its path as its Human
+/// definition recorded it.
+pub fn instruction(request: &Request) -> crate::scope::Instruction {
+    let recorded = request
+        .human_definition
+        .as_ref()
+        .and_then(|definition| definition.artifacts.value());
+    crate::scope::Instruction::saved(
+        request.payload.instruction(),
+        request.references.values(),
+        |name| {
+            recorded
+                .and_then(|artifacts| artifacts.get(name))
+                .and_then(crate::store::definitions::Artifact::shown_path)
+        },
+    )
+}
+
 /// Declared Human tools in the eval scope, named like the registry.
 pub fn tools(request: &Request) -> Vec<Tool> {
     request
