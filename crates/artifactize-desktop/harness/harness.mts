@@ -209,7 +209,7 @@ async function rendered(browser: WebdriverIO.Browser, screen: Screen) {
       }
       if (entry === "review") {
         const review = document.querySelector(`main[aria-label="Review"]:not([hidden]) [aria-label="Review's main area"]`);
-        return !!review?.querySelector('[aria-label="Human review"] .instruction');
+        return !!review?.querySelector('[aria-label="Human review"] [aria-label="Instruction"]');
       }
       return !!main?.querySelector('.graph .svelte-flow__node[data-id="a:release"]');
     }, screen), { timeout: LAUNCH_TIMEOUT, timeoutMsg: `${screen} fixture content did not render` });
