@@ -16,19 +16,22 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config,
-    human::{self, Submission},
+    config, human, inspect,
+    limits::Limits,
     monitor::live,
     project::{self, VerifyOptions, selection::Selection, verify::reserve},
-    review::ArtifactDeclarations,
+    review::{self, Answer, ArtifactDeclarations, DraftEdit, Job, Outcome},
     runs::Origin,
     runtime::Verdict,
     store::{self, Receipts},
-    types::{ArtifactName, RunId, Timestamp},
+    types::{ArtifactName, RequestId, RequestStatus, ReviewerId, RunId, RunStatus, Timestamp},
 };
 
 const WORKSPACE_SIZES: [usize; 4] = [1_000, 2_000, 4_000, 8_000];
 const ACTION_COUNTS: [usize; 4] = [1, 2, 4, 8];
+// Two Runs share these requests. Even at the largest H, the other Run is not empty.
+const HUMAN_RUN_SIZES: [usize; 4] = [32, 64, 128, 256];
+const HUMAN_REQUESTS: usize = HUMAN_RUN_SIZES[HUMAN_RUN_SIZES.len() - 1] + 1;
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static DECLARATIONS: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +40,8 @@ static DECLARATION_SCOPE: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
 static WORKSPACES: AtomicU64 = AtomicU64::new(0);
 static CONTENT: AtomicU64 = AtomicU64::new(0);
 static SQL_STEPS: AtomicU64 = AtomicU64::new(0);
+static COUNT_CONNECTION_SQL: AtomicBool = AtomicBool::new(false);
+static RUN_DEFINITIONS: AtomicU64 = AtomicU64::new(0);
 static FILE_READS: Mutex<Option<BTreeMap<PathBuf, u64>>> = Mutex::new(None);
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 // A block can predate the measurement and be freed during it. Track the live total
@@ -67,9 +72,31 @@ pub(crate) fn workspace_read() {
     count(&WORKSPACES, 1);
 }
 
-/// Rows a Review read's request statement stepped through.
+/// VM steps for a Review page or count's request statement. Action and CLI listing samples
+/// use the connection-level counter instead, so that a statement never counts twice.
 pub(crate) fn sql_steps(steps: i32) {
-    count(&SQL_STEPS, u64::try_from(steps).unwrap_or_default());
+    if !COUNT_CONNECTION_SQL.load(Relaxed) {
+        count(&SQL_STEPS, u64::try_from(steps).unwrap_or_default());
+    }
+}
+
+pub(crate) fn count_connection_sql(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    if COUNT_CONNECTION_SQL.load(Relaxed) {
+        // Request a callback for each VM instruction, including work in queries that do not
+        // return extra rows, such as an aggregate or a scan for a single matching request.
+        db.progress_handler(
+            1,
+            Some(|| {
+                count(&SQL_STEPS, 1);
+                false
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_definition_read() {
+    count(&RUN_DEFINITIONS, 1);
 }
 
 pub(crate) fn content_read(path: &Path) {
@@ -116,6 +143,12 @@ impl Count {
         Self::with_scope(None)
     }
 
+    fn with_sql() -> Self {
+        let count = Self::start();
+        COUNT_CONNECTION_SQL.store(true, Relaxed);
+        count
+    }
+
     fn with_scope(files: Option<BTreeSet<PathBuf>>) -> Self {
         assert!(!COUNTING.load(Relaxed));
         let checks_scope = files.is_some();
@@ -126,6 +159,7 @@ impl Count {
             &WORKSPACES,
             &CONTENT,
             &SQL_STEPS,
+            &RUN_DEFINITIONS,
             &ALLOCATED,
         ] {
             counter.store(0, Relaxed);
@@ -143,6 +177,7 @@ impl Count {
             ("declared-workspace-reads", WORKSPACES.load(Relaxed) as f64),
             ("content-reads", CONTENT.load(Relaxed) as f64),
             ("sql-steps", SQL_STEPS.load(Relaxed) as f64),
+            ("run-definition-reads", RUN_DEFINITIONS.load(Relaxed) as f64),
             ("allocated-bytes", ALLOCATED.load(Relaxed) as f64),
         ]);
         if checks_scope {
@@ -158,6 +193,7 @@ impl Count {
 impl Drop for Count {
     fn drop(&mut self) {
         COUNTING.store(false, Relaxed);
+        COUNT_CONNECTION_SQL.store(false, Relaxed);
         if self.checks_scope {
             *DECLARATION_SCOPE.lock().unwrap() = None;
         }
@@ -376,75 +412,169 @@ impl Fixture {
         ids
     }
 
-    async fn human(&self, series: &mut Series, workspace: usize) -> crate::types::RunId {
-        let run = self.reserve(&Self::selection(0)).await;
-        let view = store::read_run(&self.state, run.as_str()).await.unwrap();
-        let id = view.requests[0].id.clone();
-        let receipts = Receipts::open(&self.state, &self.repo).await.unwrap();
-        let cancellation = CancellationToken::new();
-        // Keep the owned executor alive through the sign-off and join it before removing files.
-        let (worker, actions) = tokio::join!(
-            project::verify::execute(view.run, &receipts, cancellation.clone()),
-            async {
-                let result = tokio::time::timeout(Duration::from_secs(60), async {
-                    loop {
-                        if let Ok(request) = receipts.waiting_human(&id).await {
-                            break request;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                let Ok(request) = result else {
-                    cancellation.cancel();
-                    return Err("Fixture Human request did not become answerable".to_owned());
-                };
-                let reviewer = "perf-fixture".parse().unwrap();
-                let tool = "inspect_read_selected".parse().unwrap();
-                let answer = Submission::new(Verdict::Green, vec![]).unwrap();
-
-                let counter = Count::start();
-                human::preview_tool_commands(Arc::new(request)).await?;
-                record(series, "human-open", "W", workspace, counter.finish());
-
-                let counter = Count::start();
-                human::claim(&receipts, &id, &reviewer).await?;
-                record(series, "human-claim", "W", workspace, counter.finish());
-
-                let counter = Count::start();
-                call_tool(&receipts, &id, &reviewer, &tool).await?;
-                record(series, "human-tool", "W", workspace, counter.finish());
-
-                let counter = Count::start();
-                human::submit(&receipts, &id, &reviewer, &answer, CancellationToken::new()).await?;
-                record(series, "human-submit", "W", workspace, counter.finish());
-                Ok(())
-            },
+    async fn deferred_review(&self, run: &RunId, size: usize) -> RequestId {
+        Limits::set_signoff_idle_grace(&self.state, Duration::ZERO).unwrap();
+        let admitted = store::read_run(&self.state, run.as_str()).await.unwrap();
+        assert_eq!(admitted.requests.len(), size);
+        assert_eq!(
+            admitted
+                .run
+                .definitions
+                .graph()
+                .unwrap()
+                .artifacts()
+                .count(),
+            size
         );
-        worker.unwrap();
-        actions.unwrap();
+        let receipts = Receipts::open(&self.state, &self.repo).await.unwrap();
+        // The counters cover the full process. Join the Run and close its receipts before
+        // measuring, so the scheduler and its reads never count as a person's action.
+        project::verify::execute(admitted.run, &receipts, CancellationToken::new())
+            .await
+            .unwrap();
         receipts.close().await.unwrap();
-        run
+        let finished = store::read_run(&self.state, run.as_str()).await.unwrap();
+        assert_eq!(finished.run.status(), RunStatus::Yellow);
+        let request = finished
+            .requests
+            .iter()
+            .find(|request| request.eval_id.as_str() == "selected/approve")
+            .unwrap();
+        assert_eq!(request.status(), RequestStatus::Deferred);
+        request.id.clone()
     }
 }
 
-async fn call_tool(
-    receipts: &Receipts,
-    id: &crate::types::RequestId,
-    reviewer: &crate::types::ReviewerId,
-    tool: &config::ToolName,
-) -> Result<(), String> {
-    let result = human::run_human_tool(
-        receipts,
-        id,
-        reviewer,
+async fn human_actions(
+    series: &mut Series,
+    fixture: &Fixture,
+    id: &RequestId,
+    axis: &'static str,
+    size: usize,
+) {
+    let state = &fixture.state;
+    let reviewer = "perf-fixture".parse::<ReviewerId>().unwrap();
+    let (log, mut events) = review::log::channel();
+    let run_job = |job: Job| {
+        job.run(
+            state.clone(),
+            reviewer.clone(),
+            CancellationToken::new(),
+            log.clone(),
+        )
+    };
+
+    if axis == "W" {
+        let request = review::request(state, id).await.unwrap();
+        let count = Count::start();
+        human::preview_tool_commands(request.request).await.unwrap();
+        record(series, "human-open", axis, size, count.finish());
+    }
+
+    let count = Count::with_sql();
+    let outcome = run_job(Job::Claim { id: id.clone() }).await;
+    record(series, "human-claim", axis, size, count.finish());
+    assert!(
+        matches!(&outcome, Outcome::Claimed { result: Ok((claim, true)) }
+        if claim.request_id == *id && claim.reviewer == reviewer),
+        "{outcome:?}"
+    );
+
+    for (action, verdict) in [
+        ("human-choose-red", Verdict::Red),
+        ("human-choose-green", Verdict::Green),
+    ] {
+        let count = Count::with_sql();
+        let draft = review::edit_draft(state, id, &reviewer, DraftEdit::Verdict { verdict })
+            .await
+            .unwrap();
+        record(series, action, axis, size, count.finish());
+        assert_eq!(draft.verdict, Some(verdict));
+    }
+
+    let tool = "inspect_read_selected".parse().unwrap();
+    let count = Count::with_sql();
+    let outcome = run_job(Job::Run {
+        id: id.clone(),
         tool,
-        CancellationToken::new(),
-        crate::review::log::Run::unwatched(),
-    )
-    .await?;
-    assert!(!result.is_error(), "{:?}", result.content());
-    Ok(())
+        claim: false,
+    })
+    .await;
+    record(series, "human-tool", axis, size, count.finish());
+    assert!(
+        matches!(&outcome, Outcome::Ran { result: Ok(result), .. }
+        if !result.is_error()),
+        "{outcome:?}"
+    );
+    let start = events.try_recv().unwrap();
+    assert!(
+        matches!(start.kind, review::log::Kind::Start { operation, artifact, .. }
+        if operation == "inspect.read" && artifact == "selected")
+    );
+
+    let count = Count::with_sql();
+    let outcome = run_job(Job::Release {
+        ids: vec![id.clone()],
+        quit: false,
+    })
+    .await;
+    record(series, "human-release", axis, size, count.finish());
+    assert!(
+        matches!(&outcome, Outcome::Released { failed, .. } if failed.is_empty()),
+        "{outcome:?}"
+    );
+    assert!(review::request(state, id).await.unwrap().claim.is_none());
+    let outcome = run_job(Job::Claim { id: id.clone() }).await;
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Claimed {
+                result: Ok((_, true))
+            }
+        ),
+        "{outcome:?}"
+    );
+
+    let count = Count::with_sql();
+    let draft = review::read_draft(state, id, &reviewer)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = run_job(Job::Submit {
+        id: id.clone(),
+        answer: Answer::PreparedDraft(draft),
+        claim: false,
+    })
+    .await;
+    record(series, "human-submit", axis, size, count.finish());
+    assert!(
+        matches!(&outcome, Outcome::Submitted { result: Ok(request), .. }
+        if request.id == *id && request.status() == RequestStatus::Green),
+        "{outcome:?}"
+    );
+}
+
+async fn human_run_sizes(series: &mut Series) {
+    for size in HUMAN_RUN_SIZES {
+        let fixture = Fixture::new(HUMAN_REQUESTS, HUMAN_REQUESTS - 1, 1);
+        let run = fixture.reserve(&Fixture::selection(size - 1)).await;
+        // Keep the workspace, history size and total request count fixed. The extra Run's
+        // requests need only be saved, not executed, and do not share the target's eval.
+        let other = fixture
+            .reserve(&Selection::Artifacts {
+                artifact_ids: (size..HUMAN_REQUESTS)
+                    .map(|n| format!("member-{n}").parse().unwrap())
+                    .collect(),
+            })
+            .await;
+        let other = store::read_run(&fixture.state, other.as_str())
+            .await
+            .unwrap();
+        assert_eq!(other.requests.len() + size, HUMAN_REQUESTS);
+        drop(other);
+        let request = fixture.deferred_review(&run, size).await;
+        human_actions(series, &fixture, &request, "H", size).await;
+    }
 }
 
 async fn cold_requests(series: &mut Series) {
@@ -490,7 +620,9 @@ async fn config_and_scope(series: &mut Series) {
         record(series, "detail-source", "W", workspace, count.finish());
 
         scoped(series, &fixture, graph.sites.clone(), "W", workspace, 1).await;
-        let run = fixture.human(series, workspace).await;
+        let run = fixture.reserve(&Fixture::selection(0)).await;
+        let request = fixture.deferred_review(&run, 1).await;
+        human_actions(series, &fixture, &request, "W", workspace).await;
         let count = Count::start();
         let place = crate::monitor::live::Place::Folder(
             crate::platform::canonicalize(&fixture.repo).unwrap(),
@@ -740,24 +872,51 @@ async fn review_reads(series: &mut Series) {
     let query: crate::review::search::Query = "type:human".parse().unwrap();
     let query = query.for_live_repositories();
     let reviewer = "alice".parse().unwrap();
-    let mut saved = 0;
+    let scoped = fixture.reserve(&selection).await;
+    let history = Fixture::new(PER_RUN, PER_RUN - 1, 1);
+    let mut saved = PER_RUN;
+    let mut newest = scoped.clone();
     for requests in REQUESTS {
         while saved < requests {
-            fixture.reserve(&selection).await;
+            newest = history
+                .reserve_in(&fixture.state, &selection, &VerifyOptions::default())
+                .await;
             saved += PER_RUN;
         }
         let count = Count::start();
-        let page = crate::review::search::search(&fixture.state, &query, &reviewer, 0)
+        let page = review::search::search(&fixture.state, &query, &reviewer, 0)
             .await
             .unwrap();
         record(series, "review-page", "Q", requests, count.finish());
-        assert_eq!(page.requests.len(), crate::review::search::PAGE);
+        assert_eq!(page.requests.len(), review::search::PAGE);
         let count = Count::start();
-        let found = crate::review::search::count(&fixture.state, &query, &reviewer)
+        let found = review::search::count(&fixture.state, &query, &reviewer)
             .await
             .unwrap();
         record(series, "review-count", "Q", requests, count.finish());
         assert_eq!(found, requests as u64);
+
+        for (action, repo, run, expected) in [
+            ("request-list", None, None, &newest),
+            (
+                "request-list-repo",
+                Some(fixture.repo.as_path()),
+                None,
+                &scoped,
+            ),
+            ("request-list-run", None, Some(&scoped), &scoped),
+        ] {
+            let count = Count::with_sql();
+            let page = inspect::requests(&fixture.state, run, repo, inspect::DEFAULT_REQUEST_LIMIT)
+                .await
+                .unwrap();
+            record(series, action, "Q", requests, count.finish());
+            assert_eq!(page.len(), review::search::PAGE);
+            assert!(
+                page.iter()
+                    .all(|view| &view.request.run_id == expected && view.definition.is_none())
+            );
+        }
     }
 }
 
@@ -989,6 +1148,7 @@ fn synthetic_performance_contract() {
             run_history(&mut series).await;
             repeat_admission(&mut series).await;
             review_reads(&mut series).await;
+            human_run_sizes(&mut series).await;
         });
 
     // The earlier runtime has shut down. The retention trials need a stable worker

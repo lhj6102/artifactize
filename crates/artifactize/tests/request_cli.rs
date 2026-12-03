@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
@@ -97,22 +97,36 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
+        self.command_at(Some(&self.repo))
+    }
+
+    fn command_at(&self, repo: Option<&Path>) -> Command {
         let mut command = Command::new(support::os::cli());
         // Its own process group, so Ctrl-Break reaches it alone on Windows; the declarations
         // name `cat` and `true` for PATH to find.
         support::os::new_group(&mut command)
             .env("PATH", support::os::path())
             .current_dir(self.root.path())
-            .arg("--repo")
-            .arg(&self.repo)
             .arg("--state-dir")
             .arg(&self.state);
+        if let Some(repo) = repo {
+            command.arg("--repo").arg(repo);
+        }
         support::os::sign_in_as(&mut command, "alice");
         command
     }
 
     fn json(&self, args: &[&str], code: i32) -> Value {
-        let recorded = self.command().args(args).arg("--json").recorded().unwrap();
+        self.json_at(Some(&self.repo), args, code)
+    }
+
+    fn json_at(&self, repo: Option<&Path>, args: &[&str], code: i32) -> Value {
+        let recorded = self
+            .command_at(repo)
+            .args(args)
+            .arg("--json")
+            .recorded()
+            .unwrap();
         let output = &recorded.output;
         assert_eq!(
             output.status.code(),
@@ -235,6 +249,87 @@ fn finish(child: Child, code: i32) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     parse(&output)
+}
+
+#[test]
+fn request_list_is_bounded_and_keeps_newest_run_order_and_explicit_scope() {
+    // One old Run exceeds the default, and a small newer Run shares the page with it.
+    const DEFAULT: usize = 100;
+    const OLD_COUNT: usize = DEFAULT + 5;
+    fn ids(page: &Value) -> Vec<&str> {
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|request| request["id"].as_str().unwrap())
+            .collect()
+    }
+    let fixture = Fixture::new(false);
+    let old_repo = fixture.root.path().join("old");
+    let definitions = old_repo.join(".artifactize");
+    fs::create_dir_all(&definitions).unwrap();
+    let mut source = String::from("artf bulk : files = { path = \"inputs/\"\n");
+    fs::create_dir(old_repo.join("inputs")).unwrap();
+    for n in 0..OLD_COUNT {
+        source.push_str(&format!(
+            "eval review-{n} : human = {{ title = \"Approve\" instruction = \"Review.\" }}\n"
+        ));
+    }
+    source.push('}');
+    fs::write(definitions.join("bulk.artf"), source).unwrap();
+    fixture.root.track(&fixture.state, &old_repo);
+
+    let run = |repo, artifact| {
+        fixture.json_at(
+            Some(repo),
+            &["verify", artifact, "--reuse-only", "human", "--wait"],
+            4,
+        )
+    };
+    let old = run(old_repo.as_path(), "bulk");
+    let new = run(fixture.repo.as_path(), "child");
+    let old_id = old["id"].as_str().unwrap();
+    let new_id = new["id"].as_str().unwrap();
+    let old_requests = old["requests"].as_array().unwrap();
+    let new_requests = new["requests"].as_array().unwrap();
+    assert_eq!(old_requests.len(), OLD_COUNT);
+    assert_eq!(new_requests.len(), 1);
+
+    let listed = fixture.json_at(None, &["request", "list"], 0);
+    let page = listed.as_array().unwrap();
+    assert_eq!(page.len(), DEFAULT);
+    assert_eq!(page[0]["runId"], new_id);
+    assert!(
+        page[1..]
+            .iter()
+            .zip(old_requests)
+            .all(|(listed, saved)| listed["id"] == saved["id"])
+    );
+    assert!(page.iter().all(|request| request["definition"].is_null()));
+    let first = page[0]["id"].as_str().unwrap();
+    assert!(fixture.json_at(None, &["request", "show", first], 0)["definition"].is_object());
+
+    let old_page = fixture.json_at(Some(&old_repo), &["request", "list"], 0);
+    assert_eq!(old_page.as_array().unwrap().len(), DEFAULT);
+    assert_eq!(old_page[0]["id"], old_requests[0]["id"]);
+    assert_eq!(
+        ids(&fixture.json_at(None, &["request", "list", "--run", old_id], 0)),
+        ids(&old_page)
+    );
+    assert_eq!(
+        fixture.json(&["request", "list", "--run", old_id], 0),
+        json!([])
+    );
+
+    let limit = OLD_COUNT.to_string();
+    let all_old = fixture.json_at(Some(&old_repo), &["request", "list", "--limit", &limit], 0);
+    assert_eq!(all_old.as_array().unwrap().len(), OLD_COUNT);
+    assert_eq!(
+        all_old[OLD_COUNT - 1]["id"],
+        old_requests[OLD_COUNT - 1]["id"]
+    );
+    let limited = fixture.json_at(None, &["request", "list", "--limit", "1"], 0);
+    assert_eq!(limited.as_array().unwrap().len(), 1);
+    assert_eq!(limited[0]["id"], first);
 }
 
 #[test]

@@ -69,7 +69,7 @@ pub use requests::{
     read_session_request, read_waiting, read_waiting_originals,
 };
 pub(crate) use requests::{
-    read_request_by_session, read_request_repo_by_id, read_requests_for_run, read_review_batch,
+    read_request_by_session, read_request_list, read_request_repo_by_id, read_review_batch,
 };
 
 /// How long one database operation waits for the state other processes are writing before it
@@ -101,6 +101,8 @@ pub(crate) fn path_column(
 }
 
 pub(crate) fn wait_when_busy(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    crate::performance::count_connection_sql(db)?;
     db.busy_handler(Some(busy))
 }
 

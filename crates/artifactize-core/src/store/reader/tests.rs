@@ -245,6 +245,33 @@ async fn one_shot_readers_release_uninitialized_and_failed_snapshots() {
 }
 
 #[tokio::test]
+async fn repository_request_list_reads_state_written_without_the_new_index() {
+    let (root, repo, state, receipts) = fixture(2, 2).await;
+    drop(receipts);
+    Connection::open(state.join(DATABASE))
+        .unwrap()
+        .execute_batch("DROP INDEX request_attempt_repo")
+        .unwrap();
+
+    let page = released(
+        &state,
+        crate::inspect::requests(&state, None, Some(&repo), 1),
+    )
+    .await
+    .unwrap();
+    let [view] = page.as_slice() else {
+        panic!("expected only the first request of the newest Run: {page:?}");
+    };
+    assert_eq!(view.request.id.as_str(), "run-1-a0");
+    assert!(view.definition.is_none());
+    assert_eq!(
+        store::state_schema(&state).unwrap(),
+        Some(store::STATE_SCHEMA_VERSION)
+    );
+    root.close().unwrap();
+}
+
+#[tokio::test]
 async fn snapshots_and_direct_lookups_return_only_the_selected_runs_requests() {
     for (runs, requests) in [(3, 4), (11, 13)] {
         let (_root, _repo, state, _receipts) = fixture(runs, requests).await;

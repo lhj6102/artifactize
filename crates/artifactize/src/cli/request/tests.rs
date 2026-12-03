@@ -39,7 +39,7 @@ async fn refused_human_actions_release_the_database_before_returning_the_error()
             tool: "inspect".parse().unwrap(),
         },
     ] {
-        let error = execute(&state, command, true).await.unwrap_err();
+        let error = execute(&state, None, command, true).await.unwrap_err();
         assert!(error.contains("not waiting for a Human review"), "{error}");
         assert!(crate::test_os::database_released(&state.join(store::DATABASE)).unwrap());
     }

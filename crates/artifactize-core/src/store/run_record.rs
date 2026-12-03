@@ -69,6 +69,8 @@ pub(super) fn text(
     data: String,
     body: Option<String>,
 ) -> Result<Result<String, Unreadable>, Error> {
+    #[cfg(test)]
+    crate::performance::run_definition_read();
     let Some(body) = body else {
         return Ok(Ok(data));
     };

@@ -19,7 +19,7 @@ pub use runs::Runs;
 use crate::{
     config::{HumanToolKind, ToolName},
     human,
-    store::{self, Request},
+    store::Request,
     tools::human::{CommandLine, Content, ToolResult},
     types::RequestId,
 };
@@ -275,14 +275,11 @@ impl Job {
             } => {
                 let mut claimed = None;
                 // The entry names the tool as the saved request declares it.
-                let declared = store::read_request_id(&state, &id)
-                    .await
-                    .ok()
-                    .and_then(|view| {
-                        tools(&view.request)
-                            .into_iter()
-                            .find(|declared| declared.name == tool)
-                    });
+                let declared = request(&state, &id).await.ok().and_then(|view| {
+                    tools(&view.request)
+                        .into_iter()
+                        .find(|declared| declared.name == tool)
+                });
                 let run = match &declared {
                     Some(declared) => {
                         log.start(&id, declared.operation(), declared.artifact.as_str())
@@ -355,7 +352,7 @@ impl Job {
                 }
                 .await;
                 if let Err(error) = &result
-                    && let Ok(view) = store::read_request_id(&state, &id).await
+                    && let Ok(view) = request(&state, &id).await
                     && matches!(
                         view.request.status(),
                         crate::types::RequestStatus::Green | crate::types::RequestStatus::Red
@@ -388,7 +385,7 @@ impl Job {
                         };
                         check()?;
                         // Settled requests and claims released elsewhere leave nothing to release.
-                        let view = store::read_request_id(&state, id).await?;
+                        let view = request(&state, id).await?;
                         if view.claim.is_none_or(|claim| claim.reviewer != reviewer) {
                             return Ok(());
                         }

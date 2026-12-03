@@ -69,23 +69,27 @@ pub async fn request_context(state: &Path, id: &RequestId) -> Result<RequestCont
     })
 }
 
+/// Default to the same number of requests shown on one Review page.
+pub const DEFAULT_REQUEST_LIMIT: u32 = crate::review::search::PAGE as u32;
+
 pub async fn request_list(
     state: &Path,
     run: Option<&crate::types::RunId>,
     repo: Option<&Path>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<Value>, String> {
-    let views = requests(state, run, repo).await?;
+    let views = requests(state, run, repo, DEFAULT_REQUEST_LIMIT).await?;
     Ok(request_list_output(&views, now))
 }
 
-/// Read saved requests through one selection for all output projections.
+/// Read at most `limit` saved requests, newest Run first, without Run definitions.
 pub async fn requests(
     state: &Path,
     run: Option<&crate::types::RunId>,
     repo: Option<&Path>,
+    limit: u32,
 ) -> Result<Vec<RequestView>, String> {
-    crate::store::read_requests_for_run(state, run.cloned(), repo).await
+    crate::store::read_request_list(state, run.cloned(), repo, limit).await
 }
 
 pub fn request_list_output(views: &[RequestView], now: time::OffsetDateTime) -> Vec<Value> {
