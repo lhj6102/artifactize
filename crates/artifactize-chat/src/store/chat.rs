@@ -180,11 +180,17 @@ pub(crate) async fn turn_owner(db: &Receipts, id: &SessionId) -> Result<Option<O
 }
 
 pub(crate) async fn load(db: &Receipts, id: &SessionId) -> Result<Session, String> {
+    find(db, id)
+        .await?
+        .ok_or_else(|| format!("No Chat session {id}."))
+}
+
+pub(crate) async fn find(db: &Receipts, id: &SessionId) -> Result<Option<Session>, String> {
     let id = id.clone();
     let state_owner = db.owner.clone();
-    read(db, move |db| load_session(db, &state_owner, &id))
-        .await?
-        .ok_or_else(|| "No Chat sessions have been saved.".into())
+    read(db, move |db| find_session(db, &state_owner, &id))
+        .await
+        .map(Option::flatten)
 }
 
 /// Read all permission rows for a session (ordered by creation time).
@@ -203,6 +209,14 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<Stri
 }
 
 fn load_session(db: &Connection, state: &super::Owner, id: &SessionId) -> Result<Session, Error> {
+    find_session(db, state, id)?.ok_or_else(|| Error::Invalid(format!("No Chat session {id}.")))
+}
+
+fn find_session(
+    db: &Connection,
+    state: &super::Owner,
+    id: &SessionId,
+) -> Result<Option<Session>, Error> {
     let row = db
         .query_row(
             "SELECT s.data, a.data, \
@@ -211,9 +225,8 @@ fn load_session(db: &Connection, state: &super::Owner, id: &SessionId) -> Result
             [id],
             session_row,
         )
-        .optional()?
-        .ok_or_else(|| Error::Invalid(format!("No Chat session {id}.")))?;
-    session(row, state)
+        .optional()?;
+    row.map(|row| session(row, state)).transpose()
 }
 
 fn session(

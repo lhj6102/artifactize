@@ -6,6 +6,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    path::Path,
 };
 
 /// One variable of this process's environment; `None` when it is unset.
@@ -117,13 +118,18 @@ pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
 /// repository files. With no absolute entry left, `PATH` is removed: an empty `PATH` is itself
 /// one empty entry, which Unix searches as the current directory.
 pub fn strip_relative_path_entries(environment: &mut BTreeMap<OsString, OsString>) {
-    let Some(current) = lookup(environment, "PATH").map(ToOwned::to_owned) else {
+    retain_path_entries(environment, Path::is_absolute);
+}
+
+pub(crate) fn retain_path_entries(
+    environment: &mut BTreeMap<OsString, OsString>,
+    keep: impl Fn(&Path) -> bool,
+) {
+    let Some(current) = lookup(environment, "PATH") else {
         return;
     };
-    let absolute: Vec<_> = std::env::split_paths(&current)
-        .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
-        .collect();
-    match super::paths::join_search_path(&absolute) {
+    let kept = std::env::split_paths(current).filter(|entry| keep(entry));
+    match super::paths::join_search_path(kept) {
         Ok(joined) if !joined.is_empty() => set(environment, "PATH", joined),
         _ => remove(environment, "PATH"),
     }
@@ -171,18 +177,28 @@ const STARTUP_OVERRIDE_NAMES: &[&str] = &[
     "PERLLIB",
 ];
 
+pub(crate) fn is_startup_override(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    STARTUP_OVERRIDE_NAMES.contains(&key.as_str())
+        || STARTUP_OVERRIDE_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+pub(crate) fn is_search_path(key: &str) -> bool {
+    same_name(key.as_ref(), "PATH".as_ref())
+}
+
+pub(crate) fn split_search_path(value: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    std::env::split_paths(value)
+}
+
 /// Drop these variables outright from both ACP and package installer environments, including
 /// explicit overrides. Each runtime interprets its own paths, lists or flags; attempting to
 /// identify paths in those strings would miss relative paths and runtime-specific syntax.
 /// Normal tool lookup and agent-specific settings still use the child environment.
 pub(crate) fn strip_startup_overrides(environment: &mut BTreeMap<OsString, OsString>) {
-    environment.retain(|key, _| {
-        let key = key.to_string_lossy().to_ascii_uppercase();
-        !STARTUP_OVERRIDE_NAMES.contains(&key.as_str())
-            && !STARTUP_OVERRIDE_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-    });
+    environment.retain(|key, _| !is_startup_override(&key.to_string_lossy()));
 }
 
 pub(crate) fn installer_env() -> BTreeMap<OsString, OsString> {

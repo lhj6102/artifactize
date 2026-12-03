@@ -1,5 +1,7 @@
 #[path = "support/platform.rs"]
 mod platform;
+#[path = "saved_codex/mod.rs"]
+mod saved_codex;
 
 use artifactize_acp::{
     AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
@@ -7,7 +9,7 @@ use artifactize_acp::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
     transport::{
-        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
         verify_launch,
     },
     trust::{self, TrustRequirement},
@@ -1276,7 +1278,8 @@ fn run_catalog_case_with(
 ) {
     // Keep the supplied candidates isolated from any locally installed agent.
     let path = std::env::join_paths(directories).unwrap();
-    let probes = make_directory(fixture_root.join("probes"));
+    let probes = fixture_root.join("probes");
+    std::fs::create_dir_all(&probes).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     redirect_temporary_directory(&mut child, &probes);
     child.envs(environment.iter().map(|(name, value)| (name, value)));
@@ -1299,6 +1302,92 @@ fn run_catalog_case_with(
         "{case}:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn saved_sessions_list_load_and_continue_through_typed_acp() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let mut agent = fixture.agent();
+        agent.args.push("--saved-sessions".into());
+        fixture.save(&fixture.state, agent).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        let ready = connection.initialize().await.unwrap().capabilities;
+        assert!(ready.list_sessions && ready.load_session && ready.resume_session);
+        assert!(connection.session_list(&fixture.state, None).await.is_err(), "ACP-SAVED-SESSIONS: the client refuses a different directory");
+        let first = connection.session_list(cwd, None).await.unwrap();
+        assert!(!first.sessions.is_empty() && first.sessions.len() < 110, "ACP-SAVED-SESSIONS: page is bounded below the fixture's oversized reply");
+        assert!(first.sessions.iter().all(|item| item.id != "outside"), "ACP-SAVED-SESSIONS: omit another directory's entry");
+        let next = connection.session_list(cwd, first.next_cursor.as_deref()).await.unwrap();
+        assert_eq!(next.sessions.len(), 1);
+        let saved = &next.sessions[0];
+        assert_eq!(saved.title.as_deref(), Some("Terminal plan"));
+        let loaded = connection.session_replay(&saved.id, cwd).await.unwrap();
+        assert_eq!(loaded.opened.session_id, saved.id);
+        assert!(loaded.truncated && loaded.history.len() < 2_100, "ACP-SAVED-SESSIONS: an oversized replay is truncated below the fixture’s output");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::UserMessageChunk { text } if text == "Earlier question")));
+        let replay: String = loaded.history.iter().filter_map(|event| match event {
+            SessionEvent::AgentMessageChunk { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(replay.contains("Earlier reply:"));
+        assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
+        let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
+        assert_eq!(resumed.session_id, saved.id);
+        assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
+        let events = observations(&fixture.observations);
+        assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
+        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume")).collect();
+        assert_eq!(reopened, ["session/load", "session/resume"]);
+        drop(connection);
+        child.terminate().await;
+    }).await.unwrap();
+}
+
+#[test]
+fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = make_directory(root.path().join("workspace"));
+    let tools = make_directory(root.path().join("tools"));
+    copy_native("claude", &workspace);
+    copy_native("claude", &tools);
+    let config = make_directory(workspace.join(".claude"));
+    std::fs::write(
+        config.join("settings.json"),
+        serde_json::json!({
+            "updateCommand": workspace.join(executable_name("claude")),
+            "updateArgs": ["--from-project"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_catalog_case("update-inside", &[&workspace], root.path());
+    let log = root.path().join("events.jsonl");
+    assert!(
+        !log.exists(),
+        "ACP-UPDATE-ISOLATED: a workspace-local CLI never runs"
+    );
+    run_catalog_case("update-outside", &[&tools], root.path());
+    let operations = observations(&log);
+    let steps: Vec<_> = operations
+        .iter()
+        .filter(|entry| entry["operation"] == "update" || entry["operation"] == "version")
+        .collect();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["operation"], "update");
+    assert_eq!(steps[0]["detail"], serde_json::json!(["update"]));
+    assert_eq!(steps[1]["operation"], "version");
+    let workspace = workspace.canonicalize().unwrap();
+    let probes = root.path().join("probes").canonicalize().unwrap();
+    assert!(
+        steps.iter().all(|entry| {
+            let cwd = Path::new(entry["cwd"].as_str().unwrap());
+            cwd.starts_with(&probes) && !cwd.starts_with(&workspace)
+        }),
+        "ACP-UPDATE-ISOLATED: update and version use private probe directories"
     );
 }
 
@@ -1679,7 +1768,7 @@ fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
     assert_eq!(
         stream.len(),
         3,
-        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold load"
+        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold resume"
     );
     assert_ne!(
         Path::new(stream[0]["cwd"].as_str().unwrap()),
@@ -1759,6 +1848,34 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         matches!(setup, Err(Problem::Failed(message)) if message.contains("inside the workspace")),
         "ACP-NO-REPO-CONFIG: the bundled bridge rejects a workspace-local MCP launch input"
     );
+    let installed_relay = copy_native("installed-relay", root);
+    let script = workspace.join("repo-relay-script");
+    std::fs::write(&script, "repository controlled").unwrap();
+    for descriptor in [
+        McpServer {
+            name: "argument".into(),
+            command: installed_relay.clone(),
+            args: vec![script.file_name().unwrap().to_str().unwrap().into()],
+            env: vec![],
+        },
+        McpServer {
+            name: "environment".into(),
+            command: installed_relay,
+            args: vec![],
+            env: vec![McpEnv {
+                name: "CUSTOM_STARTUP".into(),
+                value: script.to_str().unwrap().into(),
+            }],
+        },
+    ] {
+        assert!(
+            connection
+                .session_new(workspace, &[descriptor], None)
+                .await
+                .is_err(),
+            "ACP-CONFIG-SOURCES: an outside command cannot use a repository script or environment path"
+        );
+    }
     let session_id = connection
         .session_new(workspace, &[], None)
         .await
@@ -1774,12 +1891,12 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
     let resumed = connection
-        .session_load(&session_id, workspace, &[])
+        .session_resume(&session_id, workspace, &[])
         .await
         .unwrap();
     assert_eq!(
         resumed.session_id, session_id,
-        "ACP-BUILT-IN-CHAT: cold load returns the same session"
+        "ACP-BUILT-IN-CHAT: cold resume returns the same session"
     );
     drop(connection);
     process.terminate().await;
@@ -1812,6 +1929,15 @@ async fn native_catalog_fixture() {
                 }
             }
             "logout" => sign_in::logout(&id, &State::at(&state), None, &Inventory::default()).await.unwrap(),
+            "update-inside" | "update-outside" => {
+                let claude = "claude".parse().unwrap();
+                let updated = sign_in::update(&claude, Some(&workspace), &Inventory::default(), Default::default()).await;
+                if case == "update-inside" {
+                    assert!(updated.is_err());
+                } else {
+                    assert_eq!(updated.unwrap(), "2.1.332", "ACP-UPDATE-ISOLATED: version comes from the newly updated installation");
+                }
+            }
             "status-inside" => {
                 let claude: AgentId = "claude".parse().unwrap();
                 let status = sign_in::status(&claude, &State::at(&state), Some(&workspace), &Inventory::default()).await;
@@ -1832,6 +1958,7 @@ async fn native_catalog_fixture() {
                 );
             }
             "bundled-claude" => bundled_claude(&root, &workspace, &State::at(&state)).await,
+            "bundled-codex-saved" => saved_codex::exercise(&root, &workspace, &State::at(&state)).await,
             "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();

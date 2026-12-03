@@ -119,6 +119,68 @@ impl Sources {
         Ok(())
     }
 
+    /// A configured stdio MCP executable may also take code or startup configuration as
+    /// arguments or environment variables. Check explicit path operands and search path
+    /// entries against the same roots as its command. Do not interpret ordinary data as paths.
+    pub(crate) fn check_operands(&self, cwd: &Path, value: &str) -> Result<(), LaunchError> {
+        let value = value.trim_matches(['\"', '\'']);
+        let values = std::iter::once(value).chain(value.split_ascii_whitespace());
+        for value in values {
+            let value = value.trim_matches(['\"', '\'']);
+            let (_, operand) = value
+                .split_once('=')
+                .filter(|(flag, _)| flag.starts_with('-'))
+                .unwrap_or(("", value));
+            if operand.is_empty() || operand.contains("://") {
+                continue;
+            }
+            self.check_operand(cwd, Path::new(operand))?;
+            for path in platform::environment::split_search_path(operand) {
+                if !path.as_os_str().is_empty() && path != Path::new(operand) {
+                    self.check_operand(cwd, &path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_environment(
+        &self,
+        cwd: &Path,
+        key: &str,
+        value: &str,
+    ) -> Result<(), LaunchError> {
+        use platform::environment;
+        if environment::is_startup_override(key) {
+            return Err(
+                "Refusing a bundled ACP MCP environment override that loads startup code.".into(),
+            );
+        }
+        if environment::is_search_path(key) {
+            for path in environment::split_search_path(value) {
+                if !path.is_absolute() {
+                    return Err(
+                        "A bundled ACP MCP search path cannot include relative entries.".into(),
+                    );
+                }
+                self.check_operand(cwd, &path)?;
+            }
+            return Ok(());
+        }
+        self.check_operands(cwd, value)
+    }
+
+    fn check_operand(&self, cwd: &Path, path: &Path) -> Result<(), LaunchError> {
+        let absolute = cwd.join(path);
+        let exists = platform::entry_exists(&absolute).map_err(|error| error.to_string())?;
+        if exists {
+            self.resolve(&absolute)?;
+        } else if path.is_absolute() || path.components().count() > 1 {
+            self.check(&absolute)?;
+        }
+        Ok(())
+    }
+
     /// Check both the declaration (a link can itself select code) and the actual target.
     pub(crate) fn resolve(&self, path: &Path) -> Result<PathBuf, LaunchError> {
         self.check(path)?;
@@ -173,6 +235,7 @@ pub(crate) struct Launcher {
     pub executable: Executable,
     pub args: Vec<OsString>,
     pub stage: Option<platform::script_stage::Stage>,
+    pub codex_images: Vec<String>,
 }
 
 impl Launcher {
@@ -264,6 +327,7 @@ impl Launcher {
                 executable,
                 args: args.iter().map(Into::into).collect(),
                 stage: None,
+                codex_images: Vec::new(),
             });
         }
         let mut bytes = Vec::new();
@@ -463,6 +527,7 @@ impl Script<'_> {
             executable,
             args: launch_args,
             stage,
+            codex_images: snapshot.codex_images,
         })
     }
 }
@@ -522,6 +587,7 @@ struct Snapshot<'a> {
     files: usize,
     bytes: u64,
     digest: Sha256,
+    codex_images: Vec<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -532,6 +598,7 @@ impl<'a> Snapshot<'a> {
             files: 0,
             bytes: 0,
             digest: Sha256::new(),
+            codex_images: Vec::new(),
         }
     }
 
@@ -669,6 +736,13 @@ impl<'a> Snapshot<'a> {
         }
         let digest: [u8; 32] = hash.finalize().into();
         self.field(&digest);
+        // An installed npm wrapper may ship its native Codex image inside the package.
+        // Record only a native image whose bytes already entered this consent fingerprint.
+        if platform::image::program_name(target).as_deref() == Some("codex")
+            && platform::image::native(&mut file)?
+        {
+            self.codex_images.push(trust::hex_digest(&digest));
+        }
         if let Some(draft) = &mut self.draft {
             draft.record(target, digest, self.bytes - before, executable);
         }

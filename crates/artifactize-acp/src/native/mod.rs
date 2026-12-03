@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{AgentSpec, AgentTier},
-    launcher::Sources,
     wire::LINE_BYTES,
 };
 
@@ -80,6 +79,7 @@ impl Kind {
             return Ok(Invocation {
                 args: Vec::new(),
                 session_id: None,
+                shared_codex: false,
             });
         }
         let id = match resume {
@@ -99,6 +99,7 @@ impl Kind {
                 id.clone().into(),
             ],
             session_id: Some(id),
+            shared_codex: false,
         })
     }
 }
@@ -106,6 +107,7 @@ impl Kind {
 pub(crate) struct Invocation {
     pub(crate) args: Vec<std::ffi::OsString>,
     pub(crate) session_id: Option<String>,
+    pub(crate) shared_codex: bool,
 }
 
 pub(super) struct CliIo {
@@ -113,11 +115,27 @@ pub(super) struct CliIo {
     pub(super) stdout: ChildStdout,
 }
 
+pub(crate) enum Link {
+    Cli(CliIo),
+    Shared(crate::platform::codex_daemon::SharedIo),
+}
+
+impl Link {
+    fn cli(self) -> Result<CliIo> {
+        match self {
+            Self::Cli(io) => Ok(io),
+            Self::Shared(_) => Err("Expected admitted CLI pipes.".into()),
+        }
+    }
+}
+
 struct Context {
     cwd: PathBuf,
     options: OpenOptions,
     io: Mutex<Option<CliIo>>,
     session_id: Option<String>,
+    replay: bool,
+    codex: Mutex<Option<codex::AppServer>>,
 }
 
 #[derive(Default, PartialEq)]
@@ -139,6 +157,16 @@ impl Context {
     fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
+    fn replay(&self) -> bool {
+        self.replay
+    }
+    fn take_codex(&self) -> Result<codex::AppServer> {
+        self.codex
+            .lock()
+            .expect("Codex connection lock")
+            .take()
+            .ok_or_else(|| "Codex connection already taken.".into())
+    }
     fn take_io(&self) -> Result<CliIo> {
         self.io
             .lock()
@@ -146,6 +174,15 @@ impl Context {
             .take()
             .ok_or_else(|| "The CLI pipes are already open.".into())
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedSession {
+    #[serde(rename = "sessionId")]
+    id: String,
+    title: Option<String>,
+    updated_at: Option<String>,
 }
 
 #[derive(Default)]
@@ -263,7 +300,7 @@ pub(crate) fn start<F, Fut>(
 )
 where
     F: FnMut(Invocation) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<CliIo>> + Send,
+    Fut: Future<Output = Result<Link>> + Send,
 {
     let (client, agent) = tokio::io::duplex(PIPE_BYTES);
     let (client_out, client_in) = tokio::io::split(client);
@@ -402,9 +439,10 @@ async fn run<D, F, Fut>(
 ) where
     D: Driver,
     F: FnMut(Invocation) -> Fut,
-    Fut: Future<Output = Result<CliIo>>,
+    Fut: Future<Output = Result<Link>>,
 {
     let mut session: Option<Session<D>> = None;
+    let mut catalog = None;
     let next_permission = Arc::new(AtomicU64::new(1));
     while let Some(request) = input.next().await {
         let Some(id) = request.get("id") else {
@@ -414,28 +452,49 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
+                "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{}}, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
                 "authMethods": [],
             })),
-            Some(method @ ("session/new" | "session/load")) => {
-                let resume = if method == "session/load" {
+            Some("session/list") if params["cwd"].as_str() == cwd.to_str() => {
+                if kind == Kind::Codex && session.is_some() {
+                    Err("List Codex sessions before opening a conversation.".into())
+                } else {
+                    list(kind, cwd, &params["cursor"], &mut open, &mut catalog).await
+                }
+            }
+            Some("session/list") => {
+                Err("The ACP list directory does not match the admitted CLI.".into())
+            }
+            Some(method @ ("session/new" | "session/load" | "session/resume")) => {
+                let resume = if method != "session/new" {
                     params["sessionId"].as_str()
                 } else {
                     None
                 };
+                let pending_fork = params
+                    .pointer("/_meta/artifactize/pendingFork")
+                    .and_then(Value::as_str)
+                    .filter(|_| method == "session/resume" && kind == Kind::Claude);
                 if params["cwd"].as_str() != cwd.to_str() {
                     Err("The ACP session directory does not match the admitted CLI.".into())
-                } else if method == "session/load" && resume.is_none() {
-                    Err("A session ID is required to load a session.".into())
+                } else if method != "session/new" && resume.is_none() {
+                    Err("A session ID is required to reopen a session.".into())
                 } else {
-                    let mcp_servers = match checked_mcp_servers(cwd, &params["mcpServers"]).await {
-                        Ok(servers) => servers,
-                        Err(error) => {
-                            if output.send(error_frame(id, -32602, &error)).await.is_err() {
-                                return;
-                            }
-                            continue;
+                    // The only writer of these private ACP pipes is Connection, whose
+                    // typed session requests validate the host-supplied MCP launch inputs.
+                    let Some(mcp_servers) = params["mcpServers"].as_array().cloned() else {
+                        if output
+                            .send(error_frame(
+                                id,
+                                -32602,
+                                "Invalid bundled ACP MCP server list.",
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
                         }
+                        continue;
                     };
                     let system_append = params
                         .pointer("/_meta/systemPrompt/append")
@@ -456,10 +515,11 @@ async fn run<D, F, Fut>(
                         mcp_servers,
                         system_append,
                     };
-                    if let Some(active) = session
-                        .as_ref()
-                        .filter(|s| Some(s.driver.session_id()) == resume && s.options == options)
-                    {
+                    if let Some(active) = session.as_ref().filter(|s| {
+                        method == "session/resume"
+                            && Some(s.driver.session_id()) == pending_fork.or(resume)
+                            && s.options == options
+                    }) {
                         Ok(
                             json!({"sessionId": active.driver.session_id(), "configOptions": active.config}),
                         )
@@ -469,7 +529,7 @@ async fn run<D, F, Fut>(
                             kind,
                             cwd,
                             options,
-                            resume,
+                            (resume, pending_fork, method == "session/load"),
                             &mut open,
                             initial_session_id.take(),
                         )
@@ -555,61 +615,132 @@ async fn run<D, F, Fut>(
     }
 }
 
-/// Stdio descriptors are host-supplied executable inputs, not a CLI's own project
-/// configuration. Check both their declaration and the canonical executable before a
-/// bundled driver gives the descriptors to its CLI, including on load of a warm session.
-async fn checked_mcp_servers(cwd: &Path, params: &Value) -> Result<Vec<Value>> {
-    let servers = params
-        .as_array()
-        .ok_or("Bundled ACP requires an MCP server list.")?;
-    if servers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let cwd = cwd.to_owned();
-    let mut servers = servers.clone();
-    crate::task::blocking(move || {
-        let sources = Sources::discover(Some(&cwd)).map_err(|error| error.to_string())?;
-        for server in &mut servers {
-            let command = server["command"]
-                .as_str()
-                .map(Path::new)
-                .filter(|command| command.is_absolute())
-                .ok_or("A bundled ACP MCP command must be an absolute installed path.")?;
-            let resolved = sources
-                .resolve(command)
-                .map_err(|error| error.to_string())?;
-            server["command"] = json!(
-                resolved
-                    .to_str()
-                    .ok_or("An MCP command path must be Unicode.")?
-            );
-        }
-        Ok(servers)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
 fn error_frame(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
 
-async fn open_session<D: Driver, Fut: Future<Output = Result<CliIo>>>(
+/// Bound a bundled list page without reading more session files on later pages.
+const SESSION_PAGE_SIZE: usize = 25;
+
+async fn list<Fut: Future<Output = Result<Link>>>(
+    kind: Kind,
+    cwd: &Path,
+    cursor: &Value,
+    open: &mut impl FnMut(Invocation) -> Fut,
+    catalog: &mut Option<Vec<SavedSession>>,
+) -> Result<Value> {
+    let cursor = match cursor {
+        Value::Null => None,
+        Value::String(value) => Some(value.as_str()),
+        _ => return Err("Invalid ACP list cursor.".into()),
+    };
+    if kind == Kind::Codex {
+        let mut rpc = connect_codex(open).await?;
+        let (sessions, next) = codex::list(cwd, &mut rpc, cursor).await?;
+        return Ok(list_page(cwd, sessions.iter(), next));
+    }
+    if catalog.is_none() || cursor.is_none() {
+        let path = cwd.to_owned();
+        let mut sessions = crate::task::blocking(move || match kind {
+            Kind::Claude => claude::list(&path),
+            Kind::Pi => pi::list(&path),
+            Kind::Codex => unreachable!(),
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        sessions.sort_unstable_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        *catalog = Some(sessions);
+    }
+    let sessions = catalog.as_ref().expect("native catalog populated");
+    let offset = cursor
+        .map_or(Ok(0), str::parse::<usize>)
+        .map_err(|_| "Invalid ACP list cursor.")?;
+    let end = offset.saturating_add(SESSION_PAGE_SIZE);
+    let next = (end < sessions.len()).then(|| end.to_string());
+    Ok(list_page(
+        cwd,
+        sessions.iter().skip(offset).take(SESSION_PAGE_SIZE),
+        next,
+    ))
+}
+
+fn list_page<'a>(
+    cwd: &Path,
+    sessions: impl Iterator<Item = &'a SavedSession>,
+    next: Option<String>,
+) -> Value {
+    let sessions: Vec<_> = sessions
+        .map(|session| {
+            let mut info = json!(session);
+            info["cwd"] = json!(cwd);
+            info
+        })
+        .collect();
+    json!({"sessions":sessions,"nextCursor":next})
+}
+
+async fn connect_codex<Fut: Future<Output = Result<Link>>>(
+    open: &mut impl FnMut(Invocation) -> Fut,
+) -> Result<codex::AppServer> {
+    let mut invocation = Kind::Codex.invocation(None)?;
+    invocation.shared_codex = true;
+    if let Ok(Link::Shared(socket)) = open(invocation).await
+        && let Ok(rpc) = codex::connect_shared(socket).await
+    {
+        return Ok(rpc);
+    }
+    let io = open(Kind::Codex.invocation(None)?).await?.cli()?;
+    codex::connect(io).await
+}
+
+async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     options: OpenOptions,
-    resume: Option<&str>,
+    (resume, pending_fork, replay): (Option<&str>, Option<&str>, bool),
     open: &mut impl FnMut(Invocation) -> Fut,
     initial_session_id: Option<String>,
 ) -> Result<(Session<D>, Vec<Value>)> {
-    let invocation = kind.invocation(resume)?;
+    let mut invocation = kind.invocation(resume)?;
+    if kind == Kind::Claude
+        && let Some(id) = resume
+    {
+        let fork = if let Some(pending) = pending_fork {
+            Some(uuid::Uuid::try_parse(pending).map_err(|_| "Invalid Claude fork session ID.")?)
+        } else {
+            let (path, id) = (cwd.to_owned(), id.to_owned());
+            crate::task::blocking(move || claude::fork_live(&path, &id))
+                .await
+                .unwrap_or(false)
+                .then(uuid::Uuid::new_v4)
+        };
+        if let Some(fork) = fork {
+            let fork = fork.hyphenated().to_string();
+            invocation.args.extend([
+                "--fork-session".into(),
+                "--session-id".into(),
+                fork.clone().into(),
+            ]);
+            invocation.session_id = Some(fork);
+        }
+    }
     let session_id = initial_session_id.or_else(|| invocation.session_id.clone());
-    let io = open(invocation).await?;
+    let (io, codex) = if kind == Kind::Codex {
+        (None, Some(connect_codex(open).await?))
+    } else {
+        (Some(open(invocation).await?.cli()?), None)
+    };
     let context = Context {
         cwd: cwd.to_owned(),
         options,
-        io: Mutex::new(Some(io)),
+        io: Mutex::new(io),
         session_id,
+        replay,
+        codex: Mutex::new(codex),
     };
     let (driver, info) = D::open(&context, resume).await?;
     Ok((

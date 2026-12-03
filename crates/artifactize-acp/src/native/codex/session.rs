@@ -1,17 +1,21 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
-    Context, Result,
+    Context, Result, SavedSession,
     events::Item,
     rpc::{self, Rpc},
 };
-use crate::wire::{
-    CONFIG_TIMEOUT, INITIALIZE_TIMEOUT, SESSION_OPEN_TIMEOUT, TURN_DISPLAY_EVENTS,
-    TURN_PERSISTED_BYTES,
+use crate::{
+    platform,
+    wire::{CONFIG_TIMEOUT, SESSION_OPEN_TIMEOUT, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES},
 };
 
 const MODEL: &str = "model";
@@ -21,6 +25,8 @@ const APPROVAL_POLICY: &str = "on-request";
 const REVIEWER: &str = "user";
 /// Keep the picker small even if a provider returns an unending paginated catalog.
 const MODEL_CHOICES: usize = 512;
+/// Read replay pages incrementally, without loading all item output into one frame.
+const ITEM_PAGE_SIZE: usize = 25;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +130,93 @@ enum HistoryMode {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadSummary {
+    id: String,
+    cwd: PathBuf,
+    name: Option<String>,
+    preview: Option<String>,
+    updated_at: Option<i64>,
+    history_mode: Option<HistoryMode>,
+    status: Option<ThreadStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum ThreadStatus {
+    Active,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ReadThread {
+    thread: ThreadSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadPage {
+    data: Vec<ThreadSummary>,
+    next_cursor: Option<String>,
+}
+
+pub(super) async fn list<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cwd: &Path,
+    rpc: &mut Rpc<R, W>,
+    cursor: Option<&str>,
+) -> Result<(Vec<SavedSession>, Option<String>)> {
+    let limit = super::super::SESSION_PAGE_SIZE;
+    let page: ThreadPage = rpc
+        .call(
+            "thread/list",
+            json!({
+                "cwd": native_path(cwd)?, "cursor": cursor, "limit": limit,
+                "sortKey": "updated_at", "sortDirection": "desc", "modelProviders": [],
+                "useStateDbOnly": true,
+            }),
+            CONFIG_TIMEOUT,
+        )
+        .await?;
+    let sessions = page
+        .data
+        .into_iter()
+        .take(limit)
+        .filter(|thread| !thread.id.is_empty() && platform::paths_equal(cwd, &thread.cwd))
+        .map(|thread| SavedSession {
+            id: thread.id,
+            title: [thread.name, thread.preview]
+                .into_iter()
+                .flatten()
+                .find(|value| !value.trim().is_empty()),
+            updated_at: thread
+                .updated_at
+                .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+                .and_then(|stamp| stamp.format(&Rfc3339).ok()),
+        })
+        .collect();
+    Ok((sessions, page.next_cursor))
+}
+
+async fn read_thread<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rpc: &mut Rpc<R, W>,
+    id: &str,
+    cwd: &Path,
+) -> Result<ThreadSummary> {
+    let response: ReadThread = rpc
+        .call(
+            "thread/read",
+            json!({"threadId": id, "includeTurns": false}),
+            CONFIG_TIMEOUT,
+        )
+        .await?;
+    if response.thread.id != id || !platform::paths_equal(cwd, &response.thread.cwd) {
+        return Err("The requested Codex thread does not belong to this workspace.".into());
+    }
+    Ok(response.thread)
+}
+
+#[derive(Deserialize)]
 struct PastTurn {
     items: Vec<Item>,
 }
@@ -177,41 +270,35 @@ impl Session {
         context: &Context,
         resume: Option<&str>,
     ) -> Result<(Self, Vec<Value>)> {
-        let _: Value = rpc
-            .call(
-                "initialize",
-                json!({
-                    "clientInfo": { "name": "artifactize", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "experimentalApi": true }
-                }),
-                INITIALIZE_TIMEOUT,
-            )
-            .await?;
-        rpc.initialized().await?;
-
         let mode = Mode::WorkspaceWrite;
         let cwd = context.cwd();
-        let cwd = native_path(cwd)?;
+        let wire_cwd = native_path(cwd)?;
         let mut params = json!({
-            "cwd": cwd, "approvalPolicy": APPROVAL_POLICY, "approvalsReviewer": REVIEWER,
+            "cwd": wire_cwd, "approvalPolicy": APPROVAL_POLICY, "approvalsReviewer": REVIEWER,
             "sandbox": mode.id(),
         });
-        Self::append_config(rpc, context, cwd, &mut params).await?;
-        let method = if let Some(id) = resume {
+        let replay = resume.is_some() && context.replay();
+        let (method, paginated) = if let Some(id) = resume {
+            let saved = read_thread(rpc, id, cwd).await?;
+            let paginated = matches!(saved.history_mode, Some(HistoryMode::Paginated));
             params["threadId"] = json!(id);
-            "thread/resume"
+            // Old rollouts only expose inline turns. Paginated threads can replay
+            // their most recent items without transmitting the entire transcript.
+            params["excludeTurns"] = json!(!replay || paginated);
+            ("thread/resume", paginated)
         } else {
-            "thread/start"
+            ("thread/start", false)
         };
+        Self::append_config(rpc, context, wire_cwd, &mut params).await?;
         let opened: Opened = rpc.call(method, params, SESSION_OPEN_TIMEOUT).await?;
         let thread = opened.thread;
         if thread.id.is_empty() || resume.is_some_and(|id| thread.id != id) {
             return Err("Codex app-server did not open the requested thread.".into());
         }
-        let history = if resume.is_none() {
+        let history = if !replay {
             Vec::new()
         } else if thread.turns.is_empty()
-            && matches!(thread.history_mode, Some(HistoryMode::Paginated))
+            && (paginated || matches!(thread.history_mode, Some(HistoryMode::Paginated)))
         {
             items(rpc, &thread.id).await?
         } else {
@@ -243,6 +330,19 @@ impl Session {
         };
         session.effort = session.supported_effort(session.effort.as_deref());
         Ok((session, history))
+    }
+
+    pub(super) async fn ensure_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        rpc: &mut Rpc<R, W>,
+    ) -> Result<()> {
+        let thread = read_thread(rpc, &self.id, &self.cwd).await?;
+        // New Codex can interpret turn/start as steering an active turn. Don't send a
+        // Chat prompt into a turn we already know is running in another client.
+        if matches!(thread.status, Some(ThreadStatus::Active)) {
+            return Err("Codex is already running a turn in this session.".into());
+        }
+        Ok(())
     }
 
     async fn append_config<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -488,19 +588,27 @@ async fn items<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut history = History::default();
     let mut cursors = HashSet::new();
     let mut cursor = None;
-    // App-server's older thread/resume already returns full legacy history. For paginated
-    // threads, collect newest first and stop at the replay budget without downloading more.
-    loop {
+    // Paginated threads yield newest items first. Also bound the number scanned:
+    // not every saved item translates into a display update.
+    let mut remaining = TURN_DISPLAY_EVENTS;
+    while remaining > 0 {
+        let limit = remaining.min(ITEM_PAGE_SIZE);
         let page: ItemPage = rpc
             .call(
                 "thread/items/list",
                 json!({
-                    "threadId": id, "cursor": cursor, "sortDirection": "desc",
+                    "threadId": id, "cursor": cursor, "limit": limit, "sortDirection": "desc",
                 }),
                 CONFIG_TIMEOUT,
             )
             .await?;
-        if !page.data.into_iter().all(|entry| history.push(entry.item)) {
+        remaining -= limit;
+        if !page
+            .data
+            .into_iter()
+            .take(limit)
+            .all(|entry| history.push(entry.item))
+        {
             break;
         }
         let Some(next) = page.next_cursor.filter(|next| cursors.insert(next.clone())) else {

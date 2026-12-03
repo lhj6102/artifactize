@@ -10,6 +10,8 @@
   const entry = $derived(s.chatAgent);
   const status = $derived(info ? s.agentStatuses.get(info.id) : undefined);
   const probe = $derived(entry ? s.chatAgentProbes.get(entry.id) : undefined);
+  const updating = $derived(info !== null && s.updatingAgent === info.id);
+  const busy = $derived(s.agentBusy || s.updatingAgent !== null);
   const signing = $derived(info !== null && s.signingIn?.agent === info.id);
 
   /** The state in the header row, as the CLI reports it, and its tone. */
@@ -73,14 +75,21 @@
       {#if signing}
         <button class="button" type="button" onclick={() => s.cancelSignIn()}>Cancel sign-in</button>
       {:else}
-        <button class="button" type="button" disabled={s.agentBusy || !status || !("state" in status)} onclick={() => void s.checkAgain(info.id)}>Check again</button>
+        <button class="button" type="button" disabled={busy || !status || !("state" in status)} onclick={() => void s.checkAgain(info.id)}>Check again</button>
         {#if status && "state" in status && status.state === "signedIn"}
-          <button class="button" type="button" disabled={s.agentBusy} onclick={() => void s.signOut(info)}>Sign out</button>
-        {:else if status && "state" in status && status.state === "missing"}
+          <button class="button" type="button" disabled={busy} onclick={() => void s.signOut(info)}>Sign out</button>
+        {:else if status && "state" in status && (status.state === "missing" || (status.state === "tooOld" && !info.supportsUpdate))}
           <button class="button" type="button" onclick={() => void s.openLink(info.installUrl)}>How to install</button>
         {:else if status && "state" in status && status.state !== "tooOld"}
-          <button class="button" type="button" disabled={s.agentBusy || s.signingIn !== null} onclick={() => void s.signIn(info)}>Sign in</button>
+          <button class="button" type="button" disabled={busy || s.signingIn !== null} onclick={() => void s.signIn(info)}>Sign in</button>
         {/if}
+        {#if !info.supportsUpdate && status && "state" in status && status.path !== null && status.state !== "tooOld"}
+          <button class="button" type="button" onclick={() => void s.openLink(info.installUrl)}>How to install</button>
+        {/if}
+        {#if info.supportsUpdate && status && "state" in status && status.path !== null}
+          <button class="button" type="button" disabled={busy || s.signingIn !== null} onclick={() => void s.updateAgent(info)}>{updating ? "Updating…" : "Update"}</button>
+        {/if}
+        {#if updating}<span class="muted-text" role="status">Updates after this agent’s running Chat turns finish.</span>{/if}
       {/if}
     </div>
     {#if signing && s.signingIn?.prompt?.byHand}

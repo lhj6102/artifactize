@@ -18,6 +18,8 @@ pub struct Agent {
     pub kept_by: &'static str,
     /// Where the CLI's own installation instructions are.
     pub install_url: &'static str,
+    /// Arguments to the CLI’s own self-update command; never an artifactize installer.
+    pub update: Option<&'static [&'static str]>,
     pub sign_in: SignIn,
     pub chat: Chat,
     pub review: Review,
@@ -73,6 +75,8 @@ pub const AGENTS: &[Agent] = &[
         program: "claude",
         kept_by: "Claude Code",
         install_url: "https://docs.anthropic.com/en/docs/claude-code/setup",
+        // code.claude.com/docs/en/cli-reference
+        update: Some(&["update"]),
         sign_in: SignIn::Commands {
             status: &["auth", "status", "--json"],
             login: &["auth", "login"],
@@ -87,6 +91,8 @@ pub const AGENTS: &[Agent] = &[
         program: "codex",
         kept_by: "Codex CLI",
         install_url: "https://developers.openai.com/codex/cli",
+        // developers.openai.com/codex/cli/reference
+        update: Some(&["update"]),
         sign_in: SignIn::Commands {
             status: &["login", "status"],
             login: &["login"],
@@ -101,6 +107,8 @@ pub const AGENTS: &[Agent] = &[
         program: "agy",
         kept_by: "Antigravity CLI",
         install_url: "https://antigravity.google/",
+        // antigravity.google/docs/cli/reference
+        update: Some(&["update"]),
         sign_in: SignIn::Acp {
             login: &["acp", "--login"],
         },
@@ -115,6 +123,8 @@ pub const AGENTS: &[Agent] = &[
         program: "opencode",
         kept_by: "OpenCode",
         install_url: "https://opencode.ai/docs/",
+        // opencode.ai/docs/cli/commands
+        update: Some(&["upgrade"]),
         sign_in: SignIn::Terminal {
             command: "opencode auth login",
         },
@@ -129,6 +139,8 @@ pub const AGENTS: &[Agent] = &[
         program: "copilot",
         kept_by: "GitHub Copilot CLI",
         install_url: "https://docs.github.com/copilot/how-tos/set-up/install-copilot-cli",
+        // docs.github.com/en/copilot/reference/cli-command-reference
+        update: Some(&["update"]),
         sign_in: SignIn::Terminal {
             command: "copilot, then /login",
         },
@@ -143,6 +155,8 @@ pub const AGENTS: &[Agent] = &[
         program: "cursor-agent",
         kept_by: "Cursor Agent",
         install_url: "https://cursor.com/docs/cli/installation",
+        // cursor.com/help/integrations/cli (agent and cursor-agent are aliases)
+        update: Some(&["update"]),
         sign_in: SignIn::Commands {
             status: &["status"],
             login: &["login"],
@@ -159,6 +173,8 @@ pub const AGENTS: &[Agent] = &[
         program: "goose",
         kept_by: "Goose",
         install_url: "https://block.github.io/goose/docs/getting-started/installation",
+        // goose-docs.ai/docs/guides/updating-goose
+        update: Some(&["update"]),
         sign_in: SignIn::Terminal {
             command: "goose configure",
         },
@@ -173,6 +189,8 @@ pub const AGENTS: &[Agent] = &[
         program: "pi",
         kept_by: "pi",
         install_url: "https://www.npmjs.com/package/@earendil-works/pi-coding-agent",
+        // docs.pi.dev/latest/cli (only pi itself, not installed extensions)
+        update: Some(&["update", "--self"]),
         sign_in: SignIn::Terminal {
             command: "pi, then /login",
         },

@@ -15,6 +15,73 @@ macro_rules! as_value {
 }
 
 #[tokio::test]
+async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twice() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let artifactize_chat_client::Target::Acp { agent, .. } = target else {
+        unreachable!()
+    };
+    let list = || {
+        fixture.client.call(Request::AgentSessions {
+            workspace: fixture.worktree.clone(),
+        })
+    };
+    let Reply::AgentSessions(recent) = list().await.unwrap() else {
+        panic!("agent session listing")
+    };
+    assert_eq!(
+        recent.sessions.len(),
+        1,
+        "listing excludes other workspaces and follows the cursor"
+    );
+    let listed = &recent.sessions[0];
+    assert_eq!(listed.title, "Terminal planning");
+    assert_eq!(listed.agent, agent);
+    assert_ne!(
+        listed.id.as_str(),
+        "fixture",
+        "the native identifier remains inside the daemon"
+    );
+
+    let open = || {
+        fixture.client.call(Request::OpenAgentSession {
+            workspace: fixture.worktree.clone(),
+            agent: agent.clone(),
+            id: listed.id.clone(),
+        })
+    };
+    let Reply::Session(imported) = open().await.unwrap() else {
+        panic!("saved Chat after replay")
+    };
+    let replay = fixture.settled(&imported.id, 1).await;
+    assert_eq!(replay.turns[0].user, "From the terminal");
+    assert!(
+        replay.turns[0].blocks.iter().any(
+            |block| matches!(block, Block::Text { text } if text.contains("Terminal answer."))
+        )
+    );
+    support::scrubbed(&serde_json::to_string(&replay).unwrap());
+    assert!(matches!(open().await.unwrap(), Reply::Session(same) if same.id == imported.id));
+    assert!(
+        matches!(list().await.unwrap(), Reply::AgentSessions(recent) if recent.sessions.is_empty())
+    );
+
+    fixture
+        .post(&imported.id, "Continue my terminal conversation.")
+        .await;
+    let view = fixture.settled(&imported.id, 2).await;
+    assert_eq!(view.turns[1].user, "Continue my terminal conversation.");
+    let methods: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "native-session")
+        .map(|row| row["method"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(methods, ["session/load", "session/resume"]);
+}
+
+#[tokio::test]
 async fn cd_single_owner_and_cc_operations_with_private_state() {
     let fixture = Fixture::start().await;
     fixture.assert_duplicate_refused().await;

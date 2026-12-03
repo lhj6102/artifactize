@@ -1,9 +1,12 @@
 use super::*;
 use std::sync::{Arc, atomic::AtomicU64};
+
+use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, duplex, split},
     sync::{Semaphore, mpsc},
 };
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 // A paired stream is the app-server's newline protocol without a shell or installed fixture.
@@ -259,12 +262,21 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         },
         io: Default::default(),
         session_id: None,
+        replay: true,
+        codex: Default::default(),
     };
     let app_server = async {
-        let initialize = read(&mut server).await;
-        assert_eq!(initialize["method"], "initialize");
-        write(&mut write_end, json!({"id":initialize["id"], "result":{}})).await;
-        assert_eq!(read(&mut server).await["method"], "initialized");
+        let metadata = read(&mut server).await;
+        assert_eq!(metadata["method"], "thread/read");
+        assert_eq!(
+            metadata["params"],
+            json!({"threadId":"thread", "includeTurns":false})
+        );
+        write(
+            &mut write_end,
+            json!({"id":metadata["id"], "result":{"thread":{"id":"thread", "cwd":cwd}}}),
+        )
+        .await;
         let config = read(&mut server).await;
         assert_eq!(config["method"], "config/read");
         write(
@@ -277,6 +289,7 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         let resume = read(&mut server).await;
         assert_eq!(resume["method"], "thread/resume");
         assert_eq!(resume["params"]["threadId"], "thread");
+        assert_eq!(resume["params"]["excludeTurns"], false);
         assert_eq!(resume["params"]["cwd"], json!(cwd));
         assert_eq!(resume["params"]["approvalPolicy"], "on-request");
         assert_eq!(resume["params"]["approvalsReviewer"], "user");
@@ -336,4 +349,173 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
     );
     assert_eq!(params["approvalPolicy"], "on-request");
     assert_eq!(params["approvalsReviewer"], "user");
+}
+
+async fn socket_read(socket: &mut WebSocketStream<tokio::io::DuplexStream>) -> Value {
+    let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+        panic!("expected a Codex JSON message");
+    };
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn socket_write(socket: &mut WebSocketStream<tokio::io::DuplexStream>, value: Value) {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_lists_workspace_sessions_using_the_native_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let other = cwd.join("another-workspace");
+    std::fs::create_dir(&other).unwrap();
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let app_server = async {
+        let mut server = accept_async(server).await.unwrap();
+        let initialize = socket_read(&mut server).await;
+        assert_eq!(initialize["method"], "initialize");
+        socket_write(&mut server, json!({"id":initialize["id"], "result":{}})).await;
+        assert_eq!(socket_read(&mut server).await["method"], "initialized");
+        let first = socket_read(&mut server).await;
+        assert_eq!(first["method"], "thread/list");
+        assert_eq!(first["params"]["cwd"], json!(cwd));
+        assert_eq!(first["params"]["cursor"], Value::Null);
+        assert_eq!(first["params"]["sortKey"], "updated_at");
+        assert_eq!(first["params"]["useStateDbOnly"], true);
+        socket_write(&mut server, json!({"id":first["id"], "result":{
+            "data":[
+                {"id":"first", "cwd":cwd, "name":"Renamed session", "preview":"First prompt", "updatedAt":1_700_000_000},
+                {"id":"other", "cwd":other, "name":"Not in this workspace"},
+            ], "nextCursor":"native-token",
+        }})).await;
+        let second = socket_read(&mut server).await;
+        assert_eq!(second["params"]["cursor"], "native-token");
+        socket_write(
+            &mut server,
+            json!({"id":second["id"], "result":{
+                "data":[{"id":"second", "cwd":cwd, "name":null, "preview":"Another prompt"}],
+                "nextCursor":null,
+            }}),
+        )
+        .await;
+    };
+    let adapter = async {
+        let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
+        rpc.initialize().await.unwrap();
+        let (rows, cursor) = session::list(cwd, &mut rpc, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "first");
+        assert_eq!(rows[0].title.as_deref(), Some("Renamed session"));
+        assert_eq!(rows[0].updated_at.as_deref(), Some("2023-11-14T22:13:20Z"));
+        assert_eq!(cursor.as_deref(), Some("native-token"));
+        let (rows, cursor) = session::list(cwd, &mut rpc, cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "second");
+        assert_eq!(rows[0].title.as_deref(), Some("Another prompt"));
+        assert_eq!(cursor, None);
+    };
+    tokio::join!(app_server, adapter);
+}
+
+#[tokio::test]
+async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
+    for replay in [true, false] {
+        let (adapter, server) = duplex(PIPE);
+        let (incoming, outgoing) = split(adapter);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let context = Context {
+            cwd: cwd.to_owned(),
+            options: Default::default(),
+            io: Default::default(),
+            session_id: None,
+            replay,
+            codex: Default::default(),
+        };
+        let app_server = async {
+            let mut server = accept_async(server).await.unwrap();
+            let read = socket_read(&mut server).await;
+            assert_eq!(read["method"], "thread/read");
+            let thread = json!({"id":"thread", "cwd":cwd, "historyMode":"paginated"});
+            socket_write(
+                &mut server,
+                json!({"id":read["id"], "result":{"thread": thread}}),
+            )
+            .await;
+            let resume = socket_read(&mut server).await;
+            assert_eq!(resume["method"], "thread/resume");
+            assert_eq!(resume["params"]["threadId"], "thread");
+            assert_eq!(resume["params"]["excludeTurns"], true);
+            // The terminal client still owns any prior approval. Opening the thread must
+            // not confirm or decline it, even if the shared server sends it to Chat.
+            socket_write(
+                &mut server,
+                request("terminal", "existing", json!(["accept", "cancel"])),
+            )
+            .await;
+            socket_write(
+                &mut server,
+                json!({"id":resume["id"], "result":{
+                    "thread": thread, "model":"fixture-a",
+                }}),
+            )
+            .await;
+            if replay {
+                for (cursor, next, text) in [
+                    (None, Some("older"), "Newer"),
+                    (Some("older"), None, "Older"),
+                ] {
+                    let page = socket_read(&mut server).await;
+                    assert_eq!(page["method"], "thread/items/list");
+                    assert_eq!(page["params"]["sortDirection"], "desc");
+                    assert_eq!(page["params"]["cursor"], json!(cursor));
+                    socket_write(&mut server, json!({"id":page["id"], "result":{
+                        "data":[{"item":{"type":"agentMessage", "id":text, "text":text}}], "nextCursor":next,
+                    }})).await;
+                }
+            }
+            let model = socket_read(&mut server).await;
+            assert_eq!(model["method"], "model/list");
+            socket_write(&mut server, json!({"id":model["id"], "result":{"data":[]}})).await;
+            let status = socket_read(&mut server).await;
+            assert_eq!(status["method"], "thread/read");
+            socket_write(
+                &mut server,
+                json!({"id":status["id"], "result":{"thread":{
+                    "id":"thread", "cwd":cwd, "status":{"type":"active", "activeFlags":[]},
+                }}}),
+            )
+            .await;
+        };
+        let adapter = async {
+            let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
+            let (session, history) = Session::open(&mut rpc, &context, Some("thread"))
+                .await
+                .unwrap();
+            assert_eq!(
+                session.ensure_idle(&mut rpc).await.unwrap_err(),
+                "Codex is already running a turn in this session.",
+            );
+            (session, history)
+        };
+        let ((), (session, history)) = tokio::join!(app_server, adapter);
+        assert_eq!(session.id, "thread");
+        let updates: Vec<_> = history
+            .iter()
+            .map(|update| update["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            updates,
+            if replay {
+                vec!["Older", "Newer"]
+            } else {
+                Vec::new()
+            }
+        );
+    }
 }

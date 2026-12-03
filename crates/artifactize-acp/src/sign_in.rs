@@ -5,7 +5,10 @@
 
 use artifactize_foundation::platform::text::{ProgramLineError, ProgramLines};
 use artifactize_provider::agents::SignIn;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -17,12 +20,15 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AgentId, Inventory, Problem,
     catalog::{
-        AgentAvailability, AgentSpec, PROBE_TIMEOUT, Preset, bump_auth_generation,
+        AgentAvailability, AgentSpec, PROBE_TIMEOUT, Preset, bump_auth_generation, catalog_version,
         invalidate_probe_cache, logout_spec, preset_by_id, probe_spec, resolve_spec,
     },
     launcher::{Arguments, resolve_program},
     platform, process,
 };
+
+mod update;
+pub use update::update;
 
 /// A person may need to confirm the account in a browser before pasting the code.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -46,7 +52,7 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub path: Option<PathBuf>,
-    pub version: Option<semver::Version>,
+    pub version: Option<String>,
     pub required_version: Option<semver::Version>,
     pub state: State,
 }
@@ -70,10 +76,11 @@ fn preset(agent: &AgentId) -> Result<&'static Preset, String> {
 /// that resolves inside `repo` is refused like any launch there (ACP-PRESET-OUTSIDE).
 async fn cli(
     preset: &Preset,
-    repo: Option<&std::path::Path>,
-) -> Result<(PathBuf, Option<semver::Version>), Box<Status>> {
+    repo: Option<&Path>,
+    inventory: &Inventory,
+) -> Result<(PathBuf, Option<String>), Box<Status>> {
     let spec = AgentSpec::of_cli(preset);
-    let environment = spec.build_env(true);
+    let environment = spec.managed_env(inventory);
     let directory =
         crate::workspace::isolated_probe("artifactize-acp-version-", repo).map_err(|error| {
             Box::new(Status::of(State::Failed {
@@ -83,29 +90,20 @@ async fn cli(
     let Ok(path) = resolve_program(&spec.program, directory.path(), &environment) else {
         return Err(Box::new(Status::of(State::Missing)));
     };
-    let version = process::run_isolated(
+    let version = read_version(
         &spec,
-        Arguments::Version {
-            launch: &spec.args,
-            version: &spec.version_args,
-        },
         directory.path(),
         repo,
-        &environment,
-        PROBE_TIMEOUT,
+        inventory,
         CancellationToken::new(),
     )
     .await
     .ok()
-    .filter(|output| output.status.success())
-    .and_then(|output| {
-        platform::output_text(&output.stdout)
-            .split_whitespace()
-            .find_map(|word| semver::Version::parse(word.trim_start_matches('v')).ok())
-    });
+    .flatten();
     if let Some(minimum) = &preset.minimum_version {
         match &version {
-            Some(found) if found >= minimum => {}
+            Some(found) if semver::Version::parse(found).is_ok_and(|parsed| parsed >= *minimum) => {
+            }
             found => {
                 let error = match found {
                     Some(found) => format!(
@@ -129,6 +127,33 @@ async fn cli(
     Ok((path, version))
 }
 
+async fn read_version(
+    spec: &AgentSpec,
+    directory: &Path,
+    repo: Option<&Path>,
+    inventory: &Inventory,
+    cancel: CancellationToken,
+) -> std::io::Result<Option<String>> {
+    let output = process::run_isolated(
+        spec,
+        Arguments::Version {
+            launch: &spec.args,
+            version: &spec.version_args,
+        },
+        directory,
+        repo,
+        &spec.managed_env(inventory),
+        PROBE_TIMEOUT,
+        cancel,
+    )
+    .await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = inventory.scrub(&platform::output_text(&output.stdout));
+    Ok(catalog_version(&spec.id, &text))
+}
+
 /// The agent's sign-in as its CLI reports it, read in an empty private directory without
 /// signing in or sending a prompt.
 pub async fn status(
@@ -141,7 +166,7 @@ pub async fn status(
         Ok(preset) => preset,
         Err(error) => return Status::of(State::Failed { error }),
     };
-    let (path, version) = match cli(preset, repo).await {
+    let (path, version) = match cli(preset, repo, inventory).await {
         Ok(found) => found,
         Err(status) => return *status,
     };
@@ -338,7 +363,7 @@ pub async fn login_with(
             ));
         }
     };
-    cli(preset, repo)
+    cli(preset, repo, inventory)
         .await
         .map_err(|status| match status.state {
             State::Missing => format!("{name} (`{}`) is not on the PATH.", preset.agent().program),

@@ -39,6 +39,10 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         }
     }
 
+    pub(crate) fn is_bundled(&self) -> bool {
+        matches!(self.authority, Authority::Bundled(_))
+    }
+
     pub(crate) fn require_cwd(&self, cwd: &Path) -> Result<(), Problem> {
         if cwd != self.cwd() {
             return Err(Problem::Failed(
@@ -69,9 +73,12 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
                 let workspace = workspace.clone();
                 let redact = redactor.clone();
                 // These requests may create or replace a child; the native admission
-                // gate checks the replacement independently before it can run.
-                let require_live =
-                    !matches!(value["method"].as_str(), Some("initialize" | "session/new"));
+                // gate checks the replacement independently before it can run. Resume can
+                // reuse an active driver; a vacant slot also permits a cold resume.
+                let require_live = !matches!(
+                    value["method"].as_str(),
+                    Some("initialize" | "session/new" | "session/list" | "session/load")
+                );
                 crate::task::blocking(move || workspace.check(&redact, require_live))
                     .await
                     .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;

@@ -9,6 +9,8 @@ import {
   message,
   type BranchKey,
   type ChatBranch,
+  type ChatAgentSession,
+  type ChatAgentSessions,
   type ChatSession,
   type ChatSessionView,
   type ChatTarget,
@@ -74,9 +76,12 @@ export class ChatModeState {
   providers = $state.raw<MenuProvider[]>([]);
   providerError = $state<string | null>(null);
   modelQuery = $state("");
-  /** Pending Workspace Trust modal when `chat_send` returns `trustRequired`. */
+  paneBranches = $state.raw<ChatBranch[]>([]);
+  readonly agentSessions = new SvelteMap<string, ChatAgentSessions | "loading" | { error: string }>();
+  readonly openingAgentSessions = new SvelteSet<string>();
+  /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
-    sessionId: string;
+    action: { kind: "send"; id: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
     worktree: string;
     requirement: ChatTrustRequirement;
     busy: boolean;
@@ -152,6 +157,49 @@ export class ChatModeState {
   }
 
   /** Show session `id`, optionally selecting a library-owned view before reading it. */
+  /** Include the launch folder even when there has never been an Artifactize chat there. */
+  async listPaneFolders(): Promise<void> {
+    try {
+      this.paneBranches = (await call(this.ipc.chatBranches())) ?? [];
+    } catch {
+      // Saved Chat rows are still available when their live checkout cannot be enumerated.
+    }
+  }
+
+  async listAgentSessions(worktree: string, refresh = false): Promise<void> {
+    const previous = this.agentSessions.get(worktree);
+    if (previous === "loading" || (previous !== undefined && !refresh)) return;
+    this.agentSessions.set(worktree, "loading");
+    try {
+      this.agentSessions.set(worktree, await call(this.ipc.chatAgentSessions(worktree)));
+    } catch (failure) {
+      this.agentSessions.set(worktree, { error: message(failure) });
+    }
+  }
+
+  discoverWith(worktree: string, requirement: ChatTrustRequirement): void {
+    this.trustPrompt = { action: { kind: "discover" }, worktree, requirement, busy: false, error: null };
+  }
+
+  async openAgentSession(worktree: string, session: ChatAgentSession): Promise<void> {
+    if (this.openingAgentSessions.has(session.id)) return;
+    this.openingAgentSessions.add(session.id);
+    this.error = null;
+    try {
+      const opened = await call(this.ipc.chatOpenAgentSession(worktree, session.agent, session.id));
+      if (opened.kind === "trustRequired") {
+        this.trustPrompt = { action: { kind: "open", session }, worktree, requirement: opened.data, busy: false, error: null };
+      } else {
+        await Promise.all([this.open(opened.data), this.list()]);
+        void this.listAgentSessions(worktree, true);
+      }
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.openingAgentSessions.delete(session.id);
+    }
+  }
+
   async open(id: string, kind?: ChatSessionView, reveal: string | null = null): Promise<void> {
     const opening = ++this.#opening;
     if (kind) {
@@ -340,7 +388,7 @@ export class ChatModeState {
       if (outcome.kind === "trustRequired") {
         finish(false);
         this.trustPrompt = {
-          sessionId: id,
+          action: { kind: "send", id },
           worktree,
           requirement: outcome.requirement,
           busy: false,
@@ -378,11 +426,19 @@ export class ChatModeState {
         ),
       );
       this.trustPrompt = null;
-      if (this.selected === prompt.sessionId) {
-        await this.#submit(prompt.sessionId, prompt.worktree);
+      switch (prompt.action.kind) {
+        case "discover":
+          await this.listAgentSessions(prompt.worktree, true);
+          break;
+        case "open":
+          await this.openAgentSession(prompt.worktree, prompt.action.session);
+          break;
+        case "send":
+          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree);
+          break;
       }
     } catch (failure) {
-      if (this.trustPrompt?.sessionId === prompt.sessionId) {
+      if (this.trustPrompt?.action === prompt.action) {
         this.trustPrompt = { ...prompt, busy: false, error: message(failure) };
       }
     }

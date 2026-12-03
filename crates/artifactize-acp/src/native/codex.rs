@@ -1,10 +1,11 @@
-//! Codex app-server stdio to ACP v1. Adapted from agentclientprotocol/codex-acp at
+//! Codex app-server to ACP v1. Adapted from agentclientprotocol/codex-acp at
 //! 212120f40829444eab7fd4f0141345c4ae7f583a (Apache-2.0; Copyright 2025 JetBrains s.r.o.).
 //! Artifactize owns process admission and the workspace, not this protocol translation.
 
 use std::{
     collections::{HashSet, VecDeque},
     future::{Future, pending},
+    path::Path,
     pin::Pin,
 };
 
@@ -16,7 +17,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use super::{Context, Driver, Result, SessionInfo, Turn};
+use super::{CliIo, Context, Driver, Result, SavedSession, SessionInfo, Turn};
 use crate::wire::{
     CONFIG_TIMEOUT, LINE_BYTES, MAX_PENDING_PERMISSIONS, PROMPT_CANCEL_GRACE, TURN_DISPLAY_EVENTS,
 };
@@ -31,7 +32,29 @@ use events::{Completed, Events, NativeTurn, TurnStatus};
 use rpc::{Frame, Id, Rpc};
 use session::Session;
 
-type AppServer = Rpc<ChildStdout, ChildStdin>;
+pub(super) type AppServer = Rpc<ChildStdout, ChildStdin>;
+
+pub(super) async fn connect(io: CliIo) -> Result<AppServer> {
+    let mut rpc = Rpc::new(io.stdout, io.stdin);
+    rpc.initialize().await?;
+    Ok(rpc)
+}
+
+pub(super) async fn connect_shared(
+    io: crate::platform::codex_daemon::SharedIo,
+) -> Result<AppServer> {
+    let mut rpc = Rpc::shared_socket(io).await?;
+    rpc.initialize().await?;
+    Ok(rpc)
+}
+
+pub(super) async fn list(
+    cwd: &Path,
+    rpc: &mut AppServer,
+    cursor: Option<&str>,
+) -> Result<(Vec<SavedSession>, Option<String>)> {
+    session::list(cwd, rpc, cursor).await
+}
 
 pub(super) struct Codex {
     rpc: Option<AppServer>,
@@ -40,8 +63,7 @@ pub(super) struct Codex {
 
 impl Driver for Codex {
     async fn open(context: &Context, resume: Option<&str>) -> Result<(Self, SessionInfo)> {
-        let io = context.take_io()?;
-        let mut rpc = Rpc::new(io.stdout, io.stdin);
+        let mut rpc = context.take_codex()?;
         let (session, history) = Session::open(&mut rpc, context, resume).await?;
         let info = SessionInfo {
             config: session.config(),
@@ -73,6 +95,12 @@ impl Driver for Codex {
             .rpc
             .as_mut()
             .ok_or("Codex app-server is no longer connected.")?;
+        if rpc.shared() {
+            self.session.ensure_idle(rpc).await?;
+            if turn.is_cancelled() {
+                return Ok("cancelled");
+            }
+        }
         let result = run(rpc, &self.session.id, params, turn).await;
         if result.is_err() {
             // Never reuse a stream on which an interrupted or failed request may still be live.
@@ -245,6 +273,12 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         match frame {
             Frame::Request(rpc_id, method, params) => {
+                if rpc.shared()
+                    && (params["threadId"].as_str() != Some(thread)
+                        || params["turnId"].as_str() != Some(&id))
+                {
+                    continue;
+                }
                 if active.seen.contains(&rpc_id) {
                     continue;
                 }

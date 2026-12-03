@@ -131,6 +131,8 @@ pub struct CatalogEntry {
     pub native_sandbox_note: String,
     pub login_action: String,
     pub install_hint: String,
+    #[serde(default)]
+    pub supports_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
 }
@@ -190,7 +192,7 @@ pub enum SignInState {
 pub struct SignInStatus {
     #[serde(with = "crate::platform::path_serde::option")]
     pub path: Option<PathBuf>,
-    pub version: Option<semver::Version>,
+    pub version: Option<String>,
     pub required_version: Option<semver::Version>,
     pub state: SignInState,
 }

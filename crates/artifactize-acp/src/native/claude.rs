@@ -6,7 +6,9 @@
 //! stream-json, not the SDK.
 
 mod config;
+mod live;
 mod prompt;
+mod sessions;
 mod updates;
 
 use std::{path::PathBuf, time::Duration};
@@ -26,6 +28,7 @@ use self::{
     config::Config,
     updates::{Plans, Updates},
 };
+pub(super) use self::{live::fork_live, sessions::list};
 use super::{Context, Driver, Result, SessionInfo, Turn};
 
 pub(super) const ARGS: &[&str] = &[
@@ -61,7 +64,7 @@ pub(super) struct Claude {
 }
 
 impl Driver for Claude {
-    async fn open(context: &Context, _resume: Option<&str>) -> Result<(Self, SessionInfo)> {
+    async fn open(context: &Context, resume: Option<&str>) -> Result<(Self, SessionInfo)> {
         let id = context
             .session_id()
             .ok_or("The Claude Code session has no ID.")?
@@ -91,12 +94,18 @@ impl Driver for Claude {
             session.configure_mcp(context.mcp_servers()).await?;
         }
         session.config = Config::new(initialized, settings.data());
+        let history = if let Some(id) = resume.filter(|_| context.replay()) {
+            let (cwd, id) = (session.cwd.clone(), id.to_owned());
+            crate::task::blocking(move || sessions::replay(&cwd, &id))
+                .await
+                .map_err(|_| "Claude Code replay stopped unexpectedly.")??
+        } else {
+            Vec::new()
+        };
         let info = SessionInfo {
             config: session.config.options(),
-            ..Default::default()
+            history,
         };
-        // Claude reopens its transcript with `--resume`. Chat already owns the displayed
-        // transcript and its ACP client suppresses historical replay on `session/load`.
         Ok((session, info))
     }
 

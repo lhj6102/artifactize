@@ -162,7 +162,8 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     let common_load_ok = binding.as_ref().is_some_and(|b| {
         b.remote_session_id.is_some()
             && b.settled_send == prior_sends
-            && input.last_outcome == Some(Outcome::Completed)
+            && (input.last_outcome == Some(Outcome::Completed)
+                || (b.settled_send == 0 && input.last_outcome.is_none()))
             && &b.agent_id == input.launch.agent()
             && b.worktree == input.worktree
             && b.checkout == *input.identity
@@ -347,7 +348,12 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         &input,
         &mut child,
         is_fresh_child,
-        load_remote_id.as_deref(),
+        (
+            load_remote_id.as_deref(),
+            binding
+                .as_ref()
+                .and_then(|binding| binding.pending_fork.as_deref()),
+        ),
         mcp_servers,
         generation,
         current_warm_owner,
@@ -441,7 +447,7 @@ async fn execute_on_child(
     input: &AcpTurnInput<'_>,
     child: &mut WarmChild,
     is_fresh_child: bool,
-    load_remote_id: Option<&str>,
+    (load_remote_id, pending_fork): (Option<&str>, Option<&str>),
     mcp_servers: &[super::transport::McpServer],
     generation: u64,
     current_warm_owner: WarmOwner,
@@ -473,14 +479,20 @@ async fn execute_on_child(
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
     let opened: OpenedSession = if let Some(remote_id) = load_remote_id
-        && capabilities.load_session
+        && (capabilities.resume_session || capabilities.load_session)
     {
         let attempt = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err((Failure::cancelled(), false));
             }
-            res = child.connection.session_load(remote_id, input.worktree, mcp_servers) => res,
+            res = async {
+                if capabilities.resume_session {
+                    child.connection.session_continue(remote_id, pending_fork, input.worktree, mcp_servers).await
+                } else {
+                    child.connection.session_load(remote_id, input.worktree, mcp_servers).await
+                }
+            } => res,
         };
         match attempt {
             Ok(session) => {
@@ -536,6 +548,7 @@ async fn execute_on_child(
         worktree: input.worktree.to_path_buf(),
         checkout: input.identity.clone(),
         remote_session_id: persisted_remote_session_id,
+        pending_fork: None,
         generation,
         settled_send,
         runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
@@ -1481,9 +1494,63 @@ impl TurnAccumulator {
                     },
                 );
             }
-            SessionEvent::ConfigOptionsUpdated { .. } | SessionEvent::ModeChanged { .. } => {}
+            SessionEvent::UserMessageChunk { .. }
+            | SessionEvent::ConfigOptionsUpdated { .. }
+            | SessionEvent::ModeChanged { .. } => {}
         }
     }
+}
+
+/// Persist the typed replay with the same display projection as a live ACP turn.
+pub(crate) fn record_replay(
+    owner: &artifactize_chat_client::platform::Owner,
+    id: &SessionId,
+    name: &str,
+    history: Vec<SessionEvent>,
+    truncated: bool,
+) -> Result<usize, String> {
+    let redactor = crate::inventory(owner.state()).stream();
+    let mut events = history.into_iter().peekable();
+    let mut send = 0;
+    while events.peek().is_some() {
+        send += 1;
+        let mut user = String::new();
+        while let Some(SessionEvent::UserMessageChunk { .. }) = events.peek() {
+            let Some(SessionEvent::UserMessageChunk { text }) = events.next() else {
+                unreachable!()
+            };
+            user.push_str(&text);
+        }
+        let mut recorder = Recorder::chat(owner, id, send)?;
+        recorder.event(Kind::Send(agent::session::Send {
+            text: Some(user.clone()),
+            engine: Some(name.into()),
+            ..Default::default()
+        }));
+        if !user.is_empty() {
+            recorder.message(1, &Message::user(user), false);
+        }
+        let mut display = TurnAccumulator::new(name.to_owned());
+        let (mut text, mut thoughts) = (redactor.clone(), redactor.clone());
+        while events
+            .peek()
+            .is_some_and(|event| !matches!(event, SessionEvent::UserMessageChunk { .. }))
+        {
+            let event = events.next().expect("peeked replay event");
+            display.apply_event(event, &redactor, &mut text, &mut thoughts, &mut recorder);
+        }
+        display.flush_all(&mut text, &mut thoughts, &mut recorder);
+        if truncated && events.peek().is_none() {
+            recorder.event(Kind::Notice {
+                text: "Only a bounded portion of the agent’s saved history could be shown.".into(),
+            });
+        }
+        recorder.event(Kind::Answer(agent::session::Answer::Completed(
+            display.answer,
+        )));
+        recorder.check_saved()?;
+    }
+    Ok(send)
 }
 
 /// The chosen modes, by option ID.
