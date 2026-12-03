@@ -471,7 +471,11 @@ fn speculation_keeps_file_evidence_but_never_waives_final_obligations() {
     let config = reviewed(&["a", "b", "c"], &[("a", "b"), ("b", "c")]);
     let graph = Graph::new(&config).unwrap();
     let outcomes = evidence(&[("b/check", GREEN)]);
-    let pending = graph.evaluate_for_run(&outcomes, true);
+    let speculation = Gating {
+        errors_block: true,
+        ..Default::default()
+    };
+    let pending = graph.evaluate_for_run(&outcomes, speculation);
     assert_eq!(pending.evals["b/check"].evidence, Some(GREEN));
     assert_eq!(pending.evals["b/check"].status, EvalStatus::Wait);
     assert!(!pending.artifacts["b"].satisfied());
@@ -479,7 +483,7 @@ fn speculation_keeps_file_evidence_but_never_waives_final_obligations() {
     assert_eq!(pending.status, FinalStatus::Incomplete);
     let failed = graph.evaluate_for_run(
         &evidence(&[("a/check", Evidence::OperationalError), ("b/check", GREEN)]),
-        true,
+        speculation,
     );
     assert_eq!(failed.status, FinalStatus::Error);
     assert_eq!(failed.evals["a/check"].status, EvalStatus::Error);

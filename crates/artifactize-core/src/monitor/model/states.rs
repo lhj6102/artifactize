@@ -2,7 +2,8 @@
 //! current request states with the readiness rules of [`crate::graph`].
 //!
 //! Each Eval has its own references and gates, and its target's children count as references;
-//! its own Artifact and that Artifact's cycle peers never gate it.
+//! its own Artifact and that Artifact's cycle peers never gate it. In a Run with
+//! `--ignore-gates` only a Human eval's own Artifact gates it.
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -280,13 +281,20 @@ impl<'a> Index<'a> {
             })
             .collect();
         let execution_order = schedule.order;
+        let mut gates = schedule.gates;
+        // `--ignore-gates` keeps only a Human eval's own Artifact as a gate, as the graph does.
+        if saved.run.run.modes.ignore_gates {
+            for (eval, gates) in &mut gates {
+                gates.retain(|gate| targets[gate] == targets[eval]);
+            }
+        }
         Self {
             order,
             position,
             requests,
             evals,
             upstream,
-            gates: schedule.gates,
+            gates,
             execution_order,
             targets,
             peers,

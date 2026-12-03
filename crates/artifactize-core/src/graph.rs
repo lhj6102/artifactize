@@ -80,7 +80,7 @@ impl<'g> Projection<'g, '_> {
     pub(crate) fn evaluate(&self, evidence: &BTreeMap<EvalId, Evidence>) -> Evaluation<'g> {
         self.graph.evaluate_in(
             evidence,
-            false,
+            Gating::default(),
             &self.evals,
             self.artifacts.iter().copied(),
             self.components.iter().copied(),
@@ -321,19 +321,18 @@ impl<'a> Graph<'a> {
     /// Evaluate the whole graph. Evidence freshness is supplied by the caller;
     /// absent entries are unreviewed, and unrelated entries are ignored.
     pub fn evaluate(&self, evidence: &BTreeMap<EvalId, Evidence>) -> Evaluation<'_> {
-        self.evaluate_for_run(evidence, false)
+        self.evaluate_for_run(evidence, Gating::default())
     }
 
-    /// Speculation turns operational failures into immediate blockers, without changing
-    /// the default read/verification policy of waiting for replacement GREEN evidence.
+    /// Evaluate the whole graph under a Run's [`Gating`].
     pub(crate) fn evaluate_for_run(
         &self,
         evidence: &BTreeMap<EvalId, Evidence>,
-        errors_block: bool,
+        gating: Gating,
     ) -> Evaluation<'_> {
         self.evaluate_in(
             evidence,
-            errors_block,
+            gating,
             &self.schedule.order,
             self.artifacts.keys(),
             (0..self.components.len()).map(ComponentId),
@@ -343,22 +342,28 @@ impl<'a> Graph<'a> {
     fn evaluate_in<'g>(
         &'g self,
         evidence: &BTreeMap<EvalId, Evidence>,
-        errors_block: bool,
+        Gating {
+            errors_block,
+            ignore_dependencies,
+        }: Gating,
         eval_order: &[&'a EvalId],
         required: impl Iterator<Item = &'g ArtifactName>,
         components: impl Iterator<Item = ComponentId>,
     ) -> Evaluation<'g> {
         let mut evals: BTreeMap<EvalId, EvalEvaluation<'_>> = BTreeMap::new();
         for &id in eval_order {
-            let gates = &self.schedule.gates[id];
-            let unmet_gates: Vec<_> = gates
-                .iter()
-                .copied()
-                .filter(|id| !evals[id.as_str()].status.passes_gate())
-                .collect();
             // Only a Human eval's sibling machine evals share its Artifact; their ERROR blocks
             // it too, since a person signs off only on passing machine evals.
             let target = self.evals[id.as_str()];
+            let gates = || {
+                self.schedule.gates[id]
+                    .iter()
+                    .copied()
+                    .filter(|gate| !ignore_dependencies || self.evals[gate.as_str()] == target)
+            };
+            let unmet_gates: Vec<_> = gates()
+                .filter(|id| !evals[id.as_str()].status.passes_gate())
+                .collect();
             // A BLOCKED gate passes on its own causes: the root is always a RED upstream.
             let causes: Vec<_> = unmet_gates
                 .iter()
@@ -386,7 +391,7 @@ impl<'a> Graph<'a> {
             } else {
                 Readiness::Wait
             };
-            let provisional = gates.iter().any(|id| {
+            let provisional = gates().any(|id| {
                 matches!(
                     evals[id.as_str()].status,
                     EvalStatus::Deferred | EvalStatus::Provisional
@@ -567,6 +572,17 @@ pub enum Evidence {
     Deferred,
     OperationalError,
     Stale,
+}
+
+/// How a Run treats an eval's gates; the default is the policy of reads and plain `verify`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Gating {
+    /// An operational failure blocks downstream at once (`--speculate`) instead of waiting
+    /// for replacement evidence.
+    pub errors_block: bool,
+    /// Dependency gates are not considered (`--ignore-gates`); a Human eval is still gated by
+    /// the machine evals of its own Artifact.
+    pub ignore_dependencies: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

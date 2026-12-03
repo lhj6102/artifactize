@@ -90,7 +90,7 @@ impl<'a> Scheduler<'a, '_> {
             stops,
         }: Pass<'_, '_>,
     ) -> Result<(), String> {
-        let mut evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+        let mut evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
         // Failures cancel transitively, including tasks, joined waits and sign-offs.
         // Without speculation a cached result is taken before its gates resolve, even
         // behind RED, so only work this Run started past a pending sign-off is cancelled.
@@ -116,7 +116,7 @@ impl<'a> Scheduler<'a, '_> {
                 }
             }
         }
-        evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+        evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
         let order = evaluated.order(self.graph, self.requests, evidence);
         // Backends found full in this pass are not asked again until the next one.
         let mut full = BTreeSet::new();
@@ -247,7 +247,7 @@ impl<'a> Scheduler<'a, '_> {
                 );
                 self.receipts.save_request(request).await?;
                 evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
-                evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+                evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
                 continue;
             }
             let mut execution = Execution {
@@ -393,7 +393,7 @@ impl<'a> Scheduler<'a, '_> {
                     cache::reuse(request, &execution, now());
                     self.receipts.reuse_execution(request).await?;
                     evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
                     continue;
                 }
                 // Nothing to reuse: the evidence stays stale, so dependents wait as
@@ -409,7 +409,7 @@ impl<'a> Scheduler<'a, '_> {
                     self.receipts.save_request(request).await?;
                     evidence.insert(request.eval_id.clone(), Evidence::Stale);
                     evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
                     continue;
                 }
                 Claim::WaitHuman(id) => {
@@ -426,7 +426,7 @@ impl<'a> Scheduler<'a, '_> {
                     if !request.status().is_human_wait() {
                         evidence.insert(request.eval_id.clone(), settled(request));
                         evaluation =
-                            evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+                            evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
                     }
                     continue;
                 }
@@ -470,7 +470,7 @@ impl<'a> Scheduler<'a, '_> {
                     self.receipts.save_request(request).await?;
                     evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
                     evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
                     continue;
                 }
                 Claim::BudgetExhausted => {

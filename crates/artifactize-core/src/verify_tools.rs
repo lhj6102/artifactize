@@ -119,6 +119,7 @@ impl Call {
                     jobs: args.jobs.map(|limit| limit.get() as usize),
                     modes: runs::RunModes {
                         speculate: args.speculate,
+                        ignore_gates: args.ignore_gates,
                     },
                     comment: args.comment,
                     profile_variables: args.profile_variables,
