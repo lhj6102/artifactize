@@ -615,6 +615,23 @@ async fn checked_mcp_servers(cwd: &Path, params: &Value) -> Result<Vec<Value>> {
             let resolved = sources
                 .resolve(command)
                 .map_err(|error| error.to_string())?;
+            let arguments = server["args"]
+                .as_array()
+                .ok_or("Invalid bundled ACP MCP arguments.")?;
+            let environment = server["env"]
+                .as_array()
+                .ok_or("Invalid bundled ACP MCP environment.")?;
+            for value in arguments
+                .iter()
+                .chain(environment.iter().map(|variable| &variable["value"]))
+            {
+                let value = value
+                    .as_str()
+                    .ok_or("Invalid bundled ACP MCP argument or environment value.")?;
+                sources
+                    .check_operands(&cwd, value)
+                    .map_err(|error| error.to_string())?;
+            }
             server["command"] = json!(
                 resolved
                     .to_str()

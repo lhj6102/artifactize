@@ -119,6 +119,45 @@ impl Sources {
         Ok(())
     }
 
+    /// A configured stdio MCP executable may also take code or startup configuration as
+    /// arguments or environment variables. Check explicit path operands and search path
+    /// entries against the same roots as its command. Do not interpret ordinary data as paths.
+    pub(crate) fn check_operands(&self, cwd: &Path, value: &str) -> Result<(), LaunchError> {
+        let value = value.trim_matches(['\"', '\'']);
+        let values = std::iter::once(value).chain(value.split_ascii_whitespace());
+        for value in values {
+            let value = value.trim_matches(['\"', '\'']);
+            let (_, operand) = value
+                .split_once('=')
+                .filter(|(flag, _)| flag.starts_with('-'))
+                .unwrap_or(("", value));
+            if operand.is_empty() || operand.contains("://") {
+                continue;
+            }
+            self.check_operand(cwd, Path::new(operand))?;
+            for path in std::env::split_paths(operand) {
+                if !path.as_os_str().is_empty() && path != Path::new(operand) {
+                    self.check_operand(cwd, &path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_operand(&self, cwd: &Path, path: &Path) -> Result<(), LaunchError> {
+        let absolute = cwd.join(path);
+        if path.is_absolute()
+            || path.components().count() > 1
+            || platform::entry_exists(&absolute).map_err(|error| error.to_string())?
+        {
+            self.check(&absolute)?;
+            if platform::entry_exists(&absolute).map_err(|error| error.to_string())? {
+                self.resolve(&absolute)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Check both the declaration (a link can itself select code) and the actual target.
     pub(crate) fn resolve(&self, path: &Path) -> Result<PathBuf, LaunchError> {
         self.check(path)?;

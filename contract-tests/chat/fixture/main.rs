@@ -138,6 +138,12 @@ fn claude_models() -> Result<()> {
             }
             send(
                 &mut output,
+                json!({"type":"stream_event", "session_id":request["session_id"], "event":{
+                    "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Finished the update contract turn"}
+                }}),
+            )?;
+            send(
+                &mut output,
                 json!({"type":"result", "subtype":"success", "session_id":request["session_id"],
                 "result":"Finished the update contract turn", "is_error":false}),
             )?;
