@@ -2520,9 +2520,13 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     );
 
     let (_, scanned) = scan_current(&viewer, &branch);
-    assert!(scanned["revision"].as_u64() > first["revision"].as_u64());
+    // A scan that fails publishes nothing; its reason is in the view.
+    assert_eq!(scanned["scan"], json!({"state": "scanned"}), "{scanned}");
+    assert!(
+        scanned["revision"].as_u64() > first["revision"].as_u64(),
+        "{scanned}"
+    );
     assert_eq!(scanned["checking"], Value::Null);
-    assert_eq!(scanned["scan"], json!({"state": "scanned"}));
     // Never verified: the Human eval would run; the Artifacts without evals are reused, app
     // since its part lib is. lib is drawn inside app, by no edge.
     let lights = invoke(
