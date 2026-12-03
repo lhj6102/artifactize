@@ -1,24 +1,6 @@
 /* artifactize.dev/blog: the post list and the posts. Builds on site.css (tokens, header,
    footer, buttons); a post reads in one narrow column, and its figures run a little wider. */
 
-/* ---------- Type ---------- */
-
-/* The blog reads in IBM Plex Sans KR (/fonts/ibm-plex-sans-kr/, linked from each blog page) in
-   both languages; the header, the footer and the rest of the site keep the shared faces. */
-.blog,
-.post {
-  --sans: "IBM Plex Sans KR", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --display: "IBM Plex Sans KR", system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-family: var(--sans);
-}
-
-.blog h1,
-.blog h2,
-.post h1,
-.post h2 {
-  letter-spacing: -0.02em;
-}
-
 /* ---------- Post list ---------- */
 
 .blog {
@@ -145,7 +127,11 @@
   margin-top: 56px;
   color: var(--ice);
   font-size: 17px;
-  line-height: 1.8;
+  line-height: 1.7;
+}
+
+:root[data-theme="light"] .post-body {
+  color: #333D4B;
 }
 
 .post-body h2 {

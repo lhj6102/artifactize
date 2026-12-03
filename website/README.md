@@ -106,10 +106,8 @@ own Artifact: add `artf blog-SLUG = blog-post!(slug = "SLUG")` to
 reviews of both languages and of what it says about the product, an owner's sign-off, and a
 **preview** Human tool that opens it laid out as on the site.
 
-The blog reads in IBM Plex Sans KR (`landing/fonts/ibm-plex-sans-kr/`, SIL OFL 1.1, weights 400
-and 700 split by `unicode-range`); every blog page links
-`/fonts/ibm-plex-sans-kr/ibm-plex-sans-kr.css` after `/fonts/fonts.css`, and `blog.css` applies it
-inside `.blog` and `.post` only, so the header, footer and the rest of the site keep the shared faces.
+Blog pages also link `/fonts/pretendard/korean.css` after `/fonts/fonts.css`: Pretendard's
+remaining official subsets, mostly Hangul, which the shared `fonts.css` leaves out.
 
 ## Brand assets
 
