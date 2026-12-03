@@ -167,6 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]
                         }})
                     );
+                    // More display updates than the host should retain from a single replay.
+                    for i in 0..2_100 {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                "sessionId":"fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("History record {i}.")}}
+                            }})
+                        );
+                    }
                 }
                 json!({})
             }

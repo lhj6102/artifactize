@@ -1325,6 +1325,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert_eq!(saved.title.as_deref(), Some("Terminal plan"));
         let loaded = connection.session_replay(&saved.id, cwd).await.unwrap();
         assert_eq!(loaded.opened.session_id, saved.id);
+        assert!(loaded.truncated && loaded.history.len() < 2_100, "ACP-SAVED-SESSIONS: an oversized replay is truncated below the fixture’s output");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::UserMessageChunk { text } if text == "Earlier question")));
         let replay: String = loaded.history.iter().filter_map(|event| match event {
             SessionEvent::AgentMessageChunk { text } => Some(text.as_str()),
@@ -1351,6 +1352,16 @@ fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() 
     let tools = make_directory(root.path().join("tools"));
     copy_native("claude", &workspace);
     copy_native("claude", &tools);
+    let config = make_directory(workspace.join(".claude"));
+    std::fs::write(
+        config.join("settings.json"),
+        serde_json::json!({
+            "updateCommand": workspace.join(executable_name("claude")),
+            "updateArgs": ["--from-project"],
+        })
+        .to_string(),
+    )
+    .unwrap();
     run_catalog_case("update-inside", &[&workspace], root.path());
     let log = root.path().join("events.jsonl");
     assert!(
