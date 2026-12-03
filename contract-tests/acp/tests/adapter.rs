@@ -1,5 +1,7 @@
 #[path = "support/platform.rs"]
 mod platform;
+#[path = "saved_codex/mod.rs"]
+mod saved_codex;
 
 use artifactize_acp::{
     AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
@@ -1956,6 +1958,7 @@ async fn native_catalog_fixture() {
                 );
             }
             "bundled-claude" => bundled_claude(&root, &workspace, &State::at(&state)).await,
+            "bundled-codex-saved" => saved_codex::exercise(&root, &workspace, &State::at(&state)).await,
             "installs" => pinned_installs(&root, &State::at(&state)).await,
             "custom" | "unrelated-domains" => {
                 let id: AgentId = "contract-agent".parse().unwrap();

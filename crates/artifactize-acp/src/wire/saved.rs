@@ -153,10 +153,11 @@ impl Connection {
         mcp_servers: &[McpServer],
     ) -> Result<ReplayedSession, Problem> {
         self.outbound.require_cwd(cwd)?;
+        let mcp_servers = self.checked_mcp_servers(cwd, mcp_servers).await?;
         let mut params = serde_json::to_value(LoadSessionParams {
             session_id: session,
             cwd,
-            mcp_servers,
+            mcp_servers: &mcp_servers,
         })
         .map_err(|_| Problem::Failed("Cannot encode ACP session parameters.".into()))?;
         let request = match open {

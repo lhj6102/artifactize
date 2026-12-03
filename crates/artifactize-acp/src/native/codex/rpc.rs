@@ -3,16 +3,17 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::io::{
-    self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
 use super::approval::Request;
-use crate::wire::{INITIALIZE_TIMEOUT, LINE_BYTES};
+use crate::{
+    platform::codex_daemon::SharedIo,
+    wire::{INITIALIZE_TIMEOUT, LINE_BYTES},
+};
 
 // A local WebSocket handshake should return immediately; reserve most of the
 // session-open deadline for the native stdio fallback if there is no daemon.
@@ -95,7 +96,7 @@ enum Transport<R, W> {
         // Keep a partially read frame across `select!` cancellation.
         line: Vec<u8>,
     },
-    Proxy(Box<WebSocketStream<io::Join<R, W>>>),
+    Shared(Box<WebSocketStream<SharedIo>>),
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
@@ -110,13 +111,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         }
     }
 
-    pub(super) async fn proxy(stdout: R, stdin: W) -> Result<Self> {
-        let stream = io::join(stdout, stdin);
+    #[cfg(test)]
+    pub(super) async fn proxy(stdout: R, stdin: W) -> Result<Self>
+    where
+        R: Send + 'static,
+        W: Send + 'static,
+    {
+        Self::shared_socket(Box::new(tokio::io::join(stdout, stdin))).await
+    }
+
+    pub(super) async fn shared_socket(stream: SharedIo) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(LINE_BYTES as usize))
             .max_frame_size(Some(LINE_BYTES as usize));
-        // `app-server proxy` relays raw bytes to Codex's local control socket.
-        // This URL is only the HTTP upgrade request on those pipes, not a TCP dial.
+        // This URL is the HTTP upgrade request on the already authenticated local socket,
+        // not a TCP dial and not a second connection chosen by the daemon.
         let (socket, _) = tokio::time::timeout(
             PROXY_TIMEOUT,
             client_async_with_config("ws://localhost/", stream, Some(config)),
@@ -125,13 +134,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         .map_err(|_| Error::Protocol("Timed out connecting to the Codex daemon."))?
         .map_err(|_| Error::Protocol("Could not connect to the Codex daemon."))?;
         Ok(Self {
-            transport: Transport::Proxy(Box::new(socket)),
+            transport: Transport::Shared(Box::new(socket)),
             next_id: 0,
         })
     }
 
     pub(super) fn shared(&self) -> bool {
-        matches!(self.transport, Transport::Proxy(_))
+        matches!(self.transport, Transport::Shared(_))
     }
 
     pub(super) async fn initialize(&mut self) -> Result<()> {
@@ -159,7 +168,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             return Err(Error::Protocol("Codex app-server request is too large."));
         }
         match &mut self.transport {
-            Transport::Proxy(socket) => socket
+            Transport::Shared(socket) => socket
                 .send(Message::Text(text.into()))
                 .await
                 .map_err(|_| Error::Protocol("Could not write to Codex daemon.")),
@@ -204,7 +213,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
 
     pub(super) async fn receive(&mut self) -> Result<(Frame, usize)> {
         match &mut self.transport {
-            Transport::Proxy(socket) => loop {
+            Transport::Shared(socket) => loop {
                 match socket.next().await {
                     Some(Ok(Message::Text(text))) => {
                         return Ok((Frame::parse(text.as_bytes())?, text.len()));

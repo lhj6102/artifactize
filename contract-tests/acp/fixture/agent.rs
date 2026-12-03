@@ -7,6 +7,8 @@ use std::{
 };
 
 mod observe;
+mod saved_claude_pi;
+mod saved_codex;
 use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -82,6 +84,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::read_to_string(version).unwrap_or_else(|_| "2.0.0".into())
         );
         return Ok(());
+    }
+    if args == ["serve-fixture-codex-daemon"] {
+        return saved_codex::serve();
+    }
+    if args.first().is_some_and(|arg| arg == "app-server") {
+        return Err("the saved terminal thread is only on the shared app-server".into());
+    }
+    if let Some(result) = saved_claude_pi::dispatch(&args) {
+        return result;
     }
     if args.iter().any(|argument| argument == "stream-json") {
         return claude_stream(&args);

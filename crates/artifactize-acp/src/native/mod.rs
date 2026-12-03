@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{AgentSpec, AgentTier},
-    launcher::Sources,
     wire::LINE_BYTES,
 };
 
@@ -80,6 +79,7 @@ impl Kind {
             return Ok(Invocation {
                 args: Vec::new(),
                 session_id: None,
+                shared_codex: false,
             });
         }
         let id = match resume {
@@ -99,6 +99,7 @@ impl Kind {
                 id.clone().into(),
             ],
             session_id: Some(id),
+            shared_codex: false,
         })
     }
 }
@@ -106,11 +107,26 @@ impl Kind {
 pub(crate) struct Invocation {
     pub(crate) args: Vec<std::ffi::OsString>,
     pub(crate) session_id: Option<String>,
+    pub(crate) shared_codex: bool,
 }
 
 pub(super) struct CliIo {
     pub(super) stdin: ChildStdin,
     pub(super) stdout: ChildStdout,
+}
+
+pub(crate) enum Link {
+    Cli(CliIo),
+    Shared(crate::platform::codex_daemon::SharedIo),
+}
+
+impl Link {
+    fn cli(self) -> Result<CliIo> {
+        match self {
+            Self::Cli(io) => Ok(io),
+            Self::Shared(_) => Err("Expected admitted CLI pipes.".into()),
+        }
+    }
 }
 
 struct Context {
@@ -284,7 +300,7 @@ pub(crate) fn start<F, Fut>(
 )
 where
     F: FnMut(Invocation) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<CliIo>> + Send,
+    Fut: Future<Output = Result<Link>> + Send,
 {
     let (client, agent) = tokio::io::duplex(PIPE_BYTES);
     let (client_out, client_in) = tokio::io::split(client);
@@ -423,7 +439,7 @@ async fn run<D, F, Fut>(
 ) where
     D: Driver,
     F: FnMut(Invocation) -> Fut,
-    Fut: Future<Output = Result<CliIo>>,
+    Fut: Future<Output = Result<Link>>,
 {
     let mut session: Option<Session<D>> = None;
     let mut catalog = None;
@@ -464,14 +480,21 @@ async fn run<D, F, Fut>(
                 } else if method != "session/new" && resume.is_none() {
                     Err("A session ID is required to reopen a session.".into())
                 } else {
-                    let mcp_servers = match checked_mcp_servers(cwd, &params["mcpServers"]).await {
-                        Ok(servers) => servers,
-                        Err(error) => {
-                            if output.send(error_frame(id, -32602, &error)).await.is_err() {
-                                return;
-                            }
-                            continue;
+                    // The only writer of these private ACP pipes is Connection, whose
+                    // typed session requests validate the host-supplied MCP launch inputs.
+                    let Some(mcp_servers) = params["mcpServers"].as_array().cloned() else {
+                        if output
+                            .send(error_frame(
+                                id,
+                                -32602,
+                                "Invalid bundled ACP MCP server list.",
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
                         }
+                        continue;
                     };
                     let system_append = params
                         .pointer("/_meta/systemPrompt/append")
@@ -592,64 +615,6 @@ async fn run<D, F, Fut>(
     }
 }
 
-/// Stdio descriptors are host-supplied executable inputs, not a CLI's own project
-/// configuration. Check both their declaration and the canonical executable before a
-/// bundled driver gives the descriptors to its CLI, including on load of a warm session.
-async fn checked_mcp_servers(cwd: &Path, params: &Value) -> Result<Vec<Value>> {
-    let servers = params
-        .as_array()
-        .ok_or("Bundled ACP requires an MCP server list.")?;
-    if servers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let cwd = cwd.to_owned();
-    let mut servers = servers.clone();
-    crate::task::blocking(move || {
-        let sources = Sources::discover(Some(&cwd)).map_err(|error| error.to_string())?;
-        for server in &mut servers {
-            let command = server["command"]
-                .as_str()
-                .map(Path::new)
-                .filter(|command| command.is_absolute())
-                .ok_or("A bundled ACP MCP command must be an absolute installed path.")?;
-            let resolved = sources
-                .resolve(command)
-                .map_err(|error| error.to_string())?;
-            let arguments = server["args"]
-                .as_array()
-                .ok_or("Invalid bundled ACP MCP arguments.")?;
-            let environment = server["env"]
-                .as_array()
-                .ok_or("Invalid bundled ACP MCP environment.")?;
-            for value in arguments {
-                let value = value.as_str().ok_or("Invalid bundled ACP MCP argument.")?;
-                sources
-                    .check_operands(&cwd, value)
-                    .map_err(|error| error.to_string())?;
-            }
-            for variable in environment {
-                let key = variable["name"]
-                    .as_str()
-                    .ok_or("Invalid bundled ACP MCP environment name.")?;
-                let value = variable["value"]
-                    .as_str()
-                    .ok_or("Invalid bundled ACP MCP environment value.")?;
-                sources
-                    .check_environment(&cwd, key, value)
-                    .map_err(|error| error.to_string())?;
-            }
-            server["command"] = json!(
-                resolved
-                    .to_str()
-                    .ok_or("An MCP command path must be Unicode.")?
-            );
-        }
-        Ok(servers)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
 fn error_frame(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
@@ -657,7 +622,7 @@ fn error_frame(id: &Value, code: i32, message: &str) -> Value {
 /// Bound a bundled list page without reading more session files on later pages.
 const SESSION_PAGE_SIZE: usize = 25;
 
-async fn list<Fut: Future<Output = Result<CliIo>>>(
+async fn list<Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     cursor: &Value,
@@ -670,7 +635,7 @@ async fn list<Fut: Future<Output = Result<CliIo>>>(
         _ => return Err("Invalid ACP list cursor.".into()),
     };
     if kind == Kind::Codex {
-        let mut rpc = connect_codex(open, true).await?;
+        let mut rpc = connect_codex(open).await?;
         let (sessions, next) = codex::list(cwd, &mut rpc, cursor).await?;
         return Ok(list_page(cwd, sessions.iter(), next));
     }
@@ -718,23 +683,21 @@ fn list_page<'a>(
     json!({"sessions":sessions,"nextCursor":next})
 }
 
-async fn connect_codex<Fut: Future<Output = Result<CliIo>>>(
+async fn connect_codex<Fut: Future<Output = Result<Link>>>(
     open: &mut impl FnMut(Invocation) -> Fut,
-    shared: bool,
 ) -> Result<codex::AppServer> {
-    if shared {
-        let mut invocation = Kind::Codex.invocation(None)?;
-        invocation.args.push("proxy".into());
-        let io = open(invocation).await?;
-        if let Ok(rpc) = codex::connect(io, true).await {
-            return Ok(rpc);
-        }
+    let mut invocation = Kind::Codex.invocation(None)?;
+    invocation.shared_codex = true;
+    if let Ok(Link::Shared(socket)) = open(invocation).await
+        && let Ok(rpc) = codex::connect_shared(socket).await
+    {
+        return Ok(rpc);
     }
-    let io = open(Kind::Codex.invocation(None)?).await?;
-    codex::connect(io, false).await
+    let io = open(Kind::Codex.invocation(None)?).await?.cli()?;
+    codex::connect(io).await
 }
 
-async fn open_session<D: Driver, Fut: Future<Output = Result<CliIo>>>(
+async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     options: OpenOptions,
@@ -767,9 +730,9 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<CliIo>>>(
     }
     let session_id = initial_session_id.or_else(|| invocation.session_id.clone());
     let (io, codex) = if kind == Kind::Codex {
-        (None, Some(connect_codex(open, resume.is_some()).await?))
+        (None, Some(connect_codex(open).await?))
     } else {
-        (Some(open(invocation).await?), None)
+        (Some(open(invocation).await?.cli()?), None)
     };
     let context = Context {
         cwd: cwd.to_owned(),

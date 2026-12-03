@@ -13,7 +13,11 @@ use super::{
     AgentProcess, Connection, DirectProcess, Inventory, Problem, ProcessKind, StreamRedactor,
     VerifiedAcpLaunch, blocking, outbound, platform, process,
 };
-use crate::native::{self, Invocation, Kind};
+use crate::{
+    launcher::Sources,
+    native::{self, Invocation, Kind, Link},
+    platform::codex_daemon,
+};
 
 pub(crate) struct Authority {
     launch: VerifiedAcpLaunch,
@@ -28,6 +32,7 @@ enum Slot {
     #[default]
     Vacant,
     Active(Box<DirectProcess>),
+    Shared(codex_daemon::Peer),
     Closed,
 }
 
@@ -55,6 +60,9 @@ impl Authority {
                 .authority
                 .check_live()
                 .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
+            Slot::Shared(peer) if require_live => peer
+                .check()
+                .map_err(|error| Problem::Failed(error.to_string()))?,
             Slot::Closed => {
                 return Err(Problem::Failed(
                     "The bundled ACP bridge has stopped.".into(),
@@ -76,15 +84,13 @@ impl Authority {
 
     fn take_child(&self) -> Result<Option<Box<DirectProcess>>, String> {
         let mut active = self.active.lock().expect("bundled child lock");
-        match &*active {
-            Slot::Closed => return Err("The bundled ACP bridge has stopped.".into()),
-            Slot::Vacant => return Ok(None),
-            Slot::Active(_) => {}
+        if matches!(*active, Slot::Closed) {
+            return Err("The bundled ACP bridge has stopped.".into());
         }
-        let Slot::Active(process) = std::mem::take(&mut *active) else {
-            unreachable!()
-        };
-        Ok(Some(process))
+        Ok(match std::mem::take(&mut *active) {
+            Slot::Active(process) => Some(process),
+            _ => None,
+        })
     }
 
     fn close(&self) -> Option<Box<DirectProcess>> {
@@ -95,13 +101,58 @@ impl Authority {
         }
     }
 
-    fn install(&self, process: DirectProcess) -> Result<(), String> {
+    fn install(&self, slot: Slot) -> Result<(), String> {
         let mut active = self.active.lock().expect("bundled child lock");
         if matches!(*active, Slot::Closed) {
             return Err("The bundled ACP bridge has stopped.".into());
         }
-        *active = Slot::Active(Box::new(process));
+        *active = slot;
         Ok(())
+    }
+
+    async fn connect_codex(self: Arc<Self>, inventory: &Inventory) -> Result<Link, String> {
+        let (endpoint, digests) = blocking({
+            let this = self.clone();
+            let inventory = inventory.clone();
+            move || {
+                let (launcher, directory) = this
+                    .launch
+                    .open_and_reverify_before_exec(&this.cwd, &this.environment, false, &inventory)
+                    .map_err(|error| error.to_string())?;
+                this.require_directory(&directory)
+                    .map_err(|error| error.to_string())?;
+                let digest = launcher.executable.sha256();
+                let digests = if digest == this.launch.fingerprint.executable_sha256 {
+                    vec![digest]
+                } else {
+                    launcher.codex_images
+                };
+                if digests.is_empty() {
+                    return Err(
+                        "The admitted launcher has no verified native Codex image.".to_owned()
+                    );
+                }
+                let endpoint = codex_daemon::endpoint(&this.environment)
+                    .ok_or("No local Codex daemon socket.")?;
+                let sources =
+                    Sources::discover(Some(&this.cwd)).map_err(|error| error.to_string())?;
+                sources
+                    .check(&endpoint)
+                    .map_err(|error| error.to_string())?;
+                let parent = endpoint
+                    .parent()
+                    .ok_or("No local Codex daemon socket directory.")?;
+                sources.resolve(parent).map_err(|error| error.to_string())?;
+                Ok((endpoint, digests))
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let (socket, peer) = codex_daemon::connect(&endpoint, digests)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.install(Slot::Shared(peer))?;
+        Ok(Link::Shared(socket))
     }
 }
 
@@ -121,6 +172,11 @@ impl Process {
         }
         match &mut *self.authority.active.lock().expect("bundled child lock") {
             Slot::Active(process) => process.reusable(launch, workspace),
+            Slot::Shared(peer) => {
+                workspace == self.authority.workspace
+                    && self.authority.launch.runtime_fingerprint() == launch.runtime_fingerprint()
+                    && peer.check().is_ok()
+            }
             _ => false,
         }
     }
@@ -187,6 +243,9 @@ pub(super) async fn start<R: Send + 'static>(
                 if let Some(process) = authority.take_child()? {
                     let _ = process.terminate().await;
                 }
+                if invocation.shared_codex {
+                    return authority.connect_codex(&inventory).await;
+                }
                 let (io, process, _) = authority
                     .launch
                     .admit(
@@ -198,8 +257,8 @@ pub(super) async fn start<R: Send + 'static>(
                     )
                     .await
                     .map_err(|problem| artifactize_provider::llm::Failure::from(problem).message)?;
-                authority.install(process)?;
-                Ok(io)
+                authority.install(Slot::Active(Box::new(process)))?;
+                Ok(Link::Cli(io))
             }
         },
         None,

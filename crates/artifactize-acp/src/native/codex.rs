@@ -34,12 +34,16 @@ use session::Session;
 
 pub(super) type AppServer = Rpc<ChildStdout, ChildStdin>;
 
-pub(super) async fn connect(io: CliIo, proxy: bool) -> Result<AppServer> {
-    let mut rpc = if proxy {
-        Rpc::proxy(io.stdout, io.stdin).await?
-    } else {
-        Rpc::new(io.stdout, io.stdin)
-    };
+pub(super) async fn connect(io: CliIo) -> Result<AppServer> {
+    let mut rpc = Rpc::new(io.stdout, io.stdin);
+    rpc.initialize().await?;
+    Ok(rpc)
+}
+
+pub(super) async fn connect_shared(
+    io: crate::platform::codex_daemon::SharedIo,
+) -> Result<AppServer> {
+    let mut rpc = Rpc::shared_socket(io).await?;
     rpc.initialize().await?;
     Ok(rpc)
 }

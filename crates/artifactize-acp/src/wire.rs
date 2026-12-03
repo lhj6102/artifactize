@@ -40,6 +40,7 @@ use artifactize_provider::llm::models::ListedModel;
 
 use super::redactor::StreamRedactor;
 
+mod mcp;
 mod saved;
 use saved::RawSessionPage;
 pub use saved::{ListedSession, ReplayedSession, SessionPage};
@@ -665,13 +666,17 @@ impl Connection {
         system_append: Option<&str>,
     ) -> Result<OpenedSession, Problem> {
         self.outbound.require_cwd(cwd)?;
-        let mut params =
-            serde_json::to_value(NewSessionParams { cwd, mcp_servers }).map_err(|error| {
-                Problem::Failed(format!(
-                    "Cannot encode ACP session/new paths for {}: {error}",
-                    self.agent_name
-                ))
-            })?;
+        let mcp_servers = self.checked_mcp_servers(cwd, mcp_servers).await?;
+        let mut params = serde_json::to_value(NewSessionParams {
+            cwd,
+            mcp_servers: &mcp_servers,
+        })
+        .map_err(|error| {
+            Problem::Failed(format!(
+                "Cannot encode ACP session/new paths for {}: {error}",
+                self.agent_name
+            ))
+        })?;
         if let Some(system) = system_append {
             params["_meta"] = json!({
                 "antigravity": { "systemPrompt": { "append": self.redactor.redact_all(system) } },
@@ -1601,17 +1606,20 @@ impl IsolatedConnection {
     ) -> Self {
         if let Some((kind, invocation)) = bundled {
             let mut io = Some(crate::native::CliIo { stdout, stdin });
-            let (stdout, stdin, task) =
-                crate::native::start(
-                    kind,
-                    authority.cwd().to_owned(),
-                    move |_| {
-                        std::future::ready(io.take().ok_or_else(|| {
+            let (stdout, stdin, task) = crate::native::start(
+                kind,
+                authority.cwd().to_owned(),
+                move |request| {
+                    std::future::ready(if request.shared_codex {
+                        Err("An isolated probe cannot attach to the user's Codex daemon.".into())
+                    } else {
+                        io.take().map(crate::native::Link::Cli).ok_or_else(|| {
                             "The isolated CLI has already opened its session.".into()
-                        }))
-                    },
-                    invocation.session_id,
-                );
+                        })
+                    })
+                },
+                invocation.session_id,
+            );
             let mut connection = Connection::new(
                 spec,
                 stdout,
