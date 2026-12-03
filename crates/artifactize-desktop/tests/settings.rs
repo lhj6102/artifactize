@@ -208,7 +208,7 @@ fn settings_command_probe() {
         }
     };
 
-    // The built-in agents, in Settings' order, each with how it signs in, chats and reviews.
+    // The built-in agents, in Settings' order, each with its setup actions and what it runs.
     let agents = call("agents_catalog", json!({})).unwrap();
     let ids: Vec<_> = agents
         .as_array()
@@ -234,6 +234,7 @@ fn settings_command_probe() {
         json!({
             "id": "claude", "name": "Claude", "program": "claude", "keptBy": "Claude Code",
             "installUrl": "https://docs.anthropic.com/en/docs/claude-code/setup",
+            "supportsUpdate": true,
             "signIn": {"kind": "commands"},
             "chat": {"kind": "bundled"},
             "review": {"kind": "harness"},
@@ -246,6 +247,7 @@ fn settings_command_probe() {
     );
     assert_eq!(agents[2]["review"]["kind"], "chatOnly");
     assert_eq!(agents[7]["chat"], json!({"kind": "bundled"}));
+    assert_eq!(agents[7]["supportsUpdate"], json!(true));
     // An API key in the environment is set up: nothing asks the agents' CLIs.
     assert_eq!(call("agents_set_up", json!({})).unwrap(), json!(true));
 
