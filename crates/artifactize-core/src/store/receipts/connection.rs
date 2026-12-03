@@ -216,6 +216,7 @@ impl Receipts {
                         )?;
                         transaction.pragma_update(None, "user_version", STATE_SCHEMA_VERSION)?;
                     }
+                    transaction.execute_batch(store::migrations::REQUEST_LIST_INDEX)?;
                     transaction.commit()?;
                     Ok(())
                 })

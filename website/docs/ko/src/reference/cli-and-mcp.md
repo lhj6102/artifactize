@@ -28,7 +28,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `run show RUN_ID` | `--wait [--timeout-ms MS]` | 저장된 Run 전체 JSON(`origin`, `evidence`, `requests`, `usage`, `validation`)을 출력합니다. `--wait`를 지정하면 Run이 끝날 때까지 명령이 종료되지 않습니다(기본 대기 제한 시간 10분, `--timeout-ms`는 `--wait`와 함께 사용). | `0` (`--wait` 시 Run 결과 코드; 대기 제한 시간이 지나면 Run은 계속 실행되고 CLI 명령만 `3`으로 종료) |
 | `run watch RUN_ID` | — | Run이 끝날 때까지 진행 상태(`update`, `eval_result`, `outcome`)를 이벤트마다 JSON 한 줄로 출력합니다. | Run 결과 코드 |
 | `run cancel RUN_ID` | — | 아직 끝나지 않은 Run(`RUNNING` 또는 `WAITING_HUMAN`)에 대한 취소 요청을 기록·확인하고 이미 저장된 결과는 유지합니다. | `0` |
-| `request list` | `--run RUN_ID` | 저장된 요청 목록과 상태, 각 요청을 맡은 리뷰어를 보여 줍니다(텍스트 출력 기준이며, JSON에는 `claim`과 `summary` 포함). | `0` |
+| `request list` | `--limit N` (100), `--repo PATH`, `--run RUN_ID` | 저장된 요청을 최신 Run부터 최대 N개까지 보여 줍니다. 각 요청의 상태와 리뷰어도 함께 표시합니다. 기본으로 모든 저장소의 요청을 보여 주며, `--repo`로 저장소를, `--run`으로 Run을 지정할 수 있습니다. JSON에는 `claim`과 `summary`가 포함됩니다. 저장된 정의는 `request show`에서 확인하세요. | `0` |
 | `request show ID` | — | 저장된 요청 JSON(`evalId`, `status`, `result` 등 최상위 요청 필드와 `claim`, `execution`, `definition`, `provenance`, `summary`)을 출력합니다. | `0` |
 | `request logs ID` | `--stream stdout\|stderr\|both` (기본 `both`), `[--tail N \| --start N [--end N] \| --end N]` (기본 `--tail 50`), `--search TEXT` | 실행 중에 수집한 Runtime `stdout`/`stderr` 로그를 조회합니다(`complete`, `partial`, `saved_audit`, `missing`, 또는 Agent·Human 요청의 `not_runtime`; `--tail`과 `--start`/`--end` 범위 조회는 함께 쓸 수 없음). | `0` |
 | `request claim ID` | `--reviewer NAME` | 대기 중인 Human 승인 요청을 맡을 리뷰어를 지정합니다(기본 리뷰어: `$USER`, 없으면 Unix는 `$LOGNAME`, Windows는 `%USERNAME%`). | `0` |

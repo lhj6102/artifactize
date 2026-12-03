@@ -212,7 +212,7 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
         }
         Some(Command::Request { command }) => {
             let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
-            request::execute(&state, command, context.json).await
+            request::execute(&state, context.repo.as_deref(), command, context.json).await
         }
         Some(Command::Session { command }) => {
             let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;

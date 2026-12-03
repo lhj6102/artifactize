@@ -15,11 +15,14 @@ use issues::IssuesSource;
 
 #[derive(Debug, Subcommand)]
 pub enum RequestCommand {
-    /// List saved waiting, claimed, and settled requests.
+    /// List newest saved requests across repositories, or only from --repo if given.
     List {
         /// Only requests from this Run.
         #[arg(long, value_name = "RUN_ID")]
         run: Option<RunId>,
+        /// Maximum number of requests to list.
+        #[arg(long, value_name = "N", default_value_t = artifactize_core::inspect::DEFAULT_REQUEST_LIMIT)]
+        limit: u32,
     },
     /// Read full saved audit, claim and summary as JSON.
     Show { id: RequestId },
@@ -66,11 +69,14 @@ pub enum RequestCommand {
 
 pub(super) async fn execute(
     state: &Path,
+    repo: Option<&Path>,
     command: RequestCommand,
     json: bool,
 ) -> Result<u8, String> {
     match command {
-        RequestCommand::List { run } => inspect::list(state, run, json).await?,
+        RequestCommand::List { run, limit } => {
+            inspect::list(state, repo, run.as_ref(), limit, json).await?;
+        }
         RequestCommand::Show { id } => inspect::show(state, &id).await?,
         RequestCommand::Logs { id, query } => inspect::logs(state, id, query).await?,
         RequestCommand::Claim { id, reviewer } => actions::claim(state, id, reviewer).await?,

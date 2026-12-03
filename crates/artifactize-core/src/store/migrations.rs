@@ -13,6 +13,31 @@ pub(super) const WORKSPACES: &str = "CREATE TABLE review_drafts(
     PRIMARY KEY(request_id,reviewer)
 );";
 
+/// The implicit rowid of this index is the attempt's sequence. Adding an index on
+/// existing columns needs no schema version change; older readers can still use the state.
+pub(super) const REQUEST_LIST_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS request_attempt_repo ON request_attempts(repo)";
+
+/// Install the index on first repository-scoped listing of state written by an older build.
+/// The read connection has not started its snapshot, and is not used for this write.
+pub(super) fn ensure_request_list_index(read: &Connection, state: &Path) -> Result<(), Error> {
+    let needs_index: bool = read.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='request_attempts')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='request_attempt_repo')",
+        [],
+        |row| row.get(0),
+    )?;
+    if needs_index {
+        let write = Connection::open_with_flags(
+            state.join(super::DATABASE),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        super::wait_when_busy(&write)?;
+        write.execute_batch(REQUEST_LIST_INDEX)?;
+    }
+    Ok(())
+}
+
 pub(super) fn apply(transaction: &Transaction<'_>) -> Result<(), Error> {
     let mut version: u32 =
         transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;

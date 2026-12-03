@@ -95,6 +95,7 @@ struct Filter<'a> {
     slice: Option<(Start, u32)>,
     shown: Shown,
     newest_waiting: bool,
+    list_limit: Option<u32>,
 }
 
 /// Where a batch of the ordered requests starts.
@@ -147,20 +148,33 @@ pub async fn read_requests_in(
     run: Option<&str>,
     repo: Option<&Path>,
 ) -> Result<Vec<RequestView>, String> {
-    let run = run.map(str::parse).transpose()?;
-    read_requests_for_run(state, run, repo).await
+    read(
+        state,
+        Filter {
+            run: run.map(str::parse).transpose()?,
+            repo,
+            ..Filter::default()
+        },
+    )
+    .await
 }
 
-pub(crate) async fn read_requests_for_run(
+pub(crate) async fn read_request_list(
     state: &Path,
     run: Option<crate::types::RunId>,
     repo: Option<&Path>,
+    limit: u32,
 ) -> Result<Vec<RequestView>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     read(
         state,
         Filter {
             run,
             repo,
+            shown: Shown::Requests,
+            list_limit: Some(limit),
             ..Filter::default()
         },
     )
@@ -480,6 +494,7 @@ async fn read_batch(state: &Path, filter: Filter<'_>) -> Result<Batch, String> {
         slice,
         session,
         newest_waiting,
+        list_limit,
         ..
     } = filter;
     let statuses = statuses.to_vec();
@@ -490,6 +505,9 @@ async fn read_batch(state: &Path, filter: Filter<'_>) -> Result<Batch, String> {
     let result = connection
         .call(move |db| -> Result<_, Error> {
             super::wait_when_busy(db)?;
+            if list_limit.is_some() && run.is_none() && repo.is_some() {
+                super::migrations::ensure_request_list_index(db, &state)?;
+            }
             let transaction = db.transaction()?;
             if !schema_initialized(&transaction)? {
                 return Ok(Batch::default());
@@ -504,6 +522,7 @@ async fn read_batch(state: &Path, filter: Filter<'_>) -> Result<Batch, String> {
                 slice,
                 ids: None,
                 newest_waiting,
+                list_limit,
             };
             let rows = rows(&transaction, &filter)?;
             let ids: std::collections::BTreeSet<_> = rows.iter().map(|row| &row.run).collect();
@@ -584,6 +603,8 @@ pub(super) struct Query {
     pub statuses: Vec<crate::types::RequestStatus>,
     pub slice: Option<(Start, u32)>,
     pub newest_waiting: bool,
+    /// The CLI's bounded list in newest Run order, never a Review page.
+    pub list_limit: Option<u32>,
     /// Only these requests.
     pub ids: Option<Vec<crate::types::RequestId>>,
 }
@@ -671,7 +692,39 @@ pub(super) fn rows(db: &rusqlite::Connection, filter: &Query) -> Result<Vec<Row>
         })
     };
     let mut limit = "";
-    if let Some((start, count)) = &filter.slice {
+    if let Some(count) = filter.list_limit.filter(|_| filter.run.is_none()) {
+        // Pick just the Runs that could have requests in this page. Every nonempty Run's
+        // requests are admitted together. The last Run in the page may be partial; the
+        // outer query preserves ordinal order and takes only as many as the limit permits.
+        // This also skips arbitrarily many Runs with no requests.
+        let scope = if let Some(repo) = &filter.repo {
+            values.push(crate::platform::path_text(repo).into());
+            "WHERE repo=?"
+        } else {
+            ""
+        };
+        predicates.push(format!(
+            "r.rowid IN (
+                SELECT rr.rowid FROM (
+                    SELECT request_id FROM request_attempts {scope} ORDER BY sequence DESC LIMIT ?
+                ) recent
+                CROSS JOIN requests qq ON qq.id=recent.request_id
+                CROSS JOIN runs rr ON rr.id=qq.run_id
+            )"
+        ));
+        values.push(i64::from(count).into());
+    }
+    // Drive the bounded list by Run, then by request ordinal. Starting with requests
+    // can make SQLite sort the entire newest Run for a short page.
+    let from = if filter.list_limit.is_some() {
+        "runs r CROSS JOIN requests q ON q.run_id=r.id"
+    } else {
+        "requests q JOIN runs r ON r.id=q.run_id"
+    };
+    if let Some(count) = filter.list_limit {
+        values.push(i64::from(count).into());
+        limit = " LIMIT ?";
+    } else if let Some((start, count)) = &filter.slice {
         let offset = match start {
             Start::Position(offset) => *offset,
             Start::After(mark) => {
@@ -692,7 +745,7 @@ pub(super) fn rows(db: &rusqlite::Connection, filter: &Query) -> Result<Vec<Row>
     };
     let mut statement = db.prepare_cached(&format!(
         "SELECT q.id,q.run_id,q.data,e.data,h.id,h.claimed_by,h.claimed_at,q.eval_id,e.id,q.listed,r.rowid,q.ordinal
-        FROM requests q JOIN runs r ON r.id=q.run_id
+        FROM {from}
         LEFT JOIN executions e ON e.id=q.execution_id
         LEFT JOIN requests h ON h.id=json_extract(e.data,'$.provenance.requestId') AND h.claimed_by IS NOT NULL
         {predicate} ORDER BY {order}{limit}"

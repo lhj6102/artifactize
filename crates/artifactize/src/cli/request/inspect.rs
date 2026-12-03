@@ -12,8 +12,14 @@ use artifactize_core::{
 
 use super::super::print_json;
 
-pub(super) async fn list(state: &Path, run: Option<RunId>, json: bool) -> Result<(), String> {
-    let views = inspect::requests(state, run.as_ref(), None).await?;
+pub(super) async fn list(
+    state: &Path,
+    repo: Option<&Path>,
+    run: Option<&RunId>,
+    limit: u32,
+    json: bool,
+) -> Result<(), String> {
+    let views = inspect::requests(state, run, repo, limit).await?;
     if json {
         print_json(&inspect::request_list_output(
             &views,
