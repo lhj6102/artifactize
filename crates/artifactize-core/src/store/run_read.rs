@@ -117,6 +117,27 @@ fn unreadable_executions(db: &rusqlite::Connection, id: &RunId) -> Result<Vec<Un
     Ok(unreadable)
 }
 
+/// The definition files Run `id` read, as it read them, from one read-only snapshot; none for
+/// a Run saved before Runs kept their code. Reading a Run leaves them out: only its code's
+/// reader asks for them.
+pub async fn read_run_sources(
+    state: &Path,
+    id: &str,
+) -> Result<Option<Vec<super::definitions::Source>>, String> {
+    let id: RunId = id.parse()?;
+    snapshot(state, Schema::ReadOnly, move |db, state| {
+        let repo: Option<std::path::PathBuf> = db
+            .query_row("SELECT repo FROM runs WHERE id=?", [&id], |row| {
+                super::path_column(row, 0)
+            })
+            .optional()?;
+        let repo = repo.ok_or_else(|| Error::Invalid("Run not found.".into()))?;
+        outside_workspace(&repo, state).map_err(|e| Error::Invalid(e.to_string()))?;
+        super::run_record::sources(db, &id)?.map_err(|error| Error::Invalid(error.to_string()))
+    })
+    .await
+}
+
 /// The whole saved Run, upgrading an existing supported schema if needed. No discovery,
 /// schema creation, or execution takes place.
 pub async fn read_run(state: &Path, id: &str) -> Result<RunView, String> {

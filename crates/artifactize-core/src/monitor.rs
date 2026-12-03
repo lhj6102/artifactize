@@ -11,6 +11,7 @@ pub use catalog::{Badge, Catalog, CatalogRow, Repository, Scope};
 pub use evidence::{Evidence, EvidenceStamp, evidence, original};
 pub use fold::upstream;
 pub use loader::{Input, Loader, Origin, Page, Snapshot, newer_offset, older_offset};
+pub use model::code;
 pub use model::{
     Activity, Busy, Card, Clock, Completion, Detail, EvalView, Graph, GraphEdge, GraphNode, Kind,
     Light, Node, NodeId, NotRun, Progress, Queue, RunRow, Section, Segment, Source, Status, Strip,

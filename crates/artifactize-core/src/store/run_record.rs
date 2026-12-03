@@ -146,6 +146,72 @@ pub(super) fn definitions(
     Ok(text(db, id, data, body)?.and_then(|text| decode("run", id, &text)))
 }
 
+/// The definition files Run `id` read, in saved order; none for a Run saved without them.
+pub(super) fn sources(
+    db: &rusqlite::Connection,
+    id: &RunId,
+) -> Result<Result<Option<Vec<super::definitions::Source>>, Unreadable>, Error> {
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT data,body FROM run_definitions WHERE run_id=?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let unreadable = |reason: String| Unreadable {
+        kind: "run".into(),
+        id: id.to_string(),
+        reason,
+    };
+    let Some((data, body)) = row else {
+        return Ok(Ok(None));
+    };
+    // Definitions kept whole hold their files among them.
+    let Some(body) = body else {
+        return Ok(decode::<Definitions>("run", id.as_str(), &data)
+            .map(|definitions| definitions.graph().and_then(|graph| graph.sources.clone())));
+    };
+    let saved: Option<String> = db
+        .query_row(
+            "SELECT data FROM definition_records WHERE hash=?",
+            [&body],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(saved) = saved else {
+        return Ok(Err(unreadable(format!(
+            "missing saved definition record {body}"
+        ))));
+    };
+    let hashes = match records::sources(&saved) {
+        Ok(Some(hashes)) => hashes,
+        Ok(None) => return Ok(Ok(None)),
+        Err(reason) => return Ok(Err(unreadable(reason))),
+    };
+    let mut statement = db.prepare_cached(
+        "SELECT hash,data FROM definition_records WHERE hash IN (SELECT value FROM json_each(?))",
+    )?;
+    let found = statement
+        .query_map([serde_json::to_string(&hashes)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .filter_map(|row| match row {
+            Ok((hash, data)) => hash.parse().ok().map(|hash| Ok((hash, data))),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<HashMap<Sha256Digest, String>, _>>()?;
+    Ok(hashes
+        .iter()
+        .map(|hash| {
+            let text = found
+                .get(hash)
+                .ok_or_else(|| unreadable(format!("missing saved definition record {hash}")))?;
+            decode("run", id.as_str(), text)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some))
+}
+
 /// The whole Run: its state and its definitions.
 pub(super) fn load(db: &rusqlite::Connection, id: &RunId) -> Result<Run, Error> {
     let (state, definitions, body): (String, Option<String>, Option<String>) = db.query_row(

@@ -281,3 +281,68 @@ async fn schema_14_definitions_are_shared_on_upgrade() {
     );
     drop(receipts);
 }
+
+/// `catalog(count, None)` with `files` definition files of about `size` bytes each, the file
+/// `changed` with other text.
+fn with_sources(count: usize, files: usize, size: usize, changed: Option<usize>) -> Value {
+    let mut definitions = catalog(count, None);
+    definitions["sources"] = (0..files)
+        .map(|n| {
+            let line = format!("artf member-{n} = {{ path = \"members/member-{n}\" }}\n");
+            let text = if changed == Some(n) {
+                "// changed\n"
+            } else {
+                ""
+            }
+            .to_owned()
+                + &line.repeat(size / line.len());
+            json!({"path": format!(".artifactize/file-{n}.artf"), "text": text})
+        })
+        .collect();
+    definitions
+}
+
+#[tokio::test]
+async fn a_run_keeps_the_code_it_read_apart_from_its_definitions() {
+    let (_root, state, receipts, first) = fixture().await;
+    let repo = first.repo_path.clone();
+    let definitions = with_sources(20, 40, 4_000, None);
+    receipts
+        .create_run(&run("run-2", &repo, &state, definitions.clone()), &[])
+        .await
+        .unwrap();
+    // Reading the Run leaves its code out; its code's reader gets every file in order.
+    let read = store::read_run(&state, "run-2").await.unwrap();
+    assert!(read.run.definitions.graph().unwrap().sources.is_none());
+    let sources = store::read_run_sources(&state, "run-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&sources).unwrap(),
+        definitions["sources"]
+    );
+    // A Run whose one file changed adds that file, not the code again.
+    let before = definition_bytes(&state);
+    receipts
+        .create_run(
+            &run("run-3", &repo, &state, with_sources(20, 40, 4_000, Some(7))),
+            &[],
+        )
+        .await
+        .unwrap();
+    let added = definition_bytes(&state) - before;
+    // Its file and the new body naming the files, a small part of the 160 kB of code.
+    assert!(added * 10 < 40 * 4_000, "{added} bytes added");
+    let sources = store::read_run_sources(&state, "run-3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sources[7].text.starts_with("// changed\n"));
+    // A Run saved before Runs kept their code has none.
+    assert_eq!(
+        store::read_run_sources(&state, "run-1").await.unwrap(),
+        None
+    );
+    drop(receipts);
+}
