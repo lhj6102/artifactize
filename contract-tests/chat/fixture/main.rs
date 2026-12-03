@@ -11,6 +11,14 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("auth") if std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").is_some() => {
+            claude_auth(arguments.get(1).and_then(|arg| arg.to_str()))
+        }
+        Some("--version") if std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").is_some() => {
+            println!("2.1.335 (Claude Code)");
+            Ok(())
+        }
+        Some("-p") if std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").is_some() => claude_models(),
         Some("__serve") => launch_daemon(PathBuf::from(&arguments[1])),
         Some("mcp") => plugin(
             PathBuf::from(&arguments[1]),
@@ -26,6 +34,55 @@ fn main() -> Result<()> {
         _ => ssh(&arguments),
     }
 }
+fn claude_auth(action: Option<&str>) -> Result<()> {
+    let state =
+        PathBuf::from(std::env::var_os("CHAT_FIXTURE_CLAUDE_LOGIN").ok_or("Missing login state")?);
+    match action {
+        Some("status") => println!(
+            "{}",
+            if state.is_file() {
+                json!({"loggedIn":true,"email":"coder@example.test"})
+            } else {
+                json!({"loggedIn":false})
+            }
+        ),
+        Some("login") => {
+            println!("Visit https://claude.example.test/authorize?code=1");
+            std::io::stdout().flush()?;
+            let mut code = String::new();
+            std::io::stdin().read_to_string(&mut code)?;
+            if code.trim() != "fixture-authorization" {
+                return Err("fixture rejected the code".into());
+            }
+            std::fs::write(state, "signed in")?;
+        }
+        Some("logout") => std::fs::remove_file(state)?,
+        _ => return Err("unknown Claude auth command".into()),
+    }
+    Ok(())
+}
+
+fn claude_models() -> Result<()> {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    while let Some(request) = receive(&mut input)? {
+        let body = match request["request"]["subtype"].as_str() {
+            Some("initialize") => {
+                json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
+            }
+            Some("get_settings") => json!({}),
+            _ => return Err("unexpected Claude control request".into()),
+        };
+        send(
+            &mut output,
+            json!({"type":"control_response", "response":{
+                "subtype":"success", "request_id":request["request_id"], "response":body
+            }}),
+        )?;
+    }
+    Ok(())
+}
+
 mod announcement;
 mod platform;
 mod secrets;

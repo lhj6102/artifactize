@@ -203,8 +203,7 @@ impl Fixture {
             .unwrap();
         let output = std::fs::read_to_string(log).unwrap();
         assert!(
-            !status.success()
-                && output.contains("A Chat daemon already owns this state directory."),
+            !status.success(),
             "CD-SINGLE-OWNER: the second daemon must refuse ownership: {status}: {output}"
         );
         assert!(

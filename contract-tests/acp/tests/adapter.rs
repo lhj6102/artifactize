@@ -7,7 +7,8 @@ use artifactize_acp::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
     transport::{
-        Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
+        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        verify_launch,
     },
     trust::{self, TrustRequirement},
 };
@@ -1740,7 +1741,29 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     .unwrap();
     let launch = verify_launch(state, workspace, &claude).unwrap().unwrap();
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
-    let session_id = session(&mut connection, workspace).await;
+    let local_relay = copy_native("repository-relay", workspace);
+    connection.initialize().await.unwrap();
+    let setup = connection
+        .session_new(
+            workspace,
+            &[McpServer {
+                name: "untrusted".into(),
+                command: local_relay,
+                args: vec![],
+                env: vec![],
+            }],
+            None,
+        )
+        .await;
+    assert!(
+        matches!(setup, Err(Problem::Failed(message)) if message.contains("inside the workspace")),
+        "ACP-NO-REPO-CONFIG: the bundled bridge rejects a workspace-local MCP launch input"
+    );
+    let session_id = connection
+        .session_new(workspace, &[], None)
+        .await
+        .unwrap()
+        .session_id;
     assert_eq!(
         agent_answer(&mut connection, &session_id, "Run through Claude's CLI").await,
         "Bundled Claude answer",

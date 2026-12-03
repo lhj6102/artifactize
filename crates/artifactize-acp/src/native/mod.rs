@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{AgentSpec, AgentTier},
+    launcher::Sources,
     wire::LINE_BYTES,
 };
 
@@ -427,7 +428,15 @@ async fn run<D, F, Fut>(
                 } else if method == "session/load" && resume.is_none() {
                     Err("A session ID is required to load a session.".into())
                 } else {
-                    let mcp_servers = params["mcpServers"].as_array().cloned().unwrap_or_default();
+                    let mcp_servers = match checked_mcp_servers(cwd, &params["mcpServers"]).await {
+                        Ok(servers) => servers,
+                        Err(error) => {
+                            if output.send(error_frame(id, -32602, &error)).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
                     let system_append = params
                         .pointer("/_meta/systemPrompt/append")
                         .and_then(Value::as_str)
@@ -544,6 +553,41 @@ async fn run<D, F, Fut>(
             return;
         }
     }
+}
+
+/// Stdio descriptors are host-supplied executable inputs, not a CLI's own project
+/// configuration. Check both their declaration and the canonical executable before a
+/// bundled driver gives the descriptors to its CLI, including on load of a warm session.
+async fn checked_mcp_servers(cwd: &Path, params: &Value) -> Result<Vec<Value>> {
+    let servers = params
+        .as_array()
+        .ok_or("Bundled ACP requires an MCP server list.")?;
+    if servers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cwd = cwd.to_owned();
+    let mut servers = servers.clone();
+    crate::task::blocking(move || {
+        let sources = Sources::discover(Some(&cwd)).map_err(|error| error.to_string())?;
+        for server in &mut servers {
+            let command = server["command"]
+                .as_str()
+                .map(Path::new)
+                .filter(|command| command.is_absolute())
+                .ok_or("A bundled ACP MCP command must be an absolute installed path.")?;
+            let resolved = sources
+                .resolve(command)
+                .map_err(|error| error.to_string())?;
+            server["command"] = json!(
+                resolved
+                    .to_str()
+                    .ok_or("An MCP command path must be Unicode.")?
+            );
+        }
+        Ok(servers)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn error_frame(id: &Value, code: i32, message: &str) -> Value {

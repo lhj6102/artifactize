@@ -3,6 +3,8 @@ use artifactize_chat_client::{
     settings::{Plugin, Skill},
 };
 use serde_json::Value;
+#[path = "support/agent_settings.rs"]
+mod agent_settings;
 mod support;
 use support::{Fixture, LIMIT, next, observed};
 

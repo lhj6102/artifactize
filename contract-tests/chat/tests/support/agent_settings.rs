@@ -1,0 +1,231 @@
+//! Agent setup through a real client/daemon pair, with native CLI and Registry peers.
+
+use artifactize_chat_client::{
+    AgentId, Client, Reply, Request,
+    settings::{
+        AgentAvailability, AgentTier, DistributionKind, LoginState, RegistryInstallSpec,
+        SignInState,
+    },
+};
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+use crate::support::{Fixture, LIMIT, executable_name, native_fixture, native_path};
+
+/// Poll only the observable daemon state; the interval does not determine the outcome.
+const LOGIN_CHECK: Duration = Duration::from_millis(20);
+
+async fn sign_in_state(client: &Client, agent: &AgentId) -> SignInState {
+    let Reply::SignIn(status) = client
+        .call(Request::SignInStatus {
+            agent: agent.clone(),
+            repo: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("CC-OPERATIONS: sign-in status must come through the client");
+    };
+    status.state
+}
+
+#[tokio::test]
+async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-setup",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(native_fixture(), bin.join(executable_name("claude"))).unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CHAT_FIXTURE_CLAUDE_LOGIN", root.join("cli-login"));
+        },
+    )
+    .await;
+    let client = &fixture.client;
+    let agent: AgentId = "claude".parse().unwrap();
+    assert!(
+        matches!(client.call(Request::Catalog).await.unwrap(), Reply::AgentCatalog(entries)
+        if entries.iter().any(|row| row.id == agent && row.tier == AgentTier::Preset && row.command == "claude")),
+        "CC-OPERATIONS: catalog lists the built-in CLI"
+    );
+    assert_eq!(
+        sign_in_state(client, &agent).await,
+        SignInState::SignedOut,
+        "CC-OPERATIONS: signed-out CLI status"
+    );
+    let Reply::String(id) = client
+        .call(Request::SignInStart {
+            agent: agent.clone(),
+            repo: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("CC-OPERATIONS: CLI sign-in opens through the client");
+    };
+    let login = |id: String| async move { client.call(Request::SignInState { id }).await.unwrap() };
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            match login(id.clone()).await {
+                Reply::Login(LoginState::Prompt { url, by_hand: true }) => {
+                    assert_eq!(
+                        url, "https://claude.example.test/authorize?code=1",
+                        "CC-OPERATIONS: the client's prompt comes from the CLI"
+                    );
+                    break;
+                }
+                Reply::Login(LoginState::Waiting) => tokio::time::sleep(LOGIN_CHECK).await,
+                _ => panic!("CC-OPERATIONS: expected the CLI's sign-in prompt"),
+            }
+        }
+        assert!(
+            matches!(
+                client
+                    .call(Request::SignInPaste {
+                        id: id.clone(),
+                        code: "fixture-authorization".into()
+                    })
+                    .await
+                    .unwrap(),
+                Reply::Flag(true)
+            ),
+            "CC-OPERATIONS: the client passes the sign-in code to the CLI"
+        );
+        loop {
+            match login(id.clone()).await {
+                Reply::Login(LoginState::Completed) => break,
+                Reply::Login(LoginState::Waiting | LoginState::Prompt { .. }) => {
+                    tokio::time::sleep(LOGIN_CHECK).await
+                }
+                _ => panic!("CC-OPERATIONS: the client's CLI sign-in should complete"),
+            }
+        }
+    })
+    .await
+    .expect("CC-OPERATIONS: CLI sign-in must settle");
+    assert_eq!(
+        sign_in_state(client, &agent).await,
+        SignInState::SignedIn {
+            account: Some("coder@example.test".into())
+        },
+        "CC-OPERATIONS: the daemon reports the CLI's account"
+    );
+    assert!(
+        matches!(client.call(Request::Probe { agent: agent.clone(), refresh: true }).await.unwrap(), Reply::AgentAvailability(probe)
+        if matches!(&*probe, AgentAvailability::Ready { models, .. } if models.iter().any(|model| model.slug.as_str() == "fixture-claude"))),
+        "CC-OPERATIONS: the client can discover the signed-in agent's Chat models"
+    );
+    assert!(
+        matches!(client.call(Request::SignOut { agent: agent.clone(), repo: None }).await.unwrap(), Reply::SignIn(status)
+        if status.state == SignInState::SignedOut),
+        "CC-OPERATIONS: the CLI signs out through the client"
+    );
+}
+
+struct Registry {
+    url: String,
+    download: tokio::task::JoinHandle<()>,
+}
+
+impl Registry {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/fixture-agent", listener.local_addr().unwrap());
+        let fixture = std::fs::read(native_fixture()).unwrap();
+        let download = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut input = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if input.read_line(&mut line).await.unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                fixture.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&fixture).await.unwrap();
+        });
+        Self { url, download }
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.download.abort();
+    }
+}
+
+#[tokio::test]
+async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version() {
+    let registry = Registry::start().await;
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "registry-install",
+        |command, _, _| {
+            command.env("NO_PROXY", "127.0.0.1");
+        },
+    )
+    .await;
+    let client = &fixture.client;
+    let spec = RegistryInstallSpec {
+        registry_id: "fixture-registry".parse().unwrap(),
+        display_name: "Fixture Registry".into(),
+        exact_version: "1.2.3".into(),
+        platform: "fixture".into(),
+        distribution_kind: DistributionKind::Binary,
+        package_or_url: registry.url.clone(),
+        args: vec![],
+        env_pairs: Default::default(),
+        build_scripts_allowed: false,
+        artifact_sha256: None,
+        allow_unsigned_digest: true,
+    };
+    let rejected = client
+        .call(Request::Install {
+            spec: Box::new(RegistryInstallSpec {
+                exact_version: "latest".into(),
+                ..spec.clone()
+            }),
+        })
+        .await;
+    assert!(
+        rejected.is_err(),
+        "CC-OPERATIONS: a floating version is not a pinned install"
+    );
+    let Reply::CustomAgent(installed) = tokio::time::timeout(
+        LIMIT,
+        client.call(Request::Install {
+            spec: Box::new(spec.clone()),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap() else {
+        panic!("CC-OPERATIONS: the client gets the installed Registry agent");
+    };
+    let path = native_path(&installed.command);
+    assert!(
+        path.ends_with(
+            Path::new("fixture-registry")
+                .join("1.2.3")
+                .join("fixture-registry")
+        ),
+        "CC-OPERATIONS: the public entrypoint identifies the pinned version"
+    );
+    assert!(
+        matches!(client.call(Request::Catalog).await.unwrap(), Reply::AgentCatalog(entries)
+        if entries.iter().any(|row| row.id == spec.registry_id && row.tier == AgentTier::Registry && row.registry.as_ref() == Some(&spec))),
+        "CC-OPERATIONS: catalog exposes the installed entry and its exact consented specification"
+    );
+}
