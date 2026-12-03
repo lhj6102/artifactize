@@ -41,6 +41,16 @@ By default, an eval waits until its upstream dependency gates are satisfied (`GR
 - If an upstream dependency turns `RED` or `ERROR`, Artifactize cancels any running speculative work that depends on it outside its own Artifact and cycle, invalidates any already completed speculative result so it cannot be reused, and marks downstream requests (including affected sign-offs) `BLOCKED`.
 - During iterative debugging ([Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)), `verify --eval ID --speculate` lets a builder rerun one eval even while its upstream inputs are stale.
 
+## Ignoring dependency gates (`--ignore-gates`) {#ignore-gates}
+
+Passing `--ignore-gates` (MCP `ignore_gates: true`) runs the evals in the Run without waiting on their upstream dependency gates: a `RED`, `ERROR`, or `BLOCKED` dependency neither holds them back nor makes them `BLOCKED`. Use it to see how the Artifacts downstream of a failing review fare on the current code, for example a build and its tests while a spec review upstream is still `RED`:
+
+- Each eval reports its own verdict. Its `GREEN` is not marked `PROVISIONAL` for an upstream sign-off, since it does not rely on one.
+- Final obligations do not change: an Artifact passes only when the Artifacts it depends on pass, so a `RED` dependency still makes the Run `RED`.
+- A Human eval still starts only after the machine evals of its own Artifact pass, and is `BLOCKED` when one of them is `RED` or `ERROR`.
+- It is independent of `--speculate`: speculation starts work before a gate resolves and cancels it once the gate fails, while `--ignore-gates` never looks at gate verdicts, so nothing is cancelled. The two can be combined; neither implies the other.
+- Its results are saved like any other. A later Run without the option can reuse them while their reuse key matches, but applies the gates again, so an eval behind a `RED` dependency shows `BLOCKED` there.
+
 ## Sign-offs and the end of a Run {#sign-offs-and-the-end-of-a-run}
 
 A Human eval starts only after every non-Human (`runtime` and `agent`) eval on its **same Artifact** is `GREEN` (even if `PROVISIONAL`), in addition to its input dependency gates; if a sibling machine eval is `RED` or `ERROR`, the Human eval is `BLOCKED`.

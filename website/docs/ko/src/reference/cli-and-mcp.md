@@ -13,7 +13,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 
 | 명령 | 플래그 및 인자 | 출력 및 동작 | 종료 코드 |
 |---|---|---|---|
-| `verify SELECTOR` | `--recursive`, `--force`, `--jobs N`, `--fingerprint-jobs N` (기본값: 사용 가능한 CPU 수), `--max-executions N`, `--wait` \| `--watch`, `--request-key KEY`, `--comment TEXT`, `--reuse-only KINDS`, `--speculate` | Run을 시작하거나 진행 상황을 확인합니다([Run과 실행 흐름](../concepts/runs.md) 참고). | `0` 접수 완료, 또는 `--wait`/`--watch` 시 [Run 결과 코드](../concepts/runs.md#sign-offs-and-the-end-of-a-run) |
+| `verify SELECTOR` | `--recursive`, `--force`, `--jobs N`, `--fingerprint-jobs N` (기본값: 사용 가능한 CPU 수), `--max-executions N`, `--wait` \| `--watch`, `--request-key KEY`, `--comment TEXT`, `--reuse-only KINDS`, `--speculate`, `--ignore-gates` | Run을 시작하거나 진행 상황을 확인합니다([Run과 실행 흐름](../concepts/runs.md) 참고). | `0` 접수 완료, 또는 `--wait`/`--watch` 시 [Run 결과 코드](../concepts/runs.md#sign-offs-and-the-end-of-a-run) |
 | `status [SELECTOR]` (기본 `--all`) | `--recursive`, `--force`, `--fingerprint-jobs N` (기본값: 사용 가능한 CPU 수) | eval과 Artifact 상태, 예상 동작(`execute`, `reuse`, `wait`, `blocked`; [Run과 실행 흐름](../concepts/runs.md) 참고), 재사용할 결과가 없을 때 바뀐 입력([fingerprint와 재사용](../concepts/reuse.md#completed-result-reuse) 참고)을 보여 줍니다. | `0` 충족됨, `1` 아직 충족하지 못한 검증 요건이 있음, `2` 명령/상태 오류 |
 | `config check` | — | 프로젝트 코드를 실행하지 않고 `.artifactize/` 선언을 정적으로 검증합니다. | `0` 유효함, `2` 오류 |
 | `config graph [ARTIFACT]` | `--impact` | Artifact, eval, 순환 참조로 묶인 항목, 각 입력을 사용하는 eval을 출력합니다(`--impact`를 지정하면 해당 Artifact에 의존하는 하위 항목도 표시). | `0` |
@@ -114,7 +114,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 
 | 도구 | 인자 | 용도 |
 |---|---|---|
-| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate`, `profile_variables` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
+| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate`, `ignore_gates`, `profile_variables` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
 | `run_show` | **`run`**, 선택적 `summary`, `wait_for_action`, `seconds` (0~40초, 기본값 0) | Run 전체 기록 또는 조치가 필요한 항목을 요약해 보여 줍니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기합니다. `wait_for_action`을 쓰면 요약을 반환하며 `seconds`를 함께 지정할 수 없습니다. |
 | `run_cancel` | **`run`** | 아직 끝나지 않은 Run의 취소를 요청합니다. |
 | `status` | 선택적 `scope` (Selection 객체, 기본 `{"kind":"all"}`) | 현재 상태를 보여 주고, `verify`를 실행했을 때 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 알려 줍니다. |

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     config::EvalId,
-    graph::{Evaluation, Evidence, Graph},
+    graph::{Evaluation, Evidence, Gating, Graph},
     store::Request,
 };
 
@@ -20,8 +20,8 @@ pub(super) struct Evaluated<'a> {
 /// The evidence a pass has gathered, by eval.
 type Gathered = BTreeMap<EvalId, Evidence>;
 
-/// The inputs an evaluation is made from: the evidence and whether errors block.
-type Key = (Gathered, bool);
+/// The inputs an evaluation is made from: the evidence and how the Run treats gates.
+type Key = (Gathered, Gating);
 
 impl<'a> Evaluated<'a> {
     /// `graph`'s evaluation of `evidence` for a Run, as [`Graph::evaluate_for_run`] makes it.
@@ -29,15 +29,17 @@ impl<'a> Evaluated<'a> {
         &mut self,
         graph: &'a Graph<'_>,
         evidence: &BTreeMap<EvalId, Evidence>,
-        errors_block: bool,
+        gating: Gating,
     ) -> Arc<Evaluation<'a>> {
         match &self.evaluation {
-            Some(((kept, blocks), evaluation)) if kept == evidence && *blocks == errors_block => {
+            Some(((kept, kept_gating), evaluation))
+                if kept == evidence && *kept_gating == gating =>
+            {
                 evaluation.clone()
             }
             _ => {
-                let evaluation = Arc::new(graph.evaluate_for_run(evidence, errors_block));
-                self.evaluation = Some(((evidence.clone(), errors_block), evaluation.clone()));
+                let evaluation = Arc::new(graph.evaluate_for_run(evidence, gating));
+                self.evaluation = Some(((evidence.clone(), gating), evaluation.clone()));
                 evaluation
             }
         }

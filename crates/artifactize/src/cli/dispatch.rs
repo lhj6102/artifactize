@@ -145,6 +145,7 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
             comment,
             reuse_only,
             speculate,
+            ignore_gates,
             defer_human: None,
         }) => {
             workflow::verify(
@@ -152,7 +153,10 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
                 selection.resolve()?,
                 policy,
                 workflow::VerifyLimits {
-                    modes: artifactize_core::runs::RunModes { speculate },
+                    modes: artifactize_core::runs::RunModes {
+                        speculate,
+                        ignore_gates,
+                    },
                     jobs,
                     max_executions,
                     follow,

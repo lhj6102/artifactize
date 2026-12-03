@@ -37,6 +37,8 @@ pub(crate) struct Start {
     #[serde(default)]
     pub speculate: bool,
     #[serde(default)]
+    pub ignore_gates: bool,
+    #[serde(default)]
     pub profile_variables: BTreeMap<String, Option<String>>,
 }
 
@@ -49,11 +51,12 @@ impl Start {
             self.jobs,
             self.speculate,
         );
-        // An omitted/empty override preserves the fingerprint of pre-override calls.
-        let bytes = if self.profile_variables.is_empty() {
-            serde_json::to_vec(&args)
-        } else {
-            serde_json::to_vec(&(args, &self.profile_variables))
+        // An omitted/empty override and an omitted `ignore_gates` preserve the fingerprint of
+        // calls made before either existed.
+        let bytes = match (self.profile_variables.is_empty(), self.ignore_gates) {
+            (true, false) => serde_json::to_vec(&args),
+            (false, false) => serde_json::to_vec(&(args, &self.profile_variables)),
+            (_, true) => serde_json::to_vec(&(args, &self.profile_variables, "ignore_gates")),
         }
         .expect("typed Verify arguments serialize");
         Sha256Digest::of(&bytes).to_string()

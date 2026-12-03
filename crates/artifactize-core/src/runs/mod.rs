@@ -48,13 +48,26 @@ pub async fn list(
 
 /// Per-Run execution modes. Future modes extend this type, not transport signatures.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RunModes {
+    /// Start work before its dependency gates resolve, and cancel it once one fails.
     pub speculate: bool,
+    /// Never wait on or be blocked by dependency gates; a Human eval still waits for the
+    /// machine evals of its own Artifact.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_gates: bool,
 }
 impl RunModes {
     pub(crate) fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// How the graph treats gates in a Run with these modes.
+    pub(crate) fn gating(&self) -> crate::graph::Gating {
+        crate::graph::Gating {
+            errors_block: self.speculate,
+            ignore_dependencies: self.ignore_gates,
+        }
     }
 }
 

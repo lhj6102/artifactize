@@ -52,8 +52,11 @@ impl Fixture {
     }
 
     async fn verify(&self, speculate: bool) -> store::RunView {
-        self.verify_with(artifactize_core::runs::RunModes { speculate })
-            .await
+        self.verify_with(artifactize_core::runs::RunModes {
+            speculate,
+            ..Default::default()
+        })
+        .await
     }
 
     async fn verify_with(&self, modes: artifactize_core::runs::RunModes) -> store::RunView {
@@ -502,6 +505,64 @@ async fn verify_runs_every_valid_eval_and_names_the_red_that_blocks_the_rest() {
     }
 }
 
+#[tokio::test]
+async fn ignore_gates_runs_the_evals_behind_a_red_dependency_and_the_run_stays_red() {
+    for speculate in [false, true] {
+        let fixture = Fixture::new();
+        cycle_with_siblings(&fixture, "core/check");
+        let run = fixture
+            .verify_with(artifactize_core::runs::RunModes {
+                speculate,
+                ignore_gates: true,
+            })
+            .await;
+        let context = format!("speculate={speculate}");
+        // Every eval behind the RED gate gives its own verdict on the current code.
+        let expected = [
+            ("cli/clippy", "GREEN"),
+            ("cli/follows", "GREEN"),
+            ("core/check", "RED"),
+            ("docs/check", "GREEN"),
+            ("tui/tests", "GREEN"),
+        ];
+        assert_eq!(statuses(&run), BTreeMap::from(expected), "{context}");
+        for request in &run.requests {
+            assert!(
+                request.execution_id.is_some(),
+                "{context}: {}",
+                request.eval_id
+            );
+        }
+        // The dependency's RED still decides the Run; nothing it gates is satisfied.
+        assert_eq!(
+            run.run.status(),
+            artifactize_core::types::RunStatus::Red,
+            "{context}"
+        );
+        let validation = run.run.validation.snapshot().unwrap();
+        assert_eq!(validation.satisfied.value(), Some(&false), "{context}");
+        // The saved Run view shows the same verdicts, none of them blocked or waiting.
+        let requests = store::read_requests(&fixture.state, Some(run.run.id.as_str()))
+            .await
+            .unwrap();
+        let tree = monitor::tree(&run, &requests, OffsetDateTime::now_utc());
+        for (eval, status) in expected {
+            let kind = tree
+                .iter()
+                .flat_map(|node| &node.children)
+                .find(|node| Target::from(&node.id) == Target::Eval(eval.parse().unwrap()))
+                .map(|node| node.kind.clone())
+                .unwrap();
+            if status == "GREEN" {
+                assert!(
+                    matches!(kind, monitor::Kind::Eval(monitor::EvalView::Done(_))),
+                    "{context}: {eval} {kind:?}"
+                );
+            }
+        }
+    }
+}
+
 /// `app` has a machine eval and two sign-offs; `consumer` references `app`.
 fn signoffs(fixture: &Fixture, check_green: bool) {
     fixture.declare(
@@ -555,28 +616,38 @@ fn a_human_eval_waits_for_its_artifacts_machine_evals_and_is_blocked_by_their_fa
 
 #[tokio::test]
 async fn every_verify_mode_blocks_a_signoff_whose_machine_sibling_is_red() {
-    for speculate in [false, true] {
+    for (speculate, ignore_gates) in [(false, false), (true, false), (false, true), (true, true)] {
         let fixture = Fixture::new();
         signoffs(&fixture, false);
         let run = fixture
-            .verify_with(artifactize_core::runs::RunModes { speculate })
+            .verify_with(artifactize_core::runs::RunModes {
+                speculate,
+                ignore_gates,
+            })
             .await;
-        let context = format!("speculate={speculate}");
+        let context = format!("speculate={speculate}, ignore_gates={ignore_gates}");
+        // Ignoring dependency gates runs the consumer; a sign-off still needs its siblings.
         assert_eq!(
             statuses(&run),
             BTreeMap::from([
                 ("app/approve", "BLOCKED"),
                 ("app/check", "RED"),
                 ("app/sign", "BLOCKED"),
-                ("consumer/check", "BLOCKED"),
+                (
+                    "consumer/check",
+                    if ignore_gates { "GREEN" } else { "BLOCKED" }
+                ),
             ]),
             "{context}"
         );
-        for (eval, reason) in [
+        let mut reasons = vec![
             ("app/approve", "Sibling machine eval RED: app/check"),
             ("app/sign", "Sibling machine eval RED: app/check"),
-            ("consumer/check", "Dependency verdict RED: app/check"),
-        ] {
+        ];
+        if !ignore_gates {
+            reasons.push(("consumer/check", "Dependency verdict RED: app/check"));
+        }
+        for (eval, reason) in reasons {
             let request = run
                 .requests
                 .iter()

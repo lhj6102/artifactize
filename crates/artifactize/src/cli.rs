@@ -215,6 +215,10 @@ pub enum Command {
         /// Start reviews before unresolved dependency gates; cancel blocked work.
         #[arg(long)]
         speculate: bool,
+        /// Run evals without waiting on dependency gates; a RED or BLOCKED dependency never
+        /// blocks them. A sign-off still waits for its own Artifact's machine evals.
+        #[arg(long)]
+        ignore_gates: bool,
         /// Removed in 0.16.0: a sign-off never holds up other evals. Refused while parsing, so a
         /// parsed command never carries it.
         #[arg(long, hide = true, num_args = 0, default_missing_value = "", value_parser = removed_defer_human)]

@@ -41,6 +41,16 @@ Artifactize는 Run을 시작한 터미널이나 MCP 세션과 독립적으로 �
 - 하위 eval의 대상 Artifact나 순환 참조 밖의 선행 항목에서 `RED`나 `ERROR`가 나올 수 있습니다. 이때 그 입력에 의존하는 하위 eval 가운데 미리 실행 중인 작업은 즉시 취소하고, 이미 완료된 결과는 무효화해 재사용 기록에서 뺍니다. 이어서 영향받는 하위 요청(Human 승인 포함)을 `BLOCKED`로 표시합니다.
 - 반복 수정([Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)) 중에는 `verify --eval ID --speculate`를 쓸 수 있습니다. 입력 Artifact를 아직 다시 검증하지 않았어도 수정 중인 eval만 바로 실행해 볼 수 있습니다.
 
+## 선행 조건 무시하기 (`--ignore-gates`) {#ignore-gates}
+
+`--ignore-gates`(MCP에서는 `ignore_gates: true`)를 쓰면 Run의 eval이 선행 eval을 기다리지 않고 바로 실행됩니다. 선행 eval이 `RED`, `ERROR`, `BLOCKED`여도 하위 eval은 기다리거나 `BLOCKED`가 되지 않습니다. 상위 리뷰가 실패한 동안에도 하위 Artifact가 현재 코드에서 어떤 결과를 내는지 확인할 때 씁니다. 예를 들어 상위의 명세 리뷰가 아직 `RED`일 때 빌드와 테스트를 돌려 볼 수 있습니다.
+
+- 각 eval은 자기 판정을 그대로 보고합니다. 선행 승인 요청에 기대지 않으므로 `GREEN`을 `PROVISIONAL`로 표시하지 않습니다.
+- Run 전체의 통과 조건은 바뀌지 않습니다. Artifact는 의존하는 Artifact가 모두 통과해야 통과하므로, 선행 eval이 `RED`이면 Run도 `RED`로 끝납니다.
+- Human eval은 여전히 같은 Artifact의 자동 eval이 통과한 뒤에만 시작하고, 그중 하나가 `RED`나 `ERROR`이면 `BLOCKED`가 됩니다.
+- `--speculate`와는 별개의 옵션입니다. `--speculate`는 선행 조건이 정해지기 전에 작업을 시작했다가 선행 eval이 실패하면 취소합니다. `--ignore-gates`는 선행 eval의 판정을 아예 보지 않으므로 취소하는 작업이 없습니다. 두 옵션은 함께 쓸 수 있고, 한쪽이 다른 쪽을 켜지 않습니다.
+- 결과는 다른 결과와 똑같이 저장됩니다. 이 옵션 없이 실행한 이후 Run도 재사용 키가 일치하면 그 결과를 재사용하지만, 선행 조건은 다시 적용합니다. 그래서 선행 eval이 `RED`인 eval은 그 Run에서 `BLOCKED`로 보입니다.
+
 ## 승인과 Run의 종료 {#sign-offs-and-the-end-of-a-run}
 
 Human eval은 가리키는 입력의 선행 조건을 모두 충족한 뒤에 시작합니다. 또한 **같은 Artifact**의 모든 자동(`runtime`, `agent`) eval이 `GREEN`(`PROVISIONAL` 포함)이어야 합니다. 같은 Artifact의 자동 eval이 `RED`나 `ERROR`이면 Human eval은 `BLOCKED`가 됩니다.

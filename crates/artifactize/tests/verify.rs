@@ -784,16 +784,16 @@ fn speculation_keeps_actual_verdicts_without_waiving_final_obligations() {
 }
 
 #[test]
-fn removed_gate_bypass_is_rejected_in_declarations_verify_and_status() {
+fn gates_are_ignored_only_by_a_verify_run_never_by_status_or_declarations() {
     let fixture = Fixture::runtime_fixture();
-    for args in [
-        ["verify", "--all", "--ignore-gates"],
-        ["status", "--all", "--ignore-gates"],
-    ] {
-        let output = support::os::run(fixture.command().args(args));
-        assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--ignore-gates"));
-    }
+    // `--ignore-gates` is a mode of one verify Run; status predicts the gated plan.
+    let output = support::os::run(
+        fixture
+            .command()
+            .args(["status", "--all", "--ignore-gates"]),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--ignore-gates"));
     for policy in ["green", "ignore"] {
         fs::write(
             fixture.repo.join(".artifactize/root.artf"),

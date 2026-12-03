@@ -7,7 +7,7 @@ impl<'a> Scheduler<'a, '_> {
         evaluated: &mut evaluated::Evaluated<'a>,
         evidence: &BTreeMap<crate::config::EvalId, Evidence>,
     ) -> Result<(), String> {
-        let evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.speculate);
+        let evaluation = evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
         for request in self.requests.iter_mut() {
             if evaluation.evals[request.eval_id.as_str()].status == EvalStatus::Provisional
                 && let crate::store::RequestState::Completed { result, at } = &request.state
@@ -50,7 +50,7 @@ impl<'a> Scheduler<'a, '_> {
                 admissions[index] = Admission::Blocked;
                 let evaluation = self
                     .graph
-                    .evaluate_for_run(evidence, self.run.modes.speculate);
+                    .evaluate_for_run(evidence, self.run.modes.gating());
                 let eval = &evaluation.evals[request.eval_id.as_str()];
                 request.state = crate::store::RequestState::pending(
                     crate::types::RequestStatus::Blocked,

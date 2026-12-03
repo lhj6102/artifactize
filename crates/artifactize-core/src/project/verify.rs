@@ -383,7 +383,7 @@ pub(crate) async fn execute(
             return Err(error.into());
         }
     };
-    let evaluation = graph.evaluate_for_run(&evidence, run.modes.speculate);
+    let evaluation = graph.evaluate_for_run(&evidence, run.modes.gating());
     // Freeze cancellation once at settlement so the Run and its requests agree.
     let cancelled = cancellation.is_cancelled();
     let at = now();
@@ -422,7 +422,7 @@ pub(crate) async fn execute(
             request.blocked_reason = Some(gate_reason(eval));
         }
     }
-    let evaluation = graph.evaluate_for_run(&evidence, run.modes.speculate);
+    let evaluation = graph.evaluate_for_run(&evidence, run.modes.gating());
     let required_evals: Vec<_> = evaluation
         .evals
         .iter()
