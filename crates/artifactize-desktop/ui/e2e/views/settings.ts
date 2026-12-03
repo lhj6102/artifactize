@@ -96,6 +96,8 @@ export class Settings {
   /** Click the row `name` of the Agents tab's list (an agent, an API provider, or Add from
    * Registry, Custom agent or Custom provider): its setup shows. */
   async entry(name: string): Promise<Shown> {
+    // The tabs open before the library has supplied the Agents list.
+    await this.until((shown) => shown.entries.some((entry) => entry.name === name), `Settings lists ${name}`);
     const buttons = await this.browser.$$(`${SETTINGS} ${LIST} button`).getElements();
     for (const button of buttons) {
       const label = await button.$(".label");
