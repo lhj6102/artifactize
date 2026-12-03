@@ -1,7 +1,7 @@
 //! Agent setup through a real client/daemon pair, with native CLI and Registry peers.
 
 use artifactize_chat_client::{
-    AgentId, Client, Reply, Request,
+    AgentId, Client, Reply, Request, Target, TurnState,
     settings::{
         AgentAvailability, AgentTier, DistributionKind, LoginState, RegistryInstallSpec,
         SignInState,
@@ -103,6 +103,106 @@ async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
         unknown.to_string().contains("not a built-in agent"),
         "{unknown}"
     );
+}
+
+#[tokio::test]
+async fn cd_agent_update_waits_for_its_turns_and_leaves_other_agents_independent() {
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-scheduling",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(native_fixture(), bin.join(executable_name("claude"))).unwrap();
+            std::fs::write(root.join("hold-update"), "").unwrap();
+            std::fs::write(root.join("cli-login"), "").unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CHAT_FIXTURE_CLAUDE_LOGIN", root.join("cli-login"))
+                .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
+                .env("CHAT_FIXTURE_AGENT_UPDATE", root);
+        },
+    )
+    .await;
+    let claude: AgentId = "claude".parse().unwrap();
+    let target = Some(Target::Acp {
+        agent: claude.clone(),
+        config: Vec::new(),
+    });
+    fixture.allow(&claude, &fixture.worktree).await;
+    let first = fixture.session(target.clone()).await;
+    let later = fixture.session(target).await;
+    let other_target = fixture.configure_agent().await;
+    let other = fixture.session(Some(other_target)).await;
+    let root = fixture.root.path();
+    let observe = |marker: &'static str| async move {
+        while !root.join(marker).is_file() {
+            tokio::time::sleep(LOGIN_CHECK).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, async {
+        fixture.post(&first.id, "First update contract turn").await;
+        observe("first-turn-started").await;
+        let update = tokio::spawn({
+            let client = fixture.client.clone();
+            let workspace = fixture.worktree.clone();
+            async move { client.update_agent(claude, Some(workspace)).await }
+        });
+        fixture
+            .post(
+                &other.id,
+                "Another agent runs while the first turn is held.",
+            )
+            .await;
+        assert_eq!(
+            fixture.settled(&other.id, 1).await.turns[0].state,
+            TurnState::Completed
+        );
+        assert!(
+            !root.join("update-started").exists(),
+            "CD-AGENT-UPDATE: no updater during the active turn"
+        );
+        std::fs::write(root.join("release-first-turn"), "").unwrap();
+        assert_eq!(
+            fixture.settled(&first.id, 1).await.turns[0].state,
+            TurnState::Completed
+        );
+        observe("update-started").await;
+        let queued = tokio::spawn({
+            let client = fixture.client.clone();
+            let id = later.id.clone();
+            async move {
+                client
+                    .call(Request::Send {
+                        id,
+                        text: "Later update contract turn".into(),
+                        target: None,
+                    })
+                    .await
+            }
+        });
+        fixture
+            .post(&other.id, "Another agent runs while the CLI is updating.")
+            .await;
+        assert_eq!(
+            fixture.settled(&other.id, 2).await.turns[1].state,
+            TurnState::Completed
+        );
+        assert!(
+            !root.join("later-turn-started").exists(),
+            "CD-AGENT-UPDATE: no new same-agent turn during the updater"
+        );
+        assert!(!queued.is_finished());
+        std::fs::write(root.join("release-update"), "").unwrap();
+        assert_eq!(update.await.unwrap().unwrap(), "2.1.336");
+        assert!(matches!(queued.await.unwrap().unwrap(), Reply::Accepted));
+        assert_eq!(
+            fixture.settled(&later.id, 1).await.turns[0].state,
+            TurnState::Completed
+        );
+    })
+    .await
+    .expect("CD-AGENT-UPDATE: turn and updater gates settle");
 }
 
 #[tokio::test]

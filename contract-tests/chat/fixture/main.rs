@@ -64,6 +64,14 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
             if root.join("fail-update").exists() {
                 return Err("the fixture package manager refused the update".into());
             }
+            if root.join("hold-update").is_file() {
+                exit_with_fixture(&root.join("unused-observations"));
+                std::fs::write(root.join("update-started"), "")?;
+                if !root.join("first-turn-finished").is_file() {
+                    return Err("updater started during the fixture's first Chat turn".into());
+                }
+                wait_for_file(&root.join("release-update"));
+            }
             std::fs::write(version, "2.1.336")?;
             println!("Available release: 999.0.0");
         }
@@ -101,9 +109,40 @@ fn claude_auth(action: Option<&str>) -> Result<()> {
 }
 
 fn claude_models() -> Result<()> {
+    let activity = std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE")
+        .map(PathBuf::from)
+        .filter(|root| root.join("hold-update").is_file());
+    if let Some(root) = &activity {
+        exit_with_fixture(&root.join("unused-observations"));
+    }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     while let Some(request) = receive(&mut input)? {
+        if request["type"] == "user"
+            && let Some(root) = &activity
+        {
+            let text = request["message"]["content"].to_string();
+            if text.contains("First update contract turn") {
+                std::fs::write(root.join("first-turn-started"), "")?;
+                wait_for_file(&root.join("release-first-turn"));
+                std::fs::write(root.join("first-turn-finished"), "")?;
+            } else if text.contains("Later update contract turn") {
+                std::fs::write(root.join("later-turn-started"), "")?;
+                if !root.join("updated-version").is_file() {
+                    return Err(
+                        "a later turn reached the CLI before its update had finished".into(),
+                    );
+                }
+            } else {
+                return Err("unexpected update fixture prompt".into());
+            }
+            send(
+                &mut output,
+                json!({"type":"result", "subtype":"success", "session_id":request["session_id"],
+                "result":"Finished the update contract turn", "is_error":false}),
+            )?;
+            continue;
+        }
         let body = match request["request"]["subtype"].as_str() {
             Some("initialize") => {
                 json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
