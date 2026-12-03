@@ -1,4 +1,5 @@
 //! Pure projections of saved state for the monitor screens.
+pub mod code;
 mod detail;
 pub(crate) use detail::raw;
 pub use detail::{Card, Detail, Section, card, detail};

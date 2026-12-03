@@ -35,6 +35,17 @@ impl Definitions {
             Some(scope);
     }
 
+    /// Keep the definition files `program` was read from, as the Run's code.
+    pub(crate) fn remember_sources(&mut self, program: &config::lang::Program) {
+        Arc::make_mut(self.0.as_mut().expect("authored definitions")).sources = Some(
+            program
+                .sources
+                .ids()
+                .map(|(_, file)| Source::of(file))
+                .collect(),
+        );
+    }
+
     pub(crate) fn take_scope(&mut self) -> Option<config::DeclarationScope> {
         Arc::make_mut(self.0.as_mut()?).declaration_scope.take()
     }
@@ -81,8 +92,64 @@ pub struct Graph {
     pub components: Field<Vec<Component>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration_scope: Option<config::DeclarationScope>,
+    /// The definition files the Run read, as it read them; none for a Run saved before Runs
+    /// kept their code, and none in a Run read without them (see `store::read_run_sources`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<Source>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A definition file as a Run read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Source {
+    /// Workspace-relative for the project's files; `plugins/<namespace>/…` for a plugin's.
+    #[serde(with = "crate::platform::path_serde")]
+    pub path: PathBuf,
+    /// The plugin a plugin's file comes from; none for the project's own files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<SourcePlugin>,
+    pub text: String,
+}
+
+/// The plugin a saved definition file comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlugin {
+    pub namespace: String,
+    pub viewer: bool,
+}
+
+impl Source {
+    fn of(file: &config::lang::SourceFile) -> Self {
+        Self {
+            path: file.path.clone(),
+            plugin: match &file.origin {
+                config::lang::Origin::Project => None,
+                config::lang::Origin::Plugin(plugin) => Some(SourcePlugin {
+                    namespace: plugin.namespace.clone(),
+                    viewer: plugin.viewer,
+                }),
+            },
+            text: file.text.clone(),
+        }
+    }
+
+    /// The file as the language reads it.
+    pub(crate) fn file(&self) -> config::lang::SourceFile {
+        config::lang::SourceFile {
+            path: self.path.clone(),
+            text: self.text.clone(),
+            origin: match &self.plugin {
+                None => config::lang::Origin::Project,
+                Some(plugin) => config::lang::Origin::Plugin(config::lang::PluginSource {
+                    namespace: plugin.namespace.clone(),
+                    viewer: plugin.viewer,
+                }),
+            },
+        }
+    }
 }
 impl Graph {
     pub fn artifacts(&self) -> impl Iterator<Item = (&crate::types::ArtifactName, &Artifact)> {

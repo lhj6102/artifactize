@@ -33,7 +33,7 @@ pub use result::{
 };
 pub use run_control::read_run_repo;
 pub(crate) use run_read::{read_new_results, read_run_record, read_run_requests_only};
-pub use run_read::{read_run, read_run_snapshot};
+pub use run_read::{read_run, read_run_snapshot, read_run_sources};
 pub use snapshots::{
     ArtifactValidation, Blocker, ChildIdentity, EvalValidation, HumanDefinition, Validation,
     ValidationSnapshot,

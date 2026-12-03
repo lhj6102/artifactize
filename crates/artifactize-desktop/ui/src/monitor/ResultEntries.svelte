@@ -36,10 +36,12 @@
     gap: 4px 16px;
     margin: 0;
   }
+  /* A key keeps its words whole: `anywhere` would let a shrink-to-fit card squeeze the key
+     column below one word (`verdic` / `t`); only a key longer than its column breaks. */
   dt {
     color: var(--ink-2);
     text-align: right;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
   }
   dd {
     margin: 0;

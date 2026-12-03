@@ -96,6 +96,11 @@ pub(crate) async fn reserve(
         plan.required.iter().copied(),
     ))
     .map_err(|error| error.to_string())?;
+    // The Run keeps the code it read, so a reader shows its verdicts on that code later,
+    // whatever the files say by then. Its declarations alone decide its acceptance.
+    if let Some(program) = &config.program {
+        definitions.remember_sources(program);
+    }
     if plan.required.len() < config.artifacts.len() {
         definitions.remember_scope(crate::config::DeclarationScope::of(
             &config,

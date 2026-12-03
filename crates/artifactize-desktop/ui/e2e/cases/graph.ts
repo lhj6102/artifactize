@@ -5,8 +5,11 @@ import assert from "node:assert/strict";
 import { CHAT_MODEL, CONTINUE_ANSWER, CONTINUE_PROMPT, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, MOVE_ANSWER, MOVE_FILE, MOVE_MARKER, MOVE_PROMPT, installChatProvider } from "../fixtures/chat.ts";
 import { declareArtifact } from "../fixtures/declarations.ts";
 import { REVIEW_FINDING, REVIEW_MODEL, addWorktree, createChecking, createCheckedOnce, createLarge, createParts, createRelease, createReviewed, createStates, git, request, savedRuns } from "../fixtures/repo.ts";
-import { nativePath, removeTree, writeText } from "../portable.ts";
+import { appendText, nativePath, removeTree, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+
+/** A comment written into a declaration after its Run. */
+const EDITED = "edited after the Run";
 
 export const scenarios: Scenario[] = [
   scenario({
@@ -140,6 +143,49 @@ export const scenarios: Scenario[] = [
       assert.match(summary.status, /^GREEN/, "its status");
       assert.equal(summary.instruction, "", "a runtime eval asks nothing: its verdict is its exit code");
       await app.graph.clickBackground();
+      await app.detail.closed();
+    },
+  }),
+
+  scenario({
+    id: "run-code",
+    title: "Code shows the files a Run read as it read them, its declarations lit above their lines; a click on one opens the same Detail as its node, which Graph keeps opened, Find chooses another's file, and a plain line closes the Detail",
+    journeys: ["J-RUN-CODE"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      // Edited after the Run: its code is still what it read.
+      appendText(nativePath(fixture.repo, ".artifactize", "ship.artf"), `// ${EDITED}\n`);
+      return { fixture, args: ["--repo", fixture.repo], data: null };
+    },
+    run: async (app) => {
+      await app.graph.node("a:ship");
+      await app.code.show("Code");
+      // The explorer lists what the Run read; the code opens on the first file not GREEN.
+      const entries = await app.code.explorer((shown) => shown.some((entry) => entry.chosen), "the explorer with a file chosen");
+      const names = entries.map((entry) => entry.text);
+      for (const file of ["docs.artf 1/1", "release.artf 0/1", "ship.artf 1/1"]) assert.ok(names.includes(file), `the explorer lists ${file}: ${names.join(" | ")}`);
+      assert.match(entries.find((entry) => entry.chosen)!.text, /^release\.artf/, "the first file that is not GREEN is shown");
+      const signoff = await app.code.line("eval signoff");
+      assert.match(signoff.lens ?? "", /^Waiting for a person/, `the sign-off's lens says whom it waits for: ${signoff.lens}`);
+      // A click on the Artifact's line opens its Detail, the line marked.
+      await app.code.open("artf release", "Artifact release");
+      assert.ok((await app.code.line("artf release")).opened, "the opened line is marked");
+      // Graph keeps it opened, and so does Code again.
+      await app.code.show("Graph");
+      await app.detail.until((shown) => shown.title === "Artifact release", "release's Detail still open on the graph");
+      await app.code.show("Code");
+      assert.ok((await app.code.line("artf release")).opened, "still opened in Code");
+      // Find opens another Artifact: its file is chosen and its line opened.
+      await app.code.openFind();
+      await app.graph.findText("doc", (shown) => shown.entries.some((entry) => entry.name === "docs"), "docs found");
+      await app.graph.chooseFound("docs", "Artifact docs");
+      await app.code.file(".artifactize/docs.artf", (lines) => lines.some((line) => line.opened && line.text.startsWith("artf docs")), "docs's file shown, its line opened");
+      // The Run's own copy: the edit made after it is not there.
+      await app.code.choose("ship.artf");
+      const ship = await app.code.file(".artifactize/ship.artf", (lines) => lines.some((line) => line.text.startsWith("artf ship")), "ship's file shown");
+      assert.ok(!ship.some((line) => line.text.includes(EDITED)), "the code as the Run read it");
+      // A line that declares nothing closes the Detail.
+      await app.code.clickPlain("}");
       await app.detail.closed();
     },
   }),

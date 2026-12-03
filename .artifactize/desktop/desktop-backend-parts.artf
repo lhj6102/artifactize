@@ -22,7 +22,7 @@ artf desktop-backend-entry = desktop-backend-part!(paths = [
   ])
 
 artf desktop-backend-verify = desktop-backend-part!(paths = [
-    "browse", "browse.rs", "definitions.rs", "detail.rs",
+    "browse", "browse.rs", "code.rs", "definitions.rs", "detail.rs",
     "graph", "graph.rs", "human", "human.rs",
     "request.rs", "status.rs", "tools.rs", "transcript.rs",
     "watch.rs",

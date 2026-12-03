@@ -99,6 +99,7 @@ Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artif
 
 - **Run**: 선택한 Run의 Artifact Graph와 판정을 확인합니다. **Run details**에서는 Run 결과와 실패하거나 대기 중인 eval을 볼 수 있습니다. **Provenance**를 펼치면 Run을 시작한 곳이 CLI, MCP 클라이언트, Chat 세션 중 어디인지 알 수 있습니다. Chat에서 시작한 Run이라면 Verify 헤더의 **Chat · {session title}**을 눌러 해당 세션에서 Run이 언급된 곳으로 이동하세요. 이와 별도로 **Open in Chat**을 누르면 그 브랜치에서 작업할 수 있는 가장 최근 Chat 세션을 **Graph** 보기로 열어 Current를 표시합니다. 작업할 수 있는 세션이 없으면 가장 최근에 저장된 세션을 열고 그 이유를 보여 줍니다. 세션이 아직 없으면 그 브랜치로 **New chat**을 엽니다.
 - **Artifact Graph와 Detail**: **Find**로 Artifact, eval, 즐겨찾기로 이동합니다. 배경을 드래그해 화면을 옮기고, 스크롤로 확대·축소합니다. **Fit View**로 그래프 전체를 화면에 맞춥니다. 일부가 화면 밖에 있으면 **Navigator**가 나타납니다. 노드를 클릭하면 오른쪽에 **Detail**이 열립니다. eval을 클릭하면 요약과 Agent 대화 기록 또는 Runtime 로그를 확인할 수 있습니다. Artifact 탭에는 eval, 인접 Artifact, Human 도구가 나옵니다. 리뷰를 맡지 않고도 현재 워크트리에서 그 도구를 실행할 수 있습니다.
+- **Code**: Run을 **Graph**에서 **Code**로 바꾸면 그 Run이 읽은 `.artf` 파일을 실행 당시 모습 그대로 볼 수 있습니다. 파일이 나중에 바뀌어도 마찬가지입니다. 왼쪽 탐색기에서 파일을 고르세요. 폴더와 파일마다 그 안에 선언된 eval 중 가장 나쁜 판정과 통과 개수가 표시됩니다. `artf`와 `eval` 줄 바로 위에는 그 Run의 판정이 나옵니다. 줄을 클릭하면 노드를 클릭할 때와 같은 **Detail**이 열립니다. 여기서도 **Find**를 쓸 수 있고, 연 항목은 **Graph**로 돌아가도 그대로 열려 있습니다.
 - **Human 리뷰 링크**: Run의 Artifact Detail에서 대기 중인 Human eval을 **Claim to review**로 맡거나 **Release claim**으로 담당을 해제합니다. **Open in Review**를 누르면 Review에서 해당 요청을 엽니다. 두 화면에서 같은 담당 상태와 초안을 사용합니다.
 
 ## Review: Human 리뷰 찾기와 완료하기 {#review}

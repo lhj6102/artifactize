@@ -67,7 +67,7 @@ impl From<&EvalView> for Light {
 }
 
 /// Gate failures come from the Eval-level schedule, never an Artifact-wide inference.
-fn eval_light(eval: &Node, view: &EvalView) -> Light {
+pub(super) fn eval_light(eval: &Node, view: &EvalView) -> Light {
     if eval.held
         && matches!(
             view,

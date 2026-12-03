@@ -337,6 +337,16 @@
               <Reference back onclick={() => app.showChat(origin.sessionId, run.id)}>Chat · {origin.title}</Reference>
             {/if}
           {/snippet}
+          {#snippet tabs()}
+            {#if shown.kind === "run"}
+              {@const id = shown.run}
+              <!-- A Run's two views (D-CODE-1); each Run keeps the one it was left in. -->
+              <div class="views" role="tablist" aria-label="Run view">
+                <button type="button" role="tab" aria-selected={m.viewOf(id) === "graph"} onclick={() => m.views.set(id, "graph")}>Graph</button>
+                <button type="button" role="tab" aria-selected={m.viewOf(id) === "code"} onclick={() => m.views.set(id, "code")}>Code</button>
+              </div>
+            {/if}
+          {/snippet}
           {#snippet tools()}
             {#if shown.kind === "run"}
               <span class="tool-sep"></span>
@@ -346,7 +356,7 @@
           {/snippet}
           {#if shown.kind === "run"}
             {#if run}
-              <RunView {run} branch={shown.branch} {revision} opened={m.opened?.node ?? null} onopen={openNode} onclose={closeDetail} />
+              <RunView {run} branch={shown.branch} {revision} view={m.viewOf(run.id)} opened={m.opened?.node ?? null} openedTab={m.opened?.tab ?? null} onopen={openNode} onclose={closeDetail} />
             {:else if (m.runRead?.id === shown.run && m.runRead.phase === "unreadable") || (!m.runRead && view?.run.kind === "missing")}
               <div class="pending"><GraphTools /><p class="empty">This Run cannot be read; choose another.</p></div>
             {:else}
@@ -367,6 +377,39 @@
 </div>
 
 <style>
+  /* A Run's view tabs, drawn as Chat's (D-CHAT-10, D-CODE-1). */
+  .views {
+    display: flex;
+    gap: 16px;
+    height: 100%;
+  }
+  .views button {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: var(--ink-off);
+    font: inherit;
+    font-weight: 400;
+    cursor: pointer;
+  }
+  .views button:hover {
+    color: var(--ink);
+  }
+  .views button[aria-selected="true"] {
+    color: var(--ink-bright);
+    box-shadow: inset 0 -2px 0 var(--current-mark);
+  }
+  .views button:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+  .views button[aria-selected="true"]:focus-visible {
+    outline: none;
+    box-shadow: inset 0 -2px 0 var(--current-mark), inset 0 0 0 2px var(--focus);
+  }
   .monitor {
     height: 100%;
     min-height: 0;

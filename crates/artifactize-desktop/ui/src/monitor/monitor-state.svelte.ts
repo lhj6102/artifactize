@@ -17,7 +17,10 @@ export type Shown = { kind: "none" } | { kind: "run"; branch: BranchKey; run: st
 /** An open Detail: an Artifact (or the Run itself) of a Run or a Current, its shown tab, an
  * eval of that Artifact or `null` for the Artifact's own, and the Human request whose review
  * that tab shows, once its Detail arrived. */
-export type Opened = { source: Source; node: string; tab: string | null; request?: string };
+/** A Run's two views (J-RUN-CODE). */
+export type RunViewName = "graph" | "code";
+
+export type Opened ={ source: Source; node: string; tab: string | null; request?: string };
 
 /** One text for a value the backend sends: branches and sources compare by it. */
 export const keyOf = (value: BranchKey | Source): string => JSON.stringify(value);
@@ -52,6 +55,13 @@ export class MonitorState extends GraphWorkspace {
   /** The wholes minimized on each branch's graphs, its Runs' and its Current, by the branch's
    * key: their tree ids, kept while the app runs. */
   readonly minimized = new SvelteMap<string, readonly string[]>();
+  /** The view each Run was left in, by its ID, while the app runs; Graph until Code is chosen. */
+  readonly views = new SvelteMap<string, RunViewName>();
+
+  /** The view Run `run` shows. */
+  viewOf(run: string): RunViewName {
+    return this.views.get(run) ?? "graph";
+  }
 
   /** The wholes minimized on `branch`'s graphs. */
   minimizedOn(branch: BranchKey): readonly string[] {

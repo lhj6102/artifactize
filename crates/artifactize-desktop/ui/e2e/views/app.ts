@@ -6,6 +6,7 @@ import { isPid, waitForProcessExit } from "../platform.ts";
 import { pointerGapClick } from "../input.ts";
 import { fill, press, typeText } from "../keys.ts";
 import { Chat } from "./chat.ts";
+import { Code } from "./code.ts";
 import { Detail } from "./detail.ts";
 import { Graph } from "./graph.ts";
 import { Pane } from "./pane.ts";
@@ -21,6 +22,8 @@ export class App {
   readonly pane: Pane;
   readonly chat: Chat;
   readonly graph: Graph;
+  /** A Run's Code view. */
+  readonly code: Code;
   readonly detail: Detail;
   /** A Human review in the main area. */
   readonly review: Review;
@@ -38,6 +41,7 @@ export class App {
     this.pane = new Pane(browser);
     this.chat = new Chat(browser);
     this.graph = new Graph(browser);
+    this.code = new Code(browser);
     this.detail = new Detail(browser);
     this.review = new Review(browser, "main");
     this.detailReview = new Review(browser, "detail");

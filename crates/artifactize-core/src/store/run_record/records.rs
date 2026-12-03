@@ -2,11 +2,14 @@
 //!
 //! A Run's definitions are its own small head (its selection, repository path and
 //! environment) and a body that changes only when declarations change: the Artifacts, evals,
-//! relations, components and declaration scope. The body names its parts by the SHA-256 of
-//! their saved text: one record per Artifact, one per target's evals and one per target's
-//! relations (the saved graph lists both by target). Records and bodies are saved once, so
-//! Runs over the same declarations share one body, and a changed declaration adds only its
-//! own records and a new body.
+//! relations, components and declaration scope, and the definition files read. The body names
+//! its parts by the SHA-256 of their saved text: one record per Artifact, one per target's
+//! evals, one per target's relations (the saved graph lists both by target) and one per
+//! definition file. Records and bodies are saved once, so Runs over the same declarations
+//! share one body, and a changed declaration or file adds only its own records and a new body.
+//!
+//! The files are the Run's code, which only a reader of that code asks for: assembling a
+//! Run's definitions leaves them out, and [`sources`] names their records.
 //!
 //! The split works on the saved JSON text, not on a decoded graph: assembling a Run's
 //! definitions gives back text that decodes as the text it was split from, and a saved form
@@ -21,16 +24,18 @@ use std::{
 };
 
 /// The keys that depend on declarations alone. Every other key is the Run's own.
-const BODY: [&str; 5] = [
+const BODY: [&str; 6] = [
     ARTIFACTS,
     EVALS,
     RELATIONS,
+    SOURCES,
     "components",
     "declarationScope",
 ];
 const ARTIFACTS: &str = "artifacts";
 const EVALS: &str = "evals";
 const RELATIONS: &str = "relations";
+const SOURCES: &str = "sources";
 
 /// Saved text and the SHA-256 that names it.
 pub(in crate::store) struct Record<'a> {
@@ -65,6 +70,9 @@ struct Body<'a> {
     /// Records of consecutive relations with one target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relations: Option<Vec<Sha256Digest>>,
+    /// One record per definition file, in saved order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sources: Option<Vec<Sha256Digest>>,
     #[serde(borrow, default)]
     whole: BTreeMap<String, &'a RawValue>,
 }
@@ -153,6 +161,15 @@ pub(in crate::store) fn split(text: &str) -> Option<Split<'_>> {
                     body.whole.insert(key, value);
                 }
             },
+            SOURCES => match items(value) {
+                Some(files) => {
+                    body.sources = Some(files.iter().map(|file| file.hash.clone()).collect());
+                    records.extend(files);
+                }
+                None => {
+                    body.whole.insert(key, value);
+                }
+            },
             key if BODY.contains(&key) => {
                 body.whole.insert(key.to_owned(), value);
             }
@@ -182,6 +199,17 @@ fn artifacts(value: &RawValue) -> Option<Vec<(String, Record<'_>)>> {
     })
 }
 
+/// One record per item of a list, or none when the value is not a list.
+fn items(value: &RawValue) -> Option<Vec<Record<'_>>> {
+    let items: Vec<&RawValue> = serde_json::from_str(value.get()).ok()?;
+    Some(
+        items
+            .into_iter()
+            .map(|item| Record::new(Cow::Borrowed(item.get())))
+            .collect(),
+    )
+}
+
 /// Records of consecutive items with one target, or none when an item names no target.
 fn groups(value: &RawValue) -> Option<Vec<Record<'static>>> {
     #[derive(Deserialize)]
@@ -209,7 +237,15 @@ fn groups(value: &RawValue) -> Option<Vec<Record<'static>>> {
     )
 }
 
-/// The records `body` names, each once.
+/// The records of the definition files `body` names, in saved order; none when the body names
+/// no files, as a Run saved before Runs kept their code.
+pub(in crate::store) fn sources(body: &str) -> Result<Option<Vec<Sha256Digest>>, String> {
+    let body: Body<'_> = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    Ok(body.sources)
+}
+
+/// The records `body` names for its definitions, each once: all but its files' (see
+/// [`sources`]).
 pub(in crate::store) fn named(body: &str) -> Result<Vec<Sha256Digest>, String> {
     let body: Body<'_> = serde_json::from_str(body).map_err(|error| error.to_string())?;
     let mut names: Vec<_> = body
