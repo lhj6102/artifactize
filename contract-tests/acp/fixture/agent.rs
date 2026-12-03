@@ -68,28 +68,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    let version = PathBuf::from(std::env::var_os("OBSERVATIONS").ok_or("no OBSERVATIONS")?)
+        .with_file_name("installed-version");
+    if args == ["update"] {
+        observe("update", json!(args))?;
+        std::fs::write(version, "2.1.332")?;
+        return Ok(());
+    }
     if args.iter().any(|argument| argument == "--version") {
         observe("version", json!(args))?;
-        println!("contract-agent 2.0.0");
+        println!(
+            "contract-agent {}",
+            std::fs::read_to_string(version).unwrap_or_else(|_| "2.0.0".into())
+        );
         return Ok(());
     }
     if args.iter().any(|argument| argument == "stream-json") {
         return claude_stream(&args);
     }
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
+    let saved_case = args.iter().any(|arg| arg == "--saved-sessions");
+    let mut resumed = false;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         if request["jsonrpc"] != "2.0" {
             return Err("expected JSON-RPC 2.0 on every ACP frame".into());
         }
         let Some(method) = request["method"].as_str() else {
+            if request["id"] == "historical-permission" {
+                observe(
+                    "replay-permission",
+                    request["result"]["outcome"]["outcome"].clone(),
+                )?;
+            }
             continue;
         };
         let result = match method {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"auth":{"logout":{}}}})
+                let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}}});
+                if saved_case {
+                    capabilities["sessionCapabilities"] = json!({"list":{}, "resume":{}});
+                }
+                json!({"protocolVersion":1,"agentCapabilities":capabilities})
             }
             "session/new" => {
                 let declared = PathBuf::from(
@@ -100,6 +122,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let location = std::fs::canonicalize(&declared).unwrap_or(declared);
                 observe("session/new", json!(location))?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
+            }
+            "session/list" if saved_case => {
+                let params = &request["params"];
+                let cwd = params["cwd"].as_str().ok_or("missing list cwd")?;
+                assert_eq!(
+                    std::fs::canonicalize(cwd)?,
+                    std::fs::canonicalize(std::env::current_dir()?)?
+                );
+                if params["cursor"] == "recent-next" {
+                    json!({"sessions":[{"sessionId":"fixture", "cwd":cwd,"title":"Terminal plan"}]})
+                } else {
+                    let mut sessions = vec![
+                        json!({"sessionId":"outside", "cwd":PathBuf::from(cwd).join("outside")}),
+                    ];
+                    sessions.extend(
+                        (0..110).map(|i| json!({"sessionId":format!("additional-{i}"), "cwd":cwd})),
+                    );
+                    json!({"sessions":sessions,"nextCursor":"recent-next"})
+                }
+            }
+            "session/load" | "session/resume" if saved_case => {
+                assert_eq!(request["params"]["sessionId"], "fixture");
+                resumed = method == "session/resume";
+                observe(method, json!("fixture"))?;
+                if !resumed {
+                    for (session, kind, text) in [
+                        ("fixture", "user_message_chunk", "Earlier question"),
+                        ("other", "agent_message_chunk", "unrelated history"),
+                        ("fixture", "agent_message_chunk", "Earlier reply: "),
+                        ("fixture", "agent_message_chunk", &secret),
+                    ] {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{
+                                "sessionId":session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+                            }})
+                        );
+                    }
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":"historical-permission","method":"session/request_permission","params":{
+                            "sessionId":"fixture","toolCall":{"toolCallId":"old-edit","title":"Edit a file","kind":"edit"},
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]
+                        }})
+                    );
+                }
+                json!({})
             }
             "session/prompt" => {
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
@@ -154,7 +223,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
                     )
                 };
-                if let Some(count) = prompt.strip_prefix("wide ") {
+                if saved_case {
+                    assert!(resumed);
+                    assert_eq!(request["params"]["sessionId"], "fixture");
+                    prose("A new reply in the same native session");
+                } else if let Some(count) = prompt.strip_prefix("wide ") {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
