@@ -99,7 +99,11 @@ artf engine-cli = rust-crate!(
 
 artf engine-cli-internal-tests = rust-tests-whole!(
   package = "artifactize", implementation = engine-cli,
-  builds_with = [base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp],
+  // Its tests and unit tests include the library's test support through #[path].
+  builds_with = [
+    base-foundation, base-provider, engine-harness, engine-core, engine-tools, engine-mcp,
+    engine-core-internal-tests-fixtures,
+  ],
   parts = [
     engine-cli-internal-tests-declarations,
     engine-cli-internal-tests-agents,
