@@ -45,7 +45,7 @@
   {:else}
     {#each declared as tool (tool.name)}
       <div class="tool">
-        <button class="button small" disabled={tools.busy !== null} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
+        <button class="button small" title={tools.busy === null ? tool.description : "Another tool of this Artifact is running"} disabled={tools.busy !== null} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
         <span class="description">{tool.description}</span>
         {#if tool.error}<span class="reason">{tool.error}</span>{/if}
       </div>

@@ -14,7 +14,7 @@
   const read: Attachment = () => { void artifactStars.load(branch); };
 </script>
 
-<button class="star" class:on aria-label="Star {artifact}" aria-pressed={on} {@attach read} onclick={() => artifactStars.toggle(branch, artifact)}><Icon name={on ? "star-on" : "star"} /></button>
+<button class="star" class:on aria-label="Star {artifact}" title="Star {artifact}" aria-pressed={on} {@attach read} onclick={() => artifactStars.toggle(branch, artifact)}><Icon name={on ? "star-on" : "star"} /></button>
 {#if stars.error}<span class="error" role="status">{stars.error}</span>{/if}
 
 <style>
