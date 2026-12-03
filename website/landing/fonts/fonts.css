@@ -3,7 +3,8 @@
    file sits next to its font. Space Grotesk and JetBrains Mono are the
    Fontsource latin and latin-ext files. Pretendard uses the official
    dynamic-subset files that cover Latin text, unmodified (Pretendard is a
-   Reserved Font Name); a Korean page can add the remaining subsets. */
+   Reserved Font Name); a Korean page adds the remaining subsets with
+   /fonts/pretendard/korean.css. */
 
 @font-face {
   font-family: 'Space Grotesk';

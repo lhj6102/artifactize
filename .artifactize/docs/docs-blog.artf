@@ -20,7 +20,7 @@ tool blog-post-preview = {
 }
 
 artf docs-blog : files & blog-preview = {
-  parts = [blog-composable-evaluations]
+  parts = [blog-composable-evaluations, blog-not-everyone-needs-to-learn-ai]
   path = "website/landing/blog/"
   // The list and the shared styles; each post has its own Artifact and evals.
   fingerprint = { files = ["index.html", "blog.css"] }
@@ -134,3 +134,4 @@ artf! blog-post(slug) : files & blog-post-preview = {
 }
 
 artf blog-composable-evaluations = blog-post!(slug = "composable-evaluations")
+artf blog-not-everyone-needs-to-learn-ai = blog-post!(slug = "not-everyone-needs-to-learn-ai")

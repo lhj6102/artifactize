@@ -43,6 +43,7 @@
   })();
 </script>
 <link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/fonts/pretendard/korean.css">
 <link rel="stylesheet" href="/site.css">
 <link rel="stylesheet" href="/blog/blog.css">
 </head>
@@ -131,7 +132,7 @@
       <figcaption data-locale="ko">Test Code와 Design도 아티팩트지만, 아직 이 둘을 평가하는 것은 없습니다.</figcaption>
     </figure>
     <p data-locale="en">Then couldn't these new artifacts be evaluated results as well? A person looks at the design and approves it, because a design has no single right answer. An agent checks the test code against the spec, and it helps if the agent also knows how the project wants things tested. So two more artifacts join the graph, a Spec and a Test Policy, each read by its own agent review of the tests.</p>
-    <p data-locale="ko">그렇다면 이 새로운 아티팩트들도 평가를 거친 결과물로 만들 수 있지 않을까요? 디자인 기획은 사람이 보고 검증합니다. 정답이 없는 문제니까요. 테스트 코드는 에이전트가 스펙에 맞는지 살펴봅니다. 어떻게 테스트할지도 참고하면 더 좋겠죠. 그래서 Spec과 Test Policy 아티팩트를 추가하고, 테스트 코드가 각각을 만족하는지 에이전트가 따로 리뷰하게 합니다.</p>
+    <p data-locale="ko">그렇다면 이 새로운 아티팩트들도 평가를 거친 결과물로 만들 수 있지 않을까요? 디자인 기획은 사람이 보고 검증합니다. 정답이 없는 문제니까요. 테스트 코드가 스펙에 맞는지는 에이전트가 살펴봅니다. 이때 에이전트가 프로젝트에서 원하는 테스트 방식까지 알면 더 좋습니다. 그래서 Spec과 Test Policy 아티팩트를 추가하고, 테스트 코드가 각각을 만족하는지 에이전트가 따로 리뷰하게 합니다.</p>
     <figure>
       <img src="/blog/composable-evaluations/figures/spec-test-policy.en.webp" width="1600" height="900" alt="Spec and Test Policy each feed an agent review of Test Code, a human review approves Design, and Test Code and Design lead into the App."
            data-ko-src="/blog/composable-evaluations/figures/spec-test-policy.ko.webp"
@@ -150,7 +151,7 @@
     <p data-locale="ko">핵심 앱 기능은 사람이 관리하고, 스펙과 UX 그래프가 그 기능을 만족하는지는 에이전트가 확인하게 합시다.</p>
     <figure>
       <img src="/blog/composable-evaluations/figures/composed-graph.webp" width="1600" height="900" alt="The full graph: a human review approves App Features; agent reviews check Spec and UX Graph against it; Spec and Test Policy feed agent reviews of Test Code; a human review approves Design; and a runtime test and two agent reviews check the App."
-           data-ko-alt="완성된 그래프입니다. App Features는 사람이 승인하고, Spec과 UX Graph가 App Features를 만족하는지는 에이전트가 리뷰합니다. Spec과 Test Policy는 Test Code의 에이전트 리뷰로, Design은 사람의 리뷰로 이어지고, App은 런타임 테스트와 에이전트 리뷰 두 개로 평가합니다.">
+           data-ko-alt="완성된 그래프입니다. App Features는 사람이 승인하고, Spec과 UX Graph가 App Features를 만족하는지는 에이전트가 리뷰합니다. Spec과 Test Policy는 Test Code의 에이전트 리뷰로, Design은 사람의 리뷰로 이어지고, App은 런타임 테스트 하나와 에이전트 리뷰 두 개가 확인합니다.">
       <figcaption data-locale="en">People approve App Features and the Design; agents check everything derived from them; a test runs the code.</figcaption>
       <figcaption data-locale="ko">사람은 App Features와 Design을 승인하고, 여기서 파생된 아티팩트는 에이전트가 확인하며, 코드는 테스트가 실행합니다.</figcaption>
     </figure>

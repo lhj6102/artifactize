@@ -126,8 +126,12 @@
 .post-body {
   margin-top: 56px;
   color: var(--ice);
-  font-size: 18px;
-  line-height: 1.75;
+  font-size: 17px;
+  line-height: 1.7;
+}
+
+:root[data-theme="light"] .post-body {
+  color: #333D4B;
 }
 
 .post-body h2 {

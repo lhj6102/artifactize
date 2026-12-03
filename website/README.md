@@ -106,6 +106,9 @@ own Artifact: add `artf blog-SLUG = blog-post!(slug = "SLUG")` to
 reviews of both languages and of what it says about the product, an owner's sign-off, and a
 **preview** Human tool that opens it laid out as on the site.
 
+Blog pages also link `/fonts/pretendard/korean.css` after `/fonts/fonts.css`: Pretendard's
+remaining official subsets, mostly Hangul, which the shared `fonts.css` leaves out.
+
 ## Brand assets
 
 All brand files live in the top-level `assets/brand/`, outside `website/`.
