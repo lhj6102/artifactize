@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en" data-ko-lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-locale="en">Not everyone needs to learn AI · Artifactize</title>
+<title data-locale="ko">모두가 AI를 배울 필요는 없습니다 · Artifactize</title>
+<meta name="description" content="AI transformation stalls not because models are weak but because there is no layer where many roles can work together. Like a game engine, that layer should let each person contribute judgment, taste and direction without learning how AI works."
+      data-ko-content="AX가 겉도는 이유는 모델의 성능이 아니라 여러 직군이 함께 일할 협업 레이어가 없기 때문입니다. 게임 엔진처럼, 각자 AI를 배우지 않고도 판단과 취향, 디렉션으로 기여할 수 있는 레이어가 필요합니다.">
+<link rel="canonical" href="https://artifactize.dev/blog/ax-game-engine/" data-ko-href="https://artifactize.dev/ko/blog/ax-game-engine/">
+<link rel="alternate" hreflang="en" href="https://artifactize.dev/blog/ax-game-engine/">
+<link rel="alternate" hreflang="ko" href="https://artifactize.dev/ko/blog/ax-game-engine/">
+<link rel="alternate" hreflang="x-default" href="https://artifactize.dev/blog/ax-game-engine/">
+<meta name="theme-color" content="#090B0F">
+<meta name="color-scheme" content="dark light">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Artifactize">
+<meta property="og:url" content="https://artifactize.dev/blog/ax-game-engine/" data-ko-content="https://artifactize.dev/ko/blog/ax-game-engine/">
+<meta property="og:locale" content="en_US" data-ko-content="ko_KR">
+<meta property="og:title" content="Not everyone needs to learn AI" data-ko-content="모두가 AI를 배울 필요는 없습니다">
+<meta property="og:description" content="What AI transformation needs is not a better conversation with AI but an engine, like a game engine, that weaves together each person's judgment."
+      data-ko-content="AX에 필요한 것은 AI와의 더 나은 대화가 아니라, 게임 엔진처럼 사람들의 판단을 하나로 엮는 엔진입니다.">
+<!-- DRAFT: replace with the post's lead figure (and add og:image:alt) once the figures exist. -->
+<meta property="og:image" content="https://artifactize.dev/media/og.jpg" data-ko-content="https://artifactize.dev/media/og.ko.jpg">
+<meta property="article:published_time" content="2026-12-03">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="48x48">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/pretendard/PretendardVariable.subset.91.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+  (function () {
+    var theme = null;
+    try { theme = localStorage.getItem('mdbook-theme'); } catch (e) {}
+    if (theme && theme.charAt(0) === '"') theme = theme.slice(1, -1);
+    var light = theme === 'light' || (theme !== 'navy' && !!window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
+    document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+    document.documentElement.classList.add('js');
+  })();
+</script>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/blog/blog.css">
+</head>
+<body>
+<a data-locale="en" class="skip" href="#main">Skip to content</a>
+<a data-locale="ko" class="skip" href="#main">본문으로 건너뛰기</a>
+
+<!--#include header.html -->
+
+<main id="main">
+<article class="post">
+  <header class="post-head">
+    <p class="post-meta">
+      <a data-locale="en" href="/blog/">Blog</a>
+      <a data-locale="ko" href="/ko/blog/">블로그</a>
+      <span aria-hidden="true">·</span>
+      <time data-locale="en" datetime="2026-12-03">December 3, 2026</time>
+      <time data-locale="ko" datetime="2026-12-03">2026년 12월 3일</time>
+    </p>
+    <h1 data-locale="en">Not everyone needs to learn AI</h1>
+    <h1 data-locale="ko">모두가 AI를 배울 필요는 없습니다</h1>
+    <p data-locale="en" class="post-lede">AI transformation, or AX, needs neither more people who learn AI nor a better way to talk to it. It needs an engine that weaves people's judgment together, the way a game engine lets planners, artists and engineers build one game without each of them learning how the engine works.</p>
+    <p data-locale="ko" class="post-lede">AX에 필요한 것은 AI를 배우는 사람도, AI와 더 편하게 대화하는 방법도 아닙니다. 사람의 판단을 하나로 엮는 엔진입니다. 게임 엔진이 기획자, 아티스트, 엔지니어에게 엔진 내부를 가르치지 않고도 게임 하나를 함께 만들게 해 주는 것처럼요.</p>
+  </header>
+
+  <div class="post-body">
+    <h2 data-locale="en" id="adrift">Why AX keeps missing the work</h2>
+    <h2 data-locale="ko" id="adrift">지금의 AX가 겉도는 이유</h2>
+    <p data-locale="en">Many companies start AX the same way. They hand out AI tools and ask everyone to learn to use them well. Convenient features keep arriving too, such as live voice conversations with OpenAI's and Google's Gemini models. Yet the response at work is much the same: "So how does this change my job?"</p>
+    <p data-locale="ko">많은 기업이 AX를 이렇게 시작합니다. 직원들에게 AI 도구를 나눠 주고 잘 써 보라고 합니다. OpenAI와 Gemini의 실시간 음성 대화처럼 편리한 기능도 계속 나옵니다. 그런데 현장 반응은 비슷합니다. "그래서 이걸 우리 업무에 어떻게 쓰는데요?"</p>
+    <p data-locale="en">Each person may get a little more productive. But everyone works with their own prompts and their own context, so their results never come together. The easier the conversation gets, the faster each person works alone, while the way the organization works together stays the same.</p>
+    <p data-locale="ko">개인의 생산성은 조금 오를 수 있습니다. 하지만 사람마다 다른 프롬프트와 다른 맥락으로 일하니, 각자의 결과물이 하나로 모이지 않습니다. 대화가 편해질수록 개인의 작업은 빨라지지만, 조직의 협업은 그대로입니다.</p>
+    <p data-locale="en">Companies that already collaborate digitally take another path. They extend their CI/CD pipelines, the automated build and test systems behind their code, and spend more tokens. It works, but it fits AI into a way of working built around code. Planning, design, legal and marketing, the roles that don't touch code, still stand outside the pipeline.</p>
+    <p data-locale="ko">디지털 협업 기반을 이미 갖춘 선도 기업은 다른 길을 갑니다. 코드를 자동으로 빌드하고 테스트하는 CI/CD 파이프라인을 고도화하고, 토큰을 더 써서 문제를 풉니다. 효과는 있지만, 코드 중심의 협업 체계에 AI를 끼워 넣은 방식입니다. 코드를 다루지 않는 기획, 디자인, 법무, 마케팅은 여전히 파이프라인 밖에 있습니다.</p>
+    <!-- FIGURE (two-blind-spots): left, people each stuck on their own chat island with different prompts and no links between them; right, a code pipeline with an AI icon bolted on and planning, design and legal standing outside it; between them, "Where is the shared layer?" -->
+
+    <h2 data-locale="en" id="bottleneck">The bottleneck is the layer, not the model</h2>
+    <h2 data-locale="ko" id="bottleneck">병목은 모델이 아니라 협업 레이어입니다</h2>
+    <p data-locale="en">AI models will only get better. What hurts today is not a lack of model quality. It is the missing layer where many people can work together: a collaboration layer, or control plane.</p>
+    <p data-locale="ko">AI의 성능은 앞으로 더 좋아지면 좋아졌지 나빠지지 않습니다. 지금 겪는 어려움은 성능이 부족해서가 아닙니다. 여러 사람이 함께 일할 수 있는 협업 레이어, 즉 Control Plane이 없어서 생깁니다.</p>
+    <p data-locale="en">So the question to answer now is not "How can we talk to AI more easily?" It is "How do we build a layer where many roles can work together, and what should it do?"</p>
+    <p data-locale="ko">그래서 지금 물어야 할 질문은 "AI와 어떻게 더 편하게 대화할까"가 아닙니다. "여러 직군이 함께 일할 수 있는 협업 레이어를 어떤 구조로 만들까"입니다.</p>
+    <!-- FIGURE (missing-layer): three layers; bottom, AI models with a rising arrow; middle, the collaboration layer drawn as an empty dashed box; top, many roles. -->
+
+    <h2 data-locale="en" id="game-engine">A game engine lets people collaborate without knowing its insides</h2>
+    <h2 data-locale="ko" id="game-engine">게임 엔진은 내부를 몰라도 협업하게 해 줍니다</h2>
+    <p data-locale="en">The game industry already has an answer. A game engine is a space that planners, artists and engineers all share. A few technical artists know the engine deeply, but most planners and artists never learn its insides or its code.</p>
+    <p data-locale="ko">이 질문에 대한 답은 이미 게임 업계에 있습니다. 게임 엔진은 기획자, 아티스트, 엔지니어가 함께 쓰는 공간입니다. 엔진을 깊이 아는 테크니컬 아티스트(TA)도 있지만, 모든 기획자와 아티스트가 엔진 내부나 코드를 이해하지는 않습니다.</p>
+    <p data-locale="en">They still work together. Planners edit data tables, artists make textures, and engineers build systems. Out of sight, the engine keeps the rules and keeps everything consistent. An asset that breaks the rules is rejected the moment it comes in, and a broken build shows up at once. Each person only uses their own expertise, and the results still come together as one game.</p>
+    <p data-locale="ko">그래도 협업이 됩니다. 기획자는 데이터 테이블을 고치고, 아티스트는 텍스처를 만들고, 엔지니어는 시스템을 짭니다. 엔진은 보이지 않는 곳에서 규칙과 정합성을 지킵니다. 규격에 맞지 않는 에셋은 들어오는 순간 걸러지고, 빌드가 깨지면 바로 드러납니다. 각자 자기 전문성만 발휘해도 결과물이 게임 하나로 합쳐집니다.</p>
+    <p data-locale="en">That is the point. An engine doesn't teach everyone the engine. It gives them a structure in which each person's expertise comes together naturally.</p>
+    <p data-locale="ko">핵심은 이것입니다. 엔진은 모두에게 엔진을 가르치지 않습니다. 각자의 전문성이 자연스럽게 하나로 합쳐지는 구조를 제공합니다.</p>
+    <!-- FIGURE (game-engine): a planner's data table, an artist's texture and an engineer's script flow into the engine; inside it, unseen rules (import checks, naming rules, build checks) filter them; one game comes out. -->
+
+    <h2 data-locale="en" id="engine-for-ai">An engine for the AI era: declarative <em>composable</em> evaluations</h2>
+    <h2 data-locale="ko" id="engine-for-ai">AI 시대의 엔진: 선언적 <em>Composable</em> Evaluations</h2>
+    <p data-locale="en">AX needs the same thing. Not teaching every employee to write prompts, but a system in which each person's judgment, taste and direction come together naturally.</p>
+    <p data-locale="ko">AX에 필요한 것도 같습니다. 모든 직원에게 프롬프트 작성법을 가르치는 것이 아니라, 각자의 판단과 취향, 디렉션이 자연스럽게 통합되는 시스템을 만드는 것입니다.</p>
+    <p data-locale="en">Artifactize builds that engine out of evaluations. It calls each named result, such as a plan, a design, code or a translation, an artifact, and for each artifact you declare the evaluations, or evals, it must pass. There are three kinds. A runtime eval runs a command and judges by its exit code. An Agent eval has an AI agent review the result against criteria you wrote down. A Human eval waits for a person's sign-off.</p>
+    <p data-locale="ko">Artifactize는 이 엔진을 평가로 만듭니다. 기획서, 디자인, 코드, 번역문처럼 이름을 붙인 결과물을 아티팩트라고 부르고, 아티팩트마다 통과해야 할 평가(eval)를 선언합니다. 평가에는 세 종류가 있습니다. 명령을 실행해 종료 코드로 판단하는 runtime eval, 적어 둔 기준으로 AI 에이전트가 리뷰하는 Agent eval, 사람의 승인을 기다리는 Human eval입니다.</p>
+    <p data-locale="en">This is why a domain expert doesn't need to know AI. A legal specialist writes the rules in their own words, and an agent reviews results against that document. A designer opens the result in Review, the desktop app's workspace for sign-offs, and approves it with their own eye. Agents and tests take on the repeated checking, and people step in only where there is no single right answer. When the rules document changes, only the evals that read it run again. Just as an engine keeps its asset rules, the evaluation graph keeps the overall direction and consistency.</p>
+    <p data-locale="ko">도메인 전문가가 AI를 몰라도 되는 이유가 여기 있습니다. 법무 담당자는 자기 언어로 규정 문서를 쓰고, 그 문서를 기준으로 결과물을 리뷰하는 일은 에이전트가 맡습니다. 디자이너는 데스크톱 앱에서 승인을 모아 두는 Review 화면에서 결과물을 보고 자기 안목으로 승인합니다. 반복해서 확인하는 일은 에이전트와 테스트가 맡고, 사람은 정답이 없는 판단에만 들어갑니다. 규정 문서가 바뀌면 그 문서를 읽는 평가만 다시 실행됩니다. 엔진이 에셋 규칙을 지키듯, 평가 그래프가 전체 방향과 정합성을 지킵니다.</p>
+    <div class="post-table">
+      <table>
+        <thead>
+          <tr><th scope="col" data-locale="en">Game engine</th><th scope="col" data-locale="ko">게임 엔진</th><th scope="col">Artifactize</th></tr>
+        </thead>
+        <tbody>
+          <tr><td data-locale="en">Asset</td><td data-locale="ko">에셋</td><td data-locale="en">Artifact</td><td data-locale="ko">아티팩트</td></tr>
+          <tr><td data-locale="en">Import checks, build checks</td><td data-locale="ko">임포트 검증, 빌드 체크</td><td>runtime eval</td></tr>
+          <tr><td data-locale="en">Rules and style guides an artist follows</td><td data-locale="ko">아티스트가 따르는 규칙과 스타일 가이드</td><td data-locale="en">An Agent eval's criteria</td><td data-locale="ko">Agent eval의 기준</td></tr>
+          <tr><td data-locale="en">The director's approval</td><td data-locale="ko">디렉터의 승인</td><td>Human eval</td></tr>
+          <tr><td data-locale="en">An editor for each role</td><td data-locale="ko">직군별 에디터</td><td data-locale="en">Tools for people and agents attached to each artifact</td><td data-locale="ko">아티팩트마다 붙는 사람 도구와 에이전트 도구</td></tr>
+          <tr><td data-locale="en">A passing build</td><td data-locale="ko">빌드 성공</td><td data-locale="en">Every eval passes (GREEN)</td><td data-locale="ko">모든 평가 통과(GREEN)</td></tr>
+          <tr><td data-locale="en">Technical artist</td><td data-locale="ko">테크니컬 아티스트(TA)</td><td data-locale="en">The person who declares the evaluation graph</td><td data-locale="ko">평가 그래프를 선언하는 사람</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <!-- FIGURE (org-graph): an organization's evaluation graph; planning approves the Spec, design approves the Design, legal writes the rules an agent reviews against, engineering writes the tests; each role in its own color, all feeding the product. -->
+
+    <h2 data-locale="en" id="team">A layer for the team, not a tool for one person</h2>
+    <h2 data-locale="ko" id="team">혼자 쓰는 도구가 아니라 팀의 레이어</h2>
+    <p data-locale="en">This structure doesn't stay on one person's computer. With a team review store, teammates and CI share agents' review results and people's sign-offs. CI runs the tests itself and reuses finished reviews and sign-offs instead of asking for them again. As long as its inputs don't change, a result one person approved is approved for the whole team.</p>
+    <p data-locale="ko">이 구조는 한 사람의 컴퓨터에 머물지 않습니다. 팀 리뷰 저장소를 두면 에이전트의 리뷰 결과와 사람의 승인을 팀원과 CI가 함께 씁니다. CI는 테스트만 직접 실행하고, 이미 끝난 리뷰와 승인은 다시 요청하지 않고 재사용합니다. 입력이 바뀌지 않는 한, 한 사람이 승인한 결과는 팀 전체가 다시 확인하지 않고 씁니다.</p>
+
+    <h2 data-locale="en" id="fill-the-gap">From "learn AI" to "fill in what AI can't do"</h2>
+    <h2 data-locale="ko" id="fill-the-gap">AI를 배워라에서, AI가 못하는 일을 채우라로</h2>
+    <p data-locale="en">"Everyone, learn AI" asks people to adapt to AI. The direction should be reversed. AI makes, fixes and checks again without tiring. But it can't decide what is good or where to go. People's judgment, taste and direction fill that gap.</p>
+    <p data-locale="ko">"모두 AI를 배워라"는 사람을 AI에 맞추라는 요구입니다. 방향을 뒤집어야 합니다. AI는 지치지 않고 만들고, 고치고, 다시 확인합니다. 하지만 무엇이 좋은지, 어디로 가야 하는지는 정하지 못합니다. 그 빈자리를 채우는 것이 사람의 판단과 취향, 디렉션입니다.</p>
+    <p class="post-quote" data-locale="en">You don't have to learn AI. Set the criteria with the judgment your field has given you, approve with your taste, and steer with your direction.</p>
+    <p class="post-quote" data-locale="ko">AI를 배우지 않아도 됩니다. 자기 분야에서 쌓은 판단으로 기준을 세우고, 취향으로 승인하고, 디렉션으로 방향을 잡으면 됩니다.</p>
+    <p data-locale="en">Weaving those contributions together and keeping AI at work until all of them are met is the engine's job.</p>
+    <p data-locale="ko">그 기여를 하나로 엮어 AI가 끝까지 일하게 만드는 것이 엔진의 몫입니다.</p>
+    <!-- FIGURE (before-after): before, "Learn AI", each person alone in front of an AI adapting to it; after, "Fill in what AI can't do", each person puts judgment, taste and direction into the engine and an agent works until all of it is met. -->
+    <p data-locale="en">Then who runs this engine inside an organization? Large studios keep their own engine teams, and small studios use a commercial engine with outside support. Organizations in the AI era will likely take a similar path. That is the next post.</p>
+    <p data-locale="ko">그렇다면 이 엔진은 조직에서 누가 운영할까요? 큰 스튜디오는 자체 엔진팀을 두고, 작은 스튜디오는 상용 엔진과 외부 지원을 씁니다. AI 시대의 조직도 비슷한 길을 갈 것입니다. 이 이야기는 다음 글에서 이어 가겠습니다.</p>
+    <p data-locale="en">To see how evaluations are declared and composed, read the post on composable evaluations. To set this up for a team, read the guide to the team review store and CI.</p>
+    <p data-locale="ko">평가를 선언하고 조합하는 방법은 Composable Evaluations 글에서, 팀 도입 방법은 팀 리뷰 저장소와 CI 가이드에서 확인하세요.</p>
+    <div class="cta">
+      <a data-locale="en" class="btn btn-primary" href="/blog/composable-evaluations/">Read Composable evaluations <span aria-hidden="true">→</span></a>
+      <a data-locale="ko" class="btn btn-primary" href="/ko/blog/composable-evaluations/">Composable Evaluations 읽기 <span aria-hidden="true">→</span></a>
+      <a data-locale="en" class="btn btn-ghost" href="/docs/guides/team-and-ci.html">Team review store and CI</a>
+      <a data-locale="ko" class="btn btn-ghost" href="/docs/ko/guides/team-and-ci.html">팀 리뷰 저장소와 CI</a>
+    </div>
+  </div>
+</article>
+</main>
+
+<!--#include footer.html -->
+<!--#include settings.html -->
+
+<script src="/site.js" defer></script>
+</body>
+</html>
