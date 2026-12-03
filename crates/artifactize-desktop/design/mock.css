@@ -1799,10 +1799,11 @@
 .m-code-lines {
   padding: 4px 0 8px;
 }
-.m-code-line {
+.m-code-line,
+.m-code-lensrow {
   position: relative;
   display: grid;
-  grid-template-columns: 20px 36px minmax(0, max-content) minmax(0, 1fr);
+  grid-template-columns: 20px 36px minmax(0, 1fr);
   align-items: center;
   height: 20px;
   white-space: pre;
@@ -1828,49 +1829,67 @@
 .m-code-line .m-comment {
   color: var(--ink-2);
 }
-/* The lens after a declaration's code: the verdict's icon and word in its colour, then what
-   the Detail's summary says first, in secondary ink, cut at the line's end. */
-.m-code-line .m-lens {
-  display: inline-flex;
+/* The lens: on its own row right above the declaration, at the code's indent, the verdict's
+   icon and word in its colour, then what the Detail's summary says first in secondary ink. */
+.m-code-lensrow {
+  height: 18px;
+}
+.m-lens {
+  display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  margin-left: 24px;
   overflow: hidden;
-  font: var(--text-small) / 20px var(--font);
+  font: var(--text-label) / 18px var(--font);
   color: var(--ink-2);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.m-code-line .m-lens .m-light {
+.m-lens .m-indent {
+  flex: none;
+  margin-right: -6px;
+  font-family: var(--mono);
+  font-size: var(--text-small);
+  white-space: pre;
+}
+.m-lens .m-light {
   color: var(--light);
   --icon-src: var(--light-icon);
 }
-.m-code-line .m-lens .m-word {
+.m-lens .m-word {
   color: var(--light);
 }
-.m-code-line .m-lens .m-tally {
-  color: var(--ink-2);
+.m-lens .m-tally {
   font-variant-numeric: tabular-nums;
 }
-/* A declaration line takes the pointer across the view; other lines do not. */
+/* A declaration, its lens row and its line, takes the pointer as one, across the code's width;
+   other lines do not. */
+.m-code-decl.hovered,
 .m-code-line.decl.hovered {
   background: var(--surface-group);
 }
-/* The opened declaration: the selection row with the current mark along its left edge, as the
-   Pane's shown entry is. */
-.m-code-line.opened {
+/* The opened declaration: the selection rows with the current mark along their left edge, as
+   the Pane's shown entry is. */
+.m-code-decl.opened,
+.m-code-line.decl.opened {
   background: var(--selection);
   box-shadow: inset 2px 0 0 var(--current-mark);
 }
-.m-code-line.opened .m-src {
+.m-code-decl.opened .m-src {
   color: var(--ink-bright);
 }
 /* The evals a macro call expands to, listed under the call's line as lines of their own without
    a number: each a declaration line of the Run, with its mark and its lens. */
+.m-code-line.made {
+  grid-template-columns: 20px 36px max-content minmax(0, 1fr);
+}
 .m-code-line.made .m-src {
   color: var(--ink-2);
   font-family: var(--font);
+}
+.m-code-line.made .m-lens {
+  margin-left: 12px;
+  font-size: var(--text-small);
 }
 .m-code-line.made .m-src::before {
   content: "";
