@@ -239,3 +239,101 @@ fn maps_native_prompt_content_and_file_edit_hunks() {
         json!({"type":"diff", "path":"guide.txt", "oldText":"same\nold\n", "newText":"same\nnew\n"})
     );
 }
+
+#[tokio::test]
+async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let cwd = std::env::current_dir().unwrap();
+    let relay = cwd.join("mcp-fixture");
+    let context = Context {
+        cwd: cwd.clone(),
+        options: super::super::OpenOptions {
+            mcp_servers: vec![json!({ "name":"workspace tools", "command": relay,
+                "args":["relay-argument"], "env":[{"name":"FIXTURE", "value":"set"}],
+            })],
+            system_append: Some("Use the workspace tools.".into()),
+        },
+        io: Default::default(),
+        session_id: None,
+    };
+    let app_server = async {
+        let initialize = read(&mut server).await;
+        assert_eq!(initialize["method"], "initialize");
+        write(&mut write_end, json!({"id":initialize["id"], "result":{}})).await;
+        assert_eq!(read(&mut server).await["method"], "initialized");
+        let config = read(&mut server).await;
+        assert_eq!(config["method"], "config/read");
+        write(
+            &mut write_end,
+            json!({"id":config["id"], "result":{"config":{
+                "developer_instructions":"Keep the original instructions.", "mcp_servers":null,
+            }}}),
+        )
+        .await;
+        let resume = read(&mut server).await;
+        assert_eq!(resume["method"], "thread/resume");
+        assert_eq!(resume["params"]["threadId"], "thread");
+        assert_eq!(resume["params"]["cwd"], json!(cwd));
+        assert_eq!(resume["params"]["approvalPolicy"], "on-request");
+        assert_eq!(resume["params"]["approvalsReviewer"], "user");
+        assert_eq!(
+            resume["params"]["developerInstructions"],
+            "Keep the original instructions.\n\nUse the workspace tools."
+        );
+        assert_eq!(
+            resume["params"]["config"]["mcp_servers"]["workspace_tools"],
+            json!({
+                "command": relay, "args":["relay-argument"], "env":{"FIXTURE":"set"},
+            })
+        );
+        write(&mut write_end, json!({"id":resume["id"], "result":{
+            "thread":{"id":"thread", "turns":[{"items":[
+                {"type":"userMessage", "content":[{"type":"text", "text":"First turn", "text_elements":[{}]}]},
+                {"type":"agentMessage", "id":"answer", "text":"Saved reply"},
+            ]}]}, "model":"fixture-a", "reasoningEffort":"high",
+        }})).await;
+        let list = read(&mut server).await;
+        assert_eq!(list["method"], "model/list");
+        write(&mut write_end, json!({"id":list["id"], "result":{"data":[
+            {"id":"fixture-a", "model":"fixture-a", "displayName":"Fixture A", "description":"First",
+             "defaultReasoningEffort":"high", "supportedReasoningEfforts":[{"reasoningEffort":"high", "description":"More"}]},
+            {"id":"fixture-b", "model":"fixture-b", "displayName":"Fixture B", "description":"Second",
+             "defaultReasoningEffort":"low", "supportedReasoningEfforts":[{"reasoningEffort":"low", "description":"Less"}]},
+        ]}})).await;
+    };
+    let (opened, ()) = tokio::join!(
+        Session::open(&mut rpc, &context, Some("thread")),
+        app_server
+    );
+    let (mut session, history) = opened.unwrap();
+    assert_eq!(
+        history,
+        vec![
+            json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"First turn"}}),
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"}}),
+        ]
+    );
+    let config = session.set("model", "fixture-b").unwrap();
+    assert!(
+        config
+            .iter()
+            .any(|option| option["category"] == "thought_level" && option["currentValue"] == "low")
+    );
+    assert!(session.set("reasoning_effort", "high").is_err());
+    session.set("mode", "read-only").unwrap();
+    let params = session
+        .turn_params(session::inputs(vec![json!({"type":"text", "text":"New turn"})]).unwrap())
+        .unwrap();
+    assert_eq!(params["model"], "fixture-b");
+    assert_eq!(params["effort"], "low");
+    assert_eq!(
+        params["sandboxPolicy"],
+        json!({"type":"readOnly", "networkAccess":false})
+    );
+    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["approvalsReviewer"], "user");
+}

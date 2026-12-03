@@ -24,6 +24,7 @@ use crate::wire::{FINAL_ANSWER_BYTES, TURN_DISPLAY_EVENTS};
 pub(super) struct Updates {
     // Streams of subagents can interleave with the outer model's own stream.
     prefixes: HashMap<Option<ClaudeToolUseId>, VecDeque<Prefix>>,
+    prefix_count: usize,
     calls: HashMap<ClaudeToolUseId, Call>,
     sequence: usize,
     plans: Plans,
@@ -214,7 +215,9 @@ impl Updates {
     ) -> Result<()> {
         let (index, kind, text) = match event {
             StreamEvent::MessageStart { .. } => {
-                self.prefixes.remove(&parent);
+                if let Some(blocks) = self.prefixes.remove(&parent) {
+                    self.prefix_count -= blocks.len();
+                }
                 return Ok(());
             }
             StreamEvent::ContentBlockStart {
@@ -238,9 +241,6 @@ impl Updates {
         if text.is_empty() {
             return Ok(());
         }
-        if self.prefixes.len() >= TURN_DISPLAY_EVENTS && !self.prefixes.contains_key(&parent) {
-            return Err("Claude Code reported too many assistant streams.".into());
-        }
         let blocks = self.prefixes.entry(parent).or_default();
         if let Some(prefix) = blocks
             .back_mut()
@@ -248,10 +248,11 @@ impl Updates {
         {
             prefix.extend(&text);
         } else {
-            if blocks.len() >= TURN_DISPLAY_EVENTS {
+            if self.prefix_count >= TURN_DISPLAY_EVENTS {
                 return Err("Claude Code reported too many unassembled content blocks.".into());
             }
             blocks.push_back(Prefix::new(index, kind, &text));
+            self.prefix_count += 1;
         }
         kind.emit(&text, emit)
     }
@@ -270,11 +271,15 @@ impl Updates {
             {
                 let remainder = &text[prefix.bytes..];
                 blocks.pop_front();
+                self.prefix_count -= 1;
                 remainder
             } else {
                 text
             }
         });
+        if self.prefixes.get(parent).is_some_and(VecDeque::is_empty) {
+            self.prefixes.remove(parent);
+        }
         kind.emit(remainder, emit)
     }
 }

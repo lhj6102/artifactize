@@ -185,22 +185,47 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     params: Value,
     turn: &Turn,
 ) -> Result<&'static str> {
-    let Beginning {
+    let beginning = begin(rpc, params, turn).await?;
+    let mut active = Active::default();
+    let result = drive(rpc, thread, turn, beginning, &mut active).await;
+    if result.is_err() && !turn.is_cancelled() {
+        for update in active.events.open_tools("failed") {
+            turn.update(update)?;
+        }
+    }
+    result
+}
+
+async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rpc: &mut Rpc<R, W>,
+    thread: &str,
+    turn: &'a Turn,
+    Beginning {
         id,
         mut queued,
         mut cancel_by,
-    } = begin(rpc, params, turn).await?;
+    }: Beginning,
+    active: &mut Active<'a>,
+) -> Result<&'static str> {
     let mut interrupted = None;
-    let mut active = Active::default();
-    let result = async {
     loop {
         if turn.is_cancelled() && interrupted.is_none() {
             let deadline = *cancel_by.get_or_insert_with(|| Instant::now() + PROMPT_CANCEL_GRACE);
             // Ignore pending client replies after stop, including one already queued locally.
             active.permissions.clear();
-            interrupted = Some(timeout_at(deadline, rpc.send("turn/interrupt", json!({
-                "threadId": thread, "turnId": id,
-            }))).await.map_err(|_| "Could not interrupt Codex app-server in time.")??);
+            interrupted = Some(
+                timeout_at(
+                    deadline,
+                    rpc.send(
+                        "turn/interrupt",
+                        json!({
+                            "threadId": thread, "turnId": id,
+                        }),
+                    ),
+                )
+                .await
+                .map_err(|_| "Could not interrupt Codex app-server in time.")??,
+            );
         }
         let frame = if let Some(frame) = queued.pop_front() {
             frame
@@ -227,8 +252,10 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     break Err("Codex app-server sent too many requests in one turn.".into());
                 }
                 active.seen.insert(rpc_id.clone());
-                let request = (!turn.is_cancelled() && active.permissions.len() < MAX_PENDING_PERMISSIONS)
-                    .then(|| Request::parse(&method, params, thread, &id, &active.events)).flatten();
+                let request = (!turn.is_cancelled()
+                    && active.permissions.len() < MAX_PENDING_PERMISSIONS)
+                    .then(|| Request::parse(&method, params, thread, &id, &active.events))
+                    .flatten();
                 if let Some(request) = request {
                     let (tool_call, options) = request.offer();
                     active.permissions.push(Pending {
@@ -238,13 +265,16 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     });
                 } else {
                     timeout_at(write_by(cancel_by), rpc.decline(rpc_id, &method))
-                        .await.map_err(|_| "Could not decline a Codex request in time.")??;
+                        .await
+                        .map_err(|_| "Could not decline a Codex request in time.")??;
                 }
             }
             Frame::Event(method, params) if method == "serverRequest/resolved" => {
                 let resolved: Resolved = rpc::payload(params)?;
                 if resolved.thread_id == thread {
-                    active.permissions.retain(|permission| permission.id != resolved.request_id);
+                    active
+                        .permissions
+                        .retain(|permission| permission.id != resolved.request_id);
                 }
             }
             Frame::Event(method, params) if method == "turn/completed" => {
@@ -252,7 +282,7 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if completed.thread_id != thread || completed.turn.id != id {
                     continue;
                 }
-                break finish(&mut active, completed.turn, turn);
+                break finish(active, completed.turn, turn);
             }
             Frame::Event(method, params) if method == "thread/closed" => {
                 if params.get("threadId").and_then(Value::as_str) == Some(thread) {
@@ -276,13 +306,6 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ => {}
         }
     }
-    }.await;
-    if result.is_err() && !turn.is_cancelled() {
-        for update in active.events.open_tools("failed") {
-            turn.update(update)?;
-        }
-    }
-    result
 }
 
 #[derive(Deserialize)]

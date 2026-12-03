@@ -9,13 +9,18 @@ use super::{
     events::Item,
     rpc::{self, Rpc},
 };
-use crate::wire::{CONFIG_TIMEOUT, INITIALIZE_TIMEOUT, SESSION_OPEN_TIMEOUT};
+use crate::wire::{
+    CONFIG_TIMEOUT, INITIALIZE_TIMEOUT, SESSION_OPEN_TIMEOUT, TURN_DISPLAY_EVENTS,
+    TURN_PERSISTED_BYTES,
+};
 
 const MODEL: &str = "model";
 const EFFORT: &str = "reasoning_effort";
 const MODE: &str = "mode";
 const APPROVAL_POLICY: &str = "on-request";
 const REVIEWER: &str = "user";
+/// Keep the picker small even if a provider returns an unending paginated catalog.
+const MODEL_CHOICES: usize = 512;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,13 +215,19 @@ impl Session {
         {
             items(rpc, &thread.id).await?
         } else {
-            thread
+            let mut history = History::default();
+            for item in thread
                 .turns
                 .into_iter()
-                .flat_map(|turn| turn.items)
-                .collect()
+                .rev()
+                .flat_map(|turn| turn.items.into_iter().rev())
+            {
+                if !history.push(item) {
+                    break;
+                }
+            }
+            history.finish()
         };
-        let history = history.into_iter().flat_map(Item::history).collect();
         let models = models(rpc).await?;
         let model = models
             .iter()
@@ -414,7 +425,7 @@ async fn models<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut ids = HashSet::new();
     let mut cursors = HashSet::new();
     let mut cursor = None;
-    loop {
+    while models.len() < MODEL_CHOICES {
         let page = match rpc
             .call::<Catalog>("model/list", json!({"cursor": cursor}), CONFIG_TIMEOUT)
             .await
@@ -434,19 +445,52 @@ async fn models<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         cursor = Some(next);
     }
+    models.truncate(MODEL_CHOICES);
     Ok(models)
+}
+
+#[derive(Default)]
+struct History {
+    latest: Vec<Vec<Value>>,
+    updates: usize,
+    bytes: usize,
+}
+
+impl History {
+    fn push(&mut self, item: Item) -> bool {
+        let updates = item.history();
+        if updates.is_empty() {
+            return true;
+        }
+        let bytes = serde_json::to_vec(&updates)
+            .expect("JSON values serialize")
+            .len();
+        if self.bytes + bytes > TURN_PERSISTED_BYTES
+            || self.updates + updates.len() > TURN_DISPLAY_EVENTS
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        self.updates += updates.len();
+        self.latest.push(updates);
+        true
+    }
+
+    fn finish(self) -> Vec<Value> {
+        self.latest.into_iter().rev().flatten().collect()
+    }
 }
 
 async fn items<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rpc: &mut Rpc<R, W>,
     id: &str,
-) -> Result<Vec<Item>> {
-    let mut items = Vec::new();
+) -> Result<Vec<Value>> {
+    let mut history = History::default();
     let mut cursors = HashSet::new();
     let mut cursor = None;
     // App-server's older thread/resume already returns full legacy history. For paginated
-    // threads, bound the visible replay to the same event budget Chat keeps for a turn.
-    while items.len() < crate::wire::TURN_DISPLAY_EVENTS {
+    // threads, collect newest first and stop at the replay budget without downloading more.
+    loop {
         let page: ItemPage = rpc
             .call(
                 "thread/items/list",
@@ -456,15 +500,15 @@ async fn items<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 CONFIG_TIMEOUT,
             )
             .await?;
-        items.extend(page.data.into_iter().map(|entry| entry.item));
+        if !page.data.into_iter().all(|entry| history.push(entry.item)) {
+            break;
+        }
         let Some(next) = page.next_cursor.filter(|next| cursors.insert(next.clone())) else {
             break;
         };
         cursor = Some(next);
     }
-    items.truncate(crate::wire::TURN_DISPLAY_EVENTS);
-    items.reverse();
-    Ok(items)
+    Ok(history.finish())
 }
 
 fn choice(value: &str, name: &str, description: &str) -> Value {

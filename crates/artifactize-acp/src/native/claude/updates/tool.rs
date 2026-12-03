@@ -93,11 +93,7 @@ impl Tool {
             "WebSearch" => field(input, "query"),
             "WebFetch" => field(input, "url"),
             "Agent" | "Task" => field(input, "description"),
-            _ => path
-                .as_deref()
-                .map(crate::platform::path_text)
-                .as_deref()
-                .map(str::to_owned),
+            _ => path.as_deref().map(crate::platform::path_text),
         };
         let name = name[..name.floor_char_boundary(PERMISSION_DETAIL_BYTES)].to_owned();
         let title = detail.map_or_else(|| name.clone(), |detail| format!("{name}: {detail}"));

@@ -1,7 +1,9 @@
 //! ACP v1 mapping adapted from agentclientprotocol/claude-agent-acp (Apache-2.0),
+//! revision 75376d11d67c08c1b711868cad5dfb0596517ce4.
 //! Copyright 2025 Zed Industries, Inc. and contributors.
-//! revision 75376d11d67c08c1b711868cad5dfb0596517ce4. The native CLI owns the
-//! session, the tools and its sign-in; the bridge uses stream-json, not the SDK.
+//!
+//! The native CLI owns the session, the tools and its sign-in. The bridge uses
+//! stream-json, not the SDK.
 
 mod config;
 mod prompt;
@@ -10,8 +12,8 @@ mod updates;
 use std::{path::PathBuf, time::Duration};
 
 use artifactize_provider::claude_stream::{
-    self as wire, Channel, ChannelError, ClaudeRequestId, ControlRequest, ControlResponse, Line,
-    System, TurnResult,
+    self as wire, AssistantError, Channel, ChannelError, ClaudeRequestId, ControlRequest,
+    ControlResponse, Line, System, TurnResult,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -171,7 +173,9 @@ impl Claude {
                         response: ControlResponse::Error { request_id, .. },
                     } if request_id.as_str() == id => return Ok(Reply::Rejected),
                     Line::ControlRequest { request_id, .. } => self.refuse(&request_id).await?,
-                    Line::Result(result) if result.is_error => return Err(startup_error(result)),
+                    Line::Result(result) if result.is_error && !autonomous(&result) => {
+                        return Err(startup_error(result));
+                    }
                     _ => {}
                 }
             }
@@ -206,6 +210,7 @@ impl Claude {
         self.send(&message).await?;
         let mut updates = Updates::with_plans(std::mem::take(&mut self.plans));
         let mut interrupted = None;
+        let mut failure = None;
         loop {
             let line = if let Some(deadline) = interrupted {
                 timeout_at(deadline, self.next())
@@ -236,7 +241,7 @@ impl Claude {
                     let ending = if turn.is_cancelled() {
                         Ok("cancelled")
                     } else {
-                        stop(result)
+                        stop(result).map_err(|error| failure.map_or(error, str::to_owned))
                     };
                     updates.finish(ending.as_ref().copied().unwrap_or("failed"), |update| {
                         turn.update(update)
@@ -245,6 +250,11 @@ impl Claude {
                     return Ok(ending);
                 }
                 _ if turn.is_cancelled() => {}
+                Line::Assistant(assistant)
+                    if assistant.error.is_some() && assistant.parent_tool_use_id.is_none() =>
+                {
+                    failure = assistant.error.and_then(assistant_failure);
+                }
                 Line::System(System::Status {
                     status,
                     permission_mode,
@@ -367,6 +377,20 @@ fn login_required(result: &TurnResult) -> bool {
 fn startup_error(result: TurnResult) -> String {
     if login_required(&result) { "Sign in with `claude auth login` and open the session again." }
     else { "Claude Code could not start the session. Check its CLI sign-in and whether the session still exists." }.into()
+}
+
+fn assistant_failure(error: AssistantError) -> Option<&'static str> {
+    match error {
+        AssistantError::AuthenticationFailed => {
+            Some("Sign in with `claude auth login` and try again.")
+        }
+        AssistantError::BillingError => Some(
+            "Claude Code reports a billing problem. Check the plan shown by `claude auth status`.",
+        ),
+        AssistantError::RateLimit => Some("Claude Code reached its subscription limit."),
+        AssistantError::ServerError => Some("Claude Code's service did not finish this turn."),
+        AssistantError::InvalidRequest | AssistantError::Unknown => None,
+    }
 }
 
 fn stop(result: TurnResult) -> Result<&'static str> {
