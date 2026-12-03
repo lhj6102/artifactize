@@ -107,9 +107,7 @@ pub(super) struct FileToken {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct ImportStamp {
-    path: PathBuf,
     file: artifactize_foundation::platform::private::FileIdentity,
-    parent_modified: std::time::SystemTime,
     modified: std::time::SystemTime,
     content: sha2::digest::Output<sha2::Sha256>,
 }
@@ -117,19 +115,22 @@ pub(crate) struct ImportStamp {
 /// Unlike provider-owned rotations, external writes have no redaction history.
 /// Compare snapshots across the tool batch, including file replacement and edits.
 pub(crate) fn import_stamp() -> std::io::Result<Option<ImportStamp>> {
+    match auth_file() {
+        Some(path) => import_stamp_at(&path),
+        None => Ok(None),
+    }
+}
+
+fn import_stamp_at(path: &Path) -> std::io::Result<Option<ImportStamp>> {
     use sha2::{Digest, Sha256};
-    let Some(path) = auth_file() else {
-        return Ok(None);
-    };
-    if crate::platform::entry_missing(&path) {
+    if crate::platform::entry_missing(path) {
         return Ok(None);
     }
-    let absolute = crate::platform::absolute(&path)?;
-    let parent = absolute.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let absolute = crate::platform::absolute(path)?;
     let file = crate::platform::open_regular(&absolute)?;
+    // File identity detects replacement without treating sibling writes as credential changes.
     let identity = artifactize_foundation::platform::private::file_identity(&file)?;
     let modified = file.metadata()?.modified()?;
-    let parent_modified = parent.metadata()?.modified()?;
     let mut data = Vec::new();
     file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
         .read_to_end(&mut data)?;
@@ -137,9 +138,7 @@ pub(crate) fn import_stamp() -> std::io::Result<Option<ImportStamp>> {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok(Some(ImportStamp {
-        path: absolute,
         file: identity,
-        parent_modified,
         modified,
         content: Sha256::digest(data),
     }))
@@ -276,3 +275,6 @@ pub(super) fn write_back(
     })
     .map_err(|_| failed())
 }
+
+#[cfg(test)]
+mod tests;
