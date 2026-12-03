@@ -444,8 +444,10 @@ impl Scheduler<'_, '_> {
                 } else {
                     crate::runs::Activity::Executing
                 };
-                if control.activity != activity {
+                let only_signoffs = idle && human_wait && !cancelled;
+                if control.activity != activity || control.only_signoffs != only_signoffs {
                     control.activity = activity;
+                    control.only_signoffs = only_signoffs;
                     self.receipts.save_run(self.run).await?;
                 }
             }

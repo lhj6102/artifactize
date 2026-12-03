@@ -64,7 +64,11 @@ pub(super) async fn inspect(
                 runs::wait_for_change(context, &show.run, bound, cancel).await?;
                 page = page.refreshed();
             }
-            run_text(context, &show.run, page.as_of()).await?
+            if show.is_summary() {
+                to_string(&runs::summary(context, &show.run).await?)?
+            } else {
+                run_text(context, &show.run, page.as_of()).await?
+            }
         }
         Read::Requests(args) => {
             if let Some(run) = &args.run {
@@ -110,6 +114,14 @@ pub(super) async fn inspect(
     };
     // Scrub the complete document before cursor offsets are calculated so a credential
     // split by a page boundary cannot be reconstructed by attaching the pages.
+    project_page(context, page, text)
+}
+
+pub(super) fn project_page(
+    context: &runs::Context,
+    page: super::page::Query,
+    text: String,
+) -> Result<Page, Error> {
     page.project(context, &scrubbed(context, text)?)
 }
 

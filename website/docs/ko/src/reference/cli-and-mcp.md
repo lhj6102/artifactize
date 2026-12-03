@@ -114,8 +114,8 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 
 | 도구 | 인자 | 용도 |
 |---|---|---|
-| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
-| `run_show` | **`run`**, 선택적 `seconds` (대기 시간의 상한, 기본값 0) | 요청과 검증 근거를 포함해 저장된 Run을 JSON으로 조회합니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기한 뒤 조회합니다. |
+| `verify` | **`scope`** (`{"kind":"all"}`, `{"kind":"artifact","artifactId":"..."}`, `{"kind":"eval","evalId":"..."}`, `{"kind":"artifacts","artifactIds":[...]}`, `{"kind":"evals","evalIds":[...]}`), 선택적 `request_key`, `comment`, `jobs`, `speculate`, `profile_variables` | Run을 제출하고 Run ID를 즉시 반환합니다. Run ID는 일반 결과나 Task에 담깁니다. |
+| `run_show` | **`run`**, 선택적 `summary`, `wait_for_action`, `seconds` (0~40초, 기본값 0) | Run 전체 기록 또는 조치가 필요한 항목을 요약해 보여 줍니다. `seconds`가 양수면 Run이 바뀌거나 끝날 때까지 지정한 시간만큼 대기합니다. `wait_for_action`을 쓰면 요약을 반환하며 `seconds`를 함께 지정할 수 없습니다. |
 | `run_cancel` | **`run`** | 아직 끝나지 않은 Run의 취소를 요청합니다. |
 | `status` | 선택적 `scope` (Selection 객체, 기본 `{"kind":"all"}`) | 현재 상태를 보여 주고, `verify`를 실행했을 때 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 알려 줍니다. |
 | `config_check` | 없음 | `.artifactize/` 선언을 정적으로 검증합니다. |
@@ -136,15 +136,21 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 | `remote_status` | 없음 | 팀 리뷰 저장소 설정과 연결 가능 여부를 확인합니다. |
 | `cache_show` | **`key`**, 선택적 `history` (불리언, 기본 `false`) | 64자리 16진수 재사용 키의 캐시 기록을 조회합니다. |
 
-프로젝트를 검증하려면 `verify`에 `{"scope":{"kind":"all"}}`을 넘기세요. 호출 결과로 받은 `run` ID는 따로 보관하세요. 제출이 곧 검증 판정은 아니며, 호스트 연결을 끊어도 Run은 계속 실행됩니다. 같은 프로젝트에서 `request_key`와 나머지 인자를 그대로 넘겨 다시 호출하면 같은 Run을 돌려줍니다. 같은 키에 다른 인자를 넘기면 호출이 거부됩니다. Run은 `run_show`로 확인합니다. 실행할 자동 평가가 남아 있다면 예를 들어 `{"run":"RUN_ID","seconds":30}`을 넘기세요. 저장된 요청의 결과는 `request_show`, runtime 출력은 `request_logs`로 확인합니다. Run을 취소하려면 `run_cancel`을 호출하세요.
+프로젝트를 검증하려면 `verify`에 `{"scope":{"kind":"all"}}`을 넘기세요. 호출 결과로 받은 `run` ID는 따로 보관하세요. 제출이 곧 검증 판정은 아니며, 호스트 연결을 끊어도 Run은 계속 실행됩니다. 같은 프로젝트에서 `request_key`와 나머지 인자를 그대로 넘겨 다시 호출하면 같은 Run을 돌려줍니다. 같은 키에 다른 인자를 넘기면 호출이 거부됩니다. 저장된 요청의 결과는 `request_show`, runtime 출력은 `request_logs`로 확인합니다. Run을 취소하려면 `run_cancel`을 호출하세요.
+
+이번 Run에서만 다른 profile 분기를 선택하려면 `profile_variables`를 지정하세요. 예를 들어 `{"scope":{"kind":"all"},"profile_variables":{"REVIEW_TIER":"cheap"}}`으로 호출합니다. profile에서 `match`로 읽는 변수만 지정할 수 있습니다. 선언한 분기 이름을 쓰거나, 기본 분기를 선택하려면 `null`을 넘기세요. 생략한 변수는 서버 환경에서 읽습니다. 서버 환경이나 eval 도구의 환경은 바뀌지 않습니다. Run에 적용한 값은 전체 JSON의 `definitions.environment`와 요약의 `profile_variables`에 표시합니다. 같은 `request_key`에 다른 값을 지정하면 호출을 거부합니다.
+
+`{"run":"RUN_ID","summary":true}`로 Run 상태(`state`), 상태별 요청 수(`counts`), 조치가 필요한 요청(`requests_needing_action`), 승인할 요청(`waiting_signoffs`), Run 종료 시 충족하지 못한 의무(`unmet_obligations`)를 확인하세요. 조치 목록에는 요청 ID, eval ID, 요청 상태가 나옵니다. `BLOCKED`에는 진행을 막는 이유나 선행 조건도 표시합니다. `ERROR/SUPERSEDED`는 `ERROR` 건수에 포함하되 조치 목록에는 넣지 않습니다. 승인 목록에는 요청 ID, eval ID, 상태가 나옵니다. `DEFERRED` 승인은 사람에게 넘기고 에이전트는 승인 결과를 기다리지 않습니다. 자세한 내용은 Run 전체 기록 대신 `request_show`나 `request_logs`에서 해당 요청을 열어 보세요.
+
+실패한 요청이 생기거나 실행할 자동 평가가 없어지거나 Run이 끝날 때만 결과를 받으려면 `{"run":"RUN_ID","wait_for_action":true}`를 호출하세요. 요약의 `action`에 반환 이유를 표시합니다. `request_failed`는 요청 실패, `no_machine_work`는 자동 평가가 끝나고 승인만 남은 경우, `settled`는 Run 종료입니다. Task를 지원하지 않는 호스트에서는 최대 40초까지 기다립니다. `action`이 `null`이면 아직 조치할 일이 없습니다. Task를 지원하는 호스트는 Run에 연결된 Task를 먼저 받고, 완료 시 `notifications/tasks` 또는 `tasks/get`으로 요약을 받습니다. 대기를 취소하거나 연결을 끊어도 Run은 계속 실행됩니다.
 
 호스트가 MCP Tasks 확장(2026-07-28)을 지원한다고 알리면 `verify`는 Task를 반환합니다. Run ID는 `_meta["dev.artifactize/run"]`에 들어 있습니다. Run이 끝나면 결과가 `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, `ERROR` 중 무엇이든 Task 상태는 `completed`가 됩니다. 완료 결과에는 `run`과 `outcome`이 담깁니다. Run을 직접 취소한 경우 `outcome`은 `CANCELLED`입니다. `failed`는 JSON-RPC 오류, `cancelled`는 Task 자체를 취소했다는 뜻입니다. Task를 취소해도 Run은 취소되지 않습니다.
 
-MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 Task의 `waiting_signoffs`에서는 대기 중인 승인 요청 일부를 확인할 수 있습니다. 전체 요청을 확인하거나 Task 없이 조회하려면 `run_show`나 `request_list`에서 `DEFERRED` 또는 `WAITING_HUMAN` 요청을 찾으세요.
+MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 `verify` Task의 `waiting_signoffs`에는 승인 요청 일부가 나옵니다. 아직 답하지 않은 승인 요청 전체는 `run_show`에 `summary: true`를 넘겨 확인하세요.
 
-`verify` 결과에는 Run이 `artifactize:run/RUN_ID` 링크로 담깁니다. 같은 프로젝트의 어떤 호스트든 이 링크를 `resources/read`로 읽을 수 있으며, 기다리지 않고 바로 `run_show`와 같은 JSON을 돌려받습니다. 한 번의 응답에 담기지 않을 만큼 큰 Run은 `run_show`로 페이지를 나눠 읽으세요. 없는 Run이나 다른 URI는 invalid-params 오류가 됩니다.
+`verify` 결과에는 Run이 `artifactize:run/RUN_ID` 링크로 담깁니다. 같은 프로젝트의 어떤 호스트든 이 링크를 `resources/read`로 읽을 수 있으며, 기다리지 않고 바로 `run_show`의 전체 JSON을 돌려받습니다. 한 번의 응답에 담기지 않을 만큼 큰 Run은 `run_show`로 페이지를 나눠 읽으세요. 없는 Run이나 다른 URI는 invalid-params 오류가 됩니다.
 
-모든 도구는 `title`과 구조화된 결과의 `outputSchema`를 선언합니다. `isError`인 결과에는 그 대신 `{"code":...,"message":...}`가 담깁니다. 서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 CLI의 JSON 출력을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
+모든 도구는 `title`과 구조화된 결과의 `outputSchema`를 선언합니다. `isError`인 결과에는 그 대신 `{"code":...,"message":...}`가 담깁니다. 서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 JSON을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `wait_for_action`의 요약이 여러 페이지라면 `run_show`에 `summary: true`와 `cursor`를 넘겨 이어서 읽으세요. 그 사이 요약이 바뀌었다면 처음부터 다시 조회하세요. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
 로그인과 로그아웃, 키 저장, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
 

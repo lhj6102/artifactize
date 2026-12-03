@@ -6,10 +6,9 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{num::NonZeroU32, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
-/// Leave room under the host's 45-second deadline for transport serialization.
-pub(crate) const MAX_WAIT_SECONDS: u64 = 40;
+pub(crate) use crate::runs::INLINE_WAIT_SECONDS as MAX_WAIT_SECONDS;
 
 pub(crate) enum Verify {
     Start(Start),
@@ -37,17 +36,25 @@ pub(crate) struct Start {
     pub jobs: Option<NonZeroU32>,
     #[serde(default)]
     pub speculate: bool,
+    #[serde(default)]
+    pub profile_variables: BTreeMap<String, Option<String>>,
 }
 
 impl Start {
     pub(crate) fn fingerprint(&self) -> String {
         // Hash effective arguments: field order and redundant defaults do not change a retry.
-        let bytes = serde_json::to_vec(&(
+        let args = (
             self.scope.selection(),
             self.comment.as_ref(),
             self.jobs,
             self.speculate,
-        ))
+        );
+        // An omitted/empty override preserves the fingerprint of pre-override calls.
+        let bytes = if self.profile_variables.is_empty() {
+            serde_json::to_vec(&args)
+        } else {
+            serde_json::to_vec(&(args, &self.profile_variables))
+        }
         .expect("typed Verify arguments serialize");
         Sha256Digest::of(&bytes).to_string()
     }
@@ -58,9 +65,24 @@ impl Start {
 pub(crate) struct Show {
     pub run: RunId,
     seconds: Option<WaitBound>,
+    #[serde(default)]
+    pub summary: bool,
+    #[serde(default)]
+    pub wait_for_action: bool,
 }
 
 impl Show {
+    pub(crate) fn validate(&self) -> Result<(), ArgumentsError> {
+        if self.wait_for_action && self.seconds.is_some() {
+            return Err(ArgumentsError::ConflictingWait);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_summary(&self) -> bool {
+        self.summary || self.wait_for_action
+    }
+
     pub(crate) fn duration(&self) -> Duration {
         self.seconds
             .as_ref()

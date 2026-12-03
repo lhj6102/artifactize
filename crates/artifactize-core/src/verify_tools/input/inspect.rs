@@ -59,6 +59,11 @@ impl Inspection {
         let mut query_arguments = arguments.clone();
         if matches!(tool, ReadTool::Run) {
             query_arguments.remove("seconds");
+            if query_arguments.remove("wait_for_action") == Some(Value::Bool(true)) {
+                query_arguments.insert("summary".into(), Value::Bool(true));
+            } else if query_arguments.get("summary") == Some(&Value::Bool(false)) {
+                query_arguments.remove("summary");
+            }
         }
         let key = page::QueryKey::new(
             &serde_json::to_vec(&(tool.name(), &query_arguments))
@@ -76,7 +81,11 @@ impl Inspection {
             ReadTool::Expand => Read::Expand(decode(arguments)?),
             ReadTool::Symbols => empty(arguments, Read::Symbols)?,
             ReadTool::Runs => Read::Runs(decode(arguments)?),
-            ReadTool::Run => Read::Run(decode(arguments)?),
+            ReadTool::Run => {
+                let show: Show = decode(arguments)?;
+                show.validate()?;
+                Read::Run(show)
+            }
             ReadTool::Requests => Read::Requests(decode(arguments)?),
             ReadTool::Request => Read::Request(decode::<Request>(arguments)?.id),
             ReadTool::Session => Read::Session(decode(arguments)?),

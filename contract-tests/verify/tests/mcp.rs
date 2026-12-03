@@ -418,6 +418,18 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
             audit["status"], status,
             "MCP-TASK-OUTCOME: independent Run inspection agrees with fixture"
         );
+        if status == "ERROR" {
+            let summary = ordinary
+                .read(
+                    "LIB-RUN-SUMMARY",
+                    "run_show",
+                    json!({"run":run,"summary":true}),
+                )
+                .await;
+            assert_eq!(summary["counts"]["ERROR"], 1);
+            assert_eq!(summary["requests_needing_action"][0]["eval"], "error/check");
+            assert_eq!(summary["requests_needing_action"][0]["status"], "ERROR");
+        }
         let cli = project.json("CLI-JSON", &["run", "show", &run, "--json"]);
         assert_eq!(
             cli, audit,
@@ -1354,6 +1366,240 @@ async fn a_live_human_review_never_becomes_mcp_input_required() {
         );
         host.close().await;
     }
+}
+
+#[tokio::test]
+async fn an_inline_action_wait_returns_a_failure_before_other_machine_work_finishes() {
+    let project = Project::new();
+    let failing = artifact("bad", &runtime("check", "gate-first-red"));
+    let running = artifact("slow", &runtime("check", "gate"));
+    let downstream = artifact(
+        "downstream",
+        &runtime("check", "pass").replace("title = \"check\"", "title = \"check\"\n deps = [bad]"),
+    );
+    project.declare(&format!("{failing}{running}{downstream}"));
+    let host = Host::start(project.command(), false, None).await;
+    let submitted = host.tool("MCP-VERIFY-TOOLS", "verify", verify_args()).await;
+    let run = submitted["run"].as_str().unwrap();
+    project.ready().await;
+    until(|| async { project.repo.join("ready-first").is_file().then_some(()) }).await;
+    let before = host
+        .read(
+            "LIB-RUN-SUMMARY",
+            "run_show",
+            json!({"run":run,"summary":true}),
+        )
+        .await;
+    assert_eq!(before["counts"]["RUNNING"], 2);
+    assert!(before["action"].is_null());
+    assert!(before.get("requests").is_none());
+    let conflict = host
+        .result(
+            "run_show",
+            json!({"run":run,"wait_for_action":true,"seconds":0}),
+        )
+        .await;
+    assert_eq!(
+        conflict.is_error,
+        Some(true),
+        "MCP-WAIT-FOR-ACTION: two wait modes are refused"
+    );
+    let release_failure =
+        async { fs::write(project.repo.join("release-first"), "release").unwrap() };
+    let (action, ()) = tokio::join!(
+        host.read(
+            "MCP-WAIT-FOR-ACTION",
+            "run_show",
+            json!({"run":run,"wait_for_action":true})
+        ),
+        release_failure,
+    );
+    assert_eq!(action["action"], "request_failed");
+    assert_eq!(action["state"], "running");
+    assert_eq!(action["counts"]["RUNNING"], 1);
+    let failed = &action["requests_needing_action"][0];
+    assert_eq!(failed["status"], "RED");
+    let detail = host
+        .read(
+            "LIB-RUN-SUMMARY",
+            "request_show",
+            json!({"id":failed["request"]}),
+        )
+        .await;
+    assert_eq!(detail["evalId"], "bad/check");
+    project.release();
+    settled(&host, run).await;
+    let final_summary = host
+        .read(
+            "LIB-RUN-SUMMARY",
+            "run_show",
+            json!({"run":run,"summary":true}),
+        )
+        .await;
+    assert_eq!(final_summary["state"], "red");
+    assert_eq!(final_summary["action"], "settled");
+    assert_eq!(final_summary["counts"]["BLOCKED"], 1);
+    let blocked = final_summary["requests_needing_action"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["status"] == "BLOCKED")
+        .unwrap();
+    assert_eq!(blocked["eval"], "downstream/check");
+    assert_eq!(blocked["blocked_by"], json!(["bad/check"]));
+    assert!(
+        final_summary["unmet_obligations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("downstream"))
+    );
+    let direct = artifactize_core::runs::summary(&project.context(), &run.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(direct).unwrap(),
+        final_summary,
+        "LIB-ONE-RESULT: both surfaces use the same summary"
+    );
+    host.close().await;
+}
+
+#[tokio::test]
+async fn action_tasks_notify_when_only_signoffs_remain_and_cancel_only_observation() {
+    let project = Project::new();
+    let running = artifact("slow", &runtime("check", "gate"));
+    let human = artifact(
+        "review",
+        r#"eval sign : human = { title = "Sign off"
+ instruction = "Inspect the fixture." }"#,
+    );
+    project.declare(&format!("{running}{human}"));
+    project.json(
+        "MCP-SIGNOFFS",
+        &["limits", "--signoff-idle-grace", "600", "--json"],
+    );
+    let mut host = Host::start(project.command(), true, None).await;
+    let (verify, run) = task(&host, verify_args()).await;
+    project.ready().await;
+
+    let start_observer = async |host: &Host| {
+        let CallToolResponse::Task(wait) = host
+            .call("run_show", json!({"run":run,"wait_for_action":true}))
+            .await
+        else {
+            panic!("MCP-WAIT-FOR-ACTION: a Tasks host receives an observation handle");
+        };
+        assert_eq!(wait.meta.unwrap().0["dev.artifactize/run"], run);
+        wait.task.task_id
+    };
+    let cancelled = start_observer(&host).await;
+    assert_eq!(
+        task_details(&host, &cancelled).await.status(),
+        TaskStatus::Working
+    );
+    host.peer
+        .cancel_task(CancelTaskParams::new(&cancelled))
+        .await
+        .unwrap();
+    assert_eq!(
+        task_details(&host, &cancelled).await.status(),
+        TaskStatus::Cancelled
+    );
+    let wait = start_observer(&host).await;
+    assert_eq!(
+        task_details(&host, &wait).await.status(),
+        TaskStatus::Working
+    );
+    project.release();
+    let update = host.task_update(&wait).await;
+    let TaskPayload::Completed { result } = update.payload else {
+        panic!("MCP-WAIT-FOR-ACTION: an action summary is a successful Task result");
+    };
+    let page = &result["structuredContent"];
+    host.conforms("run_show", page);
+    assert!(page["next_cursor"].is_null());
+    let summary: Value =
+        serde_json::from_str(page["entries"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["state"], "waiting_human");
+    assert_eq!(summary["action"], "no_machine_work");
+    assert_eq!(summary["counts"], json!({"GREEN":1,"DEFERRED":1}));
+    assert_eq!(summary["waiting_signoffs"][0]["eval"], "review/sign");
+    assert_eq!(summary["waiting_signoffs"][0]["status"], "DEFERRED");
+    assert_eq!(
+        task_details(&host, &wait).await.status(),
+        TaskStatus::Completed
+    );
+    assert_eq!(
+        task_details(&host, &verify.task.task_id).await.status(),
+        TaskStatus::Working,
+        "MCP-TASK-OUTCOME: the action observer completed, not the Run"
+    );
+    host.tool("MCP-RUN-OWNED", "run_cancel", json!({"run":run}))
+        .await;
+    settled(&host, &run).await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn a_superseded_signoff_is_counted_but_does_not_trigger_an_action() {
+    let project = Project::new();
+    let running = artifact("slow", &runtime("check", "gate")).replace("content.txt", "slow.txt");
+    fs::write(project.repo.join("slow.txt"), "Unchanged runtime input").unwrap();
+    let human = artifact(
+        "review",
+        r#"eval sign : human = { title = "Sign off"
+ instruction = "Inspect the fixture." }"#,
+    );
+    project.declare(&format!("{running}{human}"));
+    let host = Host::start(project.command(), false, None).await;
+    let original = host.tool("MCP-VERIFY-TOOLS", "verify", verify_args()).await;
+    let run = &original["run"];
+    project.ready().await;
+    until(|| async {
+        let summary = host
+            .read(
+                "LIB-RUN-SUMMARY",
+                "run_show",
+                json!({"run":run,"summary":true}),
+            )
+            .await;
+        (summary["waiting_signoffs"][0]["status"] == "DEFERRED").then_some(())
+    })
+    .await;
+    fs::write(
+        project.repo.join("content.txt"),
+        "A new revision for Review",
+    )
+    .unwrap();
+    let replaced = host
+        .tool(
+            "MCP-VERIFY-TOOLS",
+            "verify",
+            json!({"scope":{"kind":"artifact","artifactId":"review"}}),
+        )
+        .await;
+    let replacement = &replaced["run"];
+    let summary = until(|| async {
+        let summary = host
+            .read(
+                "LIB-RUN-SUMMARY",
+                "run_show",
+                json!({"run":run,"summary":true}),
+            )
+            .await;
+        (summary["counts"]["ERROR"] == 1).then_some(summary)
+    })
+    .await;
+    assert_eq!(summary["counts"]["RUNNING"], 1);
+    assert_eq!(summary["requests_needing_action"], json!([]));
+    assert_eq!(summary["waiting_signoffs"], json!([]));
+    assert!(summary["action"].is_null());
+    project.release();
+    host.tool("MCP-RUN-OWNED", "run_cancel", json!({"run":replacement}))
+        .await;
+    settled(&host, run.as_str().unwrap()).await;
+    settled(&host, replacement.as_str().unwrap()).await;
+    host.close().await;
 }
 
 /// One `resources/read` round-trip: the single contents entry, or the JSON-RPC error.
