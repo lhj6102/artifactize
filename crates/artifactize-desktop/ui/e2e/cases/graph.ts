@@ -66,6 +66,36 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
+    id: "detail-reference",
+    title: "the Artifacts a Human eval's instruction names are links in its review on the Detail, titled with their paths; a click on one opens that Artifact's Detail and brings it to the middle of the graph left of the Detail",
+    journeys: ["J-DETAIL-REF"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own, { instruction: "Read the notes of @{artf self} before @{artf docs} ships them." });
+      return { fixture, args: ["--repo", fixture.repo], data: null };
+    },
+    run: async (app) => {
+      await app.graph.node("a:docs");
+      await app.graph.open("a:release", "Artifact release");
+      await app.detail.openEval("release/signoff");
+      const references = await app.detail.referencesUntil((shown) => shown.length === 2, "the instruction's two Artifacts");
+      assert.deepEqual(references.map(({ name, link }) => [name, link]), [["release", true], ["docs", true]], "each Artifact it names, in order, a link");
+      assert.match(references[1].path, /^docs\/?$/, `docs' path as its title: ${references[1].path}`);
+      // release, the Artifact of the open eval, lies partly under the Detail at first.
+      const before = await app.graph.offCentre("a:release");
+      assert.ok(!before || Math.hypot(before.x, before.y) > 24, `release starts away from the middle: ${JSON.stringify(before)}`);
+      await app.detail.openReference("release", "Artifact release");
+      assert.deepEqual((await app.detail.read())?.tabs, [], "on release's own tab");
+      await app.graph.until(async () => {
+        const offCentre = await app.graph.offCentre("a:release");
+        return !!offCentre && Math.abs(offCentre.x) <= 24 && Math.abs(offCentre.y) <= 24;
+      }, "release in the middle of the graph left of the Detail");
+      // Another Artifact it names opens that Artifact's Detail.
+      await app.detail.openEval("release/signoff");
+      await app.detail.openReference("docs", "Artifact docs");
+    },
+  }),
+
+  scenario({
     id: "graph-detail",
     title: "a click on an Artifact docks its Detail at the graph's right edge without moving the camera; its tab lists its evals and folded Neighbours, an eval's tab shows its Summary, and the background closes it",
     journeys: ["J-DETAIL", "J-DETAIL-NEIGHBOURS", "J-DETAIL-SECTIONS", "J-GRAPH-CAMERA"],

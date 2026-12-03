@@ -36,7 +36,7 @@
 {#snippet named(name: string)}<span class="lead"><Icon name="artifact" />{name.slice(0, 1)}</span>{name.slice(1)}{/snippet}
 
 <!-- Inline, with no whitespace of its own between the parts: the text keeps its own. -->
-{#each parts as part, at (at)}{#if part.kind === "text"}{part.text}{:else}{@const open = opener(part.name)}{#if open}<span class="ref link" role="link" tabindex="0" title={part.path ?? part.name} onclick={(event) => click(event, open)} onkeydown={(event) => keydown(event, open)}>{@render named(part.name)}</span>{:else}<span class="ref" title={part.path ?? part.name}>{@render named(part.name)}</span>{/if}{/if}{/each}
+{#each parts as part, at (at)}{#if part.kind === "text"}{part.text}{:else}{@const open = opener(part.name)}{#if open}<span class="ref link" role="link" tabindex="0" title={part.path ?? part.name} data-reference={part.name} onclick={(event) => click(event, open)} onkeydown={(event) => keydown(event, open)}>{@render named(part.name)}</span>{:else}<span class="ref" title={part.path ?? part.name} data-reference={part.name}>{@render named(part.name)}</span>{/if}{/if}{/each}
 
 <style>
   /* The mark keeps the name's first letter, so it never ends a line alone. */

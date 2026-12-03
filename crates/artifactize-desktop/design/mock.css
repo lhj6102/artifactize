@@ -1103,6 +1103,42 @@
   font-size: var(--text-lead);
   line-height: 1.5;
 }
+/* An Artifact reference in an instruction (D-INS-13): the Artifact mark in --ink-2 kept with
+   the name's first letter, the name in --accent, one 1px --ink-3 line under both, drawn again on
+   every line the name wraps onto. Hovered (.hover), the square --accent-soft face alone; focused
+   (.focus), the --focus ring; one that cannot open where it stands (.still) is the mark and the
+   name in the text's ink, with neither. */
+.m-artref {
+  padding-bottom: 1px;
+  color: var(--accent);
+  background-image: linear-gradient(var(--ink-3), var(--ink-3));
+  background-position: 0 100%;
+  background-size: 100% 1px;
+  background-repeat: no-repeat;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  cursor: pointer;
+}
+.m-artref .m-artref-lead {
+  white-space: nowrap;
+}
+.m-artref .m-icon {
+  margin-right: 3px;
+  color: var(--ink-2);
+}
+.m-artref.hover {
+  background-color: var(--accent-soft);
+  background-image: none;
+}
+.m-artref.focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.m-artref.still {
+  color: inherit;
+  background-image: none;
+  cursor: default;
+}
 .m-summary .m-status {
   font-weight: 400;
   margin-right: 10px;

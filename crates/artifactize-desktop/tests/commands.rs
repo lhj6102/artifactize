@@ -2597,7 +2597,15 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     )
     .unwrap();
     assert_eq!(detail["plan"]["text"], "would run");
-    assert_eq!(detail["card"]["instruction"], "Review app.");
+    assert_eq!(
+        detail["card"]["instruction"],
+        json!([
+            {"kind": "text", "text": "Review "},
+            {"kind": "artifact", "name": "app", "path": "./"},
+            {"kind": "text", "text": "."},
+        ]),
+        "the instruction names app, with its path"
+    );
     assert_eq!(detail["card"]["result"], Value::Null, "nothing to reuse");
     assert_eq!(detail["profile"], "human");
     // Nothing was verified or recorded.
