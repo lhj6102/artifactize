@@ -7,6 +7,9 @@ import { shortcutLabel } from "../platform.ts";
 import { nativePath, readText, writeText, serveLoopbackHttp } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
+/** An issue drafted on a claim before Release and quit. */
+const QUIT_DRAFT = "Recheck the notes after quitting";
+
 export const scenarios: Scenario[] = [
   scenario({
     id: "launch-monitor",
@@ -159,7 +162,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "quit-with-claims",
-    title: "Quit and the window's close request both ask while a claim is held; Stay keeps it, Release and quit releases it and exits",
+    title: "Quit and the window's close request both ask while a claim is held; Stay keeps it, Release and quit releases it and exits, and its draft stays for the next launch",
     journeys: ["J-QUIT"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -168,6 +171,9 @@ export const scenarios: Scenario[] = [
     run: async (app, { fixture, data: { id } }) => {
       await app.review.titleContains("release/signoff");
       await app.review.claim();
+      // A draft on the claim: it stays whatever the answer (J-HUMAN-DRAFT).
+      await app.review.choose("RED");
+      await app.review.addIssue(QUIT_DRAFT);
       await app.command("Quit");
       const asked = await app.dialogTitled("Leave the review?");
       assert.match(asked.text, new RegExp(`This window holds 1 review claim: .*${id}`));
@@ -179,6 +185,13 @@ export const scenarios: Scenario[] = [
       await app.dialogTitled("Leave the review?");
       await app.exitsBy(() => app.dialogButton("Release and quit"));
       assert.equal(request(fixture).claim, null, "Release and quit released the claim");
+    },
+    // The next launch finds the released review with its draft.
+    restarted: async (app) => {
+      await app.review.titleContains("release/signoff");
+      await app.review.claim();
+      await app.review.until((shown) => shown.verdict === "RED", "the draft's RED verdict kept across Release and quit");
+      assert.deepEqual((await app.review.read())!.issues, [QUIT_DRAFT], "the draft's issue kept across Release and quit");
     },
   }),
 

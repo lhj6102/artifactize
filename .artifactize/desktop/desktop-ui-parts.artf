@@ -68,7 +68,8 @@ artf desktop-ui-chat = desktop-ui-part!(
 artf desktop-ui-verify = desktop-ui-part!(
   paths = [
     "src/monitor/ArtifactStar.svelte", "src/monitor/ArtifactTools.svelte", "src/monitor/ArtifactTools.test.ts",
-    "src/monitor/Definition.svelte", "src/monitor/DetailPane.svelte", "src/monitor/DetailPane.test.ts",
+    "src/monitor/CodeView.svelte", "src/monitor/CodeView.test.ts", "src/monitor/code-view-state.svelte.ts",
+    "src/monitor/code.ts", "src/monitor/Definition.svelte", "src/monitor/DetailPane.svelte", "src/monitor/DetailPane.test.ts",
     "src/monitor/EvalReview.svelte", "src/monitor/Monitor.svelte", "src/monitor/Monitor.test.ts",
     "src/monitor/Pane.svelte", "src/monitor/RecordDetail.svelte", "src/monitor/RecordDetail.test.ts",
     "src/monitor/ResultEntries.svelte", "src/monitor/RunView.svelte", "src/monitor/Timeline.svelte",

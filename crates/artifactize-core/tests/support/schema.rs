@@ -64,6 +64,15 @@ pub fn fourteen(db: &rusqlite::Connection) {
                         })
                         .collect(),
                 ),
+                // The definition files the Run read, one record each.
+                "sources" => Value::Array(
+                    value
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|hash| record(hash.as_str().unwrap()))
+                        .collect(),
+                ),
                 "whole" => {
                     whole.extend(value.as_object().unwrap().clone());
                     continue;
