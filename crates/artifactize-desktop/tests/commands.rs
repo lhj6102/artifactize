@@ -2527,6 +2527,7 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
         "{scanned}"
     );
     assert_eq!(scanned["checking"], Value::Null);
+    assert!(scanned["scannedAt"].is_number(), "{scanned}");
     // Never verified: the Human eval would run; the Artifacts without evals are reused, app
     // since its part lib is. lib is drawn inside app, by no edge.
     let lights = invoke(

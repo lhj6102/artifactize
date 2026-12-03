@@ -598,6 +598,36 @@ it("opens a review by reference without changing the filter or adding a banner, 
   await waitFor(() => expect(shownRun()).toBe("run-a"));
 });
 
+it("opens a referenced Run when a newer snapshot overtakes the reference reply", async () => {
+  const prior = branch("main", [runChip("run-before", "YELLOW")]);
+  const newest = branch("main", [runChip("run-a", "GREEN"), ...prior.chips]);
+  const referenced: BrowseView = browseView(2, { branches: [newest], run: {
+    kind: "read", id: "run-a", origin: null, headline: null, node: "r:run-a", mark: { status: "GREEN", glyph: "✓" }, needs: [],
+    branch: newest.key, chatBranch: newest.key,
+  } });
+  let latest = browseView(1, { branches: [prior] });
+  let reply!: (view: BrowseView) => void;
+  const held = new Promise<BrowseView>((resolve) => { reply = resolve; });
+  const { navigations } = backend({ ...monitor("run-a-2"), mode: "review" }, () => latest, { view: current }, null, saved,
+    (id) => id === "run-a" ? held : undefined);
+  render(App);
+  const review = await screen.findByLabelText("Review's main area");
+  await within(review).findByLabelText("Human review");
+  await fireEvent.keyDown(window, { key: "2", code: "Digit2", ctrlKey: true });
+  await fireEvent.click(await screen.findByRole("button", { name: /^app \/ main/ }));
+  await waitFor(() => expect(shownRun()).toBe("run-before"));
+  await fireEvent.keyDown(window, { key: "3", code: "Digit3", ctrlKey: true });
+  await fireEvent.click(within(review).getByRole("button", { name: "Open in Verify" }));
+  await waitFor(() => expect(navigations().some(({ run }) => run.kind === "reference" && run.id === "run-a")).toBe(true));
+  // The live refresh has already read the newly opened Run and reaches the window first.
+  latest = { ...referenced, revision: 3 };
+  await emit("state-changed", { resync: false });
+  await within(screen.getByRole("group", { name: "Runs of app main" })).findByText("run-a");
+  reply(referenced);
+  await waitFor(() => expect(shownRun()).toBe("run-a"));
+  expect(await within(screen.getByLabelText("Main area")).findByLabelText("app: reused")).toBeTruthy();
+});
+
 it("holds Find and Open in Verify in a review's stage header; Esc leaves the issues field, then returns to the Pane", async () => {
   backend({ ...monitor(), mode: "review" }, () => browseView(1, { waiting: [waitingRow("run-9-1")] }));
   render(App);

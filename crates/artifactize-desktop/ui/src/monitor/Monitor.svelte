@@ -73,9 +73,9 @@
     m.shown = chip ? { kind: "run", branch: item.key, run: chip.id } : { kind: "branch", branch: item.key };
     closeDetailOf(chip ? keyOf({ kind: "run", run: chip.id }) : null);
     m.selected = selected;
-    const accepted = await (chip ? browse.open(chip.id) : browse.close());
+    await (chip ? browse.open(chip.id) : browse.close());
     if (!chip || choice !== choosing || m.shown.kind !== "run" || m.shown.run !== chip.id) return;
-    m.runRead = accepted && browse.view?.run.kind === "read" && browse.view.run.id === chip.id
+    m.runRead = browse.view?.run.kind === "read" && browse.view.run.id === chip.id
       ? null : { id: chip.id, phase: "unreadable" };
   }
 

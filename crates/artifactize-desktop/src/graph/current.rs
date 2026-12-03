@@ -86,27 +86,39 @@ pub struct CurrentChanged {
 
 /// The last scan step of each branch, the scans running, and why the last ones failed.
 pub struct Currents {
-    shown: Mutex<BTreeMap<Place, Shown>>,
-    running: Mutex<BTreeMap<Place, Running>>,
-    failed: Mutex<BTreeMap<Place, String>>,
+    state: Mutex<Scans>,
     /// Numbers scans and their steps alike: a later one has a higher number.
     scans: std::sync::atomic::AtomicU32,
-    /// The last graph shape handed out.
-    shapes: Mutex<crate::ids::ShapeKey>,
     changed: mpsc::UnboundedSender<BranchKey>,
     /// The receiving end of `changed`, until the app starts forwarding it.
     changes: Mutex<Option<mpsc::UnboundedReceiver<BranchKey>>>,
+}
+
+/// One snapshot for the graph and its scan status: a view cannot take the outline before a
+/// scan publishes and then read the status after that same scan has ended.
+#[derive(Default)]
+struct Scans {
+    shown: BTreeMap<Place, Shown>,
+    running: BTreeMap<Place, Running>,
+    failed: BTreeMap<Place, String>,
+    /// The last graph shape handed out.
+    shapes: crate::ids::ShapeKey,
+}
+
+impl Scans {
+    fn shown(&self, place: &Place) -> Result<&Shown, Failure> {
+        self.shown.get(place).ok_or_else(|| {
+            Failure::Missing("This Current is not scanned yet; choose it again.".into())
+        })
+    }
 }
 
 impl Default for Currents {
     fn default() -> Self {
         let (changed, changes) = mpsc::unbounded_channel();
         Self {
-            shown: Mutex::default(),
-            running: Mutex::default(),
-            failed: Mutex::default(),
+            state: Mutex::default(),
             scans: Default::default(),
-            shapes: Mutex::default(),
             changed,
             changes: Mutex::new(Some(changes)),
         }
@@ -115,14 +127,11 @@ impl Default for Currents {
 
 impl Currents {
     pub fn shown(&self, place: &Place) -> Result<Shown, Failure> {
-        self.shown
+        self.state
             .lock()
             .expect("currents lock")
-            .get(place)
+            .shown(place)
             .cloned()
-            .ok_or_else(|| {
-                Failure::Missing("This Current is not scanned yet; choose it again.".into())
-            })
     }
 
     /// The changed branches, for the one forwarder of this app.
@@ -137,17 +146,17 @@ impl Currents {
         read: Read,
         opening: Option<crate::ids::ScanId>,
     ) -> Result<Request, Failure> {
-        let mut running = self.running.lock().expect("scans lock");
-        let mut shown = self.shown.lock().expect("currents lock");
-        // Close takes these same locks; reject a stale status before joining or replacing work.
+        let mut scans = self.state.lock().expect("currents lock");
+        // Close takes the same lock; reject a stale status before joining or replacing work.
         if matches!(read, Read::Status(_))
-            && shown
+            && scans
+                .shown
                 .get(place)
                 .is_none_or(|current| Some(current.opening) != opening)
         {
             return Err(Failure::Missing("This Current is no longer open.".into()));
         }
-        if let Some(active) = running.get(place)
+        if let Some(active) = scans.running.get(place)
             && active.stage.has_changed().is_ok()
             && !active.token.is_cancelled()
             && (active.read == read
@@ -156,16 +165,16 @@ impl Currents {
         {
             return Ok(Request::Join(active.stage.clone()));
         }
-        for stale in std::mem::take(&mut *running).into_values() {
+        for stale in std::mem::take(&mut scans.running).into_values() {
             stale.token.cancel();
         }
         // One visible checkout: do not keep every graph the user has visited.
-        shown.retain(|key, _| key == place);
-        self.failed.lock().expect("failures lock").clear();
+        scans.shown.retain(|key, _| key == place);
+        scans.failed.clear();
         let scan = crate::ids::ScanId::allocate(&self.scans);
         let token = CancellationToken::new();
         let (stage, receiver) = watch::channel(Stage::Started);
-        running.insert(
+        scans.running.insert(
             place.clone(),
             Running {
                 scan,
@@ -185,8 +194,12 @@ impl Currents {
     }
 
     fn progress(&self, place: &Place, scan: crate::ids::ScanId, left: usize) {
-        let mut running = self.running.lock().expect("scans lock");
-        let Some(active) = running.get_mut(place).filter(|active| active.scan == scan) else {
+        let mut scans = self.state.lock().expect("currents lock");
+        let Some(active) = scans
+            .running
+            .get_mut(place)
+            .filter(|active| active.scan == scan)
+        else {
             return;
         };
         // Publish individual final fingerprints, grouping large bursts into a progress count.
@@ -202,24 +215,29 @@ impl Currents {
     }
 
     fn cancel(&self, place: &Place) {
-        if let Some(active) = self.running.lock().expect("scans lock").get(place) {
+        if let Some(active) = self.state.lock().expect("currents lock").running.get(place) {
             active.token.cancel();
         }
     }
 
     fn close(&self, place: &Place) {
-        let mut running = self.running.lock().expect("scans lock");
-        if let Some(active) = running.remove(place) {
+        let mut scans = self.state.lock().expect("currents lock");
+        if let Some(active) = scans.running.remove(place) {
             active.token.cancel();
         }
-        let shown = self.shown.lock().expect("currents lock").remove(place);
-        self.failed.lock().expect("failures lock").remove(place);
-        drop(running);
+        let shown = scans.shown.remove(place);
+        scans.failed.remove(place);
+        drop(scans);
         drop(shown);
     }
 
     fn apply_run(&self, place: &Place, run: live::CurrentRun) {
-        if let Some(shown) = self.shown.lock().expect("currents lock").get_mut(place)
+        if let Some(shown) = self
+            .state
+            .lock()
+            .expect("currents lock")
+            .shown
+            .get_mut(place)
             && Arc::make_mut(&mut shown.current).apply_run(run)
         {
             shown.revision = crate::ids::ScanId::allocate(&self.scans);
@@ -228,28 +246,28 @@ impl Currents {
 
     /// Keep a step of scan `scan` of `place`, unless the state was replaced since.
     fn publish(&self, place: &Place, scan: crate::ids::ScanId, current: Current) -> bool {
-        let running = self.running.lock().expect("scans lock");
-        let Some(active) = running
+        let mut scans = self.state.lock().expect("currents lock");
+        let Some(active) = scans
+            .running
             .get(place)
             .filter(|active| active.scan == scan && !active.token.is_cancelled())
         else {
             return false;
         };
-        let mut shown = self.shown.lock().expect("currents lock");
         if matches!(active.read, Read::Status(Selection::Artifact { .. })) {
-            let Some(before) = shown.get_mut(place) else {
+            let Some(before) = scans.shown.get_mut(place) else {
                 return false;
             };
             Arc::make_mut(&mut before.current).merge_scope(current);
             before.revision = crate::ids::ScanId::allocate(&self.scans);
             return true;
         }
-        let shape = match shown.get(place) {
+        let shape = match scans.shown.get(place) {
             Some(before) if before.current.same_shape(&current) => before.shape,
-            _ => self.shapes.lock().expect("shapes lock").next(),
+            _ => scans.shapes.next(),
         };
-        let opening = shown.get(place).map_or(scan, |before| before.opening);
-        shown.insert(
+        let opening = scans.shown.get(place).map_or(scan, |before| before.opening);
+        scans.shown.insert(
             place.clone(),
             Shown {
                 current: Arc::new(current),
@@ -264,20 +282,21 @@ impl Currents {
     }
 
     fn end(&self, place: &Place, scan: crate::ids::ScanId, failure: Option<String>) -> bool {
-        let mut running = self.running.lock().expect("scans lock");
-        let Some(active) = running.get(place).filter(|active| active.scan == scan) else {
+        let mut scans = self.state.lock().expect("currents lock");
+        let Some(active) = scans
+            .running
+            .get(place)
+            .filter(|active| active.scan == scan)
+        else {
             return false;
         };
         if !active.token.is_cancelled()
             && let Some(failure) = failure
         {
-            self.failed
-                .lock()
-                .expect("failures lock")
-                .insert(place.clone(), failure);
+            scans.failed.insert(place.clone(), failure);
         }
-        running.remove(place);
-        drop(running);
+        scans.running.remove(place);
+        drop(scans);
         self.announce(&BranchKey::new(place));
         true
     }
@@ -288,16 +307,21 @@ impl Currents {
         let _ = self.changed.send(branch.clone());
     }
 
-    /// Cancel every running scan at once; the returned future ends when each has stopped,
-    /// that is when its task let go of its stage.
+    /// Forget the old graphs and cancel every running scan at once. The returned future
+    /// ends when their tasks let go of their stages.
     pub(crate) fn stop(&self) -> impl std::future::Future<Output = ()> + use<> {
-        let stopping: Vec<_> = std::mem::take(&mut *self.running.lock().expect("scans lock"))
+        let mut scans = self.state.lock().expect("currents lock");
+        let shown = std::mem::take(&mut scans.shown);
+        scans.failed.clear();
+        let stopping: Vec<_> = std::mem::take(&mut scans.running)
             .into_values()
             .map(|running| {
                 running.token.cancel();
                 running.stage
             })
             .collect();
+        drop(scans);
+        drop(shown);
         async move {
             for mut stage in stopping {
                 while stage.changed().await.is_ok() {}
@@ -308,8 +332,6 @@ impl Currents {
     /// Forget every scan of a replaced state and cancel those running.
     pub fn reset(&self) {
         drop(self.stop());
-        self.shown.lock().expect("currents lock").clear();
-        self.failed.lock().expect("failures lock").clear();
     }
 }
 
@@ -427,26 +449,19 @@ pub(crate) fn row(current: &Current, node: &NodeId) -> Option<TreeNode> {
 /// The newest step of `branch`'s Current, and how its scan is doing.
 fn view(currents: &Currents, branch: BranchKey) -> Result<CurrentView, Failure> {
     let place = branch.to_place();
-    let shown = currents.shown(&place)?;
+    let scans = currents.state.lock().expect("currents lock");
+    let shown = scans.shown(&place)?;
     let current = &shown.current;
     let count = |artifacts: usize| u32::try_from(artifacts).unwrap_or(u32::MAX);
-    let scanning = currents
+    let scanning = scans
         .running
-        .lock()
-        .expect("scans lock")
         .get(&place)
         .filter(|active| matches!(active.read, Read::Status(_)))
         .map(|active| active.left.map(count));
     let scan = if scanning.is_some() {
         ScanStatus::Scanning
     } else {
-        match currents
-            .failed
-            .lock()
-            .expect("failures lock")
-            .get(&place)
-            .cloned()
-        {
+        match scans.failed.get(&place).cloned() {
             Some(reason) => ScanStatus::Failed { reason },
             None => ScanStatus::Scanned,
         }
