@@ -230,11 +230,7 @@ async fn mcp_completion_carries_resource_links_beside_text_on_the_acp_stream() {
             json!([{"type":"content", "content":fallback_link}])
         );
     };
-    let (outcome, (), ()) = tokio::join!(
-        run(&mut rpc, "thread", json!({}), &turn),
-        app_server,
-        acp_client
-    );
+    let (outcome, (), ()) = tokio::join!(ordinary(&mut rpc, &turn), app_server, acp_client);
     assert_eq!(outcome.unwrap(), "end_turn");
     assert!(updates.try_recv().is_err());
 }
