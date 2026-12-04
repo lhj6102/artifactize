@@ -3,7 +3,10 @@ use std::sync::{Arc, atomic::AtomicU64};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, duplex, split},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadHalf,
+        WriteHalf, duplex, split,
+    },
     sync::{Semaphore, mpsc},
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
@@ -59,6 +62,21 @@ fn event(method: &str, turn_id: &str, fields: Value) -> Value {
 fn turn_start(read: &Value) -> Value {
     assert_eq!(read["method"], "turn/start");
     json!({"id": read["id"], "result": {"turn": {"id": "live"}}})
+}
+
+async fn ordinary<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rpc: &mut Rpc<R, W>,
+    turn: &Turn,
+) -> Result<&'static str> {
+    run(
+        rpc,
+        "thread",
+        &mut State::default(),
+        Start::Prompt(json!({})),
+        turn,
+    )
+    .await?
+    .stop_reason()
 }
 
 fn request(id: &str, turn: &str, decisions: Value) -> Value {
@@ -131,11 +149,7 @@ async fn translates_ordered_updates_and_grants_only_the_selected_live_request() 
             " and after"
         );
     };
-    let (outcome, (), ()) = tokio::join!(
-        run(&mut rpc, "thread", json!({}), &turn),
-        app_server,
-        acp_client
-    );
+    let (outcome, (), ()) = tokio::join!(ordinary(&mut rpc, &turn), app_server, acp_client);
     assert_eq!(outcome.unwrap(), "end_turn");
     assert!(updates.try_recv().is_err());
 }
@@ -184,11 +198,7 @@ async fn stop_interrupts_the_native_turn_instead_of_granting_an_open_request() {
             json!({"outcome":{"outcome":"selected", "optionId":"allow_once"}}),
         );
     };
-    let (outcome, (), ()) = tokio::join!(
-        run(&mut rpc, "thread", json!({}), &turn),
-        app_server,
-        acp_client
-    );
+    let (outcome, (), ()) = tokio::join!(ordinary(&mut rpc, &turn), app_server, acp_client);
     assert_eq!(outcome.unwrap(), "cancelled");
 }
 
@@ -204,7 +214,7 @@ async fn app_server_loss_is_not_reported_as_an_end_turn() {
         let start = turn_start(&read(&mut server).await);
         write(&mut write_end, start).await;
     };
-    let (outcome, ()) = tokio::join!(run(&mut rpc, "thread", json!({}), &turn), app_server);
+    let (outcome, ()) = tokio::join!(ordinary(&mut rpc, &turn), app_server);
     assert!(outcome.unwrap_err().contains("closed its output"));
 }
 
@@ -518,11 +528,12 @@ async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
         };
         let adapter = async {
             let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
-            let (session, history) = Session::open(&mut rpc, &context, Some("thread"))
+            let (mut session, history) = Session::open(&mut rpc, &context, Some("thread"))
                 .await
                 .unwrap();
+            let (turn, _updates) = turn();
             assert_eq!(
-                session.ensure_idle(&mut rpc).await.unwrap_err(),
+                session.ensure_idle(&mut rpc, &turn).await.unwrap_err(),
                 "Codex is already running a turn in this session.",
             );
             (session, history)
@@ -542,4 +553,504 @@ async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
             }
         );
     }
+}
+
+// Exercise the same driver prompt/opened path as the dispatcher without starting Codex.
+type TestRpc = Rpc<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+type TestBridge = Codex<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+struct FakeServer {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+}
+
+fn fake_server() -> (TestRpc, FakeServer, Context) {
+    let (client, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(client);
+    let (reader, writer) = split(server);
+    (
+        Rpc::new(incoming, outgoing),
+        FakeServer {
+            reader: BufReader::new(reader),
+            writer,
+        },
+        Context {
+            cwd: std::env::current_dir().unwrap(),
+            options: Default::default(),
+            io: Default::default(),
+            session_id: None,
+            replay: false,
+            codex: Default::default(),
+        },
+    )
+}
+
+impl FakeServer {
+    async fn request(&mut self, method: &str) -> Value {
+        let request = read(&mut self.reader).await;
+        assert_eq!(request["method"], method);
+        request
+    }
+
+    async fn respond(&mut self, request: &Value, result: Value) {
+        write(
+            &mut self.writer,
+            json!({"id": request["id"], "result": result}),
+        )
+        .await;
+    }
+
+    async fn notify(&mut self, notice: Value) {
+        write(&mut self.writer, notice).await;
+    }
+
+    async fn open(&mut self, cwd: &Path, saved_name: Option<&str>) {
+        let method = if let Some(name) = saved_name {
+            let read = self.request("thread/read").await;
+            self.respond(
+                &read,
+                json!({"thread": {"id": "thread", "cwd": cwd, "name": name}}),
+            )
+            .await;
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let profiles = self.request("permissionProfile/list").await;
+        self.respond(&profiles, json!({"data": []})).await;
+        let open = self.request(method).await;
+        self.respond(
+            &open,
+            json!({"thread": {"id": "thread"}, "model": "fixture-model"}),
+        )
+        .await;
+        let catalog = self.request("model/list").await;
+        self.respond(&catalog, json!({"data": []})).await;
+    }
+
+    async fn finish(&mut self, id: &str) {
+        self.notify(event(
+            "turn/completed",
+            id,
+            json!({"turn": {"id": id, "status": "completed", "items": []}}),
+        ))
+        .await;
+    }
+}
+
+async fn bridge(mut rpc: TestRpc, context: &Context, resume: Option<&str>) -> TestBridge {
+    let (session, _) = Session::open(&mut rpc, context, resume).await.unwrap();
+    Codex {
+        rpc: Some(rpc),
+        session,
+    }
+}
+
+fn text_blocks(text: &str) -> Vec<Value> {
+    vec![json!({"type": "text", "text": text})]
+}
+
+async fn update(frames: &mut Frames) -> Value {
+    let reply = acp(frames).await;
+    assert_eq!(reply["method"], "session/update");
+    assert_eq!(reply["params"]["sessionId"], "thread");
+    reply["params"]["update"].clone()
+}
+
+async fn answer(frames: &mut Frames) -> String {
+    let reply = update(frames).await;
+    assert_eq!(reply["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(reply["content"]["type"], "text");
+    reply["content"]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn advertises_commands_and_first_skill_after_open_with_saved_title() {
+    for skills_available in [true, false] {
+        let (rpc, mut server, context) = fake_server();
+        let (turn, mut frames) = turn();
+        let notifier = Notifier {
+            session_id: "thread".into(),
+            output: turn.output.clone(),
+        };
+        let app = async {
+            server.open(context.cwd(), Some("Saved\n  title")).await;
+            let skills = server.request("skills/list").await;
+            assert_eq!(skills["params"], json!({"cwds": [context.cwd()]}));
+            if skills_available {
+                server.respond(&skills, json!({"data": [
+                    {"skills": [
+                        {"name": "build", "description": "Full", "shortDescription": "Short"},
+                        {"name": "plain"},
+                    ]},
+                    {"skills": [{"name": "build", "description": "Ignored duplicate"}]},
+                ]})).await;
+            } else {
+                server.notify(json!({"id": skills["id"], "error": {"code": -32601, "message": "not found"}})).await;
+            }
+        };
+        let adapter = async {
+            let mut driver = bridge(rpc, &context, Some("thread")).await;
+            driver.notify_opened(&notifier).await.unwrap();
+        };
+        tokio::join!(app, adapter);
+        let advertised = update(&mut frames).await;
+        assert_eq!(advertised["sessionUpdate"], "available_commands_update");
+        let commands = advertised["availableCommands"].as_array().unwrap();
+        let names: Vec<_> = commands
+            .iter()
+            .map(|cmd| cmd["name"].as_str().unwrap())
+            .collect();
+        let mut expected = vec![
+            "mcp",
+            "skills",
+            "status",
+            "review",
+            "review-branch",
+            "review-commit",
+            "compact",
+            "rename",
+        ];
+        if skills_available {
+            expected.extend(["$build", "$plain"]);
+            assert_eq!(
+                commands[8],
+                json!({"name": "$build", "description": "Short", "input": null})
+            );
+            assert_eq!(
+                commands[9],
+                json!({"name": "$plain", "description": "plain", "input": null})
+            );
+        }
+        assert_eq!(names, expected);
+        assert_eq!(commands[4]["input"], json!({"hint": "branch name"}));
+        assert_eq!(commands[6]["input"], Value::Null);
+        assert_eq!(
+            update(&mut frames).await,
+            json!({"sessionUpdate": "session_info_update", "title": "Saved title"})
+        );
+    }
+}
+
+fn usage_notice(thread: &str, used: usize, total: usize, size: i64) -> Value {
+    json!({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": thread, "tokenUsage": {"last": {"totalTokens": used},
+            "total": {"totalTokens": total}, "modelContextWindow": size},
+    }})
+}
+
+fn name_notice(thread: &str, name: Option<&str>) -> Value {
+    json!({"method": "thread/name/updated", "params": {"threadId": thread, "threadName": name}})
+}
+
+#[tokio::test]
+async fn unknown_slashes_pass_through_and_status_reads_session_metadata() {
+    let (rpc, mut server, context) = fake_server();
+    let (turn, mut frames) = turn();
+    let long_title = format!("   A\n\t  Second {}   ", "界".repeat(300));
+    let app = async {
+        server.open(context.cwd(), None).await;
+        for text in ["  /foo leave  as is  ", "/", "/$build", "$build"] {
+            let start = server.request("turn/start").await;
+            assert_eq!(
+                start["params"]["input"],
+                json!([{"type": "text", "text": text, "text_elements": []}])
+            );
+            if text.contains("foo") {
+                server.notify(usage_notice("unrelated", 5, 12, 15)).await;
+                server.notify(usage_notice("thread", 5, 12, 0)).await;
+                server.notify(usage_notice("thread", 25, 52, 100)).await;
+                server.notify(name_notice("unrelated", Some("Wrong"))).await;
+                server.notify(name_notice("thread", None)).await;
+                server
+                    .notify(name_notice("thread", Some(&long_title)))
+                    .await;
+            }
+            server
+                .respond(&start, json!({"turn": {"id": "live"}}))
+                .await;
+            server.finish("live").await;
+        }
+        let account = server.request("account/read").await;
+        assert_eq!(account["params"], json!({"refreshToken": false}));
+        server
+            .respond(&account, json!({"account": {"type": "apiKey"}}))
+            .await;
+        let limits = server.request("account/rateLimits/read").await;
+        server
+            .respond(
+                &limits,
+                json!({"rateLimits": {"primary": {"usedPercent": 25, "windowDurationMins": 300}}}),
+            )
+            .await;
+    };
+    let adapter = async {
+        let mut driver = bridge(rpc, &context, None).await;
+        for text in ["  /foo leave  as is  ", "/", "/$build", "$build"] {
+            assert_eq!(
+                driver.dispatch(text_blocks(text), &turn).await.unwrap(),
+                "end_turn"
+            );
+        }
+        assert_eq!(
+            driver
+                .dispatch(text_blocks(" \t/StAtUs\n"), &turn)
+                .await
+                .unwrap(),
+            "end_turn"
+        );
+    };
+    tokio::join!(app, adapter);
+    assert_eq!(
+        update(&mut frames).await,
+        json!({"sessionUpdate": "usage_update", "used": 25, "size": 100})
+    );
+    let name = update(&mut frames).await;
+    assert_eq!(name["sessionUpdate"], "session_info_update");
+    assert_eq!(name["title"], format!("A Second {}…", "界".repeat(246)));
+    let text = answer(&mut frames).await;
+    for line in [
+        "**Model:** fixture-model",
+        "**Approval:** on-request",
+        "**Sandbox:** workspace-write",
+        "**Account:** API key configured",
+        "**Session:** `thread`",
+        "**Token usage:** 52 total",
+        "**Context window:** 25% used (25 used / 100)",
+        "**codex 5h limit:** 75% left",
+    ] {
+        assert!(text.contains(line), "{line} missing from {text}");
+    }
+    assert!(text.contains(&format!(
+        "**Directory:** {}",
+        crate::platform::path_text(context.cwd())
+    )));
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn renames_the_thread_and_confirms_with_or_without_a_name_echo() {
+    let (rpc, mut server, context) = fake_server();
+    let (turn, mut frames) = turn();
+    let app = async {
+        server.open(context.cwd(), None).await;
+        for (name, echo) in [("New   name", false), ("Another name", true)] {
+            let rename = server.request("thread/name/set").await;
+            assert_eq!(
+                rename["params"],
+                json!({"threadId": "thread", "name": name})
+            );
+            if echo {
+                server.notify(name_notice("thread", Some(name))).await;
+                // Non-turn RPC waits must route usage and title notifications too.
+                server.notify(usage_notice("thread", 18, 100, 500)).await;
+            }
+            server.respond(&rename, json!({})).await;
+        }
+    };
+    let adapter = async {
+        let mut driver = bridge(rpc, &context, None).await;
+        for text in [
+            "/ReNaMe New   name ",
+            "/rename Another name",
+            "/review-branch  ",
+        ] {
+            assert_eq!(
+                driver.dispatch(text_blocks(text), &turn).await.unwrap(),
+                "end_turn"
+            );
+        }
+    };
+    tokio::join!(app, adapter);
+    assert_eq!(
+        update(&mut frames).await,
+        json!({"sessionUpdate": "session_info_update", "title": "New name"})
+    );
+    assert_eq!(answer(&mut frames).await, "Session renamed to New name.");
+    assert_eq!(
+        update(&mut frames).await,
+        json!({"sessionUpdate": "session_info_update", "title": "Another name"})
+    );
+    assert_eq!(
+        update(&mut frames).await,
+        json!({"sessionUpdate": "usage_update", "used": 18, "size": 500})
+    );
+    assert_eq!(
+        answer(&mut frames).await,
+        "Session renamed to Another name."
+    );
+    assert_eq!(
+        answer(&mut frames).await,
+        r#"Command "/review-branch" requires branch name."#
+    );
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn compact_streams_progress_and_waits_for_its_own_completed_turn() {
+    let (rpc, mut server, context) = fake_server();
+    let (turn, mut frames) = turn();
+    let (verified, wait_for_progress) = tokio::sync::oneshot::channel();
+    let app = async {
+        server.open(context.cwd(), None).await;
+        let compact = server.request("thread/compact/start").await;
+        assert_eq!(compact["params"], json!({"threadId": "thread"}));
+        server.finish("stale").await;
+        server
+            .notify(event(
+                "turn/started",
+                "compact",
+                json!({"turn": {"id": "compact"}}),
+            ))
+            .await;
+        let item = json!({"item": {"id": "compact-item", "type": "contextCompaction"}});
+        server
+            .notify(event("item/started", "compact", item.clone()))
+            .await;
+        server.respond(&compact, json!({})).await;
+        server
+            .notify(event("item/completed", "compact", item))
+            .await;
+        server.finish("other").await;
+        server.notify(usage_notice("thread", 10, 350, 400)).await;
+        wait_for_progress.await.unwrap();
+        server.finish("compact").await;
+    };
+    let adapter = async {
+        let mut driver = bridge(rpc, &context, None).await;
+        let mut prompt = std::pin::pin!(driver.dispatch(text_blocks("/compact"), &turn));
+        let progress = async {
+            let started = update(&mut frames).await;
+            assert_eq!(started["sessionUpdate"], "tool_call");
+            assert_eq!(started["status"], "in_progress");
+            let completed = update(&mut frames).await;
+            assert_eq!(completed["sessionUpdate"], "tool_call_update");
+            assert_eq!(completed["status"], "completed");
+            assert_eq!(update(&mut frames).await["sessionUpdate"], "usage_update");
+        };
+        tokio::select! {
+            result = &mut prompt => panic!("Compaction finished before its turn/completed: {result:?}"),
+            () = progress => {},
+        }
+        verified.send(()).unwrap();
+        assert_eq!(prompt.await.unwrap(), "end_turn");
+    };
+    tokio::join!(app, adapter);
+    assert_eq!(answer(&mut frames).await, "Context compacted.");
+}
+
+#[tokio::test]
+async fn review_targets_start_inline_and_publish_the_same_streamed_answer_as_a_turn() {
+    let (rpc, mut server, context) = fake_server();
+    let (turn, mut frames) = turn();
+    let app = async {
+        server.open(context.cwd(), None).await;
+        for (target, streaming) in [
+            (json!({"type": "uncommittedChanges"}), true),
+            (
+                json!({"type": "custom", "instructions": "Check line 2"}),
+                false,
+            ),
+            (json!({"type": "baseBranch", "branch": "main"}), false),
+            (
+                json!({"type": "commit", "sha": "abc123", "title": null}),
+                false,
+            ),
+        ] {
+            let review = server.request("review/start").await;
+            assert_eq!(
+                review["params"],
+                json!({"threadId": "thread", "delivery": "inline", "target": target})
+            );
+            if streaming {
+                server
+                    .notify(event(
+                        "item/agentMessage/delta",
+                        "review",
+                        json!({"itemId": "answer", "delta": "Review "}),
+                    ))
+                    .await;
+            }
+            server
+                .respond(
+                    &review,
+                    json!({"turn": {"id": "review"}, "reviewThreadId": "thread"}),
+                )
+                .await;
+            if streaming {
+                server
+                    .notify(event(
+                        "item/completed",
+                        "review",
+                        json!({"item": {
+                            "id": "answer", "type": "agentMessage", "text": "Review result",
+                        }}),
+                    ))
+                    .await;
+            }
+            server.finish("review").await;
+        }
+    };
+    let adapter = async {
+        let mut driver = bridge(rpc, &context, None).await;
+        for command in [
+            "/review",
+            "/review Check line 2",
+            "/review-branch main",
+            "/review-commit abc123",
+        ] {
+            assert_eq!(
+                driver.dispatch(text_blocks(command), &turn).await.unwrap(),
+                "end_turn"
+            );
+        }
+    };
+    tokio::join!(app, adapter);
+    assert_eq!(answer(&mut frames).await, "Review ");
+    assert_eq!(answer(&mut frames).await, "result");
+    for _ in 0..3 {
+        assert_eq!(answer(&mut frames).await, "Review completed.");
+    }
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn skills_and_mcp_are_local_read_only_commands_with_paged_status() {
+    let (rpc, mut server, context) = fake_server();
+    let (turn, mut frames) = turn();
+    let app = async {
+        server.open(context.cwd(), None).await;
+        let list = server.request("skills/list").await;
+        assert_eq!(list["params"], json!({"cwds": [context.cwd()]}));
+        server.respond(&list, json!({"data": [{"skills": [{"name": "build", "description": "Build the project"}]}]})).await;
+        let mcp = server.request("mcpServerStatus/list").await;
+        assert_eq!(mcp["params"]["threadId"], "thread");
+        assert_eq!(mcp["params"]["cursor"], Value::Null);
+        server.respond(&mcp, json!({"data": [{"name": "tools", "runtimeStatus": "connected", "tools": {"read": {}}}], "nextCursor": "next"})).await;
+        let mcp = server.request("mcpServerStatus/list").await;
+        assert_eq!(mcp["params"]["cursor"], "next");
+        server.respond(&mcp, json!({"data": [{"name": "other", "runtimeStatus": "authenticationRequired"}], "nextCursor": null})).await;
+    };
+    let adapter = async {
+        let mut driver = bridge(rpc, &context, None).await;
+        for command in ["/skills", "/mcp", "/mcp reconnect"] {
+            assert_eq!(
+                driver.dispatch(text_blocks(command), &turn).await.unwrap(),
+                "end_turn"
+            );
+        }
+    };
+    tokio::join!(app, adapter);
+    assert_eq!(
+        answer(&mut frames).await,
+        "Available skills:\n- build: Build the project"
+    );
+    let text = answer(&mut frames).await;
+    assert!(text.contains("**MCP servers:** 2"));
+    assert!(text.contains("- `tools`: 1 tool"));
+    assert!(text.contains("- `other`: not signed in"));
+    assert_eq!(
+        answer(&mut frames).await,
+        "Reconnecting MCP servers is not available here."
+    );
 }

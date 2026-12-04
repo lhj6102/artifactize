@@ -17,21 +17,25 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use super::{CliIo, Context, Driver, Result, SavedSession, SessionInfo, Turn};
+use super::{CliIo, Context, Driver, Notifier, Result, SavedSession, SessionInfo, Turn};
 use crate::wire::{
     CONFIG_TIMEOUT, LINE_BYTES, MAX_PENDING_PERMISSIONS, PROMPT_CANCEL_GRACE, TURN_DISPLAY_EVENTS,
 };
 
 mod approval;
+mod commands;
 mod events;
 pub(super) mod mode;
 mod rpc;
 mod session;
+mod state;
 
 use approval::Request;
+use commands::{Action, Command, Review};
 use events::{Completed, Events, NativeTurn, TurnStatus};
 use rpc::{Frame, Id, Rpc};
 use session::Session;
+use state::State;
 
 pub(super) type AppServer = Rpc<ChildStdout, ChildStdin>;
 
@@ -57,8 +61,8 @@ pub(super) async fn list(
     session::list(cwd, rpc, cursor).await
 }
 
-pub(super) struct Codex {
-    rpc: Option<AppServer>,
+pub(super) struct Codex<R = ChildStdout, W = ChildStdin> {
+    rpc: Option<Rpc<R, W>>,
     session: Session,
 }
 
@@ -87,23 +91,77 @@ impl Driver for Codex {
         self.session.set(id, value)
     }
 
+    async fn opened(&mut self, notifier: &Notifier) -> Result<()> {
+        self.notify_opened(notifier).await
+    }
+
     async fn prompt(&mut self, blocks: Vec<Value>, turn: &Turn) -> Result<&'static str> {
+        self.dispatch(blocks, turn).await
+    }
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Codex<R, W> {
+    async fn notify_opened(&mut self, notifier: &Notifier) -> Result<()> {
+        let rpc = self.rpc.as_mut().ok_or(DISCONNECTED)?;
+        notifier
+            .update(commands::available(rpc, &mut self.session).await)
+            .await?;
+        if let Some(update) = self.session.state.title_update() {
+            notifier.update(update).await?;
+        }
+        if let Some(update) = self.session.state.usage_update() {
+            notifier.update(update).await?;
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, blocks: Vec<Value>, turn: &Turn) -> Result<&'static str> {
         if turn.is_cancelled() {
             return Ok("cancelled");
         }
-        let params = self.session.turn_params(session::inputs(blocks)?)?;
-        let rpc = self
-            .rpc
-            .as_mut()
-            .ok_or("Codex app-server is no longer connected.")?;
-        if rpc.shared() {
-            self.session.ensure_idle(rpc).await?;
-            if turn.is_cancelled() {
-                return Ok("cancelled");
+        let action = Command::parse(&blocks);
+        let start = match action {
+            Some(Action::Answer(text)) => return commands::message(turn, &text),
+            Some(Action::Local(command)) => {
+                let Some(rpc) = &mut self.rpc else {
+                    return commands::message(turn, DISCONNECTED);
+                };
+                let text = command.answer(rpc, &mut self.session, turn).await?;
+                return commands::message(turn, &text);
+            }
+            Some(Action::Compact) => Start::Compact,
+            Some(Action::Review(target)) => Start::Review(target),
+            None => Start::Prompt(self.session.turn_params(session::inputs(blocks)?)?),
+        };
+        let kind = start.kind();
+        let result = self.start_turn(start, turn).await;
+        match (kind, result) {
+            (StartKind::Prompt, outcome) => outcome?.stop_reason(),
+            (StartKind::Compact, Ok(End::Completed { .. })) => {
+                commands::message(turn, "Context compacted.")
+            }
+            (StartKind::Review, Ok(End::Completed { answered: true })) => Ok("end_turn"),
+            (StartKind::Review, Ok(End::Completed { answered: false })) => {
+                commands::message(turn, "Review completed.")
+            }
+            (_, Ok(End::Cancelled)) => commands::message(turn, "Codex command cancelled."),
+            (_, Ok(End::Failed(error)) | Err(error)) => {
+                commands::message(turn, &format!("Codex command failed: {error}"))
             }
         }
-        let result = run(rpc, &self.session.id, params, turn).await;
-        if result.is_err() {
+    }
+
+    async fn start_turn(&mut self, start: Start<'_>, turn: &Turn) -> Result<End> {
+        let rpc = self.rpc.as_mut().ok_or(DISCONNECTED)?;
+        if rpc.shared() {
+            self.session.ensure_idle(rpc, turn).await?;
+            if turn.is_cancelled() {
+                return Ok(End::Cancelled);
+            }
+        }
+        let ordinary = start.kind() == StartKind::Prompt;
+        let result = run(rpc, &self.session.id, &mut self.session.state, start, turn).await;
+        if result.is_err() || ordinary && matches!(result, Ok(End::Failed(_))) {
             // Never reuse a stream on which an interrupted or failed request may still be live.
             self.rpc = None;
         }
@@ -111,9 +169,63 @@ impl Driver for Codex {
     }
 }
 
+const DISCONNECTED: &str = "Codex app-server is no longer connected.";
+
+enum Start<'a> {
+    Prompt(Value),
+    Review(Review<'a>),
+    Compact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartKind {
+    Prompt,
+    Review,
+    Compact,
+}
+
+impl Start<'_> {
+    fn kind(&self) -> StartKind {
+        match self {
+            Self::Prompt(_) => StartKind::Prompt,
+            Self::Review(_) => StartKind::Review,
+            Self::Compact => StartKind::Compact,
+        }
+    }
+
+    fn request(self, thread: &str) -> (&'static str, Value) {
+        match self {
+            Self::Prompt(params) => ("turn/start", params),
+            Self::Review(target) => (
+                "review/start",
+                json!({"threadId": thread, "delivery": "inline", "target": target}),
+            ),
+            Self::Compact => ("thread/compact/start", json!({"threadId": thread})),
+        }
+    }
+}
+
+enum End {
+    Completed { answered: bool },
+    Cancelled,
+    Failed(String),
+}
+
+impl End {
+    fn stop_reason(self) -> Result<&'static str> {
+        match self {
+            Self::Completed { .. } => Ok("end_turn"),
+            Self::Cancelled => Ok("cancelled"),
+            Self::Failed(error) => Err(error),
+        }
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Started {
-    turn: TurnId,
+    turn: Option<TurnId>,
+    review_thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,18 +246,28 @@ struct Beginning {
     cancel_by: Option<Instant>,
 }
 
+enum Begin {
+    Active(Beginning),
+    Rejected(String),
+}
+
 async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rpc: &mut Rpc<R, W>,
-    params: Value,
+    thread: &str,
+    start: Start<'_>,
     turn: &Turn,
-) -> Result<Beginning> {
-    let id = timeout(CONFIG_TIMEOUT, rpc.send("turn/start", params))
+) -> Result<Begin> {
+    let kind = start.kind();
+    let (method, params) = start.request(thread);
+    let id = timeout(CONFIG_TIMEOUT, rpc.send(method, params))
         .await
         .map_err(|_| "Codex app-server did not accept the turn in time.")??;
     let start_by = Instant::now() + CONFIG_TIMEOUT;
     let mut cancel_by = None;
     let mut queued = VecDeque::new();
     let mut bytes = 0;
+    let mut turn_id = None;
+    let mut acknowledged = false;
     loop {
         let (frame, size) = tokio::select! {
             biased;
@@ -160,16 +282,34 @@ async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         match frame {
             Frame::Reply(reply, result) if reply == id => {
-                let started: Started = rpc::decode("turn/start", result)?;
-                return Ok(Beginning {
-                    id: started.turn.id,
-                    queued,
-                    cancel_by,
-                });
+                let started: Started = match rpc::decode(method, result) {
+                    Ok(started) => started,
+                    Err(error @ rpc::Error::Remote { .. }) => {
+                        return Ok(Begin::Rejected(error.into()));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if started.review_thread_id.is_some_and(|id| id != thread) {
+                    return Err("Codex app-server did not start the review inline.".into());
+                }
+                if let Some(id) = started.turn.map(|turn| turn.id).filter(|id| !id.is_empty()) {
+                    turn_id = Some(id);
+                } else if kind != StartKind::Compact {
+                    return Err("Codex app-server did not identify the started turn.".into());
+                }
+                acknowledged = true;
             }
             Frame::Request(..) | Frame::Event(..) => {
-                // Some server versions emit events before the turn/start response. Keep the
-                // order, but do not publish an event or grant permission until we have its turn ID.
+                // Compaction normally acknowledges with {}. Its started notification supplies
+                // the ID, and can arrive before or after the acknowledgement.
+                if kind == StartKind::Compact
+                    && turn_id.is_none()
+                    && let Frame::Event(method, params) = &frame
+                {
+                    turn_id = compact_id(method, params, thread).map(str::to_owned);
+                }
+                // Keep early events ordered, but don't publish or answer a permission until
+                // the app-server acknowledges the request and we have its turn ID.
                 bytes += size as u64;
                 if bytes > LINE_BYTES || queued.len() >= TURN_DISPLAY_EVENTS {
                     return Err(
@@ -180,7 +320,28 @@ async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             _ => {}
         }
+        if acknowledged && let Some(id) = turn_id {
+            return Ok(Begin::Active(Beginning {
+                id,
+                queued,
+                cancel_by,
+            }));
+        }
     }
+}
+
+fn compact_id<'a>(method: &str, params: &'a Value, thread: &str) -> Option<&'a str> {
+    if params["threadId"].as_str() != Some(thread) {
+        return None;
+    }
+    match method {
+        "turn/started" => params["turn"]["id"].as_str(),
+        "item/started" if params["item"]["type"] == "contextCompaction" => {
+            params["turnId"].as_str()
+        }
+        _ => None,
+    }
+    .filter(|id| !id.is_empty())
 }
 
 type Selection<'a> = Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>>;
@@ -197,6 +358,8 @@ struct Active<'a> {
     seen: HashSet<Id>,
     permissions: Vec<Pending<'a>>,
     error: Option<String>,
+    answered: bool,
+    review_entered: bool,
 }
 
 impl<'a> Active<'a> {
@@ -206,18 +369,33 @@ impl<'a> Active<'a> {
         let selection = self.permissions[0].selected.as_mut().await.ok().flatten();
         (self.permissions.remove(0), selection)
     }
+
+    fn update(&mut self, turn: &Turn, update: Value) -> Result<()> {
+        if update["sessionUpdate"] == "agent_message_chunk" {
+            self.answered |= update["content"]["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty());
+        }
+        turn.update(update)
+    }
 }
 
 async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rpc: &mut Rpc<R, W>,
     thread: &str,
-    params: Value,
+    state: &mut State,
+    start: Start<'_>,
     turn: &Turn,
-) -> Result<&'static str> {
-    let beginning = begin(rpc, params, turn).await?;
+) -> Result<End> {
+    let kind = start.kind();
+    let beginning = match begin(rpc, thread, start, turn).await? {
+        Begin::Active(beginning) => beginning,
+        Begin::Rejected(_) if turn.is_cancelled() => return Ok(End::Cancelled),
+        Begin::Rejected(error) => return Ok(End::Failed(error)),
+    };
     let mut active = Active::default();
-    let result = drive(rpc, thread, turn, beginning, &mut active).await;
-    if result.is_err() && !turn.is_cancelled() {
+    let result = drive(rpc, thread, state, turn, kind, beginning, &mut active).await;
+    if (result.is_err() || matches!(result, Ok(End::Failed(_)))) && !turn.is_cancelled() {
         for update in active.events.open_tools("failed") {
             turn.update(update)?;
         }
@@ -228,14 +406,16 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rpc: &mut Rpc<R, W>,
     thread: &str,
+    state: &mut State,
     turn: &'a Turn,
+    kind: StartKind,
     Beginning {
         id,
         mut queued,
         mut cancel_by,
     }: Beginning,
     active: &mut Active<'a>,
-) -> Result<&'static str> {
+) -> Result<End> {
     let mut interrupted = None;
     loop {
         if turn.is_cancelled() && interrupted.is_none() {
@@ -327,12 +507,35 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Frame::Event(method, params) if method == "error" => {
                 let error: TurnErrorNotice = rpc::payload(params)?;
                 if error.thread_id == thread && error.turn_id == id && !error.will_retry {
+                    // A review rejected during preparation never enters review mode and can
+                    // report a fatal error without subsequently sending turn/completed.
+                    if kind == StartKind::Review && !active.review_entered && !turn.is_cancelled() {
+                        break Ok(End::Failed(error.error.message));
+                    }
                     active.error = Some(error.error.message);
                 }
             }
-            Frame::Event(method, params) if !turn.is_cancelled() => {
-                if let Some(update) = active.events.notification(&method, params, thread, &id)? {
+            Frame::Event(method, params)
+                if matches!(
+                    method.as_str(),
+                    "thread/name/updated" | "thread/tokenUsage/updated"
+                ) =>
+            {
+                if let Some(update) = state.observe(thread, &method, params) {
                     turn.update(update)?;
+                }
+            }
+            Frame::Event(method, params) if !turn.is_cancelled() => {
+                if kind == StartKind::Review
+                    && matches!(method.as_str(), "item/started" | "item/completed")
+                    && params["threadId"].as_str() == Some(thread)
+                    && params["turnId"].as_str() == Some(&id)
+                    && params["item"]["type"] == "enteredReviewMode"
+                {
+                    active.review_entered = true;
+                }
+                if let Some(update) = active.events.notification(&method, params, thread, &id)? {
+                    active.update(turn, update)?;
                 }
             }
             Frame::Reply(reply, result) if Some(reply) == interrupted => {
@@ -352,26 +555,33 @@ struct TurnErrorNotice {
     error: events::TurnError,
 }
 
-fn finish(active: &mut Active<'_>, native: NativeTurn, turn: &Turn) -> Result<&'static str> {
+fn finish(active: &mut Active<'_>, native: NativeTurn, turn: &Turn) -> Result<End> {
     active.permissions.clear();
     if turn.is_cancelled() {
-        return Ok("cancelled");
+        return Ok(End::Cancelled);
     }
     for item in &native.items {
         if let Some(update) = active.events.completed(item) {
-            turn.update(update)?;
+            active.update(turn, update)?;
         }
     }
     let (status, result) = match native.status {
-        TurnStatus::Completed => ("failed", Ok("end_turn")),
-        TurnStatus::Interrupted => ("cancelled", Ok("cancelled")),
+        TurnStatus::Completed => (
+            "failed",
+            Ok(End::Completed {
+                answered: active.answered,
+            }),
+        ),
+        TurnStatus::Interrupted => ("cancelled", Ok(End::Cancelled)),
         TurnStatus::Failed => (
             "failed",
-            Err(native
-                .error
-                .map(|error| error.message)
-                .or_else(|| active.error.take())
-                .unwrap_or_else(|| "Codex reported a failed turn.".into())),
+            Ok(End::Failed(
+                native
+                    .error
+                    .map(|error| error.message)
+                    .or_else(|| active.error.take())
+                    .unwrap_or_else(|| "Codex reported a failed turn.".into()),
+            )),
         ),
         TurnStatus::InProgress => (
             "failed",

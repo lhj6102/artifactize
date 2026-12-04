@@ -30,6 +30,8 @@ pub(super) enum Id {
 pub(super) enum Error {
     #[error("{0}")]
     Protocol(&'static str),
+    #[error("{0}")]
+    Update(String),
     #[error("{method}: {message}")]
     Remote {
         method: &'static str,
@@ -259,6 +261,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         params: Value,
         deadline: Duration,
     ) -> Result<T> {
+        self.call_observing(method, params, deadline, |_, _| Ok(()))
+            .await
+    }
+
+    pub(super) async fn call_observing<T: DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        deadline: Duration,
+        mut observe: impl FnMut(&str, Value) -> super::Result<()>,
+    ) -> Result<T> {
         tokio::time::timeout(deadline, async {
             let expected = self.send(method, params).await?;
             loop {
@@ -268,6 +281,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     // requests. Opening/reading a thread must not answer any of them.
                     Frame::Request(id, method, _) if !self.shared() => {
                         self.decline(id, &method).await?;
+                    }
+                    Frame::Event(method, params) => {
+                        observe(&method, params).map_err(Error::Update)?;
                     }
                     _ => {}
                 }
