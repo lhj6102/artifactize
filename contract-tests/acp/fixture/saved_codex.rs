@@ -16,6 +16,9 @@ pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("CODEX_HOME").ok_or("missing fake Codex home")?);
     let terminal: Value =
         serde_json::from_slice(&std::fs::read(home.join("terminal-session.json"))?)?;
+    // Codex publishes the same AF_UNIX control endpoint on Windows (Winsock) and Unix.
+    // The Windows bridge authenticates this socket with SIO_AF_UNIX_GETPEERPID; a named
+    // pipe would test a different transport. socket2 binds the native endpoint on both.
     let address = SockAddr::unix(
         home.join("app-server-control")
             .join("app-server-control.sock"),
