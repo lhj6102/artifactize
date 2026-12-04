@@ -1440,12 +1440,11 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
 
         // The next request reads only its own frames: nothing reported while parked.
         let quiet = connection.start_prompt(&sid, "quiet").await.unwrap();
-        loop {
-            match connection.next_prompt_frame(quiet, &sid).await.unwrap() {
-                PromptFrame::Finished(StopReason::EndTurn) => break,
-                frame => panic!("ACP-SESSION-STATE: a parked report was read by the next turn: {frame:?}"),
-            }
-        }
+        let frame = connection.next_prompt_frame(quiet, &sid).await.unwrap();
+        assert!(
+            matches!(frame, PromptFrame::Finished(StopReason::EndTurn)),
+            "ACP-SESSION-STATE: a parked report was read by the next turn: {frame:?}"
+        );
         connection.clear_active_prompt();
         assert_eq!(follow.take(&sid), None, "ACP-SESSION-STATE: parked reports were taken once");
 
