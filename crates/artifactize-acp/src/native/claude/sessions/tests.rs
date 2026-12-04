@@ -96,7 +96,7 @@ fn replay_emits_the_user_assistant_and_tool_history_but_not_sidechains() {
     writeln!(file, "{{invalid").unwrap();
     drop(file);
 
-    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let updates = replay_in(&root, cwd, SESSION).unwrap().events;
     let kinds: Vec<_> = updates
         .iter()
         .map(|update| update["sessionUpdate"].as_str().unwrap())
@@ -150,7 +150,7 @@ fn replay_keeps_the_resource_links_the_transcript_saved_for_an_mcp_result() {
     );
     drop(file);
 
-    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let updates = replay_in(&root, cwd, SESSION).unwrap().events;
     let result = updates
         .iter()
         .find(|update| update["sessionUpdate"] == "tool_call_update")
@@ -159,6 +159,61 @@ fn replay_keeps_the_resource_links_the_transcript_saved_for_an_mcp_result() {
         result["content"][1],
         json!({"type":"content", "content":{"type":"resource_link", "uri":"artifactize:run/run-saved", "name":"run-saved"}})
     );
+}
+
+#[test]
+fn replay_preserves_parallel_tool_results_and_stops_at_a_pending_rewind() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("claude-config");
+    let cwd = fixture.path();
+    let dir = &project_directories(&root, cwd)[0];
+    let sidecar = dir.join(SESSION);
+    fs::create_dir_all(&sidecar).unwrap();
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    for record in [
+        json!({"type":"user", "uuid":"root", "cwd":platform::path_text(cwd), "sessionId":SESSION, "message":{"content":"Find both notes"}}),
+        json!({"type":"assistant", "uuid":"tool-a", "parentUuid":"root", "message":{"id":"parallel-reply", "content":[
+            {"type":"tool_use", "id":"toolu_a", "name":"Bash", "input":{"command":"first"}}
+        ]}}),
+        json!({"type":"assistant", "uuid":"tool-b", "parentUuid":"root", "message":{"id":"parallel-reply", "content":[
+            {"type":"tool_use", "id":"toolu_b", "name":"Bash", "input":{"command":"second"}}
+        ]}}),
+        json!({"type":"user", "uuid":"result-a", "parentUuid":"tool-a", "message":{"content":[
+            {"type":"tool_result", "tool_use_id":"toolu_a", "content":"First note"}
+        ]}}),
+        json!({"type":"user", "uuid":"result-b", "parentUuid":"tool-b", "message":{"content":[
+            {"type":"tool_result", "tool_use_id":"toolu_b", "content":"Second note"}
+        ]}}),
+        json!({"type":"assistant", "uuid":"answer", "parentUuid":"result-b", "message":{"id":"settled", "content":[
+            {"type":"text", "text":"Both notes found"}
+        ]}}),
+        json!({"type":"user", "uuid":"dropped", "parentUuid":"answer", "message":{"content":"Discard this question"}}),
+        json!({"type":"assistant", "uuid":"dropped-answer", "parentUuid":"dropped", "message":{"id":"abandoned", "content":[
+            {"type":"text", "text":"Discard this answer"}
+        ]}}),
+    ] {
+        write_line(&mut file, record);
+    }
+    fs::write(
+        sidecar.join("rewind.json"),
+        br#"{"resumeSessionAt":"answer","droppedPromptUuid":"dropped"}"#,
+    )
+    .unwrap();
+    let history = replay_in(&root, cwd, SESSION).unwrap();
+    assert!(!history.truncated);
+    let tools: Vec<_> = history
+        .events
+        .iter()
+        .filter(|event| event["status"] == "completed")
+        .filter_map(|event| event["toolCallId"].as_str())
+        .collect();
+    assert_eq!(tools, ["toolu_a", "toolu_b"]);
+    let text: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| event["content"]["text"].as_str())
+        .collect();
+    assert_eq!(text, ["Find both notes", "Both notes found"]);
 }
 
 #[test]
@@ -189,7 +244,7 @@ fn replay_shows_the_diff_an_edit_applied_as_the_transcript_saved_it() {
     );
     drop(file);
 
-    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let updates = replay_in(&root, cwd, SESSION).unwrap().events;
     let result = updates
         .iter()
         .find(|update| update["sessionUpdate"] == "tool_call_update")

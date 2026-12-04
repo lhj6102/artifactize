@@ -9,7 +9,7 @@ use tokio::{
 
 use super::{PermissionRequest, Result, conversation::Event};
 
-/// Share the ACP frame bound: a Pi line may carry a full message or replay, not just a delta.
+/// Share the ACP frame bound: a Pi line may carry a full message, not just a delta.
 const MAX_LINE: usize = crate::wire::LINE_BYTES as usize;
 
 pub(super) struct Rpc<W = ChildStdin, R = ChildStdout> {
@@ -25,7 +25,6 @@ pub(super) enum Command {
     Abort,
     GetAvailableModels,
     GetAvailableThinkingLevels,
-    GetMessages,
     GetState,
     Prompt,
     SetModel,

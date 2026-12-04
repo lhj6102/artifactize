@@ -1469,7 +1469,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         let cwd = &fixture.workspace;
         let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
         let ready = connection.initialize().await.unwrap().capabilities;
-        assert!(ready.list_sessions && ready.load_session && ready.resume_session);
+        assert!(ready.list_sessions && ready.load_session && ready.resume_session && ready.close_session);
         assert!(connection.session_list(&fixture.state, None).await.is_err(), "ACP-SAVED-SESSIONS: the client refuses a different directory");
         let first = connection.session_list(cwd, None).await.unwrap();
         assert!(!first.sessions.is_empty() && first.sessions.len() < 110, "ACP-SAVED-SESSIONS: page is bounded below the fixture's oversized reply");
@@ -1503,13 +1503,14 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
             _ => None,
         }).flatten().collect();
         assert_eq!(diffs, [Path::new("a.rs"), Path::new("b.rs")], "ACP-TOOL-CONTENT: every replayed diff, in order");
+        connection.session_close(&loaded.opened.session_id).await.unwrap();
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
         let events = observations(&fixture.observations);
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
-        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume")).collect();
-        assert_eq!(reopened, ["session/load", "session/resume"]);
+        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
+        assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
         drop(connection);
         child.terminate().await;
     }).await.unwrap();
@@ -1849,13 +1850,6 @@ fn registry_agents_install_pinned() {
 
 async fn pinned_installs(root: &Path, state: &State) {
     let runtimes = root.join("runtimes");
-    let pinned = |command: &str, id: &str, version: &str| {
-        let directory = std::fs::canonicalize(&runtimes)
-            .unwrap()
-            .join(id)
-            .join(version);
-        Path::new(command).starts_with(directory)
-    };
     let entries = catalog::discover_registry().await.unwrap();
     assert!(
         !entries
@@ -1886,11 +1880,22 @@ async fn pinned_installs(root: &Path, state: &State) {
     let agent = catalog::install_registry_agent(state, &runtimes, None, entry.spec.clone())
         .await
         .unwrap();
+    // The saved command has portable path text; canonicalize both paths before comparing.
+    let command = std::fs::canonicalize(&agent.command).unwrap();
+    let directory = runtimes
+        .join("contract-registry")
+        .join("1.2.3")
+        .canonicalize()
+        .unwrap();
     assert!(
-        pinned(&agent.command, "contract-registry", "1.2.3"),
-        "{}",
+        command.starts_with(&directory),
+        "ACP-OWNS: {} is not in the pinned runtime directory",
         agent.command
     );
+    verify_launch(state, &root.join("workspace"), &agent.id)
+        .expect("ACP-OWNS: the installed executable is usable by the adapter")
+        .err()
+        .expect("ACP-TRUST: a Registry install does not grant Workspace Trust");
     let listed = catalog::list_catalog(state, None).unwrap();
     let installed = listed.iter().find(|listed| listed.id == agent.id).unwrap();
     assert_eq!(
