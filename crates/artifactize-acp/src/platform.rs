@@ -143,7 +143,8 @@ pub fn install_executable(
     file.write_all(bytes)?;
     file.flush()?;
     file.as_file().sync_all()?;
-    let final_path = target_dir.join(name);
+    // Use the native executable suffix even when the Registry URL has none.
+    let final_path = target_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     paths::replace_open_file(file, &final_path)?;
     sync_dir(target_dir)?;
     Ok(final_path)
