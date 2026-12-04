@@ -486,7 +486,9 @@ fn append_config(
         .as_ref()
         .and_then(|existing| servers.keys().find(|name| existing.contains_key(*name)))
     {
-        return Err(format!("MCP server '{name}' is configured in both Codex and Chat. Rename or remove one of the servers.").into());
+        return Err(format!(
+            "MCP server '{name}' is configured in both Codex and Chat. Rename or remove one of the servers."
+        ));
     }
     if !servers.is_empty() {
         params["config"] = json!({"mcp_servers": servers});
