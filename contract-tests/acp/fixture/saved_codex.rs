@@ -7,23 +7,18 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use socket2::{Domain, SockAddr, Socket, Type};
+use socket2::Socket;
 use tungstenite::{Message, WebSocket, accept};
 
 use crate::observe::observe;
+
+mod platform;
 
 pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("CODEX_HOME").ok_or("missing fake Codex home")?);
     let terminal: Value =
         serde_json::from_slice(&std::fs::read(home.join("terminal-session.json"))?)?;
-    let address = SockAddr::unix(
-        home.join("app-server-control")
-            .join("app-server-control.sock"),
-    )?;
-    let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    listener.bind(&address)?;
-    // The scenario has one client and connects sequentially.
-    listener.listen(1)?;
+    let listener = platform::listen(&home)?;
     println!("ready");
     io::stdout().flush()?;
     loop {
