@@ -35,10 +35,16 @@ Choose a mode under Codex in the selector below the message box. The choice appl
 
 - **Read-only** asks before editing files or accessing the network.
 - **Workspace access** can edit workspace files, but asks before writing outside the workspace or accessing the network.
-- **Auto review** has the same sandbox as **Workspace access**, but Codex reviews approval requests automatically and asks you only about actions it flags as potentially unsafe.
+- **Auto review** has the same sandbox as **Workspace access**, but Codex reviews eligible approval requests automatically, including MCP tool approvals. Chat does not ask you to approve an MCP tool on the reviewer’s behalf: if Codex sends a user-only approval instead, Chat cancels that request.
 - **Full access** has unrestricted file and network access and does not ask for approval.
 
 [Codex permission profiles](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md) that Codex allows in the workspace appear by name once the session opens. By default, the session starts in Codex’s active custom profile if that profile is offered, or in **Auto review** otherwise. Workspace Trust is still required in every mode.
+
+If Codex asks you to approve an MCP tool in a mode with a user reviewer, use the **Permission** card in Chat to allow or deny it. If Codex and Chat both provide an MCP server with the same name, Chat reports the name; rename or remove one of the two servers before trying again.
+
+### Answer an agent’s question
+
+When Codex or Claude asks for input, choose options or type in the **Agent question** card, then select **Answer**. This is separate from a permission request and can happen in Auto review too. Use **Cancel question** to dismiss the question without stopping the turn, or **Stop** to cancel the question and stop the turn.
 
 ### Read definitions in Current {#read-definitions-in-current}
 

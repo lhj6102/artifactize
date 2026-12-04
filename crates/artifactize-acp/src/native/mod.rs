@@ -242,25 +242,15 @@ impl Turn {
     }
 
     async fn permission(&self, call: Value, options: Vec<Value>) -> Result<Option<String>> {
-        let (tx, rx) = oneshot::channel();
-        let id = {
-            let mut permission = self.permission.lock().expect("bundled permission lock");
-            let id = self.next_permission.fetch_add(1, Ordering::Relaxed);
-            permission.pending = Some((id, tx));
-            id
-        };
-        self.output
-            .send(
-                json!({"jsonrpc":"2.0", "id": id, "method":"session/request_permission", "params": {
+        let response = self
+            .interaction(
+                self.interaction_id(),
+                "session/request_permission",
+                json!({
                     "sessionId": self.session_id, "toolCall": call, "options": options,
-                }}),
+                }),
             )
             .await?;
-        let response = tokio::select! {
-            biased;
-            () = self.cancelled() => return Ok(None),
-            response = rx => response.map_err(|_| "The ACP permission request was closed.")?,
-        };
         let outcome = &response["outcome"];
         let selected = (outcome["outcome"] == "selected")
             .then(|| outcome["optionId"].as_str())
@@ -268,6 +258,56 @@ impl Turn {
         Ok(selected
             .filter(|id| options.iter().any(|option| option["optionId"] == *id))
             .map(str::to_owned))
+    }
+
+    fn interaction_id(&self) -> u64 {
+        self.next_permission.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn interaction(&self, id: u64, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.permission
+            .lock()
+            .expect("bundled interaction lock")
+            .pending = Some((id, tx));
+        self.output
+            .send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .await?;
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Ok(Value::Null),
+            response = rx => response.map_err(|_| "The ACP interaction was closed.".into()),
+        }
+    }
+
+    async fn question(
+        &self,
+        id: u64,
+        fields: &[crate::wire::QuestionField],
+        blocking: bool,
+    ) -> Result<Option<Vec<crate::wire::QuestionAnswer>>> {
+        use crate::wire::question::{ASK, valid_question_answers, valid_question_fields};
+        if !valid_question_fields(fields) || self.is_cancelled() {
+            return Ok(None);
+        }
+        let mut response = self
+            .interaction(
+                id,
+                ASK,
+                json!({
+                    "sessionId": self.session_id, "fields": fields, "blocking": blocking,
+                }),
+            )
+            .await?;
+        let answers = serde_json::from_value::<Vec<_>>(response["answers"].take()).ok();
+        Ok(answers.filter(|answers| valid_question_answers(fields, answers)))
+    }
+
+    fn withdraw_question(&self, id: u64) -> Result<()> {
+        self.output.try_send(
+            json!({"jsonrpc":"2.0", "method": crate::wire::question::WITHDRAW,
+            "params": {"sessionId": self.session_id, "requestId": id}}),
+        )
     }
 
     fn receive_permission(&self, id: &Value, result: Value) {

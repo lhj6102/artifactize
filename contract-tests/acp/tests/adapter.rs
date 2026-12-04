@@ -1887,6 +1887,43 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         "Bundled Claude answer",
         "ACP-BUILT-IN-CHAT: the native CLI's stream-json answer reaches Chat as ACP"
     );
+    for (message, answer) in [
+        (
+            "Ask about checkout",
+            Some(vec![artifactize_acp::transport::QuestionAnswer {
+                choices: vec![0],
+                text: String::new(),
+            }]),
+        ),
+        ("Ask about checkout then cancel", None),
+    ] {
+        let turn = connection.start_prompt(&session_id, message).await.unwrap();
+        let question = connection
+            .next_prompt_frame(turn, &session_id)
+            .await
+            .unwrap();
+        let PromptFrame::Question(question) = question else {
+            panic!(
+                "ACP-AGENT-QUESTIONS: expected Claude's typed question, not a permission card: {question:?}"
+            );
+        };
+        assert_eq!(question.fields[0].question, "Which checkout?");
+        connection
+            .send_question_response(question.id, answer.as_deref())
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer")
+        );
+        assert!(matches!(
+            connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap(),
+            PromptFrame::Finished(StopReason::EndTurn)
+        ));
+    }
     drop(connection);
     process.terminate().await;
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();

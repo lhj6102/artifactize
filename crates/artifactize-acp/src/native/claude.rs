@@ -9,6 +9,7 @@ mod config;
 mod live;
 mod mcp;
 mod prompt;
+mod question;
 mod sessions;
 mod updates;
 
@@ -374,6 +375,22 @@ impl Claude {
         else {
             return self.reply_to_control(request_id, request).await;
         };
+        if tool_name == "AskUserQuestion" {
+            let answered = if let Some(fields) = question::fields(&input) {
+                turn.question(turn.interaction_id(), &fields, true)
+                    .await?
+                    .filter(|_| !turn.is_cancelled())
+                    .map(|answers| question::answered(input, fields, answers))
+            } else {
+                None
+            };
+            let response = if let Some(updated_input) = answered {
+                json!({"behavior": "allow", "toolUseID": tool_use_id, "updatedInput": updated_input, "decisionClassification": "user_temporary"})
+            } else {
+                json!({"behavior": "deny", "toolUseID": tool_use_id, "message": "The question was cancelled.", "decisionClassification": "user_reject"})
+            };
+            return self.send(&wire::reply(&request_id, response)).await;
+        }
         let selection =
             if turn.is_cancelled() {
                 None

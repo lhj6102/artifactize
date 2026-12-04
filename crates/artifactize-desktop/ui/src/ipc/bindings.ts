@@ -80,6 +80,8 @@ branch: string } |
 	chatSend: (id: string, text: string, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, selection })),
 	/**  Submit a user choice for a pending ACP permission request (`PENDING -> SELECTED`). */
 	chatPermissionRespond: (id: string, permissionId: string, optionId: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_permission_respond", { id, permissionId, optionId })),
+	/**  Answer or dismiss an agent question in the active Chat turn. */
+	chatQuestionRespond: (id: string, questionId: string, answers: ChatQuestionAnswer[] | null) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_question_respond", { id, questionId, answers })),
 	/**
 	 *  Record explicit machine-local Workspace Trust for an ACP agent on the `scope` and launcher
 	 *  `fingerprint` the trust prompt showed.
@@ -584,7 +586,7 @@ export type ChatAgentSessions = {
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
 
-export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
+export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
 { kind: "run"; card: ChatRun };
 
@@ -661,6 +663,27 @@ export type ChatPlanStep = {
 };
 
 export type ChatPlanStepStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export type ChatQuestionAnswer = {
+	choices: number[],
+	text: string,
+};
+
+export type ChatQuestionField = {
+	header: string,
+	question: string,
+	options: ChatQuestionOption[],
+	multiple: boolean,
+	allowsText: boolean,
+	secret: boolean,
+};
+
+export type ChatQuestionOption = {
+	label: string,
+	description: string,
+};
+
+export type ChatQuestionStatus = "pending" | "answered" | "cancelled";
 
 export type ChatRegistryEntry = {
 	id: string,

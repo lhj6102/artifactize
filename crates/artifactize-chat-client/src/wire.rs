@@ -5,7 +5,7 @@ use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bump the supported range only for an incompatible client/daemon protocol change.
-pub const REVISION: u16 = 1;
+pub const REVISION: u16 = 2;
 /// Bound allocation on each frame. A full replay is sent in separately paged frames.
 const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
 
@@ -106,6 +106,12 @@ pub enum Request {
         id: SessionId,
         request: String,
         choice: String,
+    },
+    AnswerQuestion {
+        id: SessionId,
+        request: String,
+        /// None cancels the question without stopping the turn.
+        answers: Option<Vec<QuestionAnswer>>,
     },
     Catalog,
     Probe {

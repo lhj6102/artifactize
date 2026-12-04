@@ -132,6 +132,23 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
         Kind::AcpPlan(plan) => vec![block(Block::Plan {
             steps: cast(plan.steps)?,
         })],
+        Kind::AcpQuestion {
+            question_id,
+            fields,
+            blocking,
+        } => vec![block(Block::Question {
+            question_id,
+            fields,
+            blocking,
+            status: client::QuestionStatus::Pending,
+        })],
+        Kind::AcpQuestionSettled {
+            question_id,
+            status,
+        } => vec![Item::QuestionSettled {
+            question_id,
+            status,
+        }],
         Kind::AcpPermission(permission) => vec![block(Block::Permission {
             permission_id: permission.permission_id,
             title: permission.title,

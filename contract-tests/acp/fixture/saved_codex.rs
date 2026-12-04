@@ -119,6 +119,11 @@ fn respond(
                 } else {
                     json!({"approval_policy":null, "approvals_reviewer":null})
                 };
+                let config = if home.join("mcp-name-collision").is_file() {
+                    json!({"mcp_servers":{"chat_fixture":{"url":"https://example.test/mcp"}}})
+                } else {
+                    config
+                };
                 json!({"config":config})
             }
             "thread/start" => {
@@ -143,6 +148,35 @@ fn respond(
                         .to_string()
                         .into(),
                 ))?;
+                let label = params["input"][0]["text"].as_str().unwrap_or_default();
+                if matches!(label, "read-only" | "workspace-write" | "agent") {
+                    let approval = json!({"id":"chat-mcp", "method":"mcpServer/elicitation/request", "params":{
+                        "threadId":thread, "turnId":"live", "serverName":"chat_fixture",
+                        "mode":"form", "message":"Use the workspace MCP tool?",
+                        "requestedSchema":{"type":"object", "properties":{}},
+                        "_meta":{"codex_approval_kind":"mcp_tool_call", "tool_name":"inspect_workspace"}
+                    }});
+                    let reply = ask(&mut socket, approval)?;
+                    let expected = if label == "read-only" {
+                        "accept"
+                    } else {
+                        "cancel"
+                    };
+                    if reply["action"] != expected {
+                        return Err(format!("wrong {label} approval decision: {reply}").into());
+                    }
+                }
+                if label == "workspace-write" {
+                    let input = json!({"id":"native-input", "method":"item/tool/requestUserInput", "params":{
+                        "threadId":thread, "turnId":"live", "itemId":"question", "questions":[{
+                            "id":"choice", "header":"Scope", "question":"Which scope?", "options":null
+                        }]
+                    }});
+                    let reply = ask(&mut socket, input)?;
+                    if reply != json!({"answers":{"choice":{"answers":["This checkout"]}}}) {
+                        return Err(format!("wrong Codex question response: {reply}").into());
+                    }
+                }
                 socket.send(Message::Text(json!({"method":"item/agentMessage/delta", "params":{
                     "threadId":thread, "turnId":"live", "itemId":"continued", "delta":terminal["continuation"],
                 }}).to_string().into()))?;
@@ -164,6 +198,22 @@ fn respond(
         ))?;
     }
     Ok(())
+}
+
+fn ask(
+    socket: &mut WebSocket<Socket>,
+    request: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let id = request["id"].clone();
+    socket.send(Message::Text(request.to_string().into()))?;
+    let Message::Text(reply) = socket.read()? else {
+        return Err("expected reply to native request".into());
+    };
+    let reply: Value = serde_json::from_str(&reply)?;
+    if reply["id"] != id {
+        return Err("wrong reply to native request".into());
+    }
+    Ok(reply["result"].clone())
 }
 
 // The isolated catalog probe gets a different configuration from the workspace app server.

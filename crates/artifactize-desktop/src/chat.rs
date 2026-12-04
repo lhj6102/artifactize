@@ -564,6 +564,67 @@ impl From<client::PermissionStatus> for ChatPermissionStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatQuestionField {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<ChatQuestionOption>,
+    pub multiple: bool,
+    pub allows_text: bool,
+    pub secret: bool,
+}
+
+impl From<client::QuestionField> for ChatQuestionField {
+    fn from(field: client::QuestionField) -> Self {
+        Self {
+            header: field.header,
+            question: field.question,
+            options: field
+                .options
+                .into_iter()
+                .map(|option| ChatQuestionOption {
+                    label: option.label,
+                    description: option.description,
+                })
+                .collect(),
+            multiple: field.multiple,
+            allows_text: field.allows_text,
+            secret: field.secret,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct ChatQuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatQuestionStatus {
+    Pending,
+    Answered,
+    Cancelled,
+}
+
+impl From<client::QuestionStatus> for ChatQuestionStatus {
+    fn from(status: client::QuestionStatus) -> Self {
+        match status {
+            client::QuestionStatus::Pending => Self::Pending,
+            client::QuestionStatus::Answered => Self::Answered,
+            client::QuestionStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Deserialize, Type)]
+pub struct ChatQuestionAnswer {
+    pub choices: Vec<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -594,6 +655,11 @@ pub enum ChatBlock {
     },
     Plan {
         steps: Vec<ChatPlanStep>,
+    },
+    Question {
+        question_id: String,
+        fields: Vec<ChatQuestionField>,
+        status: ChatQuestionStatus,
     },
     Permission {
         permission_id: String,
@@ -673,6 +739,16 @@ impl From<client::Block> for ChatBlock {
             }
             client::Block::Plan { steps } => Self::Plan {
                 steps: steps.into_iter().map(Into::into).collect(),
+            },
+            client::Block::Question {
+                question_id,
+                fields,
+                status,
+                ..
+            } => Self::Question {
+                question_id,
+                fields: fields.into_iter().map(Into::into).collect(),
+                status: status.into(),
             },
             client::Block::Permission {
                 permission_id,
@@ -1299,6 +1375,38 @@ pub async fn chat_permission_respond(
         choice: option_id,
     };
     flag(&app, request).await
+}
+
+/// Answer or dismiss an agent question in the active Chat turn.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_question_respond(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    question_id: String,
+    answers: Option<Vec<ChatQuestionAnswer>>,
+) -> Result<bool, Failure> {
+    flag(
+        &app,
+        Request::AnswerQuestion {
+            id: session_id(id),
+            request: question_id,
+            answers: answers.map(|answers| {
+                answers
+                    .into_iter()
+                    .map(|answer| client::QuestionAnswer {
+                        choices: answer
+                            .choices
+                            .into_iter()
+                            .map(|choice| choice as usize)
+                            .collect(),
+                        text: answer.text,
+                    })
+                    .collect()
+            }),
+        },
+    )
+    .await
 }
 
 /// Record explicit machine-local Workspace Trust for an ACP agent on the `scope` and launcher

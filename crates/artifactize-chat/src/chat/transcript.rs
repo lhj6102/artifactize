@@ -59,6 +59,12 @@ pub enum Block {
     Plan {
         steps: Vec<PlanStep>,
     },
+    Question {
+        question_id: String,
+        fields: Vec<artifactize_chat_client::QuestionField>,
+        blocking: bool,
+        status: artifactize_chat_client::QuestionStatus,
+    },
     Permission {
         permission_id: String,
         title: String,
@@ -126,6 +132,7 @@ struct Fold {
     delivery_blocks: BTreeMap<(usize, usize, DeliveryKind, DeliveryBlock), usize>,
     calls: HashMap<String, usize>,
     permissions: HashMap<String, usize>,
+    questions: HashMap<String, usize>,
     plan_block: Option<usize>,
 }
 
@@ -141,6 +148,7 @@ impl Fold {
             delivery_blocks: BTreeMap::new(),
             calls: HashMap::new(),
             permissions: HashMap::new(),
+            questions: HashMap::new(),
             plan_block: None,
         }
     }
@@ -271,6 +279,20 @@ impl Fold {
                         steps: plan.steps.clone(),
                     });
                     self.plan_block = Some(index);
+                }
+            }
+            Kind::AcpQuestion { question_id, fields, blocking } => {
+                self.questions.insert(question_id.clone(), blocks.len());
+                blocks.push(Block::Question {
+                    question_id: question_id.clone(), fields: fields.clone(), blocking: *blocking,
+                    status: artifactize_chat_client::QuestionStatus::Pending,
+                });
+            }
+            Kind::AcpQuestionSettled { question_id, status } => {
+                if let Some(&index) = self.questions.get(question_id)
+                    && let Some(Block::Question { status: current, .. }) = blocks.get_mut(index)
+                {
+                    *current = *status;
                 }
             }
             Kind::AcpPermission(perm) => {
@@ -531,7 +553,17 @@ pub(super) fn turns(
         && let Some(mut last) = turns.last_entry()
         && matches!(last.get().turn.state, TurnState::Interrupted)
     {
-        last.get_mut().turn.state = if has_pending_permission {
+        let has_pending_question = last.get().turn.blocks.iter().any(|block| {
+            matches!(
+                block,
+                Block::Question {
+                    status: artifactize_chat_client::QuestionStatus::Pending,
+                    blocking: true,
+                    ..
+                }
+            )
+        });
+        last.get_mut().turn.state = if has_pending_permission || has_pending_question {
             TurnState::WaitingPermission
         } else {
             TurnState::Running
@@ -551,6 +583,11 @@ pub(super) fn turns(
                         if matches!(status, ToolStatus::Pending | ToolStatus::Running) =>
                     {
                         *status = ToolStatus::Cancelled;
+                    }
+                    Block::Question { status, .. }
+                        if *status == artifactize_chat_client::QuestionStatus::Pending =>
+                    {
+                        *status = artifactize_chat_client::QuestionStatus::Cancelled;
                     }
                     Block::Permission { status, .. }
                         if matches!(

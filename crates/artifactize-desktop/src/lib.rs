@@ -62,6 +62,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_open,
             chat::chat_send,
             chat::chat_permission_respond,
+            chat::chat_question_respond,
             chat::chat_trust_grant,
             chat::chat_trust_list,
             chat::chat_trust_revoke,

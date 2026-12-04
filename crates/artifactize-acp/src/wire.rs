@@ -41,7 +41,12 @@ use artifactize_provider::llm::models::ListedModel;
 use super::redactor::StreamRedactor;
 
 mod mcp;
+pub(crate) mod question;
 mod saved;
+pub use question::{
+    IncomingQuestion, QuestionAnswer, QuestionField, QuestionId, QuestionOption,
+    valid_question_answers,
+};
 use saved::RawSessionPage;
 pub use saved::{ListedSession, ReplayedSession, SessionPage};
 
@@ -275,6 +280,14 @@ enum WireFrame {
         event: SessionEvent,
     },
     PermissionRequest(IncomingPermission),
+    QuestionRequest {
+        session_id: String,
+        question: IncomingQuestion,
+    },
+    QuestionWithdrawn {
+        session_id: String,
+        id: QuestionId,
+    },
     UnknownServerRequest {
         id: RpcId,
         #[cfg(test)]
@@ -371,6 +384,8 @@ impl std::fmt::Debug for Reply {
 /// queued prompt-completion detection never miss buffered or redactor-held frames.
 #[derive(Default)]
 struct ReaderSignals {
+    bundled: bool,
+    question_live: AtomicU64,
     /// At most one outstanding client call; later calls supersede timed-out calls.
     request: Mutex<Option<(u64, Request)>>,
     /// Monotonically incremented for every non-whitespace stdout line read from the child,
@@ -435,7 +450,10 @@ impl Connection {
         let auth_hint = safe_label(&redactor, &spec.install_hint);
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
-        let signals = Arc::new(ReaderSignals::default());
+        let signals = Arc::new(ReaderSignals {
+            bundled: matches!(&authority, Authority::Bundled(_)),
+            ..ReaderSignals::default()
+        });
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,
             tx,
@@ -600,6 +618,12 @@ impl Connection {
                 self.send_permission_cancelled(req.rpc_id).await?;
                 Ok(None)
             }
+            WireFrame::QuestionRequest { question, .. } => {
+                self.send_json(&question::reply(question.id.number, None))
+                    .await?;
+                Ok(None)
+            }
+            WireFrame::QuestionWithdrawn { .. } => Ok(None),
             WireFrame::UnknownServerRequest { id, .. } => {
                 self.send_method_not_found(id).await?;
                 Ok(None)
@@ -782,6 +806,11 @@ impl Connection {
                     WireFrame::PermissionRequest(req) => {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
+                    WireFrame::QuestionRequest { question, .. } => {
+                        self.send_json(&question::reply(question.id.number, None))
+                            .await?;
+                    }
+                    WireFrame::QuestionWithdrawn { .. } => {}
                     WireFrame::Update {
                         session_id: update_sid,
                         event,
@@ -1246,6 +1275,29 @@ impl Connection {
                 WireFrame::PermissionRequest(req) => {
                     self.send_permission_cancelled(req.rpc_id).await?;
                 }
+                WireFrame::QuestionRequest {
+                    session_id: sid,
+                    mut question,
+                } if sid == session_id
+                    && question.id.prompt == prompt_request_id
+                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
+                        == prompt_request_id =>
+                {
+                    question.id.connection = self.id;
+                    return Ok(Continue(PromptFrame::Question(question)));
+                }
+                WireFrame::QuestionRequest { question, .. } => {
+                    self.send_json(&question::reply(question.id.number, None))
+                        .await?;
+                }
+                WireFrame::QuestionWithdrawn {
+                    session_id: sid,
+                    mut id,
+                } if sid == session_id && id.prompt == prompt_request_id => {
+                    id.connection = self.id;
+                    return Ok(Continue(PromptFrame::QuestionWithdrawn(id)));
+                }
+                WireFrame::QuestionWithdrawn { .. } => {}
                 WireFrame::UnknownServerRequest { id, .. } => {
                     self.send_method_not_found(id).await?;
                 }
@@ -1332,6 +1384,56 @@ impl Connection {
             .await
     }
 
+    /// Answer a bundled question once. `false` means it was withdrawn or already settled.
+    pub async fn send_question_response(
+        &mut self,
+        id: QuestionId,
+        answers: Option<&[QuestionAnswer]>,
+    ) -> Result<bool, Problem> {
+        if id.connection != self.id || Some(id.prompt) != self.last_prompt_id {
+            return Ok(false);
+        }
+        let answers = answers.map(|answers| {
+            answers
+                .iter()
+                .map(|answer| QuestionAnswer {
+                    choices: answer.choices.clone(),
+                    text: self.redactor.redact_all(&answer.text),
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut closed = false;
+        let sent = self
+            .outbound
+            .send(
+                &question::reply(id.number, answers.as_deref()),
+                &self.agent_name,
+                &self.redactor,
+                || {
+                    let ended = self.signals.prompt_end_queued.load(Ordering::SeqCst)
+                        || self.signals.active_prompt_id.load(Ordering::SeqCst) != id.prompt;
+                    if (answers.is_some() && ended)
+                        || self
+                            .signals
+                            .question_live
+                            .compare_exchange(id.number, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                    {
+                        closed = true;
+                        Err(Problem::Failed("ACP question is no longer open.".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        if closed {
+            Ok(false)
+        } else {
+            sent.map(|()| true)
+        }
+    }
+
     /// Send `session/cancel` notification with bounded write timeout.
     pub async fn send_cancel(&mut self, session_id: &str) {
         let _ = tokio::time::timeout(
@@ -1357,7 +1459,16 @@ impl Connection {
                             return false;
                         }
                     }
-                    Ok(PromptFrame::Update(_)) => {}
+                    Ok(PromptFrame::Question(question)) => {
+                        if self
+                            .send_question_response(question.id, None)
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    Ok(PromptFrame::Update(_) | PromptFrame::QuestionWithdrawn(_)) => {}
                     Err(_) => return false,
                 }
             }
@@ -1387,6 +1498,11 @@ impl Connection {
                     WireFrame::PermissionRequest(req) => {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
+                    WireFrame::QuestionRequest { question, .. } => {
+                        self.send_json(&question::reply(question.id.number, None))
+                            .await?;
+                    }
+                    WireFrame::QuestionWithdrawn { .. } => {}
                     WireFrame::Response { id, reply } if id == request_id => return Ok(reply),
                     WireFrame::Error {
                         id,
@@ -1733,6 +1849,8 @@ pub fn reconcile_non_mode_options(
 pub enum PromptFrame {
     Update(SessionEvent),
     Permission(IncomingPermission),
+    Question(IncomingQuestion),
+    QuestionWithdrawn(QuestionId),
     Finished(StopReason),
 }
 
@@ -1957,6 +2075,56 @@ fn parse_frame(
     };
     if let Some(method) = incoming.method {
         return match (incoming.id, method.as_str()) {
+            (Some(RpcId::Number(number)), question::ASK) if signals.bundled => {
+                let request: question::Request = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("Bundled adapter sent a malformed question.")?;
+                let mut fields = request.fields;
+                if !question::valid_question_fields(&fields) {
+                    return Err("Bundled adapter sent invalid question fields.".into());
+                }
+                question::scrub(&mut fields, redactor);
+                let number = u64::try_from(number)
+                    .ok()
+                    .filter(|id| *id != 0)
+                    .ok_or("Invalid bundled question ID.")?;
+                signals.question_live.store(number, Ordering::SeqCst);
+                let id = QuestionId {
+                    number,
+                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    connection: 0,
+                };
+                Ok(Some(WireFrame::QuestionRequest {
+                    session_id: request.session_id,
+                    question: IncomingQuestion {
+                        id,
+                        fields,
+                        blocking: request.blocking,
+                    },
+                }))
+            }
+            (None, question::WITHDRAW) if signals.bundled => {
+                let request: question::Withdrawal = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("Bundled adapter sent a malformed question withdrawal.")?;
+                let _ = signals.question_live.compare_exchange(
+                    request.request_id,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                let id = QuestionId {
+                    number: request.request_id,
+                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    connection: 0,
+                };
+                Ok(Some(WireFrame::QuestionWithdrawn {
+                    session_id: request.session_id,
+                    id,
+                }))
+            }
             (Some(id), "session/request_permission") => {
                 let params = incoming
                     .params

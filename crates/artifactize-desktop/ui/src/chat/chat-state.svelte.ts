@@ -11,6 +11,7 @@ import {
   type ChatBranch,
   type ChatAgentSession,
   type ChatAgentSessions,
+  type ChatQuestionAnswer,
   type ChatSession,
   type ChatSessionView,
   type ChatTarget,
@@ -457,6 +458,13 @@ export class ChatModeState {
     } finally {
       this.respondingPermission.delete(permissionId);
     }
+  }
+
+  async respondQuestion(sessionId: string, questionId: string, answers: ChatQuestionAnswer[] | null): Promise<boolean> {
+    const accepted = await call(this.ipc.chatQuestionRespond(sessionId, questionId, answers));
+    if (this.selected === sessionId) await this.read();
+    void this.list();
+    return accepted;
   }
 
   restore(id: string): void {

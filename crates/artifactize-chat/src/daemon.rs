@@ -385,6 +385,11 @@ impl Daemon {
                 chat.respond_permission(&parse_id(&id)?, &request, &choice)
                     .await?,
             ),
+            Request::AnswerQuestion {
+                id,
+                request,
+                answers,
+            } => Reply::Flag(chat.answer_question(&parse_id(&id)?, &request, answers)?),
             Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
             Request::Probe { agent, refresh } => {
                 let agent = cast(agent)?;

@@ -35,10 +35,16 @@ Chat 세션은 해당 브랜치의 워크트리에서 작업합니다. 그곳에
 
 - **Read-only**: 파일을 수정하거나 네트워크에 접속하기 전에 사용자에게 묻습니다.
 - **Workspace access**: 워크스페이스 안의 파일은 바로 수정할 수 있습니다. 워크스페이스 밖에 파일을 쓰거나 네트워크에 접속하기 전에는 사용자에게 묻습니다.
-- **Auto review**: **Workspace access**와 같은 샌드박스를 사용합니다. 다만 Codex가 승인 요청을 자동으로 검토하고, 위험할 수 있다고 판단한 작업만 사용자에게 묻습니다.
+- **Auto review**: **Workspace access**와 같은 샌드박스를 사용합니다. Codex가 자동 검토할 수 있는 승인 요청은 MCP 도구를 포함해 직접 검토합니다. Codex가 사용자에게만 보낼 수 있는 MCP 도구 승인 요청을 보내면 Chat은 대신 묻지 않고 그 요청을 취소합니다.
 - **Full access**: 파일과 네트워크에 제한 없이 접근하며 승인을 요청하지 않습니다.
 
 Codex가 현재 워크스페이스에서 허용하는 [사용자 지정 권한 프로필](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md)도 세션을 열면 같은 메뉴에 이름으로 표시됩니다. 따로 모드를 고르지 않으면 Codex에서 활성화된 사용자 지정 프로필이 메뉴에 있을 때 그 프로필로 시작합니다. 없으면 **Auto review**로 시작합니다. 어떤 모드를 쓰든 Workspace Trust는 필요합니다.
+
+사용자가 승인하는 모드에서 Codex가 MCP 도구 사용 권한을 요청하면 Chat의 **Permission** 카드에서 허용하거나 거절할 수 있습니다. Codex와 Chat에 같은 이름의 MCP 서버가 있으면 Chat에 해당 이름이 표시됩니다. 서버 하나의 이름을 바꾸거나 서버 하나를 제거한 뒤 다시 시도하세요.
+
+### 에이전트의 질문에 답하기
+
+Codex나 Claude가 질문하면 **Agent question** 카드에서 선택지를 고르거나 답을 입력한 뒤 **Answer**를 누릅니다. 질문은 권한 요청과 별개이므로 **Auto review**에서도 나올 수 있습니다. 질문만 닫으려면 **Cancel question**, 질문을 닫고 진행 중인 작업도 중단하려면 **Stop**을 누릅니다.
 
 ### Current에서 선언 읽기 {#read-definitions-in-current}
 

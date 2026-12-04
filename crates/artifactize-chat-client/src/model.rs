@@ -191,6 +191,40 @@ pub enum ToolKind {
     Other,
 }
 
+/// One question in a bundled agent's form. Choices use their list positions
+/// so the user's selection does not have to round-trip through display text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionField {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multiple: bool,
+    pub allows_text: bool,
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// A live answer sent to the agent, never recorded as a conversation event.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub choices: Vec<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuestionStatus {
+    Pending,
+    Answered,
+    Cancelled,
+}
+
 /// Status of a permission request visible to attached clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -363,6 +397,12 @@ pub enum Block {
     },
     Plan {
         steps: Vec<PlanStep>,
+    },
+    Question {
+        question_id: String,
+        fields: Vec<QuestionField>,
+        blocking: bool,
+        status: QuestionStatus,
     },
     Permission {
         permission_id: String,
@@ -556,10 +596,23 @@ pub struct BranchListing {
     rename_all_fields = "camelCase"
 )]
 pub enum Item {
-    TextDelta { text: String, thought: bool },
-    User { text: String },
-    Block { block: Box<Block> },
-    TurnEnded { state: TurnState },
+    TextDelta {
+        text: String,
+        thought: bool,
+    },
+    User {
+        text: String,
+    },
+    Block {
+        block: Box<Block>,
+    },
+    QuestionSettled {
+        question_id: String,
+        status: QuestionStatus,
+    },
+    TurnEnded {
+        state: TurnState,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
