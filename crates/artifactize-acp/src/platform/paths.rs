@@ -19,6 +19,18 @@ pub fn target_exists(path: &Path) -> io::Result<bool> {
     path.try_exists()
 }
 
+/// Pi derives its default session directory from the native cwd spelling, including the
+/// drive or UNC prefix if present. Match Pi's replacement on every host, even for literal
+/// backslashes and colons in Unix names.
+pub(crate) fn pi_session_directory_name(cwd: &Path) -> Option<String> {
+    let cwd = super::os_unicode(cwd.as_os_str())?;
+    let slug = cwd
+        .strip_prefix(['/', '\\'])
+        .unwrap_or(cwd)
+        .replace(['/', '\\', ':'], "-");
+    Some(format!("--{slug}--"))
+}
+
 /// Publish a file snapshot while a reader may still hold the old file open.
 /// On Windows std's rename supports that case, unlike tempfile's MoveFileEx persistence.
 pub fn replace_open_file(file: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {

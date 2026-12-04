@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{AgentSpec, AgentTier},
+    platform,
     wire::LINE_BYTES,
 };
 
@@ -442,18 +443,25 @@ async fn run<D, F, Fut>(
     let mut catalog = None;
     let mut replayed = None;
     let next_permission = Arc::new(AtomicU64::new(1));
+    let admitted_cwd = platform::path_text(cwd);
     while let Some(request) = input.next().await {
         let Some(id) = request.get("id") else {
             continue;
         };
         let params = &request["params"];
+        let matches_cwd = || {
+            params["cwd"]
+                .as_str()
+                .and_then(|path| platform::external_path(path).ok())
+                .is_some_and(|path| platform::path_text(&path) == admitted_cwd)
+        };
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{},"close":{}}, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
                 "authMethods": [],
             })),
-            Some("session/list") if params["cwd"].as_str() == cwd.to_str() => {
+            Some("session/list") if matches_cwd() => {
                 if kind == Kind::Codex && session.is_some() {
                     Err("List Codex sessions before opening a conversation.".into())
                 } else {
@@ -529,7 +537,7 @@ async fn run<D, F, Fut>(
                     .pointer("/_meta/artifactize/pendingFork")
                     .and_then(Value::as_str)
                     .filter(|_| method == "session/resume" && kind == Kind::Claude);
-                if params["cwd"].as_str() != cwd.to_str() {
+                if !matches_cwd() {
                     Err("The ACP session directory does not match the admitted CLI.".into())
                 } else if method != "session/new" && resume.is_none() {
                     Err("A session ID is required to reopen a session.".into())
@@ -722,6 +730,7 @@ fn list_page<'a>(
     sessions: impl Iterator<Item = &'a SavedSession>,
     next: Option<String>,
 ) -> Value {
+    let cwd = platform::path_text(cwd);
     let sessions: Vec<_> = sessions
         .map(|session| {
             let mut info = json!(session);
@@ -858,3 +867,6 @@ async fn prompt<D: Driver>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -181,12 +181,8 @@ fn default_directories(agent: &Path, cwd: &Path) -> Vec<PathBuf> {
     let canonical = platform::canonicalize(cwd).ok();
     let mut directories = Vec::new();
     for spelling in [Some(cwd), canonical.as_deref()].into_iter().flatten() {
-        if let Some(text) = platform::os_unicode(spelling.as_os_str()) {
-            let slug = text
-                .strip_prefix(['/', '\\'])
-                .unwrap_or(text)
-                .replace(['/', '\\', ':'], "-");
-            let path = agent.join("sessions").join(format!("--{slug}--"));
+        if let Some(name) = platform::paths::pi_session_directory_name(spelling) {
+            let path = agent.join("sessions").join(name);
             if !directories.contains(&path) {
                 directories.push(path);
             }
