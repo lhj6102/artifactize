@@ -8,6 +8,7 @@ pub(crate) mod codex_daemon;
 pub mod environment;
 pub(crate) mod image;
 pub(crate) mod launch_source;
+pub(crate) mod mcp;
 pub mod path_serde;
 pub mod paths;
 mod process_start;

@@ -427,7 +427,7 @@ impl AgentSpec {
     /// Relative `PATH` entries and denylisted auth keys are stripped after applying custom and
     /// secret overrides so those overrides cannot reintroduce them.
     pub fn build_env(&self, for_worktree: bool) -> BTreeMap<OsString, OsString> {
-        let mut env = platform::environment::for_command();
+        let mut env = platform::environment::for_agent();
         // A custom configuration can explicitly set a provider key below; the default
         // agent does not inherit keys configured for the direct HTTP transport.
         for provider in artifactize_provider::names::HttpProvider::ALL {

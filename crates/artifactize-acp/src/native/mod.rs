@@ -1,5 +1,5 @@
 //! ACP v1 stdio framing for the bundled bridges. The ordinary ACP client runs against this
-//! byte stream; the only OS process is the admitted CLI. No adapter executable is resolved.
+//! byte stream. No adapter executable is resolved.
 
 mod claude;
 mod codex;

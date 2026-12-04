@@ -3,10 +3,11 @@
 //! Copyright 2025 Zed Industries, Inc. and contributors.
 //!
 //! The native CLI owns the session, the tools and its sign-in. The bridge uses
-//! stream-json, not the SDK.
+//! stream-json, including its embedded MCP transport when the host must launch a server.
 
 mod config;
 mod live;
+mod mcp;
 mod prompt;
 mod sessions;
 mod updates;
@@ -21,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     process::{ChildStdin, ChildStdout},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use self::{
@@ -50,6 +51,8 @@ pub(super) const ARGS: &[&str] = &[
 
 /// Allow the CLI time for startup, a model change, or an MCP server handshake.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Claude establishes SDK servers asynchronously after accepting mcp_set_servers.
+const MCP_STATUS_INTERVAL: Duration = Duration::from_millis(25);
 /// The interrupt must reach a turn boundary before the stream can serve another prompt.
 const INTERRUPT_DRAIN: Duration = Duration::from_secs(5);
 
@@ -61,6 +64,7 @@ pub(super) struct Claude {
     last_request: u64,
     usable: bool,
     plans: Plans,
+    mcp: mcp::Servers,
 }
 
 impl Driver for Claude {
@@ -78,6 +82,7 @@ impl Driver for Claude {
             last_request: 0,
             usable: true,
             plans: Plans::default(),
+            mcp: mcp::Servers::new(),
         };
         let mut initialization = json!({"subtype": "initialize"});
         if let Some(append) = context.system_append() {
@@ -152,9 +157,15 @@ impl Claude {
         self.channel.send(line).await.map_err(channel_error)
     }
 
-    async fn next(&mut self) -> Result<Line> {
-        self.channel.next().await.map_err(channel_error)?
-            .ok_or_else(|| "Claude Code exited before answering. Check its CLI sign-in and whether the session still exists.".into())
+    /// The caller writes replies after selecting an event: cancelling a read must never
+    /// leave a partially written control frame in Claude's input.
+    async fn next(&mut self) -> Result<Event> {
+        tokio::select! {
+            line = self.channel.next() => line.map_err(channel_error)?
+                .map(Event::Line)
+                .ok_or_else(|| "Claude Code exited before answering. Check its CLI sign-in and whether the session still exists.".into()),
+            response = self.mcp.next() => response.map(Event::McpReply),
+        }
     }
 
     async fn send_request(&mut self, request: Value) -> Result<String> {
@@ -168,7 +179,14 @@ impl Claude {
         let result = timeout(CONTROL_TIMEOUT, async {
             let id = self.send_request(request).await?;
             loop {
-                match self.next().await? {
+                let line = match self.next().await? {
+                    Event::Line(line) => line,
+                    Event::McpReply(reply) => {
+                        self.send(&reply).await?;
+                        continue;
+                    }
+                };
+                match line {
                     Line::ControlResponse {
                         response:
                             ControlResponse::Success {
@@ -181,7 +199,12 @@ impl Claude {
                     Line::ControlResponse {
                         response: ControlResponse::Error { request_id, .. },
                     } if request_id.as_str() == id => return Ok(Reply::Rejected),
-                    Line::ControlRequest { request_id, .. } => self.refuse(&request_id).await?,
+                    Line::ControlRequest {
+                        request_id,
+                        request,
+                    } => {
+                        self.reply_to_control(request_id, request).await?;
+                    }
                     Line::Result(result) if result.is_error && !autonomous(&result) => {
                         return Err(startup_error(result));
                     }
@@ -202,7 +225,7 @@ impl Claude {
     }
 
     async fn configure_mcp(&mut self, servers: &[Value]) -> Result<()> {
-        let servers = prompt::mcp_servers(servers)?;
+        let servers = self.mcp.configure(servers, &self.cwd).await?;
         let response = self
             .request(json!({"subtype": "mcp_set_servers", "servers": servers}))
             .await?
@@ -210,9 +233,43 @@ impl Claude {
         let status: McpStatus = serde_json::from_value(response)
             .map_err(|_| "Claude Code returned invalid MCP server status.")?;
         if !status.errors.is_empty() {
-            return Err("Claude Code could not connect to the supplied MCP servers.".into());
+            return Err(mcp::FAILED.into());
+        }
+        if self.mcp.names().next().is_some() {
+            timeout(CONTROL_TIMEOUT, self.await_mcp()).await.map_err(
+                |_| "Claude Code did not finish connecting to the packaged MCP servers.",
+            )??;
         }
         Ok(())
+    }
+
+    async fn await_mcp(&mut self) -> Result<()> {
+        loop {
+            let status = self
+                .request(json!({"subtype": "mcp_status"}))
+                .await?
+                .accepted("read MCP server status")?;
+            if mcp::ready(status, self.mcp.names())? {
+                return Ok(());
+            }
+            sleep(MCP_STATUS_INTERVAL).await;
+        }
+    }
+
+    async fn reply_to_control(
+        &mut self,
+        request_id: ClaudeRequestId,
+        request: ControlRequest,
+    ) -> Result<()> {
+        if let ControlRequest::McpMessage {
+            server_name,
+            message,
+        } = request
+            && self.mcp.forward(&server_name, request_id.clone(), message)
+        {
+            return Ok(());
+        }
+        self.refuse(&request_id).await
     }
 
     async fn run_turn(&mut self, message: Value, turn: &Turn) -> Result<Result<&'static str>> {
@@ -221,7 +278,7 @@ impl Claude {
         let mut interrupted = None;
         let mut failure = None;
         loop {
-            let line = if let Some(deadline) = interrupted {
+            let event = if let Some(deadline) = interrupted {
                 timeout_at(deadline, self.next())
                     .await
                     .map_err(|_| "Claude Code did not finish interrupting the turn.")??
@@ -238,12 +295,22 @@ impl Claude {
                     line = self.next() => line?,
                 }
             };
+            let line = match event {
+                Event::Line(line) => line,
+                Event::McpReply(reply) => {
+                    let deadline = interrupted.unwrap_or_else(|| Instant::now() + CONTROL_TIMEOUT);
+                    timeout_at(deadline, self.send(&reply))
+                        .await
+                        .map_err(|_| "Claude Code stopped reading an MCP response.")??;
+                    continue;
+                }
+            };
             match line {
                 Line::ControlRequest {
                     request_id,
                     request,
                 } => {
-                    self.permission(turn, &mut updates, &request_id, request)
+                    self.permission(turn, &mut updates, request_id, request)
                         .await?;
                 }
                 Line::Result(result) if !autonomous(&result) => {
@@ -296,7 +363,7 @@ impl Claude {
         &mut self,
         turn: &Turn,
         updates: &mut Updates,
-        request_id: &ClaudeRequestId,
+        request_id: ClaudeRequestId,
         request: ControlRequest,
     ) -> Result<()> {
         let ControlRequest::CanUseTool {
@@ -305,7 +372,7 @@ impl Claude {
             input,
         } = request
         else {
-            return self.refuse(request_id).await;
+            return self.reply_to_control(request_id, request).await;
         };
         let selection =
             if turn.is_cancelled() {
@@ -327,8 +394,13 @@ impl Claude {
         } else {
             json!({"behavior": "deny", "toolUseID": tool_use_id, "message": "Permission denied by the ACP client.", "decisionClassification": "user_reject"})
         };
-        self.send(&wire::reply(request_id, response)).await
+        self.send(&wire::reply(&request_id, response)).await
     }
+}
+
+enum Event {
+    Line(Line),
+    McpReply(Value),
 }
 
 #[derive(Deserialize)]
