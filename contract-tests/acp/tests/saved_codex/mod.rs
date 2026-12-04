@@ -486,7 +486,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     let collision = connection.session_new(workspace, &[mcp], None).await;
     assert!(
         matches!(&collision, Err(artifactize_acp::Problem::Rpc(error))
-        if error.failure.code.as_str() == "CONFIGURATION"
+        if error.code == -32602
             && error.failure.message.contains("chat_fixture")
             && error.failure.message.contains("both Codex and Chat")),
         "ACP-CODEX-MCP: a native configured server collision is named before opening the thread: {collision:?}"

@@ -36,7 +36,7 @@ pub enum Line {
     RateLimitEvent {
         rate_limit_info: RateLimit,
     },
-    Result(TurnResult),
+    Result(Box<TurnResult>),
     #[serde(other)]
     Other,
 }
