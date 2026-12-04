@@ -71,9 +71,7 @@ impl Client {
                             _ = context.cancellation.cancelled() => break Err(cancelled()),
                             _ = tokio::time::sleep_until(deadline) => break Err(timeout()),
                             _ = cadence.tick() => {
-                                for event in sink.take_using(context.number, attempt, || self.inventory()) {
-                                    observe(event);
-                                }
+                                sink.deliver_using(context.number, attempt, || self.inventory(), observe);
                             }
                             item = stream.next() => match item {
                                 Some(Ok(item)) => {
@@ -85,9 +83,7 @@ impl Client {
                                         break Err(Classified::from(failure));
                                     }
                                     if sink.ready() {
-                                        for event in sink.take_using(context.number, attempt, || self.inventory()) {
-                                            observe(event);
-                                        }
+                                        sink.deliver_using(context.number, attempt, || self.inventory(), observe);
                                     }
                                 }
                                 Some(Err(error)) => break Err(self.classify(&error, time::OffsetDateTime::now_utc(), &self.inventory())),
@@ -95,9 +91,7 @@ impl Client {
                             }
                         }
                     };
-                    for event in sink.take_using(context.number, attempt, || self.inventory()) {
-                        observe(event);
-                    }
+                    sink.deliver_using(context.number, attempt, || self.inventory(), observe);
                     let partial = stream.partial();
                     let result = match read {
                         Ok(()) => stream.finish().await.map_err(|error| self.classify(&error, time::OffsetDateTime::now_utc(), &self.inventory())),
@@ -107,9 +101,7 @@ impl Client {
                     if result.is_ok() {
                         sink.final_response(&final_response.choice, &self.inventory());
                     }
-                    for event in sink.take_using(context.number, attempt, || self.inventory()) {
-                        observe(event);
-                    }
+                    sink.deliver_using(context.number, attempt, || self.inventory(), observe);
                     if let Err(error) = &result {
                         observe(delivery::Delivery {
                             turn: context.number,

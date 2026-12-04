@@ -18,6 +18,18 @@ pub const HANDOFF_MAX_BYTES: usize = 128 * 1024;
 /// preamble otherwise.
 pub const ACP_CHAT_GUARDRAILS: &str = "You are a coding assistant in the user's selected workspace. Use your native workspace tools and the configured plugins. Explain tool failures and ask before making a decision that requires the user's approval.";
 
+/// What an attachment is called in a handoff: its link or file, or its type for media.
+fn attachment_name(attachment: &artifactize_chat_client::ContentBlock) -> String {
+    use artifactize_chat_client::ContentBlock;
+    match attachment {
+        ContentBlock::Text { .. } => "text".into(),
+        ContentBlock::Image { mime_type, .. } => format!("an image ({mime_type})"),
+        ContentBlock::Audio { mime_type, .. } => format!("audio ({mime_type})"),
+        ContentBlock::ResourceLink(link) => link.uri.clone(),
+        ContentBlock::Resource { uri, .. } => uri.clone(),
+    }
+}
+
 /// Build a deterministic handoff summary from prior completed/stopped turns.
 /// `prior_turns` must exclude the current turn being sent.
 pub fn build_handoff(
@@ -40,6 +52,10 @@ pub fn build_handoff(
         let user = turn.user.trim();
         if !user.is_empty() {
             lines.push(format!("User: {user}"));
+        }
+        if !turn.attachments.is_empty() {
+            let named: Vec<String> = turn.attachments.iter().map(attachment_name).collect();
+            lines.push(format!("User attached: {}", named.join(", ")));
         }
         let mut assistant_parts = Vec::new();
         let mut tool_summaries = Vec::new();
@@ -71,6 +87,7 @@ pub fn build_handoff(
                 // Deliberately exclude thoughts, diffs/outputs, permissions, plans, notices,
                 // failed/pending tools, and nested handoffs.
                 Block::Thought { .. }
+                | Block::Content { .. }
                 | Block::Tool { .. }
                 | Block::Plan { .. }
                 | Block::Question { .. }

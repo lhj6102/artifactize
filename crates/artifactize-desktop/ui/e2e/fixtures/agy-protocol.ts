@@ -5,6 +5,9 @@ export const SIGN_IN_CODE = "fixture-code";
 export const AGY_PROMPT = "Tell me which fixture model is answering.";
 export const AGY_PARTIAL = "Fixture Pro is answering";
 export const AGY_ANSWER = `${AGY_PARTIAL} over ACP.`;
+/** A link attached to the first prompt; the stand-in answers a prompt carrying it with an image. */
+export const AGY_LINK = "https://example.com/fixture-models";
+export const AGY_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 export const AGY_MODELS = [{ value: "fixture-flash", name: "Fixture Flash" }, { value: "fixture-pro", name: "Fixture Pro" }];
 /** A prompt the stand-in answers only after asking to edit a file, as a tool call does. */
 export const AGY_PERMISSION_PROMPT = "Fix the release notes.";
@@ -24,11 +27,11 @@ export const AGY_STOP_PROMPT = "Rework the migration notes.";
 export const AGY_STOP_TOOL = "Edit MIGRATION.md";
 export const AGY_STOP_FINAL = "The agent finished cleaning up after Stop.";
 
-/** A session the fixture's terminal started and the desktop can load through ACP. */
 /** The command the stand-in offers, what it answers it with, and the context it then uses. */
 export const AGY_COMMAND = { name: "release-notes", description: "Draft the release notes" };
 export const AGY_COMMAND_ANSWER = "Drafted the release notes.";
 export const AGY_USAGE = { used: 50000, size: 200000 };
+/** A session the fixture's terminal started and the desktop can load through ACP. */
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";
 export const AGY_SAVED_REPLY = "Start with the migration notes.";

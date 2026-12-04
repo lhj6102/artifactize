@@ -524,7 +524,12 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "sessionCapabilities":system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{},"close":{}}))},
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{},"close":{}})),
+                    // Every bridge hands images and embedded files to its CLI (`Driver::prompt`).
+                    "promptCapabilities": {"image":true,"audio":false,"embeddedContext":true},
+                },
                 "authMethods": [],
             })),
             Some("session/list") if matches_cwd() => {
@@ -737,6 +742,19 @@ async fn run<D, F, Fut>(
             let _ = active.driver.opened(&notifier).await;
         }
     }
+}
+
+/// Native commands that use a separate CLI method cannot consume ACP attachment blocks.
+fn check_command_content(blocks: &[Value]) -> Result<()> {
+    // Chat writes the command's text first and places its attachments after it.
+    if blocks
+        .iter()
+        .skip_while(|block| block["type"] != "text")
+        .any(|block| block["type"] != "text")
+    {
+        return Err("This command cannot take attachments. Send the command and the attachments in separate messages.".into());
+    }
+    Ok(())
 }
 
 /// The bundled bridges take the standard ACP system-prompt append; pi has no such option.

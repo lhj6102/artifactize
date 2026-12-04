@@ -181,7 +181,7 @@ function backend() {
           state.running = true;
           state.turns = [
             ...state.turns,
-            { user: (args as { text: string }).text, blocks: [], state: { kind: "running" } },
+            { attachments: [], user: (args as { text: string }).text, blocks: [], state: { kind: "running" } },
           ];
           return { kind: "accepted" } satisfies ChatSendResult;
         case "chat_permission_respond":
@@ -267,6 +267,7 @@ function backend() {
                 ],
               },
             ],
+            accepts: { images: true, files: true },
           } satisfies ChatAgentAvailability;
         }
         case "providers_list":
@@ -328,7 +329,7 @@ it("lists sessions by project, sends a message and shows the turn as the library
   await screen.findByRole("button", { name: "Stop (Esc)" });
   expect(composer.value).toBe("");
   state.turns = [{
-    user: "Fix it and verify.",
+    attachments: [], user: "Fix it and verify.",
     blocks: [
       { kind: "text", text: "Looking at the total." },
       tool({ name: "edit", arguments: JSON.stringify({ path: "checkout/total.ts", old_text: "a", new_text: "b\nc" }), output: "ok", failed: false, toolKind: "edit", summary: "edit checkout/total.ts +2 −1" }),
@@ -353,7 +354,7 @@ it("lists sessions by project, sends a message and shows the turn as the library
 it("stops a running turn, which ends marked as stopped", async () => {
   const { state } = backend();
   state.running = true;
-  state.turns = [{ user: "Go", blocks: [tool({ name: "read", arguments: '{"path":"a.ts"}', output: null, failed: null, status: "running", toolKind: "read", summary: "read a.ts" })], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [tool({ name: "read", arguments: '{"path":"a.ts"}', output: null, failed: null, status: "running", toolKind: "read", summary: "read a.ts" })], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   // A tool still running reads in the present tense.
@@ -657,6 +658,7 @@ it("keeps the typed draft and enables the first Send only after a target is pick
     expect(calls.find(({ cmd }) => cmd === "chat_send")?.args).toEqual({
       id: session.id,
       text: "My first draft",
+      attachments: [],
       selection: null,
     }),
   );
@@ -709,7 +711,7 @@ it("opens a Run origin in Conversation even when the session was saved in Graph"
   const { calls, state } = backend();
   state.session = { ...session, view: "graph" };
   state.turns = [{
-    user: "Verify it", state: { kind: "completed" },
+    attachments: [], user: "Verify it", state: { kind: "completed" },
     blocks: [{ kind: "run", card: { id: "run-9", state: "green", failed: [], waiting: [] } }],
   }];
   const { app } = show();
@@ -799,7 +801,7 @@ const tool = (overrides: Partial<Extract<ChatBlock, { kind: "tool" }>> = {}): Ch
 it("folds consecutive routine successes, leaves pending and failed tools and Runs visible, and opens kept details", async () => {
   const { state } = backend();
   state.running = true;
-  state.turns = [{ user: "Go", state: { kind: "running" }, blocks: [
+  state.turns = [{ attachments: [], user: "Go", state: { kind: "running" }, blocks: [
     tool(), tool({ summary: "read two.ts" }),
     tool({ name: "run_command", toolKind: "command", summary: "ran cargo test", exitCode: 0, output: "first\n…\nlast", omittedLines: 38, outputTruncated: true }),
     tool({ summary: "read now.ts", output: null, failed: null, status: "running" }),
@@ -831,7 +833,7 @@ it("shows what an agent reported about a tool in its order: every diff, live out
   const { state } = backend();
   state.running = true;
   const diff = (path: string, newText: string) => ({ kind: "diff" as const, diff: { path, oldText: "old", newText, truncated: false } });
-  state.turns = [{ user: "Go", state: { kind: "running" }, blocks: [
+  state.turns = [{ attachments: [], user: "Go", state: { kind: "running" }, blocks: [
     tool({ name: "Edit two files", title: "Edit two files", toolKind: "edit", summary: "Edit two files", output: null, content: [
       { kind: "text", text: "Planning the edit", truncated: false },
       diff("a.rs", "first change"),
@@ -875,7 +877,7 @@ it("renders only the supported Markdown, opens its link through IPC and copies c
   try {
     const { calls, state } = backend();
     const literal = "  ## User content [not a link](https://example.org)\n";
-    state.turns = [{ user: literal, state: { kind: "completed" }, blocks: [{ kind: "text", text: [
+    state.turns = [{ attachments: [], user: literal, state: { kind: "completed" }, blocks: [{ kind: "text", text: [
       "A paragraph with `some_code` and [Reference](https://example.org/docs).", "", "- One", "- Two", "", "2. Ordered", "3. Items", "",
       "```ts", "  item()", "    other()", "```", "", "<img src=x onerror=alert(1)>", "", "# Literal heading", "", "[Unsafe](javascript:alert(1))",
     ].join("\n") }] }];
@@ -905,13 +907,23 @@ it("keeps a rejected send out of the log, copies it and restores only into an em
     const { state, calls } = backend();
     let reject!: (error: unknown) => void;
     state.send = () => new Promise((_answer, fail) => { reject = fail; });
+    state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
     show();
     await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
     const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
     const draft = "  Try again.\n";
+    const attach = async (uri: string) => {
+      await fireEvent.click(screen.getByRole("button", { name: "Attach a link" }));
+      await fireEvent.input(screen.getByLabelText("Link to attach"), { target: { value: uri } });
+      await fireEvent.click(screen.getByRole("button", { name: "Attach link" }));
+    };
+    const original = "https://example.com/original";
+    const newer = "https://example.com/newer";
+    await attach(original);
     await fireEvent.input(composer, { target: { value: draft } });
     await fireEvent.keyDown(composer, { key: "Enter" });
     await fireEvent.input(composer, { target: { value: "New draft" } });
+    await attach(newer);
     await fireEvent.keyDown(composer, { key: "Enter" });
     expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => args.text)).toEqual([draft]);
     reject({ kind: "action", message: "Turn could not start." });
@@ -923,9 +935,14 @@ it("keeps a rejected send out of the log, copies it and restores only into an em
     await fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     expect(clip.writeText).toHaveBeenCalledWith(draft);
     await fireEvent.input(composer, { target: { value: "" } });
+    expect(restore.disabled).toBe(true);
+    const chips = screen.getByRole("list", { name: "Attachments" });
+    expect(within(chips).queryByText(original)).toBeNull();
+    await fireEvent.click(within(chips).getByRole("button", { name: `Remove ${newer}` }));
     expect(restore.disabled).toBe(false);
     await fireEvent.click(restore);
     expect(composer.value).toBe(draft);
+    expect(within(screen.getByRole("list", { name: "Attachments" })).getByText(original)).toBeTruthy();
     expect(calls.filter(({ cmd }) => cmd === "chat_send")).toHaveLength(1);
   } finally {
     clip.restore();
@@ -937,7 +954,7 @@ it("shows Stopping until the turn settles, including after the stop request has 
   state.running = true;
   let stop!: (value: boolean) => void;
   state.stop = () => new Promise((resolve) => { stop = resolve; });
-  state.turns = [{ user: "Go", blocks: [], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
@@ -960,7 +977,7 @@ it("shows a stop failure and an interrupted turn without resending it", async ()
   const { state, calls } = backend();
   state.running = true;
   state.stop = async () => { throw { kind: "action", message: "Unable to request a stop." }; };
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "Partial answer" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "Partial answer" }], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   await fireEvent.click(await screen.findByRole("button", { name: "Stop (Esc)" }));
@@ -993,7 +1010,7 @@ it("keeps where a session is read across streaming, sessions and views, and foll
   await fireEvent.scroll(log);
   await screen.findByRole("button", { name: "Scroll to end" });
   height = 1000;
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "A new answer" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "A new answer" }], state: { kind: "running" } }];
   await emit("session-changed", { session: session.id });
   await screen.findByText("A new answer");
   expect(log.scrollTop).toBe(125);
@@ -1021,7 +1038,7 @@ it("keeps where a session is read across streaming, sessions and views, and foll
   // to the end when a streaming chunk arrives in the same frame.
   log.scrollTop = 250;
   height = 1400;
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "Streamed while scrolling up" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "Streamed while scrolling up" }], state: { kind: "running" } }];
   await emit("session-changed", { session: session.id });
   await screen.findByText("Streamed while scrolling up");
   await screen.findByRole("button", { name: "Scroll to end" });
@@ -1063,7 +1080,7 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
     view: "graph",
     target: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-codex", effort: "high" },
   };
-  state.turns = [{ user: "Earlier work", blocks: [{ kind: "text", text: "Done before." }], state: { kind: "completed" } }];
+  state.turns = [{ attachments: [], user: "Earlier work", blocks: [{ kind: "text", text: "Done before." }], state: { kind: "completed" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const graph = await screen.findByRole("region", { name: "Current" });
@@ -1078,7 +1095,7 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
   expect(head.getAttribute("aria-expanded")).toBe("true");
   expect(within(head).getByLabelText("Running")).toBeTruthy();
   // The reply streams into the card, the newest message's alone.
-  state.turns = [state.turns[0], { user: "Rename the total", blocks: [{ kind: "text", text: "Renamed it." }], state: { kind: "completed" } }];
+  state.turns = [state.turns[0], { attachments: [], user: "Rename the total", blocks: [{ kind: "text", text: "Renamed it." }], state: { kind: "completed" } }];
   state.running = false;
   await emit("session-changed", { session: session.id });
   await within(card).findByText("Renamed it.");
@@ -1102,8 +1119,8 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
 it("finds text in the conversation from the stage header, steps through its places and closes with Esc", async () => {
   const { state } = backend();
   state.turns = [
-    { user: "Apply the discount", blocks: [{ kind: "text", text: "The DISCOUNT is applied twice." }], state: { kind: "completed" } },
-    { user: "Thanks", blocks: [{ kind: "text", text: "No other discount remains." }], state: { kind: "completed" } },
+    { attachments: [], user: "Apply the discount", blocks: [{ kind: "text", text: "The DISCOUNT is applied twice." }], state: { kind: "completed" } },
+    { attachments: [], user: "Thanks", blocks: [{ kind: "text", text: "No other discount remains." }], state: { kind: "completed" } },
   ];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
@@ -1211,7 +1228,7 @@ it("asks for Workspace Trust on trustRequired and retries send automatically aft
       };
     }
     state.running = true;
-    state.turns = [{ user: "Run ACP", blocks: [], state: { kind: "running" } }];
+    state.turns = [{ attachments: [], user: "Run ACP", blocks: [], state: { kind: "running" } }];
     return { kind: "accepted" };
   };
   show();
@@ -1258,7 +1275,7 @@ it("sends the trusted message even when a read during the refused send still say
       };
     }
     state.running = true;
-    state.turns = [{ user: text, blocks: [], state: { kind: "running" } }];
+    state.turns = [{ attachments: [], user: text, blocks: [], state: { kind: "running" } }];
     return { kind: "accepted" };
   };
   show();
@@ -1284,7 +1301,7 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   };
   state.turns = [
     {
-      user: "Check and patch",
+      attachments: [], user: "Check and patch",
       state: { kind: "waitingPermission" },
       blocks: [
         { kind: "handoff", from: "Direct (codex)", to: "ACP (antigravity)", summary: "Prior context" },
@@ -1357,7 +1374,7 @@ it("sends a question's options and private text as an answer, not as a Chat mess
   const { calls, state } = backend();
   state.running = true;
   state.session = { ...session, activity: "waitingPermission" };
-  state.turns = [{ user: "Help me choose", state: { kind: "waitingPermission" }, blocks: [{
+  state.turns = [{ user: "Help me choose", attachments: [], state: { kind: "waitingPermission" }, blocks: [{
     kind: "question", questionId: "question-1", status: "pending", fields: [
       { header: "Project", question: "Which inputs?", options: [
         { label: "Docs", description: "Written material" }, { label: "Code", description: "The implementation" },
@@ -1385,4 +1402,119 @@ it("sends a question's options and private text as an answer, not as a Chat mess
   await emit("session-changed", { session: session.id });
   await card.findByText("Answered");
   expect(card.queryByLabelText("Your answer")).toBeNull();
+});
+
+it("attaches the images, files and links an agent reads and sends them with the message (J-CHAT-SEND)", async () => {
+  const { calls, state } = backend();
+  state.antigravitySignedIn = true;
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const attach = await screen.findByRole("button", { name: "Attach images or files" });
+  expect(attach).toBeTruthy();
+  const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const png = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+  const notes = new File(["one\ntwo"], "notes.txt", { type: "text/plain" });
+  await fireEvent.change(picker, { target: { files: [png, notes] } });
+  const chips = await screen.findByRole("list", { name: "Attachments" });
+  await within(chips).findByText("notes.txt");
+  expect(within(chips).getByText("shot.png")).toBeTruthy();
+
+  // A file that is neither text nor an image it reads says why and is not attached.
+  const binary = new File([new Uint8Array([0xff, 0xfe, 0x00, 0x81])], "data.bin");
+  await fireEvent.change(picker, { target: { files: [binary] } });
+  expect(await screen.findByText("data.bin is not a text file or a PNG, JPEG, GIF or WebP image.")).toBeTruthy();
+
+  // A link is typed in its own field; one that is not a web link says why.
+  await fireEvent.click(screen.getByRole("button", { name: "Attach a link" }));
+  const field = await screen.findByLabelText<HTMLInputElement>("Link to attach");
+  await fireEvent.input(field, { target: { value: "ftp://example.com/spec" } });
+  await fireEvent.keyDown(field, { key: "Enter" });
+  expect(await screen.findByText("A link starts with http:// or https://.")).toBeTruthy();
+  await fireEvent.input(field, { target: { value: "https://example.com/spec" } });
+  await fireEvent.keyDown(field, { key: "Enter" });
+  await within(chips).findByText("https://example.com/spec");
+
+  // A pasted image is attached; a chip is removed by its own button.
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+  const pasted = new File([new Uint8Array([71, 73, 70])], "image.gif", { type: "image/gif" });
+  await fireEvent.paste(composer, { clipboardData: { files: [pasted], types: ["Files"] } });
+  await within(chips).findByText("image.gif");
+  await fireEvent.click(within(chips).getByRole("button", { name: "Remove notes.txt" }));
+  await waitFor(() => expect(within(chips).queryByText("notes.txt")).toBeNull());
+
+  await fireEvent.input(composer, { target: { value: "Compare these" } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() =>
+    expect(calls.find(({ cmd }) => cmd === "chat_send")?.args).toEqual({
+      id: session.id,
+      text: "Compare these",
+      attachments: [
+        { kind: "image", mimeType: "image/png", data: "iVBORw==" },
+        { kind: "link", uri: "https://example.com/spec" },
+        { kind: "image", mimeType: "image/gif", data: "R0lG" },
+      ],
+      selection: null,
+    }),
+  );
+  // Sent, they leave the composer with its text.
+  await waitFor(() => expect(screen.queryByRole("list", { name: "Attachments" })).toBeNull());
+});
+
+it("offers an agent that reads no images or files only a link, and an API model nothing", async () => {
+  const { state } = backendWith((cmd) =>
+    cmd === "chat_agent_probe"
+      ? ({
+          kind: "ready",
+          executable: "/usr/bin/agy",
+          version: "1.5.14",
+          models: [],
+          configOptions: [],
+          accepts: { images: false, files: false },
+        } satisfies ChatAgentAvailability)
+      : undefined,
+  );
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  await screen.findByRole("button", { name: "Attach a link" });
+  await waitFor(() => expect(document.querySelector('input[type="file"]')).toBeNull());
+  expect(screen.queryByRole("button", { name: /Attach images|Attach files/ })).toBeNull();
+  state.session = { ...session };
+  await emit("session-changed", { session: session.id });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Attach a link" })).toBeNull());
+  extraAnswers = null;
+});
+
+it("shows what a message carried under it and an agent's images, files and links in its reply, never opening them", async () => {
+  const { calls, state } = backend();
+  state.turns = [
+    {
+      user: "Compare these",
+      attachments: [
+        { kind: "image", mimeType: "image/png", data: "aW1n" },
+        { kind: "resource", uri: "notes.txt", mimeType: "text/plain", text: "one", truncated: false },
+        { kind: "link", uri: "https://example.com/spec", label: null },
+      ],
+      blocks: [
+        { kind: "text", text: "Here is the chart." },
+        { kind: "content", content: { kind: "image", mimeType: "image/webp", data: "b3V0" } },
+        { kind: "content", content: { kind: "link", uri: "https://example.com/guide", label: "guide" } },
+      ],
+      state: { kind: "completed" },
+    },
+  ];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = await screen.findByRole("log", { name: "Conversation" });
+  const sent = await within(log).findByRole("list", { name: "Attachments" });
+  expect(within(sent).getByRole<HTMLImageElement>("img", { name: "Image (image/png)" }).src).toBe("data:image/png;base64,aW1n");
+  expect(within(sent).getByText("notes.txt")).toBeTruthy();
+  expect(within(sent).getByText("https://example.com/spec")).toBeTruthy();
+  const reply = within(log).getByRole<HTMLImageElement>("img", { name: "Image (image/webp)" });
+  expect(reply.src).toBe("data:image/webp;base64,b3V0");
+  expect(within(log).getByText("guide · https://example.com/guide")).toBeTruthy();
+  // Links an agent or a person attached are text: nothing in them opens a page.
+  expect(log.querySelectorAll("a")).toHaveLength(0);
+  expect(calls.some(({ cmd }) => cmd === "chat_open_link")).toBe(false);
 });

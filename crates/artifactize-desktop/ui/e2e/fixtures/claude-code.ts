@@ -29,6 +29,10 @@ if (group === "--version") {
     if (message.type === "user" && process.env.DESKTOP_TEST_CLAUDE_QUESTIONS === "1") {
       const request = `question-${++nextQuestion}`;
       active = { id: message.session_id, request };
+      send({ type: "stream_event", session_id: active.id, event: {
+        type: "content_block_start", index: 0,
+        content_block: { type: "tool_use", id: request, name: "AskUserQuestion", input: {} },
+      } });
       send({ type: "control_request", request_id: request, request: {
         subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: request,
         input: { questions: [{ question: "Which checkout should I use?", header: "Checkout", multiSelect: false,

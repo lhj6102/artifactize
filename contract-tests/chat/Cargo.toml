@@ -14,6 +14,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "net", "rt"] }
 
 [dev-dependencies]
+base64 = "0.22"
 artifactize-chat-client.workspace = true
 serde_json = "1"
 tempfile = "3.27"

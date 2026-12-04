@@ -43,13 +43,14 @@ use crate::{
 };
 
 use super::{
-    AcpBinding, ConfigCategory, ConfigOption, ConfigSelection, PermissionStatus, PlanStep, Problem,
-    ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
+    AcpBinding, ConfigCategory, ConfigOption, ConfigSelection, MessageRole, PermissionStatus,
+    PlanStep, Problem, ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
     pool::{Pool, TakeOutcome, WarmChild},
     transport::{
-        FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PermissionId, PromptFrame,
-        SessionEvent, StopReason, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch,
-        bound_text, reconcile_non_mode_options, redact_options,
+        FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PROMPT_ATTACHMENTS,
+        PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, SessionEvent, StopReason,
+        TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch, bound_text,
+        check_prompt_attachments, reconcile_non_mode_options, redact_options,
     },
 };
 
@@ -85,6 +86,8 @@ pub(crate) struct AcpTurnInput<'a> {
     pub last_outcome: Option<Outcome>,
     pub previous_engine_label: Option<&'a str>,
     pub user_text: &'a str,
+    /// What the user attached, as [`accepted_attachments`] kept it.
+    pub attachments: &'a [client::ContentBlock],
     pub requested_config: &'a [ConfigSelection],
     pub binding: Option<AcpBinding>,
     pub launch: VerifiedAcpLaunch,
@@ -511,6 +514,13 @@ async fn execute_on_child(
         child.connection.capabilities().cloned().unwrap_or_default()
     };
 
+    // An agent gets only the kinds of attachment it advertised; nothing is opened for one it
+    // refuses.
+    let attachments: Vec<_> = input.attachments.iter().cloned().map(edge_block).collect();
+    if let Err(problem) = child.connection.check_attachments(&attachments) {
+        return Err((Failure::from(problem), false));
+    }
+
     let skills = input.skills.index(&crate::inventory(input.state));
     // 2. Open session: try `session/load` when eligible, otherwise `session/new` (+ Handoff).
     let mut used_load = false;
@@ -766,9 +776,10 @@ async fn execute_on_child(
     let mut remaining_budget = CHAT_TURN_TIMEOUT;
     let prompt_started = StdInstant::now();
     let prompt_req_id = {
-        let start = child
-            .connection
-            .start_prompt(&opened.session_id, &prompt_text);
+        let start =
+            child
+                .connection
+                .start_prompt_with(&opened.session_id, &prompt_text, &attachments);
         tokio::pin!(start);
         let prompt_deadline = tokio::time::sleep(remaining_budget);
         tokio::pin!(prompt_deadline);
@@ -1849,8 +1860,38 @@ impl TurnAccumulator {
                     },
                 );
             }
+            SessionEvent::MessageContent {
+                role: MessageRole::Agent | MessageRole::Thought,
+                content,
+            } => {
+                // The prose before it shows before it, the prose after it after it.
+                let tail_thought = thought_redactor.release();
+                self.push_thought(&tail_thought, recorder);
+                let tail_text = text_redactor.release();
+                self.push_text(&tail_text, recorder);
+                self.flush_prose_segment(recorder);
+                self.record_display(
+                    recorder,
+                    Kind::AcpContent {
+                        content: content_block(content, redactor),
+                    },
+                );
+            }
+            SessionEvent::NewMessage {
+                role: MessageRole::Agent,
+            } => {
+                // Another message of the agent's: its text never runs into the one before.
+                let tail_text = text_redactor.flush();
+                self.push_text(&tail_text, recorder);
+                self.flush_prose_segment(recorder);
+            }
             // Session state is not conversation: the session's follower keeps it.
             SessionEvent::UserMessageChunk { .. }
+            | SessionEvent::MessageContent {
+                role: MessageRole::User,
+                ..
+            }
+            | SessionEvent::NewMessage { .. }
             | SessionEvent::ConfigOptionsUpdated { .. }
             | SessionEvent::ModeChanged { .. }
             | SessionEvent::CommandsUpdated { .. }
@@ -1873,17 +1914,37 @@ pub(crate) fn record_replay(
     let mut send = 0;
     while events.peek().is_some() || (send == 0 && truncated) {
         send += 1;
+        // One user message: its chunks up to the next event of another kind or the start of
+        // the user's next message.
         let mut user = String::new();
-        while let Some(SessionEvent::UserMessageChunk { .. }) = events.peek() {
-            let Some(SessionEvent::UserMessageChunk { text }) = events.next() else {
-                unreachable!()
-            };
-            user.push_str(&text);
+        let mut attachments = Vec::new();
+        let mut attached = 0;
+        if matches!(
+            events.peek(),
+            Some(SessionEvent::NewMessage {
+                role: MessageRole::User
+            })
+        ) {
+            events.next();
+        }
+        while let Some(event) = events.next_if(is_user_event) {
+            match event {
+                SessionEvent::UserMessageChunk { text } => user.push_str(&text),
+                SessionEvent::MessageContent { content, .. } => {
+                    let content = content_block(content, &redactor);
+                    attached += attachment_bytes(&content);
+                    if attachments.len() < PROMPT_ATTACHMENTS && attached <= PROMPT_MEDIA_BYTES {
+                        attachments.push(content);
+                    }
+                }
+                _ => unreachable!("only a user message's chunks"),
+            }
         }
         let mut recorder = Recorder::chat(owner, id, send)?;
         recorder.event(Kind::Send(agent::session::Send {
             text: Some(user.clone()),
             engine: Some(name.into()),
+            attachments,
             ..Default::default()
         }));
         if !user.is_empty() {
@@ -1893,7 +1954,7 @@ pub(crate) fn record_replay(
         let (mut text, mut thoughts) = (redactor.clone(), redactor.clone());
         while events
             .peek()
-            .is_some_and(|event| !matches!(event, SessionEvent::UserMessageChunk { .. }))
+            .is_some_and(|event| !is_user_event(event) && !starts_user_message(event))
         {
             let event = events.next().expect("peeked replay event");
             display.apply_event(event, &redactor, &mut text, &mut thoughts, &mut recorder);
@@ -1910,6 +1971,105 @@ pub(crate) fn record_replay(
         recorder.check_saved()?;
     }
     Ok(send)
+}
+
+/// A chunk of the user's message.
+fn is_user_event(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::UserMessageChunk { .. }
+            | SessionEvent::MessageContent {
+                role: MessageRole::User,
+                ..
+            }
+    )
+}
+
+fn starts_user_message(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::NewMessage {
+            role: MessageRole::User
+        }
+    )
+}
+
+/// The bytes an attachment holds, as its bounds count them.
+fn attachment_bytes(content: &client::ContentBlock) -> usize {
+    use client::ContentBlock::*;
+    match content {
+        Image { data, .. } | Audio { data, .. } => data.as_ref().map_or(0, String::len),
+        Resource { text, blob, .. } => {
+            text.as_ref().map_or(0, String::len) + blob.as_ref().map_or(0, String::len)
+        }
+        Text { text, .. } => text.len(),
+        ResourceLink(link) => link.uri.len(),
+    }
+}
+
+/// The attachments a sent message keeps, or why it cannot be sent: within the prompt's bounds,
+/// every file's text redacted as the message's own text is, every link and medium whole. Media
+/// cannot be redacted, so one that holds a saved secret is refused rather than sent or stored.
+pub(crate) fn accepted_attachments(
+    attachments: Vec<client::ContentBlock>,
+    redactor: &StreamRedactor,
+) -> Result<Vec<client::ContentBlock>, String> {
+    let edge: Vec<_> = attachments.into_iter().map(edge_block).collect();
+    let every = super::PromptCapabilities {
+        image: true,
+        audio: true,
+        embedded_context: true,
+    };
+    check_prompt_attachments(&edge, every, "The agent", redactor)?;
+    Ok(edge
+        .into_iter()
+        .map(|block| match content_block(block, redactor) {
+            client::ContentBlock::Image {
+                mime_type, data, ..
+            } => client::ContentBlock::Image {
+                mime_type,
+                data,
+                uri: None,
+            },
+            block => block,
+        })
+        .collect())
+}
+
+/// A Chat content block as the adapter sends it.
+fn edge_block(block: client::ContentBlock) -> super::ContentBlock {
+    use super::ContentBlock as Edge;
+    use client::ContentBlock;
+    match block {
+        ContentBlock::Text { text, truncated } => Edge::Text { text, truncated },
+        ContentBlock::Image {
+            mime_type,
+            data,
+            uri,
+        } => Edge::Image {
+            mime_type,
+            data,
+            uri,
+        },
+        ContentBlock::Audio { mime_type, data } => Edge::Audio { mime_type, data },
+        ContentBlock::ResourceLink(link) => Edge::ResourceLink(ToolLink {
+            uri: link.uri,
+            label: link.label,
+        }),
+        ContentBlock::Resource {
+            uri,
+            mime_type,
+            text,
+            blob,
+            truncated,
+        } => Edge::Resource {
+            uri,
+            mime_type,
+            text,
+            blob,
+            truncated,
+        },
+    }
 }
 
 /// The chosen modes, by option ID.
@@ -1967,50 +2127,13 @@ fn tool_content(
     content: Vec<artifactize_acp::ToolContent>,
     redactor: &StreamRedactor,
 ) -> Vec<client::ToolContent> {
-    use artifactize_acp::{ContentBlock as Edge, ToolContent as EdgeContent};
-    use client::ContentBlock;
+    use artifactize_acp::ToolContent as EdgeContent;
     let text = |text: String| redactor.redact_all(&text);
-    let whole = |value: String| (redactor.redact_all(&value) == value).then_some(value);
     content
         .into_iter()
         .map(|item| match item {
             EdgeContent::Content { content } => client::ToolContent::Content {
-                content: match content {
-                    Edge::Text { text: t, truncated } => ContentBlock::Text {
-                        text: text(t),
-                        truncated,
-                    },
-                    Edge::Image {
-                        mime_type,
-                        data,
-                        uri,
-                    } => ContentBlock::Image {
-                        mime_type: text(mime_type),
-                        data: data.and_then(whole),
-                        uri: uri.and_then(whole),
-                    },
-                    Edge::Audio { mime_type, data } => ContentBlock::Audio {
-                        mime_type: text(mime_type),
-                        data: data.and_then(whole),
-                    },
-                    Edge::ResourceLink(link) => ContentBlock::ResourceLink(client::Link {
-                        label: link.label.map(text),
-                        uri: whole(link.uri).unwrap_or_default(),
-                    }),
-                    Edge::Resource {
-                        uri,
-                        mime_type,
-                        text: body,
-                        blob,
-                        truncated,
-                    } => ContentBlock::Resource {
-                        uri: whole(uri).unwrap_or_default(),
-                        mime_type: mime_type.map(text),
-                        text: body.map(text),
-                        blob: blob.and_then(whole),
-                        truncated,
-                    },
-                },
+                content: content_block(content, redactor),
             },
             EdgeContent::Diff(diff) => client::ToolContent::Diff(redact_diff(diff, redactor)),
             EdgeContent::Terminal { terminal_id } => client::ToolContent::Terminal {
@@ -2020,6 +2143,54 @@ fn tool_content(
             },
         })
         .collect()
+}
+
+/// One content block as Chat keeps it, redacted again with Chat's own secrets: text is
+/// redacted, a URI or media that names a secret is left out whole.
+fn content_block(
+    content: artifactize_acp::ContentBlock,
+    redactor: &StreamRedactor,
+) -> client::ContentBlock {
+    use artifactize_acp::ContentBlock as Edge;
+    use client::ContentBlock;
+    let text = |text: String| redactor.redact_all(&text);
+    let whole = |value: String| (redactor.redact_all(&value) == value).then_some(value);
+    match content {
+        Edge::Text { text: t, truncated } => ContentBlock::Text {
+            text: text(t),
+            truncated,
+        },
+        Edge::Image {
+            mime_type,
+            data,
+            uri,
+        } => ContentBlock::Image {
+            mime_type: text(mime_type),
+            data: data.and_then(whole),
+            uri: uri.and_then(whole),
+        },
+        Edge::Audio { mime_type, data } => ContentBlock::Audio {
+            mime_type: text(mime_type),
+            data: data.and_then(whole),
+        },
+        Edge::ResourceLink(link) => ContentBlock::ResourceLink(client::Link {
+            label: link.label.map(text),
+            uri: whole(link.uri).unwrap_or_default(),
+        }),
+        Edge::Resource {
+            uri,
+            mime_type,
+            text: body,
+            blob,
+            truncated,
+        } => ContentBlock::Resource {
+            uri: whole(uri).unwrap_or_default(),
+            mime_type: mime_type.map(text),
+            text: body.map(text),
+            blob: blob.and_then(whole),
+            truncated,
+        },
+    }
 }
 
 fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> client::ToolDiff {

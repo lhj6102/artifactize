@@ -131,7 +131,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
-                let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}}});
+                let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}},
+                    "promptCapabilities":{"image":true,"audio":args.iter().any(|arg| arg == "--audio"),"embeddedContext":true}});
                 if saved_case {
                     capabilities["sessionCapabilities"] =
                         json!({"list":{}, "resume":{}, "close":{}});
@@ -205,6 +206,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "status":"completed","content":[
                             {"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
                             {"type":"diff","path":"b.rs","oldText":"c","newText":"d"},
+                            {"type":"content","content":{"type":"image","mimeType":"image/png","data":"aW1n"}},
+                            {"type":"content","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2"}},
+                            {"type":"content","content":{"type":"resource","resource":{"uri":"edit.txt","text":"Saved edit notes"}}},
                         ]}),
                     ] {
                         println!(
@@ -233,6 +237,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "session/prompt" => {
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if prompt.starts_with("attachments") {
+                    observe("prompt-blocks", request["params"]["prompt"].clone())?;
+                }
                 if let Some(count) = prompt.strip_prefix("fail ") {
                     let count: usize = count.parse()?;
                     eprint!("{}", "x".repeat(count));
@@ -292,6 +299,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "tool content" {
                     tool_content_events(&update, &prose, &secret);
+                } else if let Some(origin) = prompt.strip_prefix("message content ") {
+                    message_content_events(&update, &secret, origin);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
                 } else if prompt == "stop-late fixture" {
@@ -346,6 +355,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().flush()?;
     }
     Ok(())
+}
+
+/// Two agent messages told apart by their IDs, the first interrupted by a thought and carrying
+/// an image, an image whose bytes hold the secret, and the second a link.
+fn message_content_events(update: &impl Fn(Value), secret: &str, origin: &str) {
+    use base64::Engine as _;
+    let hidden = base64::engine::general_purpose::STANDARD.encode(format!("PNG pixels {secret}"));
+    for (kind, id, content) in [
+        (
+            "user_message_chunk",
+            "u1",
+            json!({"type":"image","mimeType":"image/png","data":"dXNlcg=="}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"text","text":"First message "}),
+        ),
+        (
+            "agent_thought_chunk",
+            "t1",
+            json!({"type":"text","text":"thinking"}),
+        ),
+        (
+            "agent_thought_chunk",
+            "t1",
+            json!({"type":"audio","mimeType":"audio/wav","data":"d2F2"}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"text","text":"continues."}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"image","mimeType":"image/png","data":"aW1n","uri":format!("{origin}/image.png")}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"image","mimeType":"image/png","data":hidden}),
+        ),
+        (
+            "agent_message_chunk",
+            "m2",
+            json!({"type":"text","text":"Second message."}),
+        ),
+        (
+            "agent_message_chunk",
+            "m2",
+            json!({"type":"resource","resource":{"uri":"note.txt","mimeType":"text/plain","text":"Agent note"}}),
+        ),
+        (
+            "agent_message_chunk",
+            "m2",
+            json!({"type":"resource_link","uri":format!("{origin}/guide"),"name":"guide"}),
+        ),
+    ] {
+        update(json!({"sessionUpdate":kind,"messageId":id,"content":content}));
+    }
 }
 
 fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
@@ -524,6 +594,21 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .to_string()
                     .contains("Ask about checkout")
                 {
+                    let contradictory = input["message"]["content"]
+                        .to_string()
+                        .contains("with a different native tool");
+                    let announced = if contradictory {
+                        "Read"
+                    } else {
+                        "AskUserQuestion"
+                    };
+                    println!(
+                        "{}",
+                        json!({"type":"stream_event", "session_id":id, "event":{
+                            "type":"content_block_start", "index":0,
+                            "content_block":{"type":"tool_use", "id":"tool-question", "name":announced, "input":{}}
+                        }})
+                    );
                     println!(
                         "{}",
                         json!({"type":"control_request", "request_id":"fixture-question", "request": {
@@ -537,9 +622,10 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         serde_json::from_str(&lines.next().ok_or("missing Claude answer")??)?;
                     assert_eq!(reply["response"]["request_id"], "fixture-question");
                     let response = &reply["response"]["response"];
-                    if input["message"]["content"]
-                        .to_string()
-                        .contains("then cancel")
+                    if contradictory
+                        || input["message"]["content"]
+                            .to_string()
+                            .contains("then cancel")
                         || input["message"]["content"]
                             .to_string()
                             .contains("then stop")

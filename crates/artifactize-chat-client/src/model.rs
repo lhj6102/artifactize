@@ -260,6 +260,18 @@ pub enum ToolContent {
     },
 }
 
+/// What an agent accepts in a message besides text and links, as it advertised it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
 /// Lifecycle state of a Chat tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -558,6 +570,10 @@ pub enum Block {
     Notice {
         text: String,
     },
+    /// A message's image, audio, resource or link, in its place among the message's text.
+    Content {
+        content: ContentBlock,
+    },
     Task {
         task: Task,
     },
@@ -600,6 +616,9 @@ pub enum TurnState {
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
     pub user: String,
+    /// What the user attached to the message: images, files and links, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ContentBlock>,
     pub blocks: Vec<Block>,
     pub state: TurnState,
 }
@@ -744,6 +763,8 @@ pub enum Item {
     },
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentBlock>,
     },
     Block {
         block: Box<Block>,

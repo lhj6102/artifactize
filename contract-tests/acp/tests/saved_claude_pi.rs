@@ -13,7 +13,7 @@ use std::{
 };
 
 use artifactize_acp::{
-    AgentId, Inventory, State, catalog,
+    AgentId, ContentBlock, Inventory, MessageRole, PromptCapabilities, State, catalog,
     transport::{
         Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
         verify_launch,
@@ -191,11 +191,15 @@ fn create_claude_store(config: &Path, home: &Path, cwd: &Path) {
         jsonl(
             &projects.join(format!("{id}.jsonl")),
             [
-                json!({"type":"user", "uuid":"root", "parentUuid":null, "cwd":directory, "sessionId":id, "message":{"content":"Earlier terminal question"}}),
+                json!({"type":"user", "uuid":"root", "parentUuid":null, "cwd":directory, "sessionId":id, "message":{"content":[
+                    {"type":"text", "text":"Earlier terminal question"},
+                    {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"aW1n"}},
+                ]}}),
                 json!({"type":"user", "uuid":"abandoned", "parentUuid":"root", "message":{"content":"Abandoned direction"}}),
                 json!({"type":"assistant", "uuid":"abandoned-reply", "parentUuid":"abandoned", "message":{"id":"old-reply", "content":[{"type":"text", "text":"Abandoned reply"}]}}),
                 json!({"type":"assistant", "uuid":"answer", "parentUuid":"root", "message":{"id":"active-reply", "content":[{"type":"text", "text":"Earlier terminal answer"}]}}),
-                json!({"type":"system", "subtype":"compact_boundary", "uuid":"boundary", "parentUuid":null, "logicalParentUuid":"answer"}),
+                json!({"type":"assistant", "uuid":"follow-up", "parentUuid":"answer", "message":{"id":"active-follow-up", "content":[{"type":"text", "text":"A separate saved reply"}]}}),
+                json!({"type":"system", "subtype":"compact_boundary", "uuid":"boundary", "parentUuid":null, "logicalParentUuid":"follow-up"}),
                 json!({"type":"user", "uuid":"summary", "parentUuid":"boundary", "isCompactSummary":true, "message":{"content":"Internal summary"}}),
                 json!({"type":"custom-title", "sessionId":id, "customTitle":title}),
             ],
@@ -244,11 +248,17 @@ fn create_pi_store(config: &Path, cwd: &Path) {
             &pi_path(&store, id),
             [
                 json!({"type":"session", "version":3, "cwd":directory, "id":id, "timestamp":"2025-01-01T00:00:00.000Z"}),
-                json!({"type":"message", "id":"root", "parentId":null, "message":{"role":"user", "content":"Earlier terminal question"}}),
+                json!({"type":"message", "id":"root", "parentId":null, "message":{"role":"user", "content":[
+                    {"type":"text", "text":"Earlier terminal question"},
+                    {"type":"image", "mimeType":"image/png", "data":"aW1n"},
+                ]}}),
                 json!({"type":"message", "id":"abandoned", "parentId":"root", "message":{"role":"user", "content":"Abandoned direction"}}),
                 json!({"type":"compaction", "id":"compact", "parentId":"root", "summary":"Internal context"}),
                 json!({"type":"message", "id":"answer", "parentId":"compact", "message":{"role":"assistant", "content":[
                     {"type":"text", "text":"Earlier terminal answer"}
+                ]}}),
+                json!({"type":"message", "id":"follow-up", "parentId":"answer", "message":{"role":"assistant", "content":[
+                    {"type":"text", "text":"A separate saved reply"}
                 ]}}),
                 json!({"type":"session_info", "name":"Terminal Pi"}),
             ],
@@ -321,6 +331,15 @@ async fn claude(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path) {
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     let initialized = connection.initialize().await.unwrap().capabilities;
     assert!(initialized.load_session && initialized.list_sessions && initialized.resume_session);
+    assert_eq!(
+        initialized.prompt,
+        PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true
+        },
+        "ACP-PROMPT-CONTENT: the built-in bridge advertises images and files"
+    );
     let first = connection.session_list(cwd, None).await.unwrap();
     let titles: BTreeMap<_, _> = first
         .sessions
@@ -359,7 +378,16 @@ async fn claude(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path) {
             .contains(&json!({"from":LIVE, "selected":id, "fork":true})),
         "ACP-SAVED-SESSIONS: the installed CLI forks the original into the reported session ID",
     );
-    assert_eq!(operation(events, "claude-native-prompt")[0]["session"], id);
+    assert_eq!(
+        operation(events, "claude-native-prompt")[0],
+        json!({"session":id,"prompt":[
+            {"type":"text", "text":"Continue from Chat"},
+            {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"aW1n"}},
+            {"type":"text", "text":"notes.txt"},
+            {"type":"text", "text":"\n<context ref=\"notes.txt\">\nAttached notes\n</context>"},
+        ]}),
+        "ACP-PROMPT-CONTENT: Claude Code receives the image and embedded file as native input"
+    );
     drop(connection);
     child.terminate().await;
 
@@ -382,6 +410,15 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     let initialized = connection.initialize().await.unwrap().capabilities;
     assert!(initialized.load_session && initialized.list_sessions && initialized.resume_session);
+    assert_eq!(
+        initialized.prompt,
+        PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true
+        },
+        "ACP-PROMPT-CONTENT: the built-in bridge advertises images and files"
+    );
     let first = connection.session_list(cwd, None).await.unwrap();
     assert_eq!(
         first.sessions.len(),
@@ -401,7 +438,13 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     assert!(!loaded.truncated);
     connection.session_close(PI).await.unwrap();
     let long = connection.session_replay(LONG_PI, cwd).await.unwrap();
-    assert_replayed(&long.history);
+    assert!(
+        matches!(long.history.as_slice(),
+            [SessionEvent::UserMessageChunk { text: user }, SessionEvent::AgentMessageChunk { text: answer }]
+            if user == "Earlier terminal question" && answer == "Earlier terminal answer"
+        ),
+        "ACP-SAVED-SESSIONS: a truncated replay retains the messages that follow the oversized record"
+    );
     assert!(
         long.truncated,
         "a skipped oversized native record is reported"
@@ -470,7 +513,14 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         operation(events, "pi-switch"),
         [json!({"id":PI,"path":pi_path(store, PI)})]
     );
-    assert_eq!(operation(events, "pi-native-prompt")[0]["session"], PI);
+    assert_eq!(
+        operation(events, "pi-native-prompt")[0],
+        json!({"session":PI,
+            "prompt":"Continue from Chat\n[Embedded Context] notes.txt (text/plain)\nAttached notes",
+            "images":[{"type":"image", "mimeType":"image/png", "data":"aW1n"}],
+        }),
+        "ACP-PROMPT-CONTENT: Pi receives the image and embedded file as native input"
+    );
     drop(connection);
     child.terminate().await;
     let extensions = operation(events, "pi-mcp-extension");
@@ -490,15 +540,36 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 fn assert_replayed(history: &[SessionEvent]) {
     assert!(
         matches!(history,
-        [SessionEvent::UserMessageChunk { text: user }, SessionEvent::AgentMessageChunk { text: answer }]
-        if user == "Earlier terminal question" && answer == "Earlier terminal answer"),
-        "ACP-SAVED-SESSIONS: load replays both sides of the original native conversation in order: {history:?}"
+        [SessionEvent::UserMessageChunk { text: user },
+         SessionEvent::MessageContent { role: MessageRole::User, content: ContentBlock::Image { data: Some(pixels), .. } },
+         SessionEvent::AgentMessageChunk { text: answer },
+         SessionEvent::NewMessage { role: MessageRole::Agent },
+         SessionEvent::AgentMessageChunk { text: follow_up }]
+        if user == "Earlier terminal question" && pixels == "aW1n" && answer == "Earlier terminal answer" && follow_up == "A separate saved reply"),
+        "ACP-MESSAGE-CONTENT: load retains the user's image and distinct consecutive Claude or Pi replies: {history:?}"
     );
 }
 
 async fn answer(connection: &mut Connection, session_id: &str) -> String {
     let prompt = connection
-        .start_prompt(session_id, "Continue from Chat")
+        .start_prompt_with(
+            session_id,
+            "Continue from Chat",
+            &[
+                ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some("aW1n".into()),
+                    uri: None,
+                },
+                ContentBlock::Resource {
+                    uri: "notes.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    text: Some("Attached notes".into()),
+                    blob: None,
+                    truncated: false,
+                },
+            ],
+        )
         .await
         .unwrap();
     let mut answer = String::new();

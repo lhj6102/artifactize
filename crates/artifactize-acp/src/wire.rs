@@ -57,8 +57,8 @@ pub use state::{SessionState, StateFollow};
 
 use super::{
     ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, ConfigSelection, ContentBlock,
-    PermissionOption, PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolContent,
-    ToolDiff, ToolExit, ToolLink, ToolLocation, ToolStatus,
+    MessageRole, PermissionOption, PermissionOptionKind, PlanStep, PlanStepStatus, Problem,
+    PromptCapabilities, ToolContent, ToolDiff, ToolExit, ToolLink, ToolLocation, ToolStatus,
 };
 
 /// Pinned ACP protocol version.
@@ -136,6 +136,12 @@ pub const DIFF_BYTES: usize = 512 * 1024;
 pub const MEDIA_BYTES: usize = 1024 * 1024;
 /// Maximum content items kept from one tool call update.
 pub const TOOL_CONTENT_ITEMS: usize = 100;
+/// Maximum attachments (images, files, links) sent with one prompt.
+pub const PROMPT_ATTACHMENTS: usize = 10;
+/// Maximum base64 media (images, audio, file blobs) attached to one prompt, all together.
+pub const PROMPT_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum text of the files attached to one prompt, all together.
+pub const PROMPT_CONTEXT_BYTES: usize = 256 * 1024;
 /// Maximum commands whose live output is redacted at once; the oldest is flushed first.
 const OPEN_TERMINALS: usize = 64;
 /// Maximum persisted final answer text per turn.
@@ -188,6 +194,8 @@ pub struct AgentCapabilities {
     /// The ways the agent signs itself in through ACP `authenticate`; a method that needs the
     /// client to run a terminal is not among them.
     pub auth_methods: Vec<crate::AuthMethod>,
+    /// What the agent accepts in a prompt besides text and links.
+    pub prompt: PromptCapabilities,
 }
 
 /// Typed result of `initialize`.
@@ -246,6 +254,17 @@ pub enum SessionEvent {
     },
     AgentThoughtChunk {
         text: String,
+    },
+    /// A message's non-text content (an image, audio, a resource or a link), in its place among
+    /// the message's text, bounded and redacted.
+    MessageContent {
+        role: MessageRole,
+        content: ContentBlock,
+    },
+    /// The next content of `role` belongs to a new message: the agent named a different message
+    /// than the one before, so the two never run together.
+    NewMessage {
+        role: MessageRole,
     },
     ToolCall {
         call_id: String,
@@ -319,6 +338,29 @@ pub struct AppliedConfig {
     pub live_options: Vec<ConfigOption>,
     pub effective_selections: Vec<ConfigSelection>,
     pub notices: Vec<String>,
+}
+
+/// One parsed line, as only the reader sees it: a message chunk still names its message.
+enum Parsed {
+    Frame(WireFrame),
+    Chunk {
+        session_id: String,
+        role: MessageRole,
+        message_id: Option<String>,
+        event: SessionEvent,
+    },
+}
+
+impl Parsed {
+    #[cfg(test)]
+    fn into_frame(self) -> WireFrame {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Chunk {
+                session_id, event, ..
+            } => WireFrame::Update { session_id, event },
+        }
+    }
 }
 
 /// Frames delivered in strict FIFO receive order from the single stdout reader task.
@@ -794,6 +836,10 @@ impl Connection {
                 .system_prompt
                 .is_some(),
             auth_methods: auth_methods(result.auth_methods, &self.redactor),
+            prompt: match result.agent_capabilities.prompt_capabilities {
+                Some(RawPromptCapabilities::Offered(offered)) => offered,
+                _ => PromptCapabilities::default(),
+            },
         };
         self.capabilities = Some(capabilities.clone());
         Ok(Initialized { capabilities })
@@ -1349,12 +1395,43 @@ impl Connection {
     }
 
     pub async fn start_prompt(&mut self, session_id: &str, text: &str) -> Result<u64, Problem> {
+        self.start_prompt_with(session_id, text, &[]).await
+    }
+
+    /// Whether this agent accepts `attachments` with a prompt, and why not
+    /// ([`prompt_attachments`]).
+    pub fn check_attachments(&self, attachments: &[ContentBlock]) -> Result<(), Problem> {
+        self.attachment_blocks(attachments).map(drop)
+    }
+
+    fn attachment_blocks(&self, attachments: &[ContentBlock]) -> Result<Vec<Value>, Problem> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let accepts = self
+            .capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.prompt)
+            .unwrap_or_default();
+        prompt_attachments(attachments, accepts, &self.agent_name, &self.redactor)
+            .map_err(Problem::Failed)
+    }
+
+    /// Send a prompt: its text, then its attachments in order.
+    pub async fn start_prompt_with(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        attachments: &[ContentBlock],
+    ) -> Result<u64, Problem> {
+        let mut prompt = vec![json!({ "type": "text", "text": self.redactor.redact_all(text) })];
+        prompt.extend(self.attachment_blocks(attachments)?);
         let result = self
             .send_request(
                 Request::Prompt,
                 json!({
                     "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": self.redactor.redact_all(text) }],
+                    "prompt": prompt,
                 }),
             )
             .await;
@@ -1885,9 +1962,10 @@ impl IsolatedConnection {
         }
     }
 
+    /// The agent's models, its options and what it accepts in a prompt.
     pub(crate) async fn inspect_models(
         &mut self,
-    ) -> Result<(Vec<ListedModel>, Vec<ConfigOption>), Problem> {
+    ) -> Result<(Vec<ListedModel>, Vec<ConfigOption>, PromptCapabilities), Problem> {
         let cwd = self.connection.outbound.cwd().to_owned();
         let (models, mut options) = self.connection.inspect_models(&cwd).await?;
         if self.kind == Some(crate::native::Kind::Codex) {
@@ -1901,7 +1979,12 @@ impl IsolatedConnection {
                     .retain(|choice| !crate::native::is_codex_profile(&choice.value));
             }
         }
-        Ok((models, options))
+        let prompt = self
+            .connection
+            .capabilities()
+            .map(|capabilities| capabilities.prompt)
+            .unwrap_or_default();
+        Ok((models, options, prompt))
     }
 
     pub(crate) async fn logout(&mut self) -> Result<(), Problem> {
@@ -1988,6 +2071,7 @@ async fn stdout_reader_loop(
     let mut line = Vec::new();
     let mut text = TextStream::new(redactor.clone());
     let mut terminals = TerminalStreams::new(redactor.clone());
+    let mut messages = MessageIds::default();
     loop {
         line.clear();
         let read = match (&mut reader)
@@ -2027,8 +2111,31 @@ async fn stdout_reader_loop(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let parsed = match parse_frame(&line, &redactor, &signals) {
-            Ok(Some(frame)) => frame,
+        let parsed = match parse_line(&line, &redactor, &signals) {
+            Ok(Some(Parsed::Chunk {
+                session_id,
+                role,
+                message_id,
+                event,
+            })) => {
+                signals.rx_lines.fetch_add(1, Ordering::SeqCst);
+                if !push_chunk(
+                    &tx,
+                    (&mut text, &mut terminals, &mut messages),
+                    session_id,
+                    (role, message_id),
+                    event,
+                )
+                .await
+                {
+                    return;
+                }
+                signals
+                    .thought_pending
+                    .store(text.redactor.has_pending(), Ordering::SeqCst);
+                continue;
+            }
+            Ok(Some(Parsed::Frame(frame))) => frame,
             Ok(None) => {
                 signals.rx_lines.fetch_add(1, Ordering::SeqCst);
                 continue;
@@ -2068,30 +2175,6 @@ async fn stdout_reader_loop(
         }
 
         match parsed {
-            WireFrame::Update {
-                session_id,
-                event: SessionEvent::UserMessageChunk { text: chunk },
-            } => {
-                if !text.push(&tx, session_id, TextKind::User, &chunk).await {
-                    return;
-                }
-            }
-            WireFrame::Update {
-                session_id,
-                event: SessionEvent::AgentMessageChunk { text: chunk },
-            } => {
-                if !text.push(&tx, session_id, TextKind::Message, &chunk).await {
-                    return;
-                }
-            }
-            WireFrame::Update {
-                session_id,
-                event: SessionEvent::AgentThoughtChunk { text: chunk },
-            } => {
-                if !text.push(&tx, session_id, TextKind::Thought, &chunk).await {
-                    return;
-                }
-            }
             WireFrame::TerminalOutput {
                 session_id,
                 call_id,
@@ -2144,6 +2227,71 @@ async fn stdout_reader_loop(
         signals
             .thought_pending
             .store(text.redactor.has_pending(), Ordering::SeqCst);
+    }
+}
+
+/// Send one message chunk on: text through its role's redacted stream, other content after the
+/// text before it, and first a new message's start when it names another message.
+async fn push_chunk(
+    tx: &mpsc::Sender<WireFrame>,
+    (text, terminals, messages): (&mut TextStream, &mut TerminalStreams, &mut MessageIds),
+    session_id: String,
+    (role, message_id): (MessageRole, Option<String>),
+    event: SessionEvent,
+) -> bool {
+    if messages.starts_new(&session_id, role, message_id) {
+        // The message before has ended: what it held back is its own end.
+        if !text.finish(tx).await
+            || !terminals
+                .forward(tx, session_id.clone(), SessionEvent::NewMessage { role })
+                .await
+        {
+            return false;
+        }
+    }
+    match event {
+        SessionEvent::UserMessageChunk { text: chunk } => {
+            text.push(tx, session_id, TextKind::User, &chunk).await
+        }
+        SessionEvent::AgentMessageChunk { text: chunk } => {
+            text.push(tx, session_id, TextKind::Message, &chunk).await
+        }
+        SessionEvent::AgentThoughtChunk { text: chunk } => {
+            text.push(tx, session_id, TextKind::Thought, &chunk).await
+        }
+        event => {
+            text.barrier();
+            terminals.forward(tx, session_id, event).await
+        }
+    }
+}
+
+/// The message each role's last chunk named, per session, to tell where one message ends and
+/// the next of the same role begins. Only a change between two named messages is a boundary.
+#[derive(Default)]
+struct MessageIds {
+    last: Vec<(String, MessageRole, Option<String>)>,
+}
+
+impl MessageIds {
+    /// Sessions whose messages are told apart at once; the oldest is forgotten first.
+    const SESSIONS: usize = 16;
+
+    fn starts_new(&mut self, session: &str, role: MessageRole, id: Option<String>) -> bool {
+        let at = self
+            .last
+            .iter()
+            .position(|(known, known_role, _)| known == session && *known_role == role);
+        let new = at.is_some_and(
+            |at| matches!((&self.last[at].2, &id), (Some(last), Some(id)) if last != id),
+        );
+        if let Some(at) = at {
+            self.last.remove(at);
+        } else if self.last.len() == Self::SESSIONS * 3 {
+            self.last.remove(0);
+        }
+        self.last.push((session.to_owned(), role, id));
+        new
     }
 }
 
@@ -2346,19 +2494,19 @@ impl TerminalStreams {
 /// Pure edge parser turning one JSON-RPC line into a typed [`WireFrame`] (`T-PARSE-AT-EDGE`).
 #[cfg(test)]
 fn parse_wire_frame(bytes: &[u8], redactor: &StreamRedactor) -> Result<Option<WireFrame>, String> {
-    parse_frame(bytes, redactor, &ReaderSignals::default())
+    parse_line(bytes, redactor, &ReaderSignals::default()).map(|line| line.map(Parsed::into_frame))
 }
 
-fn parse_frame(
+fn parse_line(
     bytes: &[u8],
     redactor: &StreamRedactor,
     signals: &ReaderSignals,
-) -> Result<Option<WireFrame>, String> {
+) -> Result<Option<Parsed>, String> {
     let incoming: RawIncoming<'_> = match serde_json::from_slice(bytes) {
         Ok(incoming) => incoming,
         // JSON-RPC is UTF-8. Only the agent's human sign-in banner uses native output text.
         Err(_) if platform::output_text(bytes).starts_with(AUTH_LINK_MARKER) => {
-            return Ok(Some(WireFrame::SignedOut));
+            return Ok(Some(Parsed::Frame(WireFrame::SignedOut)));
         }
         Err(error) => {
             return Err(safe_label(
@@ -2389,14 +2537,14 @@ fn parse_frame(
                     prompt: signals.active_prompt_id.load(Ordering::SeqCst),
                     connection: 0,
                 };
-                Ok(Some(WireFrame::QuestionRequest {
+                Ok(Some(Parsed::Frame(WireFrame::QuestionRequest {
                     session_id: request.session_id,
                     question: IncomingQuestion {
                         id,
                         fields,
                         blocking: request.blocking,
                     },
-                }))
+                })))
             }
             (None, question::WITHDRAW) if signals.bundled => {
                 let request: question::Withdrawal = incoming
@@ -2414,10 +2562,10 @@ fn parse_frame(
                     prompt: signals.active_prompt_id.load(Ordering::SeqCst),
                     connection: 0,
                 };
-                Ok(Some(WireFrame::QuestionWithdrawn {
+                Ok(Some(Parsed::Frame(WireFrame::QuestionWithdrawn {
                     session_id: request.session_id,
                     id,
-                }))
+                })))
             }
             (Some(id), "session/request_permission") => {
                 let params = incoming
@@ -2426,20 +2574,29 @@ fn parse_frame(
                     .ok_or("ACP agent sent malformed session/request_permission parameters.")?;
                 let mut request = normalize_permission(id, params, redactor);
                 request.rpc_id.observed_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
-                Ok(Some(WireFrame::PermissionRequest(request)))
+                Ok(Some(Parsed::Frame(WireFrame::PermissionRequest(request))))
             }
-            (Some(id), _) => Ok(Some(WireFrame::UnknownServerRequest {
+            (Some(id), _) => Ok(Some(Parsed::Frame(WireFrame::UnknownServerRequest {
                 id,
                 #[cfg(test)]
                 method,
-            })),
+            }))),
             (None, "session/update") => {
                 let mut update: RawUpdateNotification = incoming
                     .params
                     .and_then(|raw| serde_json::from_str(raw.get()).ok())
                     .ok_or("ACP agent sent malformed session/update notification.")?;
                 let output = update.update.take_terminal_output();
+                let chunk = update.update.message();
                 let event = normalize_update(update.update, redactor);
+                if let Some((role, message_id)) = chunk {
+                    return Ok(event.map(|event| Parsed::Chunk {
+                        session_id: update.session_id,
+                        role,
+                        message_id,
+                        event,
+                    }));
+                }
                 Ok(match output {
                     Some((call_id, output)) => Some(WireFrame::TerminalOutput {
                         session_id: update.session_id,
@@ -2452,7 +2609,8 @@ fn parse_frame(
                         session_id: update.session_id,
                         event,
                     }),
-                })
+                }
+                .map(Parsed::Frame))
             }
             (None, _) => Ok(None),
         };
@@ -2476,14 +2634,14 @@ fn parse_frame(
     match (incoming.result, incoming.error) {
         (Some(result), None) => request
             .decode(result)
-            .map(|reply| Some(WireFrame::Response { id, reply })),
+            .map(|reply| Some(Parsed::Frame(WireFrame::Response { id, reply }))),
         (None, Some(error)) => {
             let error: RawRpcError<'_> = serde_json::from_str(error.get())
                 .map_err(|_| "ACP agent sent a malformed JSON-RPC error.")?;
-            Ok(Some(WireFrame::Error {
+            Ok(Some(Parsed::Frame(WireFrame::Error {
                 id,
                 error: Box::new(error.normalize(redactor)),
-            }))
+            })))
         }
         _ => Err("ACP agent sent an invalid JSON-RPC response envelope.".into()),
     }
@@ -2641,8 +2799,18 @@ struct RawCapabilities {
     session_capabilities: RawSessionCapabilities,
     #[serde(default)]
     auth: RawAuthCapabilities,
+    #[serde(default)]
+    prompt_capabilities: Option<RawPromptCapabilities>,
     #[serde(default, rename = "_meta")]
     meta: RawAgentMeta,
+}
+
+/// A malformed `promptCapabilities` offers nothing beyond text and links.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPromptCapabilities {
+    Offered(PromptCapabilities),
+    Other(serde::de::IgnoredAny),
 }
 
 #[derive(Default, Deserialize)]
@@ -2986,12 +3154,18 @@ struct RawUpdateNotification {
 enum RawUpdate {
     UserMessageChunk {
         content: RawContentBlock,
+        #[serde(rename = "messageId", default)]
+        message_id: Option<String>,
     },
     AgentMessageChunk {
         content: RawContentBlock,
+        #[serde(rename = "messageId", default)]
+        message_id: Option<String>,
     },
     AgentThoughtChunk {
         content: RawContentBlock,
+        #[serde(rename = "messageId", default)]
+        message_id: Option<String>,
     },
     ToolCall {
         #[serde(rename = "toolCallId")]
@@ -3334,6 +3508,17 @@ impl RawToolFields {
 }
 
 impl RawUpdate {
+    /// For a message chunk, whose it is and the message the agent said it belongs to.
+    fn message(&mut self) -> Option<(MessageRole, Option<String>)> {
+        let (role, message_id) = match self {
+            Self::UserMessageChunk { message_id, .. } => (MessageRole::User, message_id),
+            Self::AgentMessageChunk { message_id, .. } => (MessageRole::Agent, message_id),
+            Self::AgentThoughtChunk { message_id, .. } => (MessageRole::Thought, message_id),
+            _ => return None,
+        };
+        Some((role, message_id.take()))
+    }
+
     fn take_terminal_output(&mut self) -> Option<(String, RawTerminalData)> {
         match self {
             Self::ToolCall {
@@ -3420,7 +3605,7 @@ fn extract_tool_content(items: Vec<RawToolContent>, redactor: &StreamRedactor) -
         (bounded, truncated)
     };
     let keep_media = |data: String, room: &mut usize| {
-        (data.len() <= *room && redactor.redact_all(&data) == data).then(|| {
+        (data.len() <= *room && media_is_clean(&data, redactor)).then(|| {
             *room -= data.len();
             data
         })
@@ -3516,6 +3701,165 @@ fn extract_tool_content(items: Vec<RawToolContent>, redactor: &StreamRedactor) -
             .push(ToolContent::Content { content: block });
     }
     extracted
+}
+
+/// One message chunk: its text as the text chunk of its role, anything else as content of its
+/// own, each bounded alone like a tool call's (the turn's budget bounds them together).
+fn message_chunk(
+    role: MessageRole,
+    content: RawContentBlock,
+    redactor: &StreamRedactor,
+) -> Option<SessionEvent> {
+    let content = match content {
+        RawContentBlock::Text { text } => {
+            return Some(match role {
+                MessageRole::User => SessionEvent::UserMessageChunk { text },
+                MessageRole::Agent => SessionEvent::AgentMessageChunk { text },
+                MessageRole::Thought => SessionEvent::AgentThoughtChunk { text },
+            });
+        }
+        content => content,
+    };
+    let Extracted { content, .. } =
+        extract_tool_content(vec![RawToolContent::Content { content }], redactor);
+    match content.into_iter().next() {
+        Some(ToolContent::Content { content }) => {
+            Some(SessionEvent::MessageContent { role, content })
+        }
+        _ => None,
+    }
+}
+
+/// Base64 media is kept or sent only whole, so a secret inside it could not be redacted: media
+/// whose text, or whose decoded bytes read as text, contain a known secret is left out. Data that
+/// is not base64 is not media and is left out too.
+pub(crate) fn media_is_clean(data: &str, redactor: &StreamRedactor) -> bool {
+    use base64::Engine as _;
+    if redactor.redact_all(data) != data {
+        return false;
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return false;
+    };
+    let decoded = String::from_utf8_lossy(&bytes);
+    redactor.redact_all(&decoded) == decoded
+}
+
+/// Images a prompt may carry: the raster types every built-in agent's CLI reads.
+pub const PROMPT_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Why `attachments` cannot be sent with a prompt to `agent`, which accepts `accepts`
+/// ([`prompt_attachments`]). A caller without the agent's capabilities checks with all of them.
+pub fn check_prompt_attachments(
+    attachments: &[ContentBlock],
+    accepts: PromptCapabilities,
+    agent: &str,
+    redactor: &StreamRedactor,
+) -> Result<(), String> {
+    prompt_attachments(attachments, accepts, agent, redactor).map(drop)
+}
+
+/// The ACP blocks a prompt's attachments become, or why they cannot be sent to an agent that
+/// accepts `accepts`. Each kind goes only to an agent that advertised it (a link to any). The
+/// attachments together stay within [`PROMPT_ATTACHMENTS`], [`PROMPT_MEDIA_BYTES`] and
+/// [`PROMPT_CONTEXT_BYTES`]. A file's text is redacted like the prompt's own text; media cannot
+/// be redacted, so one that holds a known secret is refused, as is a link that names one.
+pub(crate) fn prompt_attachments(
+    attachments: &[ContentBlock],
+    accepts: PromptCapabilities,
+    agent: &str,
+    redactor: &StreamRedactor,
+) -> Result<Vec<Value>, String> {
+    if attachments.len() > PROMPT_ATTACHMENTS {
+        return Err(format!(
+            "A message can carry at most {PROMPT_ATTACHMENTS} attachments."
+        ));
+    }
+    let mut media = 0usize;
+    let mut context = 0usize;
+    let mut checked_media = |kind: &str, data: Option<&String>| -> Result<String, String> {
+        let data = data.ok_or_else(|| format!("An attached {kind} has no content."))?;
+        media = media.saturating_add(data.len());
+        if media > PROMPT_MEDIA_BYTES {
+            return Err(format!(
+                "Attached images and files can hold at most {} MiB together.",
+                PROMPT_MEDIA_BYTES / (1024 * 1024)
+            ));
+        }
+        if !media_is_clean(data, redactor) {
+            return Err(format!(
+                "An attached {kind} contains a saved secret or is not valid data, so it was not sent."
+            ));
+        }
+        Ok(data.clone())
+    };
+    let refused = |what: &str| format!("{agent} does not accept {what} in a message.");
+    attachments
+        .iter()
+        .map(|attachment| match attachment {
+            ContentBlock::Image { mime_type, data, .. } => {
+                if !accepts.image {
+                    return Err(refused("images"));
+                }
+                if !PROMPT_IMAGE_TYPES.contains(&mime_type.as_str()) {
+                    return Err("Only PNG, JPEG, GIF or WebP images can be attached.".into());
+                }
+                let data = checked_media("image", data.as_ref())?;
+                Ok(json!({"type": "image", "mimeType": mime_type, "data": data}))
+            }
+            ContentBlock::Audio { mime_type, data } => {
+                if !accepts.audio {
+                    return Err(refused("audio"));
+                }
+                let data = checked_media("recording", data.as_ref())?;
+                Ok(json!({"type": "audio", "mimeType": safe_label(redactor, mime_type), "data": data}))
+            }
+            ContentBlock::ResourceLink(link) => {
+                let kept = tool_link(redactor, link.uri.clone(), link.label.clone())
+                    .ok_or("An attached link is empty, too long or contains a saved secret.")?;
+                let name = kept.label.unwrap_or_else(|| kept.uri.clone());
+                Ok(json!({"type": "resource_link", "uri": kept.uri, "name": name}))
+            }
+            ContentBlock::Resource {
+                uri,
+                mime_type,
+                text,
+                blob,
+                ..
+            } => {
+                if !accepts.embedded_context {
+                    return Err(refused("attached files"));
+                }
+                let uri = tool_link(redactor, uri.clone(), None)
+                    .ok_or("An attached file's name is empty, too long or contains a saved secret.")?
+                    .uri;
+                let mut resource = json!({"uri": uri});
+                if let Some(mime) = mime_type {
+                    resource["mimeType"] = json!(safe_label(redactor, mime));
+                }
+                match (text, blob) {
+                    (Some(text), None) => {
+                        context = context.saturating_add(text.len());
+                        if context > PROMPT_CONTEXT_BYTES {
+                            return Err(format!(
+                                "Attached files can hold at most {} KiB of text together.",
+                                PROMPT_CONTEXT_BYTES / 1024
+                            ));
+                        }
+                        resource["text"] = json!(redactor.redact_all(text));
+                    }
+                    (None, blob @ Some(_)) => {
+                        resource["blob"] = json!(checked_media("file", blob.as_ref())?);
+                    }
+                    _ => return Err("An attached file must hold either text or data.".into()),
+                }
+                Ok(json!({"type": "resource", "resource": resource}))
+            }
+            ContentBlock::Text { .. } => {
+                Err("A message's text is not an attachment.".into())
+            }
+        })
+        .collect()
 }
 
 /// Text past the update's bound was left out: the text kept before it says it was cut.
@@ -3616,15 +3960,15 @@ fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
 
 fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<SessionEvent> {
     match raw {
-        RawUpdate::UserMessageChunk {
-            content: RawContentBlock::Text { text },
-        } => Some(SessionEvent::UserMessageChunk { text }),
-        RawUpdate::AgentMessageChunk {
-            content: RawContentBlock::Text { text },
-        } => Some(SessionEvent::AgentMessageChunk { text }),
-        RawUpdate::AgentThoughtChunk {
-            content: RawContentBlock::Text { text },
-        } => Some(SessionEvent::AgentThoughtChunk { text }),
+        RawUpdate::UserMessageChunk { content, .. } => {
+            message_chunk(MessageRole::User, content, redactor)
+        }
+        RawUpdate::AgentMessageChunk { content, .. } => {
+            message_chunk(MessageRole::Agent, content, redactor)
+        }
+        RawUpdate::AgentThoughtChunk { content, .. } => {
+            message_chunk(MessageRole::Thought, content, redactor)
+        }
         RawUpdate::ToolCall {
             tool_call_id,
             title,

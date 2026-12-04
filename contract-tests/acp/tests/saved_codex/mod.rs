@@ -1,7 +1,7 @@
 use super::{
-    AgentId, DECOY_IMAGE, Inventory, Path, SessionEvent, State, agent_answer, copy_image,
-    copy_native, executable_name, make_directory, observations, run_catalog_case_with, trust,
-    verify_launch,
+    AgentId, DECOY_IMAGE, Inventory, Path, SessionEvent, State, agent_answer, agent_answer_with,
+    copy_image, copy_native, executable_name, make_directory, observations, run_catalog_case_with,
+    trust, verify_launch,
 };
 use std::{
     io::{BufRead, BufReader},
@@ -9,7 +9,8 @@ use std::{
 };
 
 use artifactize_acp::{
-    ConfigCategory, ConfigSelection, ContentBlock, ToolContent, ToolLink, catalog,
+    ConfigCategory, ConfigSelection, ContentBlock, MessageRole, PromptCapabilities, ToolContent,
+    ToolLink, catalog,
     transport::{Connection, McpServer, PromptFrame, QuestionAnswer, StopReason},
 };
 use serde_json::{Value, json};
@@ -169,6 +170,18 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         "ACP-CODEX-MODES: no override masks the saved native profile"
     );
 
+    let first_turn = records("codex-turn-settings").next().unwrap();
+    let input = first_turn["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["text"], "Continue from Chat");
+    assert_eq!(
+        input[1],
+        json!({"type":"image","url":"data:image/png;base64,aW1n"})
+    );
+    assert_eq!(
+        input[2]["text"], "notes.txt\n<context ref=\"notes.txt\">\nAttached notes\n</context>",
+        "ACP-PROMPT-CONTENT: Codex receives the image and embedded file as native input"
+    );
     let turn_modes: Vec<_> = records("codex-turn-settings")
         .map(|params| json!({
             "threadId": params["threadId"], "approvalPolicy": params["approvalPolicy"],
@@ -319,9 +332,23 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     .unwrap();
     let launch = verify_launch(state, workspace, &id).unwrap().unwrap();
     let availability = catalog::probe_agent(&id, state, Some(workspace), true).await;
-    let catalog::AgentAvailability::Ready { config_options, .. } = availability else {
+    let catalog::AgentAvailability::Ready {
+        config_options,
+        prompt,
+        ..
+    } = availability
+    else {
         panic!("Codex model probe did not succeed: {availability:?}");
     };
+    assert_eq!(
+        prompt,
+        PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: true
+        },
+        "ACP-PROMPT-CONTENT: Codex advertises images and files in the agent listing"
+    );
     assert!(
         config_options
             .iter()
@@ -385,16 +412,19 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     assert!(
         matches!(loaded.history.as_slice(), [
             SessionEvent::UserMessageChunk { text: question },
+            SessionEvent::MessageContent { role: MessageRole::User, content: ContentBlock::Image { mime_type, data: Some(image), uri: None } },
             SessionEvent::ToolCall { content, links, .. },
             SessionEvent::AgentMessageChunk { text: answer },
-        ] if question == QUESTION && answer == REPLY
+            SessionEvent::NewMessage { role: MessageRole::Agent },
+            SessionEvent::AgentMessageChunk { text: follow_up },
+        ] if question == QUESTION && answer == REPLY && follow_up == "A separate saved reply"
+            && mime_type == "image/png" && image == "aW1n"
             && matches!(content.as_slice(), [
                 ToolContent::Content { content: ContentBlock::Text { text, .. } },
                 ToolContent::Content { content: ContentBlock::ResourceLink(link) },
             ] if text == "See the saved guide." && links == std::slice::from_ref(link))
             && links == &[ToolLink { uri: "notes:saved%2Fguide".into(), label: Some("Guide ([REDACTED])".into()) }]),
-        "ACP-SAVED-SESSIONS / ACP-REDACTED: load returns the terminal's typed conversation in order \
-         with the safe link intact and no secret-bearing URI: {:?}",
+        "ACP-MESSAGE-CONTENT / ACP-REDACTED: replay keeps the user's image, separate replies, and the safe link without the secret-bearing URI: {:?}",
         loaded.history,
     );
     drop(connection);
@@ -413,7 +443,26 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "permission-profile:terminal-project",
     );
     assert_eq!(
-        agent_answer(&mut connection, THREAD, "Continue from Chat").await,
+        agent_answer_with(
+            &mut connection,
+            THREAD,
+            "Continue from Chat",
+            &[
+                ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some("aW1n".into()),
+                    uri: None
+                },
+                ContentBlock::Resource {
+                    uri: "notes.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    text: Some("Attached notes".into()),
+                    blob: None,
+                    truncated: false
+                },
+            ]
+        )
+        .await,
         CONTINUATION
     );
     drop(connection);

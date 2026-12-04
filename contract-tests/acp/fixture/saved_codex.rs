@@ -93,14 +93,18 @@ fn respond(
                 if params["cursor"].is_null() {
                     assert_eq!(params["limit"], 1);
                     json!({"data":[
-                        {"item":{"type":"agentMessage", "id":"saved-reply", "text":terminal["reply"]}},
+                        {"item":{"type":"agentMessage", "id":"saved-follow-up", "text":"A separate saved reply"}},
                     ], "nextCursor":"before-saved-reply"})
                 } else {
                     assert_eq!(params["cursor"], "before-saved-reply");
                     json!({"data":[
+                        {"item":{"type":"agentMessage", "id":"saved-reply", "text":terminal["reply"]}},
                         {"item":{"type":"mcpToolCall", "id":"saved-tool", "server":"handbook", "tool":"find",
                             "status":"completed", "result":terminal["toolResult"], "error":null}},
-                        {"item":{"type":"userMessage", "content":[{"type":"text", "text":terminal["question"]}]}},
+                        {"item":{"type":"userMessage", "id":"saved-question", "content":[
+                            {"type":"text", "text":terminal["question"]},
+                            {"type":"image", "url":"data:image/png;name=terminal.png;base64,aW1n"},
+                        ]}},
                     ]})
                 }
             }

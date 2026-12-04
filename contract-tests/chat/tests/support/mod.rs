@@ -92,7 +92,12 @@ fn binaries() -> &'static Binaries {
 }
 
 pub fn daemon(state: &Path) -> Command {
-    let mut command = Command::new(&binaries().daemon);
+    daemon_release(&binaries().daemon, state)
+}
+
+/// The daemon `binary`, a release of it, serving `state` as the fixture serves its own.
+pub fn daemon_release(binary: &Path, state: &Path) -> Command {
+    let mut command = Command::new(binary);
     command
         .arg("__serve")
         .arg(state)
@@ -155,6 +160,13 @@ impl Fixture {
     ) -> Self {
         let mut daemon = daemon(&state);
         prepare(&mut daemon, root.path(), &state);
+        Self::start_command(root, state, daemon).await
+    }
+    /// The fixture served by another release of the daemon.
+    pub async fn start_release(binary: &Path) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("verify.chat");
+        let daemon = daemon_release(binary, &state);
         Self::start_command(root, state, daemon).await
     }
     pub async fn start_with_store_audit(provider: &str) -> (Self, StoreAudit) {
@@ -562,6 +574,7 @@ impl Fixture {
                 id: id.clone(),
                 text: text.into(),
                 target: None,
+                attachments: Vec::new(),
             })
             .await
             .unwrap();

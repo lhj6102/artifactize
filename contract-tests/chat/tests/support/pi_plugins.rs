@@ -64,6 +64,7 @@ async fn cd_pi_uses_chat_plugins_in_its_admitted_workspace() {
         .call(Request::Send {
             id: session.id.clone(),
             text: "before trust".into(),
+            attachments: Vec::new(),
             target: None,
         })
         .await;

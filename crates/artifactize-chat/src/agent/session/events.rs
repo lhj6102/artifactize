@@ -69,6 +69,11 @@ pub enum Kind {
     Notice {
         text: String,
     },
+    /// Display-only ACP message content other than text (an image, audio, a resource or a
+    /// link), in its place among the turn's prose.
+    AcpContent {
+        content: artifactize_chat_client::ContentBlock,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,4 +414,7 @@ pub struct Send {
     /// next turn hands off from it when the picker chose another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// What the user attached to the message, bounded when it was sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<artifactize_chat_client::ContentBlock>,
 }

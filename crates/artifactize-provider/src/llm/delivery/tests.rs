@@ -103,6 +103,22 @@ fn delivery_checks_rotated_credentials_and_joins_completed_text_items() {
 }
 
 #[test]
+fn a_rotation_during_delivery_withholds_the_rest_of_the_projected_batch() {
+    use std::cell::RefCell;
+    const NEXT_KEY: &str = "newly-managed-credential";
+    let inventory = RefCell::new(Inventory::default());
+    let sink = Sink::with_inventory(Inventory::default());
+    sink.finished(DeliveryKind::Text, Block::text(0), "first".into());
+    sink.finished(DeliveryKind::Text, Block::text(1), NEXT_KEY.into());
+    let mut observed = Vec::new();
+    sink.deliver_using(1, 1, || inventory.borrow().clone(), &mut |delivery| {
+        observed.push(delivery.text);
+        *inventory.borrow_mut() = Inventory::new([NEXT_KEY.to_owned()]);
+    });
+    assert_eq!(observed, ["first"]);
+}
+
+#[test]
 fn a_rotation_cannot_finish_a_longer_key_across_published_deltas() {
     const OLD: &str = "old-key!";
     const HEAD: &str = "replacement-key-";

@@ -434,7 +434,21 @@ impl Claude {
         else {
             return self.reply_to_control(request_id, request).await;
         };
-        if tool_name == "AskUserQuestion" {
+        if tool_name == question::TOOL {
+            // The pinned CLI streams the native tool-use block separately from its
+            // `can_use_tool` callback. A callback must not identify its own question.
+            if !updates.questions.take(&tool_use_id) {
+                return self
+                    .send(&wire::reply(
+                        &request_id,
+                        json!({
+                            "behavior": "deny", "toolUseID": tool_use_id,
+                            "message": "This callback does not match a native questionnaire.",
+                            "decisionClassification": "user_reject",
+                        }),
+                    ))
+                    .await;
+            }
             let answered = if let Some(fields) = question::fields(&input) {
                 turn.question(turn.interaction_id(), &fields, true)
                     .await?

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) use self::plan::Plans;
 use self::tool::{Call, Tool, ToolResult};
-use super::Result;
+use super::{Result, question};
 use crate::wire::{FINAL_ANSWER_BYTES, TURN_DISPLAY_EVENTS};
 
 #[derive(Default)]
@@ -26,6 +26,7 @@ pub(super) struct Updates {
     prefixes: HashMap<Option<ClaudeToolUseId>, VecDeque<Prefix>>,
     prefix_count: usize,
     calls: HashMap<ClaudeToolUseId, Call>,
+    pub(super) questions: question::Calls,
     sequence: usize,
     plans: Plans,
     delivered_answer_text: bool,
@@ -67,6 +68,7 @@ impl Updates {
                             self.assembled(&parent, Kind::Thought, &thinking, &mut emit)?
                         }
                         Block::ToolUse { id, name, input } => {
+                            self.questions.observe(&id, &name);
                             self.tool(cwd, &id, &name, &input, &mut emit)?;
                         }
                         Block::ToolResult {
@@ -181,6 +183,7 @@ impl Updates {
         sidecar: Option<&Value>,
         emit: Emit<'_>,
     ) -> Result<()> {
+        self.questions.take(id);
         let Some(call) = self.calls.remove(id) else {
             return Ok(());
         };
@@ -234,6 +237,13 @@ impl Updates {
                 if let Some(blocks) = self.prefixes.remove(&parent) {
                     self.prefix_count -= blocks.len();
                 }
+                return Ok(());
+            }
+            StreamEvent::ContentBlockStart {
+                content_block: Block::ToolUse { id, name, .. },
+                ..
+            } => {
+                self.questions.observe(&id, &name);
                 return Ok(());
             }
             StreamEvent::ContentBlockStart {

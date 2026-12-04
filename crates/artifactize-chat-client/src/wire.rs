@@ -4,8 +4,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Bump the supported range only for an incompatible client/daemon protocol change.
-pub const REVISION: u16 = 2;
+/// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
+/// the revision before would misread or silently drop, and keep speaking the older ones it can.
+pub const REVISION: u16 = 3;
+/// The oldest revision this side still speaks.
+pub const MINIMUM_REVISION: u16 = 1;
+/// The first revision supporting inline questions.
+pub const QUESTIONS_REVISION: u16 = 2;
+/// The first revision whose `Send` carries attachments: both 1 and 2 would drop them.
+pub const ATTACHMENTS_REVISION: u16 = 3;
+
+/// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
+pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
+    let newest = maximum.min(REVISION);
+    (newest >= minimum.max(MINIMUM_REVISION)).then_some(newest)
+}
 /// Bound allocation on each frame. A full replay is sent in separately paged frames.
 const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
 
@@ -97,6 +110,9 @@ pub enum Request {
         id: SessionId,
         text: String,
         target: Option<Target>,
+        /// Images, files and links sent with the text, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentBlock>,
     },
     Stop {
         id: SessionId,
@@ -197,6 +213,16 @@ pub enum Request {
 }
 
 impl Request {
+    /// The first revision that can honor the whole request without dropping any of it.
+    #[doc(hidden)]
+    pub fn required_revision(&self) -> u16 {
+        match self {
+            Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
+            Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
+            _ => 1,
+        }
+    }
+
     #[doc(hidden)]
     pub fn workspace(&mut self) -> Option<&mut PathBuf> {
         match self {

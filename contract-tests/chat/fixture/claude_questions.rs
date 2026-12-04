@@ -8,6 +8,13 @@ pub(super) fn ask(turn: &Value, input: &mut impl BufRead, output: &mut impl Writ
     let session = &turn["session_id"];
     send(
         output,
+        json!({"type":"stream_event", "session_id":session, "event":{
+            "type":"content_block_start", "index":0,
+            "content_block":{"type":"tool_use", "id":"tool-1", "name":"AskUserQuestion", "input":{}}
+        }}),
+    )?;
+    send(
+        output,
         json!({"type":"control_request", "request_id":"question", "request":{
             "subtype":"can_use_tool", "tool_name":"AskUserQuestion", "tool_use_id":"tool-1", "input":{"questions":[
                 {"header":"Inputs", "question":"Choose the inputs", "multiSelect":true, "options":[

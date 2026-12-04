@@ -77,7 +77,7 @@ branch: string } |
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
 	 */
-	chatSend: (id: string, text: string, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, selection })),
+	chatSend: (id: string, text: string, attachments: ChatAttachment[], selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, attachments, selection })),
 	/**  Submit a user choice for a pending ACP permission request (`PENDING -> SELECTED`). */
 	chatPermissionRespond: (id: string, permissionId: string, optionId: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_permission_respond", { id, permissionId, optionId })),
 	/**  Answer or dismiss an agent question in the active Chat turn. */
@@ -546,7 +546,15 @@ export type ChatActivity =
 /**  A turn runs and waits for an answer to a permission request. */
 "waitingPermission";
 
-export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string; 
+/**  The attachments an agent advertised it reads; a link goes to any agent. */
+export type ChatAgentAccepts = {
+	images: boolean,
+	files: boolean,
+};
+
+export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[]; 
+/**  What the agent accepts in a message besides text and links. */
+accepts: ChatAgentAccepts } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string; 
 /**  How a Registry or custom agent signs itself in over ACP. */
 authMethods: ChatAuthMethod[] } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
 
@@ -603,6 +611,15 @@ export type ChatAgentState = {
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
 
+/**  Something the person attaches to a message, as the composer read it. */
+export type ChatAttachment = 
+/**  An image, its bytes base64. */
+{ kind: "image"; mimeType: string; data: string } | 
+/**  A text file, by its name, with its text. */
+{ kind: "file"; name: string; mimeType: string | null; text: string } | 
+/**  A link, sent as it was written and never opened by the app. */
+{ kind: "link"; uri: string };
+
 /**  A way a Registry or custom agent signs itself in, as it advertised it. */
 export type ChatAuthMethod = {
 	id: string,
@@ -614,7 +631,9 @@ export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text
 /**  What the agent reported, in its order (ACP agents). */
 content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
 /**  The tool call the request is about, and what it shows of it. */
-callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
+callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | 
+/**  A message's image, audio, resource or link, in its place among the message's text. */
+{ kind: "content"; content: ChatToolContent } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
 { kind: "run"; card: ChatRun };
 
@@ -831,6 +850,8 @@ export type ChatTrustScope = { kind: "gitRepo"; commonDir: PathKey } | { kind: "
 
 export type ChatTurn = {
 	user: string,
+	/**  What the person attached to the message, in order. */
+	attachments: ChatToolContent[],
 	blocks: ChatBlock[],
 	state: ChatTurnState,
 };

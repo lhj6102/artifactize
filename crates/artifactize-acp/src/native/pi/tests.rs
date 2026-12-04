@@ -335,6 +335,18 @@ async fn advertises_and_handles_bridge_commands_over_acp() {
             "Session: fixture/id?\nSession file: native-session.jsonl\nMessages: 3\nCost: 0.25\nTokens: in 4, out 3, cache read 2, cache write 1, total 10"
         )]
     );
+    send_line(&mut acp.requests, json!({"jsonrpc":"2.0", "id":3, "method":"session/prompt", "params":{"sessionId":SESSION_ID, "prompt":[
+        {"type":"text", "text":"/compact"},
+        {"type":"resource_link", "uri":"https://example.com/spec", "name":"Spec"},
+    ]}})).await;
+    let refused = acp.frame().await;
+    assert_eq!(refused["id"], 3);
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("command cannot take attachments")
+    );
     assert_eq!(
         acp.text("/compact").await,
         [answer("/compact failed: Nothing to compact")]
@@ -653,4 +665,16 @@ fn pi_rpc_fixture() {
     }
     // The bridge has closed its pipes; do not write libtest's final report to stdout.
     std::process::exit(0);
+}
+
+/// What Chat sends with an image, a text file and a link reaches Pi as its message and images.
+#[test]
+fn a_chat_prompts_attachments_reach_pi_as_its_message_and_images() {
+    assert_eq!(
+        conversation::prompt(super::super::tests::chat_prompt()).unwrap(),
+        json!({
+            "message": "Compare these\n[Embedded Context] notes.txt (text/plain)\none\ntwo\n[Context] https://example.com/spec",
+            "images": [{"type": "image", "mimeType": "image/png", "data": "aW1n"}],
+        })
+    );
 }

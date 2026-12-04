@@ -4,9 +4,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
-import { AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
-import { antigravity, AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
-import { AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
+import { AGY_LINK, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
+import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { check } from "../fixtures/declarations.ts";
@@ -284,6 +283,8 @@ export const scenarios: Scenario[] = [
       await app.mode("Chat");
       await app.chat.create();
       await app.chat.model(AGY_MODELS[1].name);
+      // A link goes with the message; it waits in the composer through the Trust dialog.
+      await app.chat.attachLink(AGY_LINK);
       await app.chat.send(AGY_PROMPT, false);
       // Until the reviewer trusts the workspace, the agent receives no prompt.
       const trust = await app.chat.trustWorkspace(async () => {
@@ -299,8 +300,12 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
+      const linkedPrompt = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]";
+      assert.ok((JSON.parse(linkedPrompt) as { type?: string; uri?: string }[]).some((part) => part.type === "resource_link" && part.uri === AGY_LINK), `the agent got the attached link: ${linkedPrompt}`);
+      await app.chat.says(AGY_LINK);
       writeText(answer, "finish the ACP turn");
       await app.chat.says(AGY_ANSWER);
+      await app.chat.showsImage("Image (image/png)");
       await app.chat.finished();
       // The agent runs a command, then asks before it edits two files: the card shows the edit
       // with every diff and offers its options, and the one chosen reaches it.
@@ -320,11 +325,15 @@ export const scenarios: Scenario[] = [
       assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
       // The agent's own command, chosen from the composer, reaches it as typed.
       assert.equal(await app.chat.command("/rel", AGY_COMMAND.name), `/${AGY_COMMAND.name} `);
+      await app.chat.attachLink(AGY_LINK);
       await app.chat.sendTyped();
       await app.chat.says(AGY_COMMAND_ANSWER);
       await app.chat.finished();
-      const sent = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "";
-      assert.deepEqual((JSON.parse(sent) as { text?: string }[]).map((part) => part.text?.trim()), [`/${AGY_COMMAND.name}`], "the command reached the agent as typed");
+      const commandPrompt = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "";
+      assert.deepEqual(JSON.parse(commandPrompt), [
+        { type: "text", text: `/${AGY_COMMAND.name} ` },
+        { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
+      ], "the command reached the agent as typed, with its attachment and no preamble");
       assert.equal(await app.chat.usageUntil((text) => text.startsWith("50k of 200k"), "the gauge shows the context the agent reported"), "50k of 200k tokens");
       await app.chat.send(AGY_STOP_PROMPT, false);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
