@@ -1796,7 +1796,7 @@ mod tests {
             status: client::ToolStatus::Running,
             summary: "a native tool summary".into(),
             locations: Vec::new(),
-            diff: None,
+            content: Vec::new(),
         });
         assert!(
             matches!(card, ChatBlock::Tool { summary, tool_kind: ChatToolKind::Verify, .. }
