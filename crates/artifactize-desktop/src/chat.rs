@@ -644,6 +644,67 @@ impl From<client::PermissionStatus> for ChatPermissionStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatQuestionField {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<ChatQuestionOption>,
+    pub multiple: bool,
+    pub allows_text: bool,
+    pub secret: bool,
+}
+
+impl From<client::QuestionField> for ChatQuestionField {
+    fn from(field: client::QuestionField) -> Self {
+        Self {
+            header: field.header,
+            question: field.question,
+            options: field
+                .options
+                .into_iter()
+                .map(|option| ChatQuestionOption {
+                    label: option.label,
+                    description: option.description,
+                })
+                .collect(),
+            multiple: field.multiple,
+            allows_text: field.allows_text,
+            secret: field.secret,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+pub struct ChatQuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatQuestionStatus {
+    Pending,
+    Answered,
+    Cancelled,
+}
+
+impl From<client::QuestionStatus> for ChatQuestionStatus {
+    fn from(status: client::QuestionStatus) -> Self {
+        match status {
+            client::QuestionStatus::Pending => Self::Pending,
+            client::QuestionStatus::Answered => Self::Answered,
+            client::QuestionStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Deserialize, Type)]
+pub struct ChatQuestionAnswer {
+    pub choices: Vec<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -675,6 +736,11 @@ pub enum ChatBlock {
     },
     Plan {
         steps: Vec<ChatPlanStep>,
+    },
+    Question {
+        question_id: String,
+        fields: Vec<ChatQuestionField>,
+        status: ChatQuestionStatus,
     },
     Permission {
         permission_id: String,
@@ -733,10 +799,15 @@ impl From<client::Block> for ChatBlock {
                         )
                     })
                     .unwrap_or_default();
-                let (name, tool_kind) =
+                let (name, tool_kind, summary) =
                     match verify_tool(plugin_name.as_deref(), tool_name.as_deref()) {
-                        Some(verify) => (verify.to_owned(), ChatToolKind::Verify),
-                        None => (name, tool_kind.into()),
+                        Some(verify) => (
+                            verify.to_owned(),
+                            ChatToolKind::Verify,
+                            run_link::requested_run(&arguments)
+                                .map_or_else(String::new, |run| run.to_string()),
+                        ),
+                        None => (name, tool_kind.into(), summary),
                     };
                 Self::Tool {
                     call_id,
@@ -757,6 +828,16 @@ impl From<client::Block> for ChatBlock {
             }
             client::Block::Plan { steps } => Self::Plan {
                 steps: steps.into_iter().map(Into::into).collect(),
+            },
+            client::Block::Question {
+                question_id,
+                fields,
+                status,
+                ..
+            } => Self::Question {
+                question_id,
+                fields: fields.into_iter().map(Into::into).collect(),
+                status: status.into(),
             },
             client::Block::Permission {
                 permission_id,
@@ -1389,6 +1470,38 @@ pub async fn chat_permission_respond(
     flag(&app, request).await
 }
 
+/// Answer or dismiss an agent question in the active Chat turn.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_question_respond(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    question_id: String,
+    answers: Option<Vec<ChatQuestionAnswer>>,
+) -> Result<bool, Failure> {
+    flag(
+        &app,
+        Request::AnswerQuestion {
+            id: session_id(id),
+            request: question_id,
+            answers: answers.map(|answers| {
+                answers
+                    .into_iter()
+                    .map(|answer| client::QuestionAnswer {
+                        choices: answer
+                            .choices
+                            .into_iter()
+                            .map(|choice| choice as usize)
+                            .collect(),
+                        text: answer.text,
+                    })
+                    .collect()
+            }),
+        },
+    )
+    .await
+}
+
 /// Record explicit machine-local Workspace Trust for an ACP agent on the `scope` and launcher
 /// `fingerprint` the trust prompt showed.
 #[tauri::command]
@@ -1585,6 +1698,28 @@ mod tests {
         assert_eq!(verify_tool(Some("other"), Some("verify")), None);
         // A name alone, even one that looks like the plugin's, identifies no plugin tool.
         assert_eq!(verify_tool(None, Some("artifactize__verify")), None);
+    }
+
+    #[test]
+    fn verify_activity_gives_the_ui_a_typed_run_summary() {
+        let card = ChatBlock::from(client::Block::Tool {
+            call_id: None,
+            name: "artifactize__run_show".into(),
+            plugin_name: Some(plugin::NAME.into()),
+            tool_name: Some("run_show".into()),
+            title: None,
+            arguments: r#"{"run":"run-fixture"}"#.into(),
+            result: None,
+            tool_kind: client::ToolKind::Other,
+            status: client::ToolStatus::Running,
+            summary: "a native tool summary".into(),
+            locations: Vec::new(),
+            diff: None,
+        });
+        assert!(
+            matches!(card, ChatBlock::Tool { summary, tool_kind: ChatToolKind::Verify, .. }
+            if summary == "run-fixture")
+        );
     }
 
     #[tokio::test]

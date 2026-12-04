@@ -48,7 +48,7 @@ Arti와 함께 작업하는 순서:
 3. **선언 작성 및 검증**: 동의한 내용을 바탕으로 선언을 작성하고 `config_check`로 문법을 확인합니다. 이어서 `status`로 실행할 eval과 재사용할 결과를 확인한 뒤 `verify`로 Run을 제출합니다.
 4. **사람의 권한 존중**: Arti는 팀이 리뷰하지 않기로 합의한 입력에만 `basis = true`를 씁니다. 사람 대신 Human 승인 요청을 맡거나 판정을 제출하지는 않습니다. 대기 중인 승인 요청은 [자동 검증을 마치고 승인 요청 넘기기(`YELLOW`)](#working-toward-yellow)에 따라 사람에게 넘깁니다.
 
-그 밖에도 큰 저장소에 **단계적으로 도입**하거나, 기존 선언을 **점검(`config_check`, `config_graph`)**하거나, `status`로 **평가가 왜 다시 실행됐는지 알아볼 때** Arti에게 요청할 수 있습니다.
+그 밖에도 큰 저장소에 **단계적으로 도입**하거나, 기존 선언을 **점검(`config_check`, `config_graph`)**하거나, `status`로 **eval이 왜 다시 실행됐는지 알아볼 때** Arti에게 요청할 수 있습니다.
 
 ## Focus then sweep: RED eval 반복 수정 {#focus-then-sweep-iterate-on-red-evals}
 
@@ -67,6 +67,6 @@ CLI에서는 `--wait` 없이 검증을 시작하세요. 출력된 Run ID로 `art
 Run이 `WAITING_HUMAN`이어도 저장된 요청과 검증 근거를 다음 순서로 확인하세요.
 
 1. `RED`나 `ERROR`가 있으면 다른 작업을 기다리지 말고 먼저 해결합니다. 새 Run이 대체한 승인 요청은 실패가 아니라 미응답으로 보고 새 요청을 확인하세요.
-2. 실패가 없고 실행할 자동 평가가 남았다면 계속 관찰합니다. MCP에서는 `run_show`에 `wait_for_action: true`를 넘기세요. 요청이 실패하거나 승인만 남거나 Run이 끝날 때 요약을 받습니다. Task 없이 기다리다가 `action: null`을 받으면 계속 관찰하세요.
-3. 자동 평가가 끝나면 Run의 `validation.obligations`를 확인합니다. Run이 아직 열려 있으면 `config_graph`나 `status`로 eval, `parts`, `basis = true` 설정이 모두 없는 Artifact도 확인하세요. 승인 외에 남은 요건을 해결한 뒤 전체 검증을 다시 실행합니다. 해결할 수 없다면 입력이 그대로인 Run을 반복하지 말고 문제를 알리세요.
-4. 자동 평가가 통과하고 승인만 남았다면 대기를 멈추고 담당자에게 요청 ID를 전달해 Review에서 승인하도록 안내합니다. 데스크톱 앱이 있으면 `artifactize review REQUEST_ID`로 열 수 있습니다. 앱 없이도 [`artifactize request` 명령](../reference/cli-and-mcp.md#command-reference)으로 리뷰할 수 있습니다. 수정 작업을 맡은 에이전트가 직접 승인하지는 않습니다.
+2. 실패가 없고 실행할 자동 eval가 남았다면 계속 관찰합니다. MCP에서는 `run_show`에 `wait_for_action: true`를 넘기세요. 요청이 실패하거나 승인만 남거나 Run이 끝날 때 요약을 받습니다. Task 없이 기다리다가 `action: null`을 받으면 계속 관찰하세요.
+3. 자동 eval가 끝나면 Run의 `validation.obligations`를 확인합니다. Run이 아직 열려 있으면 `config_graph`나 `status`로 eval, `parts`, `basis = true` 설정이 모두 없는 Artifact도 확인하세요. 승인 외에 남은 요건을 해결한 뒤 전체 검증을 다시 실행합니다. 해결할 수 없다면 입력이 그대로인 Run을 반복하지 말고 문제를 알리세요.
+4. 자동 eval가 통과하고 승인만 남았다면 대기를 멈추고 담당자에게 요청 ID를 전달해 Review에서 승인하도록 안내합니다. 데스크톱 앱이 있으면 `artifactize review REQUEST_ID`로 열 수 있습니다. 앱 없이도 [`artifactize request` 명령](../reference/cli-and-mcp.md#command-reference)으로 리뷰할 수 있습니다. 수정 작업을 맡은 에이전트가 직접 승인하지는 않습니다.

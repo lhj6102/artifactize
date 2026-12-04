@@ -27,6 +27,7 @@
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
+  import ChatQuestion from "./ChatQuestion.svelte";
   import ModelPicker from "./ModelPicker.svelte";
   import CurrentView from "./CurrentView.svelte";
   import ScanState from "./ScanState.svelte";
@@ -407,6 +408,14 @@
           {/each}
         </ol>
       </div>
+    {:else if part.block.kind === "question"}
+      {@const question = part.block}
+      {#if session}
+        {@const sid = session.id}
+        {#key question.questionId}
+          <ChatQuestion {question} sessionId={sid} />
+        {/key}
+      {/if}
     {:else if part.block.kind === "permission"}
       {@const perm = part.block}
       <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">

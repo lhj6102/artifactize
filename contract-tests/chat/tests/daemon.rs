@@ -2576,3 +2576,194 @@ async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients() {
+    use artifactize_chat_client::{AgentId, Client, QuestionAnswer, QuestionStatus, Target};
+
+    let mut fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-questions",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(
+                support::native_fixture(),
+                bin.join(support::executable_name("claude")),
+            )
+            .unwrap();
+            let sign_in = root.join("cli-login");
+            std::fs::write(&sign_in, "").unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CHAT_FIXTURE_CLAUDE_LOGIN", sign_in)
+                .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
+                .env("CHAT_FIXTURE_CLAUDE_QUESTIONS", "1");
+        },
+    )
+    .await;
+    let claude: AgentId = "claude".parse().unwrap();
+    fixture.allow(&claude, &fixture.worktree).await;
+    let session = fixture
+        .session(Some(Target::Acp {
+            agent: claude,
+            config: Vec::new(),
+        }))
+        .await;
+    let another = fixture.session(None).await;
+    let other_client = Client::local(fixture.state.clone());
+    let mut stream = fixture.client.attach(session.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut stream).await, Follow::Replay { .. }));
+
+    for (turn, expected, prompt) in [
+        (1, QuestionStatus::Answered, "Ask me to choose the inputs"),
+        (
+            2,
+            QuestionStatus::Cancelled,
+            "Ask again so I can cancel the question",
+        ),
+        (
+            3,
+            QuestionStatus::Cancelled,
+            "Ask again so I can stop the turn",
+        ),
+    ] {
+        fixture.post(&session.id, prompt).await;
+        let opened = observed(&mut stream, |event| {
+            matches!(
+                changed_block(event),
+                Some(Block::Question {
+                    status: QuestionStatus::Pending,
+                    ..
+                })
+            )
+        })
+        .await;
+        let Some(Block::Question {
+            question_id,
+            fields,
+            ..
+        }) = changed_block(&opened)
+        else {
+            unreachable!()
+        };
+        assert_eq!(fields[0].question, "Choose the inputs");
+        assert!(fields[0].multiple);
+        let accepted = |reply| matches!(reply, Reply::Flag(true));
+        let request = |id, answers| Request::AnswerQuestion {
+            id,
+            request: question_id.clone(),
+            answers,
+        };
+        let refuted = other_client
+            .call(request(another.id.clone(), None))
+            .await
+            .unwrap();
+        assert!(
+            !accepted(refuted),
+            "CD-CALLER-BOUND: the valid question address in a different session cannot be used here"
+        );
+        if turn == 1 {
+            let wrong = other_client
+                .call(request(
+                    session.id.clone(),
+                    Some(vec![QuestionAnswer {
+                        choices: vec![8],
+                        text: "".into(),
+                    }]),
+                ))
+                .await;
+            assert!(!matches!(wrong, Ok(Reply::Flag(true))));
+            let answers = vec![QuestionAnswer {
+                choices: vec![0, 1],
+                text: "private, reply".into(),
+            }];
+            assert!(accepted(
+                other_client
+                    .call(request(session.id.clone(), Some(answers)))
+                    .await
+                    .unwrap()
+            ));
+            assert!(
+                !accepted(
+                    fixture
+                        .client
+                        .call(request(session.id.clone(), None))
+                        .await
+                        .unwrap()
+                ),
+                "CD-QUESTION-ONCE: a second client cannot dismiss the accepted answer"
+            );
+        } else if turn == 2 {
+            assert!(accepted(
+                other_client
+                    .call(request(session.id.clone(), None))
+                    .await
+                    .unwrap()
+            ));
+        } else {
+            assert!(accepted(
+                other_client
+                    .call(Request::Stop {
+                        id: session.id.clone()
+                    })
+                    .await
+                    .unwrap()
+            ));
+        }
+        let saved = fixture.settled(&session.id, turn).await;
+        let ended = &saved.turns[turn - 1];
+        assert!(matches!(
+            (&ended.state, turn),
+            (TurnState::Completed, 1 | 2) | (TurnState::Stopped, 3)
+        ));
+        assert!(ended.blocks.iter().any(|block| matches!(block, Block::Question { question_id: id, status, .. } if id == question_id && *status == expected)));
+        assert!(
+            !as_value!(saved).to_string().contains("private, reply"),
+            "CD-QUESTION-ONCE: Chat persists the status without the submitted answer"
+        );
+        assert!(
+            !accepted(
+                other_client
+                    .call(request(session.id.clone(), None))
+                    .await
+                    .unwrap()
+            ),
+            "CD-QUESTION-ONCE: late responses cannot reach the next turn"
+        );
+    }
+
+    fixture
+        .post(&session.id, "Ask before the daemon exits")
+        .await;
+    let opened = observed(&mut stream, |event| {
+        matches!(
+            changed_block(event),
+            Some(Block::Question {
+                status: QuestionStatus::Pending,
+                ..
+            })
+        )
+    })
+    .await;
+    let Some(Block::Question { question_id, .. }) = changed_block(&opened) else {
+        unreachable!()
+    };
+    fixture.restart().await;
+    let saved = fixture.settled(&session.id, 4).await;
+    assert_eq!(saved.turns[3].state, TurnState::Interrupted);
+    assert!(saved.turns[3].blocks.iter().any(|block| matches!(block,
+        Block::Question { question_id: id, status: QuestionStatus::Cancelled, .. } if id == question_id)),
+        "CD-QUESTION-ONCE: a question does not remain answerable across a daemon restart");
+    assert!(matches!(
+        other_client
+            .call(Request::AnswerQuestion {
+                id: session.id,
+                request: question_id.clone(),
+                answers: None,
+            })
+            .await
+            .unwrap(),
+        Reply::Flag(false)
+    ));
+}

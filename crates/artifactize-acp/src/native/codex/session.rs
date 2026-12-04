@@ -263,7 +263,7 @@ impl Session {
             append,
             developer_instructions,
             &mut params,
-        );
+        )?;
         modes.set_approval(approval);
         modes.initialize(default_permissions.as_deref());
         // A resume that overrides the sandbox would erase the saved profile before
@@ -446,15 +446,21 @@ async fn read_config<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 fn append_config(
-    mut servers: Map<String, Value>,
+    servers: Map<String, Value>,
     existing: Option<Map<String, Value>>,
     append: Option<&str>,
     developer_instructions: Option<String>,
     params: &mut Value,
-) {
-    // Codex merges config tables. Do not add stdio fields to an existing HTTP server.
-    if let Some(existing) = existing {
-        servers.retain(|name, _| !existing.contains_key(name));
+) -> Result<()> {
+    // Codex merges config tables. A collision can retain fields from the other
+    // transport, so fail before opening a thread with an ambiguous server.
+    if let Some(name) = existing
+        .as_ref()
+        .and_then(|existing| servers.keys().find(|name| existing.contains_key(*name)))
+    {
+        return Err(format!(
+            "MCP server '{name}' is configured in both Codex and Chat. Rename or remove one of the servers."
+        ));
     }
     if !servers.is_empty() {
         params["config"] = json!({"mcp_servers": servers});
@@ -467,6 +473,7 @@ fn append_config(
             json!(format!("{instructions}\n\n{append}"))
         };
     }
+    Ok(())
 }
 
 fn native_path(path: &std::path::Path) -> Result<&str> {

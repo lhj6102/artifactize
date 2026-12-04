@@ -465,7 +465,8 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("missing Claude session selection".into());
     };
     observe("claude-stream", json!({"flag": flag, "id": id}))?;
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let input: Value = serde_json::from_str(&line?)?;
         match input["type"].as_str() {
             Some("control_request") => {
@@ -511,6 +512,39 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("user") => {
                 observe("claude-prompt", input["message"]["content"].clone())?;
+                if input["message"]["content"]
+                    .to_string()
+                    .contains("Ask about checkout")
+                {
+                    println!(
+                        "{}",
+                        json!({"type":"control_request", "request_id":"fixture-question", "request": {
+                            "subtype":"can_use_tool", "tool_name":"AskUserQuestion", "tool_use_id":"tool-question",
+                            "input":{"questions":[{"header":"Checkout", "question":"Which checkout?", "multiSelect":false,
+                                "options":[{"label":"This checkout", "description":"Use the active checkout"}]}]}
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    let reply: Value =
+                        serde_json::from_str(&lines.next().ok_or("missing Claude answer")??)?;
+                    assert_eq!(reply["response"]["request_id"], "fixture-question");
+                    let response = &reply["response"]["response"];
+                    if input["message"]["content"]
+                        .to_string()
+                        .contains("then cancel")
+                        || input["message"]["content"]
+                            .to_string()
+                            .contains("then stop")
+                    {
+                        assert_eq!(response["behavior"], "deny");
+                    } else {
+                        assert_eq!(response["behavior"], "allow");
+                        assert_eq!(
+                            response["updatedInput"]["answers"]["Which checkout?"],
+                            "This checkout"
+                        );
+                    }
+                }
                 let text = input["message"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or_default();

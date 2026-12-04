@@ -222,6 +222,25 @@ export class Chat {
     return facts;
   }
 
+  async question(text: string, state: "Waiting for your answer" | "Answered" | "Cancelled"): Promise<void> {
+    await holds(this.browser, () => this.browser.execute((log, question, status) => {
+      const card = [...document.querySelectorAll(`${log} [aria-label="Agent question"]`)].at(-1);
+      return !!card?.textContent?.includes(question) && card.querySelector('[role="status"]')?.textContent?.trim() === status;
+    }, LOG, text, state), `the latest agent question about ${text} is ${state}`);
+  }
+
+  async answerQuestion(option: string): Promise<void> {
+    const form = this.browser.$(`${LOG} [aria-label="Agent question"] form`);
+    await form.$(`label*=${option}`).click();
+    const answer = form.$("button=Answer");
+    await answer.waitForEnabled();
+    await answer.click();
+  }
+
+  async cancelQuestion(): Promise<void> {
+    await this.browser.$(`${LOG} [aria-label="Agent question"] form`).$("button=Cancel question").click();
+  }
+
   /** Search the sessions: Search in the Pane's top row turns into its field, then the text. */
   async filter(text: string): Promise<void> {
     const field = '[aria-label="Chats"] input[aria-label="Search chats"]';

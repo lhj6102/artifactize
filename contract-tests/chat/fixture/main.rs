@@ -120,7 +120,12 @@ fn claude_models() -> Result<()> {
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
+    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").is_some();
     while let Some(request) = receive(&mut input)? {
+        if questions && request["type"] == "user" {
+            claude_questions::ask(&request, &mut input, &mut output)?;
+            continue;
+        }
         if request["type"] == "user"
             && let Some(root) = &activity
         {
@@ -156,7 +161,7 @@ fn claude_models() -> Result<()> {
             Some("initialize") => {
                 json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
             }
-            Some("get_settings") => json!({}),
+            Some("get_settings" | "interrupt") => json!({}),
             _ => return Err("unexpected Claude control request".into()),
         };
         send(
@@ -170,6 +175,7 @@ fn claude_models() -> Result<()> {
 }
 
 mod announcement;
+mod claude_questions;
 mod pi;
 mod platform;
 mod secrets;

@@ -50,6 +50,15 @@ pub enum Kind {
     AcpPlan(AcpPlanEvent),
     /// Display-only ACP permission prompt / settlement record.
     AcpPermission(AcpPermissionEvent),
+    AcpQuestion {
+        question_id: String,
+        fields: Vec<artifactize_chat_client::QuestionField>,
+        blocking: bool,
+    },
+    AcpQuestionSettled {
+        question_id: String,
+        status: artifactize_chat_client::QuestionStatus,
+    },
     /// Display-only explicit cross-engine or vendor handoff marker.
     Handoff(HandoffEvent),
     Task(artifactize_chat_client::Task),

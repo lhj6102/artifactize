@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::{Arc, atomic::AtomicU64};
+use std::{
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -246,6 +249,11 @@ async fn stop_interrupts_the_native_turn_instead_of_granting_an_open_request() {
         assert_eq!(
             interrupt["params"],
             json!({"threadId":"thread", "turnId":"live"})
+        );
+        let cancelled = read(&mut server).await;
+        assert_eq!(
+            cancelled,
+            json!({"jsonrpc":"2.0", "id":"awaiting", "result":{"decision":"cancel"}})
         );
         write(&mut write_end, json!({"id": interrupt["id"], "result":{}})).await;
         write(
@@ -768,4 +776,239 @@ fn a_running_command_streams_its_output_and_ends_with_its_exit_code() {
     );
     assert_eq!(replayed[0]["sessionUpdate"], "tool_call");
     assert_eq!(replayed[0]["_meta"]["terminal_exit"]["exit_code"], 0);
+}
+
+fn mcp_approval(id: &str) -> Value {
+    json!({"id": id, "method": "mcpServer/elicitation/request", "params": {
+        "threadId": "thread", "turnId": "live", "serverName": "workspace_tools",
+        "mode": "form", "message": "Run inspect_file on the workspace tools?",
+        "requestedSchema": {"type": "object", "properties": {}},
+        "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "inspect_file"}
+    }})
+}
+
+fn user_input(id: &str, extra: Value) -> Value {
+    let mut params = json!({"threadId": "thread", "turnId": "live", "itemId": "input", "questions": [
+        {"id": "scope", "header": "Scope", "question": "Which scope?", "isOther": true,
+            "isSecret": false, "options": [{"label": "Local", "description": "This checkout"}]},
+        {"id": "phrase", "header": "Phrase", "question": "Enter a phrase", "isOther": false, "isSecret": true, "options": null}
+    ]});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    json!({"id": id, "method": "item/tool/requestUserInput", "params": params})
+}
+
+fn complete(status: &str) -> Value {
+    event(
+        "turn/completed",
+        "live",
+        json!({"turn": {"id": "live", "status": status, "items": []}}),
+    )
+}
+
+#[tokio::test]
+async fn user_review_can_allow_or_deny_mcp_tools_but_cannot_approve_a_form() {
+    let (adapter, server) = duplex(PIPE);
+    let (input, output) = split(adapter);
+    let mut rpc = Rpc::new(input, output);
+    let (read_end, mut writer) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, mut updates) = turn();
+    let app_server = async {
+        let request = read(&mut server).await;
+        assert_eq!(request["params"]["approvalsReviewer"], "user");
+        write(&mut writer, turn_start(&request)).await;
+        let mut form = mcp_approval("form");
+        form["params"]["requestedSchema"]["properties"]["field"] = json!({"type":"string"});
+        write(&mut writer, form).await;
+        assert_eq!(read(&mut server).await["result"]["action"], "cancel");
+        for (id, action) in [("allow", "accept"), ("deny", "cancel")] {
+            write(&mut writer, mcp_approval(id)).await;
+            let reply = read(&mut server).await;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["action"], action);
+            if action == "cancel" {
+                assert_eq!(
+                    reply["result"]["_meta"]["codex_approval_cancellation_reason"],
+                    "user"
+                );
+            }
+        }
+        write(&mut writer, complete("completed")).await;
+    };
+    let acp_client = async {
+        for option in ["allow_once", "reject_once"] {
+            let prompt = acp(&mut updates).await;
+            assert_eq!(prompt["method"], "session/request_permission");
+            assert_eq!(
+                prompt["params"]["toolCall"]["title"],
+                "Run MCP tool on workspace_tools"
+            );
+            turn.receive_permission(
+                &prompt["id"],
+                json!({"outcome": {"outcome": "selected", "optionId": option}}),
+            );
+        }
+    };
+    let (outcome, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run(
+                &mut rpc,
+                "thread",
+                json!({"approvalPolicy":"on-request", "approvalsReviewer":"user"}),
+                &turn
+            ),
+            app_server,
+            acp_client
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), "end_turn");
+    assert!(updates.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn codex_review_and_full_access_never_fall_back_to_chat_mcp_approval() {
+    for (policy, reviewer) in [("on-request", "auto_review"), ("never", "user")] {
+        let (adapter, server) = duplex(PIPE);
+        let (input, output) = split(adapter);
+        let mut rpc = Rpc::new(input, output);
+        let (read_end, mut writer) = split(server);
+        let mut server = BufReader::new(read_end);
+        let (turn, mut updates) = turn();
+        let app_server = async {
+            let request = read(&mut server).await;
+            assert_eq!(request["params"]["approvalsReviewer"], reviewer);
+            assert_eq!(request["params"]["approvalPolicy"], policy);
+            write(&mut writer, turn_start(&request)).await;
+            // Normally this native turn sends no MCP approval request to its client.
+            // A fallback emitted after Codex could not review must never become a grant.
+            write(&mut writer, mcp_approval("fallback")).await;
+            let reply = read(&mut server).await;
+            assert_eq!(reply["id"], "fallback");
+            assert_eq!(reply["result"]["action"], "cancel");
+            write(&mut writer, complete("completed")).await;
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run(
+                    &mut rpc,
+                    "thread",
+                    json!({"approvalPolicy":policy, "approvalsReviewer":reviewer}),
+                    &turn
+                ),
+                app_server
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), "end_turn");
+        assert!(updates.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn codex_questions_round_trip_answers_and_cancel_on_stop_in_auto_review() {
+    let (adapter, server) = duplex(PIPE);
+    let (input, output) = split(adapter);
+    let mut rpc = Rpc::new(input, output);
+    let (read_end, mut writer) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, mut updates) = turn();
+    let app_server = async {
+        let request = read(&mut server).await;
+        write(&mut writer, turn_start(&request)).await;
+        write(&mut writer, user_input("question", json!({}))).await;
+        assert_eq!(
+            read(&mut server).await["result"],
+            json!({"answers": {
+                "scope": {"answers": ["None of the above", "user_note: The other checkout"]},
+                "phrase": {"answers": ["a phrase"]},
+            }})
+        );
+        write(&mut writer, user_input("stop", json!({}))).await;
+        let interrupt = read(&mut server).await;
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        let stopped = read(&mut server).await;
+        assert_eq!(stopped["id"], "stop");
+        assert_eq!(stopped["result"], json!({"answers": {}}));
+        write(&mut writer, json!({"id": interrupt["id"], "result": {}})).await;
+        write(&mut writer, complete("interrupted")).await;
+    };
+    let acp_client =
+        async {
+            let prompt = acp(&mut updates).await;
+            assert_eq!(prompt["method"], "_artifactize/ask");
+            assert_eq!(prompt["params"]["fields"][1]["secret"], true);
+            turn.receive_permission(&prompt["id"], json!({"answers": [
+            {"choices": [], "text": "The other checkout"}, {"choices": [], "text": "a phrase"}
+        ]}));
+            let pending = acp(&mut updates).await;
+            assert_eq!(pending["method"], "_artifactize/ask");
+            turn.cancel.cancel();
+        };
+    let (outcome, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run(
+                &mut rpc,
+                "thread",
+                json!({"approvalsReviewer":"auto_review"}),
+                &turn
+            ),
+            app_server,
+            acp_client
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), "cancelled");
+}
+
+#[tokio::test]
+async fn codex_reports_configured_mcp_name_collision_instead_of_opening_a_thread() {
+    let (adapter, server) = duplex(PIPE);
+    let (input, output) = split(adapter);
+    let mut rpc = Rpc::new(input, output);
+    let (read_end, mut writer) = split(server);
+    let mut server = BufReader::new(read_end);
+    let cwd = std::env::current_dir().unwrap();
+    let context = Context {
+        cwd: cwd.clone(),
+        options: super::super::OpenOptions {
+            mcp_servers: vec![json!({"name": "workspace tools", "command": cwd.join("fixture")})],
+            system_append: None,
+        },
+        io: Default::default(),
+        session_id: None,
+        codex: Default::default(),
+    };
+    let app_server = async {
+        let profiles = read(&mut server).await;
+        assert_eq!(profiles["method"], "permissionProfile/list");
+        write(
+            &mut writer,
+            json!({"id": profiles["id"], "result": {"data": []}}),
+        )
+        .await;
+        let config = read(&mut server).await;
+        assert_eq!(config["method"], "config/read");
+        write(
+            &mut writer,
+            json!({"id": config["id"], "result": {"config": {
+                "mcp_servers": {"workspace_tools": {"url": "https://example.test/mcp"}}
+            }}}),
+        )
+        .await;
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(Session::open(&mut rpc, &context, None), app_server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, Err(error) if error.contains("'workspace_tools'") && error.contains("both Codex and Chat"))
+    );
 }

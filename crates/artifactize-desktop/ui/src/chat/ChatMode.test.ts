@@ -5,6 +5,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { tick } from "svelte";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
@@ -183,6 +184,7 @@ function backend() {
           ];
           return { kind: "accepted" } satisfies ChatSendResult;
         case "chat_permission_respond":
+        case "chat_question_respond":
           return true;
         case "chat_trust_grant":
           return {
@@ -594,7 +596,7 @@ it("switches a session to its library-owned Graph with the same composer, and ke
   expect(calls.find(({ cmd }) => cmd === "current_open")?.args).toEqual({ branch: session.branchKey, refresh: false });
   expect(calls.some(({ cmd }) => cmd === "current_scan")).toBe(false);
   app.mode = "verify";
-  await waitFor(() => expect(app.mode).toBe("verify"));
+  await tick();
   app.mode = "chat";
   expect((await screen.findByRole("tab", { name: "Graph" })).getAttribute("aria-selected")).toBe("true");
   await fireEvent.click(screen.getByRole("tab", { name: "Conversation" }));
@@ -1249,4 +1251,39 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   await emit("session-changed", { session: session.id });
   await screen.findByText(/Legacy Claude Agent Chat has been retired/);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send (Enter)" }).disabled).toBe(true);
+});
+
+
+it("sends a question's options and private text as an answer, not as a Chat message", async () => {
+  const { calls, state } = backend();
+  state.running = true;
+  state.session = { ...session, activity: "waitingPermission" };
+  state.turns = [{ user: "Help me choose", state: { kind: "waitingPermission" }, blocks: [{
+    kind: "question", questionId: "question-1", status: "pending", fields: [
+      { header: "Project", question: "Which inputs?", options: [
+        { label: "Docs", description: "Written material" }, { label: "Code", description: "The implementation" },
+      ], multiple: true, allowsText: false, secret: false },
+      { header: "Confirmation", question: "What is your phrase?", options: [], multiple: false, allowsText: true, secret: true },
+    ],
+  }] }];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding.*waiting/ }));
+  const card = within(await screen.findByRole("region", { name: "Agent question" }));
+  const answer = card.getByRole<HTMLButtonElement>("button", { name: "Answer" });
+  expect(answer.disabled).toBe(true);
+  await fireEvent.click(card.getByRole("checkbox", { name: /Docs/ }));
+  await fireEvent.click(card.getByRole("checkbox", { name: /Code/ }));
+  const phrase = card.getByLabelText<HTMLInputElement>("Your answer");
+  expect(phrase.type).toBe("password");
+  await fireEvent.input(phrase, { target: { value: "confirmed" } });
+  expect(answer.disabled).toBe(false);
+  await fireEvent.submit(answer.form!);
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_question_respond")?.args).toEqual({
+    id: session.id, questionId: "question-1", answers: [{ choices: [0, 1], text: "" }, { choices: [], text: "confirmed" }],
+  }));
+  expect(calls.some(({ cmd }) => cmd === "chat_send" || cmd === "chat_permission_respond")).toBe(false);
+  state.turns = [{ ...state.turns[0], blocks: [{ ...state.turns[0].blocks[0], status: "answered" } as ChatBlock] }];
+  await emit("session-changed", { session: session.id });
+  await card.findByText("Answered");
+  expect(card.queryByLabelText("Your answer")).toBeNull();
 });

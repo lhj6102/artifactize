@@ -19,6 +19,8 @@ use rig_core::message::Message;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use artifactize_acp::transport::{IncomingQuestion, QuestionId};
+
 use crate::{
     agent::{
         self, CHAT_TURN_TIMEOUT,
@@ -28,7 +30,10 @@ use crate::{
             DeliveryKind, DeliveryState, HandoffEvent, Kind, Recorder, TerminalOutput,
         },
     },
-    chat::{Outcome, ToolKind, Turn},
+    chat::{
+        Outcome, ToolKind, Turn,
+        questions::{self, Questions},
+    },
     repository,
     store::{
         Receipts,
@@ -91,6 +96,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub owner: &'a Owner,
     pub pool: &'a Arc<Pool>,
     pub permission_notify: &'a Arc<Notify>,
+    pub questions: &'a Questions,
     pub turn_cancel: &'a CancellationToken,
 }
 
@@ -743,6 +749,7 @@ async fn execute_on_child(
     let mut text_redactor = redactor.clone();
     let mut thought_redactor = redactor.clone();
     let mut pending_perms: BTreeMap<String, PendingPermissionSlot> = BTreeMap::new();
+    let mut pending_question: Option<PendingQuestion<'_>> = None;
     let mut budget_started: Option<StdInstant> = Some(StdInstant::now());
 
     enum Interrupt {
@@ -754,8 +761,12 @@ async fn execute_on_child(
 
     let mut stderr_classify = true;
     let loop_result: Result<StopReason, Failure> = loop {
-        // Pause TURN_TIMEOUT while any PENDING permission row is open.
-        if pending_perms.is_empty() {
+        // User decisions do not consume the agent’s time budget.
+        if pending_perms.is_empty()
+            && !pending_question
+                .as_ref()
+                .is_some_and(|question| question.blocking)
+        {
             if budget_started.is_none() {
                 budget_started = Some(StdInstant::now());
             }
@@ -775,8 +786,8 @@ async fn execute_on_child(
             }
         };
 
-        let watch_permissions =
-            !pending_perms.is_empty() && !child.connection.is_prompt_end_queued();
+        let watch_permissions = (!pending_perms.is_empty() || pending_question.is_some())
+            && !child.connection.is_prompt_end_queued();
         let interrupt = async {
             tokio::select! {
                 biased;
@@ -804,6 +815,33 @@ async fn execute_on_child(
                 {
                     cancel.cancel();
                     break Err(Failure::cancelled());
+                }
+                if !child.connection.is_prompt_end_queued()
+                    && let Some(question) = pending_question.as_ref()
+                    && let Some(response) = question.live.take_response()
+                {
+                    let question = pending_question.take().expect("one live question");
+                    let answers = match response {
+                        questions::Response::Answer(answers) => Some(answers),
+                        questions::Response::Cancel => None,
+                    };
+                    let sent = child
+                        .connection
+                        .send_question_response(question.rpc, answers.as_deref())
+                        .await;
+                    question.settle(
+                        recorder,
+                        if matches!(&sent, Ok(true)) && answers.is_some() {
+                            client::QuestionStatus::Answered
+                        } else {
+                            client::QuestionStatus::Cancelled
+                        },
+                    );
+                    if let Err(problem) = sent
+                        && !child.connection.is_prompt_end_queued()
+                    {
+                        break Err(Failure::from(problem));
+                    }
                 }
                 if !pending_perms.is_empty()
                     && !child.connection.is_prompt_end_queued()
@@ -873,6 +911,39 @@ async fn execute_on_child(
                     break Err(error);
                 }
             }
+            Ok(Continue(PromptFrame::Question(question))) => {
+                if pending_question.is_some() {
+                    break Err(Failure::new(
+                        Code::ProviderError,
+                        "The bundled agent opened overlapping questions.",
+                    ));
+                }
+                let tail = thought_redactor.release();
+                state.push_thought(&tail, recorder);
+                let tail = text_redactor.release();
+                state.push_text(&tail, recorder);
+                state.flush_prose_segment(recorder);
+                match admit_question(input, question, &mut state, recorder) {
+                    Ok(Ok(question)) => pending_question = Some(question),
+                    Ok(Err(rpc)) => {
+                        if let Err(problem) =
+                            child.connection.send_question_response(rpc, None).await
+                        {
+                            break Err(Failure::from(problem));
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            Ok(Continue(PromptFrame::QuestionWithdrawn(id))) => {
+                if pending_question
+                    .as_ref()
+                    .is_some_and(|question| question.rpc == id)
+                    && let Some(question) = pending_question.take()
+                {
+                    question.settle(recorder, client::QuestionStatus::Cancelled);
+                }
+            }
             Ok(Continue(PromptFrame::Finished(reason))) => break Ok(reason),
             Err(problem) => {
                 let (failure, unclassified) = acp_failure(problem);
@@ -881,6 +952,13 @@ async fn execute_on_child(
             }
         }
     };
+
+    let question_was_open = pending_question.is_some();
+    if let Some(question) = pending_question {
+        let rpc = question.rpc;
+        question.settle(recorder, client::QuestionStatus::Cancelled);
+        let _ = child.connection.send_question_response(rpc, None).await;
+    }
 
     child.connection.clear_active_prompt();
 
@@ -957,7 +1035,8 @@ async fn execute_on_child(
             if let Err(error) = recorder.check_saved() {
                 return Err((Failure::from(error), false));
             }
-            let can_park_warm = permissions_quiescent && input.plugins.is_empty();
+            let can_park_warm =
+                permissions_quiescent && !question_was_open && input.plugins.is_empty();
             Ok(CompletedTurn {
                 answer: bounded_answer,
                 remote_session_id: opened.session_id,
@@ -1004,6 +1083,74 @@ async fn execute_on_child(
 fn acp_failure(problem: Problem) -> (Failure, bool) {
     let unclassified = !matches!(problem, Problem::Rpc(_));
     (problem.into(), unclassified)
+}
+
+struct PendingQuestion<'a> {
+    rpc: QuestionId,
+    live: questions::Live<'a>,
+    blocking: bool,
+}
+
+impl PendingQuestion<'_> {
+    fn settle(self, recorder: &mut Recorder, status: client::QuestionStatus) {
+        let question_id = self.live.id.clone();
+        drop(self.live);
+        recorder.event(Kind::AcpQuestionSettled {
+            question_id,
+            status,
+        });
+    }
+}
+
+fn admit_question<'a>(
+    input: &AcpTurnInput<'a>,
+    question: IncomingQuestion,
+    state: &mut TurnAccumulator,
+    recorder: &mut Recorder,
+) -> Result<Result<PendingQuestion<'a>, QuestionId>, Failure> {
+    let question_id = agent::uuid()?;
+    let fields = question
+        .fields
+        .iter()
+        .map(|field| client::QuestionField {
+            header: field.header.clone(),
+            question: field.question.clone(),
+            multiple: field.multiple,
+            allows_text: field.allows_text,
+            secret: field.secret,
+            options: field
+                .options
+                .iter()
+                .map(|option| client::QuestionOption {
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let live = input.questions.open(
+        input.session_id,
+        question_id.clone(),
+        question.fields,
+        question.blocking,
+        input.turn_cancel.clone(),
+    );
+    if !state.record_display(
+        recorder,
+        Kind::AcpQuestion {
+            question_id,
+            fields,
+            blocking: question.blocking,
+        },
+    ) {
+        return Ok(Err(question.id));
+    }
+    recorder.check_saved().map_err(Failure::from)?;
+    Ok(Ok(PendingQuestion {
+        rpc: question.id,
+        live,
+        blocking: question.blocking,
+    }))
 }
 
 struct PendingPermissionSlot {

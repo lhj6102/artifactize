@@ -16,6 +16,17 @@ pub(super) fn linked(uri: &str) -> Option<RunId> {
     uri.strip_prefix(RUN_LINK)?.parse().ok()
 }
 
+/// The typed Run named by a Verify tool's request, even before the tool replies.
+pub(super) fn requested_run(arguments: &str) -> Option<RunId> {
+    #[derive(serde::Deserialize)]
+    struct Arguments {
+        run: RunId,
+    }
+    serde_json::from_str::<Arguments>(arguments)
+        .ok()
+        .map(|args| args.run)
+}
+
 /// The Runs `block` refers to, in order, from relayed links or an MCP result.
 /// Verify sends a Run resource link in the Task's initial `_meta.links` and its completed
 /// result's `content`. The Chat daemon relays both through `client::Task::links` (CD-TASKS),
