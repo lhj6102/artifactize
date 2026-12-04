@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
-import { antigravity, AGY_ANSWER, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
+import { antigravity, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_ANSWER, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
@@ -236,8 +236,8 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES"],
+    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, revokes trust, and signs out",
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-COMMANDS", "J-CHAT-USAGE"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
@@ -308,6 +308,14 @@ export const scenarios: Scenario[] = [
       await app.chat.says(agyChose("allow-once"));
       await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
       await app.chat.finished();
+      // The agent's own command, chosen from the composer, reaches it as typed.
+      assert.equal(await app.chat.command("/rel", AGY_COMMAND.name), `/${AGY_COMMAND.name} `);
+      await app.chat.sendTyped();
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      const sent = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "";
+      assert.deepEqual((JSON.parse(sent) as { text?: string }[]).map((part) => part.text?.trim()), [`/${AGY_COMMAND.name}`], "the command reached the agent as typed");
+      assert.equal(await app.chat.usageUntil((text) => text.startsWith("50k of 200k"), "the gauge shows the context the agent reported"), "50k of 200k tokens");
       await app.settings.open();
       await app.settings.entry("Antigravity");
       await app.settings.until((each) => each.text.includes(portablePath(realNativePath(fixture.repo))), "the trusted workspace is listed");

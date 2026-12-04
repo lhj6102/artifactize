@@ -112,6 +112,31 @@ async fn cc_agent_state_and_slash_commands_reach_the_session() {
         view.session.title, "Agent named title",
         "CC-AGENT-STATE: the agent's title names the session"
     );
+    let model = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .expect("CC-AGENT-MODES: the agent's model option");
+    let groups: Vec<_> = model
+        .choices
+        .iter()
+        .map(|choice| (choice.value.as_str(), choice.group.as_deref()))
+        .collect();
+    assert_eq!(
+        groups,
+        [("small", Some("Fast")), ("large", Some("Deep"))],
+        "CC-AGENT-MODES: grouped values keep the agent's groups"
+    );
+    let fast = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "fast")
+        .expect("CC-AGENT-MODES: the agent's on/off option");
+    assert_eq!(
+        (fast.kind, fast.current_value.as_str()),
+        (artifactize_chat_client::ConfigKind::Boolean, "true"),
+        "CC-AGENT-MODES: an on/off option is one, as the agent described it"
+    );
     let prompts: Vec<_> = fixture
         .observations()
         .into_iter()

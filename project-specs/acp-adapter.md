@@ -11,10 +11,13 @@ Packages: `acp` is `artifactize-acp`.
 
 ## Guarantees
 
-- **ACP-OWNS**: `acp` owns the ACP v1 wire, Workspace Trust, the Chat side of the agent catalog (the built-in agents of the provider's catalog, Registry installs and custom agents) with its probes, each agent CLI's own sign-in (its status, signing in and signing out, through the CLI's own commands), each built-in CLI's own updater when available, the built-in bridges for CLIs without ACP, the pinned installs of Registry agents, model discovery, and the redaction of what crosses its edge.
+- **ACP-OWNS**: `acp` owns the ACP v1 wire, Workspace Trust, the Chat side of the agent catalog (the built-in agents of the provider's catalog, Registry installs and custom agents) with its probes, each agent CLI's own sign-in (its status, signing in and signing out, through the CLI's own commands), the ACP sign-in a Registry or custom agent offers, each built-in CLI's own updater when available, the built-in bridges for CLIs without ACP, the pinned installs of Registry agents, model discovery, and the redaction of what crosses its edge.
 - **ACP-NO-DOMAIN**: `acp` knows no `.artf`, Run, Verify state, Chat store or desktop concept.
 - **ACP-TYPED-EDGE**: a caller receives typed conversation events. No raw ACP message and no unparsed JSON crosses the API, and protocol quirks stay inside.
 - **ACP-ORDER**: events reach the caller in the order the agent sent them, and a turn's end is reported after everything the agent sent before it.
+- **ACP-SESSION-STATE**: the commands an agent offers for a session, its context usage, its title and the options and mode it reports reach the caller typed, in a turn and while the agent waits between turns. A command's name is one that can be typed after `/`, each once. Options and modes a turn reports stay that turn's events; a report while the agent waits is kept for the caller to take, and neither makes the waiting agent look busy nor is read by its next request.
+- **ACP-SYSTEM-PROMPT**: instructions a caller adds to a session reach an agent that offers ACP's standard `systemPrompt` session parameter through it, appended to the agent's own.
+- **ACP-AUTH**: a Registry or custom agent that asks to be signed in lists the ACP sign-in methods it runs itself, and the caller signs it in with one of them through ACP `authenticate`, in the isolation probe's directory. A method the agent did not offer, or one the client would have to run, is refused, and a built-in agent signs in only through its own CLI.
 - **ACP-TRUST**: no agent process starts or is reused in a workspace before the user consented to that agent, that trust scope and that executable. An executable whose content changed asks again.
 - **ACP-BUILT-IN-CHAT**: a built-in agent that lacks its own ACP mode runs Chat through an adapter shipped in artifactize, which drives the installed CLI under its own sign-in. It never installs or starts a separate ACP adapter.
 - **ACP-SAVED-SESSIONS**: the adapter exposes typed ACP `session/list`, `session/load` and `session/resume`. Listing is scoped to the admitted working directory and returns bounded pages. Loading returns bounded, redacted history without granting permissions, and resuming continues without replay. The bundled bridges use the CLIs' own session stores: Claude forks when a live CLI owns the requested session, Codex attaches through the shared local app server when it is available, and pi reopens its saved session. No bridge installs hooks or imports Workspace Trust from a CLI.
@@ -22,7 +25,7 @@ Packages: `acp` is `artifactize-acp`.
 - **ACP-UPDATE-ISOLATED**: an installed built-in CLI with its own updater is updated with that command from an isolated directory. The reported installed version is read again after the update; the CLI is never updated from a workspace or through a command supplied by it.
 - **ACP-PRESET-OUTSIDE**: a built-in agent preset never runs an executable that lies inside the workspace.
 - **ACP-NO-REPO-CONFIG**: an agent's command, arguments and environment never come from a file committed to the repository.
-- **ACP-PROBES-ISOLATED**: status, version and model probes run only in the isolation probe's directory, never in a workspace.
+- **ACP-PROBES-ISOLATED**: status, version and model probes and ACP sign-ins run only in the isolation probe's directory, never in a workspace.
 - **ACP-WORKSPACE-SPAWN**: an agent spawned for a workspace works in that workspace's directory with its own native tools, and its `PATH` holds no relative entry.
 - **ACP-REDACTED**: no declared secret appears in an event, an error or stored output, and output is bounded.
 

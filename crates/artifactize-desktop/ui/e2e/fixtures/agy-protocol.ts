@@ -14,6 +14,10 @@ export const AGY_PERMISSION_OPTIONS = [{ optionId: "allow-once", name: "Allow on
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 
 /** A session the fixture's terminal started and the desktop can load through ACP. */
+/** The command the stand-in offers, what it answers it with, and the context it then uses. */
+export const AGY_COMMAND = { name: "release-notes", description: "Draft the release notes" };
+export const AGY_COMMAND_ANSWER = "Drafted the release notes.";
+export const AGY_USAGE = { used: 50000, size: 200000 };
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";
 export const AGY_SAVED_REPLY = "Start with the migration notes.";

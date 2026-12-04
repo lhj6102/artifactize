@@ -291,6 +291,18 @@ fn agent() -> Result<()> {
                         &request,
                         json!({"sessionId":"fixture", "configOptions":mode_options(mode)}),
                     )?;
+                } else if reports_state {
+                    answer(
+                        &mut output,
+                        &request,
+                        json!({"sessionId":"fixture","configOptions":[
+                            {"type":"select","id":"model","name":"Model","category":"model","currentValue":"small","options":[
+                                {"group":"fast","name":"Fast","options":[{"value":"small","name":"Small"}]},
+                                {"group":"deep","name":"Deep","options":[{"value":"large","name":"Large"}]}
+                            ]},
+                            {"type":"boolean","id":"fast","name":"Fast mode","currentValue":true}
+                        ]}),
+                    )?;
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
                 }
