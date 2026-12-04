@@ -165,6 +165,9 @@ pub struct AgentCapabilities {
     pub resume_session: bool,
     pub logout_supported: bool,
     pub system_prompt_append: bool,
+    /// The agent takes the standard ACP `systemPrompt` session parameter, not only the
+    /// `_meta` extension older adapters read.
+    pub standard_system_prompt: bool,
 }
 
 /// Typed result of `initialize`.
@@ -662,7 +665,17 @@ impl Connection {
                 .antigravity
                 .system_prompt
                 .append
-                || result.agent_capabilities.meta.system_prompt.append,
+                || result.agent_capabilities.meta.system_prompt.append
+                || result
+                    .agent_capabilities
+                    .session_capabilities
+                    .system_prompt
+                    .is_some(),
+            standard_system_prompt: result
+                .agent_capabilities
+                .session_capabilities
+                .system_prompt
+                .is_some(),
         };
         self.capabilities = Some(capabilities.clone());
         Ok(Initialized { capabilities })
@@ -687,10 +700,22 @@ impl Connection {
             ))
         })?;
         if let Some(system) = system_append {
-            params["_meta"] = json!({
-                "antigravity": { "systemPrompt": { "append": self.redactor.redact_all(system) } },
-                "systemPrompt": { "append": self.redactor.redact_all(system) }
-            });
+            let system = self.redactor.redact_all(system);
+            if self
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.standard_system_prompt)
+            {
+                params["systemPrompt"] = json!({
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": system }],
+                });
+            } else {
+                params["_meta"] = json!({
+                    "antigravity": { "systemPrompt": { "append": system } },
+                    "systemPrompt": { "append": system }
+                });
+            }
         }
         let Reply::Opened(raw) = self
             .request_with_timeout(Request::New, params, SESSION_OPEN_TIMEOUT)
@@ -2031,7 +2056,8 @@ pub(crate) fn initialization_params() -> Value {
                 "readTextFile": false,
                 "writeTextFile": false
             },
-            "terminal": false
+            "terminal": false,
+            "session": { "configOptions": { "boolean": {} } }
         },
         "clientInfo": {
             "name": "artifactize",
@@ -2164,6 +2190,8 @@ struct RawSessionCapabilities {
     list: Option<Capability>,
     load: Option<Capability>,
     resume: Option<Capability>,
+    #[serde(rename = "systemPrompt")]
+    system_prompt: Option<serde::de::IgnoredAny>,
 }
 
 // ACP advertises each session method by including a capability object.

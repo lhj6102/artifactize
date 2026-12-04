@@ -137,6 +137,38 @@ pub struct ConfigOption {
     pub choices: Vec<ConfigChoice>,
 }
 
+/// A slash command an ACP agent offers for its session, as it advertised it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCommand {
+    /// The name without its leading `/`.
+    pub name: String,
+    pub description: String,
+    /// What the command takes after its name, when it takes anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// How much of its context window an agent's session uses, as the agent reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    /// Tokens in the context.
+    pub used: u64,
+    /// The context window, in tokens.
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsageCost>,
+}
+
+/// What a session has cost so far, in the currency the agent names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
 /// One requested value for an ACP `configOption`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

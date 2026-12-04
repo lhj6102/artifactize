@@ -208,6 +208,25 @@ trait Driver: Sized + Send {
         id: &str,
         value: &str,
     ) -> impl Future<Output = Result<Vec<Value>>> + Send;
+    /// Report the session's state once it opened and its reply was sent: the commands it
+    /// offers, its context usage and its title, each as the CLI knows it.
+    fn opened(&mut self, _notifier: &Notifier) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+}
+
+/// Sends `session/update` notifications for the open session outside a prompt.
+struct Notifier {
+    session_id: String,
+    output: Output,
+}
+
+impl Notifier {
+    async fn update(&self, update: Value) -> Result<()> {
+        self.output
+            .send(update_frame(&self.session_id, update))
+            .await
+    }
 }
 
 struct Turn {
@@ -453,7 +472,7 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{}}, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
+                "agentCapabilities": {"loadSession":true, "sessionCapabilities":system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{}}))},
                 "authMethods": [],
             })),
             Some("session/list") if params["cwd"].as_str() == cwd.to_str() => {
@@ -497,10 +516,7 @@ async fn run<D, F, Fut>(
                         }
                         continue;
                     };
-                    let system_append = params
-                        .pointer("/_meta/systemPrompt/append")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    let system_append = system_append(params)
                         // ACP load carries the same Chat system prompt as the preceding open.
                         .or_else(|| {
                             resume.and_then(|remote| {
@@ -606,6 +622,11 @@ async fn run<D, F, Fut>(
                 continue;
             }
         };
+        let opened = result.is_ok()
+            && matches!(
+                request["method"].as_str(),
+                Some("session/new" | "session/load" | "session/resume")
+            );
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
             Err(error) => error_frame(id, -32603, &error),
@@ -613,7 +634,39 @@ async fn run<D, F, Fut>(
         if output.send(response).await.is_err() {
             return;
         }
+        if opened && let Some(active) = session.as_mut() {
+            let notifier = Notifier {
+                session_id: active.driver.session_id().to_owned(),
+                output: output.clone(),
+            };
+            // What a session reports about itself is display state; failing to read it does
+            // not fail the session it describes.
+            let _ = active.driver.opened(&notifier).await;
+        }
     }
+}
+
+/// The bundled bridges take the standard ACP system-prompt append; pi has no such option.
+fn system_prompt_capability(kind: Kind, mut capabilities: Value) -> Value {
+    if kind != Kind::Pi {
+        capabilities["systemPrompt"] = json!({});
+    }
+    capabilities
+}
+
+/// The text a session's standard `systemPrompt` parameter appends.
+fn system_append(params: &Value) -> Option<String> {
+    let prompt = params.get("systemPrompt")?;
+    if prompt["mode"] != "append" {
+        return None;
+    }
+    let text: Vec<&str> = prompt["content"]
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    (!text.is_empty()).then(|| text.join("\n\n"))
 }
 
 fn error_frame(id: &Value, code: i32, message: &str) -> Value {
