@@ -169,6 +169,7 @@ pub struct AgentCapabilities {
     pub load_session: bool,
     pub list_sessions: bool,
     pub resume_session: bool,
+    pub close_session: bool,
     pub logout_supported: bool,
     pub system_prompt_append: bool,
     /// The agent takes the standard ACP `systemPrompt` session parameter, not only the
@@ -325,6 +326,7 @@ enum Request {
     New,
     Load,
     Resume,
+    Close,
     List,
     Config,
     Model,
@@ -341,6 +343,7 @@ impl Request {
             Self::New => "session/new",
             Self::Load => "session/load",
             Self::Resume => "session/resume",
+            Self::Close => "session/close",
             Self::List => "session/list",
             Self::Config => "session/set_config_option",
             Self::Model => "session/set_model",
@@ -359,6 +362,7 @@ impl Request {
             Self::Initialize => decode(payload).map(Reply::Initialized),
             Self::New => decode(payload).map(Reply::Opened),
             Self::Load | Self::Resume => decode(payload).map(Reply::Loaded),
+            Self::Close => Some(Reply::Closed),
             Self::List => decode(payload).map(Reply::Listed),
             Self::Config => decode(payload).map(Reply::Configured),
             Self::Model => decode::<Option<RawLegacyReply>>(payload)
@@ -378,6 +382,7 @@ enum Reply {
     Initialized(RawInitialized),
     Opened(RawSession),
     Loaded(RawSessionLoadResult),
+    Closed,
     Listed(RawSessionPage),
     Configured(RawConfigOptionsReply),
     Model(Option<String>),
@@ -708,6 +713,11 @@ impl Connection {
                 .agent_capabilities
                 .session_capabilities
                 .resume
+                .is_some(),
+            close_session: result
+                .agent_capabilities
+                .session_capabilities
+                .close
                 .is_some(),
             logout_supported: result.agent_capabilities.auth.logout.is_some(),
             system_prompt_append: result
@@ -2336,6 +2346,7 @@ struct RawSessionCapabilities {
     resume: Option<Capability>,
     #[serde(rename = "systemPrompt")]
     system_prompt: Option<serde::de::IgnoredAny>,
+    close: Option<Capability>,
 }
 
 // ACP advertises each session method by including a capability object.
@@ -2384,6 +2395,8 @@ struct RawSession {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawSessionLoadResult {
+    #[serde(default, rename = "_meta")]
+    meta: Option<RawSessionLoadMeta>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -2392,6 +2405,19 @@ struct RawSessionLoadResult {
     models: Option<RawLegacyModels>,
     #[serde(default)]
     modes: Option<RawLegacyModes>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSessionLoadMeta {
+    #[serde(default)]
+    artifactize: Option<RawArtifactizeLoadMeta>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawArtifactizeLoadMeta {
+    #[serde(default)]
+    replay_truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -2652,7 +2678,6 @@ struct RawUpdateNotification {
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum RawUpdate {
-    ArtifactizeReplayTruncated,
     UserMessageChunk {
         content: RawContentBlock,
     },
@@ -3010,9 +3035,6 @@ fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
 
 fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<SessionEvent> {
     match raw {
-        RawUpdate::ArtifactizeReplayTruncated => Some(SessionEvent::Notice {
-            text: "Only a bounded portion of the agent’s saved history could be shown.".into(),
-        }),
         RawUpdate::UserMessageChunk {
             content: RawContentBlock::Text { text },
         } => Some(SessionEvent::UserMessageChunk { text }),

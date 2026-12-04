@@ -203,7 +203,7 @@ export const scenarios: Scenario[] = [
       renameSync(native.data.staged, native.data.installed);
       writeText(native.data.version, "1.5.22");
       writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
-      return { fixture, args: ["--repo", fixture.repo], ...native, env: { ...native.env, DESKTOP_TEST_AGY_SAVED: "1" } };
+      return { fixture, args: ["--repo", fixture.repo], ...native, env: { ...native.env, DESKTOP_TEST_AGY_SAVED: "1", DESKTOP_TEST_AGY_LONG_HISTORY: "1" } };
     },
     run: async (app, { data: { version, answer } }) => {
       await app.mode("Chat");
@@ -215,6 +215,7 @@ export const scenarios: Scenario[] = [
       await app.chat.openAgentSession(AGY_SAVED_TITLE, "Antigravity");
       await app.chat.says(AGY_SAVED_PROMPT);
       await app.chat.says(AGY_SAVED_REPLY);
+      await app.chat.says("Only a bounded portion of the agent’s saved history could be shown.");
       await app.chat.send(AGY_PROMPT, false);
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();

@@ -63,7 +63,7 @@ fn claude(args: &[String]) -> Result<()> {
 
 fn pi() -> Result<()> {
     let directory =
-        PathBuf::from(std::env::var_os("PI_CODING_AGENT_SESSION_DIR").ok_or("missing Pi store")?);
+        PathBuf::from(std::env::var_os("CONTRACT_SAVED_STORE").ok_or("missing Pi store")?);
     let mut session_file = directory.join("2025-01-01T01-00-00-000Z_fresh.jsonl");
     let mut session_id = String::from("fresh");
     let model = json!({"provider":"fixture", "id":"saved-model", "name":"Fixture"});

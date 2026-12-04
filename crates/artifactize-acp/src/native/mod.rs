@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 pub(crate) use codex::mode::is_profile as is_codex_profile;
 mod pi;
+mod replay;
 
 use std::{
     future::Future,
@@ -136,7 +137,6 @@ struct Context {
     options: OpenOptions,
     io: Mutex<Option<CliIo>>,
     session_id: Option<String>,
-    replay: bool,
     codex: Mutex<Option<codex::AppServer>>,
 }
 
@@ -158,9 +158,6 @@ impl Context {
     }
     fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
-    }
-    fn replay(&self) -> bool {
-        self.replay
     }
     fn take_codex(&self) -> Result<codex::AppServer> {
         self.codex
@@ -190,7 +187,6 @@ struct SavedSession {
 #[derive(Default)]
 struct SessionInfo {
     config: Vec<Value>,
-    history: Vec<Value>,
 }
 
 trait Driver: Sized + Send {
@@ -464,6 +460,7 @@ async fn run<D, F, Fut>(
 {
     let mut session: Option<Session<D>> = None;
     let mut catalog = None;
+    let mut replayed = None;
     let next_permission = Arc::new(AtomicU64::new(1));
     let admitted_cwd = platform::path_text(cwd);
     while let Some(request) = input.next().await {
@@ -480,7 +477,7 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "sessionCapabilities":system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{}}))},
+                "agentCapabilities": {"loadSession":true, "sessionCapabilities":system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{},"close":{}}))},
                 "authMethods": [],
             })),
             Some("session/list") if matches_cwd() => {
@@ -493,7 +490,49 @@ async fn run<D, F, Fut>(
             Some("session/list") => {
                 Err("The ACP list directory does not match the admitted CLI.".into())
             }
-            Some(method @ ("session/new" | "session/load" | "session/resume")) => {
+            Some("session/load") if session.is_some() && matches_cwd() => {
+                Err("Close the active ACP session before replaying saved history.".into())
+            }
+            Some("session/load") if matches_cwd() => match params["sessionId"].as_str() {
+                Some(id) => match read_saved(kind, cwd, id, &mut open).await {
+                    Ok((session_id, history)) => {
+                        for update in history.events {
+                            if output
+                                .send(update_frame(&session_id, update))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let reply = json!({"sessionId":session_id, "_meta":{
+                            "artifactize":{"replayTruncated":history.truncated}
+                        }});
+                        replayed = Some(session_id);
+                        Ok(reply)
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Err("A session ID is required to reopen a session.".into()),
+            },
+            Some("session/load") => {
+                Err("The ACP session directory does not match the admitted CLI.".into())
+            }
+            Some("session/close") if active(&mut session, params).is_ok() => {
+                drop(session.take());
+                replayed = None;
+                Ok(json!({}))
+            }
+            Some("session/close")
+                if replayed
+                    .as_deref()
+                    .is_some_and(|id| params["sessionId"] == id) =>
+            {
+                replayed = None;
+                Ok(json!({}))
+            }
+            Some("session/close") => Err("Unknown ACP session.".into()),
+            Some(method @ ("session/new" | "session/resume")) => {
                 let resume = if method != "session/new" {
                     params["sessionId"].as_str()
                 } else {
@@ -550,24 +589,19 @@ async fn run<D, F, Fut>(
                         )
                     } else {
                         drop(session.take());
+                        replayed = None;
                         match open_session::<D, _>(
                             kind,
                             cwd,
                             options,
-                            (resume, pending_fork, method == "session/load"),
+                            (resume, pending_fork),
                             &mut open,
                             initial_session_id.take(),
                         )
                         .await
                         {
-                            Ok((active, history)) => {
+                            Ok(active) => {
                                 let session_id = active.driver.session_id();
-                                for update in history {
-                                    if output.send(update_frame(session_id, update)).await.is_err()
-                                    {
-                                        return;
-                                    }
-                                }
                                 let reply = json!({"sessionId": session_id, "configOptions": active.config});
                                 session = Some(active);
                                 Ok(reply)
@@ -760,14 +794,42 @@ async fn connect_codex<Fut: Future<Output = Result<Link>>>(
     codex::connect(io).await
 }
 
+async fn read_saved<Fut: Future<Output = Result<Link>>>(
+    kind: Kind,
+    cwd: &Path,
+    id: &str,
+    open: &mut impl FnMut(Invocation) -> Fut,
+) -> Result<(String, replay::Replay)> {
+    if kind == Kind::Codex {
+        let mut rpc = connect_codex(open).await?;
+        return Ok((id.to_owned(), codex::replay(cwd, &mut rpc, id).await?));
+    }
+    let (cwd, id) = (cwd.to_owned(), id.to_owned());
+    crate::task::blocking(move || match kind {
+        Kind::Claude => {
+            let history = claude::replay(&cwd, &id)?;
+            let id = if claude::fork_live(&cwd, &id) {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                id
+            };
+            Ok((id, history))
+        }
+        Kind::Pi => Ok((id.clone(), pi::replay(&cwd, &id)?)),
+        Kind::Codex => unreachable!("Codex reads via its app server"),
+    })
+    .await
+    .map_err(|_| "Saved agent replay stopped unexpectedly.")?
+}
+
 async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     options: OpenOptions,
-    (resume, pending_fork, replay): (Option<&str>, Option<&str>, bool),
+    (resume, pending_fork): (Option<&str>, Option<&str>),
     open: &mut impl FnMut(Invocation) -> Fut,
     initial_session_id: Option<String>,
-) -> Result<(Session<D>, Vec<Value>)> {
+) -> Result<Session<D>> {
     let mut invocation = kind.invocation(resume)?;
     if kind == Kind::Claude
         && let Some(id) = resume
@@ -802,18 +864,14 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
         options,
         io: Mutex::new(io),
         session_id,
-        replay,
         codex: Mutex::new(codex),
     };
     let (driver, info) = D::open(&context, resume).await?;
-    Ok((
-        Session {
-            driver,
-            options: context.options,
-            config: info.config,
-        },
-        info.history,
-    ))
+    Ok(Session {
+        driver,
+        options: context.options,
+        config: info.config,
+    })
 }
 
 fn active<'a, D: Driver>(

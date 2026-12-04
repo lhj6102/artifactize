@@ -46,7 +46,7 @@ use conversation::{Conversation, Event, Message, Stop};
 use permission::PermissionRequest;
 use rpc::{Command, Frame, Rpc};
 use session::{Settings, State};
-pub(super) use store::list;
+pub(super) use store::{list, replay};
 
 pub(super) struct Pi {
     rpc: Rpc,
@@ -61,11 +61,6 @@ struct SessionSwitch {
     cancelled: bool,
 }
 
-#[derive(Deserialize)]
-struct Messages {
-    messages: Vec<Message>,
-}
-
 impl Driver for Pi {
     async fn open(context: &Context, resume: Option<&str>) -> Result<(Self, SessionInfo)> {
         let io = context.take_io()?;
@@ -73,13 +68,10 @@ impl Driver for Pi {
         let cwd = context.cwd().to_owned();
         let mut state: State = rpc.request(Command::GetState, json!({})).await?;
         if let Some(id) = resume {
-            let file = state
-                .session_file
-                .take()
-                .ok_or("Pi did not report its session directory.")?;
+            let file = state.session_file.take();
             let (wanted, workspace) = (id.to_owned(), cwd.clone());
-            let path = tokio::task::spawn_blocking(move || {
-                store::find_session(&file, &wanted, &workspace)
+            let path = crate::task::blocking(move || {
+                store::resume_session(file.as_deref(), &workspace, &wanted)
             })
             .await
             .map_err(|_| "Pi session discovery stopped unexpectedly.")??;
@@ -96,12 +88,6 @@ impl Driver for Pi {
                 return Err("Pi resumed a different session.".into());
             }
         }
-        let history = if resume.is_some() && context.replay() {
-            let Messages { messages } = rpc.request(Command::GetMessages, json!({})).await?;
-            Conversation::replay(messages, &cwd)
-        } else {
-            Vec::new()
-        };
         let session_id = state.session_id.clone();
         if session_id.is_empty() {
             return Err("Pi did not return a session ID.".into());
@@ -117,7 +103,7 @@ impl Driver for Pi {
                 title,
                 settings,
             },
-            SessionInfo { config, history },
+            SessionInfo { config },
         ))
     }
 

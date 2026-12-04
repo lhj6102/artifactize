@@ -90,12 +90,19 @@ fn respond(
             }
             "thread/items/list" => {
                 observe("codex-history", params["threadId"].clone())?;
-                json!({"data":[
-                    {"item":{"type":"agentMessage", "id":"saved-reply", "text":terminal["reply"]}},
-                    {"item":{"type":"mcpToolCall", "id":"saved-tool", "server":"handbook", "tool":"find",
-                        "status":"completed", "result":terminal["toolResult"], "error":null}},
-                    {"item":{"type":"userMessage", "content":[{"type":"text", "text":terminal["question"]}]}},
-                ]})
+                if params["cursor"].is_null() {
+                    assert_eq!(params["limit"], 1);
+                    json!({"data":[
+                        {"item":{"type":"agentMessage", "id":"saved-reply", "text":terminal["reply"]}},
+                    ], "nextCursor":"before-saved-reply"})
+                } else {
+                    assert_eq!(params["cursor"], "before-saved-reply");
+                    json!({"data":[
+                        {"item":{"type":"mcpToolCall", "id":"saved-tool", "server":"handbook", "tool":"find",
+                            "status":"completed", "result":terminal["toolResult"], "error":null}},
+                        {"item":{"type":"userMessage", "content":[{"type":"text", "text":terminal["question"]}]}},
+                    ]})
+                }
             }
             "permissionProfile/list" => {
                 observe("codex-profile-list", params.clone())?;
@@ -129,6 +136,8 @@ fn respond(
                 json!({})
             }
             "model/list" => json!({"data":[]}),
+            // The bridge lists the workspace's skills to offer them as commands.
+            "skills/list" => json!({"data":[]}),
             "turn/start" => {
                 if params["threadId"] != thread {
                     return Err("turn/start must continue the terminal's existing thread".into());

@@ -33,7 +33,10 @@ use self::{
     updates::{Plans, Updates},
     usage::ContextUsage,
 };
-pub(super) use self::{live::fork_live, sessions::list};
+pub(super) use self::{
+    live::fork_live,
+    sessions::{list, replay},
+};
 use super::{Context, Driver, Notifier, Result, SessionInfo, Turn};
 
 pub(super) const ARGS: &[&str] = &[
@@ -74,7 +77,7 @@ pub(super) struct Claude {
 }
 
 impl Driver for Claude {
-    async fn open(context: &Context, resume: Option<&str>) -> Result<(Self, SessionInfo)> {
+    async fn open(context: &Context, _resume: Option<&str>) -> Result<(Self, SessionInfo)> {
         let id = context
             .session_id()
             .ok_or("The Claude Code session has no ID.")?
@@ -108,17 +111,8 @@ impl Driver for Claude {
             session.configure_mcp(context.mcp_servers()).await?;
         }
         session.config = Config::new(initialized, settings.data());
-        let history = if let Some(id) = resume.filter(|_| context.replay()) {
-            let (cwd, id) = (session.cwd.clone(), id.to_owned());
-            crate::task::blocking(move || sessions::replay(&cwd, &id))
-                .await
-                .map_err(|_| "Claude Code replay stopped unexpectedly.")??
-        } else {
-            Vec::new()
-        };
         let info = SessionInfo {
             config: session.config.options(),
-            history,
         };
         Ok((session, info))
     }

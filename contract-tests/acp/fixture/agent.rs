@@ -132,7 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 observe("status", json!(args))?;
                 let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}}});
                 if saved_case {
-                    capabilities["sessionCapabilities"] = json!({"list":{}, "resume":{}});
+                    capabilities["sessionCapabilities"] =
+                        json!({"list":{}, "resume":{}, "close":{}});
                 }
                 json!({"protocolVersion":1,"agentCapabilities":capabilities})
             }
@@ -164,6 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     json!({"sessions":sessions,"nextCursor":"recent-next"})
                 }
+            }
+            "session/close" if saved_case => {
+                observe("session/close", request["params"]["sessionId"].clone())?;
+                json!({})
             }
             "session/load" | "session/resume" if saved_case => {
                 assert_eq!(request["params"]["sessionId"], "fixture");

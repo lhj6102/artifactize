@@ -1319,7 +1319,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         let cwd = &fixture.workspace;
         let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
         let ready = connection.initialize().await.unwrap().capabilities;
-        assert!(ready.list_sessions && ready.load_session && ready.resume_session);
+        assert!(ready.list_sessions && ready.load_session && ready.resume_session && ready.close_session);
         assert!(connection.session_list(&fixture.state, None).await.is_err(), "ACP-SAVED-SESSIONS: the client refuses a different directory");
         let first = connection.session_list(cwd, None).await.unwrap();
         assert!(!first.sessions.is_empty() && first.sessions.len() < 110, "ACP-SAVED-SESSIONS: page is bounded below the fixture's oversized reply");
@@ -1338,13 +1338,14 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         }).collect();
         assert!(replay.contains("Earlier reply:"));
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
+        connection.session_close(&loaded.opened.session_id).await.unwrap();
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
         let events = observations(&fixture.observations);
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
-        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume")).collect();
-        assert_eq!(reopened, ["session/load", "session/resume"]);
+        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
+        assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
         drop(connection);
         child.terminate().await;
     }).await.unwrap();
@@ -1434,87 +1435,95 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
     }).await.unwrap();
 }
 
-#[tokio::test]
-async fn an_external_agent_signs_itself_in_with_the_method_it_offers() {
-    tokio::time::timeout(DEADLINE, async {
-        let fixture = Fixture::new().await;
-        let login = fixture.root.path().join("fixture-login");
-        let mut agent = fixture.agent();
-        agent.args.push("--acp-sign-in".into());
-        agent
-            .env
-            .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
-        fixture.save(&fixture.state, agent).await;
-        let state = State::at(&fixture.state);
-        let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
-        let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
-            panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
-        };
-        assert_eq!(
-            auth_methods,
-            [artifactize_acp::AuthMethod {
-                id: "browser".into(),
-                name: "Browser".into(),
-                description: Some("Opens the sign-in page".into()),
-            }],
-            "ACP-AUTH: only the methods the agent runs itself are offered"
-        );
-        let inventory = Inventory::default();
-        let refused = sign_in::authenticate(
-            &fixture.id,
-            "shell",
-            &state,
-            Some(&fixture.workspace),
-            &inventory,
-            Default::default(),
-        )
-        .await;
-        assert!(
-            refused.is_err(),
-            "ACP-AUTH: a method the agent does not run itself is refused"
-        );
+#[test]
+fn an_external_agent_signs_itself_in_with_the_method_it_offers() {
+    // A sign-in retires every launch its process prepared before it, so it runs in its own.
+    let root = tempfile::tempdir().unwrap();
+    make_directory(root.path().join("workspace"));
+    let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    let directories: Vec<&Path> = path.iter().map(PathBuf::as_path).collect();
+    run_catalog_case("acp-sign-in", &directories, root.path());
+}
+
+/// Sign a Registry or custom agent in over ACP, in a fixture of its own.
+async fn acp_sign_in_case() {
+    let fixture = Fixture::new().await;
+    let login = fixture.root.path().join("fixture-login");
+    let mut agent = fixture.agent();
+    agent.args.push("--acp-sign-in".into());
+    agent
+        .env
+        .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
+    fixture.save(&fixture.state, agent).await;
+    let state = State::at(&fixture.state);
+    let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
+    let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
+        panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
+    };
+    assert_eq!(
+        auth_methods,
+        [artifactize_acp::AuthMethod {
+            id: "browser".into(),
+            name: "Browser".into(),
+            description: Some("Opens the sign-in page".into()),
+        }],
+        "ACP-AUTH: only the methods the agent runs itself are offered"
+    );
+    let inventory = Inventory::default();
+    let refused = sign_in::authenticate(
+        &fixture.id,
+        "shell",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "ACP-AUTH: a method the agent does not run itself is refused"
+    );
+    sign_in::authenticate(
+        &fixture.id,
+        "browser",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let events = observations(&fixture.observations);
+    let asked: Vec<_> = events
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+        .map(|event| event["detail"].clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [serde_json::json!({"methodId":"browser"})],
+        "ACP-AUTH: the chosen method is asked for once"
+    );
+    assert!(
+        matches!(probe().await, AgentAvailability::Ready { .. }),
+        "ACP-AUTH: signed in, the agent's Chat is ready"
+    );
+    let claude: AgentId = "claude".parse().unwrap();
+    assert!(
         sign_in::authenticate(
-            &fixture.id,
+            &claude,
             "browser",
             &state,
             Some(&fixture.workspace),
             &inventory,
-            Default::default(),
+            Default::default()
         )
         .await
-        .unwrap();
-        let events = observations(&fixture.observations);
-        let asked: Vec<_> = events
-            .iter()
-            .filter(|event| event["operation"] == "authenticate")
-            .map(|event| event["detail"].clone())
-            .collect();
-        assert_eq!(
-            asked,
-            [serde_json::json!({"methodId":"browser"})],
-            "ACP-AUTH: the chosen method is asked for once"
-        );
-        assert!(
-            matches!(probe().await, AgentAvailability::Ready { .. }),
-            "ACP-AUTH: signed in, the agent's Chat is ready"
-        );
-        let claude: AgentId = "claude".parse().unwrap();
-        assert!(
-            sign_in::authenticate(
-                &claude,
-                "browser",
-                &state,
-                Some(&fixture.workspace),
-                &inventory,
-                Default::default()
-            )
-            .await
-            .is_err(),
-            "ACP-AUTH: a built-in agent signs in only with its own CLI"
-        );
-    })
-    .await
-    .unwrap();
+        .is_err(),
+        "ACP-AUTH: a built-in agent signs in only with its own CLI"
+    );
 }
 
 /// The review command's description as delivered: its secret redacted, its words kept.
@@ -2218,6 +2227,7 @@ async fn native_catalog_fixture() {
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();
             }
+            "acp-sign-in" => acp_sign_in_case().await,
             other => panic!("unexpected native fixture {other}"),
         }
     }).await.unwrap();
@@ -2348,6 +2358,12 @@ async fn agent_answer(connection: &mut Connection, sid: &str, text: &str) -> Str
     loop {
         match connection.next_prompt_frame(prompt, sid).await.unwrap() {
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => answer.push_str(&text),
+            // What the agent reports about its session may come with a turn (ACP-SESSION-STATE).
+            PromptFrame::Update(
+                SessionEvent::CommandsUpdated { .. }
+                | SessionEvent::UsageUpdated { .. }
+                | SessionEvent::TitleUpdated { .. },
+            ) => {}
             PromptFrame::Finished(StopReason::EndTurn) => {
                 connection.clear_active_prompt();
                 return answer;

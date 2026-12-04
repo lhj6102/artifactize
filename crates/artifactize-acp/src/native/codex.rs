@@ -61,6 +61,14 @@ pub(super) async fn list(
     session::list(cwd, rpc, cursor).await
 }
 
+pub(super) async fn replay(
+    cwd: &Path,
+    rpc: &mut AppServer,
+    id: &str,
+) -> Result<super::replay::Replay> {
+    session::replay(rpc, id, cwd).await
+}
+
 pub(super) struct Codex<R = ChildStdout, W = ChildStdin> {
     rpc: Option<Rpc<R, W>>,
     session: Session,
@@ -69,10 +77,9 @@ pub(super) struct Codex<R = ChildStdout, W = ChildStdin> {
 impl Driver for Codex {
     async fn open(context: &Context, resume: Option<&str>) -> Result<(Self, SessionInfo)> {
         let mut rpc = context.take_codex()?;
-        let (session, history) = Session::open(&mut rpc, context, resume).await?;
+        let session = Session::open(&mut rpc, context, resume).await?;
         let info = SessionInfo {
             config: session.config(),
-            history,
         };
         Ok((
             Self {
