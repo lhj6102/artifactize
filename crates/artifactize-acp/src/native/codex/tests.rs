@@ -883,7 +883,6 @@ async fn codex_reports_configured_mcp_name_collision_instead_of_opening_a_thread
         },
         io: Default::default(),
         session_id: None,
-        replay: false,
         codex: Default::default(),
     };
     let app_server = async {
