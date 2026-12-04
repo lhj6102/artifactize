@@ -85,11 +85,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if args == ["login", "status"] && std::env::var_os("CODEX_HOME").is_some() {
+        println!("Logged in using ChatGPT");
+        return Ok(());
+    }
     if args == ["serve-fixture-codex-daemon"] {
         return saved_codex::serve();
     }
     if args.first().is_some_and(|arg| arg == "app-server") {
-        return Err("the saved terminal thread is only on the shared app-server".into());
+        return saved_codex::probe();
     }
     if let Some(result) = saved_claude_pi::dispatch(&args) {
         return result;

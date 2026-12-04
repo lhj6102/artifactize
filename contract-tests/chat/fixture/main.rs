@@ -205,6 +205,14 @@ fn agent() -> Result<()> {
     let mut servers = Vec::new();
     let cwd = std::env::current_dir()?;
     let saved = cwd.join("native-sessions").is_file();
+    let advertises_modes = cwd.join("native-modes").is_file();
+    let mut mode = "local-only";
+    let mode_options = |mode| {
+        json!([{"id":"mode", "name":"Mode", "category":"mode", "type":"select",
+            "currentValue":mode, "options":[{"value":"local-only", "name":"Local only"},
+                {"value":"permission-profile:team", "name":"Team profile"}],
+        }])
+    };
     let observations =
         PathBuf::from(std::env::var_os("MOCK_OBSERVATIONS").ok_or("Missing observations")?);
     exit_with_fixture(&observations);
@@ -275,9 +283,25 @@ fn agent() -> Result<()> {
                         chunk(&mut output, AGENT_SECRET)?;
                     }
                     answer(&mut output, &request, json!({}))?;
+                } else if advertises_modes {
+                    answer(
+                        &mut output,
+                        &request,
+                        json!({"sessionId":"fixture", "configOptions":mode_options(mode)}),
+                    )?;
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
                 }
+            }
+            Some("session/set_config_option") if advertises_modes => {
+                assert_eq!(request["params"]["configId"], "mode");
+                assert_eq!(request["params"]["value"], "permission-profile:team");
+                mode = "permission-profile:team";
+                answer(
+                    &mut output,
+                    &request,
+                    json!({"configOptions":mode_options(mode)}),
+                )?;
             }
             Some("session/prompt") => {
                 let prompt = request["params"]["prompt"][0]["text"]
@@ -295,6 +319,9 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if advertises_modes {
+                    chunk(&mut output, &format!("Active mode: {mode}"))?;
+                }
                 if prompt.ends_with("live cli fixture") {
                     chunk(&mut output, "live CLI assistant marker")?;
                 }

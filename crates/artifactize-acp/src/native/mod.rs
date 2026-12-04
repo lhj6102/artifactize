@@ -3,6 +3,7 @@
 
 mod claude;
 mod codex;
+pub(crate) use codex::mode::is_profile as is_codex_profile;
 mod pi;
 
 use std::{

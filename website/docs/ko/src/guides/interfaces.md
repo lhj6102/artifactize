@@ -29,6 +29,17 @@ Chat 세션은 해당 브랜치의 워크트리에서 작업합니다. 그곳에
 4. 세션을 **Graph**로 바꾸면 그 브랜치의 Current가 보입니다. 현재 워크트리의 선언과 다음 verify에서 예상되는 결과를 보여 주며 `artifactize status`와 비슷합니다. 처음에는 확인하지 않은 상태입니다. Artifact를 선택하면 그 범위를 확인하고, **Check all**을 누르면 워크트리 전체를 확인합니다(**Cancel check**로 중단). **Refresh**는 상태를 확인하지 않고 선언만 다시 읽습니다. [선언을 읽을](#read-definitions-in-current) 때도 Current를 사용합니다. 입력란이 그래프 위에 떠 있어서 그래프를 보면서 에이전트에게 메시지를 쓸 수 있습니다.
 5. MCP 플러그인을 연결했다면 에이전트에게 작업을 검증해 달라고 요청하세요. Run ID를 보관해 두고 **Verify**에서 해당 Run을 확인합니다. 남은 승인 요청은 담당자가 **Review**에서 처리하도록 넘기세요.
 
+### Codex 권한 모드 {#codex-permission-modes}
+
+입력란 아래의 선택 메뉴에서 Codex의 권한 모드를 고르세요. 선택한 모드는 다음 메시지부터 적용됩니다.
+
+- **Read-only**: 파일을 수정하거나 네트워크에 접속하기 전에 사용자에게 묻습니다.
+- **Workspace access**: 워크스페이스 안의 파일은 바로 수정할 수 있습니다. 워크스페이스 밖에 파일을 쓰거나 네트워크에 접속하기 전에는 사용자에게 묻습니다.
+- **Auto review**: **Workspace access**와 같은 샌드박스를 사용합니다. 다만 Codex가 승인 요청을 자동으로 검토하고, 위험할 수 있다고 판단한 작업만 사용자에게 묻습니다.
+- **Full access**: 파일과 네트워크에 제한 없이 접근하며 승인을 요청하지 않습니다.
+
+Codex가 현재 워크스페이스에서 허용하는 [사용자 지정 권한 프로필](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md)도 세션을 열면 같은 메뉴에 이름으로 표시됩니다. 따로 모드를 고르지 않으면 Codex에서 활성화된 사용자 지정 프로필이 메뉴에 있을 때 그 프로필로 시작합니다. 없으면 **Auto review**로 시작합니다. 어떤 모드를 쓰든 Workspace Trust는 필요합니다.
+
 ### Current에서 선언 읽기 {#read-definitions-in-current}
 
 Current는 프로젝트를 [`.artf` 코드](../reference/declarations.md)가 선언한 그대로 자동 배치해 그립니다. 코드를 읽기만 하고 바꾸지는 않습니다. Artifact, parts, 입력을 바꾸려면 Chat이든 다른 곳이든 파일을 고친 뒤 **Refresh**로 결과를 확인하세요.

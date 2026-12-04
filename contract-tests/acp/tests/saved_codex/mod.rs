@@ -8,7 +8,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use serde_json::json;
+use artifactize_acp::{ConfigCategory, ConfigSelection, catalog};
+use serde_json::{Value, json};
 
 mod platform;
 
@@ -75,14 +76,14 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
-        [THREAD, THREAD]
+        [THREAD, THREAD, "another-saved-thread"]
     );
     assert_eq!(
         details("codex-history").collect::<Vec<_>>(),
         [THREAD],
         "ACP-SAVED-SESSIONS: fresh resume must not replay the history again"
     );
-    assert_eq!(details("codex-turn").collect::<Vec<_>>(), [THREAD]);
+    assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
         std::fs::read_to_string(home.join("config.toml")).unwrap(),
         config,
@@ -96,6 +97,151 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
     assert!(
         !workspace.join(".codex").join("hooks.json").exists(),
         "ACP-SAVED-SESSIONS: do not install workspace hooks either"
+    );
+}
+
+fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
+    let records = |operation| {
+        entries
+            .iter()
+            .filter(move |entry| entry["operation"] == operation)
+            .map(|entry| &entry["detail"])
+    };
+    let first = json!({"cwd":workspace, "cursor":null});
+    let second = json!({"cwd":workspace, "cursor":"page-two"});
+    assert_eq!(
+        records("codex-profile-list").collect::<Vec<_>>(),
+        [
+            &first, &second, &first, &second, &first, &second, &first, &second
+        ],
+        "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
+    );
+    let configs: Vec<_> = records("codex-config-read").collect();
+    assert_eq!(configs.len(), 4);
+    assert!(
+        configs
+            .iter()
+            .all(|params| params["cwd"] == json!(workspace))
+    );
+    let active: Vec<_> = records("codex-probe-start").collect();
+    let [active] = active.as_slice() else {
+        panic!("a single configured profile start")
+    };
+    assert_eq!(active["permissions"], "probe-only");
+    assert_eq!(active["approvalsReviewer"], "auto_review");
+    assert_eq!(
+        active["approvalPolicy"],
+        json!({"granular":{
+            "sandbox_approval":true, "rules":false, "skill_approval":true,
+            "request_permissions":true, "mcp_elicitations":false,
+        }})
+    );
+    assert!(active.get("sandbox").is_none());
+    assert_eq!(active["runtimeWorkspaceRoots"], json!([active["cwd"]]));
+    let start: Vec<_> = records("codex-start-settings").collect();
+    let [start] = start.as_slice() else {
+        panic!("a single native start")
+    };
+    assert_eq!(start["sandbox"], "workspace-write");
+    assert_eq!(start["approvalPolicy"], "on-request");
+    assert_eq!(start["approvalsReviewer"], "auto_review");
+    assert_eq!(
+        start["config"]["sandbox_workspace_write"],
+        json!({
+            "writable_roots": [], "network_access": false,
+            "exclude_tmpdir_env_var": false, "exclude_slash_tmp": false,
+        })
+    );
+    assert!(
+        records("codex-resume-settings")
+            .all(|params| params.get("sandbox").is_none() && params.get("permissions").is_none()),
+        "ACP-CODEX-MODES: no override masks the saved native profile"
+    );
+
+    let turn_modes: Vec<_> = records("codex-turn-settings")
+        .map(|params| json!({
+            "threadId": params["threadId"], "approvalPolicy": params["approvalPolicy"],
+            "approvalsReviewer": params["approvalsReviewer"], "sandboxPolicy": params["sandboxPolicy"],
+            "permissions": params["permissions"], "runtimeWorkspaceRoots": params["runtimeWorkspaceRoots"],
+        }))
+        .collect();
+    let workspace_write = json!({"type":"workspaceWrite", "writableRoots":[], "networkAccess":false,
+        "excludeTmpdirEnvVar":false, "excludeSlashTmp":false});
+    let preset = json!({"threadId":"another-saved-thread", "approvalPolicy":"on-request",
+        "approvalsReviewer":"auto_review", "sandboxPolicy":workspace_write});
+    assert_eq!(
+        records("codex-resume-preset").collect::<Vec<_>>(),
+        [&preset],
+        "ACP-CODEX-MODES: an unavailable saved profile falls back to Auto review on resume"
+    );
+    let expected = [
+        (
+            THREAD,
+            "untrusted",
+            "guardian_subagent",
+            Value::Null,
+            Some("terminal-project"),
+        ),
+        (
+            "new-thread",
+            "on-request",
+            "auto_review",
+            workspace_write.clone(),
+            None,
+        ),
+        (
+            "new-thread",
+            "on-request",
+            "user",
+            json!({"type":"readOnly", "networkAccess":false}),
+            None,
+        ),
+        (
+            "new-thread",
+            "on-request",
+            "user",
+            workspace_write.clone(),
+            None,
+        ),
+        (
+            "new-thread",
+            "never",
+            "user",
+            json!({"type":"dangerFullAccess"}),
+            None,
+        ),
+        (
+            "new-thread",
+            "on-request",
+            "user",
+            Value::Null,
+            Some("fresh-project"),
+        ),
+        (
+            "new-thread",
+            "on-request",
+            "auto_review",
+            workspace_write.clone(),
+            None,
+        ),
+        (
+            "another-saved-thread",
+            "on-request",
+            "auto_review",
+            workspace_write.clone(),
+            None,
+        ),
+    ]
+    .map(|(thread, approval, reviewer, sandbox, profile)| {
+        json!({
+            "threadId":thread, "approvalPolicy":approval, "approvalsReviewer":reviewer,
+            "sandboxPolicy":sandbox, "permissions":profile,
+            "runtimeWorkspaceRoots":profile.map(|_| [workspace]),
+        })
+    });
+    assert_eq!(
+        turn_modes, expected,
+        "ACP-CODEX-MODES: each turn applies its selected mode"
     );
 }
 
@@ -161,6 +307,32 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     .await
     .unwrap();
     let launch = verify_launch(state, workspace, &id).unwrap().unwrap();
+    let availability = catalog::probe_agent(&id, state, Some(workspace), true).await;
+    let catalog::AgentAvailability::Ready { config_options, .. } = availability else {
+        panic!("Codex model probe did not succeed: {availability:?}");
+    };
+    assert!(
+        config_options
+            .iter()
+            .any(|option| option.category == ConfigCategory::Model)
+    );
+    let probe_mode = config_options
+        .iter()
+        .find(|option| option.category == ConfigCategory::Mode)
+        .unwrap();
+    assert!(
+        probe_mode.current_value.is_empty(),
+        "ACP-CODEX-MODES: the isolated workspace cannot pick a workspace session’s mode"
+    );
+    assert_eq!(
+        probe_mode
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["read-only", "workspace-write", "agent", "agent-full-access"],
+        "ACP-CODEX-MODES: presets remain selectable before opening, but not isolated profiles"
+    );
     let inventory = Inventory::default();
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
@@ -194,6 +366,10 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "ACP-SAVED-SESSIONS: attach, do not fork the Codex thread"
     );
     assert!(loaded.pending_fork.is_none());
+    assert_mode(
+        &loaded.opened.config_options,
+        "permission-profile:terminal-project",
+    );
     assert!(
         matches!(loaded.history.as_slice(), [SessionEvent::UserMessageChunk { text: question }, SessionEvent::AgentMessageChunk { text: answer }] if question == QUESTION && answer == REPLY),
         "ACP-SAVED-SESSIONS: load returns the terminal's typed conversation in order: {:?}",
@@ -210,10 +386,109 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         .await
         .unwrap();
     assert_eq!(resumed.session_id, THREAD);
+    assert_mode(
+        &resumed.config_options,
+        "permission-profile:terminal-project",
+    );
     assert_eq!(
         agent_answer(&mut connection, THREAD, "Continue from Chat").await,
         CONTINUATION
     );
     drop(connection);
     process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let mut opened = connection.session_new(workspace, &[], None).await.unwrap();
+    assert_mode(&opened.config_options, "agent");
+    for unavailable in [
+        "permission-profile::workspace",
+        "permission-profile:restricted",
+        "permission-profile:other",
+    ] {
+        assert!(
+            connection
+                .apply_config_options(&opened, &[mode_selection(unavailable)])
+                .await
+                .is_err(),
+            "ACP-CODEX-MODES: unavailable profiles are not selectable"
+        );
+    }
+    agent_answer(&mut connection, &opened.session_id, "Default mode").await;
+    for selected in [
+        "read-only",
+        "workspace-write",
+        "agent-full-access",
+        "permission-profile:fresh-project",
+        "agent",
+    ] {
+        let applied = connection
+            .apply_config_options(&opened, &[mode_selection(selected)])
+            .await
+            .unwrap();
+        assert_mode(&applied.live_options, selected);
+        opened.config_options = applied.live_options;
+        agent_answer(&mut connection, &opened.session_id, selected).await;
+    }
+    drop(connection);
+    process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let resumed = connection
+        .session_resume("another-saved-thread", workspace, &[])
+        .await
+        .unwrap();
+    assert_mode(&resumed.config_options, "agent");
+    agent_answer(
+        &mut connection,
+        &resumed.session_id,
+        "Resume with an unavailable profile",
+    )
+    .await;
+    drop(connection);
+    process.terminate().await;
+}
+
+fn mode_selection(value: &str) -> ConfigSelection {
+    ConfigSelection {
+        id: "mode".into(),
+        category: Some(ConfigCategory::Mode),
+        value: value.into(),
+    }
+}
+
+fn assert_mode(options: &[artifactize_acp::ConfigOption], current: &str) {
+    let mode = options
+        .iter()
+        .find(|option| option.category == ConfigCategory::Mode)
+        .unwrap();
+    assert_eq!(
+        mode.current_value, current,
+        "ACP-CODEX-MODES: active offered profile or Auto review"
+    );
+    let choices: Vec<_> = mode
+        .choices
+        .iter()
+        .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            ("read-only", "Read-only"),
+            ("workspace-write", "Workspace access"),
+            ("agent", "Auto review"),
+            ("agent-full-access", "Full access"),
+            ("permission-profile:fresh-project", "fresh-project"),
+            ("permission-profile:terminal-project", "terminal-project"),
+        ]
+    );
+    assert_eq!(
+        mode.choices[4].description.as_deref(),
+        Some("Fresh permissions")
+    );
+    assert_eq!(
+        mode.choices[5].description.as_deref(),
+        Some("Use the terminal-project Codex permission profile.")
+    );
 }

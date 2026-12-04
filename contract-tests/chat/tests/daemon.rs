@@ -15,6 +15,66 @@ macro_rules! as_value {
 }
 
 #[tokio::test]
+async fn cc_agent_modes_are_live_and_apply_to_the_next_turn() {
+    use artifactize_chat_client::{ConfigCategory, ConfigSelection, Target};
+
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("native-modes"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let Target::Acp { agent, .. } = target.clone() else {
+        unreachable!()
+    };
+    let session = fixture.session(Some(target)).await;
+    for (index, expected) in ["local-only", "permission-profile:team"]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            let selected = fixture
+                .client
+                .call(Request::Choose {
+                    id: session.id.clone(),
+                    target: Target::Acp {
+                        agent: agent.clone(),
+                        config: vec![ConfigSelection {
+                            id: "mode".into(),
+                            category: Some(ConfigCategory::Mode),
+                            value: expected.into(),
+                        }],
+                    },
+                })
+                .await
+                .unwrap();
+            assert!(matches!(selected, Reply::Session(_)));
+        }
+        fixture.post(&session.id, "Report your active mode").await;
+        let view = fixture.settled(&session.id, index + 1).await;
+        let mode = view
+            .live_config_options
+            .iter()
+            .find(|option| option.category == ConfigCategory::Mode)
+            .unwrap();
+        assert_eq!(
+            mode.current_value, expected,
+            "CC-AGENT-MODES: the view displays the agent's current mode"
+        );
+        assert_eq!(
+            mode.choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["local-only", "permission-profile:team"]
+        );
+        assert!(
+            view.turns[index].blocks.iter().any(|block| matches!(block,
+                Block::Text { text } if text.contains(&format!("Active mode: {expected}"))
+            )),
+            "CC-AGENT-MODES: the agent uses the selected mode for its next turn"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twice() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();

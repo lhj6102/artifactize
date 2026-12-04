@@ -277,6 +277,15 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
             json!({"id":metadata["id"], "result":{"thread":{"id":"thread", "cwd":cwd}}}),
         )
         .await;
+        let profiles = read(&mut server).await;
+        assert_eq!(profiles["method"], "permissionProfile/list");
+        write(
+            &mut write_end,
+            json!({"id":profiles["id"], "error":{
+                "code": -32600, "message": "Invalid request: unknown variant `permissionProfile/list`, expected `thread/start`",
+            }}),
+        )
+        .await;
         let config = read(&mut server).await;
         assert_eq!(config["method"], "config/read");
         write(
@@ -291,8 +300,9 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         assert_eq!(resume["params"]["threadId"], "thread");
         assert_eq!(resume["params"]["excludeTurns"], false);
         assert_eq!(resume["params"]["cwd"], json!(cwd));
-        assert_eq!(resume["params"]["approvalPolicy"], "on-request");
-        assert_eq!(resume["params"]["approvalsReviewer"], "user");
+        assert!(resume["params"].get("approvalPolicy").is_none());
+        assert!(resume["params"].get("approvalsReviewer").is_none());
+        assert!(resume["params"].get("sandbox").is_none());
         assert_eq!(
             resume["params"]["developerInstructions"],
             "Keep the original instructions.\n\nUse the workspace tools."
@@ -447,10 +457,24 @@ async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
                 json!({"id":read["id"], "result":{"thread": thread}}),
             )
             .await;
+            let profiles = socket_read(&mut server).await;
+            assert_eq!(profiles["method"], "permissionProfile/list");
+            socket_write(
+                &mut server,
+                json!({"id":profiles["id"], "result":{"data":[]}}),
+            )
+            .await;
             let resume = socket_read(&mut server).await;
             assert_eq!(resume["method"], "thread/resume");
             assert_eq!(resume["params"]["threadId"], "thread");
             assert_eq!(resume["params"]["excludeTurns"], true);
+            if replay {
+                assert!(resume["params"].get("sandbox").is_none());
+            } else {
+                assert_eq!(resume["params"]["approvalPolicy"], "on-request");
+                assert_eq!(resume["params"]["approvalsReviewer"], "auto_review");
+                assert_eq!(resume["params"]["sandbox"], "workspace-write");
+            }
             // The terminal client still owns any prior approval. Opening the thread must
             // not confirm or decline it, even if the shared server sends it to Chat.
             socket_write(

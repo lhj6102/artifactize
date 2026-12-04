@@ -294,6 +294,8 @@ struct SessionWire {
     next_workspace: Option<NextWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_binding: Option<AcpBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cached_config_options: Vec<ConfigOption>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_migration_notice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +386,8 @@ pub struct Session {
     pub waiting_permission: bool,
     /// Live ACP `configOptions` snapshot while a turn is running.
     pub live_config_options: Vec<ConfigOption>,
+    /// Last observed options for this target and checkout; never used to authorize a turn.
+    pub(crate) cached_config_options: Vec<ConfigOption>,
     /// True when this historical session was saved on a legacy engine (`claude-agent` or legacy
     /// `antigravity`) so the UI and handoff surface the transition explicitly (`C-NO-SILENT-REGRESSION`).
     pub legacy_migration_notice: bool,
@@ -428,6 +432,7 @@ impl From<SessionWire> for Session {
             running: false,
             waiting_permission: false,
             live_config_options: Vec::new(),
+            cached_config_options: wire.cached_config_options,
             legacy_migration_notice,
             previous_engine,
             unavailable: None,
@@ -451,6 +456,7 @@ impl From<Session> for SessionWire {
             moved_from: session.moved_from,
             next_workspace: session.next_workspace,
             acp_binding: session.acp_binding,
+            cached_config_options: session.cached_config_options,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
         }
@@ -529,6 +535,7 @@ impl Session {
         }
         self.moved_from = Some(std::mem::replace(&mut self.worktree, workspace.path));
         self.repository = Some(workspace.repository);
+        self.cached_config_options.clear();
         if let Some(binding) = self.acp_binding.as_mut() {
             binding.generation = binding.generation.saturating_add(1);
             binding.remote_session_id = None;
@@ -933,6 +940,7 @@ impl Chat {
             running: false,
             waiting_permission: false,
             live_config_options: Vec::new(),
+            cached_config_options: Vec::new(),
             legacy_migration_notice,
             previous_engine: None,
             unavailable: None,
@@ -1187,7 +1195,11 @@ impl Chat {
         let session = store::chat::load(&self.receipts, id).await?;
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         let running = session.running;
-        let live_config_options = session.live_config_options.clone();
+        let live_config_options = if session.live_config_options.is_empty() {
+            session.cached_config_options.clone()
+        } else {
+            session.live_config_options.clone()
+        };
         let live_permissions = store::chat::list_permissions(&self.receipts, id).await?;
         let conversation = Conversation::load(self.owner(), id)?;
         let handoff_from = session.target.as_ref().and_then(|target| {

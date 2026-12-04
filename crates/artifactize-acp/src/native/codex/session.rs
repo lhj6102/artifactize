@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::{
     Context, Result, SavedSession,
     events::Item,
+    mode::{self, Modes},
     rpc::{self, Rpc},
 };
 use crate::{
@@ -21,8 +22,6 @@ use crate::{
 const MODEL: &str = "model";
 const EFFORT: &str = "reasoning_effort";
 const MODE: &str = "mode";
-const APPROVAL_POLICY: &str = "on-request";
-const REVIEWER: &str = "user";
 /// Keep the picker small even if a provider returns an unending paginated catalog.
 const MODEL_CHOICES: usize = 512;
 /// Read replay pages incrementally, without loading all item output into one frame.
@@ -53,55 +52,13 @@ struct Effort {
     description: String,
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    ReadOnly,
-    WorkspaceWrite,
-}
-
-impl Mode {
-    // Keep both presets explicitly human-reviewed. An app-server approval is never
-    // translated to a grant merely because native configuration recommends it.
-    const ALL: [Self; 2] = [Self::ReadOnly, Self::WorkspaceWrite];
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-        }
-    }
-
-    fn label(self) -> (&'static str, &'static str) {
-        match self {
-            Self::ReadOnly => (
-                "Read-only",
-                "Ask before editing files or accessing the network.",
-            ),
-            Self::WorkspaceWrite => (
-                "Workspace access",
-                "Edit workspace files; ask before writing outside the sandbox or accessing the network.",
-            ),
-        }
-    }
-
-    fn policy(self) -> Value {
-        match self {
-            Self::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
-            Self::WorkspaceWrite => json!({
-                "type": "workspaceWrite", "writableRoots": [], "networkAccess": false,
-                "excludeTmpdirEnvVar": false, "excludeSlashTmp": false,
-            }),
-        }
-    }
-}
-
 pub(super) struct Session {
     pub id: String,
     cwd: PathBuf,
     model: String,
     effort: Option<String>,
     models: Vec<Model>,
-    mode: Mode,
+    modes: Modes,
 }
 
 #[derive(Deserialize)]
@@ -110,12 +67,14 @@ struct Opened {
     thread: Thread,
     model: String,
     reasoning_effort: Option<String>,
+    active_permission_profile: Option<mode::ActiveProfile>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Thread {
     id: String,
+    status: Option<ThreadStatus>,
     history_mode: Option<HistoryMode>,
     #[serde(default)]
     turns: Vec<PastTurn>,
@@ -235,6 +194,9 @@ struct ItemEntry {
 
 #[derive(Default, Deserialize)]
 struct Config {
+    #[serde(flatten)]
+    approval: mode::Approval,
+    default_permissions: Option<String>,
     developer_instructions: Option<String>,
     #[serde(default)]
     mcp_servers: Option<Map<String, Value>>,
@@ -270,30 +232,83 @@ impl Session {
         context: &Context,
         resume: Option<&str>,
     ) -> Result<(Self, Vec<Value>)> {
-        let mode = Mode::WorkspaceWrite;
         let cwd = context.cwd();
         let wire_cwd = native_path(cwd)?;
-        let mut params = json!({
-            "cwd": wire_cwd, "approvalPolicy": APPROVAL_POLICY, "approvalsReviewer": REVIEWER,
-            "sandbox": mode.id(),
-        });
+        let mut params = json!({"cwd": wire_cwd});
         let replay = resume.is_some() && context.replay();
-        let (method, paginated) = if let Some(id) = resume {
+        let (method, paginated, active) = if let Some(id) = resume {
             let saved = read_thread(rpc, id, cwd).await?;
             let paginated = matches!(saved.history_mode, Some(HistoryMode::Paginated));
             params["threadId"] = json!(id);
             // Old rollouts only expose inline turns. Paginated threads can replay
             // their most recent items without transmitting the entire transcript.
             params["excludeTurns"] = json!(!replay || paginated);
-            ("thread/resume", paginated)
+            (
+                "thread/resume",
+                paginated,
+                matches!(saved.status, Some(ThreadStatus::Active)),
+            )
         } else {
-            ("thread/start", false)
+            ("thread/start", false, false)
         };
-        Self::append_config(rpc, context, wire_cwd, &mut params).await?;
+        let mut modes = Modes::discover(rpc, wire_cwd).await?;
+        let servers = mcp_config(context.mcp_servers())?;
+        let append = context.system_append();
+        let Config {
+            approval,
+            default_permissions,
+            developer_instructions,
+            mcp_servers,
+        } = if modes.has_profiles() || !servers.is_empty() || append.is_some() {
+            read_config(rpc, wire_cwd).await?
+        } else {
+            Config::default()
+        };
+        append_config(
+            servers,
+            mcp_servers,
+            append,
+            developer_instructions,
+            &mut params,
+        );
+        modes.set_approval(approval);
+        modes.initialize(default_permissions.as_deref());
+        // A resume that overrides the sandbox would erase the saved profile before
+        // Codex reports it. Let Codex restore it when there are selectable profiles.
+        let restore_profile = resume.is_some() && modes.has_profiles();
+        if !restore_profile && !replay && !active {
+            modes.apply(&mut params, wire_cwd, mode::Request::Open);
+        }
         let opened: Opened = rpc.call(method, params, SESSION_OPEN_TIMEOUT).await?;
+        modes.initialize(
+            opened
+                .active_permission_profile
+                .as_ref()
+                .map(|profile| profile.id.as_str()),
+        );
         let thread = opened.thread;
         if thread.id.is_empty() || resume.is_some_and(|id| thread.id != id) {
             return Err("Codex app-server did not open the requested thread.".into());
+        }
+        if restore_profile
+            && !modes.uses_profile()
+            && !replay
+            && !active
+            && !matches!(thread.status, Some(ThreadStatus::Active))
+        {
+            // The restored profile was absent, built-in or unavailable. Install the
+            // initial preset now that it cannot mask a saved profile. Do not write
+            // settings while replaying history or attaching to an active terminal turn.
+            let mut settings = json!({"threadId":thread.id});
+            modes.apply(&mut settings, wire_cwd, mode::Request::Turn);
+            match rpc
+                .call::<Value>("thread/settings/update", settings, CONFIG_TIMEOUT)
+                .await
+            {
+                Ok(_) => (),
+                Err(error) if error.unsupported() => (),
+                Err(error) => return Err(error.into()),
+            }
         }
         let history = if !replay {
             Vec::new()
@@ -326,7 +341,7 @@ impl Session {
             model,
             effort: opened.reasoning_effort,
             models,
-            mode,
+            modes,
         };
         session.effort = session.supported_effort(session.effort.as_deref());
         Ok((session, history))
@@ -341,51 +356,6 @@ impl Session {
         // Chat prompt into a turn we already know is running in another client.
         if matches!(thread.status, Some(ThreadStatus::Active)) {
             return Err("Codex is already running a turn in this session.".into());
-        }
-        Ok(())
-    }
-
-    async fn append_config<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        rpc: &mut Rpc<R, W>,
-        context: &Context,
-        cwd: &str,
-        params: &mut Value,
-    ) -> Result<()> {
-        let mut servers = mcp_config(context.mcp_servers())?;
-        let append = context.system_append();
-        if servers.is_empty() && append.is_none() {
-            return Ok(());
-        }
-        #[derive(Deserialize)]
-        struct ReadConfig {
-            config: Config,
-        }
-        let baseline = match rpc
-            .call::<ReadConfig>(
-                "config/read",
-                json!({"cwd": cwd, "includeLayers": false}),
-                CONFIG_TIMEOUT,
-            )
-            .await
-        {
-            Ok(read) => read.config,
-            Err(rpc::Error::Remote { code: -32601, .. }) => Config::default(),
-            Err(error) => return Err(error.into()),
-        };
-        // Codex merges config tables. Do not add stdio fields to an existing HTTP server.
-        if let Some(existing) = baseline.mcp_servers {
-            servers.retain(|name, _| !existing.contains_key(name));
-        }
-        if !servers.is_empty() {
-            params["config"] = json!({ "mcp_servers": servers });
-        }
-        if let Some(append) = append {
-            let instructions = baseline.developer_instructions.unwrap_or_default();
-            params["developerInstructions"] = if instructions.is_empty() {
-                json!(append)
-            } else {
-                json!(format!("{instructions}\n\n{append}"))
-            };
         }
         Ok(())
     }
@@ -419,16 +389,9 @@ impl Session {
             // A custom configured provider need not list its model in the catalog.
             choices.insert(0, choice(&self.model, &self.model, ""));
         }
-        let modes = Mode::ALL
-            .into_iter()
-            .map(|mode| {
-                let (name, description) = mode.label();
-                choice(mode.id(), name, description)
-            })
-            .collect();
         let mut options = vec![
             select(MODEL, "Model", "model", &self.model, choices),
-            select(MODE, "Mode", "mode", self.mode.id(), modes),
+            self.modes.option(),
         ];
         if let Some((model, current)) = self.model().zip(self.effort.as_deref())
             && !model.supported_reasoning_efforts.is_empty()
@@ -471,24 +434,66 @@ impl Session {
             {
                 self.effort = Some(value.to_owned())
             }
-            MODE => {
-                self.mode = Mode::ALL
-                    .into_iter()
-                    .find(|mode| mode.id() == value)
-                    .ok_or("Unsupported Codex permission mode.")?
-            }
+            MODE => self.modes.set(value)?,
             _ => return Err("Unsupported Codex configuration selection.".into()),
         }
         Ok(self.config())
     }
 
     pub(super) fn turn_params(&self, input: Vec<Input>) -> Result<Value> {
-        Ok(json!({
-            "threadId": self.id, "cwd": native_path(&self.cwd)?, "input": input,
+        let cwd = native_path(&self.cwd)?;
+        let mut params = json!({
+            "threadId": self.id, "cwd": cwd, "input": input,
             "model": self.model, "effort": self.effort, "summary": "auto",
-            "approvalPolicy": APPROVAL_POLICY, "approvalsReviewer": REVIEWER,
-            "sandboxPolicy": self.mode.policy(),
-        }))
+        });
+        self.modes.apply(&mut params, cwd, mode::Request::Turn);
+        Ok(params)
+    }
+}
+
+async fn read_config<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    rpc: &mut Rpc<R, W>,
+    cwd: &str,
+) -> Result<Config> {
+    #[derive(Deserialize)]
+    struct ReadConfig {
+        config: Config,
+    }
+    match rpc
+        .call::<ReadConfig>(
+            "config/read",
+            json!({"cwd": cwd, "includeLayers": false}),
+            CONFIG_TIMEOUT,
+        )
+        .await
+    {
+        Ok(read) => Ok(read.config),
+        Err(error) if error.unsupported() => Ok(Config::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn append_config(
+    mut servers: Map<String, Value>,
+    existing: Option<Map<String, Value>>,
+    append: Option<&str>,
+    developer_instructions: Option<String>,
+    params: &mut Value,
+) {
+    // Codex merges config tables. Do not add stdio fields to an existing HTTP server.
+    if let Some(existing) = existing {
+        servers.retain(|name, _| !existing.contains_key(name));
+    }
+    if !servers.is_empty() {
+        params["config"] = json!({"mcp_servers": servers});
+    }
+    if let Some(append) = append {
+        let instructions = developer_instructions.unwrap_or_default();
+        params["developerInstructions"] = if instructions.is_empty() {
+            json!(append)
+        } else {
+            json!(format!("{instructions}\n\n{append}"))
+        };
     }
 }
 
