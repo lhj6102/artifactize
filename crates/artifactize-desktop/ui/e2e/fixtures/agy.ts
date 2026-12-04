@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_USAGE, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -96,6 +96,10 @@ if (args === "--version") {
     } else if (method === "session/new" && existsSync(signedIn)) {
       sessionId = "agy-fixture";
       result = { sessionId, configOptions: config(model) };
+      // The commands it offers follow the open reply, as adapters send them.
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      update({ sessionUpdate: "available_commands_update", availableCommands: [{ ...AGY_COMMAND, input: null }] });
+      continue;
     }
     else if (method === "session/set_config_option" && params.sessionId === sessionId && params.configId === "model" && typeof params.value === "string" && AGY_MODELS.some(({ value }) => value === params.value)) {
       model = params.value;
@@ -152,6 +156,10 @@ if (args === "--version") {
       update({ sessionUpdate: "tool_call_update", toolCallId: "verify-docs", status: called.isError ? "failed" : "completed",
         content: (called.content ?? []).map((content) => ({ type: "content", content })) });
       chunk(AGY_VERIFY_ANSWER);
+      result = { stopReason: "end_turn" };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, `/${AGY_COMMAND.name}`)) {
+      chunk(AGY_COMMAND_ANSWER);
+      update({ sessionUpdate: "usage_update", ...AGY_USAGE });
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
       && model === AGY_MODELS[1].value && said(params.prompt, AGY_PROMPT)) {

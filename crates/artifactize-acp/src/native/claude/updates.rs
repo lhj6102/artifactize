@@ -307,7 +307,8 @@ impl Updates {
         emit: Emit<'_>,
     ) -> Result<()> {
         kind.emit(text, emit)?;
-        self.delivered_answer_text |= parent.is_none() && kind == Kind::Text && !text.is_empty();
+        self.delivered_answer_text |=
+            parent.is_none() && kind == Kind::Text && !text.trim().is_empty();
         Ok(())
     }
 }

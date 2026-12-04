@@ -77,6 +77,86 @@ async fn cc_agent_modes_are_live_and_apply_to_the_next_turn() {
 }
 
 #[tokio::test]
+async fn cc_agent_state_and_slash_commands_reach_the_session() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    fixture.post(&session.id, "/compact keep the plan").await;
+    fixture.settled(&session.id, 1).await;
+    fixture.post(&session.id, "What changed?").await;
+    let view = support::wait_for_view(&fixture.client, &session.id, |view| {
+        support::turn_settled(view, 2)
+            && view
+                .agent
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.used == 900)
+    })
+    .await;
+    let commands: Vec<_> = view
+        .agent
+        .commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.hint.as_deref()))
+        .collect();
+    assert_eq!(
+        commands,
+        [("compact", Some("[instructions]"))],
+        "CC-AGENT-STATE: the view offers the commands the agent advertised"
+    );
+    assert_eq!(
+        view.agent.usage.as_ref().map(|usage| usage.size),
+        Some(100_000),
+        "CC-AGENT-STATE: usage reported after a turn reaches the view"
+    );
+    assert_eq!(
+        view.session.title, "Agent named title",
+        "CC-AGENT-STATE: the agent's title names the session"
+    );
+    let model = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .expect("CC-AGENT-MODES: the agent's model option");
+    let groups: Vec<_> = model
+        .choices
+        .iter()
+        .map(|choice| (choice.value.as_str(), choice.group.as_deref()))
+        .collect();
+    assert_eq!(
+        groups,
+        [("small", Some("Fast")), ("large", Some("Deep"))],
+        "CC-AGENT-MODES: grouped values keep the agent's groups"
+    );
+    let fast = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "fast")
+        .expect("CC-AGENT-MODES: the agent's on/off option");
+    assert_eq!(
+        (fast.kind, fast.current_value.as_str()),
+        (artifactize_chat_client::ConfigKind::Boolean, "true"),
+        "CC-AGENT-MODES: an on/off option is one, as the agent described it"
+    );
+    let prompts: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt")
+        .map(|row| row["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        prompts[0], "/compact keep the plan",
+        "CC-COMMANDS: a slash command reaches the agent as typed"
+    );
+    assert!(
+        prompts[1].ends_with("What changed?") && prompts[1].len() > "What changed?".len(),
+        "CC-COMMANDS: the preamble the command's session owed goes with the next prompt: {:?}",
+        prompts[1]
+    );
+}
+
+#[tokio::test]
 async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twice() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();

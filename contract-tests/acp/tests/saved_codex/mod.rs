@@ -485,9 +485,11 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     connection.initialize().await.unwrap();
     let collision = connection.session_new(workspace, &[mcp], None).await;
     assert!(
-        matches!(collision, Err(artifactize_acp::Problem::Failed(message))
-        if message.contains("chat_fixture") && message.contains("both Codex and Chat")),
-        "ACP-CODEX-MCP: a native configured server collision is named before opening the thread"
+        matches!(&collision, Err(artifactize_acp::Problem::Rpc(error))
+        if error.failure.code.as_str() == "CONFIGURATION"
+            && error.failure.message.contains("chat_fixture")
+            && error.failure.message.contains("both Codex and Chat")),
+        "ACP-CODEX-MCP: a native configured server collision is named before opening the thread: {collision:?}"
     );
     drop(connection);
     process.terminate().await;

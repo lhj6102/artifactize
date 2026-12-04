@@ -509,6 +509,12 @@ async fn answer(connection: &mut Connection, session_id: &str) -> String {
             .unwrap()
         {
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => answer.push_str(&text),
+            // What the CLI reports about its session may come with a turn (ACP-SESSION-STATE).
+            PromptFrame::Update(
+                SessionEvent::CommandsUpdated { .. }
+                | SessionEvent::UsageUpdated { .. }
+                | SessionEvent::TitleUpdated { .. },
+            ) => {}
             PromptFrame::Finished(StopReason::EndTurn) => {
                 connection.clear_active_prompt();
                 return answer;

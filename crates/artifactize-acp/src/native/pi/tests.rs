@@ -290,3 +290,367 @@ fn an_edits_diff_reaches_acp_as_diffs_of_its_file() {
         "anything else stays text"
     );
 }
+
+const FAKE_PI_SCENARIO: &str = "ARTIFACTIZE_PI_RPC_TEST_SCENARIO";
+const SESSION_ID: &str = "fixture/id?";
+const SESSION_FILE: &str = "native-session.jsonl";
+
+#[tokio::test]
+async fn advertises_and_handles_bridge_commands_over_acp() {
+    let mut acp = FakePi::open("commands").await;
+    assert_eq!(
+        acp.update().await,
+        json!({"sessionUpdate":"available_commands_update", "availableCommands":[
+            {"name":"fix-tests", "description":"Fix failing tests"},
+            {"name":"skill:review", "description":"(skill:project)"},
+            {"name":"compact", "description":"Manually compact the session context", "input":{"hint":"optional custom instructions"}},
+            {"name":"autocompact", "description":"Toggle automatic context compaction", "input":{"hint":"on|off|toggle"}},
+            {"name":"export", "description":"Export session to an HTML file in the session cwd"},
+            {"name":"session", "description":"Show session stats (messages, tokens, cost, session file)"},
+            {"name":"name", "description":"Set session display name", "input":{"hint":"<name>"}}
+        ]})
+    );
+    assert_eq!(acp.update().await, usage(40));
+    assert_eq!(acp.update().await, title("Original title"));
+
+    // The first text block, not the resource or the concatenated text, is the command.
+    let updates = acp
+        .prompt(json!([
+            {"type":"resource_link", "uri":"file:///context"},
+            {"type":"text", "text":"  /name 'My  session'  "},
+            {"type":"text", "text":"not part of the name"}
+        ]))
+        .await;
+    assert_eq!(
+        updates,
+        [
+            title("My  session"),
+            answer("Session name set: My  session")
+        ]
+    );
+    assert_eq!(acp.text("/name").await, [answer("Usage: /name <name>")]);
+    assert_eq!(
+        acp.text("/session").await,
+        [answer(
+            "Session: fixture/id?\nSession file: native-session.jsonl\nMessages: 3\nCost: 0.25\nTokens: in 4, out 3, cache read 2, cache write 1, total 10"
+        )]
+    );
+    assert_eq!(
+        acp.text("/compact").await,
+        [answer("/compact failed: Nothing to compact")]
+    );
+    assert_eq!(
+        acp.text("/compact 'keep  tests' only").await,
+        [
+            answer(
+                "Compaction completed. (custom instructions applied)\nTokens before: 40\n\nKept the tests."
+            ),
+            usage(9)
+        ]
+    );
+    assert_eq!(
+        acp.text("/autocompact OFF").await,
+        [answer("Auto-compaction disabled.")]
+    );
+    assert_eq!(
+        acp.text("/autocompact off").await,
+        [answer("Auto-compaction disabled.")]
+    );
+    assert_eq!(
+        acp.text("/autocompact").await,
+        [answer("Auto-compaction enabled.")]
+    );
+
+    assert_eq!(
+        acp.text("/export").await,
+        [answer(
+            "Nothing to export yet (no session messages). Send a prompt first."
+        )]
+    );
+    let session_file = acp.cwd.path().join(SESSION_FILE);
+    std::fs::write(&session_file, " \n").unwrap();
+    assert_eq!(
+        acp.text("/export").await,
+        [answer(
+            "Nothing to export yet (empty session file). Send a prompt first."
+        )]
+    );
+    write_header(&session_file, SESSION_ID, acp.cwd.path());
+    let output = acp.cwd.path().join("pi-session-fixture_id_.html");
+    assert_eq!(
+        acp.text("/export").await,
+        [answer(format!(
+            "Session exported: {}",
+            crate::platform::path_text(&output)
+        ))]
+    );
+    assert!(output.is_file());
+    acp.close().await;
+}
+
+#[tokio::test]
+async fn passes_native_prompts_through_and_reports_settled_usage_and_live_title() {
+    let mut acp = FakePi::open("commands").await;
+    let _ = acp.update().await;
+    assert_eq!(acp.update().await, usage(40));
+    assert_eq!(acp.update().await, title("Original title"));
+    for (prompt, tokens) in [
+        (" \t/foo  'keep spaces' \n", 41),
+        ("/fix-tests  'keep spaces'", 42),
+        ("/skill:review", 43),
+        ("/Name Case sensitive", 44),
+    ] {
+        assert_eq!(
+            acp.text(prompt).await,
+            [title("Renamed by Pi"), answer(prompt), usage(tokens)]
+        );
+    }
+    assert_eq!(
+        acp.prompt(json!([
+            {"type":"text", "text":"/name with image"},
+            {"type":"image", "mimeType":"image/png", "data":"aW1hZ2U="}
+        ]))
+        .await,
+        [
+            title("Renamed by Pi"),
+            answer("/name with image"),
+            usage(45)
+        ]
+    );
+    acp.close().await;
+}
+
+#[tokio::test]
+async fn failed_discovery_and_unknown_usage_do_not_prevent_turns() {
+    let mut acp = FakePi::open("unknown").await;
+    let update = acp.update().await;
+    assert_eq!(update["sessionUpdate"], "available_commands_update");
+    assert_eq!(
+        update["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["compact", "autocompact", "export", "session", "name"]
+    );
+    // No title is sent for a missing name, and unknown usage does not produce an update.
+    assert_eq!(acp.text("/name").await, [answer("Usage: /name <name>")]);
+    assert_eq!(
+        acp.text("ordinary prompt").await,
+        [title("Renamed by Pi"), answer("ordinary prompt")]
+    );
+    acp.close().await;
+}
+
+fn title(title: &str) -> Value {
+    json!({"sessionUpdate":"session_info_update", "title":title})
+}
+
+fn usage(tokens: u64) -> Value {
+    json!({"sessionUpdate":"usage_update", "used":tokens, "size":1000})
+}
+
+fn answer(text: impl AsRef<str>) -> Value {
+    json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":text.as_ref()}})
+}
+
+struct FakePi {
+    client: super::super::Input,
+    requests: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    bridge: tokio::task::JoinHandle<()>,
+    child: tokio::process::Child,
+    cwd: tempfile::TempDir,
+}
+
+impl FakePi {
+    async fn open(scenario: &str) -> Self {
+        use super::super::{CliIo, Input, Kind, Link, start};
+        use std::process::Stdio;
+
+        let cwd = crate::test_os::tempdir();
+        let mut child = tokio::process::Command::new(crate::test_os::current_executable())
+            .args([
+                "--ignored",
+                "--exact",
+                "native::pi::tests::pi_rpc_fixture",
+                "--nocapture",
+                "--format",
+                "terse",
+            ])
+            .env(FAKE_PI_SCENARIO, scenario)
+            .current_dir(cwd.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut io = Some(CliIo {
+            stdin: child.stdin.take().unwrap(),
+            stdout: child.stdout.take().unwrap(),
+        });
+        let (reader, requests, bridge) = start(
+            Kind::Pi,
+            cwd.path().to_owned(),
+            move |_| std::future::ready(Ok(Link::Cli(io.take().unwrap()))),
+            None,
+        );
+        let mut acp = Self {
+            client: Input {
+                reader: BufReader::new(reader),
+                partial: Vec::new(),
+            },
+            requests,
+            bridge,
+            child,
+            cwd,
+        };
+        send_line(&mut acp.requests, json!({"jsonrpc":"2.0", "id":1, "method":"session/new", "params":{"cwd":acp.cwd.path(), "mcpServers":[]}})).await;
+        let frame = acp.frame().await;
+        assert_eq!(frame["id"], 1, "open reply precedes session updates");
+        assert_eq!(frame["result"]["sessionId"], SESSION_ID, "{frame}");
+        acp
+    }
+
+    async fn frame(&mut self) -> Value {
+        // Bound a broken fixture, without using the clock to assert product behavior.
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.client.next())
+            .await
+            .expect("ACP frame timed out")
+            .expect("ACP pipe closed")
+    }
+
+    async fn update(&mut self) -> Value {
+        update_from(self.frame().await)
+    }
+
+    async fn text(&mut self, text: &str) -> Vec<Value> {
+        self.prompt(json!([{"type":"text", "text":text}])).await
+    }
+
+    async fn prompt(&mut self, blocks: Value) -> Vec<Value> {
+        send_line(&mut self.requests, json!({"jsonrpc":"2.0", "id":2, "method":"session/prompt", "params":{"sessionId":SESSION_ID, "prompt":blocks}})).await;
+        let mut updates = Vec::new();
+        loop {
+            let frame = self.frame().await;
+            if frame["id"] == 2 {
+                assert_eq!(frame["result"], json!({"stopReason":"end_turn"}), "{frame}");
+                return updates;
+            }
+            updates.push(update_from(frame));
+        }
+    }
+
+    async fn close(mut self) {
+        self.requests.shutdown().await.unwrap();
+        self.bridge.await.unwrap();
+        assert!(self.child.wait().await.unwrap().success());
+    }
+}
+
+fn update_from(mut frame: Value) -> Value {
+    assert_eq!(frame["method"], "session/update", "{frame}");
+    assert_eq!(frame["params"]["sessionId"], SESSION_ID);
+    frame["params"]["update"].take()
+}
+
+/// The fixture executable is this test binary, not an installed Pi or platform shell script.
+#[test]
+#[ignore = "spawned by bridge tests with native RPC pipes"]
+fn pi_rpc_fixture() {
+    use std::io::{BufRead, stdout};
+
+    let scenario = std::env::var(FAKE_PI_SCENARIO).unwrap();
+    let send = |frame: Value| {
+        let mut out = stdout().lock();
+        writeln!(out, "{frame}").unwrap();
+        out.flush().unwrap();
+    };
+    let model = json!({"provider":"fixture", "id":"model"});
+    let discover = scenario == "commands";
+    let mut title = discover.then(|| "Original title".to_owned());
+    let mut auto = true;
+    let mut tokens = 40;
+    for line in std::io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let command = req["type"].as_str().unwrap();
+        let mut reply =
+            json!({"type":"response", "id":req["id"], "command":command, "success":true});
+        let data = match command {
+            "get_state" => {
+                json!({"model":model, "thinkingLevel":"off", "sessionId":SESSION_ID, "sessionName":title, "sessionFile":SESSION_FILE, "messageCount":3, "autoCompactionEnabled":auto})
+            }
+            "get_available_models" => json!({"models":[model]}),
+            "get_available_thinking_levels" => json!({"levels":["off"]}),
+            "get_commands" if discover => json!({"commands":[
+                {"name":" fix-tests ", "description":" Fix failing tests ", "source":"prompt"},
+                {"name":"skill:review", "description":"  ", "source":"skill", "location":"project"},
+                {"name":"invisible-extension", "description":"Not advertised", "source":"extension"}
+            ]}),
+            "get_commands" => {
+                reply["success"] = json!(false);
+                reply["error"] = json!("Unsupported RPC");
+                Value::Null
+            }
+            "get_session_stats" => json!({"sessionId":SESSION_ID, "sessionFile":SESSION_FILE,
+                "totalMessages":3, "cost":0.25, "tokens":{"input":4, "output":3, "cacheRead":2, "cacheWrite":1, "total":10},
+                "contextUsage":{"tokens":discover.then_some(tokens), "contextWindow":1000}}),
+            "set_session_name" => {
+                assert_eq!(req["name"], "My  session");
+                title = Some(req["name"].as_str().unwrap().into());
+                send(json!({"type":"session_info_changed", "name":title}));
+                Value::Null
+            }
+            "compact" if req.get("customInstructions").is_none() => {
+                reply["success"] = json!(false);
+                reply["error"] = json!("Nothing to compact");
+                Value::Null
+            }
+            "compact" => {
+                assert_eq!(req["customInstructions"], "keep  tests only");
+                tokens = 9;
+                json!({"tokensBefore":40, "summary":"Kept the tests."})
+            }
+            "set_auto_compaction" => {
+                auto = req["enabled"].as_bool().unwrap();
+                Value::Null
+            }
+            "export_html" => {
+                assert!(
+                    std::fs::read_to_string(SESSION_FILE)
+                        .unwrap()
+                        .contains(SESSION_ID)
+                );
+                let output = Path::new(req["outputPath"].as_str().unwrap());
+                assert_eq!(output.file_name().unwrap(), "pi-session-fixture_id_.html");
+                assert_eq!(
+                    crate::platform::canonicalize(output.parent().unwrap()).unwrap(),
+                    crate::platform::canonicalize(&std::env::current_dir().unwrap()).unwrap()
+                );
+                std::fs::write(output, "<html></html>").unwrap();
+                json!({"path":output})
+            }
+            "prompt" => json!({"disposition":"started"}),
+            _ => panic!("Unexpected native request: {req}"),
+        };
+        reply["data"] = data;
+        send(reply);
+        if command == "prompt" {
+            if req["message"] == "/name with image" {
+                assert_eq!(
+                    req["images"],
+                    json!([{"type":"image", "mimeType":"image/png", "data":"aW1hZ2U="}])
+                );
+            }
+            send(json!({"type":"session_info_changed", "name":"Renamed by Pi"}));
+            send(json!({"type":"session_info_changed"}));
+            send(
+                json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta", "delta":req["message"]}}),
+            );
+            tokens += 1;
+            send(json!({"type":"agent_settled"}));
+        }
+    }
+    // The bridge has closed its pipes; do not write libtest's final report to stdout.
+    std::process::exit(0);
+}

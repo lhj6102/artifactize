@@ -121,10 +121,13 @@
     {#if s.notice}<p class="warn" role="status">{s.notice}</p>{/if}
   </section>
 {:else if entry}
+  {@const signingEntry = s.signingIn?.agent === entry.id}
   <section aria-labelledby="agent-title">
     <h2 id="agent-title">
       {entry.name}
-      {#if probe?.kind === "ready"}
+      {#if signingEntry}
+        <span class="state yellow" data-testid="agent-state"><span class="dot signing"></span>Signing in</span>
+      {:else if probe?.kind === "ready"}
         <span class="state ink" data-testid="agent-state"><span class="dot on"></span>Ready</span>
       {:else if probe && probe.kind !== "loading"}
         <span class="state muted" data-testid="agent-state"><span class="dot off"></span>Not ready</span>
@@ -157,7 +160,19 @@
       <dd>{entry.nativeSandboxNote}</dd>
     </dl>
     <div class="row">
-      <button class="button" type="button" disabled={probe?.kind === "loading"} onclick={() => void s.checkAgain(entry.id)}>Check again</button>
+      {#if signingEntry}
+        <button class="button" type="button" onclick={() => s.cancelSignIn()}>Cancel sign-in</button>
+      {:else}
+        <button class="button" type="button" disabled={probe?.kind === "loading"} onclick={() => void s.checkAgain(entry.id)}>Check again</button>
+        <!-- An agent that signs itself in over ACP: one button for each way it offers. -->
+        {#if probe?.kind === "notSetUp"}
+          {#each probe.authMethods as method (method.id)}
+            <button class="button" type="button" disabled={s.signingIn !== null} onclick={() => void s.authenticate(entry, method)}>
+              {probe.authMethods.length === 1 ? "Sign in" : `Sign in with ${method.name}`}
+            </button>
+          {/each}
+        {/if}
+      {/if}
       {#if entry.tier === "custom"}
         <button class="button" type="button" onclick={() => s.editCustomAgent(entry)}>Edit</button>
       {/if}

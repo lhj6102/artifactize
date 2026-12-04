@@ -141,6 +141,8 @@ fn respond(
                 json!({})
             }
             "model/list" => json!({"data":[]}),
+            // The bridge lists the workspace's skills to offer them as commands.
+            "skills/list" => json!({"data":[]}),
             "turn/start" => {
                 if params["threadId"] != thread {
                     return Err("turn/start must continue the terminal's existing thread".into());

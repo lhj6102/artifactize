@@ -162,9 +162,9 @@ pub async fn status(
     repo: Option<&std::path::Path>,
     inventory: &Inventory,
 ) -> Status {
-    let preset = match preset(agent) {
-        Ok(preset) => preset,
-        Err(error) => return Status::of(State::Failed { error }),
+    let Ok(preset) = preset(agent) else {
+        // A Registry or custom agent is signed in when its Chat answers.
+        return Status::of(probe_status(agent, acp, repo, inventory).await);
     };
     let (path, version) = match cli(preset, repo, inventory).await {
         Ok(found) => found,
@@ -332,6 +332,27 @@ pub async fn logout(
     bump_auth_generation();
     invalidate_probe_cache(&preset.id.parse().expect("built-in preset id is valid"));
     result
+}
+
+/// Sign a Registry or custom agent in with one of the ACP methods it advertised. The agent signs
+/// itself in, opening the browser when it needs to, and keeps its own login. A built-in agent
+/// signs in only with its own CLI (`login_with`).
+pub async fn authenticate(
+    agent: &AgentId,
+    method: &str,
+    acp: &crate::State,
+    repo: Option<&std::path::Path>,
+    inventory: &Inventory,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    if let Ok(preset) = preset(agent) {
+        return Err(format!(
+            "{} signs in with its own CLI, not through ACP.",
+            preset.agent().name
+        ));
+    }
+    let spec = resolve_spec(agent, acp, repo)?;
+    crate::catalog::authenticate_spec(&spec, method, repo, inventory, cancel).await
 }
 
 /// The URL the CLI printed, and whether the code its page gives finishes the sign-in by hand.

@@ -45,16 +45,25 @@ enum ResourceBody {
     Blob { blob: String },
 }
 
-pub(super) fn convert(blocks: Vec<Value>) -> Result<Vec<Value>> {
+pub(super) struct Prompt {
+    pub(super) content: Vec<Value>,
+    pub(super) is_command: bool,
+}
+
+pub(super) fn convert(blocks: Vec<Value>) -> Result<Prompt> {
     let mut out = Vec::new();
     let mut context = Vec::new();
     let mut first_text = true;
+    let mut is_command = false;
     for block in blocks {
         match serde_json::from_value(block)
             .map_err(|_| "Claude Code received invalid prompt content.")?
         {
             Content::Text { text } => {
                 let text = if std::mem::take(&mut first_text) {
+                    is_command = text
+                        .strip_prefix('/')
+                        .is_some_and(|name| name.starts_with(|c: char| !c.is_whitespace()));
                     mcp_command(text)
                 } else {
                     text
@@ -114,7 +123,10 @@ pub(super) fn convert(blocks: Vec<Value>) -> Result<Vec<Value>> {
     if out.is_empty() {
         return Err("This prompt has no content Claude Code can read.".into());
     }
-    Ok(out)
+    Ok(Prompt {
+        content: out,
+        is_command,
+    })
 }
 
 fn link(uri: &str) -> String {

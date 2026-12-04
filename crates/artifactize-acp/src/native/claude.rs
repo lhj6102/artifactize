@@ -5,6 +5,7 @@
 //! The native CLI owns the session, the tools and its sign-in. The bridge uses
 //! stream-json, including its embedded MCP transport when the host must launch a server.
 
+mod commands;
 mod config;
 mod live;
 mod mcp;
@@ -12,12 +13,13 @@ mod prompt;
 mod question;
 mod sessions;
 mod updates;
+mod usage;
 
 use std::{path::PathBuf, time::Duration};
 
 use artifactize_provider::claude_stream::{
-    self as wire, AssistantError, Channel, ChannelError, ClaudeRequestId, ControlRequest,
-    ControlResponse, LimitStatus, Line, RateLimit, System, TurnResult,
+    self as wire, AssistantError, Channel, ChannelError, ClaudeRequestId, CompactTrigger,
+    ControlRequest, ControlResponse, LimitStatus, Line, RateLimit, System, TurnResult,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,14 +29,16 @@ use tokio::{
 };
 
 use self::{
+    commands::Commands,
     config::Config,
     updates::{Plans, Updates},
+    usage::ContextUsage,
 };
 pub(super) use self::{
     live::fork_live,
     sessions::{list, replay},
 };
-use super::{Context, Driver, Error, Result, SessionInfo, Turn};
+use super::{Context, Driver, Error, Notifier, Result, SessionInfo, Turn};
 use crate::wire::ErrorData;
 
 pub(super) const ARGS: &[&str] = &[
@@ -70,6 +74,8 @@ pub(super) struct Claude {
     usable: bool,
     plans: Plans,
     mcp: mcp::Servers,
+    commands: Commands,
+    usage: ContextUsage,
 }
 
 impl Driver for Claude {
@@ -88,6 +94,8 @@ impl Driver for Claude {
             usable: true,
             plans: Plans::default(),
             mcp: mcp::Servers::new(),
+            commands: Commands::default(),
+            usage: ContextUsage::default(),
         };
         let mut initialization = json!({"subtype": "initialize"});
         if let Some(append) = context.system_append() {
@@ -97,8 +105,9 @@ impl Driver for Claude {
             .request(initialization)
             .await?
             .accepted("start the session")?;
-        let initialized: wire::Initialized = serde_json::from_value(initialized)
+        let mut initialized: wire::Initialized = serde_json::from_value(initialized)
             .map_err(|_| "Claude Code returned invalid session information.")?;
+        session.commands = Commands::new(std::mem::take(&mut initialized.commands));
         let settings = session.request(json!({"subtype": "get_settings"})).await?;
         if !context.mcp_servers().is_empty() {
             session.configure_mcp(context.mcp_servers()).await?;
@@ -114,6 +123,10 @@ impl Driver for Claude {
         &self.id
     }
 
+    async fn opened(&mut self, notifier: &Notifier) -> Result<()> {
+        notifier.update(self.commands.update()).await
+    }
+
     async fn prompt(&mut self, blocks: Vec<Value>, turn: &Turn) -> Result<&'static str> {
         if !self.usable {
             return Err("The Claude Code stream must be reopened after the last turn.".into());
@@ -121,10 +134,8 @@ impl Driver for Claude {
         if turn.is_cancelled() {
             return Ok("cancelled");
         }
-        let content = prompt::convert(blocks)?;
-        let result = self
-            .run_turn(wire::human_message(&self.id, content), turn)
-            .await;
+        let prompt = prompt::convert(blocks)?;
+        let result = self.run_turn(prompt, turn).await;
         match result {
             Ok(ended) => ended,
             Err(error) => {
@@ -268,12 +279,18 @@ impl Claude {
         self.refuse(&request_id).await
     }
 
-    async fn run_turn(&mut self, message: Value, turn: &Turn) -> Result<Result<&'static str>> {
-        self.send(&message).await?;
+    async fn run_turn(
+        &mut self,
+        prompt: prompt::Prompt,
+        turn: &Turn,
+    ) -> Result<Result<&'static str>> {
+        self.send(&wire::human_message(&self.id, prompt.content))
+            .await?;
         let mut updates = Updates::with_plans(std::mem::take(&mut self.plans));
         let mut interrupted = None;
         let mut failure = None;
         let mut rate_limit = None;
+        let mut manually_compacted = false;
         loop {
             let event = if let Some(deadline) = interrupted {
                 timeout_at(deadline, self.next())
@@ -302,6 +319,9 @@ impl Claude {
                     continue;
                 }
             };
+            if let Line::Assistant(assistant) = &line {
+                self.usage.assistant(assistant);
+            }
             match line {
                 Line::ControlRequest {
                     request_id,
@@ -312,10 +332,25 @@ impl Claude {
                 }
                 Line::Result(result) if !autonomous(&result) => {
                     let ending = stop(&result, failure, rate_limit.take());
-                    if matches!(ending, Ok("end_turn"))
-                        && let Some(text) = &result.result
-                    {
-                        updates.result_text(text, |update| turn.update(update))?;
+                    if matches!(ending, Ok("end_turn")) {
+                        let result_text = result.result.as_deref();
+                        let text = if prompt.is_command && !turn.is_cancelled() {
+                            // A CLI-local command can finish without an echo or assistant text.
+                            Some(
+                                result_text
+                                    .filter(|text| !text.trim().is_empty())
+                                    .unwrap_or(if manually_compacted {
+                                        "Context compacted."
+                                    } else {
+                                        "Command completed."
+                                    }),
+                            )
+                        } else {
+                            result_text
+                        };
+                        if let Some(text) = text {
+                            updates.result_text(text, |update| turn.update(update))?;
+                        }
                     }
                     let ending = if turn.is_cancelled() {
                         Ok("cancelled")
@@ -325,8 +360,22 @@ impl Claude {
                     updates.finish(ending.as_ref().copied().unwrap_or("failed"), |update| {
                         turn.update(update)
                     })?;
+                    if let Some(update) = self.usage.result(&result) {
+                        turn.update(update)?;
+                    }
                     self.plans = updates.into_plans();
                     return Ok(ending);
+                }
+                Line::System(System::CompactBoundary {
+                    compact_metadata: Some(metadata),
+                }) => {
+                    manually_compacted |= metadata.trigger == Some(CompactTrigger::Manual);
+                    if let Some(update) = metadata
+                        .post_tokens
+                        .and_then(|tokens| self.usage.compacted(tokens))
+                    {
+                        turn.update(update)?;
+                    }
                 }
                 Line::Assistant(assistant)
                     if assistant.error.is_some() && assistant.parent_tool_use_id.is_none() =>
@@ -344,9 +393,17 @@ impl Claude {
                     }
                 }
                 Line::System(System::Init {
-                    permission_mode, ..
+                    model,
+                    permission_mode,
+                    terminal_slash_commands,
                 }) => {
                     self.update_mode(permission_mode.as_deref(), turn)?;
+                    self.usage.observe_model(model.as_ref());
+                    if let Some(update) = terminal_slash_commands
+                        .and_then(|names| self.commands.observe_terminal(names))
+                    {
+                        turn.update(update)?;
+                    }
                 }
                 other => updates.line(other, &self.cwd, |update| turn.update(update))?,
             }

@@ -23,6 +23,7 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
+mod commands;
 mod conversation;
 mod permission;
 mod plugins;
@@ -41,7 +42,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
-use super::{Context, Driver, Result, SessionInfo, Turn};
+use super::{Context, Driver, Notifier, Result, SessionInfo, Turn};
 use conversation::{Conversation, Event, Message, Stop};
 use permission::PermissionRequest;
 pub(super) use plugins::stage as stage_plugins;
@@ -53,6 +54,7 @@ pub(super) struct Pi {
     rpc: Rpc,
     cwd: PathBuf,
     session_id: String,
+    title: Option<String>,
     settings: Settings,
 }
 
@@ -100,6 +102,7 @@ impl Driver for Pi {
         if session_id.is_empty() {
             return Err("Pi did not return a session ID.".into());
         }
+        let title = state.session_name.take();
         let settings = Settings::read(&mut rpc, state).await?;
         let config = settings.as_config();
         Ok((
@@ -107,6 +110,7 @@ impl Driver for Pi {
                 rpc,
                 cwd,
                 session_id,
+                title,
                 settings,
             },
             SessionInfo { config },
@@ -117,9 +121,25 @@ impl Driver for Pi {
         &self.session_id
     }
 
+    async fn opened(&mut self, notifier: &Notifier) -> Result<()> {
+        notifier
+            .update(commands::available(&mut self.rpc).await)
+            .await?;
+        if let Some(update) = session::read_usage(&mut self.rpc, drop).await {
+            notifier.update(update).await?;
+        }
+        if let Some(title) = self.title.clone() {
+            notifier.update(conversation::title_update(title)).await?;
+        }
+        Ok(())
+    }
+
     async fn prompt(&mut self, blocks: Vec<Value>, turn: &Turn) -> Result<&'static str> {
         if turn.is_cancelled() {
             return Ok("cancelled");
+        }
+        if let Some((command, args)) = commands::Builtin::invocation(&blocks) {
+            return self.run_builtin(command, args, turn).await;
         }
         let fields = conversation::prompt(blocks)?;
         let id = self.rpc.start(Command::Prompt, fields).await?;
@@ -139,6 +159,7 @@ impl Driver for Pi {
                 for update in conversation.close_calls(cancelled) {
                     turn.update(update)?;
                 }
+                self.publish_usage(turn).await;
                 return result;
             }
             tokio::select! {
@@ -185,6 +206,9 @@ impl Driver for Pi {
                     Frame::Event(Event::AgentSettled { aborted }) => exchange.settled = Some(aborted),
                     Frame::Event(Event::AgentEnd { messages }) => exchange.stop = native_stop(messages),
                     Frame::Event(event) => {
+                        if let Event::SessionInfoChanged { name: Some(ref name) } = event {
+                            self.title = Some(name.clone());
+                        }
                         if let Some(update) = conversation.event(event, &self.cwd) { turn.update(update)?; }
                     }
                     _ => {},
@@ -226,6 +250,20 @@ impl Driver for Pi {
 }
 
 impl Pi {
+    async fn publish_usage(&mut self, turn: &Turn) {
+        let title = &mut self.title;
+        let usage = session::read_usage(&mut self.rpc, |event| {
+            if let Event::SessionInfoChanged { name: Some(name) } = event {
+                *title = Some(name.clone());
+                let _ = turn.update(conversation::title_update(name));
+            }
+        })
+        .await;
+        if let Some(update) = usage {
+            let _ = turn.update(update);
+        }
+    }
+
     async fn abort(&mut self, after_ack: bool) -> Result<Abort> {
         let id = self.rpc.start(Command::Abort, json!({})).await?;
         Ok(Abort {

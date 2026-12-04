@@ -41,6 +41,7 @@ async fn replay(mut stream: Stream, view: View, cursor: u64) -> Stream {
         &Reply::ReplayStart {
             session: Box::new(view.session),
             live_config_options: view.live_config_options,
+            agent: view.agent,
             handoff_from: view.handoff_from,
             cursor,
         },
@@ -88,6 +89,7 @@ fn view(session: Session, state: TurnState, blocks: Vec<Block>) -> View {
             state,
         }],
         live_config_options: Vec::new(),
+        agent: Default::default(),
         handoff_from: None,
     }
 }

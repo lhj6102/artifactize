@@ -57,6 +57,8 @@ pub struct ChatConfigChoice {
     pub name: String,
     pub description: Option<String>,
     pub bypass_warning: bool,
+    /// The heading the agent lists this value under, for an option whose values are grouped.
+    pub group: Option<String>,
 }
 
 impl From<client::ConfigChoice> for ChatConfigChoice {
@@ -66,8 +68,17 @@ impl From<client::ConfigChoice> for ChatConfigChoice {
             name: choice.name,
             description: choice.description,
             bypass_warning: choice.bypass_warning,
+            group: choice.group,
         }
     }
+}
+
+/// How an option is chosen: one value of a list, or on and off (`"true"` or `"false"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatConfigKind {
+    Select,
+    Boolean,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -75,7 +86,9 @@ impl From<client::ConfigChoice> for ChatConfigChoice {
 pub struct ChatConfigOption {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub category: ChatConfigCategory,
+    pub kind: ChatConfigKind,
     pub current_value: String,
     pub choices: Vec<ChatConfigChoice>,
 }
@@ -85,9 +98,74 @@ impl From<client::ConfigOption> for ChatConfigOption {
         Self {
             id: option.id,
             name: option.name,
+            description: option.description,
             category: option.category.into(),
+            kind: match option.kind {
+                client::ConfigKind::Select => ChatConfigKind::Select,
+                client::ConfigKind::Boolean => ChatConfigKind::Boolean,
+            },
             current_value: option.current_value,
             choices: option.choices.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// A slash command the session's agent offers, its name without the leading `/`.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAgentCommand {
+    pub name: String,
+    pub description: String,
+    /// What it takes after its name, when it takes anything.
+    pub hint: Option<String>,
+}
+
+/// How much of its context window the session uses, in tokens, and what it cost so far.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatContextUsage {
+    pub used: u32,
+    pub size: u32,
+    pub cost: Option<ChatUsageCost>,
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatUsageCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// What the session's agent last reported about it besides the conversation.
+#[derive(Debug, Clone, Default, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAgentState {
+    pub commands: Vec<ChatAgentCommand>,
+    pub usage: Option<ChatContextUsage>,
+}
+
+impl From<client::AgentState> for ChatAgentState {
+    fn from(state: client::AgentState) -> Self {
+        // A context window is far below 2^32 tokens; a larger count reads as full.
+        let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
+        Self {
+            commands: state
+                .commands
+                .into_iter()
+                .map(|command| ChatAgentCommand {
+                    name: command.name,
+                    description: command.description,
+                    hint: command.hint,
+                })
+                .collect(),
+            usage: state.usage.map(|usage| ChatContextUsage {
+                used: count(usage.used),
+                size: count(usage.size),
+                cost: usage.cost.map(|cost| ChatUsageCost {
+                    amount: cost.amount,
+                    currency: cost.currency,
+                }),
+            }),
         }
     }
 }
@@ -919,6 +997,8 @@ pub struct ChatView {
     pub activity: ChatActivity,
     pub turns: Vec<ChatTurn>,
     pub live_config_options: Vec<ChatConfigOption>,
+    /// The commands and context usage the session's agent reported.
+    pub agent: ChatAgentState,
     /// The engine or agent the conversation last ran on, when the session's target is another:
     /// the next message continues there with a Handoff.
     pub handoff_from: Option<String>,
@@ -1373,6 +1453,7 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
         session,
         turns,
         live_config_options,
+        agent,
         handoff_from,
     } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
@@ -1382,6 +1463,7 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
         activity,
         turns: conversation(app.chat.verify_state(), turns).await,
         live_config_options: live_config_options.into_iter().map(Into::into).collect(),
+        agent: agent.into(),
         handoff_from,
     })
 }

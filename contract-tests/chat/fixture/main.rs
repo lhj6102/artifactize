@@ -216,6 +216,8 @@ fn agent() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let saved = cwd.join("native-sessions").is_file();
     let advertises_modes = cwd.join("native-modes").is_file();
+    let reports_state = cwd.join("session-state").is_file();
+    let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     let mut mode = "local-only";
     let mode_options = |mode| {
         json!([{"id":"mode", "name":"Mode", "category":"mode", "type":"select",
@@ -306,8 +308,31 @@ fn agent() -> Result<()> {
                         &request,
                         json!({"sessionId":"fixture", "configOptions":mode_options(mode)}),
                     )?;
+                } else if reports_state {
+                    answer(
+                        &mut output,
+                        &request,
+                        json!({"sessionId":"fixture","configOptions":[
+                            {"type":"select","id":"model","name":"Model","category":"model","currentValue":"small","options":[
+                                {"group":"fast","name":"Fast","options":[{"value":"small","name":"Small"}]},
+                                {"group":"deep","name":"Deep","options":[{"value":"large","name":"Large"}]}
+                            ]},
+                            {"type":"boolean","id":"fast","name":"Fast mode","currentValue":true}
+                        ]}),
+                    )?;
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+                }
+                // Like an adapter that reports its session once the open reply is out.
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"available_commands_update","availableCommands":[
+                                {"name":"compact","description":"Compact the conversation","input":{"hint":"[instructions]"}}
+                            ]}),
+                        ),
+                    )?;
                 }
             }
             Some("session/set_config_option") if advertises_modes => {
@@ -586,7 +611,22 @@ fn agent() -> Result<()> {
                     chunk(&mut output, "UNEXPECTED_CREDENTIAL")?;
                 }
                 chunk(&mut output, "finish.")?;
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"session_info_update","title":"Agent named title"}),
+                        ),
+                    )?;
+                }
                 answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                // Reported after the turn, while the agent waits for its next prompt.
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(json!({"sessionUpdate":"usage_update","used":900,"size":100_000})),
+                    )?;
+                }
                 if detached {
                     record(&mut observations, json!({"role":"finished-detached"}))?;
                 }

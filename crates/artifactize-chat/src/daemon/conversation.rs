@@ -22,7 +22,7 @@ pub(super) async fn follow(
         Err(error) => return daemon.write(output, Reply::Failed(error)).await,
     };
     let replay = view(saved).map_err(io::Error::other)?;
-    let mut previous = state_key(&replay.session, &replay.live_config_options)?;
+    let mut previous = state_key(&replay.session, &replay.live_config_options, &replay.agent)?;
     write_pages(daemon, output, replay, cursor).await?;
     let owner = daemon.chat.owner();
     loop {
@@ -55,10 +55,12 @@ pub(super) async fn follow(
             }
             cursor = offset;
         }
+        let agent: client::AgentState =
+            cast(&saved.session.agent_state).map_err(io::Error::other)?;
         let session = super::session(saved.session).map_err(io::Error::other)?;
         let live_config_options: Vec<client::ConfigOption> =
             cast(saved.live_config_options).map_err(io::Error::other)?;
-        let next = state_key(&session, &live_config_options)?;
+        let next = state_key(&session, &live_config_options, &agent)?;
         if next != previous {
             previous = next;
             daemon
@@ -67,6 +69,7 @@ pub(super) async fn follow(
                     Reply::Follow(Box::new(Follow::State {
                         session: Box::new(session),
                         live_config_options,
+                        agent,
                     })),
                 )
                 .await?;
@@ -86,6 +89,7 @@ pub(super) async fn write_pages(
             Reply::ReplayStart {
                 session: Box::new(replay.session),
                 live_config_options: replay.live_config_options,
+                agent: replay.agent,
                 handoff_from: replay.handoff_from,
                 cursor,
             },
@@ -99,8 +103,12 @@ pub(super) async fn write_pages(
     daemon.write(output, Reply::ReplayEnd).await
 }
 
-fn state_key(session: &client::Session, options: &[client::ConfigOption]) -> io::Result<Vec<u8>> {
-    serde_json::to_vec(&(session, options)).map_err(io::Error::other)
+fn state_key(
+    session: &client::Session,
+    options: &[client::ConfigOption],
+    agent: &client::AgentState,
+) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(&(session, options, agent)).map_err(io::Error::other)
 }
 
 fn items(kind: Kind) -> Result<Vec<Item>, String> {

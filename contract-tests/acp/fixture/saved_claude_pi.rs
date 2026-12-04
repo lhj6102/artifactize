@@ -100,6 +100,8 @@ fn pi(args: &[String]) -> Result<()> {
                 "model":model, "thinkingLevel":"off"}),
             "get_available_models" => json!({"models":[model]}),
             "get_available_thinking_levels" => json!({"levels":["off", "low"]}),
+            "get_commands" => json!({"commands":[]}),
+            "get_session_stats" => json!({}),
             "switch_session" => {
                 let file =
                     PathBuf::from(request["sessionPath"].as_str().ok_or("no Pi sessionPath")?);

@@ -479,9 +479,11 @@ impl Daemon {
                     sign_in::status(&agent, state, repo.as_deref(), &inventory).await,
                 ))
             }
-            Request::SignInStart { agent, repo } => {
-                Reply::String(self.login_start(cast(agent)?, repo)?)
-            }
+            Request::SignInStart {
+                agent,
+                repo,
+                method,
+            } => Reply::String(self.login_start(cast(agent)?, repo, method)?),
             Request::SignInState { id } => {
                 Reply::Login(self.with_login(&id, |login| login.state.clone())?)
             }
@@ -508,6 +510,7 @@ impl Daemon {
         self: &Arc<Self>,
         agent: artifactize_acp::AgentId,
         repo: Option<std::path::PathBuf>,
+        method: Option<String>,
     ) -> Result<String, String> {
         use client::settings::LoginState;
         let mut slots = self.login.lock().expect("Chat sign-in slots");
@@ -538,9 +541,13 @@ impl Daemon {
             let result = tokio::select! {
                 result = async {
                     let _access = connection.chat.agent_read(&agent).await;
-                    sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
-                        let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
-                    }).await
+                    match &method {
+                        // The agent signs itself in over ACP and opens what it needs itself.
+                        Some(method) => sign_in::authenticate(&agent, method, connection.chat.acp_state(), repo.as_deref(), &inventory, cancel.clone()).await,
+                        None => sign_in::login_with(&agent, repo.as_deref(), pasted, &inventory, |prompt| {
+                            let _ = connection.with_login(&task_id, |login| login.state = LoginState::Prompt { url: prompt.url.to_string(), by_hand: prompt.by_hand });
+                        }).await,
+                    }
                 } => result,
                 _ = cancel.cancelled() => Err("Sign-in was cancelled.".into()),
             };
@@ -635,10 +642,12 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
     })
 }
 fn view(saved: chat::View) -> Result<client::View, String> {
+    let agent = cast(&saved.session.agent_state)?;
     Ok(client::View {
         session: session(saved.session)?,
         turns: cast(saved.turns)?,
         live_config_options: cast(saved.live_config_options)?,
+        agent,
         handoff_from: saved.handoff_from,
     })
 }

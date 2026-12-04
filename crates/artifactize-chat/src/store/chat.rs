@@ -10,7 +10,7 @@ use super::{Error, Receipts};
 use crate::{
     acp::{
         AcpBinding, ConfigOption, PermissionOption, PermissionRecord, PermissionStatus, WarmOwner,
-        transport::MAX_PENDING_PERMISSIONS,
+        transport::{MAX_PENDING_PERMISSIONS, SessionState},
     },
     branches::Place,
     chat::{ChatTarget, NextWorkspace, Session, SessionView, ToolKind},
@@ -433,14 +433,14 @@ impl Receipts {
             } else {
                 None
             };
-            session.cached_config_options = match (&current.target, &target) {
-                (Some(ChatTarget::Acp { agent: before, .. }), ChatTarget::Acp { agent, .. })
-                    if before == agent =>
-                {
-                    current.cached_config_options
-                }
-                _ => Vec::new(),
-            };
+            (session.cached_config_options, session.agent_state) =
+                match (&current.target, &target) {
+                    (
+                        Some(ChatTarget::Acp { agent: before, .. }),
+                        ChatTarget::Acp { agent, .. },
+                    ) if before == agent => (current.cached_config_options, current.agent_state),
+                    _ => Default::default(),
+                };
             session.target = Some(target.clone());
             session.view = current.view;
             session.next_workspace = current.next_workspace;
@@ -481,6 +481,7 @@ impl Receipts {
                 let running = owner(&transaction, &id)?.is_some();
                 if prev_agent != next_agent {
                     session.cached_config_options.clear();
+                    session.agent_state = Default::default();
                     agent_changed = true;
                     if let Some(binding) = session.acp_binding.as_mut().filter(|_| !running) {
                         binding.generation = binding.generation.saturating_add(1);
@@ -636,6 +637,75 @@ impl Receipts {
             }
             transaction.commit()?;
             Ok::<_, Error>(())
+        })
+        .await
+    }
+
+    /// Keep what a session's agent reported about `remote`, while the session's binding still
+    /// names that remote session of its target agent: the commands, the context usage and a
+    /// title; options and modes go to the running turn's view of them, or else to the options
+    /// kept between turns. `fresh` marks a remote session just started, whose usage starts over.
+    /// Returns whether anything changed.
+    pub(crate) async fn record_agent_state(
+        &self,
+        id: &SessionId,
+        remote: &str,
+        reported: SessionState,
+        fresh: bool,
+    ) -> Result<bool, String> {
+        let id = id.clone();
+        let remote = remote.to_owned();
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = saved_chat(&transaction, &id)?;
+            let current = session.acp_binding.as_ref().is_some_and(|binding| {
+                binding.remote_session_id.as_deref() == Some(remote.as_str())
+                    && matches!(&session.target, Some(ChatTarget::Acp { agent, .. }) if agent == &binding.agent_id)
+            });
+            if !current {
+                return Ok::<_, Error>(false);
+            }
+            let before = (session.agent_state.clone(), session.title.clone());
+            if fresh {
+                session.agent_state.usage = None;
+            }
+            if let Some(commands) = reported.commands.clone() {
+                session.agent_state.commands = commands;
+            }
+            if let Some(usage) = reported.usage.clone() {
+                session.agent_state.usage = Some(usage);
+            }
+            if let Some(title) = &reported.title {
+                session.title = title.chars().take(crate::chat::TITLE_CHARS).collect();
+            }
+            let mut changed = before != (session.agent_state.clone(), session.title.clone());
+            match owner(&transaction, &id)? {
+                Some(mut active) => {
+                    if let Some(options) = reported.options_over(&active.live_config_options)
+                        && options != active.live_config_options
+                    {
+                        active.live_config_options = options;
+                        transaction.execute(
+                            "UPDATE chat_active_turns SET data=?1 WHERE session_id=?2",
+                            params![serde_json::to_string(&active)?, id],
+                        )?;
+                        changed = true;
+                    }
+                }
+                None => {
+                    if let Some(options) = reported.options_over(&session.cached_config_options)
+                        && options != session.cached_config_options
+                    {
+                        session.cached_config_options = options;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok(changed)
         })
         .await
     }

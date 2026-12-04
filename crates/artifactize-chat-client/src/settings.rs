@@ -137,6 +137,16 @@ pub struct CatalogEntry {
     pub registry: Option<RegistryInstallSpec>,
 }
 
+/// A way a Registry or custom agent signs itself in, as it advertised it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -157,6 +167,9 @@ pub enum AgentAvailability {
         version: Option<String>,
         reason: String,
         login_action: String,
+        /// How a Registry or custom agent signs itself in over ACP.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        auth_methods: Vec<AuthMethod>,
     },
     Missing {
         reason: String,

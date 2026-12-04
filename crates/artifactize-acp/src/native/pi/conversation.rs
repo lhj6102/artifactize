@@ -316,6 +316,10 @@ pub(super) fn text_chunk(update: &str, text: impl AsRef<str>) -> Value {
     json!({"sessionUpdate":update, "content":{"type":"text", "text":text.as_ref()}})
 }
 
+pub(super) fn title_update(title: String) -> Value {
+    json!({"sessionUpdate":"session_info_update", "title":title})
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Pending,
@@ -435,9 +439,7 @@ impl Conversation {
                 }))
             }
             Event::LegacyAutoCompactionEnd => Some(compaction_finished()),
-            Event::SessionInfoChanged { name } => {
-                name.map(|name| json!({"sessionUpdate":"session_info_update", "title":name}))
-            }
+            Event::SessionInfoChanged { name } => name.map(title_update),
             Event::ExtensionError { error } => Some(text_chunk(
                 "agent_message_chunk",
                 format!("Pi extension: {error}"),

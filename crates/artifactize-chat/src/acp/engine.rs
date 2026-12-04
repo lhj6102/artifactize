@@ -353,16 +353,19 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         }
     };
 
+    child.follow_state(input.receipts, &input.plugin_turn.change);
+
     let turn_res = execute_on_child(
         &input,
         &mut child,
         is_fresh_child,
-        (
-            load_remote_id.as_deref(),
-            binding
+        Reopen {
+            remote_id: load_remote_id.as_deref(),
+            pending_fork: binding
                 .as_ref()
                 .and_then(|binding| binding.pending_fork.as_deref()),
-        ),
+            handoff_owed: binding.as_ref().is_some_and(|binding| binding.handoff_owed),
+        },
         mcp_servers,
         generation,
         current_warm_owner,
@@ -448,6 +451,27 @@ struct CompletedTurn {
     can_park_warm: bool,
 }
 
+/// The remote session a turn may reopen instead of starting one.
+struct Reopen<'a> {
+    remote_id: Option<&'a str>,
+    pending_fork: Option<&'a str>,
+    /// The session was opened on a slash command and still owes its preamble.
+    handoff_owed: bool,
+}
+
+/// A prompt whose first word is a `/name`: the agent reads it as a command only when it comes
+/// first, so it is sent as typed. A path such as `/home/me/file` holds a second `/` and is text.
+pub(crate) fn is_slash_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or_default();
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_alphanumeric() || first == '$')
+        && !name.contains('/')
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Turn execution binds the prepared ACP child, MCP servers, CAS receipts and recorder in one linear lifecycle"
@@ -456,7 +480,11 @@ async fn execute_on_child(
     input: &AcpTurnInput<'_>,
     child: &mut WarmChild,
     is_fresh_child: bool,
-    (load_remote_id, pending_fork): (Option<&str>, Option<&str>),
+    Reopen {
+        remote_id: load_remote_id,
+        pending_fork,
+        handoff_owed: owed_before,
+    }: Reopen<'_>,
     mcp_servers: &[super::transport::McpServer],
     generation: u64,
     current_warm_owner: WarmOwner,
@@ -547,6 +575,22 @@ async fn execute_on_child(
         }
     };
 
+    // A fresh session starts with a preamble: the guardrails when the agent cannot take them as
+    // its system prompt, and a handoff of the prior turns. A slash command goes alone, and the
+    // preamble waits for the session's next ordinary prompt.
+    let command = is_slash_command(input.user_text);
+    let preamble_due = !used_load || owed_before;
+    let handoff_text = if preamble_due {
+        handoff::build_handoff(input.prior_turns, input.moved_from, input.worktree).map(|text| {
+            let redacted = redactor.redact_all(&text);
+            bound_text(&redacted, handoff::HANDOFF_MAX_BYTES).0
+        })
+    } else {
+        None
+    };
+    let handoff_owed =
+        command && preamble_due && (handoff_text.is_some() || !capabilities.system_prompt_append);
+
     // Persist `remote_session_id` with `generation` CAS, never storing a session ID that carries
     // a known secret (`C-ACP-EDGE-ISOLATION`).
     let persisted_remote_session_id = (redactor.redact_all(&opened.session_id)
@@ -562,6 +606,7 @@ async fn execute_on_child(
         settled_send,
         runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
         warm_owner: Some(current_warm_owner),
+        handoff_owed,
     };
     // A failed CAS means the binding changed since this turn read it, a target change among
     // others: the session it opened is not this Chat's any more, so nothing is prompted on it.
@@ -570,7 +615,23 @@ async fn execute_on_child(
         .save_acp_binding_cas(input.session_id, expected_prev_gen, updated_binding)
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            child.bind_state(&opened.session_id);
+            if !used_load
+                && input
+                    .receipts
+                    .record_agent_state(
+                        input.session_id,
+                        &opened.session_id,
+                        Default::default(),
+                        true,
+                    )
+                    .await
+                    == Ok(true)
+            {
+                input.plugin_turn.change.notify_waiters();
+            }
+        }
         Ok(false) => {
             return Err((
                 Failure::new(
@@ -627,16 +688,9 @@ async fn execute_on_child(
 
     // 4. Build prompt: cold starts inject deterministic 128 KiB Handoff (redacted, then re-bounded
     //    to 128 KiB so `[REDACTED]` expansions cannot exceed the limit) & record Handoff event.
-    let prompt_text = if used_load {
+    let prompt_text = if command || !preamble_due {
         input.user_text.to_owned()
     } else {
-        let handoff_text =
-            handoff::build_handoff(input.prior_turns, input.moved_from, input.worktree).map(
-                |text| {
-                    let redacted = redactor.redact_all(&text);
-                    bound_text(&redacted, handoff::HANDOFF_MAX_BYTES).0
-                },
-            );
         if let Some(prev_label) = input.previous_engine_label
             && !input.prior_turns.is_empty()
         {
@@ -657,7 +711,7 @@ async fn execute_on_child(
         )
     };
 
-    let prompt_text = if skills.is_empty() {
+    let prompt_text = if command || skills.is_empty() {
         prompt_text
     } else {
         format!("{skills}\n\n{prompt_text}")
@@ -1795,9 +1849,13 @@ impl TurnAccumulator {
                     },
                 );
             }
+            // Session state is not conversation: the session's follower keeps it.
             SessionEvent::UserMessageChunk { .. }
             | SessionEvent::ConfigOptionsUpdated { .. }
-            | SessionEvent::ModeChanged { .. } => {}
+            | SessionEvent::ModeChanged { .. }
+            | SessionEvent::CommandsUpdated { .. }
+            | SessionEvent::UsageUpdated { .. }
+            | SessionEvent::TitleUpdated { .. } => {}
         }
     }
 }

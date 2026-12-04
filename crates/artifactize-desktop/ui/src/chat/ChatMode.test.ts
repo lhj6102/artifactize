@@ -94,6 +94,7 @@ function chatViewOf(s: ChatSession, running: boolean, turns: ChatTurn[], handoff
     activity: !running ? "idle" : s.activity === "waitingPermission" ? "waitingPermission" : "running",
     turns,
     liveConfigOptions: [],
+    agent: { commands: [], usage: null },
     handoffFrom,
   };
 }
@@ -223,6 +224,7 @@ function backend() {
               version: "1.5.14",
               reason: "Not signed in.",
               loginAction: "artifactize login antigravity",
+              authMethods: [],
             } satisfies ChatAgentAvailability;
           }
           return {
@@ -234,28 +236,34 @@ function backend() {
               {
                 id: "model",
                 name: "Model",
+                description: null,
                 category: "model",
+                kind: "select",
                 currentValue: "gemini-demo",
-                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false }],
+                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false, group: null }],
               },
               {
                 id: "thinking",
                 name: "Thinking",
+                description: null,
                 category: "thought_level",
+                kind: "select",
                 currentValue: "low",
                 choices: [
-                  { value: "low", name: "low", description: null, bypassWarning: false },
-                  { value: "high", name: "high", description: null, bypassWarning: false },
+                  { value: "low", name: "low", description: null, bypassWarning: false, group: null },
+                  { value: "high", name: "high", description: null, bypassWarning: false, group: null },
                 ],
               },
               {
                 id: "mode",
                 name: "Mode",
+                description: null,
                 category: "mode",
+                kind: "select",
                 currentValue: "default",
                 choices: [
-                  { value: "default", name: "default", description: null, bypassWarning: false },
-                  { value: "yolo", name: "yolo", description: null, bypassWarning: true },
+                  { value: "default", name: "default", description: null, bypassWarning: false, group: null },
+                  { value: "yolo", name: "yolo", description: null, bypassWarning: true, group: null },
                 ],
               },
             ],
@@ -441,6 +449,97 @@ it("lists a signed-in agent as its own group: models, thought levels as efforts 
       ],
     },
   });
+});
+
+it("offers the agent's commands and usage in the composer, and its grouped and on/off options in the menu", async () => {
+  const acpSession: ChatSession = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  const options: ChatView["liveConfigOptions"] = [
+    {
+      id: "model", name: "Model", description: null, category: "model", kind: "select", currentValue: "gemini-demo",
+      choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false, group: null }],
+    },
+    {
+      id: "style", name: "Style", description: "How the agent writes", category: "other", kind: "select", currentValue: "terse",
+      choices: [
+        { value: "terse", name: "Terse", description: null, bypassWarning: true, group: "Short" },
+        { value: "full", name: "Full", description: null, bypassWarning: true, group: "Long" },
+      ],
+    },
+    {
+      id: "fast", name: "Fast mode", description: null, category: "other", kind: "boolean", currentValue: "false",
+      choices: [
+        { value: "false", name: "Off", description: null, bypassWarning: true, group: null },
+        { value: "true", name: "On", description: null, bypassWarning: true, group: null },
+      ],
+    },
+  ];
+  const { calls, state } = backendWith((cmd) =>
+    cmd === "chat_open"
+      ? {
+          ...chatViewOf(acpSession, false, []),
+          liveConfigOptions: options,
+          agent: {
+            commands: [
+              { name: "compact", description: "Compact the conversation", hint: "[instructions]" },
+              { name: "review", description: "Review the changes", hint: null },
+            ],
+            usage: { used: 84_000, size: 200_000, cost: { amount: 0.5, currency: "USD" } },
+          },
+        }
+      : cmd === "chat_list"
+        ? [acpSession]
+        : undefined,
+  );
+  state.antigravitySignedIn = true;
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+
+  // The gauge: the share of the context in use and what the session cost.
+  const gauge = await screen.findByRole("meter", { name: "Context used" });
+  expect(gauge.getAttribute("aria-valuenow")).toBe("42");
+  expect(gauge.getAttribute("aria-valuetext")).toBe("84k of 200k tokens, $0.50");
+  expect(gauge.textContent).toContain("42%");
+
+  // Typing a command's start lists the matching commands; choosing one leaves room for its input.
+  await fireEvent.input(composer, { target: { value: "/" } });
+  const list = await screen.findByRole("listbox", { name: "Commands" });
+  expect(within(list).getAllByRole("option").map((option) => option.textContent)).toEqual([
+    expect.stringContaining("/compact"),
+    expect.stringContaining("/review"),
+  ]);
+  await fireEvent.input(composer, { target: { value: "/co" } });
+  await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(1));
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  expect(composer.value).toBe("/compact ");
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+  expect(screen.queryByRole("listbox", { name: "Commands" })).toBeNull();
+  await screen.findByText("[instructions]");
+
+  // The menu shows the agent's other options: a grouped one by its groups, an on/off one as a switch.
+  await fireEvent.click(screen.getByRole("button", { name: /antigravity/i }));
+  const menu = screen.getByRole("menu", { name: "Targets" });
+  const agent = await within(menu).findByRole("group", { name: "Antigravity" });
+  await within(agent).findByRole("group", { name: "Antigravity Style · Short" });
+  within(agent).getByRole("group", { name: "Antigravity Style · Long" });
+  within(agent).getByText("How the agent writes");
+  const fast = within(agent).getByRole("menuitemcheckbox", { name: "Antigravity Fast mode" });
+  expect(fast.getAttribute("aria-checked")).toBe("false");
+  await fireEvent.click(fast);
+  await waitFor(() =>
+    expect(calls.find(({ cmd }) => cmd === "chat_set_target")?.args).toEqual({
+      id: session.id,
+      selection: {
+        engine: "acp",
+        agent: "antigravity",
+        config: [
+          { id: "model", value: "gemini-demo", category: "model" },
+          { id: "style", value: "terse", category: "other" },
+          { id: "fast", value: "true", category: "other" },
+        ],
+      },
+    }),
+  );
 });
 
 /** A library with no session yet whose providers answer once `answer` is called, the custom

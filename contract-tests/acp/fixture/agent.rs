@@ -6,9 +6,11 @@ use std::{
     process::Command,
 };
 
+mod acp_sign_in;
 mod observe;
 mod saved_claude_pi;
 mod saved_codex;
+mod session_state;
 use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -102,6 +104,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return claude_stream(&args);
     }
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
+    if args.iter().any(|arg| arg == "--acp-sign-in") {
+        return acp_sign_in::serve();
+    }
+    if args.iter().any(|arg| arg == "--session-state") {
+        return session_state::serve(&secret);
+    }
     let saved_case = args.iter().any(|arg| arg == "--saved-sessions");
     let mut resumed = false;
     let mut lines = std::io::stdin().lock().lines();

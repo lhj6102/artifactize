@@ -1,4 +1,4 @@
-//! Pi selectable native model and reasoning settings.
+//! Pi session state and selectable model and reasoning settings.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
     Result,
+    conversation::Event,
     rpc::{Command, Rpc},
 };
 
@@ -17,8 +18,21 @@ pub(super) const THINKING: &str = "thought_level";
 pub(super) struct State {
     pub session_id: String,
     pub session_file: Option<String>,
+    pub session_name: Option<String>,
     model: Option<Model>,
     thinking_level: String,
+}
+
+/// Best-effort real context occupancy; Pi does not know `tokens` right after compaction.
+pub(super) async fn read_usage(rpc: &mut Rpc, on_event: impl FnMut(Event)) -> Option<Value> {
+    // Pi reports JavaScript numbers; counts outside its safe integer range aren't trustworthy.
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let stats: Value = rpc.query(Command::GetSessionStats, on_event).await.ok()?;
+    let usage = &stats["contextUsage"];
+    let used = usage["tokens"].as_u64()?;
+    let size = usage["contextWindow"].as_u64()?;
+    (used <= MAX_SAFE_INTEGER && (1..=MAX_SAFE_INTEGER).contains(&size))
+        .then(|| json!({"sessionUpdate":"usage_update", "used":used, "size":size}))
 }
 
 #[derive(Deserialize)]

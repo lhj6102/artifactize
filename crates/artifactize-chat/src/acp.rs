@@ -1,5 +1,6 @@
 //! Chat's ACP ownership and handoff, on the adapter's typed transport.
 pub(crate) mod engine;
+pub(crate) mod follow;
 pub mod handoff;
 pub(crate) mod pool;
 pub use crate::acp_state::*;

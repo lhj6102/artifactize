@@ -29,9 +29,9 @@ pub use crate::wire::{
     ErrorData, FINAL_ANSWER_BYTES, IncomingPermission, IncomingQuestion, ListedSession,
     MAX_PENDING_PERMISSIONS, McpEnv, McpServer, OpenedSession, PERMISSION_DETAIL_BYTES,
     PermissionId, PromptFrame, QuestionAnswer, QuestionField, QuestionId, QuestionOption,
-    RateLimit, ReplayedSession, RpcError, SessionEvent, SessionPage, StopReason, TOOL_OUTPUT_BYTES,
-    TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text, reconcile_non_mode_options,
-    valid_question_answers,
+    RateLimit, ReplayedSession, RpcError, SessionEvent, SessionPage, SessionState, StateFollow,
+    StopReason, TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text,
+    reconcile_non_mode_options, valid_question_answers,
 };
 
 /// An ACP agent launch with a checked executable and workspace consent. Both are checked again
@@ -505,7 +505,9 @@ pub fn redact_options(options: &[ConfigOption], redactor: &StreamRedactor) -> Ve
         .map(|option| ConfigOption {
             id: option.id.clone(),
             name: safe(&option.name),
+            description: option.description.as_deref().map(safe),
             category: option.category,
+            kind: option.kind,
             current_value: safe(&option.current_value),
             choices: option
                 .choices
@@ -516,6 +518,7 @@ pub fn redact_options(options: &[ConfigOption], redactor: &StreamRedactor) -> Ve
                     name: safe(&choice.name),
                     description: choice.description.as_deref().map(safe),
                     bypass_warning: choice.bypass_warning,
+                    group: choice.group.as_deref().map(safe),
                 })
                 .collect(),
         })

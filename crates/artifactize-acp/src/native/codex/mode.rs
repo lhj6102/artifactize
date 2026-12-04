@@ -29,6 +29,18 @@ enum Policy {
     Granular(GranularPolicy),
 }
 
+impl Policy {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Untrusted => "untrusted",
+            Self::OnFailure => "on-failure",
+            Self::OnRequest => "on-request",
+            Self::Never => "never",
+            Self::Granular(_) => "granular",
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct GranularPolicy {
     sandbox_approval: bool,
@@ -258,6 +270,20 @@ impl Modes {
             "options": options})
     }
 
+    pub(super) fn status(&self) -> (&str, &str, &str) {
+        match &self.selected {
+            Selection::Preset(preset) => (preset.approval().0.label(), "Sandbox", preset.sandbox()),
+            Selection::Profile(id) => (self.profile_policy().label(), "Permission profile", id),
+        }
+    }
+
+    fn profile_policy(&self) -> &Policy {
+        self.approval
+            .approval_policy
+            .as_ref()
+            .unwrap_or(&Policy::OnRequest)
+    }
+
     pub(super) fn apply(&self, params: &mut Value, cwd: &str, request: Request) {
         match &self.selected {
             Selection::Preset(preset) => {
@@ -278,12 +304,7 @@ impl Modes {
                 }
             }
             Selection::Profile(id) => {
-                params["approvalPolicy"] = json!(
-                    self.approval
-                        .approval_policy
-                        .as_ref()
-                        .unwrap_or(&Policy::OnRequest)
-                );
+                params["approvalPolicy"] = json!(self.profile_policy());
                 params["approvalsReviewer"] = json!(
                     self.approval
                         .approvals_reviewer

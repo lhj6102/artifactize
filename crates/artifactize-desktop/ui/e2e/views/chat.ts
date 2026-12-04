@@ -359,6 +359,33 @@ export class Chat {
     if (conversation) await this.says(text);
   }
 
+  /** Type `typed` in the composer and choose the command `name` from the list it opens;
+   * returns what the composer then holds. */
+  async command(typed: string, name: string): Promise<string> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    await fill(this.browser, `${MAIN} textarea[aria-label="Message"]`, typed);
+    const option = this.browser.$(`${MAIN} [role="listbox"][aria-label="Commands"]`).$(`button[role="option"]*=/${name}`);
+    await option.waitForDisplayed({ timeoutMsg: `the composer lists /${name}` });
+    await option.click();
+    await holds(this.browser, async () => (await composer.getValue()).startsWith(`/${name}`), `the composer holds /${name}`);
+    return composer.getValue();
+  }
+
+  /** Send what the composer holds. */
+  async sendTyped(): Promise<void> {
+    const send = this.browser.$(`${MAIN} button[aria-label="Send (Enter)"]`);
+    await send.waitForEnabled({ timeoutMsg: "Send is enabled for the typed message" });
+    await send.click();
+  }
+
+  /** The composer's context gauge, as it reads aloud, once `holds` it. */
+  async usageUntil(ok: (text: string) => boolean, what: string): Promise<string> {
+    const meter = this.browser.$(`${MAIN} [role="meter"][aria-label="Context used"]`);
+    let text = "";
+    await holds(this.browser, async () => (await meter.isExisting()) && ok((text = (await meter.getAttribute("aria-valuetext")) ?? "")), what);
+    return text;
+  }
+
   async says(text: string): Promise<void> {
     await holds(this.browser, async () => (await this.browser.$(LOG).getText()).includes(text), `Chat shows ${text}`);
   }
