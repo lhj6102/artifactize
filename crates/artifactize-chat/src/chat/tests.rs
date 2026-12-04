@@ -50,14 +50,20 @@ fn an_acp_tool_calls_links_show_once_in_its_turn() {
     let update = |links: Vec<ToolLink>| SessionEvent::ToolCallUpdate {
         call_id: "verify".into(),
         title: None,
+        name: None,
         tool_kind: None,
         status: Some(ToolStatus::Completed),
         summary: None,
         locations: None,
-        output: Some("{\"run\":\"run-acp\"}".into()),
-        diff: None,
-        output_truncated: false,
+        input: None,
+        content: Some(vec![artifactize_acp::ToolContent::Content {
+            content: artifactize_acp::ContentBlock::Text {
+                text: "{\"run\":\"run-acp\"}".into(),
+                truncated: false,
+            },
+        }]),
         links,
+        exit: None,
     };
     let history = vec![
         SessionEvent::UserMessageChunk {
@@ -66,14 +72,15 @@ fn an_acp_tool_calls_links_show_once_in_its_turn() {
         SessionEvent::ToolCall {
             call_id: "verify".into(),
             title: "verify (artifactize)".into(),
+            name: None,
             tool_kind: artifactize_acp::ToolKind::Other,
             status: ToolStatus::Running,
             summary: "verify (artifactize)".into(),
             locations: Vec::new(),
-            output: None,
-            diff: None,
-            output_truncated: false,
+            input: None,
+            content: Vec::new(),
             links: Vec::new(),
+            exit: None,
         },
         update(vec![run.clone()]),
         update(vec![run.clone()]),
@@ -118,4 +125,236 @@ fn an_acp_tool_calls_links_show_once_in_its_turn() {
             vec![other],
         ]
     );
+}
+
+/// What an ACP agent reports about its tool calls shows whole, the same live and when the
+/// history is replayed: every diff in order, an update for a call it never announced, a
+/// command's output as it is written with its exit code, a result it clears, and a permission
+/// request with the tool call it is about. A conversation recorded before still reads.
+#[test]
+fn an_acp_tool_calls_reports_show_whole_in_its_turn() {
+    use crate::agent::session::{AcpPermissionEvent, AcpToolUpdateEvent, LegacyToolContent};
+    use artifactize_acp::{
+        ContentBlock as Edge, ToolContent as EdgeContent, ToolDiff, ToolExit, ToolStatus,
+        transport::SessionEvent,
+    };
+    use artifactize_chat_client::{ContentBlock, ToolContent};
+    let root = tempfile::tempdir().unwrap();
+    let owner =
+        artifactize_chat_client::platform::Owner::take(&root.path().join("chat"), None).unwrap();
+    let id: SessionId = "chat-00000000-0000-4000-8000-000000000585".parse().unwrap();
+    let text = |text: &str| EdgeContent::Content {
+        content: Edge::Text {
+            text: text.into(),
+            truncated: false,
+        },
+    };
+    let diff = |path: &str, new_text: &str| {
+        EdgeContent::Diff(ToolDiff {
+            path: path.into(),
+            old_text: Some("old".into()),
+            new_text: new_text.into(),
+            truncated: false,
+        })
+    };
+    let call = |call_id: &str, kind, content| SessionEvent::ToolCall {
+        call_id: call_id.into(),
+        title: format!("{call_id} title"),
+        name: Some(format!("{call_id}-tool")),
+        tool_kind: kind,
+        status: ToolStatus::Running,
+        summary: format!("{call_id} title"),
+        locations: Vec::new(),
+        input: None,
+        content,
+        links: Vec::new(),
+        exit: None,
+    };
+    let update = |call_id: &str, status, content, exit| SessionEvent::ToolCallUpdate {
+        call_id: call_id.into(),
+        title: None,
+        name: None,
+        tool_kind: None,
+        status,
+        summary: None,
+        locations: None,
+        input: None,
+        content,
+        links: Vec::new(),
+        exit,
+    };
+    let output = |text: &str| SessionEvent::TerminalOutput {
+        call_id: "cmd".into(),
+        terminal_id: "cmd".into(),
+        text: text.into(),
+        truncated: false,
+    };
+    let history = vec![
+        SessionEvent::UserMessageChunk {
+            text: "Edit, test and clean up".into(),
+        },
+        call(
+            "edit",
+            artifactize_acp::ToolKind::Edit,
+            vec![text("planning"), diff("a.rs", "a2"), diff("b.rs", "b2")],
+        ),
+        update(
+            "late",
+            Some(ToolStatus::Completed),
+            Some(vec![text("late result")]),
+            None,
+        ),
+        call(
+            "cmd",
+            artifactize_acp::ToolKind::Command,
+            vec![EdgeContent::Terminal {
+                terminal_id: "cmd".into(),
+            }],
+        ),
+        output("line 1\n"),
+        output("line 2\n"),
+        update(
+            "cmd",
+            Some(ToolStatus::Failed),
+            None,
+            Some(ToolExit {
+                exit_code: Some(2),
+                signal: None,
+            }),
+        ),
+        update("edit", Some(ToolStatus::Completed), Some(Vec::new()), None),
+        SessionEvent::AgentMessageChunk {
+            text: "Done.".into(),
+        },
+    ];
+    crate::acp::engine::record_replay(&owner, &id, "Fixture agent", history, false).unwrap();
+    let mut live = Recorder::chat(&owner, &id, 1).unwrap();
+    // A request about the command shows what the command shows; an older record still reads.
+    live.event(Kind::AcpPermission(AcpPermissionEvent {
+        permission_id: "perm".into(),
+        title: "Run cargo test again".into(),
+        tool_kind: crate::chat::ToolKind::Command,
+        summary: "Run cargo test again".into(),
+        detail: None,
+        options: Vec::new(),
+        status: crate::acp::PermissionStatus::Pending,
+        selected_option_id: None,
+        call_id: Some("cmd".into()),
+        content: Vec::new(),
+    }));
+    live.event(Kind::AcpToolUpdate(AcpToolUpdateEvent {
+        call_id: "late".into(),
+        legacy: LegacyToolContent {
+            output: Some("recorded text".into()),
+            diff: Some(crate::acp::ToolDiff {
+                path: "c.rs".into(),
+                old_text: None,
+                new_text: "c".into(),
+                truncated: false,
+            }),
+            output_truncated: false,
+        },
+        ..Default::default()
+    }));
+    let conversation = Conversation::load(&owner, &id).unwrap();
+    let turns = transcript::turns(conversation.as_ref(), false, &[]);
+    let tools: Vec<_> = turns[0]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            transcript::Block::Tool {
+                call_id,
+                tool_name,
+                status,
+                content,
+                result,
+                ..
+            } => Some((
+                call_id.clone().unwrap(),
+                tool_name.clone(),
+                *status,
+                content.clone(),
+                result.as_ref().and_then(|result| result.exit_code),
+            )),
+            _ => None,
+        })
+        .collect();
+    let plain = |text: &str| ToolContent::Content {
+        content: ContentBlock::Text {
+            text: text.into(),
+            truncated: false,
+        },
+    };
+    let (_, name, status, content, _) = &tools[0];
+    assert_eq!(name.as_deref(), Some("edit-tool"), "the agent's tool name");
+    assert_eq!(*status, crate::acp::ToolStatus::Completed);
+    assert!(content.is_empty(), "an empty content clears the result");
+    let (late, _, status, content, _) = &tools[1];
+    assert_eq!(late, "late", "a call the agent never announced still shows");
+    assert_eq!(*status, crate::acp::ToolStatus::Completed);
+    assert_eq!(
+        content,
+        &[
+            plain("recorded text"),
+            ToolContent::Diff(artifactize_chat_client::ToolDiff {
+                path: "c.rs".into(),
+                old_text: None,
+                new_text: "c".into(),
+                truncated: false,
+            })
+        ],
+        "a record from before ordered content reads as its text and its diff"
+    );
+    let (_, _, status, content, exit_code) = &tools[2];
+    assert_eq!(*status, crate::acp::ToolStatus::Failed);
+    assert_eq!(*exit_code, Some(2), "the command's exit code");
+    assert_eq!(
+        content,
+        &[ToolContent::Terminal {
+            terminal_id: "cmd".into(),
+            output: "line 1\nline 2\n".into(),
+            truncated: false
+        }],
+        "the command's output as it was written"
+    );
+    let permission = turns[0].blocks.iter().find_map(|block| match block {
+        transcript::Block::Permission {
+            call_id, content, ..
+        } => Some((call_id.clone(), content.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        permission,
+        Some((Some("cmd".into()), content.clone())),
+        "the permission request shows the tool call it is about"
+    );
+
+    // Every diff of a call shows, in the agent's order, before it is cleared.
+    let id: SessionId = "chat-00000000-0000-4000-8000-000000000586".parse().unwrap();
+    crate::acp::engine::record_replay(
+        &owner,
+        &id,
+        "Fixture agent",
+        vec![call(
+            "edit",
+            artifactize_acp::ToolKind::Edit,
+            vec![text("planning"), diff("a.rs", "a2"), diff("b.rs", "b2")],
+        )],
+        false,
+    )
+    .unwrap();
+    let conversation = Conversation::load(&owner, &id).unwrap();
+    let turns = transcript::turns(conversation.as_ref(), false, &[]);
+    let Some(transcript::Block::Tool { content, .. }) = turns[0].blocks.first() else {
+        panic!("expected the edit");
+    };
+    let paths: Vec<_> = content
+        .iter()
+        .map(|item| match item {
+            ToolContent::Content { .. } => "text",
+            ToolContent::Diff(diff) => diff.path.as_str(),
+            ToolContent::Terminal { .. } => "terminal",
+        })
+        .collect();
+    assert_eq!(paths, ["text", "a.rs", "b.rs"]);
 }

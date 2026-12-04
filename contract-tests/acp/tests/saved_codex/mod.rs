@@ -8,7 +8,9 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use artifactize_acp::{ConfigCategory, ConfigSelection, ToolLink, catalog};
+use artifactize_acp::{
+    ConfigCategory, ConfigSelection, ContentBlock, ToolContent, ToolLink, catalog,
+};
 use serde_json::{Value, json};
 
 mod platform;
@@ -380,9 +382,13 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     assert!(
         matches!(loaded.history.as_slice(), [
             SessionEvent::UserMessageChunk { text: question },
-            SessionEvent::ToolCall { output: Some(output), links, .. },
+            SessionEvent::ToolCall { content, links, .. },
             SessionEvent::AgentMessageChunk { text: answer },
-        ] if question == QUESTION && answer == REPLY && output == "See the saved guide."
+        ] if question == QUESTION && answer == REPLY
+            && matches!(content.as_slice(), [
+                ToolContent::Content { content: ContentBlock::Text { text, .. } },
+                ToolContent::Content { content: ContentBlock::ResourceLink(link) },
+            ] if text == "See the saved guide." && links == std::slice::from_ref(link))
             && links == &[ToolLink { uri: "notes:saved%2Fguide".into(), label: Some("Guide ([REDACTED])".into()) }]),
         "ACP-SAVED-SESSIONS / ACP-REDACTED: load returns the terminal's typed conversation in order \
          with the safe link intact and no secret-bearing URI: {:?}",

@@ -6,6 +6,7 @@ import { chooseOption, holds, until } from "./wait.ts";
 const MAIN = `main[aria-label="Chat"]:not([hidden]) section[aria-label="Chat's main area"]`;
 const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
+type PermissionCard = { status: string; options: string[]; diffs: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
 export function newChatBranch(): string | null {
@@ -143,8 +144,9 @@ export class Chat {
     await holds(this.browser, async () => !(await this.browser.$(menu).isDisplayed()) && (await this.selected()).includes(name), `${name} selected and its model menu closed`);
   }
 
-  /** The permission card titled `title` in the conversation: its status and its option buttons. */
-  async permission(title: string): Promise<{ status: string; options: string[] } | null> {
+  /** The permission card titled `title` in the conversation: its status, its option buttons and
+   * the diffs it shows of the tool call it is about. */
+  async permission(title: string): Promise<PermissionCard | null> {
     return this.browser.execute((name) => {
       const card = [...document.querySelectorAll<HTMLElement>('main[aria-label="Chat"] .permission')]
         .find((each) => each.getAttribute("aria-label") === `Permission request: ${name}`);
@@ -152,13 +154,36 @@ export class Chat {
       return {
         status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
         options: [...card.querySelectorAll(".perm-actions button > span:first-child")].map((each) => each.textContent?.trim() ?? ""),
+        diffs: [...card.querySelectorAll(".diff")].map((each) => each.getAttribute("aria-label") ?? ""),
       };
     }, title);
   }
 
   /** Wait until the permission card titled `title` satisfies `holds`. */
-  async permissionUntil(title: string, holds: (card: { status: string; options: string[] }) => boolean, what: string): Promise<{ status: string; options: string[] }> {
-    return until(this.browser, () => this.permission(title), (card): card is { status: string; options: string[] } => card !== null && holds(card), what) as Promise<{ status: string; options: string[] }>;
+  async permissionUntil(title: string, holds: (card: PermissionCard) => boolean, what: string): Promise<PermissionCard> {
+    return until(this.browser, () => this.permission(title), (card): card is PermissionCard => card !== null && holds(card), what) as Promise<PermissionCard>;
+  }
+
+  /** Unfold the line of the tool `title` and read its details: the diffs, the command output and
+   * the exit code it shows, and the reason on its line when it failed. */
+  async tool(title: string): Promise<{ diffs: string[]; output: string; exitCode: string | null; reason: string | null }> {
+    // The line's words are in its spans; the verb span names the tool.
+    const tool = this.browser.$(`//*[@role="log"]//details[summary[.//span[contains(concat(" ", normalize-space(@class), " "), " verb ") and normalize-space(.)=${JSON.stringify(title)}]]]`);
+    const line = tool.$("summary");
+    await line.waitForDisplayed({ timeoutMsg: `the tool ${title} has its line` });
+    if ((await tool.getAttribute("open")) === null) await line.click();
+    return this.browser.execute((name) => {
+      const summary = [...document.querySelectorAll('[role="log"][aria-label="Conversation"] summary')]
+        .find((each) => each.querySelector(".verb")?.textContent === name);
+      const details = summary?.parentElement;
+      const exit = [...(details?.querySelectorAll("dt") ?? [])].find((each) => each.textContent === "Exit code");
+      return {
+        diffs: [...(details?.querySelectorAll(".diff") ?? [])].map((each) => each.getAttribute("aria-label") ?? ""),
+        output: details?.querySelector("pre.terminal")?.textContent ?? "",
+        exitCode: exit?.nextElementSibling?.textContent ?? null,
+        reason: summary?.querySelector(".failed")?.textContent ?? null,
+      };
+    }, title);
   }
 
   /** Click the option `name` on the permission card titled `title`. */

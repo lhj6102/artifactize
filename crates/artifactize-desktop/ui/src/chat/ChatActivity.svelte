@@ -1,13 +1,18 @@
 <script lang="ts">
   import Icon from "../shell/Icon.svelte";
+  import ToolContent from "./ToolContent.svelte";
   import { activityLabel, toolLine, type Tool } from "./tool-line";
 
   let { tools, grouped = false, running }: { tools: Tool[]; grouped?: boolean; running: boolean } = $props();
 
-  /** A library failure's first nonempty line, not the whole output in the row. */
+  /** A failure's first nonempty line, from its output or what the agent reported, not all of it. */
   function reason(tool: Tool): string {
+    const reported = tool.content.flatMap((item) =>
+      item.kind === "text" ? [item.text] : item.kind === "terminal" ? [item.output] : [],
+    );
+    const said = [tool.output ?? "", ...reported].join("\n");
     return (
-      tool.output?.split("\n").find((line) => line.trim()) ??
+      said.split("\n").find((line) => line.trim()) ??
       (tool.exitCode !== null ? `Exit code ${tool.exitCode}` : "Tool failed")
     );
   }
@@ -34,15 +39,7 @@
         {/if}
         {#if tool.exitCode !== null}<dt>Exit code</dt><dd>{tool.exitCode}</dd>{/if}
       </dl>
-      {#if tool.diff}
-        <div class="diff" aria-label="Diff for {tool.diff.path}">
-          <p class="diff-path">{tool.diff.path}{tool.diff.truncated ? " (truncated)" : ""}</p>
-          {#if tool.diff.oldText !== null}
-            <pre class="diff-old">{tool.diff.oldText}</pre>
-          {/if}
-          <pre class="diff-new">{tool.diff.newText}</pre>
-        </div>
-      {/if}
+      <ToolContent items={tool.content} />
       {#if tool.output || tool.outputTruncated || tool.omittedLines}
         <pre>{tool.omittedLines ? `… ${tool.omittedLines} earlier ${tool.omittedLines === 1 ? "line" : "lines"}\n` : tool.outputTruncated ? "… Output truncated\n" : ""}{tool.output ?? ""}</pre>
       {/if}
@@ -81,7 +78,7 @@
   .icon, .tone-running { display: inline-flex; flex: none; }
   .icon { color: var(--ink-3); }
   .verb, .target, .failed, .cancelled { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .target, dd, pre, .diff-path { font-family: var(--mono); }
+  .target, dd, pre { font-family: var(--mono); }
   .failed { color: var(--red); }
   .cancelled { color: var(--ink-3); }
   .group:not([open]) > summary .unfold, .group[open] > summary .fold { display: none; }
@@ -98,7 +95,4 @@
     border-radius: var(--radius-control);
     color: var(--ink);
   }
-  .diff { margin-top: 6px; }
-  .diff-path { margin: 0 0 2px; color: var(--ink-2); }
-  .diff-old, .diff-new { border-left: 2px solid var(--line-group); }
 </style>

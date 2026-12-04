@@ -49,9 +49,9 @@ use saved::RawSessionPage;
 pub use saved::{ListedSession, ReplayedSession, SessionPage};
 
 use super::{
-    ConfigCategory, ConfigChoice, ConfigOption, ConfigSelection, PermissionOption,
-    PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolDiff, ToolLink, ToolLocation,
-    ToolStatus,
+    ConfigCategory, ConfigChoice, ConfigOption, ConfigSelection, ContentBlock, PermissionOption,
+    PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolContent, ToolDiff, ToolExit,
+    ToolLink, ToolLocation, ToolStatus,
 };
 
 /// Pinned ACP protocol version.
@@ -119,8 +119,14 @@ pub const TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const TOOL_LINKS: usize = 50;
 /// Longest link kept from a tool call; a longer one is dropped, never cut.
 pub const LINK_BYTES: usize = 8 * 1024;
-/// Maximum persisted inline diff size per tool call.
+/// Maximum persisted inline diff size per tool call update, all its diffs together.
 pub const DIFF_BYTES: usize = 512 * 1024;
+/// Maximum base64 media (images, audio, resource blobs) kept from one tool call update.
+pub const MEDIA_BYTES: usize = 1024 * 1024;
+/// Maximum content items kept from one tool call update.
+pub const TOOL_CONTENT_ITEMS: usize = 100;
+/// Maximum commands whose live output is redacted at once; the oldest is flushed first.
+const OPEN_TERMINALS: usize = 64;
 /// Maximum persisted final answer text per turn.
 pub const FINAL_ANSWER_BYTES: usize = 1024 * 1024;
 /// Maximum total persisted bytes of display events per turn.
@@ -205,6 +211,11 @@ pub struct IncomingPermission {
     pub summary: String,
     pub detail: Option<String>,
     pub options: Vec<PermissionOption>,
+    /// The tool call the request is about, when the agent named it.
+    pub call_id: Option<String>,
+    pub status: Option<ToolStatus>,
+    /// What the agent showed of that tool call with the request, in order.
+    pub content: Vec<ToolContent>,
 }
 
 /// Typed ACP `session/update` event normalized at the edge (no raw `serde_json::Value`).
@@ -222,28 +233,43 @@ pub enum SessionEvent {
     ToolCall {
         call_id: String,
         title: String,
+        /// The agent's own name for the tool, when it gave one.
+        name: Option<String>,
         tool_kind: ToolKind,
         status: ToolStatus,
         summary: String,
         locations: Vec<ToolLocation>,
-        output: Option<String>,
-        diff: Option<ToolDiff>,
-        output_truncated: bool,
+        /// The typed display subset of the tool's input (its command, path, URL...).
+        input: Option<String>,
+        /// The tool's content, in the agent's order.
+        content: Vec<ToolContent>,
         /// The `resource_link` blocks of the tool's content, in order.
         links: Vec<ToolLink>,
+        exit: Option<ToolExit>,
     },
     ToolCallUpdate {
         call_id: String,
         title: Option<String>,
+        name: Option<String>,
         tool_kind: Option<ToolKind>,
         status: Option<ToolStatus>,
         summary: Option<String>,
         locations: Option<Vec<ToolLocation>>,
-        output: Option<String>,
-        diff: Option<ToolDiff>,
-        output_truncated: bool,
+        input: Option<String>,
+        /// The content that replaces the tool's content: `Some(vec![])` clears it, `None`
+        /// leaves it as it was.
+        content: Option<Vec<ToolContent>>,
         /// The `resource_link` blocks of the update's content, in order.
         links: Vec<ToolLink>,
+        exit: Option<ToolExit>,
+    },
+    /// The next part of a running command's output, for the terminal its tool call names.
+    TerminalOutput {
+        call_id: String,
+        terminal_id: String,
+        text: String,
+        /// Part of this chunk was cut to the output bound.
+        truncated: bool,
     },
     Plan {
         steps: Vec<PlanStep>,
@@ -275,6 +301,15 @@ enum WireFrame {
         event: SessionEvent,
     },
     PermissionRequest(IncomingPermission),
+    /// A raw output chunk the reader redacts per terminal before it reaches the caller as
+    /// `SessionEvent::TerminalOutput`, with the rest of the update that carried it.
+    TerminalOutput {
+        session_id: String,
+        call_id: String,
+        terminal_id: String,
+        data: String,
+        then: Option<SessionEvent>,
+    },
     UnknownServerRequest {
         id: RpcId,
         #[cfg(test)]
@@ -839,6 +874,7 @@ impl Connection {
                         return Err(Problem::Failed(self.redactor.redact_all(&msg)));
                     }
                     WireFrame::Update { .. }
+                    | WireFrame::TerminalOutput { .. }
                     | WireFrame::Response { .. }
                     | WireFrame::Error { .. } => {}
                 }
@@ -1222,7 +1258,8 @@ impl Connection {
                     session_id: sid,
                     event,
                 } if sid == session_id => return Ok(Continue(PromptFrame::Update(event))),
-                WireFrame::Update { .. } => {}
+                // The reader has already turned output chunks into redacted updates.
+                WireFrame::Update { .. } | WireFrame::TerminalOutput { .. } => {}
                 WireFrame::PermissionRequest(mut req)
                     if req.session_id == session_id
                         && safe_label(&self.redactor, &req.session_id) == req.session_id
@@ -1428,6 +1465,7 @@ impl Connection {
                             | SessionEvent::ModeChanged { .. }),
                     } => self.record_config_update(session_id, event),
                     WireFrame::Update { .. }
+                    | WireFrame::TerminalOutput { .. }
                     | WireFrame::Response { .. }
                     | WireFrame::Error { .. } => {}
                 }
@@ -1704,6 +1742,7 @@ async fn stdout_reader_loop(
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut text = TextStream::new(redactor.clone());
+    let mut terminals = TerminalStreams::new(redactor.clone());
     loop {
         line.clear();
         let read = match (&mut reader)
@@ -1723,7 +1762,7 @@ async fn stdout_reader_loop(
             }
         };
         if read == 0 {
-            if !text.finish(&tx).await {
+            if !text.finish(&tx).await || !terminals.finish(&tx).await {
                 return;
             }
             signals.prompt_end_queued.store(true, Ordering::SeqCst);
@@ -1795,9 +1834,45 @@ async fn stdout_reader_loop(
                     return;
                 }
             }
+            WireFrame::TerminalOutput {
+                session_id,
+                call_id,
+                terminal_id,
+                data,
+                then,
+            } => {
+                text.barrier();
+                // A call's first output follows the call; any other update follows the output.
+                let (before, after) = match then {
+                    Some(event @ SessionEvent::ToolCall { .. }) => (Some(event), None),
+                    event => (None, event),
+                };
+                if let Some(event) = before
+                    && !terminals.forward(&tx, session_id.clone(), event).await
+                {
+                    return;
+                }
+                if !terminals
+                    .push(&tx, &session_id, &call_id, &terminal_id, &data)
+                    .await
+                {
+                    return;
+                }
+                if let Some(event) = after
+                    && !terminals.forward(&tx, session_id, event).await
+                {
+                    return;
+                }
+            }
+            WireFrame::Update { session_id, event } => {
+                text.barrier();
+                if !terminals.forward(&tx, session_id, event).await {
+                    return;
+                }
+            }
             frame => {
                 if matches!(frame, WireFrame::Response { .. } | WireFrame::Error { .. }) {
-                    if !text.finish(&tx).await {
+                    if !text.finish(&tx).await || !terminals.finish(&tx).await {
                         return;
                     }
                 } else {
@@ -1889,6 +1964,127 @@ impl TextStream {
     }
 }
 
+/// A running command's output, redacted across chunk boundaries per terminal like prose: a
+/// chunk's tail that could begin a secret waits for the next chunk of that terminal, or for its
+/// tool call's next update, which flushes it first.
+struct TerminalStreams {
+    redactor: StreamRedactor,
+    open: Vec<OpenTerminal>,
+}
+
+struct OpenTerminal {
+    session_id: String,
+    call_id: String,
+    terminal_id: String,
+    redactor: StreamRedactor,
+}
+
+impl TerminalStreams {
+    fn new(redactor: StreamRedactor) -> Self {
+        Self {
+            redactor,
+            open: Vec::new(),
+        }
+    }
+
+    async fn push(
+        &mut self,
+        tx: &mpsc::Sender<WireFrame>,
+        session_id: &str,
+        call_id: &str,
+        terminal_id: &str,
+        data: &str,
+    ) -> bool {
+        let at = match self.open.iter().position(|open| {
+            open.session_id == session_id
+                && open.call_id == call_id
+                && open.terminal_id == terminal_id
+        }) {
+            Some(at) => at,
+            None => {
+                if self.open.len() == OPEN_TERMINALS {
+                    let oldest = self.open.remove(0);
+                    if !Self::flush(tx, oldest).await {
+                        return false;
+                    }
+                }
+                self.open.push(OpenTerminal {
+                    session_id: session_id.to_owned(),
+                    call_id: call_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                    redactor: self.redactor.clone(),
+                });
+                self.open.len() - 1
+            }
+        };
+        let (data, truncated) = bound_text(data, TOOL_OUTPUT_BYTES);
+        let open = &mut self.open[at];
+        let text = open.redactor.push(&data);
+        Self::emit(tx, open, text, truncated).await
+    }
+
+    /// Send `event` after the output its tool call held back.
+    async fn forward(
+        &mut self,
+        tx: &mpsc::Sender<WireFrame>,
+        session_id: String,
+        event: SessionEvent,
+    ) -> bool {
+        if let SessionEvent::ToolCall { call_id, .. }
+        | SessionEvent::ToolCallUpdate { call_id, .. } = &event
+        {
+            let (ended, open) = std::mem::take(&mut self.open)
+                .into_iter()
+                .partition(|open| open.session_id == session_id && &open.call_id == call_id);
+            self.open = open;
+            for terminal in ended {
+                if !Self::flush(tx, terminal).await {
+                    return false;
+                }
+            }
+        }
+        tx.send(WireFrame::Update { session_id, event })
+            .await
+            .is_ok()
+    }
+
+    async fn finish(&mut self, tx: &mpsc::Sender<WireFrame>) -> bool {
+        for terminal in std::mem::take(&mut self.open) {
+            if !Self::flush(tx, terminal).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn flush(tx: &mpsc::Sender<WireFrame>, mut terminal: OpenTerminal) -> bool {
+        let text = terminal.redactor.flush();
+        Self::emit(tx, &terminal, text, false).await
+    }
+
+    async fn emit(
+        tx: &mpsc::Sender<WireFrame>,
+        terminal: &OpenTerminal,
+        text: String,
+        truncated: bool,
+    ) -> bool {
+        if text.is_empty() && !truncated {
+            return true;
+        }
+        tx.send(WireFrame::Update {
+            session_id: terminal.session_id.clone(),
+            event: SessionEvent::TerminalOutput {
+                call_id: terminal.call_id.clone(),
+                terminal_id: terminal.terminal_id.clone(),
+                text,
+                truncated,
+            },
+        })
+        .await
+        .is_ok()
+    }
+}
+
 /// Pure edge parser turning one JSON-RPC line into a typed [`WireFrame`] (`T-PARSE-AT-EDGE`).
 #[cfg(test)]
 fn parse_wire_frame(bytes: &[u8], redactor: &StreamRedactor) -> Result<Option<WireFrame>, String> {
@@ -1930,16 +2126,25 @@ fn parse_frame(
                 method,
             })),
             (None, "session/update") => {
-                let update: RawUpdateNotification = incoming
+                let mut update: RawUpdateNotification = incoming
                     .params
                     .and_then(|raw| serde_json::from_str(raw.get()).ok())
                     .ok_or("ACP agent sent malformed session/update notification.")?;
-                Ok(
-                    normalize_update(update.update, redactor).map(|event| WireFrame::Update {
+                let output = update.update.take_terminal_output();
+                let event = normalize_update(update.update, redactor);
+                Ok(match output {
+                    Some((call_id, output)) => Some(WireFrame::TerminalOutput {
+                        session_id: update.session_id,
+                        call_id: safe_label(redactor, &call_id),
+                        terminal_id: safe_label(redactor, &output.terminal_id),
+                        data: output.data,
+                        then: event.filter(|event| !carries_nothing(event)),
+                    }),
+                    None => event.map(|event| WireFrame::Update {
                         session_id: update.session_id,
                         event,
                     }),
-                )
+                })
             }
             (None, _) => Ok(None),
         };
@@ -2407,10 +2612,8 @@ enum RawUpdate {
         tool_call_id: String,
         #[serde(default)]
         title: String,
-        #[serde(default)]
-        kind: Option<String>,
-        #[serde(default)]
-        status: Option<String>,
+        #[serde(flatten)]
+        tool: RawToolFields,
         #[serde(default)]
         locations: Vec<RawToolLocation>,
         #[serde(default)]
@@ -2421,10 +2624,8 @@ enum RawUpdate {
         tool_call_id: String,
         #[serde(default)]
         title: Option<String>,
-        #[serde(default)]
-        kind: Option<String>,
-        #[serde(default)]
-        status: Option<String>,
+        #[serde(flatten)]
+        tool: RawToolFields,
         #[serde(default)]
         locations: Option<Vec<RawToolLocation>>,
         #[serde(default)]
@@ -2452,6 +2653,20 @@ enum RawContentBlock {
     Text {
         text: String,
     },
+    Image {
+        #[serde(default)]
+        data: String,
+        #[serde(rename = "mimeType", default)]
+        mime_type: String,
+        #[serde(default)]
+        uri: Option<String>,
+    },
+    Audio {
+        #[serde(default)]
+        data: String,
+        #[serde(rename = "mimeType", default)]
+        mime_type: String,
+    },
     ResourceLink {
         #[serde(default)]
         uri: String,
@@ -2460,8 +2675,90 @@ enum RawContentBlock {
         #[serde(default)]
         title: Option<String>,
     },
+    Resource {
+        resource: RawResource,
+    },
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawResource {
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    blob: Option<String>,
+}
+
+/// The fields `tool_call`, `tool_call_update` and a permission's `toolCall` share beyond their
+/// ID, title, locations and content. `rawInput` keeps only its typed display subset, `rawOutput`
+/// only an exit code, and `_meta` only the terminal output conventions of the ACP adapters.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawToolFields {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    raw_input: Option<RawPermissionInput>,
+    #[serde(default)]
+    raw_output: Option<RawToolOutput>,
+    #[serde(rename = "_meta", default)]
+    meta: Option<RawToolMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawToolOutput {
+    Exit(RawExitFields),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct RawExitFields {
+    #[serde(default, alias = "exitCode")]
+    exit_code: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawToolMeta {
+    Terminal(RawTerminalMeta),
+    Other(serde::de::IgnoredAny),
+}
+
+/// `terminal_output` (pi-acp, Zed) and `terminal_output_delta` (codex-acp) carry the next
+/// chunk of a command's output; `terminal_exit` how it ended.
+#[derive(Deserialize)]
+struct RawTerminalMeta {
+    #[serde(default)]
+    terminal_output: Option<RawTerminalData>,
+    #[serde(default)]
+    terminal_output_delta: Option<RawTerminalData>,
+    #[serde(default)]
+    terminal_exit: Option<RawTerminalExit>,
+}
+
+#[derive(Deserialize)]
+struct RawTerminalData {
+    terminal_id: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct RawTerminalExit {
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    signal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2487,6 +2784,10 @@ enum RawToolContent {
         #[serde(rename = "newText", default)]
         new_text: String,
     },
+    Terminal {
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -2511,17 +2812,20 @@ struct RawPermissionParams {
     options: Vec<RawPermissionOption>,
 }
 
-#[derive(Deserialize)]
+/// The tool call a permission request is about: an ACP `ToolCallUpdate`.
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawPermissionToolCall {
     #[serde(default)]
-    title: Option<String>,
+    tool_call_id: Option<String>,
     #[serde(default)]
-    kind: Option<String>,
+    title: Option<String>,
+    #[serde(flatten)]
+    tool: RawToolFields,
     #[serde(default)]
     locations: Vec<RawToolLocation>,
     #[serde(default)]
-    raw_input: Option<RawPermissionInput>,
+    content: Option<Vec<RawToolContent>>,
 }
 
 /// Typed display subset extracted from ACP `toolCall.rawInput` at the edge; unknown JSON shapes
@@ -2574,6 +2878,94 @@ struct RawPromptResult {
     stop_reason: StopReason,
 }
 
+impl RawToolFields {
+    fn name(&self, redactor: &StreamRedactor) -> Option<String> {
+        self.name
+            .as_deref()
+            .map(|name| safe_label(redactor, name))
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    fn exit(&self, redactor: &StreamRedactor) -> Option<ToolExit> {
+        let reported = |code: Option<i64>| code.and_then(|code| i32::try_from(code).ok());
+        let terminal = match &self.meta {
+            Some(RawToolMeta::Terminal(RawTerminalMeta {
+                terminal_exit: Some(exit),
+                ..
+            })) => Some(ToolExit {
+                exit_code: reported(exit.exit_code),
+                signal: exit
+                    .signal
+                    .as_deref()
+                    .map(|signal| safe_label(redactor, signal))
+                    .filter(|signal| !signal.trim().is_empty()),
+            }),
+            _ => None,
+        };
+        terminal.or_else(|| match &self.raw_output {
+            Some(RawToolOutput::Exit(RawExitFields {
+                exit_code: Some(code),
+            })) => reported(Some(*code)).map(|code| ToolExit {
+                exit_code: Some(code),
+                signal: None,
+            }),
+            _ => None,
+        })
+    }
+
+    fn input(self, redactor: &StreamRedactor) -> Option<String> {
+        self.raw_input
+            .and_then(|input| format_permission_detail(input, redactor))
+    }
+
+    /// The output chunk the update's `_meta` carries, under either adapter's name.
+    fn take_output(&mut self) -> Option<RawTerminalData> {
+        match &mut self.meta {
+            Some(RawToolMeta::Terminal(meta)) => meta
+                .terminal_output_delta
+                .take()
+                .or_else(|| meta.terminal_output.take()),
+            _ => None,
+        }
+    }
+}
+
+impl RawUpdate {
+    fn take_terminal_output(&mut self) -> Option<(String, RawTerminalData)> {
+        match self {
+            Self::ToolCall {
+                tool_call_id, tool, ..
+            }
+            | Self::ToolCallUpdate {
+                tool_call_id, tool, ..
+            } => tool
+                .take_output()
+                .map(|output| (tool_call_id.clone(), output)),
+            _ => None,
+        }
+    }
+}
+
+/// An update that only carried output: nothing else about the tool call changed.
+fn carries_nothing(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::ToolCallUpdate {
+            title: None,
+            name: None,
+            tool_kind: None,
+            status: None,
+            summary: None,
+            locations: None,
+            input: None,
+            content: None,
+            links,
+            exit: None,
+            ..
+        } if links.is_empty()
+    )
+}
+
 fn map_tool_kind(kind: Option<&str>) -> ToolKind {
     match kind {
         Some("read" | "search") => ToolKind::Read,
@@ -2603,58 +2995,140 @@ fn map_plan_status(status: Option<&str>) -> PlanStepStatus {
     }
 }
 
-/// What a tool call's content shows: its text, its last diff and the links it returned.
+/// What a tool call's content shows, in order, and the links among it.
 #[derive(Default)]
-struct ToolContent {
-    output: Option<String>,
-    diff: Option<ToolDiff>,
-    output_truncated: bool,
+struct Extracted {
+    content: Vec<ToolContent>,
     links: Vec<ToolLink>,
 }
 
-fn extract_tool_content(items: Vec<RawToolContent>, redactor: &StreamRedactor) -> ToolContent {
-    let mut output_parts = Vec::new();
-    let mut content = ToolContent::default();
+/// One update's content, whole and in order but bounded: its text shares `TOOL_OUTPUT_BYTES`,
+/// its diffs `DIFF_BYTES` and its media `MEDIA_BYTES`. A diff past its bound keeps its path; text
+/// past its bound marks the text before it cut; media past its bound or naming a secret keeps
+/// only its type.
+fn extract_tool_content(items: Vec<RawToolContent>, redactor: &StreamRedactor) -> Extracted {
+    let mut extracted = Extracted::default();
+    let mut text_room = TOOL_OUTPUT_BYTES;
+    let mut diff_room = DIFF_BYTES;
+    let mut media_room = MEDIA_BYTES;
+    let bound_part = |text: &str, room: &mut usize| {
+        let (bounded, truncated) = bound_text(&redactor.redact_all(text), *room);
+        *room -= bounded.len();
+        (bounded, truncated)
+    };
+    let keep_media = |data: String, room: &mut usize| {
+        (data.len() <= *room && redactor.redact_all(&data) == data).then(|| {
+            *room -= data.len();
+            data
+        })
+    };
     for item in items {
-        match item {
-            RawToolContent::Content {
-                content: RawContentBlock::Text { text },
-            } => output_parts.push(text),
-            RawToolContent::Content {
-                content: RawContentBlock::ResourceLink { uri, name, title },
-            } => {
-                if let Some(link) = tool_link(redactor, uri, title.or(name))
-                    && content.links.len() < TOOL_LINKS
-                    && !content.links.iter().any(|known| known.uri == link.uri)
-                {
-                    content.links.push(link);
+        if extracted.content.len() == TOOL_CONTENT_ITEMS {
+            break;
+        }
+        let block = match item {
+            RawToolContent::Content { content } => match content {
+                RawContentBlock::Text { text: raw } => {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let (text, truncated) = bound_part(&raw, &mut text_room);
+                    if text.is_empty() {
+                        mark_cut(&mut extracted.content);
+                        continue;
+                    }
+                    ContentBlock::Text { text, truncated }
                 }
-            }
+                RawContentBlock::Image {
+                    data,
+                    mime_type,
+                    uri,
+                } => ContentBlock::Image {
+                    mime_type: safe_label(redactor, &mime_type),
+                    data: keep_media(data, &mut media_room),
+                    uri: uri
+                        .and_then(|uri| tool_link(redactor, uri, None))
+                        .map(|link| link.uri),
+                },
+                RawContentBlock::Audio { data, mime_type } => ContentBlock::Audio {
+                    mime_type: safe_label(redactor, &mime_type),
+                    data: keep_media(data, &mut media_room),
+                },
+                RawContentBlock::ResourceLink { uri, name, title } => {
+                    let Some(link) = tool_link(redactor, uri, title.or(name)) else {
+                        continue;
+                    };
+                    if extracted.links.len() < TOOL_LINKS
+                        && !extracted.links.iter().any(|known| known.uri == link.uri)
+                    {
+                        extracted.links.push(link.clone());
+                    }
+                    ContentBlock::ResourceLink(link)
+                }
+                RawContentBlock::Resource { resource } => {
+                    let (text, truncated) = resource
+                        .text
+                        .map(|raw| bound_part(&raw, &mut text_room))
+                        .map_or((None, false), |(text, cut)| (Some(text), cut));
+                    ContentBlock::Resource {
+                        uri: tool_link(redactor, resource.uri, None)
+                            .map(|link| link.uri)
+                            .unwrap_or_default(),
+                        mime_type: resource.mime_type.map(|mime| safe_label(redactor, &mime)),
+                        text,
+                        blob: resource
+                            .blob
+                            .and_then(|blob| keep_media(blob, &mut media_room)),
+                        truncated,
+                    }
+                }
+                RawContentBlock::Other => continue,
+            },
             RawToolContent::Diff {
                 path,
                 old_text,
                 new_text,
             } => {
-                let (old_text, new_text, truncated) = bound_diff(old_text, new_text, redactor);
-                content.diff = Some(ToolDiff {
+                let (old_text, new_text, truncated) =
+                    bound_diff(old_text, new_text, redactor, diff_room);
+                diff_room -= old_text.as_ref().map_or(0, String::len) + new_text.len();
+                extracted.content.push(ToolContent::Diff(ToolDiff {
                     path: display_path(redactor, &path),
                     old_text,
                     new_text,
                     truncated,
-                });
+                }));
+                continue;
             }
-            _ => {}
-        }
+            RawToolContent::Terminal { terminal_id } => {
+                extracted.content.push(ToolContent::Terminal {
+                    terminal_id: safe_label(redactor, &terminal_id),
+                });
+                continue;
+            }
+            RawToolContent::Other => continue,
+        };
+        extracted
+            .content
+            .push(ToolContent::Content { content: block });
     }
-    if !output_parts.is_empty() {
-        // Redact BEFORE truncating so a secret straddling the cap boundary is replaced cleanly
-        // and `[REDACTED]` expansion never exceeds `TOOL_OUTPUT_BYTES` (`ACP-REDACTED`).
-        let joined = redactor.redact_all(&output_parts.join("\n"));
-        let (bounded, truncated) = bound_text(&joined, TOOL_OUTPUT_BYTES);
-        content.output = Some(bounded);
-        content.output_truncated = truncated;
+    extracted
+}
+
+/// Text past the update's bound was left out: the text kept before it says it was cut.
+fn mark_cut(content: &mut [ToolContent]) {
+    if let Some(ToolContent::Content {
+        content: ContentBlock::Text { truncated, .. } | ContentBlock::Resource { truncated, .. },
+    }) = content.iter_mut().rev().find(|item| {
+        matches!(
+            item,
+            ToolContent::Content {
+                content: ContentBlock::Text { .. } | ContentBlock::Resource { text: Some(_), .. }
+            }
+        )
+    }) {
+        *truncated = true;
     }
-    content
 }
 
 /// A link is kept only whole: one that is empty, too long or names a secret is left out,
@@ -2669,12 +3143,14 @@ fn tool_link(redactor: &StreamRedactor, uri: String, label: Option<String>) -> O
     Some(ToolLink { uri, label })
 }
 
+/// One diff within `room` bytes, each side within half of it.
 fn bound_diff(
     old_text: Option<String>,
     new_text: String,
     redactor: &StreamRedactor,
+    room: usize,
 ) -> (Option<String>, String, bool) {
-    let half = DIFF_BYTES / 2;
+    let half = room.min(DIFF_BYTES) / 2;
     let (old_bounded, old_trunc) = match old_text {
         Some(text) => {
             let redacted = redactor.redact_all(&text);
@@ -2684,7 +3160,11 @@ fn bound_diff(
         None => (None, false),
     };
     let redacted_new = redactor.redact_all(&new_text);
-    let (new_bounded, new_trunc) = bound_text(&redacted_new, DIFF_BYTES.saturating_sub(half));
+    let (new_bounded, new_trunc) = bound_text(
+        &redacted_new,
+        room.min(DIFF_BYTES)
+            .saturating_sub(old_bounded.as_ref().map_or(0, String::len)),
+    );
     (old_bounded, new_bounded, old_trunc || new_trunc)
 }
 
@@ -2745,17 +3225,11 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
         RawUpdate::ToolCall {
             tool_call_id,
             title,
-            kind,
-            status,
+            tool,
             locations,
             content,
         } => {
-            let ToolContent {
-                output,
-                diff,
-                output_truncated,
-                links,
-            } = extract_tool_content(content, redactor);
+            let Extracted { content, links } = extract_tool_content(content, redactor);
             let locations: Vec<ToolLocation> = locations
                 .into_iter()
                 .map(|loc| ToolLocation {
@@ -2773,32 +3247,29 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             Some(SessionEvent::ToolCall {
                 call_id: safe_label(redactor, &tool_call_id),
                 title: safe_label(redactor, &title),
-                tool_kind: map_tool_kind(kind.as_deref()),
-                status: map_tool_status(status.as_deref()).unwrap_or(ToolStatus::Running),
+                name: tool.name(redactor),
+                tool_kind: map_tool_kind(tool.kind.as_deref()),
+                status: map_tool_status(tool.status.as_deref()).unwrap_or(ToolStatus::Running),
                 summary: safe_label(redactor, &summary),
                 locations,
-                output,
-                diff,
-                output_truncated,
+                exit: tool.exit(redactor),
+                input: tool.input(redactor),
+                content,
                 links,
             })
         }
         RawUpdate::ToolCallUpdate {
             tool_call_id,
             title,
-            kind,
-            status,
+            tool,
             locations,
             content,
         } => {
-            let ToolContent {
-                output,
-                diff,
-                output_truncated,
-                links,
-            } = content
-                .map(|items| extract_tool_content(items, redactor))
-                .unwrap_or_default();
+            let (content, links) = match content.map(|items| extract_tool_content(items, redactor))
+            {
+                Some(Extracted { content, links }) => (Some(content), links),
+                None => (None, Vec::new()),
+            };
             let locations = locations.map(|locs| {
                 locs.into_iter()
                     .map(|loc| ToolLocation {
@@ -2811,13 +3282,14 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             Some(SessionEvent::ToolCallUpdate {
                 call_id: safe_label(redactor, &tool_call_id),
                 title: title.as_deref().map(|text| safe_label(redactor, text)),
-                tool_kind: kind.as_deref().map(|k| map_tool_kind(Some(k))),
-                status: map_tool_status(status.as_deref()),
+                name: tool.name(redactor),
+                tool_kind: tool.kind.as_deref().map(|k| map_tool_kind(Some(k))),
+                status: map_tool_status(tool.status.as_deref()),
                 summary: summary.as_deref().map(|text| safe_label(redactor, text)),
                 locations,
-                output,
-                diff,
-                output_truncated,
+                exit: tool.exit(redactor),
+                input: tool.input(redactor),
+                content,
                 links,
             })
         }
@@ -2930,17 +3402,22 @@ fn normalize_permission(
     raw: RawPermissionParams,
     redactor: &StreamRedactor,
 ) -> IncomingPermission {
-    let tool = raw.tool_call.unwrap_or(RawPermissionToolCall {
-        title: None,
-        kind: None,
-        locations: Vec::new(),
-        raw_input: None,
-    });
+    let tool = raw.tool_call.unwrap_or_default();
     let title = tool
         .title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Agent permission request".into());
-    let tool_kind = map_tool_kind(tool.kind.as_deref());
+    let tool_kind = map_tool_kind(tool.tool.kind.as_deref());
+    let status = map_tool_status(tool.tool.status.as_deref());
+    let call_id = tool
+        .tool_call_id
+        .as_deref()
+        .map(|id| safe_label(redactor, id))
+        .filter(|id| !id.trim().is_empty());
+    let content = tool
+        .content
+        .map(|items| extract_tool_content(items, redactor).content)
+        .unwrap_or_default();
     let summary = if !tool.locations.is_empty() {
         let paths: Vec<_> = tool
             .locations
@@ -2957,9 +3434,7 @@ fn normalize_permission(
     } else {
         title.clone()
     };
-    let detail = tool
-        .raw_input
-        .and_then(|input| format_permission_detail(input, redactor));
+    let detail = tool.tool.input(redactor);
     let options = raw
         .options
         .into_iter()
@@ -2998,6 +3473,9 @@ fn normalize_permission(
         summary: safe_label(redactor, &summary),
         detail,
         options,
+        call_id,
+        status,
+        content,
     }
 }
 

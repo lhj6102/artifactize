@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
 import { AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
-import { antigravity, AGY_ANSWER, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
+import { antigravity, AGY_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
@@ -239,7 +239,7 @@ export const scenarios: Scenario[] = [
   scenario({
     id: "settings-antigravity",
     title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-STOP"],
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
@@ -302,14 +302,22 @@ export const scenarios: Scenario[] = [
       writeText(answer, "finish the ACP turn");
       await app.chat.says(AGY_ANSWER);
       await app.chat.finished();
-      // The agent asks before it edits: the card offers its options, and the one chosen reaches it.
+      // The agent runs a command, then asks before it edits two files: the card shows the edit
+      // with every diff and offers its options, and the one chosen reaches it.
       await app.chat.send(AGY_PERMISSION_PROMPT, false);
+      const diffs = AGY_PERMISSION_FILES.map((path) => `Diff for ${path}`);
       const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer");
       assert.deepEqual(asked.options, AGY_PERMISSION_OPTIONS.map(({ name }) => name));
+      assert.deepEqual(asked.diffs, diffs, "the card shows the tool call it is about, every diff");
+      const command = await app.chat.tool(AGY_COMMAND_TITLE);
+      assert.equal(command.output, AGY_COMMAND_OUTPUT.join(""), "the command's output as it was written");
+      assert.equal(command.exitCode, String(AGY_COMMAND_EXIT), "the command's exit code");
+      assert.equal(command.reason, AGY_COMMAND_OUTPUT[0].trim(), "a failed command says why on its line");
       await app.chat.choosePermission(AGY_PERMISSION_TITLE, "Allow once");
       await app.chat.says(agyChose("allow-once"));
       await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
       await app.chat.finished();
+      assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
       await app.chat.send(AGY_STOP_PROMPT, false);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
       await app.chat.stop(AGY_STOP_FINAL);

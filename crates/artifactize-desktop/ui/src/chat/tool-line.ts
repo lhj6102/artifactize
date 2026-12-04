@@ -81,7 +81,7 @@ function routine(block: ChatBlock): block is Tool {
     block.kind === "tool" &&
     block.status === "completed" &&
     block.failed !== true &&
-    block.diff === null &&
+    !block.content.some((item) => item.kind === "diff") &&
     block.locations.length === 0
   );
 }

@@ -285,6 +285,13 @@ fn agent() -> Result<()> {
                         )?;
                         chunk(&mut output, "Terminal answer. ")?;
                         chunk(&mut output, AGENT_SECRET)?;
+                        let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
+                        for update in tool_reports(left, right).into_iter().take(5) {
+                            send(
+                                &mut output,
+                                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                            )?;
+                        }
                     }
                     answer(&mut output, &request, json!({}))?;
                 } else if advertises_modes {
@@ -431,6 +438,42 @@ fn agent() -> Result<()> {
                         let gate =
                             PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
                         wait_for_file(&gate.with_extension("permission"));
+                    }
+                }
+                if prompt.ends_with("tool reports fixture") {
+                    // A command's output split across a secret, its exit, an edit's two diffs,
+                    // a permission request about the edit, then a cleared result and an update
+                    // for a call never announced.
+                    let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
+                    for update in tool_reports(left, right) {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                        )?;
+                    }
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
+                            "toolCall":{"toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
+                                "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                    )?;
+                    while let Some(response) =
+                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
+                    {
+                        if permission_reply(&response, &mut observations)? {
+                            break;
+                        }
+                    }
+                    for update in [
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","content":[]}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"unannounced","title":"Late report","status":"completed",
+                            "content":[{"type":"content","content":{"type":"text","text":"reported late"}}]}),
+                    ] {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                        )?;
                     }
                 }
                 if prompt.ends_with("plugin fixture") {
@@ -596,6 +639,25 @@ fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Resul
         json!({"role":"permission-response","id":response["id"],"outcome":response["result"]["outcome"]}),
     )?;
     Ok(true)
+}
+
+/// A command's output in two parts around `left` and `right`, its exit, and an edit's two diffs.
+fn tool_reports(left: &str, right: &str) -> Vec<Value> {
+    let output = |data: String| {
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"command",
+            "_meta":{"terminal_output_delta":{"terminal_id":"command","data":data}}})
+    };
+    vec![
+        json!({"sessionUpdate":"tool_call","toolCallId":"command","title":"cargo test","kind":"execute",
+            "status":"in_progress","content":[{"type":"terminal","terminalId":"command"}]}),
+        output(format!("testing {left}")),
+        output(format!("{right} failed\n")),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed",
+            "_meta":{"terminal_exit":{"terminal_id":"command","exit_code":2,"signal":null}}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
+            "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
+                       {"type":"diff","path":"b.rs","oldText":"c","newText":"d"}]}),
+    ]
 }
 
 fn tool_block(out: &mut impl Write, prefix: &str, index: usize, text: &str) -> Result<()> {

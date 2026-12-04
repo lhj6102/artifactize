@@ -691,7 +691,7 @@ const tool = (overrides: Partial<Extract<ChatBlock, { kind: "tool" }>> = {}): Ch
   omittedLines: 0,
   outputTruncated: false,
   locations: [],
-  diff: null,
+  content: [],
   ...overrides,
 });
 
@@ -724,6 +724,42 @@ it("folds consecutive routine successes, leaves pending and failed tools and Run
   expect(disclosed.querySelector("pre")?.textContent).toBe("… 38 earlier lines\nfirst\n…\nlast");
   await fireEvent.click(row("cargo test"));
   expect(disclosed.open).toBe(false);
+});
+
+it("shows what an agent reported about a tool in its order: every diff, live output, its exit code, media and links", async () => {
+  const { state } = backend();
+  state.running = true;
+  const diff = (path: string, newText: string) => ({ kind: "diff" as const, diff: { path, oldText: "old", newText, truncated: false } });
+  state.turns = [{ user: "Go", state: { kind: "running" }, blocks: [
+    tool({ name: "Edit two files", title: "Edit two files", toolKind: "edit", summary: "Edit two files", output: null, content: [
+      { kind: "text", text: "Planning the edit", truncated: false },
+      diff("a.rs", "first change"),
+      diff("b.rs", "second change"),
+      { kind: "image", mimeType: "image/png", data: "aW1n" },
+      { kind: "image", mimeType: "image/svg+xml", data: null },
+      { kind: "link", uri: "file:///notes.md", label: "notes" },
+    ] }),
+    tool({ name: "cargo test", title: "cargo test", toolKind: "command", summary: "cargo test", output: null, status: "running",
+      content: [{ kind: "terminal", output: "running 3 tests\n", truncated: true }] }),
+    tool({ name: "cargo fmt", title: "cargo fmt", toolKind: "command", summary: "cargo fmt", output: null, status: "failed", failed: true, exitCode: 2,
+      content: [{ kind: "text", text: "\nformat failed\nmore", truncated: false }] }),
+  ] }];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = within(await screen.findByRole("log"));
+  const row = (name: string) => log.getByText(name, { selector: "summary span" }).closest("summary")!;
+  await fireEvent.click(row("Edit two files"));
+  const edit = row("Edit two files").closest("details")!;
+  const shown = [...edit.querySelectorAll(".details > pre, .diff, img, .label:not(.diff .label)")].map((node) =>
+    node.matches(".diff") ? node.getAttribute("aria-label") : node.matches("img") ? node.getAttribute("alt") : node.textContent);
+  expect(shown).toEqual(["Planning the edit", "Diff for a.rs", "Diff for b.rs", "Image (image/png)", "Image (image/svg+xml)", "notes · file:///notes.md"]);
+  expect(edit.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,aW1n");
+  await fireEvent.click(row("cargo test"));
+  expect(row("cargo test").closest("details")!.querySelector("pre.terminal")?.textContent).toBe("… Earlier output left out\nrunning 3 tests\n");
+  // A failed tool says why on its line, from what the agent reported, and its exit code in its details.
+  expect(log.getByText("format failed")).toBeTruthy();
+  await fireEvent.click(row("cargo fmt"));
+  expect(within(row("cargo fmt").closest("details")!).getByText("2")).toBeTruthy();
 });
 
 function clipboard() {
@@ -1168,6 +1204,8 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
           detail: null,
           status: "pending",
           selectedOptionId: null,
+          callId: "patch-1",
+          content: [{ kind: "diff", diff: { path: "src/app.rs", oldText: "old line", newText: "new line", truncated: false } }],
           options: [
             { optionId: "once", name: "Allow once", kind: "allow_once", persistsInAgentSettings: true },
             { optionId: "always", name: "Always allow", kind: "allow_always", persistsInAgentSettings: true },
@@ -1188,6 +1226,9 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   expect(log.getByText("Thought")).toBeTruthy();
   expect(log.getByText("Read failing test")).toBeTruthy();
   expect(log.getByText("Saved model fell back to default.")).toBeTruthy();
+  // The card shows the tool call it is about, with its diff.
+  const card = log.getByRole("region", { name: "Permission request: Run cargo test" });
+  expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
   const once = log.getByRole("button", { name: "Allow once May be saved in agent settings" });
   expect(log.getByRole("button", { name: "Always allow May be saved in agent settings" })).toBeTruthy();
   await fireEvent.click(once);

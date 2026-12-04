@@ -148,7 +148,12 @@ fn maps_text_thinking_and_tool_lifecycle_in_wire_order() {
     assert_eq!(updates[4]["status"], "failed");
     assert_eq!(
         updates[4]["content"][0]["content"]["text"],
-        "stderr:\nbad command\n\nexit code: 1"
+        "stderr:\nbad command"
+    );
+    assert_eq!(
+        updates[4]["_meta"],
+        json!({"terminal_exit": {"terminal_id": "tool-1", "exit_code": 1, "signal": null}}),
+        "the exit code is the command's, not text"
     );
     assert_eq!(updates[5]["content"]["text"], "done");
 }
@@ -240,4 +245,48 @@ fn prompt_waits_for_settled_and_cancel_waits_for_native_abort() {
     assert!(exchange.result().is_none());
     exchange.settled = Some(true);
     assert_eq!(exchange.result(), Some(Ok("cancelled")));
+}
+
+#[test]
+fn an_edits_diff_reaches_acp_as_diffs_of_its_file() {
+    let cwd = std::env::current_dir().unwrap();
+    let path = crate::platform::path_text(&cwd.join("notes.md"));
+    let edit = |details: Value| {
+        let mut conversation = Conversation::default();
+        let frames = [
+            json!({"type":"tool_execution_start", "toolCallId":"edit", "toolName":"edit", "args":{"path":"notes.md"}}),
+            json!({"type":"tool_execution_end", "toolCallId":"edit", "toolName":"edit", "isError":false,
+                "result":{"content":[{"type":"text", "text":"Successfully replaced 2 block(s) in notes.md."}], "details":details}}),
+        ];
+        frames
+            .into_iter()
+            .filter_map(|frame| conversation.event(serde_json::from_value(frame).unwrap(), &cwd))
+            .last()
+            .unwrap()["content"]
+            .clone()
+    };
+    let expected = json!([
+        {"type":"diff", "path":path, "oldText":"one\nold\n", "newText":"one\nnew\n"},
+        {"type":"diff", "path":path, "oldText":"old2\n", "newText":"new2\n"},
+        {"type":"content", "content":{"type":"text", "text":"Successfully replaced 2 block(s) in notes.md."}},
+    ]);
+    // Newer pi versions keep the unified patch beside the display diff.
+    assert_eq!(
+        edit(
+            json!({"diff":"ignored", "patch":"--- notes.md\n+++ notes.md\n@@ -1,2 +1,2 @@\n one\n-old\n+new\n@@ -40 +40 @@\n-old2\n+new2\n"})
+        ),
+        expected
+    );
+    assert_eq!(
+        edit(
+            json!({"diff":"  1 one\n- 2 old\n+ 2 new\n    ...\n-40 old2\n+40 new2", "firstChangedLine":2})
+        ),
+        expected,
+        "the display diff of older versions"
+    );
+    assert_eq!(
+        edit(json!({"diff":"not a diff"}))[0]["content"]["text"],
+        "not a diff",
+        "anything else stays text"
+    );
 }

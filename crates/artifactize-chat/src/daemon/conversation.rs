@@ -141,9 +141,13 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
             options: cast(permission.options)?,
             status: cast(permission.status)?,
             selected_option_id: permission.selected_option_id,
+            call_id: permission.call_id,
+            content: permission.content,
         })],
         Kind::AcpToolCall(call) => {
             let status: ToolStatus = cast(call.status)?;
+            let mut content = call.content;
+            call.legacy.apply(&mut content);
             vec![block(Block::Tool {
                 call_id: Some(call.call_id),
                 name: call.name,
@@ -155,37 +159,52 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
                 status,
                 summary: call.summary,
                 locations: cast(call.locations)?,
-                diff: cast(call.diff)?,
-                result: call.output.map(|output| client::ToolResult {
-                    output,
+                content,
+                result: call.exit_code.map(|code| client::ToolResult {
+                    output: String::new(),
                     failed: Some(status == ToolStatus::Failed),
-                    exit_code: None,
+                    exit_code: Some(code),
                     omitted_lines: 0,
-                    output_truncated: call.output_truncated,
+                    output_truncated: false,
                 }),
             })]
         }
-        Kind::AcpToolUpdate(call) => vec![block(Block::Tool {
-            call_id: Some(call.call_id),
-            name: String::new(),
-            plugin_name: None,
-            tool_name: None,
-            title: call.title,
-            arguments: String::new(),
-            tool_kind: cast::<_, Option<client::ToolKind>>(call.tool_kind)?
-                .unwrap_or(client::ToolKind::Other),
-            status: cast::<_, Option<ToolStatus>>(call.status)?.unwrap_or(ToolStatus::Running),
-            summary: call.summary.unwrap_or_default(),
-            locations: cast(call.locations.unwrap_or_default())?,
-            diff: cast(call.diff)?,
-            result: call.output.map(|output| client::ToolResult {
-                output,
-                failed: call.failed,
-                exit_code: call.exit_code,
-                omitted_lines: 0,
-                output_truncated: call.output_truncated,
-            }),
-        })],
+        Kind::AcpToolUpdate(call) => {
+            // This event's change only: replaced content, or the next part of a terminal's output.
+            let mut content = call.content.unwrap_or_default();
+            call.legacy.apply(&mut content);
+            content.extend(
+                call.terminal_output
+                    .map(|part| client::ToolContent::Terminal {
+                        terminal_id: part.terminal_id,
+                        output: part.text,
+                        truncated: part.truncated,
+                    }),
+            );
+            vec![block(Block::Tool {
+                call_id: Some(call.call_id),
+                name: String::new(),
+                plugin_name: None,
+                tool_name: call.tool_name,
+                title: call.title,
+                arguments: call.arguments.unwrap_or_default(),
+                tool_kind: cast::<_, Option<client::ToolKind>>(call.tool_kind)?
+                    .unwrap_or(client::ToolKind::Other),
+                status: cast::<_, Option<ToolStatus>>(call.status)?.unwrap_or(ToolStatus::Running),
+                summary: call.summary.unwrap_or_default(),
+                locations: cast(call.locations.unwrap_or_default())?,
+                content,
+                result: (call.failed.is_some() || call.exit_code.is_some()).then(|| {
+                    client::ToolResult {
+                        output: String::new(),
+                        failed: call.failed,
+                        exit_code: call.exit_code,
+                        omitted_lines: 0,
+                        output_truncated: false,
+                    }
+                }),
+            })]
+        }
         Kind::Handoff(data) => vec![block(Block::Handoff {
             from: data.from,
             to: data.to,
@@ -214,7 +233,7 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
                             status: ToolStatus::Running,
                             summary: call.function.name.to_string(),
                             locations: Vec::new(),
-                            diff: None,
+                            content: Vec::new(),
                         }))
                     }
                     _ => None,
@@ -264,7 +283,7 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
                         },
                         summary: String::new(),
                         locations: Vec::new(),
-                        diff: None,
+                        content: Vec::new(),
                     })
                 })
                 .collect(),

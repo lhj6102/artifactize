@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     acp::{
-        PermissionOption, PermissionRecord, PermissionStatus, PlanStep, ToolDiff, ToolLocation,
-        ToolStatus,
+        PermissionOption, PermissionRecord, PermissionStatus, PlanStep, ToolLocation, ToolStatus,
     },
     agent::{
         error::Code,
-        session::{Answer, Conversation, DeliveryKind, DeliveryState, Event, Kind},
+        session::{
+            AcpToolUpdateEvent, Answer, Conversation, DeliveryKind, DeliveryState, Event, Kind,
+            TerminalOutput,
+        },
     },
     types::DeliveryBlock,
 };
@@ -22,6 +24,7 @@ use super::{
     Outcome,
     details::{self, ResultView, ToolKind},
 };
+use artifactize_chat_client::ToolContent;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
@@ -53,8 +56,8 @@ pub enum Block {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         locations: Vec<ToolLocation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff: Option<ToolDiff>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolContent>,
     },
     Plan {
         steps: Vec<PlanStep>,
@@ -70,6 +73,10 @@ pub enum Block {
         status: PermissionStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_option_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolContent>,
     },
     Notice {
         text: String,
@@ -184,13 +191,8 @@ impl Fold {
             Kind::AcpToolCall(call) => {
                 let index = blocks.len();
                 self.calls.insert(call.call_id.clone(), index);
-                let result = call.output.as_ref().map(|output| ToolResult {
-                    output: output.clone(),
-                    failed: Some(call.status == ToolStatus::Failed),
-                    exit_code: None,
-                    omitted_lines: 0,
-                    output_truncated: call.output_truncated,
-                });
+                let mut content = call.content.clone();
+                call.legacy.apply(&mut content);
                 blocks.push(Block::Tool {
                     call_id: Some(call.call_id.clone()),
                     name: call.name.clone(),
@@ -198,33 +200,49 @@ impl Fold {
                     tool_name: call.tool_name.clone(),
                     title: (!call.title.is_empty()).then(|| call.title.clone()),
                     arguments: call.arguments.clone(),
-                    result,
+                    result: call.exit_code.map(|code| ToolResult {
+                        output: String::new(),
+                        failed: Some(call.status == ToolStatus::Failed),
+                        exit_code: Some(code),
+                        omitted_lines: 0,
+                        output_truncated: false,
+                    }),
                     tool_kind: call.tool_kind,
                     status: call.status,
                     summary: call.summary.clone(),
                     locations: call.locations.clone(),
-                    diff: call.diff.clone(),
+                    content,
                 });
             }
             Kind::AcpToolUpdate(update) => {
+                // An agent may report on a call it never announced: it shows all the same.
+                let index = *self.calls.entry(update.call_id.clone()).or_insert_with(|| {
+                    blocks.push(unannounced(update));
+                    blocks.len() - 1
+                });
                 let Some(Block::Tool {
                     title,
+                    tool_name,
+                    arguments,
                     tool_kind,
                     status,
                     summary,
                     locations,
-                    diff,
+                    content,
                     result,
                     ..
-                }) = self
-                    .calls
-                    .get(&update.call_id)
-                    .and_then(|index| blocks.get_mut(*index))
+                }) = blocks.get_mut(index)
                 else {
                     return;
                 };
                 if let Some(new_title) = &update.title {
                     *title = Some(new_title.clone());
+                }
+                if let Some(name) = &update.tool_name {
+                    *tool_name = Some(name.clone());
+                }
+                if let Some(input) = &update.arguments {
+                    arguments.clone_from(input);
                 }
                 if let Some(kind) = update.tool_kind {
                     *tool_kind = kind;
@@ -238,25 +256,27 @@ impl Fold {
                 if let Some(new_locations) = &update.locations {
                     *locations = new_locations.clone();
                 }
-                if let Some(new_diff) = &update.diff {
-                    *diff = Some(new_diff.clone());
+                if let Some(replacement) = &update.content {
+                    *content = replace_content(std::mem::take(content), replacement);
                 }
-                if update.output.is_some() || update.failed.is_some() || update.exit_code.is_some()
-                {
+                update.legacy.apply(content);
+                if let Some(output) = &update.terminal_output {
+                    append_output(content, output);
+                }
+                let legacy_output = update.legacy.output.is_some();
+                if legacy_output || update.failed.is_some() || update.exit_code.is_some() {
                     let failed = update
                         .failed
                         .or_else(|| Some(*status == ToolStatus::Failed));
-                    let existing_output = result
-                        .as_ref()
-                        .map(|r| r.output.clone())
-                        .unwrap_or_default();
-                    let output = update.output.clone().unwrap_or(existing_output);
+                    let previous = result.take();
                     *result = Some(ToolResult {
-                        output,
+                        output: String::new(),
                         failed,
-                        exit_code: update.exit_code,
+                        exit_code: update
+                            .exit_code
+                            .or(previous.and_then(|previous| previous.exit_code)),
                         omitted_lines: 0,
-                        output_truncated: update.output_truncated,
+                        output_truncated: false,
                     });
                 }
             }
@@ -286,6 +306,19 @@ impl Fold {
                         *selected_option_id = perm.selected_option_id.clone();
                     }
                 } else {
+                    // The request shows what it sent of its tool call, else what the call shows.
+                    let content = if perm.content.is_empty() {
+                        perm.call_id
+                            .as_ref()
+                            .and_then(|id| self.calls.get(id))
+                            .and_then(|index| match blocks.get(*index) {
+                                Some(Block::Tool { content, .. }) => Some(content.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        perm.content.clone()
+                    };
                     let index = blocks.len();
                     self.permissions.insert(perm.permission_id.clone(), index);
                     blocks.push(Block::Permission {
@@ -297,6 +330,8 @@ impl Fold {
                         options: perm.options.clone(),
                         status: perm.status,
                         selected_option_id: perm.selected_option_id.clone(),
+                        call_id: perm.call_id.clone(),
+                        content,
                     });
                 }
             }
@@ -349,7 +384,7 @@ impl Fold {
                                     status: ToolStatus::Running,
                                     summary,
                                     locations: Vec::new(),
-                                    diff: None,
+                                    content: Vec::new(),
                                 });
                             }
                             _ => {}
@@ -519,6 +554,8 @@ pub(super) fn turns(
                     options: perm.options.clone(),
                     status: perm.status,
                     selected_option_id: perm.selected_option_id.clone(),
+                    call_id: None,
+                    content: Vec::new(),
                 });
             }
         }
@@ -569,6 +606,96 @@ pub(super) fn turns(
     }
 
     turns.into_values().map(|fold| fold.turn).collect()
+}
+
+/// A tool an update names before the agent announced it.
+fn unannounced(update: &AcpToolUpdateEvent) -> Block {
+    let title = update
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty());
+    Block::Tool {
+        call_id: Some(update.call_id.clone()),
+        name: title.clone().unwrap_or_default(),
+        plugin_name: None,
+        tool_name: None,
+        summary: update
+            .summary
+            .clone()
+            .or_else(|| title.clone())
+            .unwrap_or_else(|| "Tool call".into()),
+        title,
+        arguments: String::new(),
+        result: None,
+        tool_kind: ToolKind::Other,
+        status: ToolStatus::Running,
+        locations: Vec::new(),
+        content: Vec::new(),
+    }
+}
+
+/// The agent's new content in place of the old, keeping the output a terminal it still names
+/// has written so far.
+fn replace_content(previous: Vec<ToolContent>, replacement: &[ToolContent]) -> Vec<ToolContent> {
+    let mut written: HashMap<String, (String, bool)> = previous
+        .into_iter()
+        .filter_map(|item| match item {
+            ToolContent::Terminal {
+                terminal_id,
+                output,
+                truncated,
+            } => Some((terminal_id, (output, truncated))),
+            _ => None,
+        })
+        .collect();
+    replacement
+        .iter()
+        .cloned()
+        .map(|item| match item {
+            ToolContent::Terminal { terminal_id, .. } => {
+                let (output, truncated) = written.remove(&terminal_id).unwrap_or_default();
+                ToolContent::Terminal {
+                    terminal_id,
+                    output,
+                    truncated,
+                }
+            }
+            item => item,
+        })
+        .collect()
+}
+
+/// The next part of a command's output, at the end of its terminal; only the newest output a
+/// tool keeps is shown.
+fn append_output(content: &mut Vec<ToolContent>, part: &TerminalOutput) {
+    let at = content
+        .iter()
+        .position(|item| matches!(item, ToolContent::Terminal { terminal_id, .. } if *terminal_id == part.terminal_id))
+        .unwrap_or_else(|| {
+            content.push(ToolContent::Terminal {
+                terminal_id: part.terminal_id.clone(),
+                output: String::new(),
+                truncated: false,
+            });
+            content.len() - 1
+        });
+    let ToolContent::Terminal {
+        output, truncated, ..
+    } = &mut content[at]
+    else {
+        unreachable!("terminal item")
+    };
+    output.push_str(&part.text);
+    *truncated |= part.truncated;
+    let limit = artifactize_acp::transport::TOOL_OUTPUT_BYTES;
+    if output.len() > limit {
+        let mut start = output.len() - limit;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        output.drain(..start);
+        *truncated = true;
+    }
 }
 
 pub(super) fn outcome(answer: &Answer) -> Outcome {

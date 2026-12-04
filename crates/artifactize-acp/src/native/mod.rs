@@ -3,6 +3,7 @@
 
 mod claude;
 mod codex;
+mod diff;
 pub(crate) use codex::mode::is_profile as is_codex_profile;
 mod error;
 mod pi;

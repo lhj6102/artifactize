@@ -343,12 +343,7 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
         }
     });
     let WireFrame::Update {
-        event:
-            SessionEvent::ToolCall {
-                output: Some(output),
-                output_truncated,
-                ..
-            },
+        event: SessionEvent::ToolCall { content, .. },
         ..
     } = parse_wire_frame(tool_line.to_string().as_bytes(), &boundary_redactor)
         .unwrap()
@@ -356,7 +351,18 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
     else {
         panic!("expected tool_call update");
     };
-    assert!(output_truncated);
+    let [
+        ToolContent::Content {
+            content:
+                ContentBlock::Text {
+                    text: output,
+                    truncated: true,
+                },
+        },
+    ] = content.as_slice()
+    else {
+        panic!("expected one cut text item, got {content:?}");
+    };
     assert!(output.len() <= TOOL_OUTPUT_BYTES);
     assert!(
         !output.contains("sk-bo"),
@@ -383,16 +389,16 @@ fn location_and_diff_preserve_reversible_path_text() {
     });
     let frame = parse_wire_frame(frame.to_string().as_bytes(), &StreamRedactor::new([]));
     let Some(WireFrame::Update {
-        event:
-            SessionEvent::ToolCall {
-                locations,
-                diff: Some(diff),
-                ..
-            },
+        event: SessionEvent::ToolCall {
+            locations, content, ..
+        },
         ..
     }) = frame.unwrap()
     else {
         panic!("expected tool diff and location");
+    };
+    let [ToolContent::Diff(diff)] = content.as_slice() else {
+        panic!("expected one diff, got {content:?}");
     };
     assert_eq!(locations[0].path.as_os_str(), native.as_os_str());
     assert_eq!(locations[0].line, Some(3));
@@ -426,7 +432,7 @@ fn a_tool_calls_resource_links_reach_the_caller_whole_and_in_order() {
     let Some(WireFrame::Update {
         event:
             SessionEvent::ToolCallUpdate {
-                output: Some(output),
+                content: Some(content),
                 links,
                 ..
             },
@@ -435,7 +441,11 @@ fn a_tool_calls_resource_links_reach_the_caller_whole_and_in_order() {
     else {
         panic!("expected a tool call update");
     };
-    assert_eq!(output, "{\"run\":\"run-a\"}", "links are not text output");
+    assert_eq!(
+        texts(&content),
+        "{\"run\":\"run-a\"}",
+        "links are not text output"
+    );
     assert_eq!(
         links,
         [
@@ -478,4 +488,342 @@ fn native_sign_in_banner_is_not_a_json_rpc_failure() {
         parse_wire_frame(&banner, &StreamRedactor::new([])),
         Ok(Some(WireFrame::SignedOut))
     ));
+}
+
+/// The text items of a tool call's content, joined.
+fn texts(content: &[ToolContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolContent::Content {
+                content: ContentBlock::Text { text, .. },
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tool_update(update: Value) -> String {
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": update}})
+        .to_string()
+}
+
+#[test]
+fn a_tool_calls_content_keeps_every_item_in_order_within_bounds() {
+    let secret = "sk-content-secret-token";
+    let redactor = StreamRedactor::new([secret.to_owned()]);
+    let line = tool_update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit two files",
+        "name": "MultiEdit", "kind": "edit", "status": "in_progress",
+        "rawInput": {"command": format!("apply {secret}"), "unparsed": {"deep": true}},
+        "content": [
+            {"type": "content", "content": {"type": "text", "text": "before"}},
+            {"type": "diff", "path": "a.rs", "oldText": "a", "newText": "b"},
+            {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "aW1n"}},
+            {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": secret}},
+            {"type": "content", "content": {"type": "audio", "mimeType": "audio/wav", "data": "a".repeat(MEDIA_BYTES + 1)}},
+            {"type": "content", "content": {"type": "resource", "resource": {"uri": "file:///notes.md", "mimeType": "text/markdown", "text": format!("notes {secret}")}}},
+            {"type": "content", "content": {"type": "resource_link", "uri": "artifactize:run/run-a", "name": "run-a"}},
+            {"type": "diff", "path": "b.rs", "newText": "new file"},
+            {"type": "terminal", "terminalId": "term-1"},
+            {"type": "unknown", "anything": 1},
+        ],
+    }));
+    let Some(WireFrame::Update {
+        event:
+            SessionEvent::ToolCall {
+                name,
+                input,
+                content,
+                links,
+                ..
+            },
+        ..
+    }) = parse_wire_frame(line.as_bytes(), &redactor).unwrap()
+    else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(
+        name.as_deref(),
+        Some("MultiEdit"),
+        "the agent's own tool name"
+    );
+    let input = input.unwrap();
+    assert!(input.starts_with("apply ") && !input.contains(secret) && !input.contains("deep"));
+    let diff = |path: &str, old_text: Option<&str>, new_text: &str| {
+        ToolContent::Diff(ToolDiff {
+            path: PathBuf::from(path),
+            old_text: old_text.map(str::to_owned),
+            new_text: new_text.into(),
+            truncated: false,
+        })
+    };
+    let content_block = |content| ToolContent::Content { content };
+    assert_eq!(
+        content,
+        [
+            content_block(ContentBlock::Text {
+                text: "before".into(),
+                truncated: false
+            }),
+            diff("a.rs", Some("a"), "b"),
+            content_block(ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some("aW1n".into()),
+                uri: None
+            }),
+            content_block(ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: None,
+                uri: None
+            }),
+            content_block(ContentBlock::Audio {
+                mime_type: "audio/wav".into(),
+                data: None
+            }),
+            content_block(ContentBlock::Resource {
+                uri: "file:///notes.md".into(),
+                mime_type: Some("text/markdown".into()),
+                text: Some("notes [REDACTED]".into()),
+                blob: None,
+                truncated: false,
+            }),
+            content_block(ContentBlock::ResourceLink(ToolLink {
+                uri: "artifactize:run/run-a".into(),
+                label: Some("run-a".into())
+            })),
+            diff("b.rs", None, "new file"),
+            ToolContent::Terminal {
+                terminal_id: "term-1".into()
+            },
+        ],
+        "ACP-TYPED-EDGE: every known item in the agent's order; media too large or naming a secret keeps only its type"
+    );
+    assert_eq!(links.len(), 1, "the links path of #582 still sees the link");
+
+    // Every diff is kept: the update's diff budget is shared, and a diff past it keeps its path.
+    let wide = "x".repeat(DIFF_BYTES);
+    let line = tool_update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "edit",
+        "content": [
+            {"type": "diff", "path": "a.rs", "oldText": wide, "newText": wide},
+            {"type": "diff", "path": "b.rs", "oldText": wide, "newText": wide},
+        ],
+    }));
+    let Some(WireFrame::Update {
+        event:
+            SessionEvent::ToolCallUpdate {
+                content: Some(content),
+                ..
+            },
+        ..
+    }) = parse_wire_frame(line.as_bytes(), &redactor).unwrap()
+    else {
+        panic!("expected a tool call update");
+    };
+    let diffs: Vec<_> = content
+        .iter()
+        .map(|item| match item {
+            ToolContent::Diff(diff) => diff,
+            other => panic!("expected only diffs, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(diffs.len(), 2);
+    assert!(diffs.iter().all(|diff| diff.truncated));
+    assert_eq!(diffs[1].path, PathBuf::from("b.rs"));
+    let kept: usize = diffs
+        .iter()
+        .map(|diff| diff.old_text.as_ref().map_or(0, String::len) + diff.new_text.len())
+        .sum();
+    assert!(
+        kept <= DIFF_BYTES,
+        "ACP-REDACTED: all diffs together stay bounded"
+    );
+}
+
+#[test]
+fn an_empty_content_clears_a_tool_call_and_a_missing_one_leaves_it() {
+    let parse = |update: Value| {
+        let Some(WireFrame::Update {
+            event: SessionEvent::ToolCallUpdate { content, .. },
+            ..
+        }) = parse_wire_frame(tool_update(update).as_bytes(), &StreamRedactor::new([])).unwrap()
+        else {
+            panic!("expected a tool call update");
+        };
+        content
+    };
+    assert_eq!(
+        parse(json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "content": []})),
+        Some(Vec::new()),
+        "an empty content replaces the tool call's content with nothing"
+    );
+    assert_eq!(
+        parse(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"})
+        ),
+        None,
+        "an update without content leaves it"
+    );
+}
+
+#[test]
+fn a_commands_exit_reaches_the_caller() {
+    let exit = |update: Value| {
+        let Some(WireFrame::Update {
+            event: SessionEvent::ToolCallUpdate { exit, .. },
+            ..
+        }) = parse_wire_frame(tool_update(update).as_bytes(), &StreamRedactor::new([])).unwrap()
+        else {
+            panic!("expected a tool call update");
+        };
+        exit
+    };
+    assert_eq!(
+        exit(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed",
+            "_meta": {"terminal_exit": {"terminal_id": "c", "exit_code": 2, "signal": null}}})
+        ),
+        Some(ToolExit {
+            exit_code: Some(2),
+            signal: None
+        })
+    );
+    assert_eq!(
+        exit(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed",
+            "rawOutput": {"exit_code": 0}})
+        ),
+        Some(ToolExit {
+            exit_code: Some(0),
+            signal: None
+        })
+    );
+    assert_eq!(
+        exit(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c",
+            "rawOutput": "plain text", "_meta": {"other": true}})
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_permission_request_names_its_tool_call_and_shows_its_content() {
+    let line = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/request_permission",
+        "params": {"sessionId": "s1", "toolCall": {
+            "toolCallId": "edit-notes", "title": "Edit RELEASE.md", "kind": "edit", "status": "pending",
+            "content": [{"type": "diff", "path": "RELEASE.md", "oldText": "old", "newText": "new"}],
+        }, "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]},
+    });
+    let Some(WireFrame::PermissionRequest(request)) =
+        parse_wire_frame(line.to_string().as_bytes(), &StreamRedactor::new([])).unwrap()
+    else {
+        panic!("expected a permission request");
+    };
+    assert_eq!(request.call_id.as_deref(), Some("edit-notes"));
+    assert_eq!(request.status, Some(ToolStatus::Pending));
+    assert!(matches!(
+        request.content.as_slice(),
+        [ToolContent::Diff(ToolDiff { new_text, .. })] if new_text == "new"
+    ));
+    assert_eq!(
+        request.options.len(),
+        1,
+        "the decision stays the agent's options"
+    );
+}
+
+/// Frames the reader loop sends for `lines`, with `secret` declared.
+async fn read_frames(lines: &[Value], secret: &str) -> Vec<WireFrame> {
+    let stdout: Vec<u8> = lines
+        .iter()
+        .flat_map(|line| format!("{line}\n").into_bytes())
+        .collect();
+    let (tx, mut rx) = mpsc::channel(64);
+    stdout_reader_loop(
+        std::io::Cursor::new(stdout),
+        tx,
+        StreamRedactor::new([secret.to_owned()]),
+        Arc::new(ReaderSignals::default()),
+    )
+    .await;
+    let mut frames = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        frames.push(frame);
+    }
+    frames
+}
+
+#[tokio::test]
+async fn a_running_commands_output_streams_redacted_before_its_calls_next_update() {
+    let secret = "sk-terminal-secret-token";
+    let (left, right) = secret.split_at(10);
+    let notification = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": update}});
+    let chunk = |key: &str, data: &str| {
+        notification(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "cmd",
+            "_meta": {key: {"terminal_id": "cmd", "data": data}}}),
+        )
+    };
+    let frames = read_frames(
+        &[
+            notification(json!({"sessionUpdate": "tool_call", "toolCallId": "cmd", "title": "cargo test",
+                "kind": "execute", "status": "in_progress", "content": [{"type": "terminal", "terminalId": "cmd"}]})),
+            chunk("terminal_output_delta", &format!("compiling {left}")),
+            notification(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "waiting"}})),
+            chunk("terminal_output", &format!("{right} done\n")),
+            notification(json!({"sessionUpdate": "tool_call_update", "toolCallId": "cmd", "status": "completed",
+                "_meta": {"terminal_exit": {"terminal_id": "cmd", "exit_code": 0, "signal": null}}})),
+        ],
+        secret,
+    )
+    .await;
+    let mut output = String::new();
+    let mut order = Vec::new();
+    for frame in frames {
+        let WireFrame::Update { event, .. } = frame else {
+            continue;
+        };
+        assert!(
+            !format!("{event:?}").contains(secret),
+            "ACP-REDACTED: {event:?}"
+        );
+        match event {
+            SessionEvent::ToolCall { .. } => order.push("call"),
+            SessionEvent::TerminalOutput {
+                call_id,
+                terminal_id,
+                text,
+                truncated,
+            } => {
+                assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "cmd"));
+                assert!(!truncated);
+                output.push_str(&text);
+                order.push("output");
+            }
+            SessionEvent::ToolCallUpdate { exit, .. } => {
+                assert_eq!(exit.and_then(|exit| exit.exit_code), Some(0));
+                order.push("end");
+            }
+            SessionEvent::AgentMessageChunk { .. } => order.push("text"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        output.starts_with("compiling ") && output.ends_with(" done\n"),
+        "the output reads as written, its secret replaced: {output:?}"
+    );
+    assert!(
+        !output.contains(secret),
+        "ACP-REDACTED: a secret split across chunks"
+    );
+    assert_eq!(
+        order.last(),
+        Some(&"end"),
+        "ACP-ORDER: the output comes before the update that ends the call: {order:?}"
+    );
+    assert_eq!(order.first(), Some(&"call"));
 }

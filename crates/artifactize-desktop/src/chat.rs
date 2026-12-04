@@ -461,6 +461,86 @@ impl From<client::ToolDiff> for ChatToolDiff {
     }
 }
 
+/// One item of what an agent reported about a tool call, in its order, as the conversation shows
+/// it. An image carries its data only for a raster type the window shows inline.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatToolContent {
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    Image {
+        mime_type: String,
+        data: Option<String>,
+    },
+    Audio {
+        mime_type: String,
+    },
+    Resource {
+        uri: String,
+        mime_type: Option<String>,
+        text: Option<String>,
+        truncated: bool,
+    },
+    Link {
+        uri: String,
+        label: Option<String>,
+    },
+    Diff {
+        diff: ChatToolDiff,
+    },
+    /// A command's output so far; `truncated` when earlier output was left out.
+    Terminal {
+        output: String,
+        truncated: bool,
+    },
+}
+
+/// Images the conversation shows inline; any other type is named, never rendered.
+const INLINE_IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+impl From<client::ToolContent> for ChatToolContent {
+    fn from(item: client::ToolContent) -> Self {
+        match item {
+            client::ToolContent::Content { content } => match content {
+                client::ContentBlock::Text { text, truncated } => Self::Text { text, truncated },
+                client::ContentBlock::Image {
+                    mime_type, data, ..
+                } => Self::Image {
+                    data: data.filter(|_| INLINE_IMAGES.contains(&mime_type.as_str())),
+                    mime_type,
+                },
+                client::ContentBlock::Audio { mime_type, .. } => Self::Audio { mime_type },
+                client::ContentBlock::ResourceLink(link) => Self::Link {
+                    uri: link.uri,
+                    label: link.label,
+                },
+                client::ContentBlock::Resource {
+                    uri,
+                    mime_type,
+                    text,
+                    truncated,
+                    ..
+                } => Self::Resource {
+                    uri,
+                    mime_type,
+                    text,
+                    truncated,
+                },
+            },
+            client::ToolContent::Diff(diff) => Self::Diff { diff: diff.into() },
+            client::ToolContent::Terminal {
+                output, truncated, ..
+            } => Self::Terminal { output, truncated },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatPlanStepStatus {
@@ -590,7 +670,8 @@ pub enum ChatBlock {
         omitted_lines: u32,
         output_truncated: bool,
         locations: Vec<ChatToolLocation>,
-        diff: Option<ChatToolDiff>,
+        /// What the agent reported, in its order (ACP agents).
+        content: Vec<ChatToolContent>,
     },
     Plan {
         steps: Vec<ChatPlanStep>,
@@ -604,6 +685,9 @@ pub enum ChatBlock {
         options: Vec<ChatPermissionOption>,
         status: ChatPermissionStatus,
         selected_option_id: Option<String>,
+        /// The tool call the request is about, and what it shows of it.
+        call_id: Option<String>,
+        content: Vec<ChatToolContent>,
     },
     Notice {
         text: String,
@@ -636,7 +720,7 @@ impl From<client::Block> for ChatBlock {
                 status,
                 summary,
                 locations,
-                diff,
+                content,
             } => {
                 let (output, failed, exit_code, omitted_lines, output_truncated) = result
                     .map(|result| {
@@ -668,7 +752,7 @@ impl From<client::Block> for ChatBlock {
                     omitted_lines,
                     output_truncated,
                     locations: locations.into_iter().map(Into::into).collect(),
-                    diff: diff.map(Into::into),
+                    content: content.into_iter().map(Into::into).collect(),
                 }
             }
             client::Block::Plan { steps } => Self::Plan {
@@ -683,6 +767,8 @@ impl From<client::Block> for ChatBlock {
                 options,
                 status,
                 selected_option_id,
+                call_id,
+                content,
             } => Self::Permission {
                 permission_id,
                 title,
@@ -692,6 +778,8 @@ impl From<client::Block> for ChatBlock {
                 options: options.into_iter().map(Into::into).collect(),
                 status: status.into(),
                 selected_option_id,
+                call_id,
+                content: content.into_iter().map(Into::into).collect(),
             },
             client::Block::Notice { text } => Self::Notice { text },
             client::Block::Task { task } => Self::Notice {
