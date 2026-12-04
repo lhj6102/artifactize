@@ -433,6 +433,14 @@ impl Receipts {
             } else {
                 None
             };
+            session.cached_config_options = match (&current.target, &target) {
+                (Some(ChatTarget::Acp { agent: before, .. }), ChatTarget::Acp { agent, .. })
+                    if before == agent =>
+                {
+                    current.cached_config_options
+                }
+                _ => Vec::new(),
+            };
             session.target = Some(target.clone());
             session.view = current.view;
             session.next_workspace = current.next_workspace;
@@ -472,6 +480,7 @@ impl Receipts {
                 // agent differ from it and neither reuses nor loads it.
                 let running = owner(&transaction, &id)?.is_some();
                 if prev_agent != next_agent {
+                    session.cached_config_options.clear();
                     agent_changed = true;
                     if let Some(binding) = session.acp_binding.as_mut().filter(|_| !running) {
                         binding.generation = binding.generation.saturating_add(1);
@@ -1080,11 +1089,12 @@ impl Receipts {
         self
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let released = transaction.execute(
-                    "DELETE FROM chat_active_turns WHERE session_id=?1 AND json_extract(data,'$.token')=?2",
+                let released: Option<String> = transaction.query_row(
+                    "DELETE FROM chat_active_turns WHERE session_id=?1 AND json_extract(data,'$.token')=?2 RETURNING data",
                     params![id, token],
-                )?;
-                if released != 0 {
+                    |row| row.get(0),
+                ).optional()?;
+                if let Some(active) = &released {
                     cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
                     if let Some(session) = settled {
                         let mut current = saved_chat(&transaction, &id)?;
@@ -1100,12 +1110,18 @@ impl Receipts {
                                 binding.settled_send = binding.settled_send.max(send);
                             }
                             binding.warm_owner = warm_owner;
+                            if matches!(&current.target, Some(ChatTarget::Acp { agent, .. }) if agent == &binding.agent_id)
+                                && current.worktree == binding.worktree
+                            {
+                                let active: Owner = serde_json::from_str(active)?;
+                                current.cached_config_options = active.live_config_options;
+                            }
                         }
                         save(&transaction, &current)?;
                     }
                 }
                 transaction.commit()?;
-                Ok::<_, Error>(released != 0)
+                Ok::<_, Error>(released.is_some())
             })
             .await
     }

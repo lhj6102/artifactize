@@ -1593,7 +1593,10 @@ fn legacy_option(raw: Vec<RawConfigOption>, category: ConfigCategory) -> Option<
 }
 
 /// A private wire client for an isolated catalog invocation, with no conversation surface.
-pub(crate) struct IsolatedConnection(Connection);
+pub(crate) struct IsolatedConnection {
+    connection: Connection,
+    kind: Option<crate::native::Kind>,
+}
 
 impl IsolatedConnection {
     pub(crate) fn new(
@@ -1628,27 +1631,45 @@ impl IsolatedConnection {
                 stdin,
             );
             connection.bridge_task = Some(task);
-            Self(connection)
+            Self {
+                connection,
+                kind: Some(kind),
+            }
         } else {
-            Self(Connection::new(
-                spec,
-                stdout,
-                redactor,
-                Authority::Isolated(authority),
-                stdin,
-            ))
+            Self {
+                connection: Connection::new(
+                    spec,
+                    stdout,
+                    redactor,
+                    Authority::Isolated(authority),
+                    stdin,
+                ),
+                kind: None,
+            }
         }
     }
 
     pub(crate) async fn inspect_models(
         &mut self,
     ) -> Result<(Vec<ListedModel>, Vec<ConfigOption>), Problem> {
-        let cwd = self.0.outbound.cwd().to_owned();
-        self.0.inspect_models(&cwd).await
+        let cwd = self.connection.outbound.cwd().to_owned();
+        let (models, mut options) = self.connection.inspect_models(&cwd).await?;
+        if self.kind == Some(crate::native::Kind::Codex) {
+            // An isolated probe cannot select the actual workspace's initial permission mode.
+            for mode in options
+                .iter_mut()
+                .filter(|option| option.category == ConfigCategory::Mode)
+            {
+                mode.current_value.clear();
+                mode.choices
+                    .retain(|choice| !crate::native::is_codex_profile(&choice.value));
+            }
+        }
+        Ok((models, options))
     }
 
     pub(crate) async fn logout(&mut self) -> Result<(), Problem> {
-        self.0.logout().await
+        self.connection.logout().await
     }
 }
 

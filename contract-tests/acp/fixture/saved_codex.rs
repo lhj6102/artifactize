@@ -2,7 +2,7 @@
 //! The terminal thread is not available from a second standalone app-server or ACP executable.
 
 use std::{
-    io::{self, Write},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
 
@@ -40,8 +40,10 @@ fn respond(
     terminal: &Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = &terminal["cwd"];
-    let thread = &terminal["id"];
-    observe("codex-shared-connect", json!(thread))?;
+    let saved = &terminal["id"];
+    let mut thread = saved.clone();
+    let mut reopened = false;
+    observe("codex-shared-connect", saved.clone())?;
     while let Ok(message) = socket.read() {
         let Message::Text(text) = message else {
             continue;
@@ -67,13 +69,29 @@ fn respond(
                 }
             }
             "thread/read" | "thread/resume" => {
-                if &params["threadId"] != thread {
+                if method == "thread/read" && params["threadId"] == "another-saved-thread" {
+                    thread = params["threadId"].clone();
+                }
+                if params["threadId"] != thread {
                     return Err("Codex did not attach to the terminal's existing thread".into());
                 }
                 if method == "thread/resume" {
+                    reopened = true;
                     observe("codex-attach", params["threadId"].clone())?;
+                    observe("codex-resume-settings", params.clone())?;
+                } else if thread == *saved || thread == "another-saved-thread" {
+                    reopened = true;
                 }
-                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":"idle"}}, "model":"fixture-codex"})
+                let profile = if thread == "another-saved-thread" {
+                    "restricted"
+                } else if reopened {
+                    "terminal-project"
+                } else {
+                    ":workspace"
+                };
+                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":"idle"}}, "model":"fixture-codex",
+                    "activePermissionProfile":{"id":profile},
+                    "approvalPolicy":"never", "approvalsReviewer":"auto_review"})
             }
             "thread/items/list" => {
                 observe("codex-history", params["threadId"].clone())?;
@@ -82,12 +100,44 @@ fn respond(
                     {"item":{"type":"userMessage", "content":[{"type":"text", "text":terminal["question"]}]}},
                 ]})
             }
+            "permissionProfile/list" => {
+                observe("codex-profile-list", params.clone())?;
+                if params["cursor"] == "page-two" {
+                    json!({"data":[{"id":"terminal-project", "allowed":true}]})
+                } else {
+                    json!({"data":[
+                        {"id":":workspace", "allowed":true},
+                        {"id":"restricted", "allowed":false},
+                        {"id":"fresh-project", "allowed":true, "description":"Fresh permissions"},
+                    ], "nextCursor":"page-two"})
+                }
+            }
+            "config/read" => {
+                observe("codex-config-read", params.clone())?;
+                let config = if reopened {
+                    json!({"approval_policy":"untrusted", "approvals_reviewer":"guardian_subagent"})
+                } else {
+                    json!({"approval_policy":null, "approvals_reviewer":null})
+                };
+                json!({"config":config})
+            }
+            "thread/start" => {
+                thread = json!("new-thread");
+                observe("codex-start-settings", params.clone())?;
+                json!({"thread":{"id":thread, "cwd":cwd}, "model":"fixture-codex",
+                    "activePermissionProfile":{"id":params["permissions"].as_str().unwrap_or(":workspace")}})
+            }
+            "thread/settings/update" => {
+                observe("codex-resume-preset", params.clone())?;
+                json!({})
+            }
             "model/list" => json!({"data":[]}),
             "turn/start" => {
-                if &params["threadId"] != thread {
+                if params["threadId"] != thread {
                     return Err("turn/start must continue the terminal's existing thread".into());
                 }
                 observe("codex-turn", params["threadId"].clone())?;
+                observe("codex-turn-settings", params.clone())?;
                 socket.send(Message::Text(
                     json!({"id":request["id"], "result":{"turn":{"id":"live"}}})
                         .to_string()
@@ -112,6 +162,39 @@ fn respond(
                 .to_string()
                 .into(),
         ))?;
+    }
+    Ok(())
+}
+
+// The isolated catalog probe gets a different configuration from the workspace app server.
+pub(super) fn probe() -> Result<(), Box<dyn std::error::Error>> {
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line?)?;
+        let result = match request["method"].as_str() {
+            Some("initialize") => json!({"userAgent":"codex_fixture/0.169.0"}),
+            Some("initialized") => continue,
+            Some("permissionProfile/list") => json!({"data":[{"id":"probe-only", "allowed":true}]}),
+            Some("config/read") => {
+                json!({"config":{"default_permissions":"probe-only", "approval_policy":{"granular":{
+                "sandbox_approval":true, "rules":false, "skill_approval":true,
+                "request_permissions":true, "mcp_elicitations":false,
+            }}, "approvals_reviewer":"auto_review"}})
+            }
+            Some("thread/start") => {
+                observe("codex-probe-start", request["params"].clone())?;
+                json!({"thread":{"id":"probe"}, "model":"fixture-codex",
+                    "activePermissionProfile":{"id":request["params"]["permissions"]}})
+            }
+            Some("model/list") => json!({"data":[{
+                "id":"fixture-codex", "model":"fixture-codex", "displayName":"Fixture Codex",
+                "description":"Fixture model", "defaultReasoningEffort":"medium",
+                "supportedReasoningEfforts":[{"reasoningEffort":"medium", "description":"Medium"}],
+            }]}),
+            other => return Err(format!("unexpected isolated Codex request {other:?}").into()),
+        };
+        writeln!(output, "{}", json!({"id":request["id"], "result":result}))?;
+        output.flush()?;
     }
     Ok(())
 }

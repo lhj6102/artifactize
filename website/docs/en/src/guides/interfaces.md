@@ -29,6 +29,17 @@ A Chat session works in its branch's worktree. If you check out a different bran
 4. Switch the session to **Graph** to see its branch's Current: the worktree's current declarations and what would happen on the next verify, much like `artifactize status`. It starts unchecked: select an Artifact to check its scope, or click **Check all** for the whole worktree (**Cancel check** stops it). **Refresh** rereads the declarations without checking, and Current is where you [read definitions](#read-definitions-in-current). The composer floats over the graph, so you can write to the agent while you look at it.
 5. With the MCP plugin connected, ask the agent to verify its work. Keep the returned Run ID and check the Run in **Verify**. Give pending sign-offs to a person in **Review**.
 
+### Codex permission modes {#codex-permission-modes}
+
+Choose a mode under Codex in the selector below the message box. The choice applies to later turns.
+
+- **Read-only** asks before editing files or accessing the network.
+- **Workspace access** can edit workspace files, but asks before writing outside the workspace or accessing the network.
+- **Auto review** has the same sandbox as **Workspace access**, but Codex reviews approval requests automatically and asks you only about actions it flags as potentially unsafe.
+- **Full access** has unrestricted file and network access and does not ask for approval.
+
+[Codex permission profiles](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md) that Codex allows in the workspace appear by name once the session opens. By default, the session starts in Codex’s active custom profile if that profile is offered, or in **Auto review** otherwise. Workspace Trust is still required in every mode.
+
 ### Read definitions in Current {#read-definitions-in-current}
 
 Current draws the project as its [`.artf` code](../reference/declarations.md) declares it, laid out automatically. It reads the code and never changes it: change Artifacts, parts and inputs by editing the files, in Chat or anywhere else, and **Refresh** to see the result.

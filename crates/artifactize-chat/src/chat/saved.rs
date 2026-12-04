@@ -258,6 +258,7 @@ impl Chat {
             running: false,
             waiting_permission: false,
             live_config_options: Vec::new(),
+            cached_config_options: replay.opened.config_options,
             legacy_migration_notice: false,
             previous_engine: None,
             unavailable: None,

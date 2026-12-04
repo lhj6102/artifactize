@@ -1,5 +1,5 @@
 //! Codex app-server to ACP v1. Adapted from agentclientprotocol/codex-acp at
-//! 212120f40829444eab7fd4f0141345c4ae7f583a (Apache-2.0; Copyright 2025 JetBrains s.r.o.).
+//! dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56 (Apache-2.0; Copyright 2025 JetBrains s.r.o.).
 //! Artifactize owns process admission and the workspace, not this protocol translation.
 
 use std::{
@@ -24,6 +24,7 @@ use crate::wire::{
 
 mod approval;
 mod events;
+pub(super) mod mode;
 mod rpc;
 mod session;
 

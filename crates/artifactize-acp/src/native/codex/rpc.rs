@@ -38,6 +38,25 @@ pub(super) enum Error {
     },
 }
 
+impl Error {
+    pub(super) fn unsupported(&self) -> bool {
+        match self {
+            Self::Remote { code: -32601, .. } => true,
+            // Codex versions that deserialize requests as a tagged enum report an
+            // unknown method as an invalid request rather than method not found.
+            Self::Remote {
+                method,
+                message,
+                code: -32600,
+            } => message
+                .strip_prefix("Invalid request: unknown variant `")
+                .and_then(|message| message.split_once('`'))
+                .is_some_and(|(unknown, _)| unknown == *method),
+            _ => false,
+        }
+    }
+}
+
 impl From<Error> for String {
     fn from(error: Error) -> Self {
         error.to_string()
