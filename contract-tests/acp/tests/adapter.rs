@@ -574,9 +574,14 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             .next_prompt_frame(prompt, &sid)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, Problem::Failed(_)),
-            "ACP-TYPED-EDGE: RPC error"
+        let Problem::Rpc(rpc) = &error else {
+            panic!("ACP-TYPED-EDGE: expected a typed RPC error, got {error:?}");
+        };
+        assert_eq!(rpc.code, -32001, "ACP-TYPED-EDGE: preserve the wire code");
+        assert_eq!(
+            rpc.data.additional_details.as_deref(),
+            Some("Agent diagnostic: [REDACTED]"),
+            "ACP-REDACTED: expose recognized data only after scrubbing credentials"
         );
         for (format, rendered) in [
             ("Display", error.to_string()),

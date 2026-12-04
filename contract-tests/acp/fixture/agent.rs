@@ -205,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{
                             "code": -32001, "message": format!("fixture RPC error: {secret} {}", "x".repeat(count)),
-                            "data": {"opaque-rpc-data": {"nested": secret}},
+                            "data": {"additionalDetails": format!("Agent diagnostic: {secret}"), "opaque-rpc-data": {"nested": secret}},
                         }})
                     );
                     std::io::stdout().flush()?;
