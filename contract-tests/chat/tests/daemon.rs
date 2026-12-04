@@ -2381,7 +2381,7 @@ async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn
 async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients() {
     use artifactize_chat_client::{AgentId, Client, QuestionAnswer, QuestionStatus, Target};
 
-    let fixture = Fixture::start_prepared(
+    let mut fixture = Fixture::start_prepared(
         tempfile::tempdir().unwrap(),
         "agent-questions",
         |command, root, _| {
@@ -2532,4 +2532,38 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             "CD-QUESTION-ONCE: late responses cannot reach the next turn"
         );
     }
+
+    fixture
+        .post(&session.id, "Ask before the daemon exits")
+        .await;
+    let opened = observed(&mut stream, |event| {
+        matches!(
+            changed_block(event),
+            Some(Block::Question {
+                status: QuestionStatus::Pending,
+                ..
+            })
+        )
+    })
+    .await;
+    let Some(Block::Question { question_id, .. }) = changed_block(&opened) else {
+        unreachable!()
+    };
+    fixture.restart().await;
+    let saved = fixture.settled(&session.id, 4).await;
+    assert_eq!(saved.turns[3].state, TurnState::Interrupted);
+    assert!(saved.turns[3].blocks.iter().any(|block| matches!(block,
+        Block::Question { question_id: id, status: QuestionStatus::Cancelled, .. } if id == question_id)),
+        "CD-QUESTION-ONCE: a question does not remain answerable across a daemon restart");
+    assert!(matches!(
+        other_client
+            .call(Request::AnswerQuestion {
+                id: session.id,
+                request: question_id.clone(),
+                answers: None,
+            })
+            .await
+            .unwrap(),
+        Reply::Flag(false)
+    ));
 }

@@ -1891,15 +1891,17 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         "Bundled Claude answer",
         "ACP-BUILT-IN-CHAT: the native CLI's stream-json answer reaches Chat as ACP"
     );
-    for (message, answer) in [
+    for (message, answer, stop) in [
         (
             "Ask about checkout",
             Some(vec![artifactize_acp::transport::QuestionAnswer {
                 choices: vec![0],
                 text: String::new(),
             }]),
+            false,
         ),
-        ("Ask about checkout then cancel", None),
+        ("Ask about checkout then cancel", None, false),
+        ("Ask about checkout then stop", None, true),
     ] {
         let turn = connection.start_prompt(&session_id, message).await.unwrap();
         let question = connection
@@ -1912,6 +1914,20 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
             );
         };
         assert_eq!(question.fields[0].question, "Which checkout?");
+        if stop {
+            connection.send_cancel(&session_id).await;
+            assert!(
+                matches!(
+                    connection
+                        .next_prompt_frame(turn, &session_id)
+                        .await
+                        .unwrap(),
+                    PromptFrame::Finished(StopReason::Cancelled)
+                ),
+                "ACP-AGENT-QUESTIONS: Stop dismisses the question and stops the native turn"
+            );
+            continue;
+        }
         connection
             .send_question_response(question.id, answer.as_deref())
             .await

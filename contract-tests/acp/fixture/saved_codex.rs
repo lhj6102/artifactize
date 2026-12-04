@@ -146,7 +146,10 @@ fn respond(
                         .into(),
                 ))?;
                 let label = params["input"][0]["text"].as_str().unwrap_or_default();
-                if matches!(label, "read-only" | "workspace-write" | "agent") {
+                if matches!(
+                    label,
+                    "read-only" | "workspace-write" | "agent" | "agent-full-access"
+                ) {
                     let approval = json!({"id":"chat-mcp", "method":"mcpServer/elicitation/request", "params":{
                         "threadId":thread, "turnId":"live", "serverName":"chat_fixture",
                         "mode":"form", "message":"Use the workspace MCP tool?",
@@ -173,6 +176,30 @@ fn respond(
                     if reply != json!({"answers":{"choice":{"answers":["This checkout"]}}}) {
                         return Err(format!("wrong Codex question response: {reply}").into());
                     }
+                    socket.send(Message::Text(json!({"id":"withdrawn-input", "method":"item/tool/requestUserInput", "params":{
+                        "threadId":thread, "turnId":"live", "itemId":"second-question", "questions":[{
+                            "id":"second", "header":"Scope", "question":"Should I reuse the previous scope?", "options":null
+                        }]
+                    }}).to_string().into()))?;
+                    // Withdraw only after the public client has seen the second question.
+                    let ready = home.join("question-shown");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !ready.is_file() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(
+                                "the contract client did not acknowledge the second question"
+                                    .into(),
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    socket.send(Message::Text(
+                        json!({"method":"serverRequest/resolved", "params":{
+                            "threadId":thread, "requestId":"withdrawn-input"
+                        }})
+                        .to_string()
+                        .into(),
+                    ))?;
                 }
                 socket.send(Message::Text(json!({"method":"item/agentMessage/delta", "params":{
                     "threadId":thread, "turnId":"live", "itemId":"continued", "delta":terminal["continuation"],

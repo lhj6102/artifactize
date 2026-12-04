@@ -385,6 +385,9 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     if input["message"]["content"]
                         .to_string()
                         .contains("then cancel")
+                        || input["message"]["content"]
+                            .to_string()
+                            .contains("then stop")
                     {
                         assert_eq!(response["behavior"], "deny");
                     } else {
