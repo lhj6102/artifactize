@@ -2459,7 +2459,6 @@ struct RawUpdateNotification {
 #[derive(Deserialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum RawUpdate {
-    ArtifactizeReplayTruncated,
     UserMessageChunk {
         content: RawContentBlock,
     },
@@ -2800,9 +2799,6 @@ fn safe_label(redactor: &StreamRedactor, text: &str) -> String {
 
 fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<SessionEvent> {
     match raw {
-        RawUpdate::ArtifactizeReplayTruncated => Some(SessionEvent::Notice {
-            text: "Only a bounded portion of the agent’s saved history could be shown.".into(),
-        }),
         RawUpdate::UserMessageChunk {
             content: RawContentBlock::Text { text },
         } => Some(SessionEvent::UserMessageChunk { text }),

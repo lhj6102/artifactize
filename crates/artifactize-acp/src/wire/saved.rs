@@ -154,8 +154,17 @@ impl Connection {
         {
             return Ok(());
         }
-        self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE)
-            .await?;
+        tokio::time::timeout(
+            PROMPT_CANCEL_GRACE,
+            self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE),
+        )
+        .await
+        .map_err(|_| {
+            Problem::Failed(format!(
+                "{} timed out closing the ACP session.",
+                self.agent_name
+            ))
+        })??;
         Ok(())
     }
 

@@ -9,6 +9,10 @@ use serde_json::Value;
 
 use crate::wire::{LINE_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES};
 
+/// An unusually dense transcript can hit the ancestry index limit before its byte limit.
+/// Allow many structural records per visible event without building an unbounded index.
+const SNAPSHOT_RECORDS: usize = 16 * TURN_DISPLAY_EVENTS;
+
 #[derive(Default)]
 pub(super) struct Replay {
     pub(super) events: Vec<Value>,
@@ -17,7 +21,7 @@ pub(super) struct Replay {
 }
 
 impl Replay {
-    /// Add a group atomically and leave space for the rest of the protocol frame.
+    /// Keep all updates from one item together when applying the display budget.
     pub(super) fn push(&mut self, events: Vec<Value>) -> bool {
         let bytes = events
             .iter()
@@ -68,11 +72,19 @@ impl Snapshot {
             .iter()
             .rposition(|&b| b == b'\n')
             .map_or(first, |i| i + 1);
+        let last = last.max(first);
+        let records = bytes[first..last]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(SNAPSHOT_RECORDS);
+        let first = records.map_or(first, |(index, _)| first + index + 1);
         Ok(Self {
             bytes,
             start: first,
-            end: last.max(first),
-            truncated: start != 0 || limit != last || limit as u64 != end - offset,
+            end: last,
+            truncated: first != 0 || limit != last || limit as u64 != end - offset,
         })
     }
 
