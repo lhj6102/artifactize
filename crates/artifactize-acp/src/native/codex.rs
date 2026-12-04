@@ -196,7 +196,7 @@ struct Active<'a> {
     events: Events,
     seen: HashSet<Id>,
     permissions: Vec<Pending<'a>>,
-    error: Option<String>,
+    error: Option<events::TurnError>,
 }
 
 impl<'a> Active<'a> {
@@ -217,8 +217,13 @@ async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let beginning = begin(rpc, params, turn).await?;
     let mut active = Active::default();
     let result = drive(rpc, thread, turn, beginning, &mut active).await;
-    if result.is_err() && !turn.is_cancelled() {
-        for update in active.events.open_tools("failed") {
+    if result.is_err() {
+        let status = if turn.is_cancelled() {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        for update in active.events.open_tools(status) {
             turn.update(update)?;
         }
     }
@@ -327,16 +332,13 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Frame::Event(method, params) if method == "error" => {
                 let error: TurnErrorNotice = rpc::payload(params)?;
                 if error.thread_id == thread && error.turn_id == id && !error.will_retry {
-                    active.error = Some(error.error.message);
+                    active.error = Some(error.error);
                 }
             }
-            Frame::Event(method, params) if !turn.is_cancelled() => {
+            Frame::Event(method, params) => {
                 if let Some(update) = active.events.notification(&method, params, thread, &id)? {
                     turn.update(update)?;
                 }
-            }
-            Frame::Reply(reply, result) if Some(reply) == interrupted => {
-                let _: Value = rpc::decode("turn/interrupt", result)?;
             }
             _ => {}
         }
@@ -354,24 +356,21 @@ struct TurnErrorNotice {
 
 fn finish(active: &mut Active<'_>, native: NativeTurn, turn: &Turn) -> Result<&'static str> {
     active.permissions.clear();
-    if turn.is_cancelled() {
-        return Ok("cancelled");
-    }
     for item in &native.items {
         if let Some(update) = active.events.completed(item) {
             turn.update(update)?;
         }
     }
     let (status, result) = match native.status {
+        _ if turn.is_cancelled() => ("cancelled", Ok("cancelled")),
         TurnStatus::Completed => ("failed", Ok("end_turn")),
         TurnStatus::Interrupted => ("cancelled", Ok("cancelled")),
         TurnStatus::Failed => (
             "failed",
-            Err(native
-                .error
-                .map(|error| error.message)
-                .or_else(|| active.error.take())
-                .unwrap_or_else(|| "Codex reported a failed turn.".into())),
+            Err(native.error.or_else(|| active.error.take()).map_or_else(
+                || "Codex reported a failed turn.".into(),
+                crate::native::Error::from,
+            )),
         ),
         TurnStatus::InProgress => (
             "failed",

@@ -318,6 +318,21 @@ fn agent() -> Result<()> {
                     )?;
                     continue;
                 }
+                if prompt.ends_with("tool-only fixture") {
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"inspect","title":"Inspect workspace","kind":"read","status":"completed"}}}),
+                    )?;
+                    answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                    continue;
+                }
+                if let Some(reason) = ["refusal", "max_tokens", "max_turn_requests"]
+                    .into_iter()
+                    .find(|reason| prompt.ends_with(&format!("{reason} fixture")))
+                {
+                    answer(&mut output, &request, json!({"stopReason":reason}))?;
+                    continue;
+                }
                 chunk(&mut output, "begin. ")?;
                 if advertises_modes {
                     chunk(&mut output, &format!("Active mode: {mode}"))?;
@@ -361,6 +376,39 @@ fn agent() -> Result<()> {
                             remaining -= 1;
                             if remaining == 0 {
                                 if cancelled {
+                                    if requests.len() == 2 {
+                                        while let Some(frame) = receive_peer(
+                                            &mut input,
+                                            &mut observations,
+                                            "acp",
+                                            Some(AGENT_SECRET),
+                                        )? {
+                                            if frame["method"] == "session/cancel" {
+                                                break;
+                                            }
+                                        }
+                                        chunk(&mut output, "Final text from the agent. ")?;
+                                        send(
+                                            &mut output,
+                                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"final","title":"Final tool update","kind":"read","status":"completed"}}}),
+                                        )?;
+                                        send(
+                                            &mut output,
+                                            json!({"jsonrpc":"2.0","id":"late-consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"late","title":"Late permission","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                                        )?;
+                                        // The late request must be answered without creating a user-facing card.
+                                        while let Some(frame) = receive_peer(
+                                            &mut input,
+                                            &mut observations,
+                                            "acp",
+                                            Some(AGENT_SECRET),
+                                        )? {
+                                            if frame["id"] == "late-consent" {
+                                                permission_reply(&frame, &mut observations)?;
+                                                break;
+                                            }
+                                        }
+                                    }
                                     answer(
                                         &mut output,
                                         &request,
@@ -532,8 +580,10 @@ fn receive_peer(
 }
 
 fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Result<bool> {
-    if !matches!(response["id"].as_str(), Some("consent" | "other-consent"))
-        || response.get("method").is_some()
+    if !matches!(
+        response["id"].as_str(),
+        Some("consent" | "other-consent" | "late-consent")
+    ) || response.get("method").is_some()
     {
         return Ok(false);
     }

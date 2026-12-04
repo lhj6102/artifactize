@@ -352,6 +352,36 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let input: Value = serde_json::from_str(&line?)?;
         match input["type"].as_str() {
             Some("control_request") => {
+                if input["request"]["subtype"] == "interrupt" {
+                    println!(
+                        "{}",
+                        json!({"type":"system", "subtype":"local_command_output", "content":"Final Claude update during Stop"})
+                    );
+                    println!(
+                        "{}",
+                        json!({"type":"result", "subtype":"success", "terminal_reason":"aborted_tools"})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                if input["request"]["subtype"] == "initialize"
+                    && std::env::var_os("OBSERVATIONS").is_some_and(|path| {
+                        PathBuf::from(path)
+                            .with_file_name("claude-startup-error")
+                            .exists()
+                    })
+                {
+                    if std::env::var("CLAUDE_CODE_STARTUP_FAILURE_RESULTS").as_deref() != Ok("1") {
+                        return Err("structured startup results weren't requested".into());
+                    }
+                    println!(
+                        "{}",
+                        json!({"type":"result", "subtype":"error_during_execution", "is_error":true,
+                        "startup_failure_reason":"cwd_unavailable", "errors":["Working directory is unavailable to Claude Code."]})
+                    );
+                    std::io::stdout().flush()?;
+                    return Ok(());
+                }
                 println!(
                     "{}",
                     json!({"type":"control_response", "response":{
@@ -364,13 +394,58 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("user") => {
                 observe("claude-prompt", input["message"]["content"].clone())?;
-                for event in [
-                    json!({"type":"stream_event", "session_id":id, "event": {
-                        "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Bundled Claude answer"}
-                    }}),
-                    json!({"type":"result", "subtype":"success", "session_id":id, "result":"Bundled Claude answer", "is_error":false}),
-                ] {
-                    println!("{event}");
+                let text = input["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                let result = |text: &str| json!({"type":"result", "subtype":"success", "session_id":id, "result":text, "is_error":false});
+                match text {
+                    "result-only fixture" => println!("{}", result("Reply present only in result")),
+                    "/local-fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"system", "subtype":"local_command_output", "content":"Output from local command"})
+                        );
+                        println!("{}", result("Output from local command"));
+                    }
+                    "stop-drain fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"system", "subtype":"local_command_output", "content":"Claude is ready to stop"})
+                        );
+                    }
+                    "auth-failed fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"assistant", "error":"authentication_failed", "message":{"content":[]}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"result", "subtype":"error_during_execution", "is_error":true, "errors":["Claude CLI credentials expired."]})
+                        );
+                    }
+                    "rate-limited fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"rate_limit_event", "rate_limit_info":{"status":"rejected", "resetsAt":1_900_000_000, "rateLimitType":"five_hour"}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"assistant", "error":"rate_limit", "message":{"content":[]}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"result", "subtype":"error_during_execution", "is_error":true})
+                        );
+                    }
+                    _ => {
+                        println!(
+                            "{}",
+                            json!({"type":"stream_event", "session_id":id, "event": {
+                                "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Bundled Claude answer"}
+                            }})
+                        );
+                        println!("{}", result("Bundled Claude answer"));
+                    }
                 }
             }
             _ => return Err("unexpected Claude wire input".into()),

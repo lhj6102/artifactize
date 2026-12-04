@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -96,25 +96,34 @@ if (args === "--version") {
     else if (method === "session/set_config_option" && params.sessionId === sessionId && params.configId === "model" && typeof params.value === "string" && AGY_MODELS.some(({ value }) => value === params.value)) {
       model = params.value;
       result = { configOptions: config(model) };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_PERMISSION_PROMPT)) {
-      // Ask before editing, then answer with what the client chose.
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
+      && (said(params.prompt, AGY_PERMISSION_PROMPT) || said(params.prompt, AGY_STOP_PROMPT))) {
+      const stopping = said(params.prompt, AGY_STOP_PROMPT);
       const ask = 9001;
       console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
         sessionId,
-        toolCall: { toolCallId: "edit-notes", title: AGY_PERMISSION_TITLE, kind: "edit", status: "pending" },
+        toolCall: { toolCallId: "edit-notes", title: stopping ? AGY_STOP_TOOL : AGY_PERMISSION_TITLE, kind: "edit", status: "pending" },
         options: AGY_PERMISSION_OPTIONS,
       } }));
       let chosen: string | undefined;
-      while (chosen === undefined) {
+      let cancelSeen = false;
+      while (chosen === undefined || (stopping && !cancelSeen)) {
         const reply = await input.next();
         if (reply.done) throw new Error("the client closed the session before answering the permission request");
-        const message = JSON.parse(reply.value) as { id?: number; result?: { outcome?: { outcome?: string; optionId?: string } } };
+        const message = JSON.parse(reply.value) as { id?: number; method?: string; result?: { outcome?: { outcome?: string; optionId?: string } } };
+        if (message.method === "session/cancel") cancelSeen = true;
         if (message.id !== ask) continue;
         const outcome = message.result?.outcome;
         chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
       }
-      chunk(agyChose(chosen));
-      result = { stopReason: "end_turn" };
+      if (stopping) {
+        if (chosen !== "cancelled") throw new Error(`Stop must cancel the permission, got ${chosen}`);
+        chunk(AGY_STOP_FINAL);
+        result = { stopReason: "cancelled" };
+      } else {
+        chunk(agyChose(chosen));
+        result = { stopReason: "end_turn" };
+      }
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_VERIFY_PROMPT)) {
       // The CLI's own server answers, so the call never passes Chat's: the reference is what
       // the tool returned.

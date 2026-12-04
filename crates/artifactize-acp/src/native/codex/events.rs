@@ -41,8 +41,24 @@ pub(super) struct NativeTurn {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct TurnError {
     pub message: String,
+    pub codex_error_info: Option<crate::wire::CodexErrorInfo>,
+    pub additional_details: Option<String>,
+}
+
+impl From<TurnError> for crate::native::Error {
+    fn from(error: TurnError) -> Self {
+        Self::agent(
+            error.message,
+            crate::wire::ErrorData {
+                codex_error_info: error.codex_error_info,
+                additional_details: error.additional_details,
+                ..Default::default()
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]

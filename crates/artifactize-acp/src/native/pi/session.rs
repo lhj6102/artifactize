@@ -70,7 +70,10 @@ impl Settings {
             .filter(|model| !model.provider.is_empty() && !model.id.is_empty())
             .collect();
         if models.is_empty() {
-            return Err("Pi authentication required: no models are available. Sign in with /login in Pi or configure a model in Pi, then try again.".into());
+            return Err(crate::native::Error::known(
+                "Pi authentication required: no models are available. Sign in with /login in Pi or configure a model in Pi, then try again.",
+                "auth_required",
+            ));
         }
         let model = state
             .model

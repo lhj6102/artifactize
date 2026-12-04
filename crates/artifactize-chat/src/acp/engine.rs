@@ -467,7 +467,7 @@ async fn execute_on_child(
             () = cancel.cancelled() => {
                 return Err((Failure::cancelled(), false));
             }
-            res = child.connection.initialize() => res.map_err(|p| (Failure::from(p), true))?,
+            res = child.connection.initialize() => res.map_err(acp_failure)?,
         };
         init.capabilities
     } else {
@@ -499,15 +499,15 @@ async fn execute_on_child(
                 used_load = true;
                 session
             }
-            Err(
-                problem @ (Problem::SignedOut { .. }
-                | Problem::Quota { .. }
-                | Problem::RateLimit { .. }),
-            ) => {
-                return Err((Failure::from(problem), true));
-            }
             Err(problem) => {
-                load_fallback_reason = Some(redactor.redact_all(&Failure::from(problem).message));
+                let error = acp_failure(problem);
+                if matches!(
+                    error.0.code,
+                    Code::Authentication | Code::Quota | Code::RateLimit
+                ) {
+                    return Err(error);
+                }
+                load_fallback_reason = Some(redactor.redact_all(&error.0.message));
                 // Fall back to `session/new` + Handoff cleanly on the same child and surface the reset explicitly.
                 let sys = capabilities
                     .system_prompt_append
@@ -518,7 +518,7 @@ async fn execute_on_child(
                         return Err((Failure::cancelled(), false));
                     }
                     res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
-                        res.map_err(|p| (Failure::from(p), true))?
+                        res.map_err(acp_failure)?
                     }
                 }
             }
@@ -533,7 +533,7 @@ async fn execute_on_child(
                 return Err((Failure::cancelled(), false));
             }
             res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
-                res.map_err(|p| (Failure::from(p), true))?
+                res.map_err(acp_failure)?
             }
         }
     };
@@ -749,6 +749,7 @@ async fn execute_on_child(
         CheckReceipts,
     }
 
+    let mut stderr_classify = true;
     let loop_result: Result<StopReason, Failure> = loop {
         // Pause TURN_TIMEOUT while any PENDING permission row is open.
         if pending_perms.is_empty() {
@@ -869,14 +870,15 @@ async fn execute_on_child(
                 }
             }
             Ok(Continue(PromptFrame::Finished(reason))) => break Ok(reason),
-            Err(problem) => break Err(Failure::from(problem)),
+            Err(problem) => {
+                let (failure, unclassified) = acp_failure(problem);
+                stderr_classify = unclassified;
+                break Err(failure);
+            }
         }
     };
 
     child.connection.clear_active_prompt();
-
-    // Flush trailing redactor windows and record final assistant prose in `Kind::Message`.
-    state.flush_all(&mut text_redactor, &mut thought_redactor, recorder);
 
     // Cancel any leftover pending permissions before draining or stopping: their rows first,
     // so no responder can select one the agent is then told was cancelled. Any leftover open
@@ -922,17 +924,26 @@ async fn execute_on_child(
         }
     }
 
+    if matches!(&loop_result, Err(failure) if failure.code == Code::Cancelled) {
+        child.connection.send_cancel(&opened.session_id).await;
+        child
+            .connection
+            .drain_after_cancel(prompt_req_id, &opened.session_id, |event| {
+                state.apply_event(
+                    event,
+                    &redactor,
+                    &mut text_redactor,
+                    &mut thought_redactor,
+                    recorder,
+                );
+            })
+            .await;
+    }
+    // Keep streaming redaction and prose assembly active until the last update, even on Stop.
+    state.flush_all(&mut text_redactor, &mut thought_redactor, recorder);
+
     match loop_result {
         Ok(StopReason::EndTurn) => {
-            if state.answer.is_empty() {
-                return Err((
-                    Failure::new(
-                        Code::ProviderError,
-                        format!("{} ended without a Chat answer.", input.launch.name()),
-                    ),
-                    true,
-                ));
-            }
             // Redacted whole: a secret split across text on either side of a tool call joins
             // again here.
             let answer = redactor.redact_all(&state.answer);
@@ -949,39 +960,44 @@ async fn execute_on_child(
         }
         Ok(StopReason::Cancelled) => Err((Failure::cancelled(), false)),
         Ok(StopReason::Refusal) => Err((
-            Failure::from(Problem::Quota {
-                agent: input.launch.name().to_owned(),
-            }),
+            Failure::new(
+                Code::Refusal,
+                format!("{} refused the request.", input.launch.name()),
+            ),
             false,
         )),
-        Ok(StopReason::MaxTokens | StopReason::MaxTurnRequests) => Err((
+        Ok(StopReason::MaxTokens) => Err((
             Failure::new(
-                Code::BudgetExceeded,
-                format!(
-                    "{} ended the turn at its output or request limit.",
-                    input.launch.name()
-                ),
+                Code::MaxTokens,
+                format!("{} reached its output token limit.", input.launch.name()),
+            ),
+            false,
+        )),
+        Ok(StopReason::MaxTurnRequests) => Err((
+            Failure::new(
+                Code::MaxTurnRequests,
+                format!("{} reached its turn request limit.", input.launch.name()),
             ),
             false,
         )),
         Ok(StopReason::Other) => Err((
             Failure::new(
                 Code::ProviderError,
-                format!("{} ended without a Chat answer.", input.launch.name()),
+                format!(
+                    "{} reported an unrecognized turn ending.",
+                    input.launch.name()
+                ),
             ),
             true,
         )),
-        Err(failure) => {
-            if failure.code == Code::Cancelled {
-                child.connection.send_cancel(&opened.session_id).await;
-                let _ = child
-                    .connection
-                    .drain_after_cancel(prompt_req_id, &opened.session_id)
-                    .await;
-            }
-            Err((failure, true))
-        }
+        Err(failure) => Err((failure, stderr_classify)),
     }
+}
+
+/// Stderr may explain a process or transport error, but cannot replace a reported RPC cause.
+fn acp_failure(problem: Problem) -> (Failure, bool) {
+    let unclassified = !matches!(problem, Problem::Rpc(_));
+    (problem.into(), unclassified)
 }
 
 struct PendingPermissionSlot {

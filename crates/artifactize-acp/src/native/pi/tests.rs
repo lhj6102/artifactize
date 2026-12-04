@@ -236,5 +236,8 @@ fn prompt_waits_for_settled_and_cancel_waits_for_native_abort() {
     });
     assert!(exchange.result().is_none());
     exchange.abort.as_mut().unwrap().after_ack = true;
+    exchange.settled = None;
+    assert!(exchange.result().is_none());
+    exchange.settled = Some(true);
     assert_eq!(exchange.result(), Some(Ok("cancelled")));
 }

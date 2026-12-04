@@ -10,7 +10,7 @@ use std::{
 };
 
 use artifactize_provider::claude_stream::{
-    Block, ClaudeToolUseId, Delta, Line, ResultContent, StreamEvent, UserBlock, UserContent,
+    Block, ClaudeToolUseId, Delta, Line, ResultContent, StreamEvent, System, UserBlock, UserContent,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ pub(super) struct Updates {
     calls: HashMap<ClaudeToolUseId, Call>,
     sequence: usize,
     plans: Plans,
+    delivered_answer_text: bool,
 }
 
 type Emit<'a> = &'a mut dyn FnMut(Value) -> Result<()>;
@@ -77,6 +78,9 @@ impl Updates {
                     }
                 }
                 Ok(())
+            }
+            Line::System(System::LocalCommandOutput { content }) => {
+                self.emit_text(&None, Kind::Text, &content, &mut emit)
             }
             Line::User(user) => {
                 let UserContent::Blocks(blocks) = user.message.content else {
@@ -190,6 +194,18 @@ impl Updates {
         Ok(())
     }
 
+    /// A completed result may carry the entire answer, or just repeat one already delivered.
+    pub(super) fn result_text(
+        &mut self,
+        text: &str,
+        mut emit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        if !self.delivered_answer_text {
+            self.emit_text(&None, Kind::Text, text, &mut emit)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(
         &mut self,
         ending: &str,
@@ -241,7 +257,7 @@ impl Updates {
         if text.is_empty() {
             return Ok(());
         }
-        let blocks = self.prefixes.entry(parent).or_default();
+        let blocks = self.prefixes.entry(parent.clone()).or_default();
         if let Some(prefix) = blocks
             .back_mut()
             .filter(|prefix| prefix.index == index && prefix.kind == kind)
@@ -254,7 +270,7 @@ impl Updates {
             blocks.push_back(Prefix::new(index, kind, &text));
             self.prefix_count += 1;
         }
-        kind.emit(&text, emit)
+        self.emit_text(&parent, kind, &text, emit)
     }
 
     fn assembled(
@@ -280,7 +296,19 @@ impl Updates {
         if self.prefixes.get(parent).is_some_and(VecDeque::is_empty) {
             self.prefixes.remove(parent);
         }
-        kind.emit(remainder, emit)
+        self.emit_text(parent, kind, remainder, emit)
+    }
+
+    fn emit_text(
+        &mut self,
+        parent: &Option<ClaudeToolUseId>,
+        kind: Kind,
+        text: &str,
+        emit: Emit<'_>,
+    ) -> Result<()> {
+        kind.emit(text, emit)?;
+        self.delivered_answer_text |= parent.is_none() && kind == Kind::Text && !text.is_empty();
+        Ok(())
     }
 }
 

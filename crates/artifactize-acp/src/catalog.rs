@@ -464,6 +464,12 @@ impl AgentSpec {
                     .chain(self.secret_env.keys())
                     .any(|explicit| platform::environment::same_name(key, explicit.as_ref()))
         });
+        if crate::native::Kind::of(self) == Some(crate::native::Kind::Claude) {
+            const STARTUP_RESULTS: &str = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS";
+            // Request a structured result instead of stderr alone on known startup failures.
+            env.retain(|key, _| !platform::environment::same_name(key, STARTUP_RESULTS.as_ref()));
+            env.insert(STARTUP_RESULTS.into(), "1".into());
+        }
         env
     }
 
@@ -1280,19 +1286,20 @@ async fn run_live_probe(
             } else {
                 problem
             };
-            match classified {
-                Problem::SignedOut { .. } => AgentAvailability::NotSetUp {
+            let failure = artifactize_provider::llm::Failure::from(classified);
+            if failure.code == artifactize_provider::llm::Code::Authentication {
+                AgentAvailability::NotSetUp {
                     executable: Some(executable.to_path_buf()),
                     version: version_str,
                     reason: format!("Sign in to {}.", spec.name),
                     login_action: spec.login_action.clone(),
-                },
-                other => AgentAvailability::Failed {
+                }
+            } else {
+                AgentAvailability::Failed {
                     executable: Some(executable.to_path_buf()),
                     version: version_str,
-                    error: redactor
-                        .redact_all(&artifactize_provider::llm::Failure::from(other).message),
-                },
+                    error: redactor.redact_all(&failure.message),
+                }
             }
         }
     }

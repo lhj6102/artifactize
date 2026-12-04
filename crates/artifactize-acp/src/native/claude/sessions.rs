@@ -377,7 +377,7 @@ fn read_history(file: File, cwd: &Path) -> Result<Vec<Value>> {
                 }
                 _ => {}
             }
-            Ok::<_, String>(())
+            Ok::<_, super::Error>(())
         })();
         if projected.is_err() {
             limit_reached = true;

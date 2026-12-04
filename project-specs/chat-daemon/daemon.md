@@ -18,7 +18,7 @@ Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-c
 - **CD-LIFECYCLE**: the user never starts, stops or configures the daemon. It starts when a client needs it and never stops while a turn runs.
 - **CD-VERSIONS**: a client and a daemon of different versions either work together or the client says which side must be updated. An update loses no session and no conversation.
 - **CD-RECOVERY**: after the daemon ends unexpectedly and starts again, a turn that was running is marked interrupted with what it did so far kept, and is never resumed or sent again by itself. No agent process from before keeps running.
-- **CD-PERMISSION-ONCE**: a permission request is answered at most once, by whichever client answers first. Stopping a turn cancels its open requests, and an answer to a request from before a restart is refused.
+- **CD-PERMISSION-ONCE**: a permission request is answered at most once, by whichever client answers first. Stopping a turn cancels its open requests and does not admit new ones. The conversation keeps final updates the agent sends before it settles, within the adapter's cancellation window. An answer to a request from before a restart is refused.
 
 ## Guarantees: access
 

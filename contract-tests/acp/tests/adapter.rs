@@ -1768,8 +1768,8 @@ fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
         .collect();
     assert_eq!(
         stream.len(),
-        3,
-        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold resume"
+        4,
+        "ACP-BUILT-IN-CHAT: isolated discovery, new Chat, cold resume and failed startup"
     );
     assert_ne!(
         Path::new(stream[0]["cwd"].as_str().unwrap()),
@@ -1887,6 +1887,66 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         "Bundled Claude answer",
         "ACP-BUILT-IN-CHAT: the native CLI's stream-json answer reaches Chat as ACP"
     );
+    for (prompt, expected) in [
+        ("result-only fixture", "Reply present only in result"),
+        ("/local-fixture", "Output from local command"),
+    ] {
+        assert_eq!(
+            agent_answer(&mut connection, &session_id, prompt).await,
+            expected,
+            "ACP-ORDER: completed native text reaches the caller exactly once before the end"
+        );
+    }
+    let prompt = connection
+        .start_prompt(&session_id, "stop-drain fixture")
+        .await
+        .unwrap();
+    assert!(
+        matches!(connection.next_prompt_frame(prompt, &session_id).await.unwrap(),
+        PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Claude is ready to stop")
+    );
+    connection.send_cancel(&session_id).await;
+    let mut final_updates = Vec::new();
+    connection
+        .drain_after_cancel(prompt, &session_id, |event| final_updates.push(event))
+        .await;
+    assert!(
+        matches!(final_updates.as_slice(), [SessionEvent::AgentMessageChunk { text }] if text == "Final Claude update during Stop"),
+        "ACP-ORDER: a native agent's final update is drained before Stop settles: {final_updates:?}"
+    );
+
+    for (text, expected_rpc, expected_class, expected_kind) in [
+        (
+            "auth-failed fixture",
+            -32000,
+            "AUTHENTICATION",
+            "authentication_failed",
+        ),
+        ("rate-limited fixture", -32603, "RATE_LIMIT", "rate_limit"),
+    ] {
+        let prompt = connection.start_prompt(&session_id, text).await.unwrap();
+        let Err(Problem::Rpc(error)) = connection.next_prompt_frame(prompt, &session_id).await
+        else {
+            panic!("ACP-TYPED-EDGE: {text} should return a typed error");
+        };
+        assert_eq!(error.code, expected_rpc);
+        assert_eq!(error.failure.code.as_str(), expected_class);
+        assert_eq!(error.data.error_kind.as_deref(), Some(expected_kind));
+        match expected_class {
+            "AUTHENTICATION" => assert!(
+                error
+                    .failure
+                    .message
+                    .contains("Claude CLI credentials expired")
+            ),
+            "RATE_LIMIT" => assert_eq!(
+                error.data.rate_limit.unwrap().resets_at,
+                Some(1_900_000_000)
+            ),
+            _ => unreachable!(),
+        }
+        connection.clear_active_prompt();
+    }
     drop(connection);
     process.terminate().await;
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
@@ -1898,6 +1958,27 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     assert_eq!(
         resumed.session_id, session_id,
         "ACP-BUILT-IN-CHAT: cold resume returns the same session"
+    );
+    drop(connection);
+    process.terminate().await;
+
+    std::fs::write(root.join("claude-startup-error"), "").unwrap();
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let Err(Problem::Rpc(error)) = connection.session_new(workspace, &[], None).await else {
+        panic!("ACP-TYPED-EDGE: Claude startup failure should not become an untyped error");
+    };
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.failure.code.as_str(), "AGENT_ERROR");
+    assert_eq!(
+        error.data.startup_failure_reason.as_deref(),
+        Some("cwd_unavailable")
+    );
+    assert!(
+        error
+            .failure
+            .message
+            .contains("Working directory is unavailable")
     );
     drop(connection);
     process.terminate().await;

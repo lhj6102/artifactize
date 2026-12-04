@@ -257,6 +257,7 @@ pub enum Problem {
         requested: String,
         actual: Option<String>,
     },
+    Rpc(Box<wire::RpcError>),
     Failed(String),
 }
 
@@ -363,6 +364,7 @@ impl From<Problem> for Failure {
                 },
             ),
             Problem::LaunchRefused(message) => Self::new(Code::Configuration, message),
+            Problem::Rpc(error) => error.failure,
             Problem::Failed(message) => Self::new(Code::ProviderError, message),
         }
     }
