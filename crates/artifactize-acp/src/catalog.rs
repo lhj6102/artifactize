@@ -464,6 +464,12 @@ impl AgentSpec {
                     .chain(self.secret_env.keys())
                     .any(|explicit| platform::environment::same_name(key, explicit.as_ref()))
         });
+        if crate::native::Kind::of(self) == Some(crate::native::Kind::Claude) {
+            const STARTUP_RESULTS: &str = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS";
+            // Request a structured result instead of stderr alone on known startup failures.
+            env.retain(|key, _| !platform::environment::same_name(key, STARTUP_RESULTS.as_ref()));
+            env.insert(STARTUP_RESULTS.into(), "1".into());
+        }
         env
     }
 
@@ -582,6 +588,10 @@ pub enum AgentAvailability {
         version: Option<String>,
         reason: String,
         login_action: String,
+        /// How a Registry or custom agent signs itself in over ACP; a built-in agent signs in
+        /// with its own CLI instead.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        auth_methods: Vec<crate::AuthMethod>,
     },
     Missing {
         reason: String,
@@ -1018,11 +1028,21 @@ fn scrub_availability(
             version,
             reason,
             login_action,
+            auth_methods,
         } => AgentAvailability::NotSetUp {
             executable: executable.and_then(path),
             version: version.map(text),
             reason: text(reason),
             login_action: text(login_action),
+            auth_methods: auth_methods
+                .into_iter()
+                .filter(|method| text(method.id.clone()) == method.id)
+                .map(|method| crate::AuthMethod {
+                    name: text(method.name),
+                    description: method.description.map(text),
+                    ..method
+                })
+                .collect(),
         },
         AgentAvailability::Missing { reason } => AgentAvailability::Missing {
             reason: text(reason),
@@ -1125,6 +1145,46 @@ pub(crate) async fn logout_spec(
     }
 }
 
+/// Sign a Registry or custom agent in with one of the ACP methods it advertised, in an empty
+/// private directory. The agent keeps its own login; stopping `cancel` stops it.
+pub(crate) async fn authenticate_spec(
+    spec: &AgentSpec,
+    method: &str,
+    repo: Option<&Path>,
+    inventory: &Inventory,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let probe_dir = crate::workspace::isolated_probe("artifactize-acp-sign-in-", repo)
+        .map_err(|error| format!("Cannot create {} sign-in directory: {error}.", spec.name))?;
+    let args = probe_args(spec);
+    let redactor = inventory.stream_with(spec.known_secrets());
+    let (mut child, mut conn) = process::spawn_isolated_acp(
+        spec,
+        Arguments::Launch(&args),
+        &probe_dir,
+        repo,
+        &spec.managed_env(inventory),
+        redactor.clone(),
+    )
+    .await
+    .map_err(|error| redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))?;
+    let mut stderr = child.stderr().take().expect("sign-in stderr piped");
+    let stderr_task = tokio::spawn(async move { read_bounded_stderr(&mut stderr).await });
+    let result = tokio::select! {
+        result = conn.authenticate(method) => result.map_err(|problem| {
+            redactor.redact_all(&artifactize_provider::llm::Failure::from(problem).message)
+        }),
+        () = cancel.cancelled() => Err("Sign-in was cancelled.".to_owned()),
+    };
+    drop(conn);
+    let _ = process::terminate(&mut child).await;
+    let _ = child.cleanup().await;
+    let _ = stderr_task.await;
+    bump_auth_generation();
+    invalidate_probe_cache(&spec.id);
+    result
+}
+
 async fn run_live_probe(
     spec: &AgentSpec,
     executable: &Path,
@@ -1199,6 +1259,7 @@ async fn run_live_probe(
                     version: detected_version,
                     reason: format!("Sign in to {}.", spec.name),
                     login_action: spec.login_action.clone(),
+                    auth_methods: Vec::new(),
                 };
             }
             crate::sign_in::State::Failed { error } => {
@@ -1253,6 +1314,12 @@ async fn run_live_probe(
                 spec.name
             )))
         });
+    // A built-in agent signs in with its own CLI, never through ACP (J-SET-SIGN-IN).
+    let auth_methods = if spec.tier == AgentTier::Preset {
+        Vec::new()
+    } else {
+        conn.auth_methods()
+    };
     drop(conn);
     let _ = process::terminate(&mut child).await;
     let _ = child.cleanup().await;
@@ -1280,19 +1347,21 @@ async fn run_live_probe(
             } else {
                 problem
             };
-            match classified {
-                Problem::SignedOut { .. } => AgentAvailability::NotSetUp {
+            let failure = artifactize_provider::llm::Failure::from(classified);
+            if failure.code == artifactize_provider::llm::Code::Authentication {
+                AgentAvailability::NotSetUp {
                     executable: Some(executable.to_path_buf()),
                     version: version_str,
                     reason: format!("Sign in to {}.", spec.name),
                     login_action: spec.login_action.clone(),
-                },
-                other => AgentAvailability::Failed {
+                    auth_methods,
+                }
+            } else {
+                AgentAvailability::Failed {
                     executable: Some(executable.to_path_buf()),
                     version: version_str,
-                    error: redactor
-                        .redact_all(&artifactize_provider::llm::Failure::from(other).message),
-                },
+                    error: redactor.redact_all(&failure.message),
+                }
             }
         }
     }

@@ -45,14 +45,7 @@ export function toolLine(tool: Tool, busy: boolean): { icon: IconName; verb: str
   const summary = tool.title || tool.summary || tool.name;
   if (!known) return { icon: kindIcon(tool.toolKind), verb: summary, target: "" };
   if (tool.toolKind === "verify") {
-    let target = "";
-    try {
-      const args = JSON.parse(tool.arguments) as { run?: unknown } | null;
-      if (typeof args?.run === "string") target = args.run;
-    } catch {
-      /* The library may preserve a truncated argument preview. */
-    }
-    return { icon: known.icon, verb: busy ? known.present : known.past, target };
+    return { icon: known.icon, verb: busy ? known.present : known.past, target: tool.summary };
   }
   const space = summary.indexOf(" ");
   return {

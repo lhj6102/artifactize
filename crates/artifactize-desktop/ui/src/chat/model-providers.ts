@@ -71,7 +71,13 @@ function acpSummary(
   const name = entry?.name ?? target.agent;
   const config = target.config ?? [];
   const model = displayOptionValue(config.find((item) => item.category === "model" || item.id === "model"), options);
-  const mode = displayOptionValue(config.find((item) => item.category === "mode" || item.id === "mode"), options);
+  // The mode chosen for the next turn, or else the one the agent reports it is in.
+  const reportedMode = options.find((opt) => opt.category === "mode" && opt.currentValue !== "");
+  const mode = displayOptionValue(
+    config.find((item) => item.category === "mode" || item.id === "mode") ??
+      (reportedMode ? { id: reportedMode.id, value: reportedMode.currentValue, category: "mode" } : undefined),
+    options,
+  );
   const thought = displayOptionValue(
     config.find((item) => item.category === "thought_level" || item.id === "thought_level"),
     options,

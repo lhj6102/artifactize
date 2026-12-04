@@ -73,6 +73,7 @@ pub fn build_handoff(
                 Block::Thought { .. }
                 | Block::Tool { .. }
                 | Block::Plan { .. }
+                | Block::Question { .. }
                 | Block::Permission { .. }
                 | Block::Notice { .. }
                 | Block::Handoff { .. } => {}

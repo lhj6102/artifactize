@@ -2,6 +2,8 @@
 //! artifactize writes back. Fields artifactize does not use are ignored; an unknown line or
 //! block type is `Other`, since Claude Code adds new ones between versions.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -34,7 +36,7 @@ pub enum Line {
     RateLimitEvent {
         rate_limit_info: RateLimit,
     },
-    Result(TurnResult),
+    Result(Box<TurnResult>),
     #[serde(other)]
     Other,
 }
@@ -70,12 +72,14 @@ pub enum ControlResponse {
     },
 }
 
-/// What `initialize` answers: the session's account, Claude Code's version and the models
-/// it offers. No message has been sent, so no tokens were used.
+/// What `initialize` answers: the session's account, Claude Code's version, and the
+/// models and commands it offers. No message has been sent, so no tokens were used.
 #[derive(Debug, Default, Deserialize)]
 pub struct Initialized {
     #[serde(default)]
     pub models: Vec<Model>,
+    #[serde(default)]
+    pub commands: Vec<SlashCommand>,
     #[serde(default)]
     pub account: Option<Account>,
     #[serde(default)]
@@ -101,6 +105,21 @@ pub struct Model {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: Option<String>,
+    pub argument_hint: Option<CommandHint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum CommandHint {
+    Text(String),
+    Words(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Account {
     #[serde(default)]
     pub subscription_type: Option<String>,
@@ -117,6 +136,10 @@ pub enum System {
         model: Option<ModelId>,
         #[serde(default, rename = "permissionMode")]
         permission_mode: Option<String>,
+        terminal_slash_commands: Option<Vec<String>>,
+    },
+    CompactBoundary {
+        compact_metadata: Option<CompactMetadata>,
     },
     Status {
         #[serde(default)]
@@ -124,6 +147,24 @@ pub enum System {
         #[serde(default, rename = "permissionMode")]
         permission_mode: Option<String>,
     },
+    LocalCommandOutput {
+        #[serde(default)]
+        content: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompactMetadata {
+    pub trigger: Option<CompactTrigger>,
+    pub post_tokens: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    Manual,
     #[serde(other)]
     Other,
 }
@@ -405,7 +446,18 @@ pub struct TurnResult {
     #[serde(default)]
     pub terminal_reason: Option<String>,
     #[serde(default)]
+    pub startup_failure_reason: Option<String>,
+    #[serde(default)]
     pub origin: Option<Origin>,
+    pub total_cost_usd: Option<f64>,
+    #[serde(rename = "modelUsage")]
+    pub model_usage: Option<BTreeMap<String, ModelUsage>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub context_window: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

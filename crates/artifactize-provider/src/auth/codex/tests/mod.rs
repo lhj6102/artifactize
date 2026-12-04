@@ -24,7 +24,7 @@ fn storage(root: &Path) -> Storage {
 
 /// A Codex CLI store as `codex login` writes it, with fields artifactize must keep.
 fn store(path: &Path, access: &str, refresh: Option<&str>) {
-    let mut tokens = json!({"id_token":"old-id","access_token":access,"account_id":"account-1"});
+    let mut tokens = json!({"id_token":"fixture-before-identity-token","access_token":access,"account_id":"account-1"});
     if let Some(refresh) = refresh {
         tokens["refresh_token"] = refresh.into();
     }
@@ -82,7 +82,7 @@ async fn an_expiring_token_refreshes_once_and_is_written_back_to_the_cli_store()
     store(&path, &jwt("account-1", NOW + 60), Some("refresh-1"));
     let fresh = jwt("account-1", NOW + 3600);
     let response = MockHttpResponse::success(
-        json!({"access_token":fresh,"refresh_token":"refresh-2","id_token":"new-id"}).to_string(),
+        json!({"access_token":fresh,"refresh_token":"refresh-2","id_token":"fixture-after-identity-token"}).to_string(),
     );
     Server::run(vec![response], async |server| {
         let root = root(server);
@@ -107,11 +107,39 @@ async fn an_expiring_token_refreshes_once_and_is_written_back_to_the_cli_store()
     let saved = read(&path);
     assert_eq!(saved["tokens"]["access_token"], fresh.as_str());
     assert_eq!(saved["tokens"]["refresh_token"], "refresh-2");
-    assert_eq!(saved["tokens"]["id_token"], "new-id");
+    assert_eq!(saved["tokens"]["id_token"], "fixture-after-identity-token");
     assert_eq!(saved["tokens"]["account_id"], "account-1");
     assert_eq!(saved["extra"], json!({"kept":true}));
     assert!(saved["OPENAI_API_KEY"].is_null());
     assert_ne!(saved["last_refresh"], "2026-10-01T00:00:00Z");
+}
+
+#[tokio::test]
+async fn a_watch_started_after_refresh_scrubs_both_identity_tokens() {
+    use crate::secret::{Inventory, history::History};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    store(&path, &jwt("account-1", NOW + 60), Some("refresh-1"));
+    let location = Location::beside(&temp.path().join("state")).unwrap();
+    let storage = Storage::new(&location).unwrap();
+    let _active = History::watch(None, Some(&location)).unwrap();
+    let response = MockHttpResponse::success(
+        json!({"access_token":jwt("account-1", NOW + 3600),"refresh_token":"refresh-2","id_token":"fixture-after-identity-token"}).to_string(),
+    );
+    Server::run(vec![response], async |server| {
+        current_token_at(&storage, &path, &root(server), clock)
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let late = History::watch(None, Some(&location)).unwrap();
+    let known = late.update(Inventory::default());
+    assert_eq!(
+        known.scrub("before: fixture-before-identity-token; after: fixture-after-identity-token"),
+        "before: [REDACTED]; after: [REDACTED]"
+    );
 }
 
 #[tokio::test]

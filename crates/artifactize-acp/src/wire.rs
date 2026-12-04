@@ -40,21 +40,29 @@ use artifactize_provider::llm::models::ListedModel;
 
 use super::redactor::StreamRedactor;
 
+pub(crate) mod error;
 mod mcp;
+pub(crate) mod question;
 mod saved;
+mod state;
+pub use error::{CodexErrorDetail, CodexErrorInfo, ErrorData, RateLimit, RpcError};
+use error::{METHOD_NOT_FOUND, RawRpcError, ReceivedError};
+pub use question::{
+    IncomingQuestion, QuestionAnswer, QuestionField, QuestionId, QuestionOption,
+    valid_question_answers,
+};
 use saved::RawSessionPage;
 pub use saved::{ListedSession, ReplayedSession, SessionPage};
+pub use state::{SessionState, StateFollow};
 
 use super::{
-    ConfigCategory, ConfigChoice, ConfigOption, ConfigSelection, ContentBlock, PermissionOption,
-    PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolContent, ToolDiff, ToolExit,
-    ToolLink, ToolLocation, ToolStatus,
+    ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, ConfigSelection, ContentBlock,
+    PermissionOption, PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolContent,
+    ToolDiff, ToolExit, ToolLink, ToolLocation, ToolStatus,
 };
 
 /// Pinned ACP protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
-/// JSON-RPC error for agent-to-client methods this host does not implement.
-const METHOD_NOT_FOUND: i64 = -32601;
 
 /// A JSON-RPC id inside the wire parser.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,8 +108,6 @@ impl std::fmt::Debug for PermissionId {
     }
 }
 
-/// ACP authentication-required JSON-RPC error code.
-const AUTH_REQUIRED: i64 = -32000;
 /// Timeout for the ACP `initialize` handshake.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for `session/new` and `session/load`.
@@ -110,6 +116,10 @@ pub const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 /// Grace window to drain stdout after sending `session/cancel` before terminating the child.
 pub const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// A person may need to confirm the account in a browser while the agent signs in.
+pub const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// At most this many sign-in methods of one agent are kept.
+const MAX_AUTH_METHODS: usize = 16;
 /// Best-effort write timeout for the `session/cancel` notification itself.
 const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 /// Maximum size of one JSON-RPC line on ACP stdio.
@@ -157,7 +167,7 @@ pub struct McpServer {
     pub env: Vec<McpEnv>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpEnv {
     pub name: String,
     pub value: String,
@@ -172,6 +182,12 @@ pub struct AgentCapabilities {
     pub close_session: bool,
     pub logout_supported: bool,
     pub system_prompt_append: bool,
+    /// The agent takes the standard ACP `systemPrompt` session parameter, not only the
+    /// `_meta` extension older adapters read.
+    pub standard_system_prompt: bool,
+    /// The ways the agent signs itself in through ACP `authenticate`; a method that needs the
+    /// client to run a terminal is not among them.
+    pub auth_methods: Vec<crate::AuthMethod>,
 }
 
 /// Typed result of `initialize`.
@@ -281,6 +297,17 @@ pub enum SessionEvent {
     ModeChanged {
         mode_id: String,
     },
+    /// The slash commands the session offers now, replacing those it offered before.
+    CommandsUpdated {
+        commands: Vec<crate::AgentCommand>,
+    },
+    UsageUpdated {
+        usage: crate::ContextUsage,
+    },
+    /// The agent named the session.
+    TitleUpdated {
+        title: String,
+    },
     Notice {
         text: String,
     },
@@ -311,6 +338,14 @@ enum WireFrame {
         data: String,
         then: Option<SessionEvent>,
     },
+    QuestionRequest {
+        session_id: String,
+        question: IncomingQuestion,
+    },
+    QuestionWithdrawn {
+        session_id: String,
+        id: QuestionId,
+    },
     UnknownServerRequest {
         id: RpcId,
         #[cfg(test)]
@@ -322,9 +357,7 @@ enum WireFrame {
     },
     Error {
         id: u64,
-        code: i64,
-        message: String,
-        data: String,
+        error: Box<ReceivedError>,
     },
     SignedOut,
     Eof,
@@ -344,6 +377,7 @@ enum Request {
     Model,
     Mode,
     Logout,
+    Authenticate,
     Prompt,
 }
 
@@ -360,6 +394,7 @@ impl Request {
             Self::Model => "session/set_model",
             Self::Mode => "session/set_mode",
             Self::Logout => "logout",
+            Self::Authenticate => "authenticate",
             Self::Prompt => "session/prompt",
         }
     }
@@ -379,7 +414,7 @@ impl Request {
                 .map(|result| Reply::Model(result.and_then(RawLegacyReply::model))),
             Self::Mode => decode::<Option<RawLegacyReply>>(payload)
                 .map(|result| Reply::Mode(result.and_then(RawLegacyReply::mode))),
-            Self::Logout => Some(Reply::LoggedOut),
+            Self::Logout | Self::Authenticate => Some(Reply::LoggedOut),
             Self::Prompt => {
                 decode::<RawPromptResult>(payload).map(|result| Reply::Prompt(result.stop_reason))
             }
@@ -411,6 +446,8 @@ impl std::fmt::Debug for Reply {
 /// queued prompt-completion detection never miss buffered or redactor-held frames.
 #[derive(Default)]
 struct ReaderSignals {
+    bundled: bool,
+    question_live: AtomicU64,
     /// At most one outstanding client call; later calls supersede timed-out calls.
     request: Mutex<Option<(u64, Request)>>,
     /// Monotonically incremented for every non-whitespace stdout line read from the child,
@@ -423,6 +460,10 @@ struct ReaderSignals {
     /// Set to true as soon as the stdout reader observes the active prompt's `Response`/`Error`,
     /// or `Eof`/`SignedOut`/`ProtocolError`, so permission delivery never overtakes prompt end.
     prompt_end_queued: AtomicBool,
+    /// Whether the client uses the connection: from its first request until it is parked.
+    /// Session state reported while it is not is folded without becoming a frame.
+    engaged: AtomicBool,
+    reported: Arc<state::Reported>,
 }
 
 /// Owned ACP JSON-RPC 2.0 stdio client with strict FIFO stdout reader barrier.
@@ -475,7 +516,10 @@ impl Connection {
         let auth_hint = safe_label(&redactor, &spec.install_hint);
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
-        let signals = Arc::new(ReaderSignals::default());
+        let signals = Arc::new(ReaderSignals {
+            bundled: matches!(&authority, Authority::Bundled(_)),
+            ..ReaderSignals::default()
+        });
         let reader_task = tokio::spawn(stdout_reader_loop(
             stdout,
             tx,
@@ -505,8 +549,33 @@ impl Connection {
     /// Snapshot the stdout reader's received-line counter when parking a warm child so any later
     /// line — even a partial thought chunk held in the reader's redaction window — disqualifies
     /// warm reuse.
+    ///
+    /// Session state the agent reported after the client's last read is already folded into
+    /// [`Self::follow_state`]: those frames are dropped, and from now on such reports are only
+    /// folded.
     pub fn mark_quiescent(&mut self) {
+        self.signals.engaged.store(false, Ordering::SeqCst);
+        let mut kept = std::collections::VecDeque::new();
+        let mut unread = std::mem::take(&mut self.buffered_frames);
+        while let Ok(frame) = self.frames.try_recv() {
+            unread.push_back(frame);
+        }
+        for frame in unread {
+            match frame {
+                // Options and modes no turn read any more are display state now.
+                WireFrame::Update { session_id, event } if state::is_state(&event) => {
+                    self.signals.reported.fold(&session_id, &event, true);
+                }
+                other => kept.push_back(other),
+            }
+        }
+        self.buffered_frames = kept;
         self.parked_rx_lines = Some(self.signals.rx_lines.load(Ordering::SeqCst));
+    }
+
+    /// Follow what the agent reports about its sessions, in a turn and while parked.
+    pub fn follow_state(&self) -> StateFollow {
+        self.signals.reported.follow()
     }
 
     /// Whether the parked child has stayed completely silent since the previous turn ended:
@@ -640,6 +709,12 @@ impl Connection {
                 self.send_permission_cancelled(req.rpc_id).await?;
                 Ok(None)
             }
+            WireFrame::QuestionRequest { question, .. } => {
+                self.send_json(&question::reply(question.id.number, None))
+                    .await?;
+                Ok(None)
+            }
+            WireFrame::QuestionWithdrawn { .. } => Ok(None),
             WireFrame::UnknownServerRequest { id, .. } => {
                 self.send_method_not_found(id).await?;
                 Ok(None)
@@ -707,7 +782,18 @@ impl Connection {
                 .antigravity
                 .system_prompt
                 .append
-                || result.agent_capabilities.meta.system_prompt.append,
+                || result.agent_capabilities.meta.system_prompt.append
+                || result
+                    .agent_capabilities
+                    .session_capabilities
+                    .system_prompt
+                    .is_some(),
+            standard_system_prompt: result
+                .agent_capabilities
+                .session_capabilities
+                .system_prompt
+                .is_some(),
+            auth_methods: auth_methods(result.auth_methods, &self.redactor),
         };
         self.capabilities = Some(capabilities.clone());
         Ok(Initialized { capabilities })
@@ -732,10 +818,22 @@ impl Connection {
             ))
         })?;
         if let Some(system) = system_append {
-            params["_meta"] = json!({
-                "antigravity": { "systemPrompt": { "append": self.redactor.redact_all(system) } },
-                "systemPrompt": { "append": self.redactor.redact_all(system) }
-            });
+            let system = self.redactor.redact_all(system);
+            if self
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.standard_system_prompt)
+            {
+                params["systemPrompt"] = json!({
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": system }],
+                });
+            } else {
+                params["_meta"] = json!({
+                    "antigravity": { "systemPrompt": { "append": system } },
+                    "systemPrompt": { "append": system }
+                });
+            }
         }
         let Reply::Opened(raw) = self
             .request_with_timeout(Request::New, params, SESSION_OPEN_TIMEOUT)
@@ -765,19 +863,25 @@ impl Connection {
     pub async fn set_config_option(
         &mut self,
         session_id: &str,
-        config_id: &str,
+        option: (&str, ConfigKind),
         value: &str,
     ) -> Result<Vec<ConfigOption>, Problem> {
+        let (config_id, kind) = option;
+        let params = match kind {
+            ConfigKind::Select => json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+            ConfigKind::Boolean => json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "type": "boolean",
+                "value": value == "true",
+            }),
+        };
         let Reply::Configured(updated) = self
-            .request_with_timeout(
-                Request::Config,
-                json!({
-                    "sessionId": session_id,
-                    "configId": config_id,
-                    "value": value,
-                }),
-                CONFIG_TIMEOUT,
-            )
+            .request_with_timeout(Request::Config, params, CONFIG_TIMEOUT)
             .await?
         else {
             unreachable!("config setter decodes its own reply")
@@ -827,6 +931,11 @@ impl Connection {
                     WireFrame::PermissionRequest(req) => {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
+                    WireFrame::QuestionRequest { question, .. } => {
+                        self.send_json(&question::reply(question.id.number, None))
+                            .await?;
+                    }
+                    WireFrame::QuestionWithdrawn { .. } => {}
                     WireFrame::Update {
                         session_id: update_sid,
                         event,
@@ -853,13 +962,13 @@ impl Connection {
                             .or(observed_mode)
                             .map(|mode| safe_label(&self.redactor, &mode)));
                     }
-                    WireFrame::Error {
-                        id,
-                        code,
-                        message,
-                        data,
-                    } if id == request_id => {
-                        return Err(self.rpc_error("session/set_mode", code, &message, &data));
+                    WireFrame::Error { id, error } if id == request_id => {
+                        return Err(error.classify(
+                            &self.agent_name,
+                            &self.auth_hint,
+                            "session/set_mode",
+                            &self.redactor,
+                        ));
                     }
                     WireFrame::SignedOut => {
                         return Err(Problem::SignedOut {
@@ -1063,7 +1172,11 @@ impl Connection {
                     self.absorb_config_updates(&session.session_id, &mut live);
                 } else {
                     live = self
-                        .set_config_option(&session.session_id, &current_opt.id, &selection.value)
+                        .set_config_option(
+                            &session.session_id,
+                            (&current_opt.id, current_opt.kind),
+                            &selection.value,
+                        )
                         .await?;
                     // The answer is newer than anything reported while it was awaited.
                     self.config_updates.clear();
@@ -1183,7 +1296,11 @@ impl Connection {
                 .filter(|model| model.slug.as_str() != model_opt.current_value)
             {
                 if let Ok(updated) = self
-                    .set_config_option(&session.session_id, &model_opt.id, model.slug.as_str())
+                    .set_config_option(
+                        &session.session_id,
+                        (&model_opt.id, model_opt.kind),
+                        model.slug.as_str(),
+                    )
                     .await
                 {
                     config = updated;
@@ -1204,6 +1321,30 @@ impl Connection {
         }
         self.request_with_timeout(Request::Logout, json!({}), INITIALIZE_TIMEOUT)
             .await?;
+        Ok(())
+    }
+
+    /// Ask the agent to sign itself in with one of the methods it advertised; it may open a
+    /// browser and wait for the person there.
+    pub async fn authenticate(&mut self, method: &str) -> Result<(), Problem> {
+        let init = self.initialize().await?;
+        if !init
+            .capabilities
+            .auth_methods
+            .iter()
+            .any(|offered| offered.id == method)
+        {
+            return Err(Problem::Failed(format!(
+                "{} does not offer that way to sign in.",
+                self.agent_name
+            )));
+        }
+        self.request_with_timeout(
+            Request::Authenticate,
+            json!({ "methodId": method }),
+            AUTHENTICATE_TIMEOUT,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1293,6 +1434,29 @@ impl Connection {
                 WireFrame::PermissionRequest(req) => {
                     self.send_permission_cancelled(req.rpc_id).await?;
                 }
+                WireFrame::QuestionRequest {
+                    session_id: sid,
+                    mut question,
+                } if sid == session_id
+                    && question.id.prompt == prompt_request_id
+                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
+                        == prompt_request_id =>
+                {
+                    question.id.connection = self.id;
+                    return Ok(Continue(PromptFrame::Question(question)));
+                }
+                WireFrame::QuestionRequest { question, .. } => {
+                    self.send_json(&question::reply(question.id.number, None))
+                        .await?;
+                }
+                WireFrame::QuestionWithdrawn {
+                    session_id: sid,
+                    mut id,
+                } if sid == session_id && id.prompt == prompt_request_id => {
+                    id.connection = self.id;
+                    return Ok(Continue(PromptFrame::QuestionWithdrawn(id)));
+                }
+                WireFrame::QuestionWithdrawn { .. } => {}
                 WireFrame::UnknownServerRequest { id, .. } => {
                     self.send_method_not_found(id).await?;
                 }
@@ -1302,13 +1466,13 @@ impl Connection {
                 } if id == prompt_request_id => {
                     return Ok(Continue(PromptFrame::Finished(reason)));
                 }
-                WireFrame::Error {
-                    id,
-                    code,
-                    message,
-                    data,
-                } if id == prompt_request_id => {
-                    return Err(self.rpc_error("session/prompt", code, &message, &data));
+                WireFrame::Error { id, error } if id == prompt_request_id => {
+                    return Err(error.classify(
+                        &self.agent_name,
+                        &self.auth_hint,
+                        "session/prompt",
+                        &self.redactor,
+                    ));
                 }
                 WireFrame::SignedOut => {
                     return Err(Problem::SignedOut {
@@ -1379,38 +1543,99 @@ impl Connection {
             .await
     }
 
-    /// Send `session/cancel` notification with bounded write timeout.
-    pub async fn send_cancel(&mut self, session_id: &str) {
-        let _ = tokio::time::timeout(
-            CANCEL_WRITE_GRACE,
-            self.send_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": session_id }
-            })),
-        )
-        .await;
+    /// Answer a bundled question once. `false` means it was withdrawn or already settled.
+    pub async fn send_question_response(
+        &mut self,
+        id: QuestionId,
+        answers: Option<&[QuestionAnswer]>,
+    ) -> Result<bool, Problem> {
+        if id.connection != self.id || Some(id.prompt) != self.last_prompt_id {
+            return Ok(false);
+        }
+        let answers = answers.map(|answers| {
+            answers
+                .iter()
+                .map(|answer| QuestionAnswer {
+                    choices: answer.choices.clone(),
+                    text: self.redactor.redact_all(&answer.text),
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut closed = false;
+        let sent = self
+            .outbound
+            .send(
+                &question::reply(id.number, answers.as_deref()),
+                &self.agent_name,
+                &self.redactor,
+                || {
+                    let ended = self.signals.prompt_end_queued.load(Ordering::SeqCst)
+                        || self.signals.active_prompt_id.load(Ordering::SeqCst) != id.prompt;
+                    if (answers.is_some() && ended)
+                        || self
+                            .signals
+                            .question_live
+                            .compare_exchange(id.number, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                    {
+                        closed = true;
+                        Err(Problem::Failed("ACP question is no longer open.".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        if closed {
+            Ok(false)
+        } else {
+            sent.map(|()| true)
+        }
     }
 
-    /// Drain stdout up to `PROMPT_CANCEL_GRACE` after `session/cancel` so a warm child can
-    /// return to quiescence with `StopReason::Cancelled` instead of needing process termination.
-    pub async fn drain_after_cancel(&mut self, prompt_request_id: u64, session_id: &str) -> bool {
-        let result = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
+    /// Send `session/cancel` notification with bounded write timeout.
+    pub async fn send_cancel(&mut self, session_id: &str) {
+        let _ = self
+            .outbound
+            .send_with_write_timeout(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session_id }
+                }),
+                &self.agent_name,
+                &self.redactor,
+                CANCEL_WRITE_GRACE,
+                || Ok(()),
+            )
+            .await;
+    }
+
+    /// Drain the stopped prompt in order, relaying its final updates but never granting a
+    /// permission. Stop owns the outcome even if the agent's completion raced cancellation.
+    pub async fn drain_after_cancel(
+        &mut self,
+        prompt_request_id: u64,
+        session_id: &str,
+        mut update: impl FnMut(SessionEvent),
+    ) {
+        self.clear_active_prompt();
+        let _ = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
             loop {
                 match self.next_prompt_frame(prompt_request_id, session_id).await {
-                    Ok(PromptFrame::Finished(_)) => return true,
+                    Ok(PromptFrame::Update(event)) => update(event),
+                    Ok(PromptFrame::QuestionWithdrawn(_)) => {}
                     Ok(PromptFrame::Permission(req)) => {
-                        if self.send_permission_cancelled(req.rpc_id).await.is_err() {
-                            return false;
-                        }
+                        self.send_permission_cancelled(req.rpc_id).await?;
                     }
-                    Ok(PromptFrame::Update(_)) => {}
-                    Err(_) => return false,
+                    Ok(PromptFrame::Question(question)) => {
+                        self.send_question_response(question.id, None).await?;
+                    }
+                    Ok(PromptFrame::Finished(_)) | Err(_) => break Ok::<(), Problem>(()),
                 }
             }
         })
         .await;
-        matches!(result, Ok(true))
     }
 
     async fn send_method_not_found(&mut self, id: RpcId) -> Result<(), Problem> {
@@ -1434,14 +1659,19 @@ impl Connection {
                     WireFrame::PermissionRequest(req) => {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
+                    WireFrame::QuestionRequest { question, .. } => {
+                        self.send_json(&question::reply(question.id.number, None))
+                            .await?;
+                    }
+                    WireFrame::QuestionWithdrawn { .. } => {}
                     WireFrame::Response { id, reply } if id == request_id => return Ok(reply),
-                    WireFrame::Error {
-                        id,
-                        code,
-                        message,
-                        data,
-                    } if id == request_id => {
-                        return Err(self.rpc_error(method, code, &message, &data));
+                    WireFrame::Error { id, error } if id == request_id => {
+                        return Err(error.classify(
+                            &self.agent_name,
+                            &self.auth_hint,
+                            method,
+                            &self.redactor,
+                        ));
                     }
                     WireFrame::SignedOut => {
                         return Err(Problem::SignedOut {
@@ -1514,6 +1744,7 @@ impl Connection {
                 &self.agent_name,
                 &self.redactor,
                 || {
+                    self.signals.engaged.store(true, Ordering::SeqCst);
                     *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
                     if matches!(request, Request::Prompt) {
                         self.permission_ids.clear();
@@ -1547,58 +1778,6 @@ impl Connection {
             ))
         })
     }
-
-    fn rpc_error(&self, method: &str, code: i64, message: &str, data: &str) -> Problem {
-        classify_rpc_error(
-            &self.agent_name,
-            &self.auth_hint,
-            &self.redactor,
-            method,
-            code,
-            message,
-            data,
-        )
-    }
-}
-
-fn classify_rpc_error(
-    agent_name: &str,
-    auth_hint: &str,
-    redactor: &StreamRedactor,
-    method: &str,
-    code: i64,
-    message: &str,
-    data: &str,
-) -> Problem {
-    if code == AUTH_REQUIRED {
-        return Problem::SignedOut {
-            agent: agent_name.to_owned(),
-            hint: auth_hint.to_owned(),
-        };
-    }
-    let redacted_message = redactor.redact_all(message.trim());
-    let redacted_data = redactor.redact_all(data);
-    Problem::classify_text(
-        agent_name,
-        auth_hint,
-        &format!("{code} {redacted_message} {redacted_data}"),
-    )
-    .unwrap_or_else(|| {
-        let detail: String = redacted_message
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        if detail.is_empty() {
-            Problem::Failed(format!(
-                "{agent_name} rejected ACP {method} (error {code})."
-            ))
-        } else {
-            Problem::Failed(format!(
-                "{agent_name} rejected ACP {method} (error {code}): {}",
-                safe_label(redactor, &detail)
-            ))
-        }
-    })
 }
 
 /// Legacy setters may report the new selection directly, under a nested legacy field, or
@@ -1728,6 +1907,18 @@ impl IsolatedConnection {
     pub(crate) async fn logout(&mut self) -> Result<(), Problem> {
         self.connection.logout().await
     }
+
+    pub(crate) async fn authenticate(&mut self, method: &str) -> Result<(), Problem> {
+        self.connection.authenticate(method).await
+    }
+
+    /// The sign-in methods the agent advertised when it was initialized.
+    pub(crate) fn auth_methods(&self) -> Vec<crate::AuthMethod> {
+        self.connection
+            .capabilities()
+            .map(|capabilities| capabilities.auth_methods.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for Connection {
@@ -1781,6 +1972,8 @@ pub fn reconcile_non_mode_options(
 pub enum PromptFrame {
     Update(SessionEvent),
     Permission(IncomingPermission),
+    Question(IncomingQuestion),
+    QuestionWithdrawn(QuestionId),
     Finished(StopReason),
 }
 
@@ -1834,16 +2027,29 @@ async fn stdout_reader_loop(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        signals.rx_lines.fetch_add(1, Ordering::SeqCst);
         let parsed = match parse_frame(&line, &redactor, &signals) {
             Ok(Some(frame)) => frame,
-            Ok(None) => continue,
+            Ok(None) => {
+                signals.rx_lines.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
             Err(error) => {
+                signals.rx_lines.fetch_add(1, Ordering::SeqCst);
                 signals.prompt_end_queued.store(true, Ordering::SeqCst);
                 let _ = tx.send(WireFrame::ProtocolError(error)).await;
                 return;
             }
         };
+        if let WireFrame::Update { session_id, event } = &parsed
+            && state::is_state(event)
+        {
+            let idle = !signals.engaged.load(Ordering::SeqCst);
+            signals.reported.fold(session_id, event, idle);
+            if idle {
+                continue;
+            }
+        }
+        signals.rx_lines.fetch_add(1, Ordering::SeqCst);
 
         if matches!(parsed, WireFrame::SignedOut) {
             signals.prompt_end_queued.store(true, Ordering::SeqCst);
@@ -2163,6 +2369,56 @@ fn parse_frame(
     };
     if let Some(method) = incoming.method {
         return match (incoming.id, method.as_str()) {
+            (Some(RpcId::Number(number)), question::ASK) if signals.bundled => {
+                let request: question::Request = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("Bundled adapter sent a malformed question.")?;
+                let mut fields = request.fields;
+                if !question::valid_question_fields(&fields) {
+                    return Err("Bundled adapter sent invalid question fields.".into());
+                }
+                question::scrub(&mut fields, redactor);
+                let number = u64::try_from(number)
+                    .ok()
+                    .filter(|id| *id != 0)
+                    .ok_or("Invalid bundled question ID.")?;
+                signals.question_live.store(number, Ordering::SeqCst);
+                let id = QuestionId {
+                    number,
+                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    connection: 0,
+                };
+                Ok(Some(WireFrame::QuestionRequest {
+                    session_id: request.session_id,
+                    question: IncomingQuestion {
+                        id,
+                        fields,
+                        blocking: request.blocking,
+                    },
+                }))
+            }
+            (None, question::WITHDRAW) if signals.bundled => {
+                let request: question::Withdrawal = incoming
+                    .params
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                    .ok_or("Bundled adapter sent a malformed question withdrawal.")?;
+                let _ = signals.question_live.compare_exchange(
+                    request.request_id,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                let id = QuestionId {
+                    number: request.request_id,
+                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    connection: 0,
+                };
+                Ok(Some(WireFrame::QuestionWithdrawn {
+                    session_id: request.session_id,
+                    id,
+                }))
+            }
             (Some(id), "session/request_permission") => {
                 let params = incoming
                     .params
@@ -2226,12 +2482,7 @@ fn parse_frame(
                 .map_err(|_| "ACP agent sent a malformed JSON-RPC error.")?;
             Ok(Some(WireFrame::Error {
                 id,
-                code: error.code,
-                message: safe_label(redactor, &error.message),
-                data: error
-                    .data
-                    .map(|raw| safe_label(redactor, raw.get()))
-                    .unwrap_or_default(),
+                error: Box::new(error.normalize(redactor)),
             }))
         }
         _ => Err("ACP agent sent an invalid JSON-RPC response envelope.".into()),
@@ -2246,7 +2497,8 @@ pub(crate) fn initialization_params() -> Value {
                 "readTextFile": false,
                 "writeTextFile": false
             },
-            "terminal": false
+            "terminal": false,
+            "session": { "configOptions": { "boolean": {} } }
         },
         "clientInfo": {
             "name": "artifactize",
@@ -2345,20 +2597,39 @@ fn present_result<'de: 'a, 'a, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-struct RawRpcError<'a> {
-    code: i64,
-    #[serde(default)]
-    message: String,
-    #[serde(borrow)]
-    data: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawInitialized {
     protocol_version: u32,
     #[serde(default)]
     agent_capabilities: RawCapabilities,
+    #[serde(default)]
+    auth_methods: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawAuthMethod {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+/// The methods the agent runs itself. A method of another type, a terminal the client would
+/// have to start among them, is not one Chat can offer; nor is one whose ID holds a secret.
+fn auth_methods(raw: Vec<Value>, redactor: &StreamRedactor) -> Vec<crate::AuthMethod> {
+    raw.into_iter()
+        .filter_map(|method| serde_json::from_value::<RawAuthMethod>(method).ok())
+        .filter(|method| method.kind.as_deref().is_none_or(|kind| kind == "agent"))
+        .filter(|method| !method.id.is_empty() && safe_label(redactor, &method.id) == method.id)
+        .take(MAX_AUTH_METHODS)
+        .map(|method| crate::AuthMethod {
+            name: safe_label(redactor, &method.name),
+            description: method.description.map(|text| safe_label(redactor, &text)),
+            id: method.id,
+        })
+        .collect()
 }
 
 #[derive(Default, Deserialize)]
@@ -2379,6 +2650,8 @@ struct RawSessionCapabilities {
     list: Option<Capability>,
     load: Option<Capability>,
     resume: Option<Capability>,
+    #[serde(rename = "systemPrompt")]
+    system_prompt: Option<serde::de::IgnoredAny>,
     close: Option<Capability>,
 }
 
@@ -2506,11 +2779,22 @@ enum RawConfigOption {
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
         category: Option<String>,
         #[serde(rename = "currentValue")]
         current_value: String,
         #[serde(default)]
         options: Vec<RawChoice>,
+    },
+    Boolean {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(rename = "currentValue")]
+        current_value: bool,
     },
     #[serde(other)]
     Other,
@@ -2526,12 +2810,15 @@ enum RawChoice {
         description: Option<String>,
     },
     Group {
+        #[serde(default)]
+        name: Option<String>,
         options: Vec<RawChoice>,
     },
     Other(serde::de::IgnoredAny),
 }
 
-fn flatten_choices(raw: &[RawChoice], out: &mut Vec<ConfigChoice>) {
+/// The values of a select, in order, each under the heading of the group it is listed in.
+fn flatten_choices(raw: &[RawChoice], group: Option<&str>, out: &mut Vec<ConfigChoice>) {
     for item in raw {
         match item {
             RawChoice::Value {
@@ -2540,17 +2827,27 @@ fn flatten_choices(raw: &[RawChoice], out: &mut Vec<ConfigChoice>) {
                 description,
             } => {
                 if !out.iter().any(|existing| existing.value == *value) {
-                    out.push(ConfigChoice::from_agent(
-                        value.clone(),
-                        name.clone(),
-                        description.clone(),
-                    ));
+                    let mut choice =
+                        ConfigChoice::from_agent(value.clone(), name.clone(), description.clone());
+                    choice.group = group.map(str::to_owned);
+                    out.push(choice);
                 }
             }
-            RawChoice::Group { options } => flatten_choices(options, out),
+            // ACP groups one level deep; a nested group keeps its outer heading.
+            RawChoice::Group { name, options } => {
+                flatten_choices(options, group.or(name.as_deref()), out);
+            }
             RawChoice::Other(_) => {}
         }
     }
+}
+
+/// A Boolean option's two values, as choices every selection check already understands.
+fn boolean_choices() -> Vec<ConfigChoice> {
+    [("false", "Off"), ("true", "On")]
+        .into_iter()
+        .map(|(value, name)| ConfigChoice::from_agent(value.into(), name.into(), None))
+        .collect()
 }
 
 fn infer_category(id: &str, category: Option<&str>) -> ConfigCategory {
@@ -2575,21 +2872,40 @@ fn normalize_config_options(raw: Vec<RawConfigOption>) -> Vec<ConfigOption> {
             RawConfigOption::Select {
                 id,
                 name,
+                description,
                 category,
                 current_value,
                 options,
             } => {
                 let category = infer_category(&id, category.as_deref());
                 let mut choices = Vec::new();
-                flatten_choices(&options, &mut choices);
+                flatten_choices(&options, None, &mut choices);
                 Some(ConfigOption {
                     name: name.unwrap_or_else(|| id.clone()),
                     id,
+                    description,
                     category,
+                    kind: ConfigKind::Select,
                     current_value,
                     choices,
                 })
             }
+            // A switch is never a model, a mode or a thought level, whatever category it claims:
+            // those are lists the person picks one value of.
+            RawConfigOption::Boolean {
+                id,
+                name,
+                description,
+                current_value,
+            } => Some(ConfigOption {
+                name: name.unwrap_or_else(|| id.clone()),
+                id,
+                description,
+                category: ConfigCategory::Other,
+                kind: ConfigKind::Boolean,
+                current_value: current_value.to_string(),
+                choices: boolean_choices(),
+            }),
             RawConfigOption::Other => None,
         })
         .collect()
@@ -2612,7 +2928,9 @@ fn normalize_session(raw: RawSession) -> OpenedSession {
         config_options.push(ConfigOption {
             id: "model".into(),
             name: "Model".into(),
+            description: None,
             category: ConfigCategory::Model,
+            kind: ConfigKind::Select,
             current_value: models.current_model_id,
             choices: models
                 .available_models
@@ -2633,7 +2951,9 @@ fn normalize_session(raw: RawSession) -> OpenedSession {
         config_options.push(ConfigOption {
             id: "mode".into(),
             name: "Mode".into(),
+            description: None,
             category: ConfigCategory::Mode,
+            kind: ConfigKind::Select,
             current_value: modes.current_mode_id,
             choices: modes
                 .available_modes
@@ -2708,6 +3028,23 @@ enum RawUpdate {
     CurrentModeUpdate {
         #[serde(rename = "currentModeId", default)]
         current_mode_id: String,
+    },
+    // Session state never ends a turn: a report that does not parse is ignored.
+    AvailableCommandsUpdate {
+        #[serde(rename = "availableCommands", default)]
+        available_commands: Vec<Value>,
+    },
+    UsageUpdate {
+        #[serde(default)]
+        used: Value,
+        #[serde(default)]
+        size: Value,
+        #[serde(default)]
+        cost: Value,
+    },
+    SessionInfoUpdate {
+        #[serde(default)]
+        title: Value,
     },
     #[serde(other)]
     Other,
@@ -3383,6 +3720,27 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
         RawUpdate::CurrentModeUpdate { current_mode_id } => Some(SessionEvent::ModeChanged {
             mode_id: safe_label(redactor, &current_mode_id),
         }),
+        RawUpdate::AvailableCommandsUpdate { available_commands } => {
+            Some(SessionEvent::CommandsUpdated {
+                commands: state::commands(
+                    available_commands
+                        .into_iter()
+                        .filter_map(|command| serde_json::from_value(command).ok())
+                        .collect(),
+                    redactor,
+                ),
+            })
+        }
+        RawUpdate::UsageUpdate { used, size, cost } => state::usage(
+            used.as_u64()?,
+            size.as_u64()?,
+            serde_json::from_value(cost).ok(),
+        )
+        .map(|usage| SessionEvent::UsageUpdated { usage }),
+        RawUpdate::SessionInfoUpdate { title } => {
+            state::title(serde_json::from_value(title).ok().flatten(), redactor)
+                .map(|title| SessionEvent::TitleUpdated { title })
+        }
         _ => None,
     }
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
 import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
+import { claudeCode } from "../fixtures/claude.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
 import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
@@ -193,6 +194,43 @@ export const scenarios: Scenario[] = [
       await app.chat.viewShown("Graph");
       await app.chat.show("Conversation");
       await app.chat.says(CONTINUE_ANSWER);
+    },
+  }),
+  scenario({
+    id: "chat-agent-question",
+    title: "Answer and dismiss a bundled agent's question, then Stop with one open",
+    journeys: ["J-CHAT-QUESTION", "J-CHAT-STOP"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const env = claudeCode(fixture, environment(fixture));
+      writeText(nativePath(fixture.root, "claude-signed-in"), "signed in");
+      return { fixture, args: ["--repo", fixture.repo], data: null,
+        env: { ...env, DESKTOP_TEST_CLAUDE_QUESTIONS: "1" } };
+    },
+    run: async (app) => {
+      const question = "Which checkout should I use?";
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model("Fixture Sonnet");
+      await app.chat.send("Ask which checkout to use", false);
+      await app.chat.trustWorkspace();
+      await app.chat.question(question, "Waiting for your answer");
+      await app.chat.answerQuestion("This checkout");
+      await app.chat.question(question, "Answered");
+      await app.chat.says("I received the checkout choice.");
+      await app.chat.finished();
+
+      await app.chat.send("Ask again; I will dismiss the question");
+      await app.chat.question(question, "Waiting for your answer");
+      await app.chat.cancelQuestion();
+      await app.chat.question(question, "Cancelled");
+      await app.chat.says("The question was dismissed.");
+      await app.chat.finished();
+
+      await app.chat.send("Ask once more; I will stop the turn");
+      await app.chat.question(question, "Waiting for your answer");
+      await app.chat.stop(question);
+      await app.chat.question(question, "Cancelled");
     },
   }),
   scenario({

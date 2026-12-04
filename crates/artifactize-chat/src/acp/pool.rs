@@ -7,16 +7,18 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use super::{
     AcpBinding, AgentId, Inventory, Problem, WarmOwner,
+    follow::Follower,
     transport::{AgentProcess, Connection, VerifiedAcpLaunch},
 };
 use crate::children::Registration;
-use crate::types::SessionId;
+use crate::{store::Receipts, types::SessionId};
+use tokio::sync::Notify;
 
 /// Bound idle warm child lifetime so Windows CWD locks do not outlive inactive sessions (`P-FILES`).
 pub const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -34,6 +36,7 @@ pub struct WarmChild {
     pub(crate) child: AgentProcess,
     last_used: Instant,
     quiescent: bool,
+    follower: Option<Follower>,
 }
 
 impl WarmChild {
@@ -66,7 +69,28 @@ impl WarmChild {
             child,
             last_used: Instant::now(),
             quiescent: false,
+            follower: None,
         })
+    }
+
+    /// Keep the Chat session's agent state current from what this process reports, from now
+    /// until it ends.
+    pub(crate) fn follow_state(&mut self, receipts: &Receipts, changed: &Arc<Notify>) {
+        if self.follower.is_none() {
+            self.follower = Some(Follower::start(
+                self.session_id.clone(),
+                self.connection.follow_state(),
+                receipts.clone(),
+                changed.clone(),
+            ));
+        }
+    }
+
+    /// The remote session this process now works on for its Chat session.
+    pub(crate) fn bind_state(&self, remote: &str) {
+        if let Some(follower) = &self.follower {
+            follower.bind(remote);
+        }
     }
 
     pub fn mark_quiescent(&mut self, remote_session_id: Option<String>) {

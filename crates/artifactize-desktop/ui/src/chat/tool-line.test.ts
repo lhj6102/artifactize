@@ -10,8 +10,8 @@ it("presents the library summary rather than deriving activity from tool argumen
   expect(toolLine(activity("read", "read checkout/total.ts"), true)).toEqual({ icon: "file", verb: "Reading", target: "checkout/total.ts" });
   expect(toolLine(activity("edit", "edit a.ts +3 −1"), false)).toEqual({ icon: "edit", verb: "Edited", target: "a.ts +3 −1" });
   expect(toolLine(activity("run_command", "ran pnpm test checkout"), false).target).toBe("pnpm test checkout");
-  expect(toolLine({ ...activity("run_show", "run show"), toolKind: "verify", arguments: '{"run":"run-fixture"}' }, false))
+  expect(toolLine({ ...activity("run_show", "run-fixture"), toolKind: "verify", arguments: '{"run":"run-not-used"}' }, false))
     .toEqual({ icon: "verify", verb: "Checked", target: "run-fixture" });
-  expect(toolLine({ ...activity("verify", "verify"), toolKind: "verify", arguments: '{"scope":{"kind":"all"}}' }, true))
+  expect(toolLine({ ...activity("verify", ""), toolKind: "verify", arguments: '{"scope":{"kind":"all"}}' }, true))
     .toEqual({ icon: "verify", verb: "Starting", target: "" });
 });

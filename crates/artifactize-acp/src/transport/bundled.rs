@@ -244,19 +244,18 @@ pub(super) async fn start<R: Send + 'static>(
                     let _ = process.terminate().await;
                 }
                 if invocation.shared_codex {
-                    return authority.connect_codex(&inventory).await;
+                    return Ok(authority.connect_codex(&inventory).await?);
                 }
                 let (io, process, _) = authority
                     .launch
                     .admit(
                         &authority.cwd,
                         &inventory,
-                        &invocation.args,
-                        Some(authority.workspace),
+                        Some((invocation, authority.workspace)),
                         |owner| register(owner),
                     )
                     .await
-                    .map_err(|problem| artifactize_provider::llm::Failure::from(problem).message)?;
+                    .map_err(native::Error::from)?;
                 authority.install(Slot::Active(Box::new(process)))?;
                 Ok(Link::Cli(io))
             }

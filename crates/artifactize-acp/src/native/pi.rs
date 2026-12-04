@@ -23,8 +23,10 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
+mod commands;
 mod conversation;
 mod permission;
+mod plugins;
 mod rpc;
 mod session;
 mod store;
@@ -40,9 +42,10 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
-use super::{Context, Driver, Result, SessionInfo, Turn};
+use super::{Context, Driver, Notifier, Result, SessionInfo, Turn};
 use conversation::{Conversation, Event, Message, Stop};
 use permission::PermissionRequest;
+pub(super) use plugins::stage as stage_plugins;
 use rpc::{Command, Frame, Rpc};
 use session::{Settings, State};
 pub(super) use store::{list, replay};
@@ -51,6 +54,7 @@ pub(super) struct Pi {
     rpc: Rpc,
     cwd: PathBuf,
     session_id: String,
+    title: Option<String>,
     settings: Settings,
 }
 
@@ -64,7 +68,15 @@ impl Driver for Pi {
         let io = context.take_io()?;
         let mut rpc = Rpc::new(io.stdin, io.stdout);
         let cwd = context.cwd().to_owned();
-        let mut state: State = rpc.request(Command::GetState, json!({})).await?;
+        let mut registered = false;
+        let mut state: State = rpc
+            .request_observing(Command::GetState, json!({}), |request| {
+                registered |= request.notice().as_deref() == Some(plugins::REGISTERED);
+            })
+            .await?;
+        if !context.mcp_servers().is_empty() && !registered {
+            return Err(plugins::UNAVAILABLE.into());
+        }
         if let Some(id) = resume {
             let file = state.session_file.take();
             let (wanted, workspace) = (id.to_owned(), cwd.clone());
@@ -90,6 +102,7 @@ impl Driver for Pi {
         if session_id.is_empty() {
             return Err("Pi did not return a session ID.".into());
         }
+        let title = state.session_name.take();
         let settings = Settings::read(&mut rpc, state).await?;
         let config = settings.as_config();
         Ok((
@@ -97,6 +110,7 @@ impl Driver for Pi {
                 rpc,
                 cwd,
                 session_id,
+                title,
                 settings,
             },
             SessionInfo { config },
@@ -107,9 +121,25 @@ impl Driver for Pi {
         &self.session_id
     }
 
+    async fn opened(&mut self, notifier: &Notifier) -> Result<()> {
+        notifier
+            .update(commands::available(&mut self.rpc).await)
+            .await?;
+        if let Some(update) = session::read_usage(&mut self.rpc, drop).await {
+            notifier.update(update).await?;
+        }
+        if let Some(title) = self.title.clone() {
+            notifier.update(conversation::title_update(title)).await?;
+        }
+        Ok(())
+    }
+
     async fn prompt(&mut self, blocks: Vec<Value>, turn: &Turn) -> Result<&'static str> {
         if turn.is_cancelled() {
             return Ok("cancelled");
+        }
+        if let Some((command, args)) = commands::Builtin::invocation(&blocks) {
+            return self.run_builtin(command, args, turn).await;
         }
         let fields = conversation::prompt(blocks)?;
         let id = self.rpc.start(Command::Prompt, fields).await?;
@@ -129,6 +159,7 @@ impl Driver for Pi {
                 for update in conversation.close_calls(cancelled) {
                     turn.update(update)?;
                 }
+                self.publish_usage(turn).await;
                 return result;
             }
             tokio::select! {
@@ -174,7 +205,10 @@ impl Driver for Pi {
                     }
                     Frame::Event(Event::AgentSettled { aborted }) => exchange.settled = Some(aborted),
                     Frame::Event(Event::AgentEnd { messages }) => exchange.stop = native_stop(messages),
-                    Frame::Event(event) if exchange.abort.is_none() => {
+                    Frame::Event(event) => {
+                        if let Event::SessionInfoChanged { name: Some(ref name) } = event {
+                            self.title = Some(name.clone());
+                        }
                         if let Some(update) = conversation.event(event, &self.cwd) { turn.update(update)?; }
                     }
                     _ => {},
@@ -216,6 +250,20 @@ impl Driver for Pi {
 }
 
 impl Pi {
+    async fn publish_usage(&mut self, turn: &Turn) {
+        let title = &mut self.title;
+        let usage = session::read_usage(&mut self.rpc, |event| {
+            if let Event::SessionInfoChanged { name: Some(name) } = event {
+                *title = Some(name.clone());
+                let _ = turn.update(conversation::title_update(name));
+            }
+        })
+        .await;
+        if let Some(update) = usage {
+            let _ = turn.update(update);
+        }
+    }
+
     async fn abort(&mut self, after_ack: bool) -> Result<Abort> {
         let id = self.rpc.start(Command::Abort, json!({})).await?;
         Ok(Abort {
@@ -267,18 +315,24 @@ impl Exchange {
 
     fn result(&mut self) -> Option<Result<&'static str>> {
         let ack = self.ack.as_ref()?;
-        if let Some(abort) = &self.abort {
-            return (abort.after_ack && abort.finished).then_some(Ok("cancelled"));
-        }
-        if let Err(error) = ack {
-            return Some(Err(error.clone()));
-        }
-        if matches!(
+        let handled = matches!(
             ack,
             Ok(Some(PromptReply {
                 disposition: Some(Disposition::Handled)
             }))
-        ) {
+        );
+        if let Some(abort) = &self.abort {
+            // An abort acknowledgement alone does not end an accepted model turn; final
+            // text and tool changes can still precede the native settled barrier.
+            return (abort.after_ack
+                && abort.finished
+                && (handled || ack.is_err() || self.settled.is_some()))
+            .then_some(Ok("cancelled"));
+        }
+        if let Err(error) = ack {
+            return Some(Err(error.clone()));
+        }
+        if handled {
             return Some(Ok("end_turn"));
         }
         // A prompt reply only acknowledges acceptance. `turn_end` and `agent_end` can occur
@@ -305,12 +359,22 @@ fn native_stop(messages: Vec<Message>) -> Option<Result<&'static str>> {
         Some(match stop_reason {
             Some(Stop::Aborted) => Ok("cancelled"),
             Some(Stop::Length) => Ok("max_tokens"),
-            Some(Stop::Error) => {
-                Err(error_message.unwrap_or_else(|| "Pi's model request failed.".into()))
-            }
+            Some(Stop::Error) => Err(pi_error(
+                error_message.unwrap_or_else(|| "Pi's model request failed.".into()),
+            )),
             _ => Ok("end_turn"),
         })
     })
+}
+
+fn pi_error(message: String) -> super::Error {
+    let kind = match crate::Problem::classify_text("Pi", "", &message) {
+        Some(crate::Problem::SignedOut { .. }) => "auth_required",
+        Some(crate::Problem::Quota { .. }) => "quota_exhausted",
+        Some(crate::Problem::RateLimit { .. }) => "rate_limit",
+        _ => return message.into(),
+    };
+    super::Error::known(message, kind)
 }
 
 type Decision<'a> = Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>>;

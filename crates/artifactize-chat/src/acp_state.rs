@@ -97,6 +97,27 @@ pub(crate) struct AcpBinding {
     pub(crate) runtime_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) warm_owner: Option<WarmOwner>,
+    /// The remote session opened on a slash command, which reaches the agent unwrapped: the
+    /// handoff and preamble a fresh session starts with go with its next ordinary prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) handoff_owed: bool,
+}
+
+/// What a session's agent last reported about it besides the conversation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentState {
+    /// The slash commands the agent offers for the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<artifactize_acp::AgentCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<artifactize_acp::ContextUsage>,
+}
+
+impl AgentState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl fmt::Debug for AcpBinding {

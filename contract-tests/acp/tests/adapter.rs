@@ -4,11 +4,13 @@ mod platform;
 mod saved_codex;
 
 use artifactize_acp::{
-    AgentId, ContentBlock, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolContent,
-    ToolKind, ToolLink, ToolStatus,
+    AgentCommand, AgentId, ConfigCategory, ConfigKind, ConfigSelection, ContentBlock, ContextUsage,
+    Inventory, LaunchError, PlanStepStatus, Problem, State, ToolContent, ToolKind, ToolLink,
+    ToolStatus, UsageCost,
     catalog::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
+    sign_in,
     transport::{
         Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
         verify_launch,
@@ -764,9 +766,14 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             .next_prompt_frame(prompt, &sid)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, Problem::Failed(_)),
-            "ACP-TYPED-EDGE: RPC error"
+        let Problem::Rpc(rpc) = &error else {
+            panic!("ACP-TYPED-EDGE: expected a typed RPC error, got {error:?}");
+        };
+        assert_eq!(rpc.code, -32001, "ACP-TYPED-EDGE: preserve the wire code");
+        assert_eq!(
+            rpc.data.additional_details.as_deref(),
+            Some("Agent diagnostic: [REDACTED]"),
+            "ACP-REDACTED: expose recognized data only after scrubbing credentials"
         );
         for (format, rendered) in [
             ("Display", error.to_string()),
@@ -1559,6 +1566,290 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn stop_refuses_late_permissions_and_does_not_wait_for_late_updates() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        fixture.save(&fixture.state, fixture.agent()).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        connection.initialize().await.unwrap();
+        let session_id = connection
+            .session_new(cwd, &[], None)
+            .await
+            .unwrap()
+            .session_id;
+        let prompt = connection
+            .start_prompt(&session_id, "stop-late fixture")
+            .await
+            .unwrap();
+        assert!(matches!(
+            connection.next_prompt_frame(prompt, &session_id).await.unwrap(),
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Ready to stop"
+        ));
+        connection.send_cancel(&session_id).await;
+        let started = std::time::Instant::now();
+        let mut final_updates = Vec::new();
+        connection
+            .drain_after_cancel(prompt, &session_id, |event| final_updates.push(event))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(3_500),
+            "ACP-ORDER: Stop settles within the cancellation grace, not when a late update arrives"
+        );
+        assert!(
+            final_updates.is_empty(),
+            "ACP-ORDER: nothing sent after the grace reaches the caller: {final_updates:?}"
+        );
+        let refused = loop {
+            let events = observations(&fixture.observations);
+            if let Some(event) = events
+                .iter()
+                .find(|event| event["operation"] == "late-permission")
+            {
+                break event["detail"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            refused, "cancelled",
+            "ACP-ORDER: a permission requested after Stop is cancelled, never offered or granted"
+        );
+        drop(connection);
+        child.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let mut agent = fixture.agent();
+        agent.args.push("--session-state".into());
+        fixture.save(&fixture.state, agent).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        let mut follow = connection.follow_state();
+        let ready = connection.initialize().await.unwrap().capabilities;
+        assert!(ready.system_prompt_append && ready.standard_system_prompt);
+        let opened = connection.session_new(cwd, &[], Some("Chat guardrails")).await.unwrap();
+        let sid = opened.session_id.clone();
+
+        // Grouped values keep their headings, and an on/off option is one with two values.
+        let model = opened.config_options.iter().find(|option| option.id == "model").unwrap();
+        let groups: Vec<_> = model.choices.iter().map(|choice| (choice.value.as_str(), choice.group.as_deref())).collect();
+        assert_eq!(groups, [("small", Some("Fast")), ("large", Some("Deep"))]);
+        assert_eq!(model.choices[1].description.as_deref(), Some("Slower"));
+        let fast = opened.config_options.iter().find(|option| option.id == "fast").unwrap();
+        assert_eq!((fast.kind, fast.category, fast.current_value.as_str()), (ConfigKind::Boolean, ConfigCategory::Other, "false"));
+        assert_eq!(fast.description.as_deref(), Some("Answer sooner"));
+        let choose = ConfigSelection { id: "fast".into(), value: "true".into(), category: Some(ConfigCategory::Other) };
+        let applied = connection.apply_config_options(&opened, &[choose]).await.unwrap();
+        let now = applied.live_options.iter().find(|option| option.id == "fast").unwrap();
+        assert_eq!(now.current_value, "true");
+
+        // In a turn the reports reach the caller in order, typed, bounded and redacted.
+        let prompt = connection.start_prompt(&sid, "report state").await.unwrap();
+        let mut reported = Vec::new();
+        loop {
+            match connection.next_prompt_frame(prompt, &sid).await.unwrap() {
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { .. }) => {}
+                PromptFrame::Update(event) => reported.push(event),
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                frame => panic!("unexpected frame {frame:?}"),
+            }
+        }
+        assert!(!format!("{reported:?}").contains(SECRET), "ACP-REDACTED: session state");
+        let commands = vec![
+            AgentCommand { name: "compact".into(), description: "Compact the conversation".into(), hint: Some("[instructions]".into()) },
+            AgentCommand { name: "review".into(), description: reported_review(&reported), hint: None },
+        ];
+        let usage = ContextUsage { used: 1200, size: 200_000, cost: Some(UsageCost { amount: 0.5, currency: "USD".into() }) };
+        assert!(matches!(&reported[..], [
+            SessionEvent::CommandsUpdated { commands: listed },
+            SessionEvent::UsageUpdated { usage: first },
+            SessionEvent::TitleUpdated { title },
+            SessionEvent::ConfigOptionsUpdated { options },
+            SessionEvent::ModeChanged { mode_id },
+        ] if *listed == commands && *first == usage && title.starts_with("Plan for ") && mode_id == "ask"
+            && options.iter().any(|option| option.id == "fast" && option.current_value == "true")), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
+        let state = follow.take(&sid).unwrap();
+        assert_eq!((state.commands, state.usage), (Some(commands), Some(usage)));
+        assert!(state.title.is_some_and(|title| title.starts_with("Plan for ") && !title.contains(SECRET)));
+        assert_eq!((state.options, state.mode), (None, None), "ACP-SESSION-STATE: a turn's options and mode stay that turn's events");
+
+        // Parked, the agent's reports are kept without making it look busy.
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        let mut idle = None;
+        while idle.as_ref().is_none_or(|state: &artifactize_acp::transport::SessionState| state.mode.is_none()) {
+            assert!(follow.changed().await);
+            if let Some(state) = follow.take(&sid) {
+                let merged = idle.get_or_insert_with(Default::default);
+                merged.commands = state.commands.or(merged.commands.take());
+                merged.title = state.title.or(merged.title.take());
+                merged.usage = state.usage.or(merged.usage.take());
+                merged.options = state.options.or(merged.options.take());
+                merged.mode = state.mode.or(merged.mode.take());
+            }
+        }
+        let idle = idle.unwrap();
+        assert_eq!(idle.usage.as_ref().map(|usage| usage.used), Some(1500));
+        let parked_commands: Vec<_> = idle.commands.iter().flatten().map(|command| command.name.as_str()).collect();
+        assert_eq!(parked_commands, ["plan"], "ACP-SESSION-STATE: commands reported while parked are kept");
+        assert_eq!(idle.title.as_deref(), Some("Parked title"), "ACP-SESSION-STATE: a title set while parked is kept");
+        assert_eq!(idle.mode.as_deref(), Some("plan"));
+        let parked = idle.options_over(&[]).expect("ACP-SESSION-STATE: options reported while parked are kept");
+        let mode = parked.iter().find(|option| option.id == "mode").unwrap();
+        assert_eq!(mode.current_value, "plan", "ACP-SESSION-STATE: the parked mode change applies over the parked options");
+        assert!(connection.is_quiescent(), "a parked agent that only reports state stays reusable");
+
+        // The next request reads only its own frames: nothing reported while parked.
+        let quiet = connection.start_prompt(&sid, "quiet").await.unwrap();
+        let frame = connection.next_prompt_frame(quiet, &sid).await.unwrap();
+        assert!(
+            matches!(frame, PromptFrame::Finished(StopReason::EndTurn)),
+            "ACP-SESSION-STATE: a parked report was read by the next turn: {frame:?}"
+        );
+        connection.clear_active_prompt();
+        assert_eq!(follow.take(&sid), None, "ACP-SESSION-STATE: parked reports were taken once");
+
+        let events = observations(&fixture.observations);
+        let detail = |operation: &str| events.iter().find(|event| event["operation"] == operation).map(|event| event["detail"].clone()).unwrap();
+        assert_eq!(detail("client-capabilities")["session"]["configOptions"]["boolean"], serde_json::json!({}));
+        assert_eq!(detail("system-prompt"), serde_json::json!({"mode":"append","content":[{"type":"text","text":"Chat guardrails"}]}));
+        let set = detail("set-config");
+        assert_eq!((&set["type"], &set["value"]), (&serde_json::json!("boolean"), &serde_json::json!(true)));
+        drop(connection);
+        child.terminate().await;
+    }).await.unwrap();
+}
+
+#[test]
+fn an_external_agent_signs_itself_in_with_the_method_it_offers() {
+    // A sign-in retires every launch its process prepared before it, so it runs in its own.
+    let root = tempfile::tempdir().unwrap();
+    make_directory(root.path().join("workspace"));
+    let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    let directories: Vec<&Path> = path.iter().map(PathBuf::as_path).collect();
+    run_catalog_case("acp-sign-in", &directories, root.path());
+}
+
+/// Sign a Registry or custom agent in over ACP, in a fixture of its own.
+async fn acp_sign_in_case() {
+    let fixture = Fixture::new().await;
+    let login = fixture.root.path().join("fixture-login");
+    let mut agent = fixture.agent();
+    agent.args.push("--acp-sign-in".into());
+    agent
+        .env
+        .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
+    fixture.save(&fixture.state, agent).await;
+    let state = State::at(&fixture.state);
+    let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
+    let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
+        panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
+    };
+    assert_eq!(
+        auth_methods,
+        [artifactize_acp::AuthMethod {
+            id: "browser".into(),
+            name: "Browser".into(),
+            description: Some("Opens the sign-in page".into()),
+        }],
+        "ACP-AUTH: only the methods the agent runs itself are offered"
+    );
+    let inventory = Inventory::default();
+    let refused = sign_in::authenticate(
+        &fixture.id,
+        "shell",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "ACP-AUTH: a method the agent does not run itself is refused"
+    );
+    sign_in::authenticate(
+        &fixture.id,
+        "browser",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let events = observations(&fixture.observations);
+    let asked: Vec<_> = events
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+        .map(|event| event["detail"].clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [serde_json::json!({"methodId":"browser"})],
+        "ACP-AUTH: the chosen method is asked for once"
+    );
+    let workspace = fixture.workspace.canonicalize().unwrap();
+    for event in events
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+    {
+        // The agent canonicalized its cwd and the allocated probe directories as it ran.
+        let cwd = Path::new(event["cwd"].as_str().unwrap());
+        let probes = event["probeDirs"].as_array().unwrap();
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe.as_str().is_some_and(|path| Path::new(path) == cwd))
+                && !cwd.starts_with(&workspace),
+            "ACP-AUTH, ACP-PROBES-ISOLATED: the sign-in runs in its own probe directory, not {}",
+            cwd.display()
+        );
+    }
+    assert!(
+        matches!(probe().await, AgentAvailability::Ready { .. }),
+        "ACP-AUTH: signed in, the agent's Chat is ready"
+    );
+    let claude: AgentId = "claude".parse().unwrap();
+    assert!(
+        sign_in::authenticate(
+            &claude,
+            "browser",
+            &state,
+            Some(&fixture.workspace),
+            &inventory,
+            Default::default()
+        )
+        .await
+        .is_err(),
+        "ACP-AUTH: a built-in agent signs in only with its own CLI"
+    );
+}
+
+/// The review command's description as delivered: its secret redacted, its words kept.
+fn reported_review(reported: &[SessionEvent]) -> String {
+    let Some(SessionEvent::CommandsUpdated { commands }) = reported.first() else {
+        panic!("commands come first: {reported:?}");
+    };
+    let review = commands
+        .iter()
+        .find(|command| command.name == "review")
+        .unwrap();
+    assert!(review.description.starts_with("Review with ") && !review.description.contains(SECRET));
+    review.description.clone()
+}
+
 #[test]
 fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() {
     let root = tempfile::tempdir().unwrap();
@@ -1983,8 +2274,8 @@ fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
         .collect();
     assert_eq!(
         stream.len(),
-        3,
-        "ACP-BUILT-IN-CHAT: isolated model discovery, new Chat and cold resume"
+        4,
+        "ACP-BUILT-IN-CHAT: isolated discovery, new Chat, cold resume and failed startup"
     );
     assert_ne!(
         Path::new(stream[0]["cwd"].as_str().unwrap()),
@@ -2102,6 +2393,124 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         "Bundled Claude answer",
         "ACP-BUILT-IN-CHAT: the native CLI's stream-json answer reaches Chat as ACP"
     );
+    for (prompt, expected) in [
+        ("result-only fixture", "Reply present only in result"),
+        ("/local-fixture", "Output from local command"),
+    ] {
+        assert_eq!(
+            agent_answer(&mut connection, &session_id, prompt).await,
+            expected,
+            "ACP-ORDER: completed native text reaches the caller exactly once before the end"
+        );
+    }
+    let prompt = connection
+        .start_prompt(&session_id, "stop-drain fixture")
+        .await
+        .unwrap();
+    assert!(
+        matches!(connection.next_prompt_frame(prompt, &session_id).await.unwrap(),
+        PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Claude is ready to stop")
+    );
+    connection.send_cancel(&session_id).await;
+    let mut final_updates = Vec::new();
+    connection
+        .drain_after_cancel(prompt, &session_id, |event| final_updates.push(event))
+        .await;
+    assert!(
+        matches!(final_updates.as_slice(), [SessionEvent::AgentMessageChunk { text }] if text == "Final Claude update during Stop"),
+        "ACP-ORDER: a native agent's final update is drained before Stop settles: {final_updates:?}"
+    );
+
+    for (text, expected_rpc, expected_class, expected_kind) in [
+        (
+            "auth-failed fixture",
+            -32000,
+            "AUTHENTICATION",
+            "authentication_failed",
+        ),
+        ("rate-limited fixture", -32603, "RATE_LIMIT", "rate_limit"),
+    ] {
+        let prompt = connection.start_prompt(&session_id, text).await.unwrap();
+        let Err(Problem::Rpc(error)) = connection.next_prompt_frame(prompt, &session_id).await
+        else {
+            panic!("ACP-TYPED-EDGE: {text} should return a typed error");
+        };
+        assert_eq!(error.code, expected_rpc);
+        assert_eq!(error.failure.code.as_str(), expected_class);
+        assert_eq!(error.data.error_kind.as_deref(), Some(expected_kind));
+        match expected_class {
+            "AUTHENTICATION" => assert!(
+                error
+                    .failure
+                    .message
+                    .contains("Claude CLI credentials expired")
+            ),
+            "RATE_LIMIT" => assert_eq!(
+                error.data.rate_limit.unwrap().resets_at,
+                Some(1_900_000_000)
+            ),
+            _ => unreachable!(),
+        }
+        connection.clear_active_prompt();
+    }
+    for (message, answer, stop) in [
+        (
+            "Ask about checkout",
+            Some(vec![artifactize_acp::transport::QuestionAnswer {
+                choices: vec![0],
+                text: String::new(),
+            }]),
+            false,
+        ),
+        ("Ask about checkout then cancel", None, false),
+        ("Ask about checkout then stop", None, true),
+    ] {
+        let turn = connection.start_prompt(&session_id, message).await.unwrap();
+        let question = connection
+            .next_prompt_frame(turn, &session_id)
+            .await
+            .unwrap();
+        let PromptFrame::Question(question) = question else {
+            panic!(
+                "ACP-AGENT-QUESTIONS: expected Claude's typed question, not a permission card: {question:?}"
+            );
+        };
+        assert_eq!(question.fields[0].question, "Which checkout?");
+        if stop {
+            connection.send_cancel(&session_id).await;
+            assert!(
+                matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer"),
+                "ACP-ORDER: final text still arrives after Stop dismisses the question"
+            );
+            assert!(
+                matches!(
+                    connection
+                        .next_prompt_frame(turn, &session_id)
+                        .await
+                        .unwrap(),
+                    PromptFrame::Finished(StopReason::Cancelled)
+                ),
+                "ACP-AGENT-QUESTIONS: Stop dismisses the question and stops the native turn"
+            );
+            continue;
+        }
+        connection
+            .send_question_response(question.id, answer.as_deref())
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer")
+        );
+        assert!(matches!(
+            connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap(),
+            PromptFrame::Finished(StopReason::EndTurn)
+        ));
+    }
     drop(connection);
     process.terminate().await;
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
@@ -2113,6 +2522,27 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     assert_eq!(
         resumed.session_id, session_id,
         "ACP-BUILT-IN-CHAT: cold resume returns the same session"
+    );
+    drop(connection);
+    process.terminate().await;
+
+    std::fs::write(root.join("claude-startup-error"), "").unwrap();
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let Err(Problem::Rpc(error)) = connection.session_new(workspace, &[], None).await else {
+        panic!("ACP-TYPED-EDGE: Claude startup failure should not become an untyped error");
+    };
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.failure.code.as_str(), "AGENT_ERROR");
+    assert_eq!(
+        error.data.startup_failure_reason.as_deref(),
+        Some("cwd_unavailable")
+    );
+    assert!(
+        error
+            .failure
+            .message
+            .contains("Working directory is unavailable")
     );
     drop(connection);
     process.terminate().await;
@@ -2247,6 +2677,7 @@ async fn native_catalog_fixture() {
                     code.send("contract-native-code".into()).unwrap();
                 }).await.unwrap();
             }
+            "acp-sign-in" => acp_sign_in_case().await,
             other => panic!("unexpected native fixture {other}"),
         }
     }).await.unwrap();
@@ -2377,6 +2808,12 @@ async fn agent_answer(connection: &mut Connection, sid: &str, text: &str) -> Str
     loop {
         match connection.next_prompt_frame(prompt, sid).await.unwrap() {
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => answer.push_str(&text),
+            // What the agent reports about its session may come with a turn (ACP-SESSION-STATE).
+            PromptFrame::Update(
+                SessionEvent::CommandsUpdated { .. }
+                | SessionEvent::UsageUpdated { .. }
+                | SessionEvent::TitleUpdated { .. },
+            ) => {}
             PromptFrame::Finished(StopReason::EndTurn) => {
                 connection.clear_active_prompt();
                 return answer;

@@ -195,7 +195,7 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
             Line::Result(finished) => {
                 self.end_response(None);
                 self.deliver();
-                return record::turn_answer(finished).map(Some);
+                return record::turn_answer(*finished).map(Some);
             }
             _ => {}
         }

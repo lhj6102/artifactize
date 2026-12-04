@@ -10,6 +10,7 @@ use std::{
 
 use artifactize_acp::{
     ConfigCategory, ConfigSelection, ContentBlock, ToolContent, ToolLink, catalog,
+    transport::{Connection, McpServer, PromptFrame, QuestionAnswer, StopReason},
 };
 use serde_json::{Value, json};
 
@@ -121,11 +122,13 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     let second = json!({"cwd":workspace, "cursor":"page-two"});
     assert_eq!(
         records("codex-profile-list").collect::<Vec<_>>(),
-        [&first, &second, &first, &second, &first, &second],
+        [
+            &first, &second, &first, &second, &first, &second, &first, &second
+        ],
         "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
     );
     let configs: Vec<_> = records("codex-config-read").collect();
-    assert_eq!(configs.len(), 3);
+    assert_eq!(configs.len(), 4);
     assert!(
         configs
             .iter()
@@ -418,7 +421,16 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
 
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
-    let mut opened = connection.session_new(workspace, &[], None).await.unwrap();
+    let mcp = McpServer {
+        name: "chat_fixture".into(),
+        command: root.join("tools").join(executable_name("codex")),
+        args: vec![],
+        env: vec![],
+    };
+    let mut opened = connection
+        .session_new(workspace, std::slice::from_ref(&mcp), None)
+        .await
+        .unwrap();
     assert_mode(&opened.config_options, "agent");
     for unavailable in [
         "permission-profile::workspace",
@@ -447,7 +459,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
             .unwrap();
         assert_mode(&applied.live_options, selected);
         opened.config_options = applied.live_options;
-        agent_answer(&mut connection, &opened.session_id, selected).await;
+        mcp_turn(&mut connection, &opened.session_id, selected, root).await;
     }
     drop(connection);
     process.terminate().await;
@@ -467,6 +479,105 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     .await;
     drop(connection);
     process.terminate().await;
+
+    std::fs::write(root.join("mcp-name-collision"), "").unwrap();
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let collision = connection.session_new(workspace, &[mcp], None).await;
+    assert!(
+        matches!(&collision, Err(artifactize_acp::Problem::Rpc(error))
+        if error.code == -32602
+            && error.failure.message.contains("chat_fixture")
+            && error.failure.message.contains("both Codex and Chat")),
+        "ACP-CODEX-MCP: a native configured server collision is named before opening the thread: {collision:?}"
+    );
+    drop(connection);
+    process.terminate().await;
+}
+
+async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: &Path) {
+    let turn = connection.start_prompt(session, mode).await.unwrap();
+    let mut text = String::new();
+    let mut permissions = 0;
+    let mut questions = 0;
+    let mut withdrawn = None;
+    loop {
+        match connection.next_prompt_frame(turn, session).await.unwrap() {
+            PromptFrame::Permission(request) => {
+                permissions += 1;
+                assert_eq!(request.title, "Run MCP tool on chat_fixture");
+                let option = match mode {
+                    "read-only" => "allow_once",
+                    "workspace-write" => "reject_once",
+                    _ => panic!("ACP-CODEX-MCP: {mode} must not use a Chat MCP permission prompt"),
+                };
+                connection
+                    .send_permission_selected(request.rpc_id, option)
+                    .await
+                    .unwrap();
+            }
+            PromptFrame::Question(request) => {
+                questions += 1;
+                if request.fields[0].question == "Which scope?" {
+                    assert!(
+                        connection
+                            .send_question_response(
+                                request.id,
+                                Some(&[QuestionAnswer {
+                                    choices: vec![],
+                                    text: "This checkout".into(),
+                                }])
+                            )
+                            .await
+                            .unwrap()
+                    );
+                } else {
+                    assert_eq!(
+                        request.fields[0].question,
+                        "Should I reuse the previous scope?"
+                    );
+                    withdrawn = Some(request.id);
+                    std::fs::write(root.join("question-shown"), "").unwrap();
+                }
+            }
+            PromptFrame::QuestionWithdrawn(id) => {
+                assert_eq!(withdrawn.take(), Some(id));
+                assert!(
+                    !connection
+                        .send_question_response(
+                            id,
+                            Some(&[QuestionAnswer {
+                                choices: vec![],
+                                text: "Reply too late".into(),
+                            }])
+                        )
+                        .await
+                        .unwrap(),
+                    "ACP-AGENT-QUESTIONS: a withdrawn request cannot be answered"
+                );
+            }
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text: delta }) => {
+                text.push_str(&delta)
+            }
+            PromptFrame::Finished(StopReason::EndTurn) => break,
+            other => panic!("unexpected prompt frame: {other:?}"),
+        }
+    }
+    assert_eq!(text, CONTINUATION);
+    assert_eq!(
+        permissions,
+        usize::from(matches!(mode, "read-only" | "workspace-write")),
+        "ACP-CODEX-MCP: only user modes received approval cards"
+    );
+    assert_eq!(
+        questions,
+        if mode == "workspace-write" { 2 } else { 0 },
+        "ACP-AGENT-QUESTIONS: Codex user input is distinct from approval"
+    );
+    assert!(
+        withdrawn.is_none(),
+        "ACP-AGENT-QUESTIONS: the native request must settle before turn completion"
+    );
 }
 
 fn mode_selection(value: &str) -> ConfigSelection {

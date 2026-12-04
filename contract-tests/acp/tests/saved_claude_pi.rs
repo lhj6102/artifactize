@@ -15,7 +15,8 @@ use std::{
 use artifactize_acp::{
     AgentId, Inventory, State, catalog,
     transport::{
-        Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
+        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        verify_launch,
     },
     trust,
 };
@@ -52,6 +53,7 @@ fn native_case(agent: &str) {
         "claude-acp",
         "claude-agent-acp",
         "pi-acp",
+        "fixture-relay",
         "npm",
         "npx",
         "bunx",
@@ -414,7 +416,50 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
-    let reopened = connection.session_resume(PI, cwd, &[]).await.unwrap();
+    let relay = McpServer {
+        name: "workspace tools".into(),
+        command: cwd
+            .parent()
+            .unwrap()
+            .join("tools")
+            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX)),
+        args: vec!["fixture-relay-argument".into()],
+        env: Vec::new(),
+    };
+    let untrusted = McpServer {
+        command: cwd.join(".pi/settings.json"),
+        ..relay.clone()
+    };
+    assert!(
+        connection
+            .session_resume(PI, cwd, &[untrusted])
+            .await
+            .is_err(),
+        "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
+    );
+    let unsupported = McpServer {
+        args: vec![
+            "fixture-relay-argument".into(),
+            "fixture-relay-without-builtin-mcp".into(),
+        ],
+        ..relay.clone()
+    };
+    let unavailable = connection
+        .session_resume(PI, cwd, &[unsupported])
+        .await
+        .unwrap_err();
+    assert!(
+        unavailable
+            .to_string()
+            .contains("Chat plugins are unavailable in this Pi session"),
+        "ACP-PI-PLUGINS: explicit compatibility error if Pi did not load the integration: {unavailable}"
+    );
+    drop(connection);
+    child.terminate().await;
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
+    let reopened = connection.session_resume(PI, cwd, &[relay]).await.unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
     assert!(
@@ -428,6 +473,18 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     assert_eq!(operation(events, "pi-native-prompt")[0]["session"], PI);
     drop(connection);
     child.terminate().await;
+    let extensions = operation(events, "pi-mcp-extension");
+    assert_eq!(
+        extensions.len(),
+        2,
+        "ACP-PI-PLUGINS: only admitted plugin descriptors reach Pi's extension"
+    );
+    assert!(
+        extensions
+            .iter()
+            .all(|path| !Path::new(path.as_str().unwrap()).exists()),
+        "ACP-PI-PLUGINS: the Pi extension ends with the admitted child"
+    );
 }
 
 fn assert_replayed(history: &[SessionEvent]) {
@@ -452,6 +509,12 @@ async fn answer(connection: &mut Connection, session_id: &str) -> String {
             .unwrap()
         {
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => answer.push_str(&text),
+            // What the CLI reports about its session may come with a turn (ACP-SESSION-STATE).
+            PromptFrame::Update(
+                SessionEvent::CommandsUpdated { .. }
+                | SessionEvent::UsageUpdated { .. }
+                | SessionEvent::TitleUpdated { .. },
+            ) => {}
             PromptFrame::Finished(StopReason::EndTurn) => {
                 connection.clear_active_prompt();
                 return answer;

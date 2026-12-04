@@ -11,6 +11,9 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("--mode") if std::env::var_os("CHAT_FIXTURE_PI").is_some() => {
+            pi::rpc(&arguments, std::env::var_os("CHAT_FIXTURE_PI").unwrap())
+        }
         Some("update" | "--version") if std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").is_some() => {
             cli_update(&arguments)
         }
@@ -117,7 +120,12 @@ fn claude_models() -> Result<()> {
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
+    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").is_some();
     while let Some(request) = receive(&mut input)? {
+        if questions && request["type"] == "user" {
+            claude_questions::ask(&request, &mut input, &mut output)?;
+            continue;
+        }
         if request["type"] == "user"
             && let Some(root) = &activity
         {
@@ -153,7 +161,7 @@ fn claude_models() -> Result<()> {
             Some("initialize") => {
                 json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
             }
-            Some("get_settings") => json!({}),
+            Some("get_settings" | "interrupt") => json!({}),
             _ => return Err("unexpected Claude control request".into()),
         };
         send(
@@ -167,6 +175,8 @@ fn claude_models() -> Result<()> {
 }
 
 mod announcement;
+mod claude_questions;
+mod pi;
 mod platform;
 mod secrets;
 use secrets::{AGENT_SECRET, PLUGIN_SECRET, contains_managed};
@@ -206,6 +216,8 @@ fn agent() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let saved = cwd.join("native-sessions").is_file();
     let advertises_modes = cwd.join("native-modes").is_file();
+    let reports_state = cwd.join("session-state").is_file();
+    let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     let mut mode = "local-only";
     let mode_options = |mode| {
         json!([{"id":"mode", "name":"Mode", "category":"mode", "type":"select",
@@ -296,8 +308,31 @@ fn agent() -> Result<()> {
                         &request,
                         json!({"sessionId":"fixture", "configOptions":mode_options(mode)}),
                     )?;
+                } else if reports_state {
+                    answer(
+                        &mut output,
+                        &request,
+                        json!({"sessionId":"fixture","configOptions":[
+                            {"type":"select","id":"model","name":"Model","category":"model","currentValue":"small","options":[
+                                {"group":"fast","name":"Fast","options":[{"value":"small","name":"Small"}]},
+                                {"group":"deep","name":"Deep","options":[{"value":"large","name":"Large"}]}
+                            ]},
+                            {"type":"boolean","id":"fast","name":"Fast mode","currentValue":true}
+                        ]}),
+                    )?;
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+                }
+                // Like an adapter that reports its session once the open reply is out.
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"available_commands_update","availableCommands":[
+                                {"name":"compact","description":"Compact the conversation","input":{"hint":"[instructions]"}}
+                            ]}),
+                        ),
+                    )?;
                 }
             }
             Some("session/set_config_option") if advertises_modes => {
@@ -323,6 +358,21 @@ fn agent() -> Result<()> {
                         &mut output,
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"intentional fixture failure"}}),
                     )?;
+                    continue;
+                }
+                if prompt.ends_with("tool-only fixture") {
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"inspect","title":"Inspect workspace","kind":"read","status":"completed"}}}),
+                    )?;
+                    answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                    continue;
+                }
+                if let Some(reason) = ["refusal", "max_tokens", "max_turn_requests"]
+                    .into_iter()
+                    .find(|reason| prompt.ends_with(&format!("{reason} fixture")))
+                {
+                    answer(&mut output, &request, json!({"stopReason":reason}))?;
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
@@ -368,6 +418,39 @@ fn agent() -> Result<()> {
                             remaining -= 1;
                             if remaining == 0 {
                                 if cancelled {
+                                    if requests.len() == 2 {
+                                        while let Some(frame) = receive_peer(
+                                            &mut input,
+                                            &mut observations,
+                                            "acp",
+                                            Some(AGENT_SECRET),
+                                        )? {
+                                            if frame["method"] == "session/cancel" {
+                                                break;
+                                            }
+                                        }
+                                        chunk(&mut output, "Final text from the agent. ")?;
+                                        send(
+                                            &mut output,
+                                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"final","title":"Final tool update","kind":"read","status":"completed"}}}),
+                                        )?;
+                                        send(
+                                            &mut output,
+                                            json!({"jsonrpc":"2.0","id":"late-consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"late","title":"Late permission","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                                        )?;
+                                        // The late request must be answered without creating a user-facing card.
+                                        while let Some(frame) = receive_peer(
+                                            &mut input,
+                                            &mut observations,
+                                            "acp",
+                                            Some(AGENT_SECRET),
+                                        )? {
+                                            if frame["id"] == "late-consent" {
+                                                permission_reply(&frame, &mut observations)?;
+                                                break;
+                                            }
+                                        }
+                                    }
                                     answer(
                                         &mut output,
                                         &request,
@@ -528,7 +611,22 @@ fn agent() -> Result<()> {
                     chunk(&mut output, "UNEXPECTED_CREDENTIAL")?;
                 }
                 chunk(&mut output, "finish.")?;
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"session_info_update","title":"Agent named title"}),
+                        ),
+                    )?;
+                }
                 answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
+                // Reported after the turn, while the agent waits for its next prompt.
+                if reports_state {
+                    send(
+                        &mut output,
+                        state(json!({"sessionUpdate":"usage_update","used":900,"size":100_000})),
+                    )?;
+                }
                 if detached {
                     record(&mut observations, json!({"role":"finished-detached"}))?;
                 }
@@ -575,8 +673,10 @@ fn receive_peer(
 }
 
 fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Result<bool> {
-    if !matches!(response["id"].as_str(), Some("consent" | "other-consent"))
-        || response.get("method").is_some()
+    if !matches!(
+        response["id"].as_str(),
+        Some("consent" | "other-consent" | "late-consent")
+    ) || response.get("method").is_some()
     {
         return Ok(false);
     }

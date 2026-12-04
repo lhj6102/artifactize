@@ -1,6 +1,23 @@
+use std::{
+    io::{BufRead, Write},
+    process::Stdio,
+    time::Duration,
+};
+
+use artifactize_foundation::platform::process::resolved_command;
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf},
+    process::Child,
+    task::JoinHandle,
+    time::timeout,
+};
 
 use super::{Config, Updates, prompt, stop, wire};
+use crate::{
+    native::{self, CliIo, Kind, Link},
+    test_os,
+};
 
 #[test]
 fn claude_text_and_tools_reach_acp_once_and_in_order() {
@@ -124,13 +141,21 @@ fn maps_claude_terminal_reasons_and_auth_errors() {
             "cancelled",
         ),
     ] {
-        assert_eq!(stop(serde_json::from_value(event).unwrap()), Ok(reason));
+        assert_eq!(
+            stop(&serde_json::from_value(event).unwrap(), None, None),
+            Ok(reason)
+        );
     }
     let login =
         json!({"subtype": "success", "is_error": true, "result": "Not logged in · Run /login"});
+    let reply = stop(&serde_json::from_value(login).unwrap(), None, None)
+        .unwrap_err()
+        .frame(&json!(1));
+    assert_eq!(reply["error"]["code"], -32000);
+    assert_eq!(reply["error"]["data"]["errorKind"], "auth_required");
     assert_eq!(
-        stop(serde_json::from_value(login).unwrap()),
-        Err("Sign in with `claude auth login` and try again.".into())
+        reply["error"]["message"],
+        "Sign in with `claude auth login` and try again."
     );
 }
 
@@ -141,7 +166,7 @@ fn sends_native_multimodal_content_as_human_input() {
         json!({"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}),
         json!({"type": "resource", "resource": {"uri": "file:///notes.txt", "mimeType": "text/plain", "blob": "aGVsbG8="}}),
     ]).unwrap();
-    let message = wire::human_message("one", blocks);
+    let message = wire::human_message("one", blocks.content);
     assert_eq!(message["origin"], json!({"kind": "human"}));
     assert_eq!(
         message["message"]["content"],
@@ -272,4 +297,302 @@ fn a_tools_image_result_reaches_acp_as_an_image() {
         sent[1]["content"],
         json!([{"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}}])
     );
+}
+
+#[tokio::test]
+async fn advertises_commands_after_open_and_passes_mcp_prompt_to_cli() {
+    let commands = json!([
+        {"name":"clear"}, {"name":"cost"}, {"name":"keybindings-help"},
+        {"name":"login"}, {"name":"logout"}, {"name":"output-style:new"},
+        {"name":"release-notes"}, {"name":"todos"}, {"name":"two words"},
+        {"name":"/compact", "description":"Trim context", "argumentHint":"[instructions]", "builtin":true},
+        {"name":"compact", "description":"Duplicate"},
+        {"name":"display", "argumentHint":""},
+        {"name":"sample:describe (MCP)", "argumentHint":["<topic>", "[format]"]}
+    ]);
+    let compact =
+        json!({"name":"compact", "description":"Trim context", "input":{"hint":"[instructions]"}});
+    let mcp = json!({"name":"mcp:sample:describe", "description":"", "input":{"hint":"<topic> [format]"}});
+    let mut client = FakeCli::open(
+        commands,
+        &[(
+            &["/sample:describe (MCP) topic\nwith details", "/mcp:sample:unchanged"],
+            &[
+                json!({"type":"system", "subtype":"init", "slash_commands":["compact", "display", "sample:describe (MCP)"], "terminal_slash_commands":["display", "login"]}),
+                json!({"type":"result", "subtype":"success", "result":"Description from the command", "total_cost_usd":0.0}),
+            ],
+        )],
+        json!([compact, {"name":"display", "description":"", "input":null}, mcp]),
+    )
+    .await;
+
+    assert_eq!(
+        client
+            .prompt(&[
+                "/mcp:sample:describe topic\nwith details",
+                "/mcp:sample:unchanged"
+            ])
+            .await,
+        [
+            json!({"sessionUpdate":"available_commands_update", "availableCommands":[compact, mcp]}),
+            answer("Description from the command"),
+        ]
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn reports_context_usage_and_finishes_compaction_without_an_echo() {
+    let mut client = FakeCli::open(
+        json!([]),
+        &[
+            (
+                &["/review"],
+                &[
+                    json!({"type":"system", "subtype":"init", "model":"claude-fixture"}),
+                    json!({"type":"assistant", "message":{"model":"claude-fixture", "usage":{"input_tokens":900}}}),
+                    json!({"type":"assistant", "message":{"model":"claude-fixture", "usage":{
+                        "input_tokens":3, "output_tokens":5, "cache_read_input_tokens":11, "cache_creation_input_tokens":7
+                    }, "content":[{"type":"text", "text":"Review complete."}]}}),
+                    json!({"type":"assistant", "parent_tool_use_id":"subagent", "message":{"model":"claude-helper", "usage":{"input_tokens":8000}}}),
+                    json!({"type":"assistant", "message":{"model":"<synthetic>", "usage":{"input_tokens":0}}}),
+                    json!({"type":"result", "subtype":"success", "result":"Review complete.", "total_cost_usd":0.125,
+                        "modelUsage":{"claude-helper":{"contextWindow":200000}, "claude-fixture[1m]":{"contextWindow":1000000}}}),
+                ],
+            ),
+            (
+                &["/compact"],
+                &[
+                    json!({"type":"system", "subtype":"compact_boundary", "compact_metadata":{"trigger":"manual", "pre_tokens":26, "post_tokens":9}}),
+                    json!({"type":"result", "subtype":"success", "modelUsage":{"claude-fixture":{"contextWindow":-1}}}),
+                ],
+            ),
+            (
+                &["/compact keep the review"],
+                &[
+                    json!({"type":"system", "subtype":"compact_boundary", "compact_metadata":{"trigger":"manual", "pre_tokens":9}}),
+                    json!({"type":"result", "subtype":"success", "result":"Custom compaction summary.",
+                        "modelUsage":{"claude-helper":{"contextWindow":200000}}}),
+                ],
+            ),
+        ],
+        json!([]),
+    )
+    .await;
+
+    assert_eq!(
+        client.prompt(&["/review"]).await,
+        [
+            answer("Review complete."),
+            json!({"sessionUpdate":"usage_update", "used":26, "size":1000000,
+                "cost":{"amount":0.125, "currency":"USD"}}),
+        ]
+    );
+    let retained = json!({"sessionUpdate":"usage_update", "used":9, "size":1000000});
+    assert_eq!(
+        client.prompt(&["/compact"]).await,
+        [
+            retained.clone(),
+            answer("Context compacted."),
+            retained.clone()
+        ]
+    );
+    assert_eq!(
+        client.prompt(&["/compact keep the review"]).await,
+        [answer("Custom compaction summary."), retained]
+    );
+    client.close().await;
+}
+
+fn answer(text: &str) -> Value {
+    json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":text}})
+}
+
+const CLI_SCRIPT: &str = "ARTIFACTIZE_TEST_CLAUDE_STREAM";
+const CLI_READY: &str = "fake Claude ready";
+/// Bound waits for fixture frames so a wire regression fails rather than hanging the suite.
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct FakeCli {
+    child: Child,
+    bridge: JoinHandle<()>,
+    _cwd: tempfile::TempDir,
+    rx: BufReader<ReadHalf<DuplexStream>>,
+    tx: WriteHalf<DuplexStream>,
+    session: Value,
+}
+
+impl FakeCli {
+    async fn open(commands: Value, exchanges: &[(&[&str], &[Value])], expected: Value) -> Self {
+        let cwd = test_os::tempdir();
+        let mut command = resolved_command(
+            &test_os::current_executable(),
+            [
+                "--exact",
+                "native::claude::tests::fake_cli_process",
+                "--ignored",
+                "--nocapture",
+            ],
+        )
+        .unwrap();
+        command
+            .current_dir(cwd.path())
+            .env(
+                CLI_SCRIPT,
+                json!({"commands":commands, "exchanges":exchanges}).to_string(),
+            )
+            .kill_on_drop(true)
+            .hide_console_window()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        // Discard the test harness banner. The fixture won't write again until
+        // the bridge sends its first request, so there's no buffered CLI data.
+        timeout(FIXTURE_TIMEOUT, async {
+            while lines.next_line().await.unwrap().unwrap() != CLI_READY {}
+        })
+        .await
+        .unwrap();
+        let mut io = Some(CliIo {
+            stdout: lines.into_inner().into_inner(),
+            stdin: child.stdin.take().unwrap(),
+        });
+        let params = json!({"cwd":cwd.path(), "mcpServers":[]});
+        let (rx, tx, bridge) = native::start(
+            Kind::Claude,
+            cwd.path().to_owned(),
+            move |_| std::future::ready(Ok(Link::Cli(io.take().unwrap()))),
+            None,
+        );
+        let mut client = Self {
+            child,
+            bridge,
+            _cwd: cwd,
+            rx: BufReader::new(rx),
+            tx,
+            session: Value::Null,
+        };
+        client.send("session/new", params).await;
+        let opened = client.recv().await;
+        assert_eq!(opened["id"], 1, "reply before advertisement: {opened}");
+        assert!(opened["result"]["sessionId"].is_string(), "{opened}");
+        client.session = opened["result"]["sessionId"].clone();
+        let commands = client.recv().await;
+        assert_eq!(
+            client.update(commands),
+            json!({"sessionUpdate":"available_commands_update", "availableCommands":expected})
+        );
+        client
+    }
+
+    async fn prompt(&mut self, texts: &[&str]) -> Vec<Value> {
+        let prompt: Vec<_> = texts
+            .iter()
+            .map(|text| json!({"type":"text", "text":text}))
+            .collect();
+        self.send(
+            "session/prompt",
+            json!({"sessionId":self.session, "prompt":prompt}),
+        )
+        .await;
+        let mut updates = Vec::new();
+        loop {
+            let frame = self.recv().await;
+            if frame["id"] == 1 {
+                assert_eq!(frame["result"], json!({"stopReason":"end_turn"}), "{frame}");
+                return updates;
+            }
+            updates.push(self.update(frame));
+        }
+    }
+
+    fn update(&self, frame: Value) -> Value {
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        assert_eq!(frame["params"]["sessionId"], self.session);
+        frame["params"]["update"].clone()
+    }
+
+    async fn send(&mut self, method: &str, params: Value) {
+        let frame = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        self.tx
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        timeout(FIXTURE_TIMEOUT, self.rx.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn close(self) {
+        let Self {
+            mut child,
+            bridge,
+            rx,
+            tx,
+            ..
+        } = self;
+        drop((rx, tx));
+        timeout(FIXTURE_TIMEOUT, bridge).await.unwrap().unwrap();
+        assert!(
+            timeout(FIXTURE_TIMEOUT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in a subprocess with fixture input"]
+fn fake_cli_process() {
+    let Ok(script) = std::env::var(CLI_SCRIPT) else {
+        return;
+    };
+    let script: Value = serde_json::from_str(&script).unwrap();
+    let mut input = std::io::stdin().lock().lines();
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "\n{CLI_READY}").unwrap();
+    output.flush().unwrap();
+    let mut next = || -> Value { serde_json::from_str(&input.next().unwrap().unwrap()).unwrap() };
+    let mut emit = |frame: &Value| {
+        writeln!(output, "{frame}").unwrap();
+        output.flush().unwrap();
+    };
+    for (method, response) in [
+        ("initialize", json!({"commands":script["commands"]})),
+        ("get_settings", json!({})),
+    ] {
+        let request = next();
+        assert_eq!(request["type"], "control_request");
+        assert_eq!(request["request"]["subtype"], method);
+        emit(&json!({"type":"control_response", "response":{
+            "request_id":request["request_id"], "subtype":"success", "response":response
+        }}));
+    }
+    for exchange in script["exchanges"].as_array().unwrap() {
+        let request = next();
+        assert_eq!(request["type"], "user");
+        assert_eq!(request["message"]["role"], "user");
+        let expected: Vec<_> = exchange[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| json!({"type":"text", "text":text}))
+            .collect();
+        assert_eq!(request["message"]["content"], json!(expected));
+        for frame in exchange[1].as_array().unwrap() {
+            emit(frame);
+        }
+    }
+    assert!(input.next().is_none(), "unexpected extra CLI request");
+    // The bridge has closed its read end, so do not print a test harness summary.
+    std::process::exit(0);
 }

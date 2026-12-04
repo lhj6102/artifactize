@@ -142,7 +142,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 
 `{"run":"RUN_ID","summary":true}`로 Run 상태(`state`), 상태별 요청 수(`counts`), 조치가 필요한 요청(`requests_needing_action`), 승인할 요청(`waiting_signoffs`), Run 종료 시 충족하지 못한 의무(`unmet_obligations`)를 확인하세요. 조치 목록에는 요청 ID, eval ID, 요청 상태가 나옵니다. `BLOCKED`에는 진행을 막는 이유나 선행 조건도 표시합니다. `ERROR/SUPERSEDED`는 `ERROR` 건수에 포함하되 조치 목록에는 넣지 않습니다. 승인 목록에는 요청 ID, eval ID, 상태가 나옵니다. `DEFERRED` 승인은 사람에게 넘기고 에이전트는 승인 결과를 기다리지 않습니다. 자세한 내용은 Run 전체 기록 대신 `request_show`나 `request_logs`에서 해당 요청을 열어 보세요.
 
-실패한 요청이 생기거나 실행할 자동 평가가 없어지거나 Run이 끝날 때만 결과를 받으려면 `{"run":"RUN_ID","wait_for_action":true}`를 호출하세요. 요약의 `action`에 반환 이유를 표시합니다. `request_failed`는 요청 실패, `no_machine_work`는 자동 평가가 끝나고 승인만 남은 경우, `settled`는 Run 종료입니다. Task를 지원하지 않는 호스트에서는 최대 40초까지 기다립니다. `action`이 `null`이면 아직 조치할 일이 없습니다. Task를 지원하는 호스트는 Run에 연결된 Task를 먼저 받고, 완료 시 `notifications/tasks` 또는 `tasks/get`으로 요약을 받습니다. 대기를 취소하거나 연결을 끊어도 Run은 계속 실행됩니다.
+실패한 요청이 생기거나 실행할 자동 eval가 없어지거나 Run이 끝날 때만 결과를 받으려면 `{"run":"RUN_ID","wait_for_action":true}`를 호출하세요. 요약의 `action`에 반환 이유를 표시합니다. `request_failed`는 요청 실패, `no_machine_work`는 자동 eval가 끝나고 승인만 남은 경우, `settled`는 Run 종료입니다. Task를 지원하지 않는 호스트에서는 최대 40초까지 기다립니다. `action`이 `null`이면 아직 조치할 일이 없습니다. Task를 지원하는 호스트는 Run에 연결된 Task를 먼저 받고, 완료 시 `notifications/tasks` 또는 `tasks/get`으로 요약을 받습니다. 대기를 취소하거나 연결을 끊어도 Run은 계속 실행됩니다.
 
 호스트가 MCP Tasks 확장(2026-07-28)을 지원한다고 알리면 `verify`는 Task를 반환합니다. Run ID는 `_meta["dev.artifactize/run"]`에 들어 있습니다. Run이 끝나면 결과가 `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, `ERROR` 중 무엇이든 Task 상태는 `completed`가 됩니다. 완료 결과에는 `run`과 `outcome`이 담깁니다. Run을 직접 취소한 경우 `outcome`은 `CANCELLED`입니다. `failed`는 JSON-RPC 오류, `cancelled`는 Task 자체를 취소했다는 뜻입니다. Task를 취소해도 Run은 취소되지 않습니다.
 

@@ -5,7 +5,7 @@ use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bump the supported range only for an incompatible client/daemon protocol change.
-pub const REVISION: u16 = 1;
+pub const REVISION: u16 = 2;
 /// Bound allocation on each frame. A full replay is sent in separately paged frames.
 const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
 
@@ -107,6 +107,12 @@ pub enum Request {
         request: String,
         choice: String,
     },
+    AnswerQuestion {
+        id: SessionId,
+        request: String,
+        /// None cancels the question without stopping the turn.
+        answers: Option<Vec<QuestionAnswer>>,
+    },
     Catalog,
     Probe {
         agent: AgentId,
@@ -165,6 +171,10 @@ pub enum Request {
         /// The workspace the sign-in is read for: a CLI found inside it never runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<PathBuf>,
+        /// The ACP sign-in method a Registry or custom agent advertised; a built-in agent
+        /// signs in with its own CLI and takes none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
     },
     SignInState {
         id: String,
@@ -225,6 +235,8 @@ pub enum Reply {
     ReplayStart {
         session: Box<Session>,
         live_config_options: Vec<ConfigOption>,
+        #[serde(default, skip_serializing_if = "AgentState::is_empty")]
+        agent: AgentState,
         handoff_from: Option<String>,
         cursor: u64,
     },

@@ -1,5 +1,7 @@
 //! Pi's newline-delimited JSON transport, including ordered RPC replies and events.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use tokio::{
@@ -7,7 +9,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
 };
 
-use super::{PermissionRequest, Result, conversation::Event};
+use super::{PermissionRequest, Result, conversation::Event, pi_error};
 
 /// Share the ACP frame bound: a Pi line may carry a full message, not just a delta.
 const MAX_LINE: usize = crate::wire::LINE_BYTES as usize;
@@ -23,11 +25,17 @@ pub(super) struct Rpc<W = ChildStdin, R = ChildStdout> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Command {
     Abort,
+    Compact,
+    ExportHtml,
     GetAvailableModels,
     GetAvailableThinkingLevels,
+    GetCommands,
+    GetSessionStats,
     GetState,
     Prompt,
+    SetAutoCompaction,
     SetModel,
+    SetSessionName,
     SetThinkingLevel,
     SwitchSession,
     #[serde(other)]
@@ -71,12 +79,13 @@ pub(super) struct Reply {
 impl Reply {
     pub fn data<T: DeserializeOwned>(self) -> Result<T> {
         if !self.success {
-            return Err(self
-                .error
-                .unwrap_or_else(|| format!("Pi RPC {:?} failed.", self.command)));
+            return Err(pi_error(
+                self.error
+                    .unwrap_or_else(|| format!("Pi RPC {:?} failed.", self.command)),
+            ));
         }
         serde_json::from_str(self.data.as_deref().map_or("null", RawValue::get))
-            .map_err(|error| format!("Invalid Pi RPC {:?} result: {error}", self.command))
+            .map_err(|error| format!("Invalid Pi RPC {:?} result: {error}", self.command).into())
     }
 
     pub fn matches(&self, id: &str, command: Command) -> bool {
@@ -100,7 +109,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
         self.stdin
             .write_all(&bytes)
             .await
-            .map_err(|error| format!("Cannot write Pi RPC request: {error}"))
+            .map_err(|error| format!("Cannot write Pi RPC request: {error}").into())
     }
 
     pub async fn start(&mut self, command: Command, mut fields: Value) -> Result<String> {
@@ -117,18 +126,55 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
         command: Command,
         fields: Value,
     ) -> Result<T> {
+        self.request_observing(command, fields, |_| {}).await
+    }
+
+    pub async fn request_observing<T: DeserializeOwned>(
+        &mut self,
+        command: Command,
+        fields: Value,
+        observe: impl FnMut(&PermissionRequest) + Send,
+    ) -> Result<T> {
         let id = self.start(command, fields).await?;
+        self.reply(&id, command, observe, drop).await
+    }
+
+    /// These reads are auxiliary: an old or unresponsive Pi must not stall a turn for them.
+    pub async fn query<T: DeserializeOwned>(
+        &mut self,
+        command: Command,
+        on_event: impl FnMut(Event),
+    ) -> Result<T> {
+        // Use pi-acp's one-second context usage deadline for both display queries.
+        const DISPLAY_TIMEOUT: Duration = Duration::from_secs(1);
+        let id = self.start(command, serde_json::json!({})).await?;
+        // Do not interrupt the request write. Reads preserve partial lines on cancellation,
+        // and unique IDs distinguish a late display reply from subsequent requests.
+        tokio::time::timeout(DISPLAY_TIMEOUT, self.reply(&id, command, |_| {}, on_event))
+            .await
+            .map_err(|_| format!("Pi RPC {command:?} timed out."))?
+    }
+
+    async fn reply<T: DeserializeOwned>(
+        &mut self,
+        id: &str,
+        command: Command,
+        mut observe: impl FnMut(&PermissionRequest),
+        mut on_event: impl FnMut(Event),
+    ) -> Result<T> {
         loop {
             match self.read().await? {
-                Frame::Response(reply) if reply.matches(&id, command) => {
+                Frame::Response(reply) if reply.matches(id, command) => {
                     return reply.data();
                 }
                 Frame::ExtensionUiRequest(request) => {
+                    observe(&request);
                     if let Some(reply) = request.cancel() {
                         self.send(reply).await?;
                     }
                 }
-                _ => {}
+                Frame::Event(event) => on_event(event),
+                Frame::Response(_) => {}
             }
         }
     }
@@ -162,7 +208,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
                     Err(error) if !looked_like_rpc && (error.is_syntax() || error.is_eof()) => {
                         continue;
                     }
-                    Err(error) => return Err(format!("Invalid Pi RPC message: {error}")),
+                    Err(error) => return Err(format!("Invalid Pi RPC message: {error}").into()),
                 }
             }
         }

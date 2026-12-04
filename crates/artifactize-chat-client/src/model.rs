@@ -82,17 +82,86 @@ pub struct ConfigChoice {
     /// True when the choice represents an agent-native auto-approval / bypass mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_warning: bool,
+    /// The heading the agent lists this value under, for an option whose values are grouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
-/// One typed select `configOption` exposed to Chat and Settings.
+/// How a `configOption` is chosen: one value of a list, or on and off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigKind {
+    #[default]
+    Select,
+    /// Its values, and its two choices, are `"false"` and `"true"`.
+    Boolean,
+}
+
+impl ConfigKind {
+    pub fn is_select(&self) -> bool {
+        *self == Self::Select
+    }
+}
+
+/// One typed `configOption` exposed to Chat and Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub category: ConfigCategory,
+    #[serde(default, skip_serializing_if = "ConfigKind::is_select")]
+    pub kind: ConfigKind,
     pub current_value: String,
     pub choices: Vec<ConfigChoice>,
+}
+
+/// A slash command a session's agent offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCommand {
+    /// The name without its leading `/`.
+    pub name: String,
+    pub description: String,
+    /// What the command takes after its name, when it takes anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// How much of its context window a session uses, as its agent reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsageCost>,
+}
+
+/// What a session cost so far, in the currency its agent names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// What a session's agent last reported about it besides the conversation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<AgentCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ContextUsage>,
+}
+
+impl AgentState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One user-selected `configOption` pair stored on `ChatTarget::Acp`.
@@ -252,6 +321,40 @@ pub enum ToolKind {
     Edit,
     Command,
     Other,
+}
+
+/// One question in a bundled agent's form. Choices use their list positions
+/// so the user's selection does not have to round-trip through display text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionField {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multiple: bool,
+    pub allows_text: bool,
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// A live answer sent to the agent, never recorded as a conversation event.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub choices: Vec<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuestionStatus {
+    Pending,
+    Answered,
+    Cancelled,
 }
 
 /// Status of a permission request visible to attached clients.
@@ -428,6 +531,12 @@ pub enum Block {
     },
     Plan {
         steps: Vec<PlanStep>,
+    },
+    Question {
+        question_id: String,
+        fields: Vec<QuestionField>,
+        blocking: bool,
+        status: QuestionStatus,
     },
     Permission {
         permission_id: String,
@@ -609,6 +718,9 @@ pub struct View {
     pub session: Session,
     pub turns: Vec<Turn>,
     pub live_config_options: Vec<ConfigOption>,
+    /// What the session's agent reported: its commands and context usage.
+    #[serde(default, skip_serializing_if = "AgentState::is_empty")]
+    pub agent: AgentState,
     pub handoff_from: Option<String>,
 }
 
@@ -626,10 +738,23 @@ pub struct BranchListing {
     rename_all_fields = "camelCase"
 )]
 pub enum Item {
-    TextDelta { text: String, thought: bool },
-    User { text: String },
-    Block { block: Box<Block> },
-    TurnEnded { state: TurnState },
+    TextDelta {
+        text: String,
+        thought: bool,
+    },
+    User {
+        text: String,
+    },
+    Block {
+        block: Box<Block>,
+    },
+    QuestionSettled {
+        question_id: String,
+        status: QuestionStatus,
+    },
+    TurnEnded {
+        state: TurnState,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,6 +776,8 @@ pub enum Follow {
     State {
         session: Box<Session>,
         live_config_options: Vec<ConfigOption>,
+        #[serde(default, skip_serializing_if = "AgentState::is_empty")]
+        agent: AgentState,
     },
     Removed,
 }

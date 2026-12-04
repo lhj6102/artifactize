@@ -19,6 +19,8 @@ use rig_core::message::Message;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use artifactize_acp::transport::{IncomingQuestion, QuestionId};
+
 use crate::{
     agent::{
         self, CHAT_TURN_TIMEOUT,
@@ -28,7 +30,10 @@ use crate::{
             DeliveryKind, DeliveryState, HandoffEvent, Kind, Recorder, TerminalOutput,
         },
     },
-    chat::{Outcome, ToolKind, Turn},
+    chat::{
+        Outcome, ToolKind, Turn,
+        questions::{self, Questions},
+    },
     repository,
     store::{
         Receipts,
@@ -91,6 +96,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub owner: &'a Owner,
     pub pool: &'a Arc<Pool>,
     pub permission_notify: &'a Arc<Notify>,
+    pub questions: &'a Questions,
     pub turn_cancel: &'a CancellationToken,
 }
 
@@ -347,16 +353,19 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         }
     };
 
+    child.follow_state(input.receipts, &input.plugin_turn.change);
+
     let turn_res = execute_on_child(
         &input,
         &mut child,
         is_fresh_child,
-        (
-            load_remote_id.as_deref(),
-            binding
+        Reopen {
+            remote_id: load_remote_id.as_deref(),
+            pending_fork: binding
                 .as_ref()
                 .and_then(|binding| binding.pending_fork.as_deref()),
-        ),
+            handoff_owed: binding.as_ref().is_some_and(|binding| binding.handoff_owed),
+        },
         mcp_servers,
         generation,
         current_warm_owner,
@@ -442,6 +451,27 @@ struct CompletedTurn {
     can_park_warm: bool,
 }
 
+/// The remote session a turn may reopen instead of starting one.
+struct Reopen<'a> {
+    remote_id: Option<&'a str>,
+    pending_fork: Option<&'a str>,
+    /// The session was opened on a slash command and still owes its preamble.
+    handoff_owed: bool,
+}
+
+/// A prompt whose first word is a `/name`: the agent reads it as a command only when it comes
+/// first, so it is sent as typed. A path such as `/home/me/file` holds a second `/` and is text.
+pub(crate) fn is_slash_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or_default();
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_alphanumeric() || first == '$')
+        && !name.contains('/')
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Turn execution binds the prepared ACP child, MCP servers, CAS receipts and recorder in one linear lifecycle"
@@ -450,7 +480,11 @@ async fn execute_on_child(
     input: &AcpTurnInput<'_>,
     child: &mut WarmChild,
     is_fresh_child: bool,
-    (load_remote_id, pending_fork): (Option<&str>, Option<&str>),
+    Reopen {
+        remote_id: load_remote_id,
+        pending_fork,
+        handoff_owed: owed_before,
+    }: Reopen<'_>,
     mcp_servers: &[super::transport::McpServer],
     generation: u64,
     current_warm_owner: WarmOwner,
@@ -470,7 +504,7 @@ async fn execute_on_child(
             () = cancel.cancelled() => {
                 return Err((Failure::cancelled(), false));
             }
-            res = child.connection.initialize() => res.map_err(|p| (Failure::from(p), true))?,
+            res = child.connection.initialize() => res.map_err(acp_failure)?,
         };
         init.capabilities
     } else {
@@ -502,15 +536,15 @@ async fn execute_on_child(
                 used_load = true;
                 session
             }
-            Err(
-                problem @ (Problem::SignedOut { .. }
-                | Problem::Quota { .. }
-                | Problem::RateLimit { .. }),
-            ) => {
-                return Err((Failure::from(problem), true));
-            }
             Err(problem) => {
-                load_fallback_reason = Some(redactor.redact_all(&Failure::from(problem).message));
+                let error = acp_failure(problem);
+                if matches!(
+                    error.0.code,
+                    Code::Authentication | Code::Quota | Code::RateLimit
+                ) {
+                    return Err(error);
+                }
+                load_fallback_reason = Some(redactor.redact_all(&error.0.message));
                 // Fall back to `session/new` + Handoff cleanly on the same child and surface the reset explicitly.
                 let sys = capabilities
                     .system_prompt_append
@@ -521,7 +555,7 @@ async fn execute_on_child(
                         return Err((Failure::cancelled(), false));
                     }
                     res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
-                        res.map_err(|p| (Failure::from(p), true))?
+                        res.map_err(acp_failure)?
                     }
                 }
             }
@@ -536,10 +570,26 @@ async fn execute_on_child(
                 return Err((Failure::cancelled(), false));
             }
             res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
-                res.map_err(|p| (Failure::from(p), true))?
+                res.map_err(acp_failure)?
             }
         }
     };
+
+    // A fresh session starts with a preamble: the guardrails when the agent cannot take them as
+    // its system prompt, and a handoff of the prior turns. A slash command goes alone, and the
+    // preamble waits for the session's next ordinary prompt.
+    let command = is_slash_command(input.user_text);
+    let preamble_due = !used_load || owed_before;
+    let handoff_text = if preamble_due {
+        handoff::build_handoff(input.prior_turns, input.moved_from, input.worktree).map(|text| {
+            let redacted = redactor.redact_all(&text);
+            bound_text(&redacted, handoff::HANDOFF_MAX_BYTES).0
+        })
+    } else {
+        None
+    };
+    let handoff_owed =
+        command && preamble_due && (handoff_text.is_some() || !capabilities.system_prompt_append);
 
     // Persist `remote_session_id` with `generation` CAS, never storing a session ID that carries
     // a known secret (`C-ACP-EDGE-ISOLATION`).
@@ -556,6 +606,7 @@ async fn execute_on_child(
         settled_send,
         runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
         warm_owner: Some(current_warm_owner),
+        handoff_owed,
     };
     // A failed CAS means the binding changed since this turn read it, a target change among
     // others: the session it opened is not this Chat's any more, so nothing is prompted on it.
@@ -564,7 +615,23 @@ async fn execute_on_child(
         .save_acp_binding_cas(input.session_id, expected_prev_gen, updated_binding)
         .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            child.bind_state(&opened.session_id);
+            if !used_load
+                && input
+                    .receipts
+                    .record_agent_state(
+                        input.session_id,
+                        &opened.session_id,
+                        Default::default(),
+                        true,
+                    )
+                    .await
+                    == Ok(true)
+            {
+                input.plugin_turn.change.notify_waiters();
+            }
+        }
         Ok(false) => {
             return Err((
                 Failure::new(
@@ -621,16 +688,9 @@ async fn execute_on_child(
 
     // 4. Build prompt: cold starts inject deterministic 128 KiB Handoff (redacted, then re-bounded
     //    to 128 KiB so `[REDACTED]` expansions cannot exceed the limit) & record Handoff event.
-    let prompt_text = if used_load {
+    let prompt_text = if command || !preamble_due {
         input.user_text.to_owned()
     } else {
-        let handoff_text =
-            handoff::build_handoff(input.prior_turns, input.moved_from, input.worktree).map(
-                |text| {
-                    let redacted = redactor.redact_all(&text);
-                    bound_text(&redacted, handoff::HANDOFF_MAX_BYTES).0
-                },
-            );
         if let Some(prev_label) = input.previous_engine_label
             && !input.prior_turns.is_empty()
         {
@@ -651,7 +711,7 @@ async fn execute_on_child(
         )
     };
 
-    let prompt_text = if skills.is_empty() {
+    let prompt_text = if command || skills.is_empty() {
         prompt_text
     } else {
         format!("{skills}\n\n{prompt_text}")
@@ -743,6 +803,7 @@ async fn execute_on_child(
     let mut text_redactor = redactor.clone();
     let mut thought_redactor = redactor.clone();
     let mut pending_perms: BTreeMap<String, PendingPermissionSlot> = BTreeMap::new();
+    let mut pending_question: Option<PendingQuestion<'_>> = None;
     let mut budget_started: Option<StdInstant> = Some(StdInstant::now());
 
     enum Interrupt {
@@ -752,9 +813,14 @@ async fn execute_on_child(
         CheckReceipts,
     }
 
+    let mut stderr_classify = true;
     let loop_result: Result<StopReason, Failure> = loop {
-        // Pause TURN_TIMEOUT while any PENDING permission row is open.
-        if pending_perms.is_empty() {
+        // User decisions do not consume the agent’s time budget.
+        if pending_perms.is_empty()
+            && !pending_question
+                .as_ref()
+                .is_some_and(|question| question.blocking)
+        {
             if budget_started.is_none() {
                 budget_started = Some(StdInstant::now());
             }
@@ -774,8 +840,8 @@ async fn execute_on_child(
             }
         };
 
-        let watch_permissions =
-            !pending_perms.is_empty() && !child.connection.is_prompt_end_queued();
+        let watch_permissions = (!pending_perms.is_empty() || pending_question.is_some())
+            && !child.connection.is_prompt_end_queued();
         let interrupt = async {
             tokio::select! {
                 biased;
@@ -803,6 +869,33 @@ async fn execute_on_child(
                 {
                     cancel.cancel();
                     break Err(Failure::cancelled());
+                }
+                if !child.connection.is_prompt_end_queued()
+                    && let Some(question) = pending_question.as_ref()
+                    && let Some(response) = question.live.take_response()
+                {
+                    let question = pending_question.take().expect("one live question");
+                    let answers = match response {
+                        questions::Response::Answer(answers) => Some(answers),
+                        questions::Response::Cancel => None,
+                    };
+                    let sent = child
+                        .connection
+                        .send_question_response(question.rpc, answers.as_deref())
+                        .await;
+                    question.settle(
+                        recorder,
+                        if matches!(&sent, Ok(true)) && answers.is_some() {
+                            client::QuestionStatus::Answered
+                        } else {
+                            client::QuestionStatus::Cancelled
+                        },
+                    );
+                    if let Err(problem) = sent
+                        && !child.connection.is_prompt_end_queued()
+                    {
+                        break Err(Failure::from(problem));
+                    }
                 }
                 if !pending_perms.is_empty()
                     && !child.connection.is_prompt_end_queued()
@@ -872,15 +965,56 @@ async fn execute_on_child(
                     break Err(error);
                 }
             }
+            Ok(Continue(PromptFrame::Question(question))) => {
+                if pending_question.is_some() {
+                    break Err(Failure::new(
+                        Code::ProviderError,
+                        "The bundled agent opened overlapping questions.",
+                    ));
+                }
+                let tail = thought_redactor.release();
+                state.push_thought(&tail, recorder);
+                let tail = text_redactor.release();
+                state.push_text(&tail, recorder);
+                state.flush_prose_segment(recorder);
+                match admit_question(input, question, &mut state, recorder) {
+                    Ok(Ok(question)) => pending_question = Some(question),
+                    Ok(Err(rpc)) => {
+                        if let Err(problem) =
+                            child.connection.send_question_response(rpc, None).await
+                        {
+                            break Err(Failure::from(problem));
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            Ok(Continue(PromptFrame::QuestionWithdrawn(id))) => {
+                if pending_question
+                    .as_ref()
+                    .is_some_and(|question| question.rpc == id)
+                    && let Some(question) = pending_question.take()
+                {
+                    question.settle(recorder, client::QuestionStatus::Cancelled);
+                }
+            }
             Ok(Continue(PromptFrame::Finished(reason))) => break Ok(reason),
-            Err(problem) => break Err(Failure::from(problem)),
+            Err(problem) => {
+                let (failure, unclassified) = acp_failure(problem);
+                stderr_classify = unclassified;
+                break Err(failure);
+            }
         }
     };
 
-    child.connection.clear_active_prompt();
+    let question_was_open = pending_question.is_some();
+    if let Some(question) = pending_question {
+        let rpc = question.rpc;
+        question.settle(recorder, client::QuestionStatus::Cancelled);
+        let _ = child.connection.send_question_response(rpc, None).await;
+    }
 
-    // Flush trailing redactor windows and record final assistant prose in `Kind::Message`.
-    state.flush_all(&mut text_redactor, &mut thought_redactor, recorder);
+    child.connection.clear_active_prompt();
 
     // Cancel any leftover pending permissions before draining or stopping: their rows first,
     // so no responder can select one the agent is then told was cancelled. Any leftover open
@@ -928,17 +1062,26 @@ async fn execute_on_child(
         }
     }
 
+    if matches!(&loop_result, Err(failure) if failure.code == Code::Cancelled) {
+        child.connection.send_cancel(&opened.session_id).await;
+        child
+            .connection
+            .drain_after_cancel(prompt_req_id, &opened.session_id, |event| {
+                state.apply_event(
+                    event,
+                    &redactor,
+                    &mut text_redactor,
+                    &mut thought_redactor,
+                    recorder,
+                );
+            })
+            .await;
+    }
+    // Keep streaming redaction and prose assembly active until the last update, even on Stop.
+    state.flush_all(&mut text_redactor, &mut thought_redactor, recorder);
+
     match loop_result {
         Ok(StopReason::EndTurn) => {
-            if state.answer.is_empty() {
-                return Err((
-                    Failure::new(
-                        Code::ProviderError,
-                        format!("{} ended without a Chat answer.", input.launch.name()),
-                    ),
-                    true,
-                ));
-            }
             // Redacted whole: a secret split across text on either side of a tool call joins
             // again here.
             let answer = redactor.redact_all(&state.answer);
@@ -946,7 +1089,8 @@ async fn execute_on_child(
             if let Err(error) = recorder.check_saved() {
                 return Err((Failure::from(error), false));
             }
-            let can_park_warm = permissions_quiescent && input.plugins.is_empty();
+            let can_park_warm =
+                permissions_quiescent && !question_was_open && input.plugins.is_empty();
             Ok(CompletedTurn {
                 answer: bounded_answer,
                 remote_session_id: opened.session_id,
@@ -955,39 +1099,112 @@ async fn execute_on_child(
         }
         Ok(StopReason::Cancelled) => Err((Failure::cancelled(), false)),
         Ok(StopReason::Refusal) => Err((
-            Failure::from(Problem::Quota {
-                agent: input.launch.name().to_owned(),
-            }),
+            Failure::new(
+                Code::Refusal,
+                format!("{} refused the request.", input.launch.name()),
+            ),
             false,
         )),
-        Ok(StopReason::MaxTokens | StopReason::MaxTurnRequests) => Err((
+        Ok(StopReason::MaxTokens) => Err((
             Failure::new(
-                Code::BudgetExceeded,
-                format!(
-                    "{} ended the turn at its output or request limit.",
-                    input.launch.name()
-                ),
+                Code::MaxTokens,
+                format!("{} reached its output token limit.", input.launch.name()),
+            ),
+            false,
+        )),
+        Ok(StopReason::MaxTurnRequests) => Err((
+            Failure::new(
+                Code::MaxTurnRequests,
+                format!("{} reached its turn request limit.", input.launch.name()),
             ),
             false,
         )),
         Ok(StopReason::Other) => Err((
             Failure::new(
                 Code::ProviderError,
-                format!("{} ended without a Chat answer.", input.launch.name()),
+                format!(
+                    "{} reported an unrecognized turn ending.",
+                    input.launch.name()
+                ),
             ),
             true,
         )),
-        Err(failure) => {
-            if failure.code == Code::Cancelled {
-                child.connection.send_cancel(&opened.session_id).await;
-                let _ = child
-                    .connection
-                    .drain_after_cancel(prompt_req_id, &opened.session_id)
-                    .await;
-            }
-            Err((failure, true))
-        }
+        Err(failure) => Err((failure, stderr_classify)),
     }
+}
+
+/// Stderr may explain a process or transport error, but cannot replace a reported RPC cause.
+fn acp_failure(problem: Problem) -> (Failure, bool) {
+    let unclassified = !matches!(problem, Problem::Rpc(_));
+    (problem.into(), unclassified)
+}
+
+struct PendingQuestion<'a> {
+    rpc: QuestionId,
+    live: questions::Live<'a>,
+    blocking: bool,
+}
+
+impl PendingQuestion<'_> {
+    fn settle(self, recorder: &mut Recorder, status: client::QuestionStatus) {
+        let question_id = self.live.id.clone();
+        drop(self.live);
+        recorder.event(Kind::AcpQuestionSettled {
+            question_id,
+            status,
+        });
+    }
+}
+
+fn admit_question<'a>(
+    input: &AcpTurnInput<'a>,
+    question: IncomingQuestion,
+    state: &mut TurnAccumulator,
+    recorder: &mut Recorder,
+) -> Result<Result<PendingQuestion<'a>, QuestionId>, Failure> {
+    let question_id = agent::uuid()?;
+    let fields = question
+        .fields
+        .iter()
+        .map(|field| client::QuestionField {
+            header: field.header.clone(),
+            question: field.question.clone(),
+            multiple: field.multiple,
+            allows_text: field.allows_text,
+            secret: field.secret,
+            options: field
+                .options
+                .iter()
+                .map(|option| client::QuestionOption {
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let live = input.questions.open(
+        input.session_id,
+        question_id.clone(),
+        question.fields,
+        question.blocking,
+        input.turn_cancel.clone(),
+    );
+    if !state.record_display(
+        recorder,
+        Kind::AcpQuestion {
+            question_id,
+            fields,
+            blocking: question.blocking,
+        },
+    ) {
+        return Ok(Err(question.id));
+    }
+    recorder.check_saved().map_err(Failure::from)?;
+    Ok(Ok(PendingQuestion {
+        rpc: question.id,
+        live,
+        blocking: question.blocking,
+    }))
 }
 
 struct PendingPermissionSlot {
@@ -1632,9 +1849,13 @@ impl TurnAccumulator {
                     },
                 );
             }
+            // Session state is not conversation: the session's follower keeps it.
             SessionEvent::UserMessageChunk { .. }
             | SessionEvent::ConfigOptionsUpdated { .. }
-            | SessionEvent::ModeChanged { .. } => {}
+            | SessionEvent::ModeChanged { .. }
+            | SessionEvent::CommandsUpdated { .. }
+            | SessionEvent::UsageUpdated { .. }
+            | SessionEvent::TitleUpdated { .. } => {}
         }
     }
 }

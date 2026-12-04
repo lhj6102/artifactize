@@ -363,7 +363,7 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
                 }
                 _ => {}
             }
-            Ok::<_, String>(())
+            Ok::<_, super::Error>(())
         })();
         if projected.is_err() {
             history.truncated |= truncated;

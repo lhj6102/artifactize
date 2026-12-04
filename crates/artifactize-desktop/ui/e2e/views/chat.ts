@@ -222,6 +222,25 @@ export class Chat {
     return facts;
   }
 
+  async question(text: string, state: "Waiting for your answer" | "Answered" | "Cancelled"): Promise<void> {
+    await holds(this.browser, () => this.browser.execute((log, question, status) => {
+      const card = [...document.querySelectorAll(`${log} [aria-label="Agent question"]`)].at(-1);
+      return !!card?.textContent?.includes(question) && card.querySelector('[role="status"]')?.textContent?.trim() === status;
+    }, LOG, text, state), `the latest agent question about ${text} is ${state}`);
+  }
+
+  async answerQuestion(option: string): Promise<void> {
+    const form = this.browser.$(`${LOG} [aria-label="Agent question"] form`);
+    await form.$(`label*=${option}`).click();
+    const answer = form.$("button=Answer");
+    await answer.waitForEnabled();
+    await answer.click();
+  }
+
+  async cancelQuestion(): Promise<void> {
+    await this.browser.$(`${LOG} [aria-label="Agent question"] form`).$("button=Cancel question").click();
+  }
+
   /** Search the sessions: Search in the Pane's top row turns into its field, then the text. */
   async filter(text: string): Promise<void> {
     const field = '[aria-label="Chats"] input[aria-label="Search chats"]';
@@ -338,6 +357,33 @@ export class Chat {
     await send.waitForEnabled({ timeoutMsg: "Send is enabled for the typed message" });
     await send.click();
     if (conversation) await this.says(text);
+  }
+
+  /** Type `typed` in the composer and choose the command `name` from the list it opens;
+   * returns what the composer then holds. */
+  async command(typed: string, name: string): Promise<string> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    await fill(this.browser, `${MAIN} textarea[aria-label="Message"]`, typed);
+    const option = this.browser.$(`${MAIN} [role="listbox"][aria-label="Commands"]`).$(`button[role="option"]*=/${name}`);
+    await option.waitForDisplayed({ timeoutMsg: `the composer lists /${name}` });
+    await option.click();
+    await holds(this.browser, async () => (await composer.getValue()).startsWith(`/${name}`), `the composer holds /${name}`);
+    return composer.getValue();
+  }
+
+  /** Send what the composer holds. */
+  async sendTyped(): Promise<void> {
+    const send = this.browser.$(`${MAIN} button[aria-label="Send (Enter)"]`);
+    await send.waitForEnabled({ timeoutMsg: "Send is enabled for the typed message" });
+    await send.click();
+  }
+
+  /** The composer's context gauge, as it reads aloud, once `holds` it. */
+  async usageUntil(ok: (text: string) => boolean, what: string): Promise<string> {
+    const meter = this.browser.$(`${MAIN} [role="meter"][aria-label="Context used"]`);
+    let text = "";
+    await holds(this.browser, async () => (await meter.isExisting()) && ok((text = (await meter.getAttribute("aria-valuetext")) ?? "")), what);
+    return text;
   }
 
   async says(text: string): Promise<void> {

@@ -6,6 +6,7 @@
 //! `C-ONE-TURN-OWNERSHIP`, `C-ACP-EDGE-ISOLATION`).
 
 mod details;
+pub(crate) mod questions;
 mod saved;
 pub(crate) mod tools;
 mod transcript;
@@ -26,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     acp::{
-        self, AcpBinding, AgentId, ConfigCategory, ConfigOption, ConfigSelection, WarmOwner,
+        self, AcpBinding, AgentId, AgentState, ConfigCategory, ConfigOption, ConfigSelection,
+        WarmOwner,
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
         pool::{IDLE_TTL, Pool},
@@ -64,7 +66,7 @@ pub struct BranchListing {
 }
 
 /// A description comes from the first nonempty prompt line, not another provider call.
-const TITLE_CHARS: usize = 72;
+pub(crate) const TITLE_CHARS: usize = 72;
 /// Limit one prompt so a caller cannot overwhelm the transcript and model request at once.
 const PROMPT_BYTES: usize = 256 * 1024;
 /// A turn checks for a durable stop from another app even when the provider sends no data.
@@ -296,6 +298,8 @@ struct SessionWire {
     acp_binding: Option<AcpBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cached_config_options: Vec<ConfigOption>,
+    #[serde(default, skip_serializing_if = "AgentState::is_empty")]
+    agent_state: AgentState,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_migration_notice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +392,8 @@ pub struct Session {
     pub live_config_options: Vec<ConfigOption>,
     /// Last observed options for this target and checkout; never used to authorize a turn.
     pub(crate) cached_config_options: Vec<ConfigOption>,
+    /// The commands and context usage the session's agent last reported.
+    pub agent_state: AgentState,
     /// True when this historical session was saved on a legacy engine (`claude-agent` or legacy
     /// `antigravity`) so the UI and handoff surface the transition explicitly (`C-NO-SILENT-REGRESSION`).
     pub legacy_migration_notice: bool,
@@ -433,6 +439,7 @@ impl From<SessionWire> for Session {
             waiting_permission: false,
             live_config_options: Vec::new(),
             cached_config_options: wire.cached_config_options,
+            agent_state: wire.agent_state,
             legacy_migration_notice,
             previous_engine,
             unavailable: None,
@@ -457,6 +464,7 @@ impl From<Session> for SessionWire {
             next_workspace: session.next_workspace,
             acp_binding: session.acp_binding,
             cached_config_options: session.cached_config_options,
+            agent_state: session.agent_state,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
         }
@@ -536,6 +544,7 @@ impl Session {
         self.moved_from = Some(std::mem::replace(&mut self.worktree, workspace.path));
         self.repository = Some(workspace.repository);
         self.cached_config_options.clear();
+        self.agent_state = AgentState::default();
         if let Some(binding) = self.acp_binding.as_mut() {
             binding.generation = binding.generation.saturating_add(1);
             binding.remote_session_id = None;
@@ -647,6 +656,7 @@ pub struct Chat {
     importing: Arc<tokio::sync::Mutex<()>>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
+    questions: Arc<questions::Questions>,
     pub(crate) changed: Arc<Notify>,
     // Turns (including their pending permissions), MCP Tasks, warm reapers, and sign-ins.
     pub(crate) work: tokio_util::task::TaskTracker,
@@ -731,6 +741,7 @@ impl Chat {
             importing: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
+            questions: Arc::new(questions::Questions::default()),
             changed: Arc::new(Notify::new()),
             work,
             shutdown: CancellationToken::new(),
@@ -941,6 +952,7 @@ impl Chat {
             waiting_permission: false,
             live_config_options: Vec::new(),
             cached_config_options: Vec::new(),
+            agent_state: AgentState::default(),
             legacy_migration_notice,
             previous_engine: None,
             unavailable: None,
@@ -1049,12 +1061,14 @@ impl Chat {
             .map(str::to_lowercase)
             .collect::<Vec<_>>();
         let sessions = store::chat::list(&self.receipts, worktree).await?;
+        let waiting = self.questions.waiting_sessions();
         crate::task::blocking(move || {
             let mut identities = BTreeMap::new();
             sessions
                 .into_iter()
                 .filter(|session| session.matches(&words))
                 .map(|mut session| {
+                    session.waiting_permission |= session.running && waiting.contains(&session.id);
                     let checkout =
                         identities
                             .entry(session.worktree.clone())
@@ -1193,7 +1207,7 @@ impl Chat {
 
     pub(crate) async fn open_snapshot(&self, id: &SessionId) -> Result<(View, u64), String> {
         let session = store::chat::load(&self.receipts, id).await?;
-        let session = crate::task::blocking(move || session.with_checkout()).await?;
+        let mut session = crate::task::blocking(move || session.with_checkout()).await?;
         let running = session.running;
         let live_config_options = if session.live_config_options.is_empty() {
             session.cached_config_options.clone()
@@ -1213,6 +1227,9 @@ impl Chat {
             })
         });
         let turns = transcript::turns(conversation.as_ref(), running, &live_permissions);
+        session.waiting_permission = turns
+            .last()
+            .is_some_and(|turn| matches!(turn.state, transcript::TurnState::WaitingPermission));
         let cursor = conversation.as_ref().map_or(0, Conversation::cursor);
         Ok((
             View {
@@ -1243,6 +1260,20 @@ impl Chat {
         }
 
         crate::task::blocking(move || saved.with_checkout()).await
+    }
+
+    /// Settle a live agent question once. Answers flow directly to the turn, not its journal.
+    pub fn answer_question(
+        &self,
+        id: &SessionId,
+        question: &str,
+        answers: Option<Vec<artifactize_chat_client::QuestionAnswer>>,
+    ) -> Result<bool, String> {
+        let response = self.questions.answer(id, question, answers)?;
+        if response {
+            self.permission_notify.notify_waiters();
+        }
+        Ok(response)
     }
 
     /// Respond to a pending ACP permission card (`PENDING -> SELECTED` in one `IMMEDIATE`
@@ -1734,6 +1765,7 @@ impl Chat {
                                 owner: &owner,
                                 pool: &self.pool,
                                 permission_notify: &self.permission_notify,
+                                questions: &self.questions,
                                 turn_cancel: &active.cancel,
                             },
                             &mut recorder,

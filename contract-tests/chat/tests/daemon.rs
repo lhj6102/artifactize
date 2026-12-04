@@ -5,6 +5,8 @@ use artifactize_chat_client::{
 use serde_json::Value;
 #[path = "support/agent_settings.rs"]
 mod agent_settings;
+#[path = "support/pi_plugins.rs"]
+mod pi_plugins;
 mod support;
 use support::{Fixture, LIMIT, next, observed};
 
@@ -72,6 +74,86 @@ async fn cc_agent_modes_are_live_and_apply_to_the_next_turn() {
             "CC-AGENT-MODES: the agent uses the selected mode for its next turn"
         );
     }
+}
+
+#[tokio::test]
+async fn cc_agent_state_and_slash_commands_reach_the_session() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    fixture.post(&session.id, "/compact keep the plan").await;
+    fixture.settled(&session.id, 1).await;
+    fixture.post(&session.id, "What changed?").await;
+    let view = support::wait_for_view(&fixture.client, &session.id, |view| {
+        support::turn_settled(view, 2)
+            && view
+                .agent
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.used == 900)
+    })
+    .await;
+    let commands: Vec<_> = view
+        .agent
+        .commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.hint.as_deref()))
+        .collect();
+    assert_eq!(
+        commands,
+        [("compact", Some("[instructions]"))],
+        "CC-AGENT-STATE: the view offers the commands the agent advertised"
+    );
+    assert_eq!(
+        view.agent.usage.as_ref().map(|usage| usage.size),
+        Some(100_000),
+        "CC-AGENT-STATE: usage reported after a turn reaches the view"
+    );
+    assert_eq!(
+        view.session.title, "Agent named title",
+        "CC-AGENT-STATE: the agent's title names the session"
+    );
+    let model = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .expect("CC-AGENT-MODES: the agent's model option");
+    let groups: Vec<_> = model
+        .choices
+        .iter()
+        .map(|choice| (choice.value.as_str(), choice.group.as_deref()))
+        .collect();
+    assert_eq!(
+        groups,
+        [("small", Some("Fast")), ("large", Some("Deep"))],
+        "CC-AGENT-MODES: grouped values keep the agent's groups"
+    );
+    let fast = view
+        .live_config_options
+        .iter()
+        .find(|option| option.id == "fast")
+        .expect("CC-AGENT-MODES: the agent's on/off option");
+    assert_eq!(
+        (fast.kind, fast.current_value.as_str()),
+        (artifactize_chat_client::ConfigKind::Boolean, "true"),
+        "CC-AGENT-MODES: an on/off option is one, as the agent described it"
+    );
+    let prompts: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt")
+        .map(|row| row["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        prompts[0], "/compact keep the plan",
+        "CC-COMMANDS: a slash command reaches the agent as typed"
+    );
+    assert!(
+        prompts[1].ends_with("What changed?") && prompts[1].len() > "What changed?".len(),
+        "CC-COMMANDS: the preamble the command's session owed goes with the next prompt: {:?}",
+        prompts[1]
+    );
 }
 
 #[tokio::test]
@@ -1931,13 +2013,15 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
 
 #[tokio::test]
 async fn cd_versions_work_or_name_the_side_to_update() {
+    // Build before starting the daemon: a cold or contended build can outlast its idle window.
+    let versions = tempfile::tempdir().unwrap();
+    let clients = support::versions::different_clients(versions.path());
     let fixture = Fixture::start().await;
     let session = fixture
         .completed_session("saved before protocol update")
         .await;
     let id = session.id.as_str();
-    let versions = tempfile::tempdir().unwrap();
-    for (binary, side) in support::versions::different_clients(versions.path()) {
+    for (binary, side) in clients {
         let output = tokio::time::timeout(
             LIMIT,
             tokio::process::Command::new(binary)
@@ -2290,6 +2374,35 @@ async fn cd_no_artifactize_does_not_consult_runs_or_special_case_an_mcp_identity
 }
 
 #[tokio::test]
+async fn cc_end_turns_distinguish_tool_work_refusal_and_each_acp_limit() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    fixture.post(&session.id, "tool-only fixture").await;
+    let view = fixture.settled(&session.id, 1).await;
+    assert_eq!(view.turns[0].state, TurnState::Completed);
+    assert!(
+        matches!(view.turns[0].blocks.as_slice(), [Block::Tool { title, status: artifactize_chat_client::ToolStatus::Completed, .. }] if title.as_deref() == Some("Inspect workspace"))
+    );
+    for (index, (prompt, expected)) in [
+        ("refusal fixture", "refused the request"),
+        ("max_tokens fixture", "output token limit"),
+        ("max_turn_requests fixture", "turn request limit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.post(&session.id, prompt).await;
+        let view = fixture.settled(&session.id, index + 2).await;
+        let state = &view.turns[index + 1].state;
+        assert!(
+            matches!(state, TurnState::Failed { message } if message.contains(expected)),
+            "CC-TYPED: {prompt} ended as {state:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_turn() {
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
@@ -2332,24 +2445,56 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         ),
         "CC-OPERATIONS: stop accepted"
     );
-    observed(&mut attached, |event| {
-        matches!(
-            event,
+    let (mut final_text, mut final_tool) = (String::new(), false);
+    loop {
+        let event = next(&mut attached).await;
+        if let Some(Block::Tool {
+            title,
+            status: artifactize_chat_client::ToolStatus::Completed,
+            ..
+        }) = changed_block(&event)
+        {
+            final_tool |= title.as_deref() == Some("Final tool update");
+        }
+        match event {
             Follow::Change {
-                item: Item::TurnEnded {
-                    state: TurnState::Stopped
-                },
+                item:
+                    Item::TextDelta {
+                        text,
+                        thought: false,
+                    },
                 ..
-            }
-        )
-    })
-    .await;
+            } => final_text.push_str(&text),
+            Follow::Change {
+                item:
+                    Item::TurnEnded {
+                        state: TurnState::Stopped,
+                    },
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        final_text.contains("Final text from the agent."),
+        "CC-ATTACH: final text arrives before the Stop end"
+    );
+    assert!(
+        final_tool,
+        "CC-ATTACH: final tool state arrives before the Stop end"
+    );
     let saved = fixture.settled(&session.id, 1).await;
     assert_eq!(
         saved.turns[0].state,
         TurnState::Stopped,
         "CC-TYPED: a saved Stop is not completion"
     );
+    assert!(saved.turns[0].blocks.iter().any(
+        |block| matches!(block, Block::Text { text } if text.contains("Final text from the agent."))
+    ));
+    assert!(!saved.turns[0].blocks.iter().any(
+        |block| matches!(block, Block::Permission { title, .. } if title == "Late permission")
+    ));
     support::cli_stdout(
         tokio::time::timeout(LIMIT, send.wait_with_output())
             .await
@@ -2379,6 +2524,14 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         .filter(|row| row["role"] == "permission-response")
         .map(|row| (row["id"].as_str(), row["outcome"]["outcome"].as_str()))
         .collect();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|(id, _)| *id == Some("late-consent"))
+            .copied()
+            .collect::<Vec<_>>(),
+        [(Some("late-consent"), Some("cancelled"))]
+    );
     assert!(
         replies
             .iter()
@@ -2502,4 +2655,195 @@ async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients() {
+    use artifactize_chat_client::{AgentId, Client, QuestionAnswer, QuestionStatus, Target};
+
+    let mut fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-questions",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(
+                support::native_fixture(),
+                bin.join(support::executable_name("claude")),
+            )
+            .unwrap();
+            let sign_in = root.join("cli-login");
+            std::fs::write(&sign_in, "").unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CHAT_FIXTURE_CLAUDE_LOGIN", sign_in)
+                .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
+                .env("CHAT_FIXTURE_CLAUDE_QUESTIONS", "1");
+        },
+    )
+    .await;
+    let claude: AgentId = "claude".parse().unwrap();
+    fixture.allow(&claude, &fixture.worktree).await;
+    let session = fixture
+        .session(Some(Target::Acp {
+            agent: claude,
+            config: Vec::new(),
+        }))
+        .await;
+    let another = fixture.session(None).await;
+    let other_client = Client::local(fixture.state.clone());
+    let mut stream = fixture.client.attach(session.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut stream).await, Follow::Replay { .. }));
+
+    for (turn, expected, prompt) in [
+        (1, QuestionStatus::Answered, "Ask me to choose the inputs"),
+        (
+            2,
+            QuestionStatus::Cancelled,
+            "Ask again so I can cancel the question",
+        ),
+        (
+            3,
+            QuestionStatus::Cancelled,
+            "Ask again so I can stop the turn",
+        ),
+    ] {
+        fixture.post(&session.id, prompt).await;
+        let opened = observed(&mut stream, |event| {
+            matches!(
+                changed_block(event),
+                Some(Block::Question {
+                    status: QuestionStatus::Pending,
+                    ..
+                })
+            )
+        })
+        .await;
+        let Some(Block::Question {
+            question_id,
+            fields,
+            ..
+        }) = changed_block(&opened)
+        else {
+            unreachable!()
+        };
+        assert_eq!(fields[0].question, "Choose the inputs");
+        assert!(fields[0].multiple);
+        let accepted = |reply| matches!(reply, Reply::Flag(true));
+        let request = |id, answers| Request::AnswerQuestion {
+            id,
+            request: question_id.clone(),
+            answers,
+        };
+        let refuted = other_client
+            .call(request(another.id.clone(), None))
+            .await
+            .unwrap();
+        assert!(
+            !accepted(refuted),
+            "CD-CALLER-BOUND: the valid question address in a different session cannot be used here"
+        );
+        if turn == 1 {
+            let wrong = other_client
+                .call(request(
+                    session.id.clone(),
+                    Some(vec![QuestionAnswer {
+                        choices: vec![8],
+                        text: "".into(),
+                    }]),
+                ))
+                .await;
+            assert!(!matches!(wrong, Ok(Reply::Flag(true))));
+            let answers = vec![QuestionAnswer {
+                choices: vec![0, 1],
+                text: "private, reply".into(),
+            }];
+            assert!(accepted(
+                other_client
+                    .call(request(session.id.clone(), Some(answers)))
+                    .await
+                    .unwrap()
+            ));
+            assert!(
+                !accepted(
+                    fixture
+                        .client
+                        .call(request(session.id.clone(), None))
+                        .await
+                        .unwrap()
+                ),
+                "CD-QUESTION-ONCE: a second client cannot dismiss the accepted answer"
+            );
+        } else if turn == 2 {
+            assert!(accepted(
+                other_client
+                    .call(request(session.id.clone(), None))
+                    .await
+                    .unwrap()
+            ));
+        } else {
+            assert!(accepted(
+                other_client
+                    .call(Request::Stop {
+                        id: session.id.clone()
+                    })
+                    .await
+                    .unwrap()
+            ));
+        }
+        let saved = fixture.settled(&session.id, turn).await;
+        let ended = &saved.turns[turn - 1];
+        assert!(matches!(
+            (&ended.state, turn),
+            (TurnState::Completed, 1 | 2) | (TurnState::Stopped, 3)
+        ));
+        assert!(ended.blocks.iter().any(|block| matches!(block, Block::Question { question_id: id, status, .. } if id == question_id && *status == expected)));
+        assert!(
+            !as_value!(saved).to_string().contains("private, reply"),
+            "CD-QUESTION-ONCE: Chat persists the status without the submitted answer"
+        );
+        assert!(
+            !accepted(
+                other_client
+                    .call(request(session.id.clone(), None))
+                    .await
+                    .unwrap()
+            ),
+            "CD-QUESTION-ONCE: late responses cannot reach the next turn"
+        );
+    }
+
+    fixture
+        .post(&session.id, "Ask before the daemon exits")
+        .await;
+    let opened = observed(&mut stream, |event| {
+        matches!(
+            changed_block(event),
+            Some(Block::Question {
+                status: QuestionStatus::Pending,
+                ..
+            })
+        )
+    })
+    .await;
+    let Some(Block::Question { question_id, .. }) = changed_block(&opened) else {
+        unreachable!()
+    };
+    fixture.restart().await;
+    let saved = fixture.settled(&session.id, 4).await;
+    assert_eq!(saved.turns[3].state, TurnState::Interrupted);
+    assert!(saved.turns[3].blocks.iter().any(|block| matches!(block,
+        Block::Question { question_id: id, status: QuestionStatus::Cancelled, .. } if id == question_id)),
+        "CD-QUESTION-ONCE: a question does not remain answerable across a daemon restart");
+    assert!(matches!(
+        other_client
+            .call(Request::AnswerQuestion {
+                id: session.id,
+                request: question_id.clone(),
+                answers: None,
+            })
+            .await
+            .unwrap(),
+        Reply::Flag(false)
+    ));
 }

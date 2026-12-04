@@ -11,7 +11,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { Coalesced } from "../ipc/coalesced";
   import type { Attachment } from "svelte/attachments";
-  import { onSessionChanged, onStateChanged, type BranchKey, type ChatRun, type ChatSession } from "../ipc/client";
+  import { onSessionChanged, onStateChanged, type BranchKey, type ChatAgentCommand, type ChatRun, type ChatSession } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import { keyOf } from "../monitor/monitor-state.svelte";
   import Icon from "../shell/Icon.svelte";
@@ -22,11 +22,13 @@
   import Reference from "../shell/Reference.svelte";
   import { composing } from "../shell/keys";
   import { targetSummary } from "./model-providers";
+  import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
   import { activity } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
+  import ChatQuestion from "./ChatQuestion.svelte";
   import ModelPicker from "./ModelPicker.svelte";
   import CurrentView from "./CurrentView.svelte";
   import ScanState from "./ScanState.svelte";
@@ -86,6 +88,15 @@
   const rejected = $derived(session === null ? undefined : c.rejected.get(session.id));
   const away = $derived(session !== null && c.scroll[session.id]?.following === false);
   const typed = $derived(session ? c.composer(session.id)?.shown ?? "" : "");
+  /** What the session's agent reported: the commands it offers and its context usage. */
+  const agent = $derived(view?.agent ?? { commands: [], usage: null });
+  /** The commands or the hint the composer offers for what is typed (J-CHAT-COMMANDS). */
+  const suggestion = $derived(session?.target?.engine === "acp" ? suggestCommands(agent.commands, typed) : { kind: "none" as const });
+  /** The command the keyboard is on, and the text the list was closed at with Esc. */
+  let commandAt = $state(0);
+  let commandsClosedAt = $state<string | null>(null);
+  const commandList = $derived(suggestion.kind === "commands" && commandsClosedAt !== typed ? suggestion.commands : []);
+  const commandOn = $derived(Math.min(commandAt, Math.max(0, commandList.length - 1)));
   /** The target New chat's session starts with, once the library said it for the chosen branch. */
   const answer = $derived(c.starting !== null && c.starting.worktree === c.worktree ? c.starting : null);
   const starting = $derived(answer?.target ?? null);
@@ -173,12 +184,40 @@
 
   function write(text: string) {
     if (session) c.composer(session.id)?.type(text);
+    commandAt = 0;
+  }
+
+  /** Put a command in the composer, ready for what it takes. */
+  function chooseCommand(command: ChatAgentCommand) {
+    write(commandText(command));
+    c.panes.composer?.focus({ preventScroll: true });
   }
 
   /** Enter sends, Shift+Enter breaks the line, Esc stops a running turn; an input method's
    * keys are its own. */
   function composerKey(event: KeyboardEvent) {
     if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+    // While commands are listed, the arrows move along them and Enter or Tab takes one; Enter
+    // on a command typed whole sends it.
+    if (commandList.length > 0) {
+      const whole = commandList.some((command) => `/${command.name}` === typed);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : commandList.length - 1;
+        commandAt = (commandOn + step) % commandList.length;
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !whole)) {
+        event.preventDefault();
+        chooseCommand(commandList[commandOn]);
+        return;
+      }
+      if (event.key === "Escape" && !running) {
+        event.preventDefault();
+        commandsClosedAt = typed;
+        return;
+      }
+    }
     // The composer's own keys: Enter is how it sends, as a field with no button would write.
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -407,6 +446,14 @@
           {/each}
         </ol>
       </div>
+    {:else if part.block.kind === "question"}
+      {@const question = part.block}
+      {#if session}
+        {@const sid = session.id}
+        {#key question.questionId}
+          <ChatQuestion {question} sessionId={sid} />
+        {/key}
+      {/if}
     {:else if part.block.kind === "permission"}
       {@const perm = part.block}
       <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">
@@ -490,6 +537,29 @@
         <button class="button small quiet" disabled={typed !== ""} onclick={() => { c.restore(current.id); c.panes.composer?.focus({ preventScroll: true }); }}>Restore</button>
       </div>
     {/if}
+    {#if commandList.length > 0}
+      <div class="commands" id="chat-commands" role="listbox" aria-label="Commands">
+        {#each commandList as command, index (command.name)}
+          <button
+            type="button"
+            class="command"
+            class:on={index === commandOn}
+            id={`chat-command-${index}`}
+            role="option"
+            aria-selected={index === commandOn}
+            tabindex="-1"
+            onpointerdown={(event) => event.preventDefault()}
+            onclick={() => chooseCommand(command)}
+          >
+            <span class="command-name">/{command.name}</span>
+            {#if command.hint}<span class="command-hint">{command.hint}</span>{/if}
+            <span class="command-description">{command.description}</span>
+          </button>
+        {/each}
+      </div>
+    {:else if suggestion.kind === "hint"}
+      <p class="command-line"><span class="command-name">/{suggestion.command.name}</span> <span class="command-hint">{suggestion.command.hint}</span></p>
+    {/if}
     <div class="box" class:off={current.unavailable !== null} class:pointer-edit={c.composerPointer}>
       <textarea
         class="bare-field"
@@ -503,10 +573,35 @@
         onblur={() => (c.composerPointer = false)}
         oninput={(event) => write(event.currentTarget.value)}
         onkeydown={composerKey}
+        aria-controls={commandList.length > 0 ? "chat-commands" : undefined}
+        aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : undefined}
       ></textarea>
       <div class="row">
         <ModelPicker session={current} />
         <span class="spacer"></span>
+        {#if agent.usage && current.target?.engine === "acp"}
+          {@const usage = agent.usage}
+          {@const share = Math.min(1, usage.used / usage.size)}
+          {@const spent = usage.cost?.amount != null ? cost(usage.cost.amount, usage.cost.currency) : null}
+          <!-- The context the session uses, as its agent reports it (J-CHAT-USAGE). -->
+          <span
+            class="usage"
+            class:high={share >= 0.8}
+            role="meter"
+            aria-label="Context used"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(share * 100)}
+            aria-valuetext={`${tokens(usage.used)} of ${tokens(usage.size)} tokens${spent ? `, ${spent}` : ""}`}
+          >
+            <svg class="ring" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" pathLength="100" />
+              <circle class="used" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray={`${share * 100} 100`} />
+            </svg>
+            <span>{Math.round(share * 100)}%</span>
+            {#if spent}<span class="spent">{spent}</span>{/if}
+          </span>
+        {/if}
         {#if stopping}
           <span class="stopping" role="status"><span class="tone-running"><Icon name="running" /></span>Stopping…</span>
         {:else if running}
@@ -1270,6 +1365,45 @@
   .spacer {
     flex: 1;
   }
+  /* The commands the agent offers, listed above the field while a command's name is typed. */
+  .commands {
+    display: flex;
+    flex-direction: column;
+    max-height: 40vh;
+    margin: 0 0 6px;
+    padding: 4px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--line-panel);
+    border-radius: var(--radius-control);
+    background: var(--surface-raised);
+  }
+  .command {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-height: var(--row);
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--ink-2);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .command.on, .command:hover { background: var(--surface-group); color: var(--ink); }
+  .command-name { color: var(--ink); font-family: var(--mono); white-space: nowrap; }
+  .command-hint { color: var(--ink-2); font-size: var(--text-small); white-space: nowrap; }
+  .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-small); }
+  .command-line { margin: 0 0 6px; padding: 0 8px; font-size: var(--text-small); overflow-wrap: anywhere; }
+  /* The context gauge: a ring filled as the context fills, its share and the cost beside it. */
+  .usage { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
+  .ring { width: 14px; height: 14px; transform: rotate(-90deg); }
+  .ring circle { fill: none; stroke: var(--line-group); stroke-width: 2.5; }
+  .ring .used { stroke: var(--ink-2); }
+  .usage.high .ring .used { stroke: var(--yellow); }
+  .spent { color: var(--ink-2); }
   .rejected, .stopping { display: flex; align-items: center; gap: 8px; font-size: var(--text-small); }
   .rejected { margin: 0 0 6px; }
   .rejected .failed { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

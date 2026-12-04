@@ -59,6 +59,26 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         redactor: &StreamRedactor,
         before_write: impl FnOnce() -> Result<(), Problem>,
     ) -> Result<(), Problem> {
+        self.send_with_write_timeout(
+            value,
+            agent_name,
+            redactor,
+            STDIN_WRITE_TIMEOUT,
+            before_write,
+        )
+        .await
+    }
+
+    /// The pipe budget begins after authority revalidation. A slow recheck must not
+    /// prevent a frame from ever attempting its bounded write.
+    pub(crate) async fn send_with_write_timeout(
+        &mut self,
+        value: &Value,
+        agent_name: &str,
+        redactor: &StreamRedactor,
+        write_timeout: Duration,
+        before_write: impl FnOnce() -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
         let mut bytes = value.to_string().into_bytes();
         bytes.push(b'\n');
         match &self.authority {
@@ -95,7 +115,7 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         }
         before_write()?;
         let write_error = |_| Problem::Failed(format!("{agent_name} stopped reading ACP input."));
-        tokio::time::timeout(STDIN_WRITE_TIMEOUT, async {
+        tokio::time::timeout(write_timeout, async {
             self.stdin.write_all(&bytes).await.map_err(write_error)?;
             self.stdin.flush().await.map_err(write_error)
         })

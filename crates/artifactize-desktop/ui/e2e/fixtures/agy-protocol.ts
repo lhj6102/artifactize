@@ -19,7 +19,16 @@ export const AGY_PERMISSION_FILES = ["RELEASE.md", "CHANGELOG.md"];
 /** What the stand-in answers once the reviewer chose `optionId`. */
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 
+/** Another permission turn, held until both the permission and the turn are cancelled. */
+export const AGY_STOP_PROMPT = "Rework the migration notes.";
+export const AGY_STOP_TOOL = "Edit MIGRATION.md";
+export const AGY_STOP_FINAL = "The agent finished cleaning up after Stop.";
+
 /** A session the fixture's terminal started and the desktop can load through ACP. */
+/** The command the stand-in offers, what it answers it with, and the context it then uses. */
+export const AGY_COMMAND = { name: "release-notes", description: "Draft the release notes" };
+export const AGY_COMMAND_ANSWER = "Drafted the release notes.";
+export const AGY_USAGE = { used: 50000, size: 200000 };
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";
 export const AGY_SAVED_REPLY = "Start with the migration notes.";

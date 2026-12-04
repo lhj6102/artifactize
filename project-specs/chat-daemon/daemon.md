@@ -18,7 +18,8 @@ Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-c
 - **CD-LIFECYCLE**: the user never starts, stops or configures the daemon. It starts when a client needs it and never stops while a turn runs.
 - **CD-VERSIONS**: a client and a daemon of different versions either work together or the client says which side must be updated. An update loses no session and no conversation.
 - **CD-RECOVERY**: after the daemon ends unexpectedly and starts again, a turn that was running is marked interrupted with what it did so far kept, and is never resumed or sent again by itself. No agent process from before keeps running.
-- **CD-PERMISSION-ONCE**: a permission request is answered at most once, by whichever client answers first. Stopping a turn cancels its open requests, and an answer to a request from before a restart is refused.
+- **CD-PERMISSION-ONCE**: a permission request is answered at most once, by whichever client answers first. Stopping a turn cancels its open requests and does not admit new ones. The conversation keeps final updates the agent sends before it settles, within the adapter's cancellation window. An answer to a request from before a restart is refused.
+- **CD-QUESTION-ONCE**: a live agent question is answered or dismissed once, by whichever client responds first. Stop, a request withdrawn by the agent, and an interrupted turn close the unanswered question. Chat retains the question and its status, not the response submitted through the question card.
 
 ## Guarantees: access
 
@@ -32,7 +33,7 @@ Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-c
 - **CD-AGENT-SESSIONS**: the daemon lists recent conversations from agents that advertise ACP list and load in a worktree that has explicit Workspace Trust. Opening one loads its saved history into the common conversation model and says if only part could be shown. Continuing uses the agent’s session. The daemon has no per-agent history reader.
 - **CD-TOOL-REPORTS**: a conversation keeps what an ACP agent reported about each tool call, in a live turn and in an agent conversation that was opened: its content in the agent's order with every diff, a running command's output as it is written and its exit code, a result the agent cleared, and a call it reported on without announcing it. A permission request shows the tool call it is about, with what the agent showed of that call.
 - **CD-AGENT-UPDATE**: an explicitly requested built-in CLI update waits for that agent’s running Chat turns to finish. No new turn for that agent starts while its updater runs; other agents are independent.
-- **CD-PLUGINS**: plugins (MCP servers and skills) are configured in one way, the same for Artifactize's and for anyone else's, and a configured plugin is available to every session whichever target runs it.
+- **CD-PLUGINS**: plugins (MCP servers and skills) are configured in one way, the same for Artifactize's and for anyone else's, and a configured plugin is available to every session whichever target runs it. Pi uses the same turn-scoped daemon relay as other ACP agents and requires Pi's built-in MCP extension; if it is unavailable, Chat reports why rather than running the turn without plugins.
 - **CD-NO-ARTIFACTIZE**: the daemon knows no `.artf`, Run or Verify state, and has no code path for one particular MCP server.
 - **CD-TASKS**: a tool call that a server turns into an MCP Task shows in the conversation with its status as it changes and the links the server gave. The Task is followed to its end across client disconnects and daemon restarts, and its result reaches the agent.
 - **CD-LINKS-OPAQUE**: the daemon stores and relays links a tool returns without interpreting them.

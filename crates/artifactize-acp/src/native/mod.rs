@@ -5,8 +5,11 @@ mod claude;
 mod codex;
 mod diff;
 pub(crate) use codex::mode::is_profile as is_codex_profile;
+mod error;
 mod pi;
 mod replay;
+
+pub(crate) use self::error::Error;
 
 use std::{
     future::Future,
@@ -31,12 +34,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalog::{AgentSpec, AgentTier},
     platform,
-    wire::LINE_BYTES,
+    wire::{LINE_BYTES, error::METHOD_NOT_FOUND},
 };
 
 use self::{claude::Claude, codex::Codex, pi::Pi};
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, Error>;
 
 /// How much ACP data can be on the pipe before the client reads it.
 const PIPE_BYTES: usize = 64 * 1024;
@@ -84,6 +87,7 @@ impl Kind {
                 args: Vec::new(),
                 session_id: None,
                 shared_codex: false,
+                stage: None,
             });
         }
         let id = match resume {
@@ -104,6 +108,7 @@ impl Kind {
             ],
             session_id: Some(id),
             shared_codex: false,
+            stage: None,
         })
     }
 }
@@ -112,6 +117,7 @@ pub(crate) struct Invocation {
     pub(crate) args: Vec<std::ffi::OsString>,
     pub(crate) session_id: Option<String>,
     pub(crate) shared_codex: bool,
+    pub(crate) stage: Option<crate::platform::script_stage::Stage>,
 }
 
 pub(super) struct CliIo {
@@ -206,6 +212,25 @@ trait Driver: Sized + Send {
         id: &str,
         value: &str,
     ) -> impl Future<Output = Result<Vec<Value>>> + Send;
+    /// Report the session's state once it opened and its reply was sent: the commands it
+    /// offers, its context usage and its title, each as the CLI knows it.
+    fn opened(&mut self, _notifier: &Notifier) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+}
+
+/// Sends `session/update` notifications for the open session outside a prompt.
+struct Notifier {
+    session_id: String,
+    output: Output,
+}
+
+impl Notifier {
+    async fn update(&self, update: Value) -> Result<()> {
+        self.output
+            .send(update_frame(&self.session_id, update))
+            .await
+    }
 }
 
 struct Turn {
@@ -240,25 +265,15 @@ impl Turn {
     }
 
     async fn permission(&self, call: Value, options: Vec<Value>) -> Result<Option<String>> {
-        let (tx, rx) = oneshot::channel();
-        let id = {
-            let mut permission = self.permission.lock().expect("bundled permission lock");
-            let id = self.next_permission.fetch_add(1, Ordering::Relaxed);
-            permission.pending = Some((id, tx));
-            id
-        };
-        self.output
-            .send(
-                json!({"jsonrpc":"2.0", "id": id, "method":"session/request_permission", "params": {
+        let response = self
+            .interaction(
+                self.interaction_id(),
+                "session/request_permission",
+                json!({
                     "sessionId": self.session_id, "toolCall": call, "options": options,
-                }}),
+                }),
             )
             .await?;
-        let response = tokio::select! {
-            biased;
-            () = self.cancelled() => return Ok(None),
-            response = rx => response.map_err(|_| "The ACP permission request was closed.")?,
-        };
         let outcome = &response["outcome"];
         let selected = (outcome["outcome"] == "selected")
             .then(|| outcome["optionId"].as_str())
@@ -266,6 +281,56 @@ impl Turn {
         Ok(selected
             .filter(|id| options.iter().any(|option| option["optionId"] == *id))
             .map(str::to_owned))
+    }
+
+    fn interaction_id(&self) -> u64 {
+        self.next_permission.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn interaction(&self, id: u64, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.permission
+            .lock()
+            .expect("bundled interaction lock")
+            .pending = Some((id, tx));
+        self.output
+            .send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+            .await?;
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Ok(Value::Null),
+            response = rx => response.map_err(|_| "The ACP interaction was closed.".into()),
+        }
+    }
+
+    async fn question(
+        &self,
+        id: u64,
+        fields: &[crate::wire::QuestionField],
+        blocking: bool,
+    ) -> Result<Option<Vec<crate::wire::QuestionAnswer>>> {
+        use crate::wire::question::{ASK, valid_question_answers, valid_question_fields};
+        if !valid_question_fields(fields) || self.is_cancelled() {
+            return Ok(None);
+        }
+        let mut response = self
+            .interaction(
+                id,
+                ASK,
+                json!({
+                    "sessionId": self.session_id, "fields": fields, "blocking": blocking,
+                }),
+            )
+            .await?;
+        let answers = serde_json::from_value::<Vec<_>>(response["answers"].take()).ok();
+        Ok(answers.filter(|answers| valid_question_answers(fields, answers)))
+    }
+
+    fn withdraw_question(&self, id: u64) -> Result<()> {
+        self.output.try_send(
+            json!({"jsonrpc":"2.0", "method": crate::wire::question::WITHDRAW,
+            "params": {"sessionId": self.session_id, "requestId": id}}),
+        )
     }
 
     fn receive_permission(&self, id: &Value, result: Value) {
@@ -459,7 +524,7 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{},"close":{}}, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
+                "agentCapabilities": {"loadSession":true, "sessionCapabilities":system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{},"close":{}}))},
                 "authMethods": [],
             })),
             Some("session/list") if matches_cwd() => {
@@ -469,12 +534,12 @@ async fn run<D, F, Fut>(
                     list(kind, cwd, &params["cursor"], &mut open, &mut catalog).await
                 }
             }
-            Some("session/list") => {
-                Err("The ACP list directory does not match the admitted CLI.".into())
-            }
-            Some("session/load") if session.is_some() && matches_cwd() => {
-                Err("Close the active ACP session before replaying saved history.".into())
-            }
+            Some("session/list") => Err(Error::invalid(
+                "The ACP list directory does not match the admitted CLI.",
+            )),
+            Some("session/load") if session.is_some() && matches_cwd() => Err(Error::invalid(
+                "Close the active ACP session before replaying saved history.",
+            )),
             Some("session/load") if matches_cwd() => match params["sessionId"].as_str() {
                 Some(id) => match read_saved(kind, cwd, id, &mut open).await {
                     Ok((session_id, history)) => {
@@ -495,11 +560,13 @@ async fn run<D, F, Fut>(
                     }
                     Err(error) => Err(error),
                 },
-                None => Err("A session ID is required to reopen a session.".into()),
+                None => Err(Error::invalid(
+                    "A session ID is required to reopen a session.",
+                )),
             },
-            Some("session/load") => {
-                Err("The ACP session directory does not match the admitted CLI.".into())
-            }
+            Some("session/load") => Err(Error::invalid(
+                "The ACP session directory does not match the admitted CLI.",
+            )),
             Some("session/close") if active(&mut session, params).is_ok() => {
                 drop(session.take());
                 replayed = None;
@@ -513,7 +580,7 @@ async fn run<D, F, Fut>(
                 replayed = None;
                 Ok(json!({}))
             }
-            Some("session/close") => Err("Unknown ACP session.".into()),
+            Some("session/close") => Err(Error::invalid("Unknown ACP session.")),
             Some(method @ ("session/new" | "session/resume")) => {
                 let resume = if method != "session/new" {
                     params["sessionId"].as_str()
@@ -525,19 +592,19 @@ async fn run<D, F, Fut>(
                     .and_then(Value::as_str)
                     .filter(|_| method == "session/resume" && kind == Kind::Claude);
                 if !matches_cwd() {
-                    Err("The ACP session directory does not match the admitted CLI.".into())
+                    Err(Error::invalid(
+                        "The ACP session directory does not match the admitted CLI.",
+                    ))
                 } else if method != "session/new" && resume.is_none() {
-                    Err("A session ID is required to reopen a session.".into())
+                    Err(Error::invalid(
+                        "A session ID is required to reopen a session.",
+                    ))
                 } else {
                     // The only writer of these private ACP pipes is Connection, whose
                     // typed session requests validate the host-supplied MCP launch inputs.
                     let Some(mcp_servers) = params["mcpServers"].as_array().cloned() else {
                         if output
-                            .send(error_frame(
-                                id,
-                                -32602,
-                                "Invalid bundled ACP MCP server list.",
-                            ))
+                            .send(Error::invalid("Invalid bundled ACP MCP server list.").frame(id))
                             .await
                             .is_err()
                         {
@@ -545,10 +612,7 @@ async fn run<D, F, Fut>(
                         }
                         continue;
                     };
-                    let system_append = params
-                        .pointer("/_meta/systemPrompt/append")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    let system_append = system_append(params)
                         // ACP load carries the same Chat system prompt as the preceding open.
                         .or_else(|| {
                             resume.and_then(|remote| {
@@ -610,7 +674,7 @@ async fn run<D, F, Fut>(
                         Err(error) => Err(error),
                     }
                 }
-                _ => Err("Invalid ACP configuration selection.".into()),
+                _ => Err(Error::invalid("Invalid ACP configuration selection.")),
             },
             Some("session/prompt") => match active(&mut session, params) {
                 Ok(active) => match params["prompt"].as_array() {
@@ -634,13 +698,15 @@ async fn run<D, F, Fut>(
                         }
                         result.map(|stop| json!({"stopReason":stop}))
                     }
-                    None => Err("The ACP prompt does not contain content blocks.".into()),
+                    None => Err(Error::invalid(
+                        "The ACP prompt does not contain content blocks.",
+                    )),
                 },
                 Err(error) => Err(error),
             },
             _ => {
                 if output
-                    .send(error_frame(id, -32601, "ACP method not found."))
+                    .send(error_frame(id, METHOD_NOT_FOUND, "ACP method not found."))
                     .await
                     .is_err()
                 {
@@ -649,17 +715,54 @@ async fn run<D, F, Fut>(
                 continue;
             }
         };
+        let opened = result.is_ok()
+            && matches!(
+                request["method"].as_str(),
+                Some("session/new" | "session/load" | "session/resume")
+            );
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
-            Err(error) => error_frame(id, -32603, &error),
+            Err(error) => error.frame(id),
         };
         if output.send(response).await.is_err() {
             return;
         }
+        if opened && let Some(active) = session.as_mut() {
+            let notifier = Notifier {
+                session_id: active.driver.session_id().to_owned(),
+                output: output.clone(),
+            };
+            // What a session reports about itself is display state; failing to read it does
+            // not fail the session it describes.
+            let _ = active.driver.opened(&notifier).await;
+        }
     }
 }
 
-fn error_frame(id: &Value, code: i32, message: &str) -> Value {
+/// The bundled bridges take the standard ACP system-prompt append; pi has no such option.
+fn system_prompt_capability(kind: Kind, mut capabilities: Value) -> Value {
+    if kind != Kind::Pi {
+        capabilities["systemPrompt"] = json!({});
+    }
+    capabilities
+}
+
+/// The text a session's standard `systemPrompt` parameter appends.
+fn system_append(params: &Value) -> Option<String> {
+    let prompt = params.get("systemPrompt")?;
+    if prompt["mode"] != "append" {
+        return None;
+    }
+    let text: Vec<&str> = prompt["content"]
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    (!text.is_empty()).then(|| text.join("\n\n"))
+}
+
+fn error_frame(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
 
@@ -676,7 +779,7 @@ async fn list<Fut: Future<Output = Result<Link>>>(
     let cursor = match cursor {
         Value::Null => None,
         Value::String(value) => Some(value.as_str()),
-        _ => return Err("Invalid ACP list cursor.".into()),
+        _ => return Err(Error::invalid("Invalid ACP list cursor.")),
     };
     if kind == Kind::Codex {
         let mut rpc = connect_codex(open).await?;
@@ -805,6 +908,9 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     let (io, codex) = if kind == Kind::Codex {
         (None, Some(connect_codex(open).await?))
     } else {
+        if kind == Kind::Pi {
+            invocation = pi::stage_plugins(invocation, cwd, &options.mcp_servers).await?;
+        }
         (Some(open(invocation).await?.cli()?), None)
     };
     let context = Context {
@@ -829,7 +935,7 @@ fn active<'a, D: Driver>(
     session
         .as_mut()
         .filter(|session| Some(session.driver.session_id()) == params["sessionId"].as_str())
-        .ok_or_else(|| "Unknown ACP session.".into())
+        .ok_or_else(|| Error::invalid("Unknown ACP session."))
 }
 
 async fn prompt<D: Driver>(

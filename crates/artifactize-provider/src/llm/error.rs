@@ -18,6 +18,12 @@ pub enum Code {
     /// The caller's deadline passed.
     Timeout,
     Cancelled,
+    /// The agent declined to answer the request.
+    Refusal,
+    /// The agent reached its output token limit.
+    MaxTokens,
+    /// The agent reached its per-turn request limit.
+    MaxTurnRequests,
     /// A caller-supplied token or tool-call quota was exceeded.
     BudgetExceeded,
     /// The response's text degenerated into a long run of whitespace, after the retries; its
@@ -39,6 +45,9 @@ impl Code {
             Self::Transient => "TRANSIENT",
             Self::Timeout => "TIMEOUT",
             Self::Cancelled => "CANCELLED",
+            Self::Refusal => "REFUSAL",
+            Self::MaxTokens => "MAX_TOKENS",
+            Self::MaxTurnRequests => "MAX_TURN_REQUESTS",
             Self::BudgetExceeded => "PROVIDER_BUDGET_EXCEEDED",
             Self::DegenerateOutput => "DEGENERATE_OUTPUT",
             Self::ProviderError => "PROVIDER_ERROR",

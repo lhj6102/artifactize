@@ -249,12 +249,14 @@ pub struct AgentPrompt {
 }
 
 /// Start the agent's sign-in and return its ID at once, so it can be cancelled before any
-/// prompt. Another sign-in in progress stops.
+/// prompt. Another sign-in in progress stops. A built-in agent signs in with its CLI's own
+/// commands; a Registry or custom agent with the ACP `method` it advertised.
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_login_start(
     app: tauri::State<'_, App>,
     agent: String,
+    method: Option<String>,
 ) -> Result<SignInId, Failure> {
     let agent = agent_id(&agent)?;
     let chat = app.chat.client().map_err(Failure::Account)?;
@@ -262,7 +264,7 @@ pub async fn agent_login_start(
     Ok(app
         .settings
         .agent_sign_ins
-        .start(|pasted, shown| tokio::spawn(sign_in(chat, agent, repo, pasted, shown))))
+        .start(|pasted, shown| tokio::spawn(sign_in(chat, (agent, method), repo, pasted, shown))))
 }
 
 /// Chat's sign-in `id`, cancelled on Chat's host when this attempt stops before it ended.
@@ -286,7 +288,7 @@ impl Drop for Attempt {
 /// as it ends.
 async fn sign_in(
     chat: client::Client,
-    agent: AgentId,
+    (agent, method): (AgentId, Option<String>),
     repo: Option<std::path::PathBuf>,
     mut pasted: oneshot::Receiver<String>,
     shown: oneshot::Sender<Prompt>,
@@ -295,7 +297,13 @@ async fn sign_in(
         let chat = chat.clone();
         async move { chat.call(request).await.map_err(|error| error.to_string()) }
     };
-    let Reply::String(id) = call(Request::SignInStart { agent, repo }).await? else {
+    let Reply::String(id) = call(Request::SignInStart {
+        agent,
+        repo,
+        method,
+    })
+    .await?
+    else {
         return Err(crate::chat::unexpected());
     };
     let mut attempt = Attempt {

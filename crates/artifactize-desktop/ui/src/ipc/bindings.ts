@@ -80,6 +80,8 @@ branch: string } |
 	chatSend: (id: string, text: string, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, selection })),
 	/**  Submit a user choice for a pending ACP permission request (`PENDING -> SELECTED`). */
 	chatPermissionRespond: (id: string, permissionId: string, optionId: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_permission_respond", { id, permissionId, optionId })),
+	/**  Answer or dismiss an agent question in the active Chat turn. */
+	chatQuestionRespond: (id: string, questionId: string, answers: ChatQuestionAnswer[] | null) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_question_respond", { id, questionId, answers })),
 	/**
 	 *  Record explicit machine-local Workspace Trust for an ACP agent on the `scope` and launcher
 	 *  `fingerprint` the trust prompt showed.
@@ -309,9 +311,10 @@ branch: string } |
 	agentStatus: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_status", { agent })),
 	/**
 	 *  Start the agent's sign-in and return its ID at once, so it can be cancelled before any
-	 *  prompt. Another sign-in in progress stops.
+	 *  prompt. Another sign-in in progress stops. A built-in agent signs in with its CLI's own
+	 *  commands; a Registry or custom agent with the ACP `method` it advertised.
 	 */
-	agentLoginStart: (agent: string) => typedError<SignInId, Failure>(__TAURI_INVOKE("agent_login_start", { agent })),
+	agentLoginStart: (agent: string, method: string | null) => typedError<SignInId, Failure>(__TAURI_INVOKE("agent_login_start", { agent, method })),
 	/**  Read the attempt's prompt, or the agent's sign-in if it already ended without one. */
 	agentLoginPrompt: (agent: string, signIn: SignInId) => typedError<NativeStart<AgentPrompt, AgentStatus>, Failure>(__TAURI_INVOKE("agent_login_prompt", { agent, signIn })),
 	/**
@@ -543,7 +546,9 @@ export type ChatActivity =
 /**  A turn runs and waits for an answer to a permission request. */
 "waitingPermission";
 
-export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
+export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string; 
+/**  How a Registry or custom agent signs itself in over ACP. */
+authMethods: ChatAuthMethod[] } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
 
 export type ChatAgentCatalogEntry = {
 	id: string,
@@ -560,6 +565,14 @@ export type ChatAgentCatalogEntry = {
 	loginAction: string,
 	installHint: string,
 	registry: ChatRegistryInstallSpec | null,
+};
+
+/**  A slash command the session's agent offers, its name without the leading `/`. */
+export type ChatAgentCommand = {
+	name: string,
+	description: string,
+	/**  What it takes after its name, when it takes anything. */
+	hint: string | null,
 };
 
 export type ChatAgentModel = {
@@ -582,11 +595,24 @@ export type ChatAgentSessions = {
 	trustRequired: ChatTrustRequirement[],
 };
 
+/**  What the session's agent last reported about it besides the conversation. */
+export type ChatAgentState = {
+	commands: ChatAgentCommand[],
+	usage: ChatContextUsage | null,
+};
+
 export type ChatAgentTier = "preset" | "registry" | "custom";
+
+/**  A way a Registry or custom agent signs itself in, as it advertised it. */
+export type ChatAuthMethod = {
+	id: string,
+	name: string,
+	description: string | null,
+};
 
 export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; 
 /**  What the agent reported, in its order (ACP agents). */
-content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
+content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
 /**  The tool call the request is about, and what it shows of it. */
 callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
@@ -607,12 +633,19 @@ export type ChatConfigChoice = {
 	name: string,
 	description: string | null,
 	bypassWarning: boolean,
+	/**  The heading the agent lists this value under, for an option whose values are grouped. */
+	group: string | null,
 };
+
+/**  How an option is chosen: one value of a list, or on and off (`"true"` or `"false"`). */
+export type ChatConfigKind = "select" | "boolean";
 
 export type ChatConfigOption = {
 	id: string,
 	name: string,
+	description: string | null,
 	category: ChatConfigCategory,
+	kind: ChatConfigKind,
 	currentValue: string,
 	choices: ChatConfigChoice[],
 };
@@ -621,6 +654,13 @@ export type ChatConfigSelection = {
 	id: string,
 	value: string,
 	category?: ChatConfigCategory | null,
+};
+
+/**  How much of its context window the session uses, in tokens, and what it cost so far. */
+export type ChatContextUsage = {
+	used: number,
+	size: number,
+	cost: ChatUsageCost | null,
 };
 
 export type ChatCustomAgentInput = {
@@ -665,6 +705,27 @@ export type ChatPlanStep = {
 };
 
 export type ChatPlanStepStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export type ChatQuestionAnswer = {
+	choices: number[],
+	text: string,
+};
+
+export type ChatQuestionField = {
+	header: string,
+	question: string,
+	options: ChatQuestionOption[],
+	multiple: boolean,
+	allowsText: boolean,
+	secret: boolean,
+};
+
+export type ChatQuestionOption = {
+	label: string,
+	description: string,
+};
+
+export type ChatQuestionStatus = "pending" | "answered" | "cancelled";
 
 export type ChatRegistryEntry = {
 	id: string,
@@ -776,11 +837,18 @@ export type ChatTurn = {
 
 export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
 
+export type ChatUsageCost = {
+	amount: number | null,
+	currency: string,
+};
+
 export type ChatView = {
 	session: ChatSession,
 	activity: ChatActivity,
 	turns: ChatTurn[],
 	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
 	/**
 	 *  The engine or agent the conversation last ran on, when the session's target is another:
 	 *  the next message continues there with a Handoff.

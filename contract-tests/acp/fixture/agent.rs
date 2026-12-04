@@ -6,9 +6,11 @@ use std::{
     process::Command,
 };
 
+mod acp_sign_in;
 mod observe;
 mod saved_claude_pi;
 mod saved_codex;
+mod session_state;
 use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -102,9 +104,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return claude_stream(&args);
     }
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
+    if args.iter().any(|arg| arg == "--acp-sign-in") {
+        return acp_sign_in::serve();
+    }
+    if args.iter().any(|arg| arg == "--session-state") {
+        return session_state::serve(&secret);
+    }
     let saved_case = args.iter().any(|arg| arg == "--saved-sessions");
     let mut resumed = false;
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let request: Value = serde_json::from_str(&line?)?;
         if request["jsonrpc"] != "2.0" {
             return Err("expected JSON-RPC 2.0 on every ACP frame".into());
@@ -233,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{
                             "code": -32001, "message": format!("fixture RPC error: {secret} {}", "x".repeat(count)),
-                            "data": {"opaque-rpc-data": {"nested": secret}},
+                            "data": {"additionalDetails": format!("Agent diagnostic: {secret}"), "opaque-rpc-data": {"nested": secret}},
                         }})
                     );
                     std::io::stdout().flush()?;
@@ -285,6 +294,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tool_content_events(&update, &prose, &secret);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
+                } else if prompt == "stop-late fixture" {
+                    prose("Ready to stop");
+                    std::io::stdout().flush()?;
+                    // Wait for Stop, then ask for a permission and send an update past the
+                    // client's cancellation grace before ending the turn.
+                    for line in lines.by_ref() {
+                        let frame: Value = serde_json::from_str(&line?)?;
+                        if frame["method"] == "session/cancel" {
+                            break;
+                        }
+                    }
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":"late-permission","method":"session/request_permission","params":{
+                            "sessionId":"fixture","toolCall":{"toolCallId":"late-edit","title":"Edit after Stop","kind":"edit"},
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    let reply: Value =
+                        serde_json::from_str(&lines.next().ok_or("no permission reply")??)?;
+                    observe(
+                        "late-permission",
+                        reply["result"]["outcome"]["outcome"].clone(),
+                    )?;
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    prose("Update after the grace period");
+                    std::io::stdout().flush()?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"cancelled"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
                 } else {
                     ordered_events(&update, &prose, &secret);
                 }
@@ -430,10 +473,41 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("missing Claude session selection".into());
     };
     observe("claude-stream", json!({"flag": flag, "id": id}))?;
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let input: Value = serde_json::from_str(&line?)?;
         match input["type"].as_str() {
             Some("control_request") => {
+                if input["request"]["subtype"] == "interrupt" {
+                    println!(
+                        "{}",
+                        json!({"type":"system", "subtype":"local_command_output", "content":"Final Claude update during Stop"})
+                    );
+                    println!(
+                        "{}",
+                        json!({"type":"result", "subtype":"success", "terminal_reason":"aborted_tools"})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                if input["request"]["subtype"] == "initialize"
+                    && std::env::var_os("OBSERVATIONS").is_some_and(|path| {
+                        PathBuf::from(path)
+                            .with_file_name("claude-startup-error")
+                            .exists()
+                    })
+                {
+                    if std::env::var("CLAUDE_CODE_STARTUP_FAILURE_RESULTS").as_deref() != Ok("1") {
+                        return Err("structured startup results weren't requested".into());
+                    }
+                    println!(
+                        "{}",
+                        json!({"type":"result", "subtype":"error_during_execution", "is_error":true,
+                        "startup_failure_reason":"cwd_unavailable", "errors":["Working directory is unavailable to Claude Code."]})
+                    );
+                    std::io::stdout().flush()?;
+                    return Ok(());
+                }
                 println!(
                     "{}",
                     json!({"type":"control_response", "response":{
@@ -446,13 +520,91 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("user") => {
                 observe("claude-prompt", input["message"]["content"].clone())?;
-                for event in [
-                    json!({"type":"stream_event", "session_id":id, "event": {
-                        "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Bundled Claude answer"}
-                    }}),
-                    json!({"type":"result", "subtype":"success", "session_id":id, "result":"Bundled Claude answer", "is_error":false}),
-                ] {
-                    println!("{event}");
+                if input["message"]["content"]
+                    .to_string()
+                    .contains("Ask about checkout")
+                {
+                    println!(
+                        "{}",
+                        json!({"type":"control_request", "request_id":"fixture-question", "request": {
+                            "subtype":"can_use_tool", "tool_name":"AskUserQuestion", "tool_use_id":"tool-question",
+                            "input":{"questions":[{"header":"Checkout", "question":"Which checkout?", "multiSelect":false,
+                                "options":[{"label":"This checkout", "description":"Use the active checkout"}]}]}
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    let reply: Value =
+                        serde_json::from_str(&lines.next().ok_or("missing Claude answer")??)?;
+                    assert_eq!(reply["response"]["request_id"], "fixture-question");
+                    let response = &reply["response"]["response"];
+                    if input["message"]["content"]
+                        .to_string()
+                        .contains("then cancel")
+                        || input["message"]["content"]
+                            .to_string()
+                            .contains("then stop")
+                    {
+                        assert_eq!(response["behavior"], "deny");
+                    } else {
+                        assert_eq!(response["behavior"], "allow");
+                        assert_eq!(
+                            response["updatedInput"]["answers"]["Which checkout?"],
+                            "This checkout"
+                        );
+                    }
+                }
+                let text = input["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                let result = |text: &str| json!({"type":"result", "subtype":"success", "session_id":id, "result":text, "is_error":false});
+                match text {
+                    "result-only fixture" => println!("{}", result("Reply present only in result")),
+                    "/local-fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"system", "subtype":"local_command_output", "content":"Output from local command"})
+                        );
+                        println!("{}", result("Output from local command"));
+                    }
+                    "stop-drain fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"system", "subtype":"local_command_output", "content":"Claude is ready to stop"})
+                        );
+                    }
+                    "auth-failed fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"assistant", "error":"authentication_failed", "message":{"content":[]}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"result", "subtype":"error_during_execution", "is_error":true, "errors":["Claude CLI credentials expired."]})
+                        );
+                    }
+                    "rate-limited fixture" => {
+                        println!(
+                            "{}",
+                            json!({"type":"rate_limit_event", "rate_limit_info":{"status":"rejected", "resetsAt":1_900_000_000, "rateLimitType":"five_hour"}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"assistant", "error":"rate_limit", "message":{"content":[]}})
+                        );
+                        println!(
+                            "{}",
+                            json!({"type":"result", "subtype":"error_during_execution", "is_error":true})
+                        );
+                    }
+                    _ => {
+                        println!(
+                            "{}",
+                            json!({"type":"stream_event", "session_id":id, "event": {
+                                "type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":"Bundled Claude answer"}
+                            }})
+                        );
+                        println!("{}", result("Bundled Claude answer"));
+                    }
                 }
             }
             _ => return Err("unexpected Claude wire input".into()),

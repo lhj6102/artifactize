@@ -236,6 +236,7 @@ async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
         .call(Request::SignInStart {
             agent: agent.clone(),
             repo: None,
+            method: None,
         })
         .await
         .unwrap()
