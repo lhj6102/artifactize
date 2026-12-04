@@ -9,6 +9,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(windows)]
+mod windows;
+
 /// One variable of this process's environment; `None` when it is unset.
 pub fn var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
@@ -39,6 +42,16 @@ pub fn for_command() -> BTreeMap<OsString, OsString> {
             .to_str()
             .is_some_and(|name| name.to_ascii_uppercase().starts_with(OWN_PREFIX))
     });
+    environment
+}
+
+/// The environment for agent lookup and launch. Refresh the system search path before
+/// applying any explicit agent overrides, so a long-lived daemon can find new installs.
+pub(crate) fn for_agent() -> BTreeMap<OsString, OsString> {
+    #[cfg(unix)]
+    let environment = for_command();
+    #[cfg(windows)]
+    let environment = windows::with_search_path(for_command(), windows::registry_paths);
     environment
 }
 

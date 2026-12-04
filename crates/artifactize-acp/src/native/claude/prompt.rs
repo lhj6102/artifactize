@@ -1,6 +1,4 @@
-//! ACP content and MCP stream configuration translated to the installed Claude CLI.
-
-use std::{collections::BTreeMap, path::PathBuf};
+//! ACP content translated to the installed Claude CLI.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -157,74 +155,4 @@ fn text_block(text: String) -> Value {
 
 fn blob_block(kind: &str, mime: &str, data: &str) -> Value {
     json!({"type": kind, "source": {"type": "base64", "data": data, "media_type": mime}})
-}
-
-#[derive(Deserialize)]
-struct McpServer {
-    name: String,
-    #[serde(flatten)]
-    transport: Transport,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Transport {
-    Stdio {
-        command: PathBuf,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: Vec<Variable>,
-    },
-    Remote {
-        #[serde(rename = "type")]
-        transport: HttpTransport,
-        url: String,
-        #[serde(default)]
-        headers: Vec<Variable>,
-    },
-}
-
-#[derive(serde::Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum HttpTransport {
-    Http,
-    Sse,
-}
-
-#[derive(Deserialize)]
-struct Variable {
-    name: String,
-    value: String,
-}
-
-pub(super) fn mcp_servers(servers: &[Value]) -> Result<BTreeMap<String, Value>> {
-    let mut mapped = BTreeMap::new();
-    for raw in servers {
-        let McpServer { name, transport } = serde_json::from_value(raw.clone())
-            .map_err(|_| "Invalid Claude Code MCP server configuration.")?;
-        let descriptor = match transport {
-            Transport::Stdio { command, args, env } => json!({
-                "type": "stdio", "command": command, "args": args, "env": variables(env),
-            }),
-            Transport::Remote {
-                transport,
-                url,
-                headers,
-            } => json!({
-                "type": transport, "url": url, "headers": variables(headers),
-            }),
-        };
-        if mapped.insert(name, descriptor).is_some() {
-            return Err("Duplicate Claude Code MCP server name.".into());
-        }
-    }
-    Ok(mapped)
-}
-
-fn variables(values: Vec<Variable>) -> BTreeMap<String, String> {
-    values
-        .into_iter()
-        .map(|Variable { name, value }| (name, value))
-        .collect()
 }
