@@ -158,6 +158,12 @@ pub struct AgentState {
     pub usage: Option<ContextUsage>,
 }
 
+impl AgentState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One user-selected `configOption` pair stored on `ChatTarget::Acp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -603,7 +609,7 @@ pub struct View {
     pub turns: Vec<Turn>,
     pub live_config_options: Vec<ConfigOption>,
     /// What the session's agent reported: its commands and context usage.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "AgentState::is_empty")]
     pub agent: AgentState,
     pub handoff_from: Option<String>,
 }
@@ -647,7 +653,7 @@ pub enum Follow {
     State {
         session: Box<Session>,
         live_config_options: Vec<ConfigOption>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "AgentState::is_empty")]
         agent: AgentState,
     },
     Removed,

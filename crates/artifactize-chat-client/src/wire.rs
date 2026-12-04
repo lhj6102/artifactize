@@ -229,7 +229,7 @@ pub enum Reply {
     ReplayStart {
         session: Box<Session>,
         live_config_options: Vec<ConfigOption>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "AgentState::is_empty")]
         agent: AgentState,
         handoff_from: Option<String>,
         cursor: u64,
