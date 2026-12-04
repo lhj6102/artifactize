@@ -1804,13 +1804,15 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
 
 #[tokio::test]
 async fn cd_versions_work_or_name_the_side_to_update() {
+    // Build before starting the daemon: a cold or contended build can outlast its idle window.
+    let versions = tempfile::tempdir().unwrap();
+    let clients = support::versions::different_clients(versions.path());
     let fixture = Fixture::start().await;
     let session = fixture
         .completed_session("saved before protocol update")
         .await;
     let id = session.id.as_str();
-    let versions = tempfile::tempdir().unwrap();
-    for (binary, side) in support::versions::different_clients(versions.path()) {
+    for (binary, side) in clients {
         let output = tokio::time::timeout(
             LIMIT,
             tokio::process::Command::new(binary)
