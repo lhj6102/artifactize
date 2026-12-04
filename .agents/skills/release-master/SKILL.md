@@ -1,6 +1,6 @@
 ---
 name: release-master
-description: Run a release of the artifactize repository from main-green — cut release/<version>, watch and fix CI and Binaries QA gates, tag v<version> on release/<version> after owner confirmation to publish releases and website, and back-merge any QA fixes into main. Run only when invoked explicitly by the owner.
+description: Run a release of the artifactize repository from main-green — cut release/<version>, watch and fix CI and Binaries QA gates, tag v<version> on release/<version> after owner confirmation to publish the release (a stable tag also publishes crates.io, Homebrew, the Microsoft Store and the website), and back-merge any QA fixes into main. Run only when invoked explicitly by the owner.
 disable-model-invocation: true
 ---
 
@@ -126,8 +126,10 @@ If `CI` (including `Desktop E2E`) or `Binaries` fails:
 
 ## 4. Confirm with the owner before tagging
 
-Tagging `v<version>` publishes permanently to crates.io (for stable releases),
-GitHub Releases, Homebrew, Microsoft Store, and `artifactize.dev`. Before
+Tagging `v<version>` publishes permanently. A stable tag publishes to
+crates.io, GitHub Releases, Homebrew, Microsoft Store, and `artifactize.dev`; a
+prerelease tag publishes only a GitHub prerelease with archives and unsigned
+MSIX (see above). Before
 creating the tag, report to the owner:
 
 - Version `v<version>` (stable or prerelease) and `release/<version>` head SHA
