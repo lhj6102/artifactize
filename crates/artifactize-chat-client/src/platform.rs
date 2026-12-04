@@ -374,8 +374,9 @@ pub fn daemon_executable() -> Result<PathBuf, String> {
 pub(crate) fn launch_daemon(
     executable: &Path,
     state: &Path,
+    environment: Option<&crate::Environment>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
-    spawn_daemon(executable, state, None)
+    spawn_daemon(executable, state, None, environment)
 }
 
 pub(crate) fn launch_account_daemon(
@@ -383,16 +384,20 @@ pub(crate) fn launch_account_daemon(
     state: &Path,
     profile: &Path,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
-    spawn_daemon(executable, state, Some(profile))
+    spawn_daemon(executable, state, Some(profile), None)
 }
 
 fn spawn_daemon(
     executable: &Path,
     state: &Path,
     profile: Option<&Path>,
+    environment: Option<&crate::Environment>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
     let args = [std::ffi::OsStr::new("__serve"), state.as_os_str()];
     let mut command = process::resolved_command(executable, args)?;
+    if let Some(environment) = environment {
+        command.env_clear().envs(environment);
+    }
     if let Some(profile) = profile {
         command.env("ARTIFACTIZE_STATE_HOME", profile);
     }

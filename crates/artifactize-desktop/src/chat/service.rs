@@ -47,7 +47,13 @@ impl Chat {
             Some(chat_state) => Ok(client::Client::local(chat_state.to_owned())),
             None => client::Client::for_profile(state).map_err(|error| error.to_string()),
         }
-        .and_then(|client| Ok(client.with_daemon(runtimes.daemon.clone()?)));
+        .and_then(|client| {
+            // The daemon launches host tools, not programs in the desktop bundle.
+            Ok(client.with_daemon(
+                runtimes.daemon.clone()?,
+                artifactize_tools::environment::user(),
+            ))
+        });
         Self {
             client,
             cli: runtimes.cli,
