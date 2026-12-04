@@ -1362,6 +1362,63 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn stop_refuses_late_permissions_and_does_not_wait_for_late_updates() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        fixture.save(&fixture.state, fixture.agent()).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        connection.initialize().await.unwrap();
+        let session_id = connection
+            .session_new(cwd, &[], None)
+            .await
+            .unwrap()
+            .session_id;
+        let prompt = connection
+            .start_prompt(&session_id, "stop-late fixture")
+            .await
+            .unwrap();
+        assert!(matches!(
+            connection.next_prompt_frame(prompt, &session_id).await.unwrap(),
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Ready to stop"
+        ));
+        connection.send_cancel(&session_id).await;
+        let started = std::time::Instant::now();
+        let mut final_updates = Vec::new();
+        connection
+            .drain_after_cancel(prompt, &session_id, |event| final_updates.push(event))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(3_500),
+            "ACP-ORDER: Stop settles within the cancellation grace, not when a late update arrives"
+        );
+        assert!(
+            final_updates.is_empty(),
+            "ACP-ORDER: nothing sent after the grace reaches the caller: {final_updates:?}"
+        );
+        let refused = loop {
+            let events = observations(&fixture.observations);
+            if let Some(event) = events
+                .iter()
+                .find(|event| event["operation"] == "late-permission")
+            {
+                break event["detail"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            refused, "cancelled",
+            "ACP-ORDER: a permission requested after Stop is cancelled, never offered or granted"
+        );
+        drop(connection);
+        child.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() {
     let root = tempfile::tempdir().unwrap();

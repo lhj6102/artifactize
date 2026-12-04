@@ -104,7 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secret = std::env::var("CHOSEN_SECRET").unwrap_or_default();
     let saved_case = args.iter().any(|arg| arg == "--saved-sessions");
     let mut resumed = false;
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let request: Value = serde_json::from_str(&line?)?;
         if request["jsonrpc"] != "2.0" {
             return Err("expected JSON-RPC 2.0 on every ACP frame".into());
@@ -263,6 +264,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
+                } else if prompt == "stop-late fixture" {
+                    prose("Ready to stop");
+                    std::io::stdout().flush()?;
+                    // Wait for Stop, then ask for a permission and send an update past the
+                    // client's cancellation grace before ending the turn.
+                    for line in lines.by_ref() {
+                        let frame: Value = serde_json::from_str(&line?)?;
+                        if frame["method"] == "session/cancel" {
+                            break;
+                        }
+                    }
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":"late-permission","method":"session/request_permission","params":{
+                            "sessionId":"fixture","toolCall":{"toolCallId":"late-edit","title":"Edit after Stop","kind":"edit"},
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]
+                        }})
+                    );
+                    std::io::stdout().flush()?;
+                    let reply: Value =
+                        serde_json::from_str(&lines.next().ok_or("no permission reply")??)?;
+                    observe(
+                        "late-permission",
+                        reply["result"]["outcome"]["outcome"].clone(),
+                    )?;
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    prose("Update after the grace period");
+                    std::io::stdout().flush()?;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"cancelled"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
                 } else {
                     ordered_events(&update, &prose, &secret);
                 }
