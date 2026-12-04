@@ -28,6 +28,7 @@ pub(super) struct Updates {
     calls: HashMap<ClaudeToolUseId, Call>,
     sequence: usize,
     plans: Plans,
+    has_answer: bool,
 }
 
 type Emit<'a> = &'a mut dyn FnMut(Value) -> Result<()>;
@@ -190,6 +191,17 @@ impl Updates {
         Ok(())
     }
 
+    pub(super) fn fallback_answer(
+        &self,
+        text: &str,
+        mut emit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        if self.has_answer {
+            return Ok(());
+        }
+        Kind::Text.emit(text, &mut emit)
+    }
+
     pub(super) fn finish(
         &mut self,
         ending: &str,
@@ -254,7 +266,7 @@ impl Updates {
             blocks.push_back(Prefix::new(index, kind, &text));
             self.prefix_count += 1;
         }
-        kind.emit(&text, emit)
+        self.emit(kind, &text, emit)
     }
 
     fn assembled(
@@ -280,7 +292,12 @@ impl Updates {
         if self.prefixes.get(parent).is_some_and(VecDeque::is_empty) {
             self.prefixes.remove(parent);
         }
-        kind.emit(remainder, emit)
+        self.emit(kind, remainder, emit)
+    }
+
+    fn emit(&mut self, kind: Kind, text: &str, emit: Emit<'_>) -> Result<()> {
+        self.has_answer |= kind == Kind::Text && !text.trim().is_empty();
+        kind.emit(text, emit)
     }
 }
 
