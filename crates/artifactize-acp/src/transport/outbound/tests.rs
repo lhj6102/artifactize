@@ -75,7 +75,7 @@ async fn workspace_send_requires_current_image_and_owner() {
             worktree: cwd.clone(),
             workspace,
             environment: environment.clone(),
-            stage: None,
+            stages: Vec::new(),
             live: LiveChild::test_binding(image, owner),
         };
         let (stdin, mut receiver) = duplex(256);
