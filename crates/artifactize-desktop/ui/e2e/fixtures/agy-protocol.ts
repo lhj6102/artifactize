@@ -10,6 +10,12 @@ export const AGY_MODELS = [{ value: "fixture-flash", name: "Fixture Flash" }, { 
 export const AGY_PERMISSION_PROMPT = "Fix the release notes.";
 export const AGY_PERMISSION_TITLE = "Edit RELEASE.md";
 export const AGY_PERMISSION_OPTIONS = [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }];
+/** Before it asks, the stand-in runs a command whose output streams and which fails. */
+export const AGY_COMMAND_TITLE = "npm test --prefix docs";
+export const AGY_COMMAND_OUTPUT = ["checking 12 links\n", "docs: 2 links broken\n"];
+export const AGY_COMMAND_EXIT = 1;
+/** The files the edit it asks about changes: one diff each, on the card and the tool. */
+export const AGY_PERMISSION_FILES = ["RELEASE.md", "CHANGELOG.md"];
 /** What the stand-in answers once the reviewer chose `optionId`. */
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 

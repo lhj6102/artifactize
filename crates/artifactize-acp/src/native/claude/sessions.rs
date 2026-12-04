@@ -309,6 +309,9 @@ struct SavedLine {
     /// What the transcript keeps of an MCP result beside its text, such as its resource links.
     #[serde(default)]
     mcp_meta: Option<Value>,
+    /// What the transcript keeps of any other tool's result, such as the diff an edit applied.
+    #[serde(default)]
+    tool_use_result: Option<Value>,
     #[serde(flatten)]
     line: Line,
 }
@@ -331,7 +334,10 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
             continue;
         };
         // The live stream carries the same MCP fields in the tool result's sidecar.
-        if let (Line::User(user), Some(meta)) = (&mut saved.line, saved.mcp_meta.take()) {
+        if let (Line::User(user), Some(meta)) = (
+            &mut saved.line,
+            saved.mcp_meta.take().or(saved.tool_use_result.take()),
+        ) {
             user.tool_use_result.get_or_insert(meta);
         }
         if saved.is_sidechain || saved.is_compact_summary {

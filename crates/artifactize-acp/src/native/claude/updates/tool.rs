@@ -4,7 +4,10 @@ use artifactize_provider::claude_stream::{ClaudeToolUseId, ResultBlock, ResultCo
 use serde_json::{Map, Value, json};
 
 use super::plan::TaskChange;
-use crate::wire::{DIFF_BYTES, LINK_BYTES, PERMISSION_DETAIL_BYTES, TOOL_LINKS, TOOL_OUTPUT_BYTES};
+use crate::wire::{
+    DIFF_BYTES, LINK_BYTES, MEDIA_BYTES, PERMISSION_DETAIL_BYTES, TOOL_CONTENT_ITEMS, TOOL_LINKS,
+    TOOL_OUTPUT_BYTES,
+};
 
 pub(super) struct Call {
     pub(super) sequence: usize,
@@ -49,6 +52,8 @@ pub(super) struct Tool {
     kind: &'static str,
     title: String,
     path: Option<PathBuf>,
+    /// The first line a read starts at.
+    line: Option<u64>,
     fields: Map<String, Value>,
     diff: Option<Diff>,
 }
@@ -95,8 +100,25 @@ impl Tool {
             "Agent" | "Task" => field(input, "description"),
             _ => path.as_deref().map(crate::platform::path_text),
         };
+        // A read from an offset names its lines, as Claude Code's own view of the call does.
+        let (line, range) = match (
+            name,
+            input.get("offset").and_then(Value::as_u64),
+            input.get("limit").and_then(Value::as_u64),
+        ) {
+            ("Read", Some(offset), Some(limit)) if limit > 0 => (
+                Some(offset.max(1)),
+                format!(" (lines {}-{})", offset.max(1), offset.max(1) + limit - 1),
+            ),
+            ("Read", Some(offset), _) => (
+                Some(offset.max(1)),
+                format!(" (from line {})", offset.max(1)),
+            ),
+            _ => (None, String::new()),
+        };
         let name = name[..name.floor_char_boundary(PERMISSION_DETAIL_BYTES)].to_owned();
-        let title = detail.map_or_else(|| name.clone(), |detail| format!("{name}: {detail}"));
+        let title =
+            detail.map_or_else(|| name.clone(), |detail| format!("{name}: {detail}{range}"));
         let diff = match name.as_str() {
             "Edit" => input
                 .get("new_string")
@@ -122,6 +144,7 @@ impl Tool {
             kind,
             title,
             path,
+            line,
             fields,
             diff,
         }
@@ -131,9 +154,15 @@ impl Tool {
         let locations: Vec<_> = self
             .path
             .iter()
-            .map(|path| json!({"path": crate::platform::path_text(path)}))
+            .map(|path| {
+                let mut location = json!({"path": crate::platform::path_text(path)});
+                if let Some(line) = self.line {
+                    location["line"] = json!(line);
+                }
+                location
+            })
             .collect();
-        json!({"toolCallId": id, "title": self.title, "kind": self.kind, "locations": locations, "rawInput": self.fields})
+        json!({"toolCallId": id, "title": self.title, "name": self.name, "kind": self.kind, "locations": locations, "rawInput": self.fields})
     }
 
     pub(super) fn started(&self, id: &ClaudeToolUseId, status: &str) -> Value {
@@ -168,6 +197,9 @@ fn cap_diff(text: &str) -> String {
 pub(super) struct ToolResult {
     pub(super) text: String,
     pub(super) failed: bool,
+    /// The diffs Claude Code applied, which can differ from the edit it was asked for.
+    diffs: Vec<Value>,
+    images: Vec<Value>,
     links: Vec<Value>,
 }
 
@@ -187,12 +219,17 @@ impl ToolResult {
                 text.push_str(&chunk[..chunk.floor_char_boundary(limit - text.len())]);
             }
         };
+        let mut images = Vec::new();
         match content {
             ResultContent::Text(chunk) => add(&chunk),
             ResultContent::Blocks(blocks) => {
                 for block in &blocks {
-                    if let ResultBlock::Text { text } = block {
-                        add(text);
+                    match block {
+                        ResultBlock::Text { text } => add(text),
+                        // Larger images are left to the client's own bound.
+                        ResultBlock::Image { source } if source.data.len() <= MEDIA_BYTES => images
+                            .push(json!({"type": "image", "mimeType": field_text(&source.media_type), "data": source.data})),
+                        _ => {}
                     }
                 }
             }
@@ -201,6 +238,12 @@ impl ToolResult {
         Self {
             text,
             failed,
+            diffs: if failed {
+                Vec::new()
+            } else {
+                applied_diffs(sidecar)
+            },
+            images,
             links: resource_links(sidecar),
         }
     }
@@ -210,15 +253,57 @@ impl ToolResult {
         let mut update =
             json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status});
         let text = (!self.text.is_empty()).then(|| json!({"type": "text", "text": self.text}));
-        let content: Vec<_> = text
-            .into_iter()
-            .chain(self.links.iter().cloned())
-            .map(|block| json!({"type": "content", "content": block}))
+        let content: Vec<_> = self
+            .diffs
+            .iter()
+            .cloned()
+            .chain(
+                text.into_iter()
+                    .chain(self.images.iter().cloned())
+                    .chain(self.links.iter().cloned())
+                    .map(|block| json!({"type": "content", "content": block})),
+            )
             .collect();
         if !content.is_empty() {
             update["content"] = json!(content);
         }
         update
+    }
+}
+
+/// The diff Claude Code reports once an edit or write is applied: one per hunk of its
+/// `structuredPatch`, or a created file's whole content.
+fn applied_diffs(sidecar: Option<&Value>) -> Vec<Value> {
+    let Some(sidecar) = sidecar else {
+        return Vec::new();
+    };
+    let Some(path) = sidecar
+        .get("filePath")
+        .and_then(Value::as_str)
+        .and_then(|path| crate::platform::external_path(path).ok())
+        .map(|path| crate::platform::path_text(&path))
+    else {
+        return Vec::new();
+    };
+    let diff = |old: Option<&str>, new: &str| json!({"type": "diff", "path": path, "oldText": old.map(cap_diff), "newText": cap_diff(new)});
+    match sidecar.get("structuredPatch").and_then(Value::as_array) {
+        Some(hunks) if !hunks.is_empty() => hunks
+            .iter()
+            .filter_map(|hunk| hunk.get("lines")?.as_array())
+            .map(|lines| {
+                let (old, new) =
+                    super::super::super::diff::sides(lines.iter().filter_map(Value::as_str));
+                diff(Some(&old), &new)
+            })
+            .take(TOOL_CONTENT_ITEMS)
+            .collect(),
+        _ => match (
+            sidecar.get("type").and_then(Value::as_str),
+            sidecar.get("content").and_then(Value::as_str),
+        ) {
+            (Some("create"), Some(content)) => vec![diff(None, content)],
+            _ => Vec::new(),
+        },
     }
 }
 

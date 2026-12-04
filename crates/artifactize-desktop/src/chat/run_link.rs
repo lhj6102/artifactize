@@ -22,7 +22,7 @@ pub(super) fn linked(uri: &str) -> Option<RunId> {
 /// so the desktop can show the Run before the Task completes without reading Verify metadata.
 pub(super) fn runs(block: &Block) -> Vec<RunId> {
     let mut found = Vec::new();
-    let add = |run| {
+    let mut add = |run| {
         if !found.contains(&run) {
             found.push(run);
         }
@@ -35,13 +35,27 @@ pub(super) fn runs(block: &Block) -> Vec<RunId> {
             .iter()
             .filter_map(|link| linked(&link.uri))
             .for_each(add),
+        // A direct turn keeps the result's text as its output, the plugin relay as its content.
         Block::Tool {
             plugin_name,
             tool_name,
-            result: Some(result),
+            result,
+            content,
             ..
         } if verify_tool(plugin_name.as_deref(), tool_name.as_deref()).is_some() => {
-            add_result_runs(&result.output, add);
+            let texts = content.iter().filter_map(|item| match item {
+                client::ToolContent::Content {
+                    content: client::ContentBlock::Text { text, .. },
+                } => Some(text.as_str()),
+                _ => None,
+            });
+            for text in result
+                .iter()
+                .map(|result| result.output.as_str())
+                .chain(texts)
+            {
+                add_result_runs(text, &mut add);
+            }
         }
         _ => {}
     }
@@ -50,7 +64,7 @@ pub(super) fn runs(block: &Block) -> Vec<RunId> {
 
 /// The Artifactize plugin can return a typed Run reference in a Verify tool's result.
 /// A result without a usable typed reference can still link to Runs in its content.
-fn add_result_runs(text: &str, mut add: impl FnMut(RunId)) {
+fn add_result_runs(text: &str, add: &mut impl FnMut(RunId)) {
     let Ok(result) = serde_json::from_str::<Value>(text) else {
         return;
     };
@@ -152,8 +166,27 @@ mod tests {
             status: ToolStatus::Completed,
             summary: String::new(),
             locations: Vec::new(),
-            diff: None,
+            content: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_relayed_verify_names_its_run_in_its_content() {
+        let mut relayed = tool_result(Some("artifactize"), "verify", "");
+        let Block::Tool {
+            result, content, ..
+        } = &mut relayed
+        else {
+            unreachable!()
+        };
+        *result = None;
+        content.push(client::ToolContent::Content {
+            content: client::ContentBlock::Text {
+                text: r#"{"structuredContent":{"run":"run-relayed"}}"#.into(),
+                truncated: false,
+            },
+        });
+        assert_eq!(runs(&relayed), [run("run-relayed")]);
     }
 
     fn tool(output: &str) -> Block {

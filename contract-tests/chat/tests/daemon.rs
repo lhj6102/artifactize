@@ -122,6 +122,17 @@ async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twi
         )
     );
     support::scrubbed(&serde_json::to_string(&replay).unwrap());
+    let command = tool(&replay.turns[0], "command");
+    assert_eq!(
+        (command.0, command.1.as_str()),
+        (Some(2), "terminal"),
+        "CD-TOOL-REPORTS: an opened conversation keeps a command's output and exit code"
+    );
+    assert_eq!(
+        tool(&replay.turns[0], "edit").1,
+        "diff a.rs, diff b.rs",
+        "CD-TOOL-REPORTS: an opened conversation keeps every diff in order"
+    );
     assert!(matches!(open().await.unwrap(), Reply::Session(same) if same.id == imported.id));
     assert!(
         matches!(list().await.unwrap(), Reply::AgentSessions(recent) if recent.sessions.is_empty())
@@ -398,6 +409,111 @@ async fn cd_direct_turn_continues_detached_and_retains_partial_output_after_a_cr
         provider.prompts(),
         [detached, interrupted, follow_up],
         "CD-RECOVERY: restart did not resume or re-send the old direct provider request"
+    );
+}
+
+/// The exit code of the tool call `id` in `turn`, and its content: each item's kind, a diff with
+/// its path.
+fn tool(turn: &artifactize_chat_client::Turn, id: &str) -> (Option<i32>, String) {
+    use artifactize_chat_client::{ContentBlock, ToolContent};
+    let Some(Block::Tool {
+        result, content, ..
+    }) = turn
+        .blocks
+        .iter()
+        .find(|block| matches!(block, Block::Tool { call_id: Some(call), .. } if call == id))
+    else {
+        panic!("CD-TOOL-REPORTS: the tool call {id} shows");
+    };
+    let content = content
+        .iter()
+        .map(|item| match item {
+            ToolContent::Content {
+                content: ContentBlock::Text { text, .. },
+            } => format!("text {text}"),
+            ToolContent::Content { .. } => "media".into(),
+            ToolContent::Diff(diff) => format!("diff {}", diff.path),
+            ToolContent::Terminal { .. } => "terminal".into(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (result.as_ref().and_then(|result| result.exit_code), content)
+}
+
+#[tokio::test]
+async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    fixture.post(&session.id, "tool reports fixture").await;
+    let (permission, call_id, diffs) = loop {
+        let event = next(&mut attached).await;
+        if let Some(Block::Permission {
+            permission_id,
+            call_id,
+            content,
+            ..
+        }) = changed_block(&event)
+        {
+            break (permission_id.clone(), call_id.clone(), content.len());
+        }
+    };
+    assert_eq!(
+        (call_id.as_deref(), diffs),
+        (Some("edit"), 1),
+        "CD-TOOL-REPORTS: a permission request names its tool call and shows what the agent showed of it"
+    );
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Permission {
+                id: session.id.clone(),
+                request: permission,
+                choice: "yes".into(),
+            })
+            .await,
+        Ok(Reply::Flag(true))
+    ));
+    let view = fixture.settled(&session.id, 1).await;
+    support::scrubbed(&serde_json::to_string(&view).unwrap());
+    let turn = &view.turns[0];
+    let Some(Block::Tool {
+        status, content, ..
+    }) = turn
+        .blocks
+        .iter()
+        .find(|block| matches!(block, Block::Tool { call_id: Some(id), .. } if id == "command"))
+    else {
+        panic!("CD-TOOL-REPORTS: the command shows");
+    };
+    assert_eq!(*status, artifactize_chat_client::ToolStatus::Failed);
+    let [artifactize_chat_client::ToolContent::Terminal { output, .. }] = content.as_slice() else {
+        panic!("CD-TOOL-REPORTS: the command's output shows in its terminal: {content:?}");
+    };
+    assert!(
+        output.starts_with("testing ") && output.ends_with(" failed\n"),
+        "CD-TOOL-REPORTS: the command's output as it was written: {output:?}"
+    );
+    assert_eq!(
+        tool(turn, "command").0,
+        Some(2),
+        "CD-TOOL-REPORTS: its exit code"
+    );
+    assert_eq!(
+        tool(turn, "edit").1,
+        "",
+        "CD-TOOL-REPORTS: a result the agent cleared is gone"
+    );
+    assert_eq!(
+        tool(turn, "unannounced").1,
+        "text reported late",
+        "CD-TOOL-REPORTS: a call the agent never announced still shows what it reported"
+    );
+    assert!(
+        turn.blocks.iter().any(|block| matches!(block, Block::Permission { call_id: Some(id), content, .. } if id == "edit" && matches!(content.as_slice(), [artifactize_chat_client::ToolContent::Diff(diff)] if diff.path == "a.rs"))),
+        "CD-TOOL-REPORTS: the saved permission keeps the tool call it is about"
     );
 }
 
@@ -777,9 +893,20 @@ fn assert_padding(turn: &artifactize_chat_client::Turn) {
         .filter_map(|block| match block {
             Block::Tool {
                 call_id: Some(id),
-                result: Some(result),
+                content,
                 ..
-            } if id.starts_with("padding-") => Some((id, &result.output)),
+            } if id.starts_with("padding-") => Some((
+                id,
+                content
+                    .iter()
+                    .filter_map(|item| match item {
+                        artifactize_chat_client::ToolContent::Content {
+                            content: artifactize_chat_client::ContentBlock::Text { text, .. },
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            )),
             _ => None,
         })
         .collect();

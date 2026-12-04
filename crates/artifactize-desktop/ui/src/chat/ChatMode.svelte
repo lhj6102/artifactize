@@ -25,6 +25,7 @@
   import { activity } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
+  import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
   import ModelPicker from "./ModelPicker.svelte";
   import CurrentView from "./CurrentView.svelte";
@@ -408,7 +409,7 @@
       </div>
     {:else if part.block.kind === "permission"}
       {@const perm = part.block}
-      <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} role="region" aria-label="Permission request: {perm.title}">
+      <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">
         <div class="perm-head">
           <span class="perm-title">{perm.title}</span>
           <span class="perm-status" class:waiting={perm.status === "pending"}>
@@ -417,6 +418,10 @@
         </div>
         {#if perm.summary}<p class="perm-summary mono">{perm.summary}</p>{/if}
         {#if perm.detail}<pre class="perm-detail">{perm.detail}</pre>{/if}
+        {#if perm.content.length > 0}
+          <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->
+          <div class="perm-content"><ToolContent items={perm.content} /></div>
+        {/if}
         {#if perm.status === "pending" && session}
           {@const sid = session.id}
           {@const busy = c.respondingPermission.has(perm.permissionId)}
@@ -1459,6 +1464,7 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .perm-content { max-height: 320px; overflow: auto; color: var(--ink-2); }
   .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .perm-actions .button { display: inline-flex; flex-direction: column; align-items: flex-start; height: auto; padding: 4px 10px; }
   .perm-persist { font-size: var(--text-label); color: var(--ink-2); font-weight: 400; }

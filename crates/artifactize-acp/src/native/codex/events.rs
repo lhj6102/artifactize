@@ -137,6 +137,8 @@ pub(super) enum Item {
         command_actions: Vec<Action>,
         status: Status,
         aggregated_output: Option<String>,
+        #[serde(default)]
+        exit_code: Option<i64>,
     },
     FileChange {
         id: String,
@@ -394,6 +396,16 @@ impl Events {
                     self.completed(&item)
                 }
             }
+            "item/commandExecution/outputDelta" => {
+                let Some(Delta { item_id, delta }) = scoped(params, thread, turn)? else {
+                    return Ok(None);
+                };
+                // The ACP edge redacts the output across chunks, terminal by terminal.
+                (self.tools.contains_key(&item_id) && !delta.is_empty()).then(|| {
+                    json!({ "sessionUpdate": "tool_call_update", "toolCallId": item_id,
+                        "_meta": {"terminal_output_delta": {"terminal_id": item_id, "data": delta}} })
+                })
+            }
             "item/mcpToolCall/progress" => {
                 let Some(Progress { item_id, message }) = scoped(params, thread, turn)? else {
                     return Ok(None);
@@ -488,7 +500,17 @@ impl Events {
                 } else {
                     "tool_call"
                 };
-                tool.update(update, status, content)
+                let mut update = tool.update(update, status, content);
+                if let Item::CommandExecution {
+                    id,
+                    exit_code: Some(code),
+                    ..
+                } = item
+                {
+                    update["_meta"] =
+                        json!({"terminal_exit": {"terminal_id": id, "exit_code": code, "signal": null}});
+                }
+                update
             }),
         }
     }
@@ -583,9 +605,12 @@ impl Item {
                         .filter_map(Action::path)
                         .map(str::to_owned),
                 );
-                // Codex provides its complete output on the terminal item. Send that as one
-                // replacement, so the ACP edge can redact across app-server delta boundaries.
-                if let Some(output) = aggregated_output
+                // Output streams to the command's terminal while it runs. The completed item's
+                // whole output then replaces it, so a finished command reads the same live and
+                // when its thread is replayed.
+                if !completed {
+                    content.push(json!({"type": "terminal", "terminalId": self.id()?}));
+                } else if let Some(output) = aggregated_output
                     .as_deref()
                     .filter(|output| !output.is_empty())
                 {
@@ -687,7 +712,8 @@ impl Change {
                 match change.kind {
                     ChangeKind::Add => vec![diff(&path, None, &change.diff)],
                     ChangeKind::Delete => vec![diff(&path, Some(&change.diff), "")],
-                    ChangeKind::Update { .. } => hunks(&change.diff)
+                    // Codex reports unified diffs for edits; ACP wants each hunk's text.
+                    ChangeKind::Update { .. } => super::super::diff::hunks(&change.diff)
                         .into_iter()
                         .map(|(old, new)| diff(&path, Some(&old), &new))
                         .collect(),
@@ -696,29 +722,6 @@ impl Change {
             })
             .collect()
     }
-}
-
-/// Codex reports unified diffs for edits. ACP v1 wants the old and new hunk text.
-fn hunks(patch: &str) -> Vec<(String, String)> {
-    let mut hunks = Vec::new();
-    for line in patch.lines() {
-        if line.starts_with("@@ ") {
-            hunks.push((String::new(), String::new()));
-        } else if let Some((old, new)) = hunks.last_mut() {
-            let Some((prefix, text)) = line.split_at_checked(1) else {
-                continue;
-            };
-            if matches!(prefix, " " | "-") {
-                old.push_str(text);
-                old.push('\n');
-            }
-            if matches!(prefix, " " | "+") {
-                new.push_str(text);
-                new.push('\n');
-            }
-        }
-    }
-    hunks
 }
 
 fn diff(path: &str, old: Option<&str>, new: &str) -> Value {

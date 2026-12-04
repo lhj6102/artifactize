@@ -255,9 +255,9 @@ async fn invoke_plugin(
         summary: combined,
         arguments: serde_json::to_string(&request.arguments).map_err(string)?,
         locations: Vec::new(),
-        output: None,
-        diff: None,
-        output_truncated: false,
+        content: Vec::new(),
+        exit_code: None,
+        legacy: Default::default(),
     }))?;
     let result = invoke(turn, host, plugin, request).await;
     let (failed, output) = match &result {
@@ -273,20 +273,19 @@ async fn invoke_plugin(
     );
     turn.append(Kind::AcpToolUpdate(AcpToolUpdateEvent {
         call_id,
-        title: None,
-        tool_kind: None,
         status: Some(if failed {
             ToolStatus::Failed
         } else {
             ToolStatus::Completed
         }),
-        summary: None,
-        locations: None,
-        output: Some(output),
-        diff: None,
-        output_truncated,
+        content: Some(vec![artifactize_chat_client::ToolContent::Content {
+            content: artifactize_chat_client::ContentBlock::Text {
+                text: output,
+                truncated: output_truncated,
+            },
+        }]),
         failed: Some(failed),
-        exit_code: None,
+        ..Default::default()
     }))?;
     result
 }

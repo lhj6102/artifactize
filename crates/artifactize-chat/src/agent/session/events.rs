@@ -80,6 +80,20 @@ pub struct AcpToolCallEvent {
     pub arguments: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<crate::acp::ToolLocation>,
+    /// What the agent reported about the call, in its order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<artifactize_chat_client::ToolContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(flatten)]
+    pub legacy: LegacyToolContent,
+}
+
+/// How a conversation recorded before ordered tool content kept a tool's text and its one
+/// diff: read, never written.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyToolContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,12 +102,50 @@ pub struct AcpToolCallEvent {
     pub output_truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl LegacyToolContent {
+    /// Its text replaces the tool's text and its diff the tool's diff, as they did then.
+    pub(crate) fn apply(&self, content: &mut Vec<artifactize_chat_client::ToolContent>) {
+        use artifactize_chat_client::{ContentBlock, ToolContent};
+        if let Some(output) = &self.output {
+            content.retain(|item| {
+                !matches!(
+                    item,
+                    ToolContent::Content {
+                        content: ContentBlock::Text { .. }
+                    }
+                )
+            });
+            content.insert(
+                0,
+                ToolContent::Content {
+                    content: ContentBlock::Text {
+                        text: output.clone(),
+                        truncated: self.output_truncated,
+                    },
+                },
+            );
+        }
+        if let Some(diff) = &self.diff {
+            content.retain(|item| !matches!(item, ToolContent::Diff(_)));
+            content.push(ToolContent::Diff(artifactize_chat_client::ToolDiff {
+                path: diff.path.clone(),
+                old_text: diff.old_text.clone(),
+                new_text: diff.new_text.clone(),
+                truncated: diff.truncated,
+            }));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpToolUpdateEvent {
     pub call_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The agent's own name for the tool, when an update gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_kind: Option<crate::chat::ToolKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,17 +153,31 @@ pub struct AcpToolUpdateEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locations: Option<Vec<crate::acp::ToolLocation>>,
+    /// The content that replaces the call's: empty clears it, absent leaves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<String>,
+    pub content: Option<Vec<artifactize_chat_client::ToolContent>>,
+    /// The next part of a running command's output, appended to its terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<crate::acp::ToolDiff>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub output_truncated: bool,
+    pub terminal_output: Option<TerminalOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(flatten)]
+    pub legacy: LegacyToolContent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutput {
+    pub terminal_id: String,
+    pub text: String,
+    /// Output was left out before this part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +200,11 @@ pub struct AcpPermissionEvent {
     pub status: crate::acp::PermissionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_option_id: Option<String>,
+    /// The tool call the request is about, and what the request showed of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<artifactize_chat_client::ToolContent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

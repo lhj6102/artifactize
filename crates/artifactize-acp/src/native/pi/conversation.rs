@@ -192,6 +192,8 @@ enum Details {
 #[serde(rename_all = "camelCase")]
 struct ResultFields {
     diff: Option<String>,
+    /// The unified patch of an edit, beside its display `diff` in newer pi versions.
+    patch: Option<String>,
     stdout: Option<String>,
     output: Option<String>,
     stderr: Option<String>,
@@ -200,25 +202,59 @@ struct ResultFields {
 }
 
 impl ToolResult {
-    fn text(&self) -> String {
-        let details = self.details.as_ref().and_then(|value| match value {
+    fn details(&self) -> Option<&ResultFields> {
+        self.details.as_ref().and_then(|value| match value {
             Details::Fields(fields) => Some(fields),
             Details::Other(_) => None,
-        });
+        })
+    }
+
+    fn content_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An edit's hunks as ACP diffs of `path`: from its unified patch, else its display diff.
+    fn diffs(&self, path: &str) -> Option<Vec<Value>> {
+        let details = self.details()?;
+        let hunks = match (&details.patch, &details.diff) {
+            (Some(patch), _) if patch.contains("\n@@ ") || patch.starts_with("@@ ") => {
+                super::super::diff::hunks(patch)
+            }
+            (_, Some(diff)) => display_hunks(diff)?,
+            _ => return None,
+        };
+        (!hunks.is_empty()).then(|| {
+            hunks
+                .into_iter()
+                .map(|(old, new)| json!({"type":"diff", "path":path, "oldText":old, "newText":new}))
+                .collect()
+        })
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        let details = self.details();
+        details
+            .and_then(|fields| fields.exit_code)
+            .or(self.fields.exit_code)
+            .or_else(|| details.and_then(|fields| fields.code))
+            .or(self.fields.code)
+    }
+
+    fn text(&self) -> String {
+        let details = self.details();
         if let Some(diff) = details
             .and_then(|fields| fields.diff.as_ref())
             .filter(|diff| !diff.trim().is_empty())
         {
             return diff.clone();
         }
-        let text: String = self
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let text = self.content_text();
         if !text.is_empty() {
             return text;
         }
@@ -230,11 +266,6 @@ impl ToolResult {
         let stderr = details
             .and_then(|fields| fields.stderr.as_deref())
             .or(self.fields.stderr.as_deref());
-        let exit = details
-            .and_then(|fields| fields.exit_code)
-            .or(self.fields.exit_code)
-            .or_else(|| details.and_then(|fields| fields.code))
-            .or(self.fields.code);
         stdout
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned)
@@ -244,10 +275,41 @@ impl ToolResult {
                     .filter(|text| !text.trim().is_empty())
                     .map(|text| format!("stderr:\n{text}")),
             )
-            .chain(exit.map(|code| format!("exit code: {code}")))
             .collect::<Vec<_>>()
             .join("\n\n")
     }
+}
+
+/// pi's display diff: `+12 text`, `-11 text` and ` 10 text` lines with a padded line number,
+/// and a ` ...` line between hunks. Anything else is not one.
+fn display_hunks(diff: &str) -> Option<Vec<(String, String)>> {
+    let mut hunks = vec![Vec::new()];
+    for line in diff.lines() {
+        let (sign, rest) = line.split_at_checked(1)?;
+        if !matches!(sign, "+" | "-" | " ") {
+            return None;
+        }
+        let rest = rest.trim_start_matches(' ');
+        if sign == " " && rest == "..." {
+            hunks.push(Vec::new());
+            continue;
+        }
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits == 0 {
+            return None;
+        }
+        let text = rest[digits..].strip_prefix(' ').unwrap_or_default();
+        hunks.last_mut()?.push(format!("{sign}{text}"));
+    }
+    Some(
+        hunks
+            .into_iter()
+            .filter(|hunk| !hunk.is_empty())
+            .map(|hunk| super::super::diff::sides(hunk.iter().map(String::as_str)))
+            .collect(),
+    )
 }
 
 pub(super) fn text_chunk(update: &str, text: impl AsRef<str>) -> Value {
@@ -283,6 +345,8 @@ struct Tool {
     status: Status,
     title: String,
     locations: Vec<Value>,
+    /// The file an edit or write names, as shown.
+    path: Option<String>,
 }
 
 #[derive(Default)]
@@ -398,18 +462,19 @@ impl Conversation {
         } else {
             name
         };
-        let locations = args
+        let path = args
             .path
             .as_deref()
             .and_then(|path| crate::platform::external_path(path).ok())
+            .map(|path| crate::platform::path_text(&cwd.join(path)));
+        let locations = path
+            .iter()
             .map(|path| {
-                let path = crate::platform::path_text(&cwd.join(path));
                 args.offset.map_or_else(
                     || json!({"path": path}),
                     |line| json!({"path": path, "line": line}),
                 )
             })
-            .into_iter()
             .collect::<Vec<_>>();
         let update = if let Some(tool) = self.tools.get_mut(id) {
             if tool.status.finished()
@@ -422,6 +487,7 @@ impl Conversation {
                 status,
                 title: title.to_owned(),
                 locations,
+                path,
             };
             tool_update(id, tool)
         } else {
@@ -429,6 +495,7 @@ impl Conversation {
                 status,
                 title: title.to_owned(),
                 locations,
+                path,
             };
             let mut first = tool_update(id, &tool);
             first["sessionUpdate"] = json!("tool_call");
@@ -446,12 +513,15 @@ impl Conversation {
         result: &ToolResult,
         status: Status,
     ) -> Option<Value> {
-        let mut update = if let Some(tool) = self.tools.get_mut(id) {
+        let (mut update, path) = if let Some(tool) = self.tools.get_mut(id) {
             if tool.status.finished() {
                 return None;
             }
             tool.status = status;
-            json!({"sessionUpdate":"tool_call_update", "toolCallId":id, "status": status.wire()})
+            (
+                json!({"sessionUpdate":"tool_call_update", "toolCallId":id, "status": status.wire()}),
+                tool.path.clone(),
+            )
         } else {
             self.tools.insert(
                 id.to_owned(),
@@ -459,13 +529,37 @@ impl Conversation {
                     status,
                     title: name.to_owned(),
                     locations: Vec::new(),
+                    path: None,
                 },
             );
-            json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":name, "kind":tool_kind(name), "status":status.wire()})
+            (
+                json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":name, "kind":tool_kind(name), "status":status.wire()}),
+                None,
+            )
         };
-        let text = result.text();
-        if !text.is_empty() {
-            update["content"] = json!([{"type":"content", "content":{"type":"text", "text":text}}]);
+        let text = |text: String| json!({"type":"content", "content":{"type":"text", "text":text}});
+        // An edit's diff shows as a diff, then what pi said about it.
+        let content: Vec<_> = match path.and_then(|path| result.diffs(&path)) {
+            Some(diffs) => diffs
+                .into_iter()
+                .chain(
+                    Some(result.content_text())
+                        .filter(|said| !said.is_empty())
+                        .map(text),
+                )
+                .collect(),
+            None => Some(result.text())
+                .filter(|said| !said.is_empty())
+                .map(text)
+                .into_iter()
+                .collect(),
+        };
+        if !content.is_empty() {
+            update["content"] = json!(content);
+        }
+        if let Some(code) = result.exit_code().filter(|_| status.finished()) {
+            update["_meta"] =
+                json!({"terminal_exit": {"terminal_id": id, "exit_code": code, "signal": null}});
         }
         Some(update)
     }
