@@ -67,6 +67,12 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
         if method == "session/prompt" && params["prompt"][0]["text"] != "quiet" {
             std::thread::spawn(move || {
                 std::thread::sleep(IDLE_REPORT_DELAY);
+                update(
+                    &json!({"sessionUpdate":"available_commands_update","availableCommands":[
+                        {"name":"plan","description":"Plan the work"}
+                    ]}),
+                );
+                update(&json!({"sessionUpdate":"session_info_update","title":"Parked title"}));
                 update(&json!({"sessionUpdate":"usage_update","used":1500,"size":200_000}));
                 update(
                     &json!({"sessionUpdate":"config_option_update","configOptions":options(fast)}),

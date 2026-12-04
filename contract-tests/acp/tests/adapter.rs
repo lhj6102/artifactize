@@ -1409,9 +1409,10 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
             SessionEvent::CommandsUpdated { commands: listed },
             SessionEvent::UsageUpdated { usage: first },
             SessionEvent::TitleUpdated { title },
-            SessionEvent::ConfigOptionsUpdated { .. },
+            SessionEvent::ConfigOptionsUpdated { options },
             SessionEvent::ModeChanged { mode_id },
-        ] if *listed == commands && *first == usage && title.starts_with("Plan for ") && mode_id == "ask"), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
+        ] if *listed == commands && *first == usage && title.starts_with("Plan for ") && mode_id == "ask"
+            && options.iter().any(|option| option.id == "fast" && option.current_value == "true")), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
         let state = follow.take(&sid).unwrap();
         assert_eq!((state.commands, state.usage), (Some(commands), Some(usage)));
         assert!(state.title.is_some_and(|title| title.starts_with("Plan for ") && !title.contains(SECRET)));
@@ -1425,6 +1426,8 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
             assert!(follow.changed().await);
             if let Some(state) = follow.take(&sid) {
                 let merged = idle.get_or_insert_with(Default::default);
+                merged.commands = state.commands.or(merged.commands.take());
+                merged.title = state.title.or(merged.title.take());
                 merged.usage = state.usage.or(merged.usage.take());
                 merged.options = state.options.or(merged.options.take());
                 merged.mode = state.mode.or(merged.mode.take());
@@ -1432,6 +1435,9 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
         }
         let idle = idle.unwrap();
         assert_eq!(idle.usage.as_ref().map(|usage| usage.used), Some(1500));
+        let parked_commands: Vec<_> = idle.commands.iter().flatten().map(|command| command.name.as_str()).collect();
+        assert_eq!(parked_commands, ["plan"], "ACP-SESSION-STATE: commands reported while parked are kept");
+        assert_eq!(idle.title.as_deref(), Some("Parked title"), "ACP-SESSION-STATE: a title set while parked is kept");
         assert_eq!(idle.mode.as_deref(), Some("plan"));
         let parked = idle.options_over(&[]).expect("ACP-SESSION-STATE: options reported while parked are kept");
         let mode = parked.iter().find(|option| option.id == "mode").unwrap();
