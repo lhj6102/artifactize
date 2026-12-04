@@ -11,6 +11,9 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("--mode") if std::env::var_os("CHAT_FIXTURE_PI").is_some() => {
+            pi::rpc(&arguments, std::env::var_os("CHAT_FIXTURE_PI").unwrap())
+        }
         Some("update" | "--version") if std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").is_some() => {
             cli_update(&arguments)
         }
@@ -167,6 +170,7 @@ fn claude_models() -> Result<()> {
 }
 
 mod announcement;
+mod pi;
 mod platform;
 mod secrets;
 use secrets::{AGENT_SECRET, PLUGIN_SECRET, contains_managed};

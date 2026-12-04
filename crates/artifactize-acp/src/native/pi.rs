@@ -25,6 +25,7 @@
 
 mod conversation;
 mod permission;
+mod plugins;
 mod rpc;
 mod session;
 mod store;
@@ -43,6 +44,7 @@ use serde_json::{Value, json};
 use super::{Context, Driver, Result, SessionInfo, Turn};
 use conversation::{Conversation, Event, Message, Stop};
 use permission::PermissionRequest;
+pub(super) use plugins::stage as stage_plugins;
 use rpc::{Command, Frame, Rpc};
 use session::{Settings, State};
 pub(super) use store::list;
@@ -69,7 +71,15 @@ impl Driver for Pi {
         let io = context.take_io()?;
         let mut rpc = Rpc::new(io.stdin, io.stdout);
         let cwd = context.cwd().to_owned();
-        let mut state: State = rpc.request(Command::GetState, json!({})).await?;
+        let mut registered = false;
+        let mut state: State = rpc
+            .request_observing(Command::GetState, json!({}), |request| {
+                registered |= request.notice().as_deref() == Some(plugins::REGISTERED);
+            })
+            .await?;
+        if !context.mcp_servers().is_empty() && !registered {
+            return Err(plugins::UNAVAILABLE.into());
+        }
         if let Some(id) = resume {
             let file = state
                 .session_file

@@ -118,6 +118,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
         command: Command,
         fields: Value,
     ) -> Result<T> {
+        self.request_observing(command, fields, |_| {}).await
+    }
+
+    pub async fn request_observing<T: DeserializeOwned>(
+        &mut self,
+        command: Command,
+        fields: Value,
+        mut observe: impl FnMut(&PermissionRequest) + Send,
+    ) -> Result<T> {
         let id = self.start(command, fields).await?;
         loop {
             match self.read().await? {
@@ -125,6 +134,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
                     return reply.data();
                 }
                 Frame::ExtensionUiRequest(request) => {
+                    observe(&request);
                     if let Some(reply) = request.cancel() {
                         self.send(reply).await?;
                     }

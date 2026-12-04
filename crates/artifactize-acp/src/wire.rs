@@ -151,7 +151,7 @@ pub struct McpServer {
     pub env: Vec<McpEnv>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpEnv {
     pub name: String,
     pub value: String,

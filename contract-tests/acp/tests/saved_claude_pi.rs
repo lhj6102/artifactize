@@ -14,7 +14,8 @@ use std::{
 use artifactize_acp::{
     AgentId, Inventory, State, catalog,
     transport::{
-        Connection, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch, verify_launch,
+        Connection, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
+        verify_launch,
     },
     trust,
 };
@@ -50,6 +51,7 @@ fn native_case(agent: &str) {
         "claude-acp",
         "claude-agent-acp",
         "pi-acp",
+        "fixture-relay",
         "npm",
         "npx",
         "bunx",
@@ -359,7 +361,28 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
-    let reopened = connection.session_resume(PI, cwd, &[]).await.unwrap();
+    let relay = McpServer {
+        name: "workspace tools".into(),
+        command: cwd
+            .parent()
+            .unwrap()
+            .join("tools")
+            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX)),
+        args: vec!["fixture-relay-argument".into()],
+        env: Vec::new(),
+    };
+    let untrusted = McpServer {
+        command: cwd.join(".pi/settings.json"),
+        ..relay.clone()
+    };
+    assert!(
+        connection
+            .session_resume(PI, cwd, &[untrusted])
+            .await
+            .is_err(),
+        "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
+    );
+    let reopened = connection.session_resume(PI, cwd, &[relay]).await.unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
     assert_eq!(
@@ -374,6 +397,16 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     assert_eq!(operation(events, "pi-native-prompt")[0]["session"], PI);
     drop(connection);
     child.terminate().await;
+    let extensions = operation(events, "pi-mcp-extension");
+    assert_eq!(
+        extensions.len(),
+        1,
+        "ACP-PI-PLUGINS: only the admitted resume opens the temporary Pi extension"
+    );
+    assert!(
+        !Path::new(extensions[0].as_str().unwrap()).exists(),
+        "ACP-PI-PLUGINS: the Pi extension ends with the admitted child"
+    );
 }
 
 fn assert_replayed(history: &[SessionEvent]) {

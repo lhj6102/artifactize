@@ -14,7 +14,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn dispatch(args: &[String]) -> Option<Result<()>> {
     match std::env::var("CONTRACT_SAVED_AGENT").ok()?.as_str() {
         "claude" if args.iter().any(|arg| arg == "stream-json") => Some(claude(args)),
-        "pi" if args == ["--mode", "rpc"] => Some(pi()),
+        "pi" if args.starts_with(&["--mode".into(), "rpc".into()]) => Some(pi(&args[2..])),
         _ => None,
     }
 }
@@ -61,7 +61,27 @@ fn claude(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn pi() -> Result<()> {
+fn pi(args: &[String]) -> Result<()> {
+    if let [flag, path] = args {
+        if flag != "--extension" {
+            return Err("Pi expected a native extension argument".into());
+        }
+        let path = PathBuf::from(path).canonicalize()?;
+        if path.starts_with(std::env::current_dir()?.canonicalize()?) {
+            return Err("Pi got executable extension code from the workspace".into());
+        }
+        let source = std::fs::read_to_string(&path)?;
+        if !source.contains("pi.registerMcpServer") || !source.contains("fixture-relay-argument") {
+            return Err("Pi got no native MCP registration for the admitted server".into());
+        }
+        observe("pi-mcp-extension", json!(path))?;
+        send(
+            json!({"type":"extension_ui_request", "id":"pi-mcp-fixture", "method":"notify",
+            "message":"Artifactize Chat MCP relays registered"}),
+        )?;
+    } else if !args.is_empty() {
+        return Err("Unexpected Pi native arguments".into());
+    }
     let directory =
         PathBuf::from(std::env::var_os("PI_CODING_AGENT_SESSION_DIR").ok_or("missing Pi store")?);
     let mut session_file = directory.join("2025-01-01T01-00-00-000Z_fresh.jsonl");
