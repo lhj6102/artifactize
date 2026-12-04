@@ -8,7 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use artifactize_acp::{ConfigCategory, ConfigSelection, catalog};
+use artifactize_acp::{ConfigCategory, ConfigSelection, ToolLink, catalog};
 use serde_json::{Value, json};
 
 mod platform;
@@ -17,6 +17,7 @@ const THREAD: &str = "018f28e9-2608-70c4-9db2-a0cefbe2b101";
 const QUESTION: &str = "What did we decide from the terminal?";
 const REPLY: &str = "The terminal chose the shared app server.";
 const CONTINUATION: &str = "Continued the same daemon-owned conversation.";
+const FIXTURE_SECRET: &str = "fixture-history-credential";
 
 #[test]
 fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
@@ -39,6 +40,12 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         json!({
             "id": THREAD, "cwd": workspace, "title": "Terminal decision",
             "question": QUESTION, "reply": REPLY, "continuation": CONTINUATION,
+            "toolResult": {"content":[
+                {"type":"text", "text":"See the saved guide."},
+                {"type":"resource_link", "uri":"notes:saved%2Fguide", "name":"guide",
+                 "title":format!("Guide ({FIXTURE_SECRET})")},
+                {"type":"resource_link", "uri":format!("notes:private?key={FIXTURE_SECRET}"), "name":"Private"},
+            ], "structuredContent":null, "_meta":null},
         })
         .to_string(),
     )
@@ -76,12 +83,13 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
-        [THREAD, THREAD, "another-saved-thread"]
+        [THREAD, "another-saved-thread"],
+        "ACP-SAVED-SESSIONS: only continuation attaches to the native thread"
     );
     assert_eq!(
         details("codex-history").collect::<Vec<_>>(),
-        [THREAD],
-        "ACP-SAVED-SESSIONS: fresh resume must not replay the history again"
+        [THREAD, THREAD],
+        "ACP-SAVED-SESSIONS: replay reads the boundary and one older page; resume reads neither"
     );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
@@ -111,13 +119,11 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     let second = json!({"cwd":workspace, "cursor":"page-two"});
     assert_eq!(
         records("codex-profile-list").collect::<Vec<_>>(),
-        [
-            &first, &second, &first, &second, &first, &second, &first, &second
-        ],
+        [&first, &second, &first, &second, &first, &second],
         "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
     );
     let configs: Vec<_> = records("codex-config-read").collect();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 3);
     assert!(
         configs
             .iter()
@@ -333,7 +339,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         ["read-only", "workspace-write", "agent", "agent-full-access"],
         "ACP-CODEX-MODES: presets remain selectable before opening, but not isolated profiles"
     );
-    let inventory = Inventory::default();
+    let inventory = Inventory::new([FIXTURE_SECRET.to_owned()]);
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
     let listed = connection.session_list(workspace, None).await.unwrap();
@@ -363,16 +369,23 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         .unwrap();
     assert_eq!(
         loaded.opened.session_id, THREAD,
-        "ACP-SAVED-SESSIONS: attach, do not fork the Codex thread"
+        "ACP-SAVED-SESSIONS: the replay identifies the original Codex thread"
     );
     assert!(loaded.pending_fork.is_none());
-    assert_mode(
-        &loaded.opened.config_options,
-        "permission-profile:terminal-project",
-    );
+    assert!(!loaded.truncated);
+    connection
+        .session_close(&loaded.opened.session_id)
+        .await
+        .unwrap();
     assert!(
-        matches!(loaded.history.as_slice(), [SessionEvent::UserMessageChunk { text: question }, SessionEvent::AgentMessageChunk { text: answer }] if question == QUESTION && answer == REPLY),
-        "ACP-SAVED-SESSIONS: load returns the terminal's typed conversation in order: {:?}",
+        matches!(loaded.history.as_slice(), [
+            SessionEvent::UserMessageChunk { text: question },
+            SessionEvent::ToolCall { output: Some(output), links, .. },
+            SessionEvent::AgentMessageChunk { text: answer },
+        ] if question == QUESTION && answer == REPLY && output == "See the saved guide."
+            && links == &[ToolLink { uri: "notes:saved%2Fguide".into(), label: Some("Guide ([REDACTED])".into()) }]),
+        "ACP-SAVED-SESSIONS / ACP-REDACTED: load returns the terminal's typed conversation in order \
+         with the safe link intact and no secret-bearing URI: {:?}",
         loaded.history,
     );
     drop(connection);

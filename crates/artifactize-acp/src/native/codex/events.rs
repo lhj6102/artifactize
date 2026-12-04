@@ -4,6 +4,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::wire::{LINK_BYTES, PERMISSION_DETAIL_BYTES, TOOL_LINKS};
+
 use super::{rpc, session::Input};
 
 #[derive(Deserialize)]
@@ -197,7 +199,51 @@ pub(super) enum Action {
 
 #[derive(Deserialize)]
 pub(super) struct ToolResult {
-    content: Vec<ToolContent>,
+    // McpToolCallResult.content carries raw MCP blocks, both live and when the
+    // app-server reconstructs a legacy or paginated rollout as thread items.
+    content: Vec<McpContent>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum McpContent {
+    Known(ToolContent),
+    // The app-server schema allows arbitrary JSON here. A malformed block must
+    // not prevent the rest of a tool result from reaching ACP.
+    Other(serde::de::IgnoredAny),
+}
+
+impl ToolResult {
+    fn acp(&self) -> impl Iterator<Item = Value> + '_ {
+        let mut links = 0;
+        self.content.iter().filter_map(move |block| {
+            let McpContent::Known(block) = block else {
+                return None;
+            };
+            match block {
+                ToolContent::ResourceLink { uri, name, title }
+                    if links < TOOL_LINKS && !uri.trim().is_empty() && uri.len() <= LINK_BYTES =>
+                {
+                    links += 1;
+                    // Leave whole URIs for the ACP edge to check for secrets. Omit an
+                    // oversized label instead of cutting it before the edge can redact it.
+                    let name = bounded_label(name).unwrap_or(uri);
+                    let mut resource = json!({"type": "resource_link", "uri": uri, "name": name});
+                    if let Some(title) = bounded_label(title) {
+                        resource["title"] = json!(title);
+                    }
+                    Some(json!({"type": "content", "content": resource}))
+                }
+                block => block.text().map(tool_text),
+            }
+        })
+    }
+}
+
+fn bounded_label(label: &Option<String>) -> Option<&str> {
+    label
+        .as_deref()
+        .filter(|text| text.len() <= PERMISSION_DETAIL_BYTES)
 }
 
 #[derive(Deserialize)]
@@ -209,6 +255,12 @@ pub(super) enum ToolContent {
     InputText {
         text: String,
     },
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        name: Option<String>,
+        title: Option<String>,
+    },
     #[serde(other)]
     Other,
 }
@@ -217,7 +269,7 @@ impl ToolContent {
     fn text(&self) -> Option<&str> {
         match self {
             Self::Text { text } | Self::InputText { text } => Some(text),
-            Self::Other => None,
+            Self::ResourceLink { .. } | Self::Other => None,
         }
     }
 }
@@ -556,13 +608,7 @@ impl Item {
                 error,
                 ..
             } => {
-                content.extend(
-                    result
-                        .iter()
-                        .flat_map(|result| &result.content)
-                        .filter_map(ToolContent::text)
-                        .map(tool_text),
-                );
+                content.extend(result.iter().flat_map(ToolResult::acp));
                 content.extend(error.as_ref().map(|error| tool_text(&error.message)));
                 (format!("{server}: {tool}"), "other", *status)
             }

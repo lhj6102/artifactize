@@ -1545,7 +1545,7 @@ pub(crate) fn record_replay(
     let redactor = crate::inventory(owner.state()).stream();
     let mut events = history.into_iter().peekable();
     let mut send = 0;
-    while events.peek().is_some() {
+    while events.peek().is_some() || (send == 0 && truncated) {
         send += 1;
         let mut user = String::new();
         while let Some(SessionEvent::UserMessageChunk { .. }) = events.peek() {

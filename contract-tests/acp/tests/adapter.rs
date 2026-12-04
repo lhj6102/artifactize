@@ -1317,7 +1317,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         let cwd = &fixture.workspace;
         let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
         let ready = connection.initialize().await.unwrap().capabilities;
-        assert!(ready.list_sessions && ready.load_session && ready.resume_session);
+        assert!(ready.list_sessions && ready.load_session && ready.resume_session && ready.close_session);
         assert!(connection.session_list(&fixture.state, None).await.is_err(), "ACP-SAVED-SESSIONS: the client refuses a different directory");
         let first = connection.session_list(cwd, None).await.unwrap();
         assert!(!first.sessions.is_empty() && first.sessions.len() < 110, "ACP-SAVED-SESSIONS: page is bounded below the fixture's oversized reply");
@@ -1340,13 +1340,14 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         }).collect();
         assert!(replay.contains("Earlier reply:"));
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
+        connection.session_close(&loaded.opened.session_id).await.unwrap();
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
         let events = observations(&fixture.observations);
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
-        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume")).collect();
-        assert_eq!(reopened, ["session/load", "session/resume"]);
+        let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
+        assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
         assert!(
             events.iter().filter(|event| matches!(event["operation"].as_str(), Some("session/load" | "session/resume"))).all(|event| event["detail"]["cwd"].as_str().map(PathBuf::from).as_deref() == Some(cwd.as_path())),
             "ACP-SAVED-SESSIONS: a reopened session runs in the admitted directory"
