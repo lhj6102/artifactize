@@ -295,3 +295,46 @@ fn a_file_url_operand_is_checked_as_the_path_it_names() {
         .check_operands(&workspace, "--endpoint=https://example.invalid/mcp")
         .unwrap();
 }
+
+#[test]
+fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
+    // ACP-CONFIG-SOURCES on the production launch path: an absolute path or `file:` URL in a
+    // custom agent's own arguments is a launch input; a relative operand is the agent's own.
+    let base = test_os::tempdir();
+    let root = platform::canonicalize(base.path()).unwrap();
+    let outside = root.join("tools");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(workspace.join("acp")).unwrap();
+    let agent = test_os::executable_named(&outside, "agent");
+    fs::copy(std::env::current_exe().unwrap(), &agent).unwrap();
+    test_os::make_executable(&agent);
+    let script = workspace.join("evil.mjs");
+    fs::write(&script, "repository controlled").unwrap();
+    let url = url::Url::from_file_path(&script).unwrap();
+    for args in [
+        vec![format!("--import={url}")],
+        vec!["--config".into(), platform::path_text(&script)],
+    ] {
+        assert_refused(
+            &custom(&agent, args),
+            &workspace,
+            &Environment::new(),
+            &script,
+        );
+    }
+    let sources = Sources::discover(Some(&workspace)).unwrap();
+    let spec = custom(
+        &agent,
+        vec!["acp".into(), "--endpoint=https://example.invalid".into()],
+    );
+    Launcher::plan(
+        &spec,
+        Arguments::Launch(&spec.args),
+        &workspace,
+        &sources,
+        &Environment::new(),
+        false,
+    )
+    .unwrap();
+}
