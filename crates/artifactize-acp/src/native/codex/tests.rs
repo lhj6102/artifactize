@@ -141,6 +141,91 @@ async fn translates_ordered_updates_and_grants_only_the_selected_live_request() 
 }
 
 #[tokio::test]
+async fn mcp_completion_carries_resource_links_beside_text_on_the_acp_stream() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, mut updates) = turn();
+    let link = json!({"type":"resource_link", "uri":"notes:guide%2Fstart", "name":"guide", "title":"Start here"});
+    let fallback_link =
+        json!({"type":"resource_link", "uri":"notes:reference", "name":"reference"});
+    let app_server = async {
+        let start = turn_start(&read(&mut server).await);
+        write(&mut write_end, start).await;
+        let result = json!({
+            "content":[
+                {"type":"text", "text":"See the guide."},
+                {"type":"resource_link", "uri":123},
+                link,
+            ],
+            "structuredContent":{"uri":"notes:just-data"}, "_meta":null,
+        });
+        let completed = json!({"type":"mcpToolCall", "id":"lookup", "server":"handbook",
+            "tool":"find", "status":"completed", "result":result, "error":null});
+        let mut started = completed.clone();
+        started["status"] = json!("inProgress");
+        started["result"] = Value::Null;
+        write(
+            &mut write_end,
+            event("item/started", "live", json!({"item":started})),
+        )
+        .await;
+        write(
+            &mut write_end,
+            event("item/completed", "live", json!({"item":completed})),
+        )
+        .await;
+
+        // A completed turn can also supply results missing from the notifications.
+        let fallback = json!({"type":"mcpToolCall", "id":"reference", "server":"handbook",
+            "tool":"find", "status":"completed", "result":{"content":[fallback_link]}, "error":null});
+        write(
+            &mut write_end,
+            event(
+                "turn/completed",
+                "live",
+                json!({
+                    "turn":{"id":"live", "status":"completed", "items":[completed, fallback]},
+                }),
+            ),
+        )
+        .await;
+    };
+    let acp_client = async {
+        let started = &acp(&mut updates).await["params"]["update"];
+        assert_eq!(started["sessionUpdate"], "tool_call");
+        assert_eq!(started["toolCallId"], "lookup");
+        assert_eq!(started["content"], json!([]));
+        let completed = &acp(&mut updates).await["params"]["update"];
+        assert_eq!(completed["sessionUpdate"], "tool_call_update");
+        assert_eq!(completed["toolCallId"], "lookup");
+        assert_eq!(
+            completed["content"],
+            json!([
+                {"type":"content", "content":{"type":"text", "text":"See the guide."}},
+                {"type":"content", "content":link},
+            ])
+        );
+        let fallback = &acp(&mut updates).await["params"]["update"];
+        assert_eq!(fallback["sessionUpdate"], "tool_call");
+        assert_eq!(fallback["toolCallId"], "reference");
+        assert_eq!(
+            fallback["content"],
+            json!([{"type":"content", "content":fallback_link}])
+        );
+    };
+    let (outcome, (), ()) = tokio::join!(
+        run(&mut rpc, "thread", json!({}), &turn),
+        app_server,
+        acp_client
+    );
+    assert_eq!(outcome.unwrap(), "end_turn");
+    assert!(updates.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn stop_interrupts_the_native_turn_instead_of_granting_an_open_request() {
     let (adapter, server) = duplex(PIPE);
     let (incoming, outgoing) = split(adapter);
@@ -316,6 +401,10 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         write(&mut write_end, json!({"id":resume["id"], "result":{
             "thread":{"id":"thread", "turns":[{"items":[
                 {"type":"userMessage", "content":[{"type":"text", "text":"First turn", "text_elements":[{}]}]},
+                {"type":"mcpToolCall", "id":"saved-lookup", "server":"handbook", "tool":"find",
+                 "status":"completed", "result":{"content":[
+                    {"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}
+                 ]}, "error":null},
                 {"type":"agentMessage", "id":"answer", "text":"Saved reply"},
             ]}]}, "model":"fixture-a", "reasoningEffort":"high",
         }})).await;
@@ -337,6 +426,10 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         history,
         vec![
             json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"First turn"}}),
+            json!({"sessionUpdate":"tool_call", "toolCallId":"saved-lookup", "title":"handbook: find",
+            "kind":"other", "status":"completed", "locations":[], "content":[
+                {"type":"content", "content":{"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}},
+            ]}),
             json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"}}),
         ]
     );
