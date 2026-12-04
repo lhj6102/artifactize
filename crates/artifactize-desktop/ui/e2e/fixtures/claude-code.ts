@@ -48,7 +48,7 @@ if (group === "--version") {
     }
     if (message.type !== "control_request") process.exit(2);
     const request = message.request?.subtype;
-    if (!["initialize", "get_settings", "set_model", "interrupt", "mcp_set_servers", "mcp_status"].includes(request)) process.exit(2);
+    if (!["initialize", "get_settings", "set_model", "set_permission_mode", "interrupt", "mcp_set_servers", "mcp_status"].includes(request)) process.exit(2);
     if (request === "mcp_set_servers") mcpServers = Object.keys(message.request.servers);
     const response = request === "initialize"
       ? { models: [{ value: "default", displayName: "Default" }, { value: "sonnet", displayName: "Fixture Sonnet" }] }
