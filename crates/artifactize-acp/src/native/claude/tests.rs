@@ -124,14 +124,18 @@ fn maps_claude_terminal_reasons_and_auth_errors() {
             "cancelled",
         ),
     ] {
-        assert_eq!(stop(serde_json::from_value(event).unwrap()), Ok(reason));
+        assert_eq!(
+            stop(&serde_json::from_value(event).unwrap(), None, None),
+            Ok(reason)
+        );
     }
     let login =
         json!({"subtype": "success", "is_error": true, "result": "Not logged in · Run /login"});
-    assert_eq!(
-        stop(serde_json::from_value(login).unwrap()),
-        Err("Sign in with `claude auth login` and try again.".into())
-    );
+    let reply = stop(&serde_json::from_value(login).unwrap(), None, None)
+        .unwrap_err()
+        .frame(&json!(1));
+    assert_eq!(reply["error"]["code"], -32000);
+    assert_eq!(reply["error"]["data"]["errorKind"], "auth_required");
 }
 
 #[test]

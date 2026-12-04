@@ -1806,13 +1806,15 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
 
 #[tokio::test]
 async fn cd_versions_work_or_name_the_side_to_update() {
+    // Build before starting the daemon: a cold or contended build can outlast its idle window.
+    let versions = tempfile::tempdir().unwrap();
+    let clients = support::versions::different_clients(versions.path());
     let fixture = Fixture::start().await;
     let session = fixture
         .completed_session("saved before protocol update")
         .await;
     let id = session.id.as_str();
-    let versions = tempfile::tempdir().unwrap();
-    for (binary, side) in support::versions::different_clients(versions.path()) {
+    for (binary, side) in clients {
         let output = tokio::time::timeout(
             LIMIT,
             tokio::process::Command::new(binary)
@@ -2165,6 +2167,35 @@ async fn cd_no_artifactize_does_not_consult_runs_or_special_case_an_mcp_identity
 }
 
 #[tokio::test]
+async fn cc_end_turns_distinguish_tool_work_refusal_and_each_acp_limit() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    fixture.post(&session.id, "tool-only fixture").await;
+    let view = fixture.settled(&session.id, 1).await;
+    assert_eq!(view.turns[0].state, TurnState::Completed);
+    assert!(
+        matches!(view.turns[0].blocks.as_slice(), [Block::Tool { title, status: artifactize_chat_client::ToolStatus::Completed, .. }] if title.as_deref() == Some("Inspect workspace"))
+    );
+    for (index, (prompt, expected)) in [
+        ("refusal fixture", "refused the request"),
+        ("max_tokens fixture", "output token limit"),
+        ("max_turn_requests fixture", "turn request limit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.post(&session.id, prompt).await;
+        let view = fixture.settled(&session.id, index + 2).await;
+        let state = &view.turns[index + 1].state;
+        assert!(
+            matches!(state, TurnState::Failed { message } if message.contains(expected)),
+            "CC-TYPED: {prompt} ended as {state:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_turn() {
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
@@ -2207,24 +2238,56 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         ),
         "CC-OPERATIONS: stop accepted"
     );
-    observed(&mut attached, |event| {
-        matches!(
-            event,
+    let (mut final_text, mut final_tool) = (String::new(), false);
+    loop {
+        let event = next(&mut attached).await;
+        if let Some(Block::Tool {
+            title,
+            status: artifactize_chat_client::ToolStatus::Completed,
+            ..
+        }) = changed_block(&event)
+        {
+            final_tool |= title.as_deref() == Some("Final tool update");
+        }
+        match event {
             Follow::Change {
-                item: Item::TurnEnded {
-                    state: TurnState::Stopped
-                },
+                item:
+                    Item::TextDelta {
+                        text,
+                        thought: false,
+                    },
                 ..
-            }
-        )
-    })
-    .await;
+            } => final_text.push_str(&text),
+            Follow::Change {
+                item:
+                    Item::TurnEnded {
+                        state: TurnState::Stopped,
+                    },
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        final_text.contains("Final text from the agent."),
+        "CC-ATTACH: final text arrives before the Stop end"
+    );
+    assert!(
+        final_tool,
+        "CC-ATTACH: final tool state arrives before the Stop end"
+    );
     let saved = fixture.settled(&session.id, 1).await;
     assert_eq!(
         saved.turns[0].state,
         TurnState::Stopped,
         "CC-TYPED: a saved Stop is not completion"
     );
+    assert!(saved.turns[0].blocks.iter().any(
+        |block| matches!(block, Block::Text { text } if text.contains("Final text from the agent."))
+    ));
+    assert!(!saved.turns[0].blocks.iter().any(
+        |block| matches!(block, Block::Permission { title, .. } if title == "Late permission")
+    ));
     support::cli_stdout(
         tokio::time::timeout(LIMIT, send.wait_with_output())
             .await
@@ -2254,6 +2317,14 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
         .filter(|row| row["role"] == "permission-response")
         .map(|row| (row["id"].as_str(), row["outcome"]["outcome"].as_str()))
         .collect();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|(id, _)| *id == Some("late-consent"))
+            .copied()
+            .collect::<Vec<_>>(),
+        [(Some("late-consent"), Some("cancelled"))]
+    );
     assert!(
         replies
             .iter()

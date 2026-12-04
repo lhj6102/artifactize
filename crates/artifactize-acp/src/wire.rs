@@ -40,8 +40,11 @@ use artifactize_provider::llm::models::ListedModel;
 
 use super::redactor::StreamRedactor;
 
+pub(crate) mod error;
 mod mcp;
 mod saved;
+pub use error::{CodexErrorDetail, CodexErrorInfo, ErrorData, RateLimit, RpcError};
+use error::{METHOD_NOT_FOUND, RawRpcError, ReceivedError};
 use saved::RawSessionPage;
 pub use saved::{ListedSession, ReplayedSession, SessionPage};
 
@@ -53,8 +56,6 @@ use super::{
 
 /// Pinned ACP protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
-/// JSON-RPC error for agent-to-client methods this host does not implement.
-const METHOD_NOT_FOUND: i64 = -32601;
 
 /// A JSON-RPC id inside the wire parser.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,8 +101,6 @@ impl std::fmt::Debug for PermissionId {
     }
 }
 
-/// ACP authentication-required JSON-RPC error code.
-const AUTH_REQUIRED: i64 = -32000;
 /// Timeout for the ACP `initialize` handshake.
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for `session/new` and `session/load`.
@@ -287,9 +286,7 @@ enum WireFrame {
     },
     Error {
         id: u64,
-        code: i64,
-        message: String,
-        data: String,
+        error: Box<ReceivedError>,
     },
     SignedOut,
     Eof,
@@ -818,13 +815,13 @@ impl Connection {
                             .or(observed_mode)
                             .map(|mode| safe_label(&self.redactor, &mode)));
                     }
-                    WireFrame::Error {
-                        id,
-                        code,
-                        message,
-                        data,
-                    } if id == request_id => {
-                        return Err(self.rpc_error("session/set_mode", code, &message, &data));
+                    WireFrame::Error { id, error } if id == request_id => {
+                        return Err(error.classify(
+                            &self.agent_name,
+                            &self.auth_hint,
+                            "session/set_mode",
+                            &self.redactor,
+                        ));
                     }
                     WireFrame::SignedOut => {
                         return Err(Problem::SignedOut {
@@ -1265,13 +1262,13 @@ impl Connection {
                 } if id == prompt_request_id => {
                     return Ok(Continue(PromptFrame::Finished(reason)));
                 }
-                WireFrame::Error {
-                    id,
-                    code,
-                    message,
-                    data,
-                } if id == prompt_request_id => {
-                    return Err(self.rpc_error("session/prompt", code, &message, &data));
+                WireFrame::Error { id, error } if id == prompt_request_id => {
+                    return Err(error.classify(
+                        &self.agent_name,
+                        &self.auth_hint,
+                        "session/prompt",
+                        &self.redactor,
+                    ));
                 }
                 WireFrame::SignedOut => {
                     return Err(Problem::SignedOut {
@@ -1344,36 +1341,39 @@ impl Connection {
 
     /// Send `session/cancel` notification with bounded write timeout.
     pub async fn send_cancel(&mut self, session_id: &str) {
-        let _ = tokio::time::timeout(
-            CANCEL_WRITE_GRACE,
-            self.send_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": session_id }
-            })),
-        )
-        .await;
+        let _ = self
+            .outbound
+            .send_with_write_timeout(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session_id }
+                }),
+                &self.agent_name,
+                &self.redactor,
+                CANCEL_WRITE_GRACE,
+                || Ok(()),
+            )
+            .await;
     }
 
-    /// Drain stdout up to `PROMPT_CANCEL_GRACE` after `session/cancel` so a warm child can
-    /// return to quiescence with `StopReason::Cancelled` instead of needing process termination.
-    pub async fn drain_after_cancel(&mut self, prompt_request_id: u64, session_id: &str) -> bool {
-        let result = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
-            loop {
-                match self.next_prompt_frame(prompt_request_id, session_id).await {
-                    Ok(PromptFrame::Finished(_)) => return true,
-                    Ok(PromptFrame::Permission(req)) => {
-                        if self.send_permission_cancelled(req.rpc_id).await.is_err() {
-                            return false;
-                        }
-                    }
-                    Ok(PromptFrame::Update(_)) => {}
-                    Err(_) => return false,
-                }
+    /// Drain the stopped prompt in order, relaying its final updates but never granting a
+    /// permission. Stop owns the outcome even if the agent's completion raced cancellation.
+    pub async fn drain_after_cancel(
+        &mut self,
+        prompt_request_id: u64,
+        session_id: &str,
+        mut update: impl FnMut(SessionEvent),
+    ) {
+        self.clear_active_prompt();
+        let _ = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
+            while let Ok(PromptFrame::Update(event)) =
+                self.next_prompt_frame(prompt_request_id, session_id).await
+            {
+                update(event);
             }
         })
         .await;
-        matches!(result, Ok(true))
     }
 
     async fn send_method_not_found(&mut self, id: RpcId) -> Result<(), Problem> {
@@ -1398,13 +1398,13 @@ impl Connection {
                         self.send_permission_cancelled(req.rpc_id).await?;
                     }
                     WireFrame::Response { id, reply } if id == request_id => return Ok(reply),
-                    WireFrame::Error {
-                        id,
-                        code,
-                        message,
-                        data,
-                    } if id == request_id => {
-                        return Err(self.rpc_error(method, code, &message, &data));
+                    WireFrame::Error { id, error } if id == request_id => {
+                        return Err(error.classify(
+                            &self.agent_name,
+                            &self.auth_hint,
+                            method,
+                            &self.redactor,
+                        ));
                     }
                     WireFrame::SignedOut => {
                         return Err(Problem::SignedOut {
@@ -1509,58 +1509,6 @@ impl Connection {
             ))
         })
     }
-
-    fn rpc_error(&self, method: &str, code: i64, message: &str, data: &str) -> Problem {
-        classify_rpc_error(
-            &self.agent_name,
-            &self.auth_hint,
-            &self.redactor,
-            method,
-            code,
-            message,
-            data,
-        )
-    }
-}
-
-fn classify_rpc_error(
-    agent_name: &str,
-    auth_hint: &str,
-    redactor: &StreamRedactor,
-    method: &str,
-    code: i64,
-    message: &str,
-    data: &str,
-) -> Problem {
-    if code == AUTH_REQUIRED {
-        return Problem::SignedOut {
-            agent: agent_name.to_owned(),
-            hint: auth_hint.to_owned(),
-        };
-    }
-    let redacted_message = redactor.redact_all(message.trim());
-    let redacted_data = redactor.redact_all(data);
-    Problem::classify_text(
-        agent_name,
-        auth_hint,
-        &format!("{code} {redacted_message} {redacted_data}"),
-    )
-    .unwrap_or_else(|| {
-        let detail: String = redacted_message
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        if detail.is_empty() {
-            Problem::Failed(format!(
-                "{agent_name} rejected ACP {method} (error {code})."
-            ))
-        } else {
-            Problem::Failed(format!(
-                "{agent_name} rejected ACP {method} (error {code}): {}",
-                safe_label(redactor, &detail)
-            ))
-        }
-    })
 }
 
 /// Legacy setters may report the new selection directly, under a nested legacy field, or
@@ -2021,12 +1969,7 @@ fn parse_frame(
                 .map_err(|_| "ACP agent sent a malformed JSON-RPC error.")?;
             Ok(Some(WireFrame::Error {
                 id,
-                code: error.code,
-                message: safe_label(redactor, &error.message),
-                data: error
-                    .data
-                    .map(|raw| safe_label(redactor, raw.get()))
-                    .unwrap_or_default(),
+                error: Box::new(error.normalize(redactor)),
             }))
         }
         _ => Err("ACP agent sent an invalid JSON-RPC response envelope.".into()),
@@ -2137,15 +2080,6 @@ fn present_result<'de: 'a, 'a, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<&'a RawValue>, D::Error> {
     <&RawValue>::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-struct RawRpcError<'a> {
-    code: i64,
-    #[serde(default)]
-    message: String,
-    #[serde(borrow)]
-    data: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]

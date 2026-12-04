@@ -25,11 +25,11 @@ pub(crate) mod outbound;
 
 use crate::redactor::StreamRedactor;
 pub use crate::wire::{
-    AUTH_LINK_MARKER, AppliedConfig, Connection, DIFF_BYTES, FINAL_ANSWER_BYTES,
-    IncomingPermission, ListedSession, MAX_PENDING_PERMISSIONS, McpEnv, McpServer, OpenedSession,
-    PERMISSION_DETAIL_BYTES, PermissionId, PromptFrame, ReplayedSession, SessionEvent, SessionPage,
-    StopReason, TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text,
-    reconcile_non_mode_options,
+    AUTH_LINK_MARKER, AppliedConfig, CodexErrorDetail, CodexErrorInfo, Connection, DIFF_BYTES,
+    ErrorData, FINAL_ANSWER_BYTES, IncomingPermission, ListedSession, MAX_PENDING_PERMISSIONS,
+    McpEnv, McpServer, OpenedSession, PERMISSION_DETAIL_BYTES, PermissionId, PromptFrame,
+    RateLimit, ReplayedSession, RpcError, SessionEvent, SessionPage, StopReason, TOOL_OUTPUT_BYTES,
+    TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text, reconcile_non_mode_options,
 };
 
 /// An ACP agent launch with a checked executable and workspace consent. Both are checked again

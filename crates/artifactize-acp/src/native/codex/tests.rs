@@ -290,7 +290,37 @@ async fn app_server_loss_is_not_reported_as_an_end_turn() {
         write(&mut write_end, start).await;
     };
     let (outcome, ()) = tokio::join!(run(&mut rpc, "thread", json!({}), &turn), app_server);
-    assert!(outcome.unwrap_err().contains("closed its output"));
+    assert!(
+        outcome
+            .unwrap_err()
+            .to_string()
+            .contains("closed its output")
+    );
+}
+
+#[tokio::test]
+async fn codex_terminal_error_keeps_native_kind_and_diagnostic() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let (turn, _) = turn();
+    let app_server = async move {
+        let start = turn_start(&read(&mut server).await);
+        write(&mut write_end, start).await;
+        write(&mut write_end, json!({"method":"turn/completed", "params":{"threadId":"thread", "turn":{
+            "id":"live", "status":"failed", "error":{"message":"Request rejected", "codexErrorInfo":"unauthorized", "additionalDetails":"The API key expired."}
+        }}})).await;
+    };
+    let (outcome, ()) = tokio::join!(run(&mut rpc, "thread", json!({}), &turn), app_server);
+    let reply = outcome.unwrap_err().frame(&json!(1));
+    assert_eq!(reply["error"]["code"], -32000);
+    assert_eq!(reply["error"]["data"]["codexErrorInfo"], "unauthorized");
+    assert_eq!(
+        reply["error"]["data"]["additionalDetails"],
+        "The API key expired."
+    );
 }
 
 #[test]
@@ -663,7 +693,7 @@ async fn shared_resume_leaves_an_active_terminal_turn_alone() {
             .await
             .unwrap();
         assert_eq!(
-            session.ensure_idle(&mut rpc).await.unwrap_err(),
+            session.ensure_idle(&mut rpc).await.unwrap_err().to_string(),
             "Codex is already running a turn in this session."
         );
     };

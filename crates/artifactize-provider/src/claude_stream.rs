@@ -124,6 +124,10 @@ pub enum System {
         #[serde(default, rename = "permissionMode")]
         permission_mode: Option<String>,
     },
+    LocalCommandOutput {
+        #[serde(default)]
+        content: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -404,6 +408,8 @@ pub struct TurnResult {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub terminal_reason: Option<String>,
+    #[serde(default)]
+    pub startup_failure_reason: Option<String>,
     #[serde(default)]
     pub origin: Option<Origin>,
 }

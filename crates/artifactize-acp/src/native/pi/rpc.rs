@@ -7,7 +7,7 @@ use tokio::{
     process::{ChildStdin, ChildStdout},
 };
 
-use super::{PermissionRequest, Result, conversation::Event};
+use super::{PermissionRequest, Result, conversation::Event, pi_error};
 
 /// Share the ACP frame bound: a Pi line may carry a full message, not just a delta.
 const MAX_LINE: usize = crate::wire::LINE_BYTES as usize;
@@ -71,12 +71,13 @@ pub(super) struct Reply {
 impl Reply {
     pub fn data<T: DeserializeOwned>(self) -> Result<T> {
         if !self.success {
-            return Err(self
-                .error
-                .unwrap_or_else(|| format!("Pi RPC {:?} failed.", self.command)));
+            return Err(pi_error(
+                self.error
+                    .unwrap_or_else(|| format!("Pi RPC {:?} failed.", self.command)),
+            ));
         }
         serde_json::from_str(self.data.as_deref().map_or("null", RawValue::get))
-            .map_err(|error| format!("Invalid Pi RPC {:?} result: {error}", self.command))
+            .map_err(|error| format!("Invalid Pi RPC {:?} result: {error}", self.command).into())
     }
 
     pub fn matches(&self, id: &str, command: Command) -> bool {
@@ -100,7 +101,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
         self.stdin
             .write_all(&bytes)
             .await
-            .map_err(|error| format!("Cannot write Pi RPC request: {error}"))
+            .map_err(|error| format!("Cannot write Pi RPC request: {error}").into())
     }
 
     pub async fn start(&mut self, command: Command, mut fields: Value) -> Result<String> {
@@ -172,7 +173,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
                     Err(error) if !looked_like_rpc && (error.is_syntax() || error.is_eof()) => {
                         continue;
                     }
-                    Err(error) => return Err(format!("Invalid Pi RPC message: {error}")),
+                    Err(error) => return Err(format!("Invalid Pi RPC message: {error}").into()),
                 }
             }
         }

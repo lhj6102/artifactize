@@ -4,8 +4,11 @@
 mod claude;
 mod codex;
 pub(crate) use codex::mode::is_profile as is_codex_profile;
+mod error;
 mod pi;
 mod replay;
+
+pub(crate) use self::error::Error;
 
 use std::{
     future::Future,
@@ -30,12 +33,12 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalog::{AgentSpec, AgentTier},
     platform,
-    wire::LINE_BYTES,
+    wire::{LINE_BYTES, error::METHOD_NOT_FOUND},
 };
 
 use self::{claude::Claude, codex::Codex, pi::Pi};
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, Error>;
 
 /// How much ACP data can be on the pipe before the client reads it.
 const PIPE_BYTES: usize = 64 * 1024;
@@ -471,12 +474,12 @@ async fn run<D, F, Fut>(
                     list(kind, cwd, &params["cursor"], &mut open, &mut catalog).await
                 }
             }
-            Some("session/list") => {
-                Err("The ACP list directory does not match the admitted CLI.".into())
-            }
-            Some("session/load") if session.is_some() && matches_cwd() => {
-                Err("Close the active ACP session before replaying saved history.".into())
-            }
+            Some("session/list") => Err(Error::invalid(
+                "The ACP list directory does not match the admitted CLI.",
+            )),
+            Some("session/load") if session.is_some() && matches_cwd() => Err(Error::invalid(
+                "Close the active ACP session before replaying saved history.",
+            )),
             Some("session/load") if matches_cwd() => match params["sessionId"].as_str() {
                 Some(id) => match read_saved(kind, cwd, id, &mut open).await {
                     Ok((session_id, history)) => {
@@ -497,11 +500,13 @@ async fn run<D, F, Fut>(
                     }
                     Err(error) => Err(error),
                 },
-                None => Err("A session ID is required to reopen a session.".into()),
+                None => Err(Error::invalid(
+                    "A session ID is required to reopen a session.",
+                )),
             },
-            Some("session/load") => {
-                Err("The ACP session directory does not match the admitted CLI.".into())
-            }
+            Some("session/load") => Err(Error::invalid(
+                "The ACP session directory does not match the admitted CLI.",
+            )),
             Some("session/close") if active(&mut session, params).is_ok() => {
                 drop(session.take());
                 replayed = None;
@@ -515,7 +520,7 @@ async fn run<D, F, Fut>(
                 replayed = None;
                 Ok(json!({}))
             }
-            Some("session/close") => Err("Unknown ACP session.".into()),
+            Some("session/close") => Err(Error::invalid("Unknown ACP session.")),
             Some(method @ ("session/new" | "session/resume")) => {
                 let resume = if method != "session/new" {
                     params["sessionId"].as_str()
@@ -527,19 +532,19 @@ async fn run<D, F, Fut>(
                     .and_then(Value::as_str)
                     .filter(|_| method == "session/resume" && kind == Kind::Claude);
                 if !matches_cwd() {
-                    Err("The ACP session directory does not match the admitted CLI.".into())
+                    Err(Error::invalid(
+                        "The ACP session directory does not match the admitted CLI.",
+                    ))
                 } else if method != "session/new" && resume.is_none() {
-                    Err("A session ID is required to reopen a session.".into())
+                    Err(Error::invalid(
+                        "A session ID is required to reopen a session.",
+                    ))
                 } else {
                     // The only writer of these private ACP pipes is Connection, whose
                     // typed session requests validate the host-supplied MCP launch inputs.
                     let Some(mcp_servers) = params["mcpServers"].as_array().cloned() else {
                         if output
-                            .send(error_frame(
-                                id,
-                                -32602,
-                                "Invalid bundled ACP MCP server list.",
-                            ))
+                            .send(Error::invalid("Invalid bundled ACP MCP server list.").frame(id))
                             .await
                             .is_err()
                         {
@@ -612,7 +617,7 @@ async fn run<D, F, Fut>(
                         Err(error) => Err(error),
                     }
                 }
-                _ => Err("Invalid ACP configuration selection.".into()),
+                _ => Err(Error::invalid("Invalid ACP configuration selection.")),
             },
             Some("session/prompt") => match active(&mut session, params) {
                 Ok(active) => match params["prompt"].as_array() {
@@ -636,13 +641,15 @@ async fn run<D, F, Fut>(
                         }
                         result.map(|stop| json!({"stopReason":stop}))
                     }
-                    None => Err("The ACP prompt does not contain content blocks.".into()),
+                    None => Err(Error::invalid(
+                        "The ACP prompt does not contain content blocks.",
+                    )),
                 },
                 Err(error) => Err(error),
             },
             _ => {
                 if output
-                    .send(error_frame(id, -32601, "ACP method not found."))
+                    .send(error_frame(id, METHOD_NOT_FOUND, "ACP method not found."))
                     .await
                     .is_err()
                 {
@@ -653,7 +660,7 @@ async fn run<D, F, Fut>(
         };
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
-            Err(error) => error_frame(id, -32603, &error),
+            Err(error) => error.frame(id),
         };
         if output.send(response).await.is_err() {
             return;
@@ -661,7 +668,7 @@ async fn run<D, F, Fut>(
     }
 }
 
-fn error_frame(id: &Value, code: i32, message: &str) -> Value {
+fn error_frame(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
 
@@ -678,7 +685,7 @@ async fn list<Fut: Future<Output = Result<Link>>>(
     let cursor = match cursor {
         Value::Null => None,
         Value::String(value) => Some(value.as_str()),
-        _ => return Err("Invalid ACP list cursor.".into()),
+        _ => return Err(Error::invalid("Invalid ACP list cursor.")),
     };
     if kind == Kind::Codex {
         let mut rpc = connect_codex(open).await?;
@@ -834,7 +841,7 @@ fn active<'a, D: Driver>(
     session
         .as_mut()
         .filter(|session| Some(session.driver.session_id()) == params["sessionId"].as_str())
-        .ok_or_else(|| "Unknown ACP session.".into())
+        .ok_or_else(|| Error::invalid("Unknown ACP session."))
 }
 
 async fn prompt<D: Driver>(

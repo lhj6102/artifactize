@@ -130,9 +130,11 @@ impl From<http::Code> for Code {
             http::Code::Transient => Self::Transient,
             http::Code::Timeout => Self::Timeout,
             http::Code::Cancelled => Self::Cancelled,
-            http::Code::BudgetExceeded => Self::ProviderBudgetExceeded,
+            http::Code::BudgetExceeded | http::Code::MaxTokens | http::Code::MaxTurnRequests => {
+                Self::ProviderBudgetExceeded
+            }
             http::Code::DegenerateOutput => Self::DegenerateOutput,
-            http::Code::ProviderError => Self::ProviderError,
+            http::Code::ProviderError | http::Code::Refusal => Self::ProviderError,
             http::Code::Configuration => Self::AgentError,
         }
     }

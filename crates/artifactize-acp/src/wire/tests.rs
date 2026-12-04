@@ -221,20 +221,31 @@ fn legacy_mode_confirmation_requires_reported_mode_and_rpc_errors_redact_secrets
     );
 
     let redactor = StreamRedactor::new(["sk-acp-super-secret-value-999".to_owned()]);
-    let problem = classify_rpc_error(
-        "Fixture",
-        "sign in",
-        &redactor,
-        "session/prompt",
-        -32001,
-        "Upstream refused key sk-acp-super-secret-value-999 immediately",
-        "",
-    );
-    let Problem::Failed(msg) = problem else {
-        panic!("expected Problem::Failed, got {problem:?}");
+    let json = json!({"code": -32603, "message": "Service throttled", "data": {
+        "errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_900_000_000},
+        "message": "Upstream refused key sk-acp-super-secret-value-999 immediately"
+    }});
+    let encoded = json.to_string();
+    let raw: RawRpcError<'_> = serde_json::from_str(&encoded).unwrap();
+    let problem =
+        raw.normalize(&redactor)
+            .classify("Fixture", "sign in", "session/prompt", &redactor);
+    let Problem::Rpc(error) = problem else {
+        panic!("expected typed RPC error, got {problem:?}");
     };
-    assert!(!msg.contains("sk-acp-super-secret-value-999"), "{msg}");
-    assert!(msg.contains("[REDACTED]"), "{msg}");
+    assert_eq!(
+        error.failure.code,
+        artifactize_provider::llm::Code::RateLimit
+    );
+    assert_eq!(
+        error.data.rate_limit.unwrap().resets_at,
+        Some(1_900_000_000)
+    );
+    let detail = error.data.message.expect("typed diagnostic message");
+    for msg in [&error.failure.message, &detail] {
+        assert!(!msg.contains("sk-acp-super-secret-value-999"), "{msg}");
+        assert!(msg.contains("[REDACTED]"), "{msg}");
+    }
 }
 
 #[test]

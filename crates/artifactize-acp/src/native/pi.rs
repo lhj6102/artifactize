@@ -184,7 +184,7 @@ impl Driver for Pi {
                     }
                     Frame::Event(Event::AgentSettled { aborted }) => exchange.settled = Some(aborted),
                     Frame::Event(Event::AgentEnd { messages }) => exchange.stop = native_stop(messages),
-                    Frame::Event(event) if exchange.abort.is_none() => {
+                    Frame::Event(event) => {
                         if let Some(update) = conversation.event(event, &self.cwd) { turn.update(update)?; }
                     }
                     _ => {},
@@ -277,18 +277,24 @@ impl Exchange {
 
     fn result(&mut self) -> Option<Result<&'static str>> {
         let ack = self.ack.as_ref()?;
-        if let Some(abort) = &self.abort {
-            return (abort.after_ack && abort.finished).then_some(Ok("cancelled"));
-        }
-        if let Err(error) = ack {
-            return Some(Err(error.clone()));
-        }
-        if matches!(
+        let handled = matches!(
             ack,
             Ok(Some(PromptReply {
                 disposition: Some(Disposition::Handled)
             }))
-        ) {
+        );
+        if let Some(abort) = &self.abort {
+            // An abort acknowledgement alone does not end an accepted model turn; final
+            // text and tool changes can still precede the native settled barrier.
+            return (abort.after_ack
+                && abort.finished
+                && (handled || ack.is_err() || self.settled.is_some()))
+            .then_some(Ok("cancelled"));
+        }
+        if let Err(error) = ack {
+            return Some(Err(error.clone()));
+        }
+        if handled {
             return Some(Ok("end_turn"));
         }
         // A prompt reply only acknowledges acceptance. `turn_end` and `agent_end` can occur
@@ -315,12 +321,22 @@ fn native_stop(messages: Vec<Message>) -> Option<Result<&'static str>> {
         Some(match stop_reason {
             Some(Stop::Aborted) => Ok("cancelled"),
             Some(Stop::Length) => Ok("max_tokens"),
-            Some(Stop::Error) => {
-                Err(error_message.unwrap_or_else(|| "Pi's model request failed.".into()))
-            }
+            Some(Stop::Error) => Err(pi_error(
+                error_message.unwrap_or_else(|| "Pi's model request failed.".into()),
+            )),
             _ => Ok("end_turn"),
         })
     })
+}
+
+fn pi_error(message: String) -> super::Error {
+    let kind = match crate::Problem::classify_text("Pi", "", &message) {
+        Some(crate::Problem::SignedOut { .. }) => "auth_required",
+        Some(crate::Problem::Quota { .. }) => "quota_exhausted",
+        Some(crate::Problem::RateLimit { .. }) => "rate_limit",
+        _ => return message.into(),
+    };
+    super::Error::known(message, kind)
 }
 
 type Decision<'a> = Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>>;

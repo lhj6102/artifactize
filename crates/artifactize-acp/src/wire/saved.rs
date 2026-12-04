@@ -258,11 +258,14 @@ impl Connection {
                     }
                     WireFrame::Error {
                         id: response,
-                        code,
-                        message,
-                        data,
+                        error,
                     } if id == response => {
-                        return Err(self.rpc_error(method, code, &message, &data));
+                        return Err(error.classify(
+                            &self.agent_name,
+                            &self.auth_hint,
+                            method,
+                            &self.redactor,
+                        ));
                     }
                     WireFrame::SignedOut => {
                         return Err(Problem::SignedOut {

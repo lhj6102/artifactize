@@ -12,7 +12,7 @@ use tokio_tungstenite::{
 use super::approval::Request;
 use crate::{
     platform::codex_daemon::SharedIo,
-    wire::{INITIALIZE_TIMEOUT, LINE_BYTES},
+    wire::{ErrorData, INITIALIZE_TIMEOUT, LINE_BYTES, error::AUTH_REQUIRED},
 };
 
 // A local WebSocket handshake should return immediately; reserve most of the
@@ -37,6 +37,7 @@ pub(super) enum Error {
         method: &'static str,
         message: String,
         code: i64,
+        data: Box<ErrorData>,
     },
 }
 
@@ -50,6 +51,7 @@ impl Error {
                 method,
                 message,
                 code: -32600,
+                ..
             } => message
                 .strip_prefix("Invalid request: unknown variant `")
                 .and_then(|message| message.split_once('`'))
@@ -59,9 +61,27 @@ impl Error {
     }
 }
 
-impl From<Error> for String {
+impl From<Error> for crate::native::Error {
     fn from(error: Error) -> Self {
-        error.to_string()
+        match error {
+            Error::Protocol(message) => Self::from(message),
+            Error::Oversized => Self::from(Error::Oversized.to_string()),
+            Error::Remote {
+                method,
+                message,
+                code,
+                mut data,
+            } => {
+                let message = format!("{method}: {message}");
+                if code == AUTH_REQUIRED {
+                    // Codex's -32000 is a generic server error; ACP reserves it for auth.
+                    data.source_code = Some(code);
+                    Self::agent(message, *data)
+                } else {
+                    Self::reported(code, message, *data)
+                }
+            }
+        }
     }
 }
 
@@ -71,6 +91,7 @@ pub(super) type Result<T> = std::result::Result<T, Error>;
 pub(super) struct RemoteError {
     code: i64,
     message: String,
+    data: Option<Value>,
 }
 
 pub(super) enum Frame {
@@ -320,6 +341,12 @@ pub(super) fn decode<T: DeserializeOwned>(
             method,
             message: error.message,
             code: error.code,
+            data: Box::new(
+                error
+                    .data
+                    .and_then(|data| serde_json::from_value(data).ok())
+                    .unwrap_or_default(),
+            ),
         }),
     }
 }
