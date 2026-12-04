@@ -471,45 +471,31 @@ async fn run<D, F, Fut>(
             Some("session/list") => {
                 Err("The ACP list directory does not match the admitted CLI.".into())
             }
-            Some("session/load") if params["cwd"].as_str() == cwd.to_str() => {
-                if session.is_some() {
-                    if output
-                        .send(error_frame(
-                            id,
-                            -32602,
-                            "Close the active ACP session before replaying saved history.",
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    continue;
-                }
-
-                match params["sessionId"].as_str() {
-                    Some(id) => match read_saved(kind, cwd, id, &mut open).await {
-                        Ok((session_id, history)) => {
-                            for update in history.events {
-                                if output
-                                    .send(update_frame(&session_id, update))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            let reply = json!({"sessionId":session_id, "_meta":{
-                                "artifactize":{"replayTruncated":history.truncated}
-                            }});
-                            replayed = Some(session_id);
-                            Ok(reply)
-                        }
-                        Err(error) => Err(error),
-                    },
-                    None => Err("A session ID is required to reopen a session.".into()),
-                }
+            Some("session/load") if session.is_some() && matches_cwd() => {
+                Err("Close the active ACP session before replaying saved history.".into())
             }
+            Some("session/load") if matches_cwd() => match params["sessionId"].as_str() {
+                Some(id) => match read_saved(kind, cwd, id, &mut open).await {
+                    Ok((session_id, history)) => {
+                        for update in history.events {
+                            if output
+                                .send(update_frame(&session_id, update))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let reply = json!({"sessionId":session_id, "_meta":{
+                            "artifactize":{"replayTruncated":history.truncated}
+                        }});
+                        replayed = Some(session_id);
+                        Ok(reply)
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Err("A session ID is required to reopen a session.".into()),
+            },
             Some("session/load") => {
                 Err("The ACP session directory does not match the admitted CLI.".into())
             }
