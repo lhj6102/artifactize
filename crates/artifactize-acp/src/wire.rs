@@ -112,6 +112,10 @@ pub const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 /// Grace window to drain stdout after sending `session/cancel` before terminating the child.
 pub const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// A person may need to confirm the account in a browser while the agent signs in.
+pub const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// At most this many sign-in methods of one agent are kept.
+const MAX_AUTH_METHODS: usize = 16;
 /// Best-effort write timeout for the `session/cancel` notification itself.
 const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 /// Maximum size of one JSON-RPC line on ACP stdio.
@@ -170,6 +174,9 @@ pub struct AgentCapabilities {
     /// The agent takes the standard ACP `systemPrompt` session parameter, not only the
     /// `_meta` extension older adapters read.
     pub standard_system_prompt: bool,
+    /// The ways the agent signs itself in through ACP `authenticate`; a method that needs the
+    /// client to run a terminal is not among them.
+    pub auth_methods: Vec<crate::AuthMethod>,
 }
 
 /// Typed result of `initialize`.
@@ -323,6 +330,7 @@ enum Request {
     Model,
     Mode,
     Logout,
+    Authenticate,
     Prompt,
 }
 
@@ -338,6 +346,7 @@ impl Request {
             Self::Model => "session/set_model",
             Self::Mode => "session/set_mode",
             Self::Logout => "logout",
+            Self::Authenticate => "authenticate",
             Self::Prompt => "session/prompt",
         }
     }
@@ -356,7 +365,7 @@ impl Request {
                 .map(|result| Reply::Model(result.and_then(RawLegacyReply::model))),
             Self::Mode => decode::<Option<RawLegacyReply>>(payload)
                 .map(|result| Reply::Mode(result.and_then(RawLegacyReply::mode))),
-            Self::Logout => Some(Reply::LoggedOut),
+            Self::Logout | Self::Authenticate => Some(Reply::LoggedOut),
             Self::Prompt => {
                 decode::<RawPromptResult>(payload).map(|result| Reply::Prompt(result.stop_reason))
             }
@@ -718,6 +727,7 @@ impl Connection {
                 .session_capabilities
                 .system_prompt
                 .is_some(),
+            auth_methods: auth_methods(result.auth_methods, &self.redactor),
         };
         self.capabilities = Some(capabilities.clone());
         Ok(Initialized { capabilities })
@@ -1242,6 +1252,30 @@ impl Connection {
         Ok(())
     }
 
+    /// Ask the agent to sign itself in with one of the methods it advertised; it may open a
+    /// browser and wait for the person there.
+    pub async fn authenticate(&mut self, method: &str) -> Result<(), Problem> {
+        let init = self.initialize().await?;
+        if !init
+            .capabilities
+            .auth_methods
+            .iter()
+            .any(|offered| offered.id == method)
+        {
+            return Err(Problem::Failed(format!(
+                "{} does not offer that way to sign in.",
+                self.agent_name
+            )));
+        }
+        self.request_with_timeout(
+            Request::Authenticate,
+            json!({ "methodId": method }),
+            AUTHENTICATE_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn start_prompt(&mut self, session_id: &str, text: &str) -> Result<u64, Problem> {
         let result = self
             .send_request(
@@ -1762,6 +1796,18 @@ impl IsolatedConnection {
     pub(crate) async fn logout(&mut self) -> Result<(), Problem> {
         self.connection.logout().await
     }
+
+    pub(crate) async fn authenticate(&mut self, method: &str) -> Result<(), Problem> {
+        self.connection.authenticate(method).await
+    }
+
+    /// The sign-in methods the agent advertised when it was initialized.
+    pub(crate) fn auth_methods(&self) -> Vec<crate::AuthMethod> {
+        self.connection
+            .capabilities()
+            .map(|capabilities| capabilities.auth_methods.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for Connection {
@@ -2240,6 +2286,34 @@ struct RawInitialized {
     protocol_version: u32,
     #[serde(default)]
     agent_capabilities: RawCapabilities,
+    #[serde(default)]
+    auth_methods: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawAuthMethod {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+/// The methods the agent runs itself. A method of another type, a terminal the client would
+/// have to start among them, is not one Chat can offer; nor is one whose ID holds a secret.
+fn auth_methods(raw: Vec<Value>, redactor: &StreamRedactor) -> Vec<crate::AuthMethod> {
+    raw.into_iter()
+        .filter_map(|method| serde_json::from_value::<RawAuthMethod>(method).ok())
+        .filter(|method| method.kind.as_deref().is_none_or(|kind| kind == "agent"))
+        .filter(|method| !method.id.is_empty() && safe_label(redactor, &method.id) == method.id)
+        .take(MAX_AUTH_METHODS)
+        .map(|method| crate::AuthMethod {
+            name: safe_label(redactor, &method.name),
+            description: method.description.map(|text| safe_label(redactor, &text)),
+            id: method.id,
+        })
+        .collect()
 }
 
 #[derive(Default, Deserialize)]

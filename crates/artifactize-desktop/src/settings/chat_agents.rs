@@ -191,6 +191,15 @@ pub struct ChatAgentModel {
     pub default_effort: Option<String>,
 }
 
+/// A way a Registry or custom agent signs itself in, as it advertised it.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(
     tag = "kind",
@@ -209,6 +218,8 @@ pub enum ChatAgentAvailability {
         version: Option<String>,
         reason: String,
         login_action: String,
+        /// How a Registry or custom agent signs itself in over ACP.
+        auth_methods: Vec<ChatAuthMethod>,
     },
     Missing {
         reason: String,
@@ -253,11 +264,20 @@ impl From<AgentAvailability> for ChatAgentAvailability {
                 version,
                 reason,
                 login_action,
+                auth_methods,
             } => Self::NotSetUp {
                 executable: executable.as_deref().map(PathKey::new),
                 version,
                 reason,
                 login_action,
+                auth_methods: auth_methods
+                    .into_iter()
+                    .map(|method| ChatAuthMethod {
+                        id: method.id,
+                        name: method.name,
+                        description: method.description,
+                    })
+                    .collect(),
             },
             AgentAvailability::Missing { reason } => Self::Missing { reason },
             AgentAvailability::TooOld {

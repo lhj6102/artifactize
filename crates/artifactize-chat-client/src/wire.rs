@@ -165,6 +165,10 @@ pub enum Request {
         /// The workspace the sign-in is read for: a CLI found inside it never runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<PathBuf>,
+        /// The ACP sign-in method a Registry or custom agent advertised; a built-in agent
+        /// signs in with its own CLI and takes none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
     },
     SignInState {
         id: String,

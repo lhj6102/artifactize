@@ -120,6 +120,8 @@ function backend(
     prompt?: () => Promise<NativeStart<AgentPrompt, AgentStatus>>;
     wait?: () => Promise<AgentStatus>;
     login?: (token: string) => RemoteStatus | Error;
+    /** The Registry agent signs itself in over ACP, and is not signed in until it does. */
+    acpSignIn?: boolean;
   } = {},
 ) {
   const calls: Calls = [];
@@ -130,6 +132,7 @@ function backend(
     ...options.statuses,
   };
   let installed: ChatAgentCatalogEntry | null = null;
+  let acpSignedIn = false;
   let remote = none;
   let grace = 120;
   const environment = new Set(["openai"]);
@@ -146,6 +149,7 @@ function backend(
       case "agent_status":
         return statuses[payload.agent as string];
       case "agent_login_start":
+        if (payload.method === "browser") acpSignedIn = true;
         return 9;
       case "agent_login_prompt":
         return options.prompt?.() ?? { url: LOGIN_URL, byHand: true, signIn: 9 };
@@ -184,8 +188,14 @@ function backend(
       case "chat_agent_probe": {
         const agent = payload.agent as string;
         if (agent === "opencode") return { kind: "missing", reason: "opencode is not installed." };
+        if (agent === installed?.id && options.acpSignIn && !acpSignedIn) {
+          return {
+            kind: "notSetUp", executable: "/fixture/bin/fixture-acp", version: "0.9.1", reason: "Sign in to Fixture ACP.", loginAction: "",
+            authMethods: [{ id: "browser", name: "Browser", description: "Opens the sign-in page" }],
+          };
+        }
         if (statuses[agent]?.state !== "signedIn" && agent !== installed?.id) {
-          return { kind: "notSetUp", executable: null, version: null, reason: "Not signed in.", loginAction: "" };
+          return { kind: "notSetUp", executable: null, version: null, reason: "Not signed in.", loginAction: "", authMethods: [] };
         }
         return {
           kind: "ready",
@@ -417,6 +427,22 @@ describe("Settings", () => {
       spec: { ...REGISTRY_SPEC, buildScriptsAllowed: true },
     }));
     await waitFor(() => expect(rowText("Fixture ACP")).toBe("Connected Fixture ACP Chat"));
+  });
+
+  it("signs a Registry agent in with the way it offers over ACP, then reads its Chat again", async () => {
+    const calls = backend({ acpSignIn: true, prompt: async () => ({ path: null, version: null, requiredVersion: null, state: "signedIn", account: null }) });
+    renderHosted(Settings, { active: true });
+    await choose("Add from Registry");
+    await fireEvent.click(await screen.findByRole("button", { name: /Fixture ACP/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    const dialog = await screen.findByRole("dialog", { name: "Install the agent from the Registry" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Install" }));
+    await choose("Fixture ACP");
+    await waitFor(() => expect(fact("Chat")).toBe("Sign in to Fixture ACP."));
+    await fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(calls.find((call) => call.cmd === "agent_login_start")?.args).toEqual({ agent: "fixture-acp", method: "browser" }));
+    await waitFor(() => expect(rowText("Fixture ACP")).toBe("Connected Fixture ACP Chat"));
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
   });
 
   it("lists an agent's models with what each serves: Chat from its ACP probe, Review from the library", async () => {

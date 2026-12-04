@@ -9,6 +9,7 @@ use artifactize_acp::{
     catalog::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
+    sign_in,
     transport::{
         Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
         verify_launch,
@@ -1431,6 +1432,89 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
         drop(connection);
         child.terminate().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_external_agent_signs_itself_in_with_the_method_it_offers() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let login = fixture.root.path().join("fixture-login");
+        let mut agent = fixture.agent();
+        agent.args.push("--acp-sign-in".into());
+        agent
+            .env
+            .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
+        fixture.save(&fixture.state, agent).await;
+        let state = State::at(&fixture.state);
+        let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
+        let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
+            panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
+        };
+        assert_eq!(
+            auth_methods,
+            [artifactize_acp::AuthMethod {
+                id: "browser".into(),
+                name: "Browser".into(),
+                description: Some("Opens the sign-in page".into()),
+            }],
+            "ACP-AUTH: only the methods the agent runs itself are offered"
+        );
+        let inventory = Inventory::default();
+        let refused = sign_in::authenticate(
+            &fixture.id,
+            "shell",
+            &state,
+            Some(&fixture.workspace),
+            &inventory,
+            Default::default(),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "ACP-AUTH: a method the agent does not run itself is refused"
+        );
+        sign_in::authenticate(
+            &fixture.id,
+            "browser",
+            &state,
+            Some(&fixture.workspace),
+            &inventory,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let events = observations(&fixture.observations);
+        let asked: Vec<_> = events
+            .iter()
+            .filter(|event| event["operation"] == "authenticate")
+            .map(|event| event["detail"].clone())
+            .collect();
+        assert_eq!(
+            asked,
+            [serde_json::json!({"methodId":"browser"})],
+            "ACP-AUTH: the chosen method is asked for once"
+        );
+        assert!(
+            matches!(probe().await, AgentAvailability::Ready { .. }),
+            "ACP-AUTH: signed in, the agent's Chat is ready"
+        );
+        let claude: AgentId = "claude".parse().unwrap();
+        assert!(
+            sign_in::authenticate(
+                &claude,
+                "browser",
+                &state,
+                Some(&fixture.workspace),
+                &inventory,
+                Default::default()
+            )
+            .await
+            .is_err(),
+            "ACP-AUTH: a built-in agent signs in only with its own CLI"
+        );
+    })
+    .await
+    .unwrap();
 }
 
 /// The review command's description as delivered: its secret redacted, its words kept.

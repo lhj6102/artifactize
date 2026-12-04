@@ -138,6 +138,7 @@ pub async fn login(client: &Client, agent: AgentId) -> Result<(), String> {
         Request::SignInStart {
             agent: agent.clone(),
             repo: std::env::current_dir().ok(),
+            method: None,
         },
     )
     .await?

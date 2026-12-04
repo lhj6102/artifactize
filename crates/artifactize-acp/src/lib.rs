@@ -173,6 +173,16 @@ pub struct AgentCommand {
     pub hint: Option<String>,
 }
 
+/// A way an ACP agent signs in when asked to with ACP `authenticate`, as it advertised it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// How much of its context window an agent's session uses, as the agent reports it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

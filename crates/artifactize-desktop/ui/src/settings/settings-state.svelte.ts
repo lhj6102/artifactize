@@ -8,6 +8,7 @@ import {
   type AgentStatus,
   type ChatAgentAvailability,
   type ChatAgentCatalogEntry,
+  type ChatAuthMethod,
   type ChatRegistryEntry,
   type ChatRegistryInstallSpec,
   type ChatTrustRecord,
@@ -354,7 +355,7 @@ export class SettingsState {
     this.signingIn = signing;
     this.#cancelling = false;
     try {
-      signing.attempt = await call(this.#commands.agentLoginStart(info.id));
+      signing.attempt = await call(this.#commands.agentLoginStart(info.id, null));
       this.signingIn = { ...signing };
       if (this.#cancelling) void this.#commands.agentLoginCancel(signing.attempt);
       const started = await call(this.#commands.agentLoginPrompt(info.id, signing.attempt));
@@ -376,6 +377,29 @@ export class SettingsState {
     // Signed in or not, the CLI's Chat may answer differently now.
     void this.probe(info.id, true);
     if (this.error !== null) await this.readStatus(info.id);
+  }
+
+  /** Ask a Registry or custom agent to sign itself in with a method it offers over ACP; it
+   * opens what it needs itself. Its Chat is read again when it ends. */
+  async authenticate(entry: ChatAgentCatalogEntry, method: ChatAuthMethod) {
+    if (this.signingIn) return;
+    this.error = null;
+    this.notice = null;
+    const signing: SigningIn = { agent: entry.id, attempt: null, prompt: null, code: "" };
+    this.signingIn = signing;
+    this.#cancelling = false;
+    try {
+      signing.attempt = await call(this.#commands.agentLoginStart(entry.id, method.id));
+      this.signingIn = { ...signing };
+      if (this.#cancelling) void this.#commands.agentLoginCancel(signing.attempt);
+      const started = await call(this.#commands.agentLoginPrompt(entry.id, signing.attempt));
+      if ("signIn" in started) await call(this.#commands.agentLoginWait(entry.id, started.signIn));
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.signingIn = null;
+    }
+    await this.probe(entry.id, true);
   }
 
   async paste() {

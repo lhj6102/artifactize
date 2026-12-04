@@ -309,9 +309,10 @@ branch: string } |
 	agentStatus: (agent: string) => typedError<AgentStatus, Failure>(__TAURI_INVOKE("agent_status", { agent })),
 	/**
 	 *  Start the agent's sign-in and return its ID at once, so it can be cancelled before any
-	 *  prompt. Another sign-in in progress stops.
+	 *  prompt. Another sign-in in progress stops. A built-in agent signs in with its CLI's own
+	 *  commands; a Registry or custom agent with the ACP `method` it advertised.
 	 */
-	agentLoginStart: (agent: string) => typedError<SignInId, Failure>(__TAURI_INVOKE("agent_login_start", { agent })),
+	agentLoginStart: (agent: string, method: string | null) => typedError<SignInId, Failure>(__TAURI_INVOKE("agent_login_start", { agent, method })),
 	/**  Read the attempt's prompt, or the agent's sign-in if it already ended without one. */
 	agentLoginPrompt: (agent: string, signIn: SignInId) => typedError<NativeStart<AgentPrompt, AgentStatus>, Failure>(__TAURI_INVOKE("agent_login_prompt", { agent, signIn })),
 	/**
@@ -543,7 +544,9 @@ export type ChatActivity =
 /**  A turn runs and waits for an answer to a permission request. */
 "waitingPermission";
 
-export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
+export type ChatAgentAvailability = { kind: "ready"; executable: PathKey; version: string | null; models: ChatAgentModel[]; configOptions: ChatConfigOption[] } | { kind: "notSetUp"; executable: PathKey | null; version: string | null; reason: string; loginAction: string; 
+/**  How a Registry or custom agent signs itself in over ACP. */
+authMethods: ChatAuthMethod[] } | { kind: "missing"; reason: string } | { kind: "tooOld"; executable: PathKey; version: string; requiredVersion: string; reason: string } | { kind: "failed"; executable: PathKey | null; version: string | null; error: string };
 
 export type ChatAgentCatalogEntry = {
 	id: string,
@@ -597,6 +600,13 @@ export type ChatAgentState = {
 };
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
+
+/**  A way a Registry or custom agent signs itself in, as it advertised it. */
+export type ChatAuthMethod = {
+	id: string,
+	name: string,
+	description: string | null,
+};
 
 export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
