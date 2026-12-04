@@ -62,6 +62,8 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
             "get_state" => json!({"sessionId":"fixture-pi", "model":model, "thinkingLevel":"off"}),
             "get_available_models" => json!({"models":[model]}),
             "get_available_thinking_levels" => json!({"levels":["off"]}),
+            "get_commands" => json!({"commands":[]}),
+            "get_session_stats" => json!({}),
             "prompt" => Value::Null,
             _ => return Err(format!("Unexpected Pi RPC command: {command}").into()),
         };
