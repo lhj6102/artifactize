@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -14,22 +14,25 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod branches;
+
 use super::{Result, Updates};
 use crate::{
-    native::SavedSession,
+    native::{
+        SavedSession,
+        replay::{Replay, Snapshot},
+    },
     platform::{
         self,
         files::{self, EntryName},
     },
-    wire::{FINAL_ANSWER_BYTES, LINE_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES},
+    wire::FINAL_ANSWER_BYTES,
 };
 
 /// Only the newest transcripts are sampled, independently of how long each is.
 const DISCOVERY_SESSIONS: usize = 200;
 /// A short head finds the initial prompt and cwd; a short tail finds recent titles.
 const SAMPLE_BYTES: u64 = 64 * 1024;
-/// Native records are larger than their projected history (for example, request metadata).
-const REPLAY_SOURCE_BYTES: u64 = TURN_PERSISTED_BYTES as u64 * 4;
 /// ACP session titles are list labels, not copies of saved prompts.
 const TITLE_BYTES: usize = 240;
 /// Claude abbreviates encoded project paths beyond this many UTF-16 units.
@@ -271,27 +274,27 @@ fn short_title(text: &str) -> Option<String> {
     })
 }
 
-pub(super) fn replay(cwd: &Path, id: &str) -> Result<Vec<Value>> {
+pub(in crate::native) fn replay(cwd: &Path, id: &str) -> Result<Replay> {
     let root = config_dir(cwd).ok_or("Cannot locate the Claude Code configuration directory.")?;
     replay_in(&root, cwd, id)
 }
 
-fn replay_in(root: &Path, cwd: &Path, id: &str) -> Result<Vec<Value>> {
+fn replay_in(root: &Path, cwd: &Path, id: &str) -> Result<Replay> {
     let id = Uuid::try_parse(id).map_err(|_| "Invalid Claude Code session ID.")?;
     let name = OsString::from(format!("{id}.jsonl"));
     let workspace = platform::open_verified_worktree(cwd)
         .map_err(|_| "Cannot open the Claude Code workspace.")?;
-    let file = project_directories(root, cwd)
+    let (file, project) = project_directories(root, cwd)
         .into_iter()
         .find_map(|path| {
             let directory = platform::open_directory(&path).ok()?;
             let mut file = open(&directory, &name)?;
             sample(&mut file, &workspace, id)?;
-            file.rewind().ok()?;
-            Some(file)
+            Some((file, path))
         })
         .ok_or("Claude Code session is not available in this workspace.")?;
-    read_history(file, cwd)
+    let rewind = branches::read_rewind(&project.join(id.hyphenated().to_string()))?;
+    read_history(file, cwd, rewind.as_ref())
 }
 
 #[derive(Deserialize)]
@@ -310,44 +313,21 @@ struct SavedLine {
     line: Line,
 }
 
-fn read_history(file: File, cwd: &Path) -> Result<Vec<Value>> {
-    let read_error = |_| "Cannot read the Claude Code transcript.";
-    // The terminal may still be appending to the original while the bridge opens its fork.
-    let bytes_at_open = file.metadata().map_err(read_error)?.len();
-    let mut input = BufReader::new(file.take(bytes_at_open.min(REPLAY_SOURCE_BYTES)));
-    let mut bytes = Vec::new();
-    let mut history = Vec::new();
+fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Result<Replay> {
+    let snapshot = Snapshot::read(file).map_err(|_| "Cannot read the Claude Code transcript.")?;
+    let mut history = Replay::default();
+    let mut truncated = snapshot.truncated;
     let mut updates = Updates::default();
-    let mut emitted = 0;
-    let mut truncated = bytes_at_open > REPLAY_SOURCE_BYTES;
-    let mut limit_reached = false;
-    let mut emit = |event: Value| {
-        let bytes = serde_json::to_vec(&event)
-            .expect("replayed JSON update")
-            .len();
-        if emitted + bytes > TURN_PERSISTED_BYTES || history.len() == TURN_DISPLAY_EVENTS {
-            return Err("Claude Code replay reached its display limit.".into());
-        }
-        emitted += bytes;
-        history.push(event);
-        Ok(())
+    let lines = branches::active(&snapshot, rewind, &mut truncated);
+    let mut emit = |event| {
+        history
+            .push(vec![event])
+            .then_some(())
+            .ok_or_else(|| "Claude Code replay reached its display limit.".into())
     };
-    loop {
-        bytes.clear();
-        let count = (&mut input)
-            .take(LINE_BYTES + 1)
-            .read_until(b'\n', &mut bytes)
-            .map_err(read_error)?;
-        if count == 0 {
-            break;
-        }
-        if count as u64 > LINE_BYTES {
-            if !bytes.ends_with(b"\n") {
-                input.skip_until(b'\n').map_err(read_error)?;
-            }
-            continue;
-        }
-        let Ok(mut saved) = serde_json::from_slice::<SavedLine>(&bytes) else {
+    for bytes in lines {
+        let Ok(mut saved) = serde_json::from_slice::<SavedLine>(bytes) else {
+            truncated = true;
             continue;
         };
         // The live stream carries the same MCP fields in the tool result's sidecar.
@@ -380,17 +360,12 @@ fn read_history(file: File, cwd: &Path) -> Result<Vec<Value>> {
             Ok::<_, String>(())
         })();
         if projected.is_err() {
-            limit_reached = true;
-            break;
+            history.truncated |= truncated;
+            return Ok(history);
         }
     }
-    if !limit_reached && updates.finish("end_turn", emit).is_err() {
-        limit_reached = true;
-    }
-    truncated |= limit_reached;
-    if truncated {
-        history.push(json!({"sessionUpdate":"artifactize_replay_truncated"}));
-    }
+    let _ = updates.finish("end_turn", emit);
+    history.truncated |= truncated;
     Ok(history)
 }
 

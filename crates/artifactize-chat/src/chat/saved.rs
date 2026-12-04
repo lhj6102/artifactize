@@ -205,6 +205,9 @@ impl Chat {
             connection.session_replay(&record.id, &worktree).await
         }
         .await;
+        if let Ok(replay) = &replay {
+            let _ = connection.session_close(&replay.opened.session_id).await;
+        }
         drop(connection);
         let _ = child.terminate().await;
         let replay = replay?;

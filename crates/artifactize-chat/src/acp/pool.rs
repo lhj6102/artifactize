@@ -77,7 +77,12 @@ impl WarmChild {
     }
 
     /// Terminate the process tree via `platform`/`process` (`P-ONE-LAYER`) and return captured stderr.
-    pub async fn terminate(self) -> String {
+    pub async fn terminate(mut self) -> String {
+        if self.quiescent
+            && let Some(id) = self.remote_session_id.as_deref()
+        {
+            let _ = self.connection.session_close(id).await;
+        }
         drop(self.connection);
         self.child.terminate().await
     }

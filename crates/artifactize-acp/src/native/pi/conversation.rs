@@ -481,57 +481,50 @@ impl Conversation {
         })
     }
 
-    pub fn replay(messages: Vec<Message>, cwd: &Path) -> Vec<Value> {
-        let mut conversation = Self::default();
+    pub(super) fn replay_message(&mut self, message: Message, cwd: &Path) -> Vec<Value> {
         let mut history = Vec::new();
-        for message in messages {
-            match message {
-                Message::User { content } => {
-                    let text = match content {
-                        UserContent::Text(text) => text,
-                        UserContent::Blocks(blocks) => blocks
-                            .into_iter()
-                            .filter_map(|block| match block {
-                                Block::Text { text } => Some(text),
-                                _ => None,
-                            })
-                            .collect(),
-                    };
-                    if !text.is_empty() {
-                        history.push(text_chunk("user_message_chunk", text));
-                    }
+        match message {
+            Message::User { content } => {
+                let text = match content {
+                    UserContent::Text(text) => text,
+                    UserContent::Blocks(blocks) => blocks
+                        .into_iter()
+                        .filter_map(|block| match block {
+                            Block::Text { text } => Some(text),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                if !text.is_empty() {
+                    history.push(text_chunk("user_message_chunk", text));
                 }
-                Message::Assistant { content, .. } => {
-                    history.extend(content.into_iter().filter_map(|block| match block {
-                        Block::Text { text } => Some(text_chunk("agent_message_chunk", text)),
-                        Block::Thinking { thinking } => {
-                            Some(text_chunk("agent_thought_chunk", thinking))
-                        }
-                        Block::ToolCall(call) => conversation.call(
-                            &call.id,
-                            &call.name,
-                            &call.arguments,
-                            Status::Pending,
-                            cwd,
-                        ),
-                        Block::Other => None,
-                    }))
-                }
-                Message::ToolResult {
-                    tool_call_id,
-                    tool_name,
-                    is_error,
-                    result,
-                } => {
-                    let status = if is_error {
-                        Status::Failed
-                    } else {
-                        Status::Complete
-                    };
-                    history.extend(conversation.result(&tool_call_id, &tool_name, &result, status));
-                }
-                Message::Other => {}
             }
+            Message::Assistant { content, .. } => {
+                history.extend(content.into_iter().filter_map(|block| match block {
+                    Block::Text { text } => Some(text_chunk("agent_message_chunk", text)),
+                    Block::Thinking { thinking } => {
+                        Some(text_chunk("agent_thought_chunk", thinking))
+                    }
+                    Block::ToolCall(call) => {
+                        self.call(&call.id, &call.name, &call.arguments, Status::Pending, cwd)
+                    }
+                    Block::Other => None,
+                }))
+            }
+            Message::ToolResult {
+                tool_call_id,
+                tool_name,
+                is_error,
+                result,
+            } => {
+                let status = if is_error {
+                    Status::Failed
+                } else {
+                    Status::Complete
+                };
+                history.extend(self.result(&tool_call_id, &tool_name, &result, status));
+            }
+            Message::Other => {}
         }
         history
     }

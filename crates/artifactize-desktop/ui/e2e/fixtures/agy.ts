@@ -9,6 +9,7 @@ const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
 const answer = process.env.DESKTOP_TEST_AGY_ANSWER;
 const saved = process.env.DESKTOP_TEST_AGY_SAVED === "1";
+const longHistory = process.env.DESKTOP_TEST_AGY_LONG_HISTORY === "1";
 const prompts = process.env.DESKTOP_TEST_AGY_PROMPTS;
 /** The command of the CLI's own Artifactize MCP server, as a JSON array, when it has one. */
 const ownServer = process.env.DESKTOP_TEST_AGY_MCP;
@@ -80,6 +81,9 @@ if (args === "--version") {
       if (method === "session/load") {
         chunk(AGY_SAVED_PROMPT, "user_message_chunk");
         chunk(AGY_SAVED_REPLY);
+        if (longHistory) {
+          for (let event = 0; event < 2_100; event++) chunk(".");
+        }
         // The terminal's verify, as its history keeps it: the tool's Run link and nothing else.
         if (savedRun) update({ sessionUpdate: "tool_call", toolCallId: "verify-saved", title: AGY_VERIFY_TITLE, kind: "other", status: "completed",
           content: [{ type: "content", content: { type: "resource_link", uri: `artifactize:run/${savedRun}`, name: savedRun } }] });

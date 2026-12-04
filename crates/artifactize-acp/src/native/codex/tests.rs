@@ -329,7 +329,7 @@ fn maps_native_prompt_content_and_file_edit_hunks() {
 }
 
 #[tokio::test]
-async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
+async fn cold_resume_restores_and_reconfigures_the_native_turn() {
     let (adapter, server) = duplex(PIPE);
     let (incoming, outgoing) = split(adapter);
     let mut rpc = Rpc::new(incoming, outgoing);
@@ -347,7 +347,6 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         },
         io: Default::default(),
         session_id: None,
-        replay: true,
         codex: Default::default(),
     };
     let app_server = async {
@@ -383,11 +382,11 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         let resume = read(&mut server).await;
         assert_eq!(resume["method"], "thread/resume");
         assert_eq!(resume["params"]["threadId"], "thread");
-        assert_eq!(resume["params"]["excludeTurns"], false);
+        assert_eq!(resume["params"]["excludeTurns"], true);
         assert_eq!(resume["params"]["cwd"], json!(cwd));
-        assert!(resume["params"].get("approvalPolicy").is_none());
-        assert!(resume["params"].get("approvalsReviewer").is_none());
-        assert!(resume["params"].get("sandbox").is_none());
+        assert_eq!(resume["params"]["approvalPolicy"], "on-request");
+        assert_eq!(resume["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(resume["params"]["sandbox"], "workspace-write");
         assert_eq!(
             resume["params"]["developerInstructions"],
             "Keep the original instructions.\n\nUse the workspace tools."
@@ -398,16 +397,13 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
                 "command": relay, "args":["relay-argument"], "env":{"FIXTURE":"set"},
             })
         );
-        write(&mut write_end, json!({"id":resume["id"], "result":{
-            "thread":{"id":"thread", "turns":[{"items":[
-                {"type":"userMessage", "content":[{"type":"text", "text":"First turn", "text_elements":[{}]}]},
-                {"type":"mcpToolCall", "id":"saved-lookup", "server":"handbook", "tool":"find",
-                 "status":"completed", "result":{"content":[
-                    {"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}
-                 ]}, "error":null},
-                {"type":"agentMessage", "id":"answer", "text":"Saved reply"},
-            ]}]}, "model":"fixture-a", "reasoningEffort":"high",
-        }})).await;
+        write(
+            &mut write_end,
+            json!({"id":resume["id"], "result":{
+                "thread":{"id":"thread"}, "model":"fixture-a", "reasoningEffort":"high",
+            }}),
+        )
+        .await;
         let list = read(&mut server).await;
         assert_eq!(list["method"], "model/list");
         write(&mut write_end, json!({"id":list["id"], "result":{"data":[
@@ -421,18 +417,7 @@ async fn cold_resume_keeps_history_and_reconfigures_the_native_turn() {
         Session::open(&mut rpc, &context, Some("thread")),
         app_server
     );
-    let (mut session, history) = opened.unwrap();
-    assert_eq!(
-        history,
-        vec![
-            json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"First turn"}}),
-            json!({"sessionUpdate":"tool_call", "toolCallId":"saved-lookup", "title":"handbook: find",
-            "kind":"other", "status":"completed", "locations":[], "content":[
-                {"type":"content", "content":{"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}},
-            ]}),
-            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"}}),
-        ]
-    );
+    let mut session = opened.unwrap();
     let config = session.set("model", "fixture-b").unwrap();
     assert!(
         config
@@ -526,113 +511,161 @@ async fn proxy_lists_workspace_sessions_using_the_native_cursor() {
 }
 
 #[tokio::test]
-async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
-    for replay in [true, false] {
-        let (adapter, server) = duplex(PIPE);
-        let (incoming, outgoing) = split(adapter);
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path();
-        let context = Context {
-            cwd: cwd.to_owned(),
-            options: Default::default(),
-            io: Default::default(),
-            session_id: None,
-            replay,
-            codex: Default::default(),
-        };
-        let app_server = async {
-            let mut server = accept_async(server).await.unwrap();
-            let read = socket_read(&mut server).await;
-            assert_eq!(read["method"], "thread/read");
-            let thread = json!({"id":"thread", "cwd":cwd, "historyMode":"paginated"});
-            socket_write(
-                &mut server,
-                json!({"id":read["id"], "result":{"thread": thread}}),
-            )
-            .await;
-            let profiles = socket_read(&mut server).await;
-            assert_eq!(profiles["method"], "permissionProfile/list");
-            socket_write(
-                &mut server,
-                json!({"id":profiles["id"], "result":{"data":[]}}),
-            )
-            .await;
-            let resume = socket_read(&mut server).await;
-            assert_eq!(resume["method"], "thread/resume");
-            assert_eq!(resume["params"]["threadId"], "thread");
-            assert_eq!(resume["params"]["excludeTurns"], true);
-            if replay {
-                assert!(resume["params"].get("sandbox").is_none());
-            } else {
-                assert_eq!(resume["params"]["approvalPolicy"], "on-request");
-                assert_eq!(resume["params"]["approvalsReviewer"], "auto_review");
-                assert_eq!(resume["params"]["sandbox"], "workspace-write");
+async fn proxy_replay_pins_the_durable_head_and_reports_truncation() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let app_server = async {
+        let mut server = accept_async(server).await.unwrap();
+        let read = socket_read(&mut server).await;
+        assert_eq!(read["method"], "thread/read");
+        assert_eq!(read["params"]["includeTurns"], false);
+        socket_write(
+            &mut server,
+            json!({"id":read["id"], "result":{"thread":{
+                "id":"thread", "cwd":cwd, "historyMode":"paginated", "status":{"type":"active"}
+            }}}),
+        )
+        .await;
+        for (cursor, next, text) in [
+            (None, "before-newer", "Newer"),
+            (Some("before-newer"), "before-older", "Older"),
+            (Some("before-older"), "before-older", "Older"),
+        ] {
+            let page = socket_read(&mut server).await;
+            assert_eq!(page["method"], "thread/items/list");
+            assert_eq!(page["params"]["sortDirection"], "desc");
+            assert_eq!(page["params"]["cursor"], json!(cursor));
+            if cursor.is_none() {
+                assert_eq!(page["params"]["limit"], 1);
             }
-            // The terminal client still owns any prior approval. Opening the thread must
-            // not confirm or decline it, even if the shared server sends it to Chat.
+            // A live turn can notify between pages; it is not part of the saved snapshot.
+            socket_write(&mut server, json!({"method":"item/completed", "params":{"threadId":"thread", "item":{"type":"agentMessage", "id":"live", "text":"After the boundary"}}})).await;
             socket_write(
                 &mut server,
                 request("terminal", "existing", json!(["accept", "cancel"])),
             )
             .await;
-            socket_write(
-                &mut server,
-                json!({"id":resume["id"], "result":{
-                    "thread": thread, "model":"fixture-a",
-                }}),
-            )
-            .await;
-            if replay {
-                for (cursor, next, text) in [
-                    (None, Some("older"), "Newer"),
-                    (Some("older"), None, "Older"),
-                ] {
-                    let page = socket_read(&mut server).await;
-                    assert_eq!(page["method"], "thread/items/list");
-                    assert_eq!(page["params"]["sortDirection"], "desc");
-                    assert_eq!(page["params"]["cursor"], json!(cursor));
-                    socket_write(&mut server, json!({"id":page["id"], "result":{
-                        "data":[{"item":{"type":"agentMessage", "id":text, "text":text}}], "nextCursor":next,
-                    }})).await;
-                }
+            socket_write(&mut server, json!({"id":page["id"], "result":{
+                "data":[{"item":{"type":"agentMessage", "id":text, "text":text}}], "nextCursor":next,
+            }})).await;
+        }
+    };
+    let adapter = async {
+        let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
+        session::replay(&mut rpc, "thread", cwd).await.unwrap()
+    };
+    let ((), history) = tokio::join!(app_server, adapter);
+    assert!(
+        history.truncated,
+        "the non-advancing history page must be reported"
+    );
+    let updates: Vec<_> = history
+        .events
+        .iter()
+        .map(|update| update["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(updates, ["Older", "Newer"]);
+}
+
+#[tokio::test]
+async fn legacy_replay_reads_a_single_snapshot_without_resuming() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let mut rpc = Rpc::new(incoming, outgoing);
+    let (read_end, mut write_end) = split(server);
+    let mut server = BufReader::new(read_end);
+    let cwd = tempfile::tempdir().unwrap();
+    let app_server = async {
+        for include in [false, true] {
+            let call = read(&mut server).await;
+            assert_eq!(call["method"], "thread/read");
+            assert_eq!(call["params"]["includeTurns"], include);
+            let mut thread = json!({"id":"thread", "cwd":cwd.path()});
+            if include {
+                thread["turns"] = json!([{"items":[
+                    {"type":"userMessage", "content":[{"type":"text", "text":"First turn"}]},
+                    {"type":"mcpToolCall", "id":"saved-lookup", "server":"handbook", "tool":"find",
+                     "status":"completed", "result":{"content":[
+                        {"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}
+                     ]}, "error":null},
+                    {"type":"agentMessage", "id":"answer", "text":"Saved reply"}
+                ]}]);
             }
-            let model = socket_read(&mut server).await;
-            assert_eq!(model["method"], "model/list");
-            socket_write(&mut server, json!({"id":model["id"], "result":{"data":[]}})).await;
-            let status = socket_read(&mut server).await;
-            assert_eq!(status["method"], "thread/read");
-            socket_write(
-                &mut server,
-                json!({"id":status["id"], "result":{"thread":{
-                    "id":"thread", "cwd":cwd, "status":{"type":"active", "activeFlags":[]},
-                }}}),
+            write(
+                &mut write_end,
+                json!({"id":call["id"], "result":{"thread":thread}}),
             )
             .await;
-        };
-        let adapter = async {
-            let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
-            let (session, history) = Session::open(&mut rpc, &context, Some("thread"))
-                .await
-                .unwrap();
-            assert_eq!(
-                session.ensure_idle(&mut rpc).await.unwrap_err(),
-                "Codex is already running a turn in this session.",
-            );
-            (session, history)
-        };
-        let ((), (session, history)) = tokio::join!(app_server, adapter);
-        assert_eq!(session.id, "thread");
-        let updates: Vec<_> = history
-            .iter()
-            .map(|update| update["content"]["text"].as_str().unwrap())
-            .collect();
+        }
+    };
+    let (history, ()) = tokio::join!(session::replay(&mut rpc, "thread", cwd.path()), app_server);
+    let history = history.unwrap();
+    assert!(!history.truncated);
+    assert_eq!(
+        history.events,
+        vec![
+            json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"First turn"}}),
+            json!({"sessionUpdate":"tool_call", "toolCallId":"saved-lookup", "title":"handbook: find",
+            "kind":"other", "status":"completed", "locations":[], "content":[
+                {"type":"content", "content":{"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}},
+            ]}),
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"}}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shared_resume_leaves_an_active_terminal_turn_alone() {
+    let (adapter, server) = duplex(PIPE);
+    let (incoming, outgoing) = split(adapter);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let context = Context {
+        cwd: cwd.to_owned(),
+        options: Default::default(),
+        io: Default::default(),
+        session_id: None,
+        codex: Default::default(),
+    };
+    let app_server = async {
+        let mut server = accept_async(server).await.unwrap();
+        let thread = json!({"id":"thread", "cwd":cwd, "historyMode":"paginated", "status":{"type":"active"}});
+        for (method, result) in [
+            ("thread/read", json!({"thread":thread})),
+            ("permissionProfile/list", json!({"data":[]})),
+            (
+                "thread/resume",
+                json!({"thread":thread, "model":"fixture-a"}),
+            ),
+            ("model/list", json!({"data":[]})),
+            ("thread/read", json!({"thread":thread})),
+        ] {
+            let call = socket_read(&mut server).await;
+            assert_eq!(call["method"], method);
+            if method == "thread/resume" {
+                assert_eq!(call["params"]["excludeTurns"], true);
+                assert!(call["params"].get("sandbox").is_none());
+                assert!(call["params"].get("approvalPolicy").is_none());
+                socket_write(
+                    &mut server,
+                    request("terminal", "existing", json!(["accept", "cancel"])),
+                )
+                .await;
+            }
+            socket_write(&mut server, json!({"id":call["id"], "result":result})).await;
+        }
+    };
+    let adapter = async {
+        let mut rpc = Rpc::proxy(incoming, outgoing).await.unwrap();
+        let session = Session::open(&mut rpc, &context, Some("thread"))
+            .await
+            .unwrap();
         assert_eq!(
-            updates,
-            if replay {
-                vec!["Older", "Newer"]
-            } else {
-                Vec::new()
-            }
+            session.ensure_idle(&mut rpc).await.unwrap_err(),
+            "Codex is already running a turn in this session."
         );
-    }
+    };
+    tokio::join!(app_server, adapter);
 }

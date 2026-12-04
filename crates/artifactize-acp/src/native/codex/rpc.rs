@@ -30,6 +30,8 @@ pub(super) enum Id {
 pub(super) enum Error {
     #[error("{0}")]
     Protocol(&'static str),
+    #[error("Codex app-server sent an oversized message.")]
+    Oversized,
     #[error("{method}: {message}")]
     Remote {
         method: &'static str,
@@ -243,6 +245,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                     Some(Ok(Message::Close(_))) | None => {
                         return Err(Error::Protocol("Codex daemon closed its output."));
                     }
+                    Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_))) => {
+                        return Err(Error::Oversized);
+                    }
                     Some(Err(_)) => {
                         return Err(Error::Protocol("Could not read Codex daemon output."));
                     }
@@ -292,9 +297,7 @@ async fn receive_line<R: AsyncRead + Unpin>(
             .map_err(|_| Error::Protocol("Could not read Codex app-server output."))?;
         let size = line.len();
         if size as u64 > LINE_BYTES {
-            return Err(Error::Protocol(
-                "Codex app-server sent an oversized message.",
-            ));
+            return Err(Error::Oversized);
         }
         if !line.ends_with(b"\n") {
             return Err(Error::Protocol("Codex app-server closed its output."));
