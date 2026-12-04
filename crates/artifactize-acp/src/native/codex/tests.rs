@@ -293,6 +293,57 @@ async fn app_server_loss_is_not_reported_as_an_end_turn() {
     assert!(outcome.unwrap_err().contains("closed its output"));
 }
 
+/// What Chat sends with an image, a text file and a link reaches Codex as its own inputs.
+#[test]
+fn a_chat_prompts_attachments_reach_codex_as_its_inputs() {
+    let inputs = session::inputs(super::super::tests::chat_prompt()).unwrap();
+    assert_eq!(
+        json!(inputs),
+        json!([
+            {"type":"text", "text":"Compare these", "text_elements":[]},
+            {"type":"image", "url":"data:image/png;base64,aW1n"},
+            {"type":"text", "text":"notes.txt\n<context ref=\"notes.txt\">\none\ntwo\n</context>", "text_elements":[]},
+            {"type":"text", "text":"[@https://example.com/spec](https://example.com/spec)", "text_elements":[]},
+        ])
+    );
+}
+
+/// A saved user message keeps its images: a `data:` URL is the image by its bare type, a web
+/// image a link; each saved message names its item, so two messages of one role stay two.
+#[test]
+fn replay_keeps_a_user_messages_images_and_each_messages_identity() {
+    let user = serde_json::from_value::<events::Item>(json!({
+    "type":"userMessage", "id":"user-1", "content":[
+        {"type":"text", "text":"Look"},
+        {"type":"image", "url":"data:image/PNG;name=shot.png;base64,aW1n"},
+        {"type":"image", "url":"https://example.com/shot.png"},
+        {"type":"image", "url":"data:text/plain,not-an-image"},
+    ]}))
+    .unwrap();
+    let answer = serde_json::from_value::<events::Item>(
+        json!({"type":"agentMessage", "id":"answer-1", "text":"Seen"}),
+    )
+    .unwrap();
+    assert_eq!(
+        user.history(),
+        vec![
+            json!({"sessionUpdate":"user_message_chunk", "messageId":"user-1",
+                "content":{"type":"text", "text":"Look"}}),
+            json!({"sessionUpdate":"user_message_chunk", "messageId":"user-1",
+                "content":{"type":"image", "mimeType":"image/png", "data":"aW1n"}}),
+            json!({"sessionUpdate":"user_message_chunk", "messageId":"user-1",
+                "content":{"type":"resource_link", "uri":"https://example.com/shot.png", "name":"Image"}}),
+        ]
+    );
+    assert_eq!(
+        answer.history(),
+        vec![
+            json!({"sessionUpdate":"agent_message_chunk", "messageId":"answer-1",
+            "content":{"type":"text", "text":"Seen"}})
+        ]
+    );
+}
+
 #[test]
 fn maps_native_prompt_content_and_file_edit_hunks() {
     let inputs = session::inputs(vec![
@@ -611,7 +662,8 @@ async fn legacy_replay_reads_a_single_snapshot_without_resuming() {
             "kind":"other", "status":"completed", "locations":[], "content":[
                 {"type":"content", "content":{"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}},
             ]}),
-            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"}}),
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Saved reply"},
+                "messageId":"answer"}),
         ]
     );
 }

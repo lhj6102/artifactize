@@ -358,3 +358,79 @@ fn an_acp_tool_calls_reports_show_whole_in_its_turn() {
         .collect();
     assert_eq!(paths, ["text", "a.rs", "b.rs"]);
 }
+
+/// An agent's saved conversation, opened in Chat: a user's images stay with the message they
+/// came with, the agent's content shows in its place, and two messages of one role the agent told
+/// apart stay two, a user's as two turns and the agent's as two texts.
+#[test]
+fn an_opened_conversation_keeps_images_and_tells_messages_apart() {
+    use artifactize_acp::{ContentBlock, MessageRole, ToolLink, transport::SessionEvent};
+    use artifactize_chat_client::ContentBlock as Shown;
+    let root = tempfile::tempdir().unwrap();
+    let owner =
+        artifactize_chat_client::platform::Owner::take(&root.path().join("chat"), None).unwrap();
+    let id: SessionId = "chat-00000000-0000-4000-8000-000000000590".parse().unwrap();
+    let image = |data: &str| ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(data.into()),
+        uri: None,
+    };
+    let text = |text: &str| SessionEvent::UserMessageChunk { text: text.into() };
+    let said = |text: &str| SessionEvent::AgentMessageChunk { text: text.into() };
+    let history = vec![
+        text("Look at this"),
+        SessionEvent::MessageContent {
+            role: MessageRole::User,
+            content: image("aW1n"),
+        },
+        SessionEvent::NewMessage {
+            role: MessageRole::User,
+        },
+        text("And this"),
+        said("One answer."),
+        SessionEvent::NewMessage {
+            role: MessageRole::Agent,
+        },
+        said("Another answer."),
+        SessionEvent::MessageContent {
+            role: MessageRole::Agent,
+            content: ContentBlock::ResourceLink(ToolLink {
+                uri: "https://example.com/guide".into(),
+                label: Some("guide".into()),
+            }),
+        },
+    ];
+    let sends =
+        crate::acp::engine::record_replay(&owner, &id, "Fixture agent", history, false).unwrap();
+    assert_eq!(sends, 2, "the user's two messages are two turns");
+    let conversation = Conversation::load(&owner, &id).unwrap();
+    let turns = transcript::turns(conversation.as_ref(), false, &[]);
+    assert_eq!(turns[0].user, "Look at this");
+    assert_eq!(
+        turns[0].attachments,
+        [Shown::Image {
+            mime_type: "image/png".into(),
+            data: Some("aW1n".into()),
+            uri: None,
+        }]
+    );
+    assert!(turns[0].blocks.is_empty());
+    assert_eq!(turns[1].user, "And this");
+    let shown: Vec<_> = turns[1]
+        .blocks
+        .iter()
+        .map(|block| match block {
+            transcript::Block::Text { text } => text.clone(),
+            transcript::Block::Content { content } => serde_json::to_string(content).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "One answer.",
+            "Another answer.",
+            r#"{"type":"resource_link","uri":"https://example.com/guide","label":"guide"}"#,
+        ]
+    );
+}

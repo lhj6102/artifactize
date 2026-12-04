@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_IMAGE, AGY_LINK, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -72,7 +72,7 @@ if (args === "--version") {
     if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
     if (typeof params?.cwd === "string") cwd = params.cwd;
     let result: object;
-    if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: { auth: { logout: {} }, ...(saved ? { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } : {}) } };
+    if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: { auth: { logout: {} }, promptCapabilities: { image: true, embeddedContext: true }, ...(saved ? { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } : {}) } };
     else if (method === "session/list" && saved && existsSync(signedIn)) {
       result = { sessions: [{ sessionId: "agy-terminal", cwd: params.cwd, title: AGY_SAVED_TITLE, updatedAt: "2026-08-14T12:00:00Z" }] };
     } else if ((method === "session/load" || method === "session/resume") && saved && existsSync(signedIn) && params.sessionId === "agy-terminal") {
@@ -146,6 +146,8 @@ if (args === "--version") {
       while (!existsSync(answer) && Date.now() < deadline) await delay(25);
       if (!existsSync(answer)) throw new Error("the case did not release the ACP response");
       chunk(" over ACP.");
+      const linked = Array.isArray(params.prompt) && params.prompt.some((part: { type?: unknown; uri?: unknown }) => part.type === "resource_link" && part.uri === AGY_LINK);
+      if (linked) update({ sessionUpdate: "agent_message_chunk", content: { type: "image", mimeType: "image/png", data: AGY_IMAGE } });
       result = { stopReason: "end_turn" };
     } else {
       const error = method === "session/new" ? { code: -32000, message: "Authentication required" } : { code: -32601, message: "Unsupported fixture request" };

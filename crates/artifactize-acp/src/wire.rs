@@ -3426,7 +3426,7 @@ pub fn check_prompt_attachments(
 /// attachments together stay within [`PROMPT_ATTACHMENTS`], [`PROMPT_MEDIA_BYTES`] and
 /// [`PROMPT_CONTEXT_BYTES`]. A file's text is redacted like the prompt's own text; media cannot
 /// be redacted, so one that holds a known secret is refused, as is a link that names one.
-fn prompt_attachments(
+pub(crate) fn prompt_attachments(
     attachments: &[ContentBlock],
     accepts: PromptCapabilities,
     agent: &str,

@@ -340,6 +340,22 @@ export class Chat {
     if (conversation) await this.says(text);
   }
 
+  /** Attach a link to the next message through the composer's link field. */
+  async attachLink(uri: string): Promise<void> {
+    await this.browser.$(`${MAIN} button[aria-label="Attach a link"]`).click();
+    await fill(this.browser, `${MAIN} input[aria-label="Link to attach"]`, uri);
+    await this.browser.$(`${MAIN} button=Attach link`).click();
+    await holds(this.browser, async () => {
+      const chips = this.browser.$(`${MAIN} ul[aria-label="Attachments"]`);
+      return (await chips.isExisting()) && (await chips.getText()).includes(uri);
+    }, `the composer holds the link ${uri}`);
+  }
+
+  /** Wait until the conversation shows an image named `name`. */
+  async showsImage(name: string): Promise<void> {
+    await holds(this.browser, () => this.browser.$(`${LOG} img[alt="${name}"]`).isDisplayed(), `Chat shows ${name}`);
+  }
+
   async says(text: string): Promise<void> {
     await holds(this.browser, async () => (await this.browser.$(LOG).getText()).includes(text), `Chat shows ${text}`);
   }

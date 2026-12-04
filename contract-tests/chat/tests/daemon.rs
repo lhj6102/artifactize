@@ -441,6 +441,146 @@ fn tool(turn: &artifactize_chat_client::Turn, id: &str) -> (Option<i32>, String)
     (result.as_ref().and_then(|result| result.exit_code), content)
 }
 
+/// CC-TYPED, CD-SCRUBBED: a message's images, files and links reach the agent whole and in
+/// order, a file's secret redacted; the message shows them live and when the conversation is read
+/// again; the agent's message content shows in its place, and two of its messages stay two.
+#[tokio::test]
+async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
+    use artifactize_chat_client::ContentBlock;
+    use base64::Engine as _;
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let send = |attachments: Vec<ContentBlock>| Request::Send {
+        id: session.id.clone(),
+        text: "attachments fixture".into(),
+        target: None,
+        attachments,
+    };
+
+    // Media cannot be redacted: one whose bytes hold a managed secret is refused, never sent.
+    let hidden =
+        base64::engine::general_purpose::STANDARD.encode(format!("PNG {}", support::AGENT_SECRET));
+    let refused = fixture
+        .client
+        .call(send(vec![ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(hidden),
+            uri: None,
+        }]))
+        .await;
+    assert!(
+        matches!(&refused, Err(artifactize_chat_client::Error::Refused(reason)) if reason.contains("secret")),
+        "media holding a secret is refused"
+    );
+
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    let image = ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some("aW1n".into()),
+        uri: None,
+    };
+    let file = ContentBlock::Resource {
+        uri: "notes.txt".into(),
+        mime_type: Some("text/plain".into()),
+        text: Some(format!("token = {}\n", support::AGENT_SECRET)),
+        blob: None,
+        truncated: false,
+    };
+    let link = ContentBlock::ResourceLink(artifactize_chat_client::Link {
+        uri: "https://example.com/spec".into(),
+        label: None,
+    });
+    assert!(matches!(
+        fixture
+            .client
+            .call(send(vec![image.clone(), file, link.clone()]))
+            .await
+            .unwrap(),
+        Reply::Accepted
+    ));
+    let live = observed(&mut attached, |event| {
+        matches!(event, Follow::Change { item: Item::User { attachments, .. }, .. } if !attachments.is_empty())
+    })
+    .await;
+    let Follow::Change {
+        item: Item::User { attachments, .. },
+        ..
+    } = live
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        attachments.len(),
+        3,
+        "the message shows its attachments as it is sent"
+    );
+    observed(&mut attached, |event| {
+        matches!(changed_block(event), Some(Block::Content { .. }))
+    })
+    .await;
+
+    let view = fixture.settled(&session.id, 1).await;
+    support::scrubbed(&serde_json::to_string(&view).unwrap());
+    let turn = &view.turns[0];
+    let [
+        shown_image,
+        ContentBlock::Resource {
+            text: Some(text), ..
+        },
+        shown_link,
+    ] = turn.attachments.as_slice()
+    else {
+        panic!("the attachments are kept in order: {:?}", turn.attachments);
+    };
+    assert_eq!((shown_image, shown_link), (&image, &link));
+    assert!(text.starts_with("token = ") && text != "token = \n");
+    let shape: Vec<_> = turn
+        .blocks
+        .iter()
+        .map(|block| match block {
+            Block::Text { text } => format!("text: {text}"),
+            Block::Content { content } => format!(
+                "content: {}",
+                serde_json::to_value(content).unwrap()["type"]
+            ),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert!(
+        matches!(&shape[..3], [first, image, second]
+            if first == "text: begin. First message. "
+                && image == "content: \"image\""
+                && second.starts_with("text: Second message. ")),
+        "the agent's image in its place, and its two messages apart: {shape:?}"
+    );
+
+    let sent: Vec<Value> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt-blocks")
+        .collect();
+    assert_eq!(sent.len(), 1, "only the accepted message reached the agent");
+    let blocks = &sent[0]["blocks"];
+    assert_eq!(
+        blocks[1],
+        serde_json::json!({"type":"image", "mimeType":"image/png", "data":"aW1n"})
+    );
+    assert_eq!(blocks[2]["resource"]["uri"], "notes.txt");
+    assert!(
+        blocks[2]["resource"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("token = ")
+    );
+    assert_eq!(
+        blocks[3],
+        serde_json::json!({"type":"resource_link", "uri":"https://example.com/spec", "name":"https://example.com/spec"})
+    );
+    support::scrubbed(&blocks.to_string());
+}
+
 #[tokio::test]
 async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
     let fixture = Fixture::start().await;

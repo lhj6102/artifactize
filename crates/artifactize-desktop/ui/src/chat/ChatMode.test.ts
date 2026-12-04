@@ -1252,3 +1252,118 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   await screen.findByText(/Legacy Claude Agent Chat has been retired/);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send (Enter)" }).disabled).toBe(true);
 });
+
+it("attaches the images, files and links an agent reads and sends them with the message (J-CHAT-SEND)", async () => {
+  const { calls, state } = backend();
+  state.antigravitySignedIn = true;
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const attach = await screen.findByRole("button", { name: "Attach images or files" });
+  expect(attach).toBeTruthy();
+  const picker = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const png = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+  const notes = new File(["one\ntwo"], "notes.txt", { type: "text/plain" });
+  await fireEvent.change(picker, { target: { files: [png, notes] } });
+  const chips = await screen.findByRole("list", { name: "Attachments" });
+  await within(chips).findByText("notes.txt");
+  expect(within(chips).getByText("shot.png")).toBeTruthy();
+
+  // A file that is neither text nor an image it reads says why and is not attached.
+  const binary = new File([new Uint8Array([0xff, 0xfe, 0x00, 0x81])], "data.bin");
+  await fireEvent.change(picker, { target: { files: [binary] } });
+  expect(await screen.findByText("data.bin is not a text file or a PNG, JPEG, GIF or WebP image.")).toBeTruthy();
+
+  // A link is typed in its own field; one that is not a web link says why.
+  await fireEvent.click(screen.getByRole("button", { name: "Attach a link" }));
+  const field = await screen.findByLabelText<HTMLInputElement>("Link to attach");
+  await fireEvent.input(field, { target: { value: "ftp://example.com/spec" } });
+  await fireEvent.keyDown(field, { key: "Enter" });
+  expect(await screen.findByText("A link starts with http:// or https://.")).toBeTruthy();
+  await fireEvent.input(field, { target: { value: "https://example.com/spec" } });
+  await fireEvent.keyDown(field, { key: "Enter" });
+  await within(chips).findByText("https://example.com/spec");
+
+  // A pasted image is attached; a chip is removed by its own button.
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+  const pasted = new File([new Uint8Array([71, 73, 70])], "image.gif", { type: "image/gif" });
+  await fireEvent.paste(composer, { clipboardData: { files: [pasted], types: ["Files"] } });
+  await within(chips).findByText("image.gif");
+  await fireEvent.click(within(chips).getByRole("button", { name: "Remove notes.txt" }));
+  await waitFor(() => expect(within(chips).queryByText("notes.txt")).toBeNull());
+
+  await fireEvent.input(composer, { target: { value: "Compare these" } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() =>
+    expect(calls.find(({ cmd }) => cmd === "chat_send")?.args).toEqual({
+      id: session.id,
+      text: "Compare these",
+      attachments: [
+        { kind: "image", mimeType: "image/png", data: "iVBORw==" },
+        { kind: "link", uri: "https://example.com/spec" },
+        { kind: "image", mimeType: "image/gif", data: "R0lG" },
+      ],
+      selection: null,
+    }),
+  );
+  // Sent, they leave the composer with its text.
+  await waitFor(() => expect(screen.queryByRole("list", { name: "Attachments" })).toBeNull());
+});
+
+it("offers an agent that reads no images or files only a link, and an API model nothing", async () => {
+  const { state } = backendWith((cmd) =>
+    cmd === "chat_agent_probe"
+      ? ({
+          kind: "ready",
+          executable: "/usr/bin/agy",
+          version: "1.5.14",
+          models: [],
+          configOptions: [],
+          accepts: { images: false, files: false },
+        } satisfies ChatAgentAvailability)
+      : undefined,
+  );
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  await screen.findByRole("button", { name: "Attach a link" });
+  await waitFor(() => expect(document.querySelector('input[type="file"]')).toBeNull());
+  expect(screen.queryByRole("button", { name: /Attach images|Attach files/ })).toBeNull();
+  state.session = { ...session };
+  await emit("session-changed", { session: session.id });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Attach a link" })).toBeNull());
+  extraAnswers = null;
+});
+
+it("shows what a message carried under it and an agent's images, files and links in its reply, never opening them", async () => {
+  const { calls, state } = backend();
+  state.turns = [
+    {
+      user: "Compare these",
+      attachments: [
+        { kind: "image", mimeType: "image/png", data: "aW1n" },
+        { kind: "resource", uri: "notes.txt", mimeType: "text/plain", text: "one", truncated: false },
+        { kind: "link", uri: "https://example.com/spec", label: null },
+      ],
+      blocks: [
+        { kind: "text", text: "Here is the chart." },
+        { kind: "content", content: { kind: "image", mimeType: "image/webp", data: "b3V0" } },
+        { kind: "content", content: { kind: "link", uri: "https://example.com/guide", label: "guide" } },
+      ],
+      state: { kind: "completed" },
+    },
+  ];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = await screen.findByRole("log", { name: "Conversation" });
+  const sent = await within(log).findByRole("list", { name: "Attachments" });
+  expect(within(sent).getByRole<HTMLImageElement>("img", { name: "Image (image/png)" }).src).toBe("data:image/png;base64,aW1n");
+  expect(within(sent).getByText("notes.txt")).toBeTruthy();
+  expect(within(sent).getByText("https://example.com/spec")).toBeTruthy();
+  const reply = within(log).getByRole<HTMLImageElement>("img", { name: "Image (image/webp)" });
+  expect(reply.src).toBe("data:image/webp;base64,b3V0");
+  expect(within(log).getByText("guide · https://example.com/guide")).toBeTruthy();
+  // Links an agent or a person attached are text: nothing in them opens a page.
+  expect(log.querySelectorAll("a")).toHaveLength(0);
+  expect(calls.some(({ cmd }) => cmd === "chat_open_link")).toBe(false);
+});

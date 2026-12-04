@@ -96,12 +96,15 @@ pub enum Error {
 struct Channel {
     stream: platform::Stream,
     _ssh: Option<Child>,
+    /// The protocol revision both sides agreed on.
+    revision: u16,
 }
 impl Channel {
     fn new(stream: platform::Stream, child: Option<Child>) -> Self {
         Self {
             stream,
             _ssh: child,
+            revision: wire::REVISION,
         }
     }
 }
@@ -163,10 +166,10 @@ impl Client {
     /// A channel to the daemon; with `start` false, `None` when no local daemon runs.
     async fn connect(&self, start: bool) -> Result<Option<Channel>, Error> {
         let hello = wire::Hello {
-            minimum: wire::REVISION,
+            minimum: wire::MINIMUM_REVISION,
             maximum: wire::REVISION,
         };
-        let (channel, welcome) = match &self.location {
+        let (mut channel, welcome) = match &self.location {
             Location::Local { state, executable } => {
                 let greeted = connect_or_start(state, hello, start, || {
                     let discovered;
@@ -197,8 +200,11 @@ impl Client {
             }
         };
         match welcome.revision {
-            Some(wire::REVISION) => Ok(Some(channel)),
-            None if welcome.maximum < wire::REVISION => Err(Error::Version(
+            Some(revision) if (wire::MINIMUM_REVISION..=wire::REVISION).contains(&revision) => {
+                channel.revision = revision;
+                Ok(Some(channel))
+            }
+            None if welcome.maximum < wire::MINIMUM_REVISION => Err(Error::Version(
                 "Update the Chat daemon on the host: this client requires a newer protocol.",
             )),
             None if welcome.minimum > wire::REVISION => Err(Error::Version(
@@ -244,6 +250,14 @@ impl Client {
         let Some(mut channel) = self.connect(start).await? else {
             return Ok(None);
         };
+        if channel.revision < wire::ATTACHMENTS_REVISION
+            && matches!(&request, Request::Send { attachments, .. } if !attachments.is_empty())
+        {
+            // An older daemon would read the message and drop what was attached to it.
+            return Err(Error::Version(
+                "The Chat daemon running on the host is older than this client and cannot take images, files or links. Update or restart it, then send them again.",
+            ));
+        }
         wire::write(&mut channel.stream, &request).await?;
         let reply = read_reply(&mut channel).await?;
         if matches!(reply, Reply::ReplayStart { .. }) {

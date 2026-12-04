@@ -1390,7 +1390,7 @@ impl Chat {
             {
                 Ok(prepared) => {
                     let _ = accepted.send(Ok(()));
-                    chat.finish(prepared, text, attachments, active).await;
+                    chat.finish(prepared, text, active).await;
                 }
                 Err(error) => {
                     drop(active);
@@ -1566,12 +1566,21 @@ impl Chat {
                     }
                 };
 
-                if !attachments.is_empty() && !matches!(engine, ChatEngine::Acp { .. }) {
-                    return Err(SendError::Failed(
-                        "Images, files and links can be sent to an agent only; this model takes text."
-                            .into(),
-                    ));
-                }
+                // Checked again with the agent's own secrets too, before anything is recorded.
+                let attachments = match &engine {
+                    _ if attachments.is_empty() => Vec::new(),
+                    ChatEngine::Acp { launch, .. } => acp::engine::accepted_attachments(
+                        attachments.to_vec(),
+                        &launch.redactor(&crate::inventory(&self.state)),
+                    )
+                    .map_err(SendError::Failed)?,
+                    _ => {
+                        return Err(SendError::Failed(
+                            "Images, files and links can be sent to an agent only; this model takes text."
+                                .into(),
+                        ));
+                    }
+                };
                 if cancel.is_cancelled() {
                     return Err(SendError::Failed(
                         "Chat stopped before accepting the turn.".into(),
@@ -1592,7 +1601,7 @@ impl Chat {
                 recorder.event(Kind::Send(Send {
                     text: Some(text.to_owned()),
                     engine: Some(effective_engine_label),
-                    attachments: attachments.to_vec(),
+                    attachments: attachments.clone(),
                     ..Send::default()
                 }));
                 let prompt = rig_core::message::Message::user(text.to_owned());
@@ -1606,7 +1615,16 @@ impl Chat {
                 let (_target, acp_binding) = receipts
                     .accept_chat(&session, Some(effective_target))
                     .await?;
-                Ok::<_, SendError>((session, recorder, send, history, engine, acp_binding, agent_access))
+                Ok::<_, SendError>((
+                    session,
+                    recorder,
+                    send,
+                    history,
+                    engine,
+                    acp_binding,
+                    agent_access,
+                    attachments,
+                ))
             }
             .await;
             if prepared.is_err() {
@@ -1615,15 +1633,17 @@ impl Chat {
             prepared
         }
         .await;
-        let (session, recorder, send, history, engine, acp_binding, agent_access) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return Err(error);
-            }
-        };
+        let (session, recorder, send, history, engine, acp_binding, agent_access, attachments) =
+            match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return Err(error);
+                }
+            };
         Ok(Prepared {
             session,
             send,
+            attachments,
             engine,
             acp_binding,
             receipts,
@@ -1634,16 +1654,11 @@ impl Chat {
         })
     }
 
-    async fn finish(
-        &self,
-        prepared: Prepared,
-        text: String,
-        attachments: Vec<ContentBlock>,
-        active: Active,
-    ) {
+    async fn finish(&self, prepared: Prepared, text: String, active: Active) {
         let Prepared {
             mut session,
             send,
+            attachments,
             engine,
             acp_binding,
             receipts,
@@ -2211,6 +2226,8 @@ fn previous_engine_label(
 struct Prepared {
     session: Session,
     send: usize,
+    /// What the user attached, as the agent's turn may send it.
+    attachments: Vec<ContentBlock>,
     engine: ChatEngine,
     acp_binding: Option<AcpBinding>,
     receipts: Receipts,

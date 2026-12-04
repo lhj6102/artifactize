@@ -287,3 +287,15 @@ fn an_edits_diff_reaches_acp_as_diffs_of_its_file() {
         "anything else stays text"
     );
 }
+
+/// What Chat sends with an image, a text file and a link reaches Pi as its message and images.
+#[test]
+fn a_chat_prompts_attachments_reach_pi_as_its_message_and_images() {
+    assert_eq!(
+        conversation::prompt(super::super::tests::chat_prompt()).unwrap(),
+        json!({
+            "message": "Compare these\n[Embedded Context] notes.txt (text/plain)\none\ntwo\n[Context] https://example.com/spec",
+            "images": [{"type": "image", "mimeType": "image/png", "data": "aW1n"}],
+        })
+    );
+}

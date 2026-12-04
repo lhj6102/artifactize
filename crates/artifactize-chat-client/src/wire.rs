@@ -4,8 +4,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Bump the supported range only for an incompatible client/daemon protocol change.
-pub const REVISION: u16 = 1;
+/// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
+/// the revision before would misread or silently drop, and keep speaking the older ones it can.
+pub const REVISION: u16 = 2;
+/// The oldest revision this side still speaks.
+pub const MINIMUM_REVISION: u16 = 1;
+/// The first revision whose `Send` carries attachments: a daemon of an older one would drop them.
+pub const ATTACHMENTS_REVISION: u16 = 2;
+
+/// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
+pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
+    let newest = maximum.min(REVISION);
+    (newest >= minimum.max(MINIMUM_REVISION)).then_some(newest)
+}
 /// Bound allocation on each frame. A full replay is sent in separately paged frames.
 const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
 

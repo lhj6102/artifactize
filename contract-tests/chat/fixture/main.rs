@@ -240,7 +240,8 @@ fn agent() -> Result<()> {
         }
         match request["method"].as_str() {
             Some("initialize") => {
-                let mut capabilities = json!({"loadSession":true});
+                let mut capabilities = json!({"loadSession":true,
+                    "promptCapabilities":{"image":true,"embeddedContext":true}});
                 if saved {
                     capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
                 }
@@ -326,6 +327,28 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("attachments fixture") {
+                    // What arrived with the message, then two messages told apart by their IDs,
+                    // the first carrying an image.
+                    record(
+                        &mut observations,
+                        json!({"role":"prompt-blocks", "blocks":request["params"]["prompt"]}),
+                    )?;
+                    for (id, content) in [
+                        ("m1", json!({"type":"text", "text":"First message. "})),
+                        (
+                            "m1",
+                            json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
+                        ),
+                        ("m2", json!({"type":"text", "text":"Second message. "})),
+                    ] {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture",
+                                "update":{"sessionUpdate":"agent_message_chunk", "messageId":id, "content":content}}}),
+                        )?;
+                    }
+                }
                 if advertises_modes {
                     chunk(&mut output, &format!("Active mode: {mode}"))?;
                 }

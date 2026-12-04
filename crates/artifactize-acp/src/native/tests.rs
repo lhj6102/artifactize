@@ -1,5 +1,39 @@
 use super::*;
 
+/// The prompt Chat sends with an image, a text file and a link attached: its text, then the
+/// blocks the adapter makes of the attachments (`wire::prompt_attachments`).
+pub(super) fn chat_prompt() -> Vec<Value> {
+    use crate::{ContentBlock, PromptCapabilities, ToolLink};
+    let attachments = [
+        ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("aW1n".into()),
+            uri: None,
+        },
+        ContentBlock::Resource {
+            uri: "notes.txt".into(),
+            mime_type: Some("text/plain".into()),
+            text: Some("one\ntwo".into()),
+            blob: None,
+            truncated: false,
+        },
+        ContentBlock::ResourceLink(ToolLink {
+            uri: "https://example.com/spec".into(),
+            label: None,
+        }),
+    ];
+    let every = PromptCapabilities {
+        image: true,
+        audio: false,
+        embedded_context: true,
+    };
+    let redactor = crate::redactor::StreamRedactor::new(Vec::<String>::new());
+    let mut blocks = vec![json!({"type": "text", "text": "Compare these"})];
+    blocks
+        .extend(crate::wire::prompt_attachments(&attachments, every, "Agent", &redactor).unwrap());
+    blocks
+}
+
 #[tokio::test]
 async fn bridge_accepts_both_directory_spellings_but_not_a_different_workspace() {
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);

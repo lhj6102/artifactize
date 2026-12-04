@@ -122,7 +122,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
-                let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}}});
+                let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}},
+                    "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}});
                 if saved_case {
                     capabilities["sessionCapabilities"] =
                         json!({"list":{}, "resume":{}, "close":{}});
@@ -224,6 +225,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "session/prompt" => {
                 let prompt = request["params"]["prompt"][0]["text"].as_str().unwrap();
+                if prompt == "attachments" {
+                    observe("prompt-blocks", request["params"]["prompt"].clone())?;
+                }
                 if let Some(count) = prompt.strip_prefix("fail ") {
                     let count: usize = count.parse()?;
                     eprint!("{}", "x".repeat(count));
@@ -283,6 +287,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "tool content" {
                     tool_content_events(&update, &prose, &secret);
+                } else if prompt == "message content" {
+                    message_content_events(&update, &secret);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
                 } else {
@@ -303,6 +309,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().flush()?;
     }
     Ok(())
+}
+
+/// Two agent messages told apart by their IDs, the first interrupted by a thought and carrying
+/// an image, an image whose bytes hold the secret, and the second a link.
+fn message_content_events(update: &impl Fn(Value), secret: &str) {
+    use base64::Engine as _;
+    let hidden = base64::engine::general_purpose::STANDARD.encode(format!("PNG pixels {secret}"));
+    for (kind, id, content) in [
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"text","text":"First message "}),
+        ),
+        (
+            "agent_thought_chunk",
+            "t1",
+            json!({"type":"text","text":"thinking"}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"text","text":"continues."}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"image","mimeType":"image/png","data":"aW1n"}),
+        ),
+        (
+            "agent_message_chunk",
+            "m1",
+            json!({"type":"image","mimeType":"image/png","data":hidden}),
+        ),
+        (
+            "agent_message_chunk",
+            "m2",
+            json!({"type":"text","text":"Second message."}),
+        ),
+        (
+            "agent_message_chunk",
+            "m2",
+            json!({"type":"resource_link","uri":"https://example.com/guide","name":"guide"}),
+        ),
+    ] {
+        update(json!({"sessionUpdate":kind,"messageId":id,"content":content}));
+    }
 }
 
 fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {

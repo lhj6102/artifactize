@@ -226,13 +226,11 @@ impl Daemon {
     async fn receive(&self, stream: &mut Stream) -> io::Result<Option<Request>> {
         let exchange = async {
             let hello: Hello = wire::read(stream).await?;
-            let revision = (hello.minimum..=hello.maximum)
-                .contains(&wire::REVISION)
-                .then_some(wire::REVISION);
+            let revision = wire::agreed(hello.minimum, hello.maximum);
             wire::write(
                 stream,
                 &Welcome {
-                    minimum: wire::REVISION,
+                    minimum: wire::MINIMUM_REVISION,
                     maximum: wire::REVISION,
                     revision,
                 },

@@ -83,3 +83,68 @@ fn list_keeps_the_recently_modified_sessions_even_if_their_names_sort_earlier() 
     assert_eq!(listed[0].title.as_deref(), Some("Terminal prompt"));
     assert!(listed.iter().all(|session| session.id != "old-000"));
 }
+
+/// A saved conversation keeps its images, and each saved entry is one message: two user
+/// messages in a row stay two.
+#[test]
+fn replay_keeps_images_and_tells_each_saved_message_apart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cwd = fixture.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    let store = fixture.path().join("pi-sessions");
+    fs::create_dir(&store).unwrap();
+    let path = store.join("2025-01-01T00-00-00-000Z_saved.jsonl");
+    let lines = [
+        json!({"type":"session", "version":3, "cwd":platform::path_text(&cwd), "id":"saved"}),
+        json!({"type":"message", "id":"u1", "parentId":null, "message":{"role":"user", "content":[
+            {"type":"text", "text":"Look at this"},
+            {"type":"image", "data":"aW1n", "mimeType":"image/png"},
+        ]}}),
+        json!({"type":"message", "id":"u2", "parentId":"u1", "message":{"role":"user", "content":[
+            {"type":"text", "text":"And this"},
+        ]}}),
+        json!({"type":"message", "id":"a1", "parentId":"u2", "message":{"role":"assistant", "content":[
+            {"type":"text", "text":"Here it is"},
+            {"type":"image", "data":"b3V0", "mimeType":"image/webp"},
+        ]}}),
+    ];
+    let mut file = File::create(&path).unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+    drop(file);
+    let events = replay_in(std::slice::from_ref(&store), &cwd, "saved")
+        .unwrap()
+        .events;
+    let chunk = |kind: &str, id: &str, content| json!({"sessionUpdate":kind, "content":content, "messageId":id});
+    assert_eq!(
+        events,
+        vec![
+            chunk(
+                "user_message_chunk",
+                "u1",
+                json!({"type":"text", "text":"Look at this"})
+            ),
+            chunk(
+                "user_message_chunk",
+                "u1",
+                json!({"type":"image", "mimeType":"image/png", "data":"aW1n"})
+            ),
+            chunk(
+                "user_message_chunk",
+                "u2",
+                json!({"type":"text", "text":"And this"})
+            ),
+            chunk(
+                "agent_message_chunk",
+                "a1",
+                json!({"type":"text", "text":"Here it is"})
+            ),
+            chunk(
+                "agent_message_chunk",
+                "a1",
+                json!({"type":"image", "mimeType":"image/webp", "data":"b3V0"})
+            ),
+        ]
+    );
+}

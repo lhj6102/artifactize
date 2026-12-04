@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
 import { antigravity, AGY_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
-import { AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
+import { AGY_LINK, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE } from "../fixtures/agy-protocol.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { check } from "../fixtures/declarations.ts";
@@ -283,6 +283,8 @@ export const scenarios: Scenario[] = [
       await app.mode("Chat");
       await app.chat.create();
       await app.chat.model(AGY_MODELS[1].name);
+      // A link goes with the message; it waits in the composer through the Trust dialog.
+      await app.chat.attachLink(AGY_LINK);
       await app.chat.send(AGY_PROMPT, false);
       // Until the reviewer trusts the workspace, the agent receives no prompt.
       const trust = await app.chat.trustWorkspace(async () => {
@@ -298,8 +300,11 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
+      assert.ok((readTextIfExists(prompts) ?? "").includes(JSON.stringify({ type: "resource_link", uri: AGY_LINK, name: AGY_LINK })), "the agent got the attached link");
+      await app.chat.says(AGY_LINK);
       writeText(answer, "finish the ACP turn");
       await app.chat.says(AGY_ANSWER);
+      await app.chat.showsImage("Image (image/png)");
       await app.chat.finished();
       // The agent runs a command, then asks before it edits two files: the card shows the edit
       // with every diff and offers its options, and the one chosen reaches it.
