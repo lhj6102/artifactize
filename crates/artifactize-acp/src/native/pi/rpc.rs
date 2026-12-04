@@ -1,5 +1,7 @@
 //! Pi's newline-delimited JSON transport, including ordered RPC replies and events.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use tokio::{
@@ -23,12 +25,18 @@ pub(super) struct Rpc<W = ChildStdin, R = ChildStdout> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Command {
     Abort,
+    Compact,
+    ExportHtml,
     GetAvailableModels,
     GetAvailableThinkingLevels,
+    GetCommands,
     GetMessages,
+    GetSessionStats,
     GetState,
     Prompt,
+    SetAutoCompaction,
     SetModel,
+    SetSessionName,
     SetThinkingLevel,
     SwitchSession,
     #[serde(other)]
@@ -119,9 +127,34 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
         fields: Value,
     ) -> Result<T> {
         let id = self.start(command, fields).await?;
+        self.reply(&id, command, drop).await
+    }
+
+    /// These reads are auxiliary: an old or unresponsive Pi must not stall a turn for them.
+    pub async fn query<T: DeserializeOwned>(
+        &mut self,
+        command: Command,
+        on_event: impl FnMut(Event),
+    ) -> Result<T> {
+        // Use pi-acp's one-second context usage deadline for both display queries.
+        const DISPLAY_TIMEOUT: Duration = Duration::from_secs(1);
+        let id = self.start(command, serde_json::json!({})).await?;
+        // Do not interrupt the request write. Reads preserve partial lines on cancellation,
+        // and unique IDs distinguish a late display reply from subsequent requests.
+        tokio::time::timeout(DISPLAY_TIMEOUT, self.reply(&id, command, on_event))
+            .await
+            .map_err(|_| format!("Pi RPC {command:?} timed out."))?
+    }
+
+    async fn reply<T: DeserializeOwned>(
+        &mut self,
+        id: &str,
+        command: Command,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<T> {
         loop {
             match self.read().await? {
-                Frame::Response(reply) if reply.matches(&id, command) => {
+                Frame::Response(reply) if reply.matches(id, command) => {
                     return reply.data();
                 }
                 Frame::ExtensionUiRequest(request) => {
@@ -129,7 +162,8 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Rpc<W, R> {
                         self.send(reply).await?;
                     }
                 }
-                _ => {}
+                Frame::Event(event) => on_event(event),
+                Frame::Response(_) => {}
             }
         }
     }
