@@ -93,6 +93,7 @@ function chatViewOf(s: ChatSession, running: boolean, turns: ChatTurn[], handoff
     activity: !running ? "idle" : s.activity === "waitingPermission" ? "waitingPermission" : "running",
     turns,
     liveConfigOptions: [],
+    agent: { commands: [], usage: null },
     handoffFrom,
   };
 }
@@ -232,28 +233,34 @@ function backend() {
               {
                 id: "model",
                 name: "Model",
+                description: null,
                 category: "model",
+                kind: "select",
                 currentValue: "gemini-demo",
-                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false }],
+                choices: [{ value: "gemini-demo", name: "Gemini Demo", description: null, bypassWarning: false, group: null }],
               },
               {
                 id: "thinking",
                 name: "Thinking",
+                description: null,
                 category: "thought_level",
+                kind: "select",
                 currentValue: "low",
                 choices: [
-                  { value: "low", name: "low", description: null, bypassWarning: false },
-                  { value: "high", name: "high", description: null, bypassWarning: false },
+                  { value: "low", name: "low", description: null, bypassWarning: false, group: null },
+                  { value: "high", name: "high", description: null, bypassWarning: false, group: null },
                 ],
               },
               {
                 id: "mode",
                 name: "Mode",
+                description: null,
                 category: "mode",
+                kind: "select",
                 currentValue: "default",
                 choices: [
-                  { value: "default", name: "default", description: null, bypassWarning: false },
-                  { value: "yolo", name: "yolo", description: null, bypassWarning: true },
+                  { value: "default", name: "default", description: null, bypassWarning: false, group: null },
+                  { value: "yolo", name: "yolo", description: null, bypassWarning: true, group: null },
                 ],
               },
             ],

@@ -112,6 +112,9 @@ pub struct ConfigChoice {
     /// Warn that changing an agent-provided option may affect approvals; ACP cannot attest its behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_warning: bool,
+    /// The heading the agent lists this value under, for an option whose values are grouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl ConfigChoice {
@@ -122,17 +125,38 @@ impl ConfigChoice {
             description,
             // Agent-reported categories, IDs, and labels say nothing about approval behavior.
             bypass_warning: true,
+            group: None,
         }
     }
 }
 
-/// One select `configOption` advertised by an ACP agent.
+/// How a `configOption` is chosen: one value of a list, or on and off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigKind {
+    #[default]
+    Select,
+    /// Its values are `"false"` and `"true"`, which are also its two choices.
+    Boolean,
+}
+
+impl ConfigKind {
+    pub fn is_select(&self) -> bool {
+        *self == Self::Select
+    }
+}
+
+/// One `configOption` advertised by an ACP agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub category: ConfigCategory,
+    #[serde(default, skip_serializing_if = "ConfigKind::is_select")]
+    pub kind: ConfigKind,
     pub current_value: String,
     pub choices: Vec<ConfigChoice>,
 }

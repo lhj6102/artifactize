@@ -630,10 +630,12 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
     })
 }
 fn view(saved: chat::View) -> Result<client::View, String> {
+    let agent = cast(&saved.session.agent_state)?;
     Ok(client::View {
         session: session(saved.session)?,
         turns: cast(saved.turns)?,
         live_config_options: cast(saved.live_config_options)?,
+        agent,
         handoff_from: saved.handoff_from,
     })
 }

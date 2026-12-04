@@ -562,6 +562,14 @@ export type ChatAgentCatalogEntry = {
 	registry: ChatRegistryInstallSpec | null,
 };
 
+/**  A slash command the session's agent offers, its name without the leading `/`. */
+export type ChatAgentCommand = {
+	name: string,
+	description: string,
+	/**  What it takes after its name, when it takes anything. */
+	hint: string | null,
+};
+
 export type ChatAgentModel = {
 	slug: string,
 	displayName: string,
@@ -580,6 +588,12 @@ export type ChatAgentSession = {
 export type ChatAgentSessions = {
 	sessions: ChatAgentSession[],
 	trustRequired: ChatTrustRequirement[],
+};
+
+/**  What the session's agent last reported about it besides the conversation. */
+export type ChatAgentState = {
+	commands: ChatAgentCommand[],
+	usage: ChatContextUsage | null,
 };
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
@@ -603,12 +617,19 @@ export type ChatConfigChoice = {
 	name: string,
 	description: string | null,
 	bypassWarning: boolean,
+	/**  The heading the agent lists this value under, for an option whose values are grouped. */
+	group: string | null,
 };
+
+/**  How an option is chosen: one value of a list, or on and off (`"true"` or `"false"`). */
+export type ChatConfigKind = "select" | "boolean";
 
 export type ChatConfigOption = {
 	id: string,
 	name: string,
+	description: string | null,
 	category: ChatConfigCategory,
+	kind: ChatConfigKind,
 	currentValue: string,
 	choices: ChatConfigChoice[],
 };
@@ -617,6 +638,13 @@ export type ChatConfigSelection = {
 	id: string,
 	value: string,
 	category?: ChatConfigCategory | null,
+};
+
+/**  How much of its context window the session uses, in tokens, and what it cost so far. */
+export type ChatContextUsage = {
+	used: number,
+	size: number,
+	cost: ChatUsageCost | null,
 };
 
 export type ChatCustomAgentInput = {
@@ -764,11 +792,18 @@ export type ChatTurn = {
 
 export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
 
+export type ChatUsageCost = {
+	amount: number | null,
+	currency: string,
+};
+
 export type ChatView = {
 	session: ChatSession,
 	activity: ChatActivity,
 	turns: ChatTurn[],
 	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
 	/**
 	 *  The engine or agent the conversation last ran on, when the session's target is another:
 	 *  the next message continues there with a Handoff.

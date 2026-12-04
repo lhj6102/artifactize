@@ -1,8 +1,9 @@
 <script lang="ts">
   // Target & Config Picker (J-CHAT-MODEL, D-CHAT-7): Settings' one list, every ready agent and
   // then every API provider set up, each a group of its models with their reasoning efforts in
-  // shared columns (an agent's thought levels), an agent's mode one more row under its models;
-  // Manage agents ends the menu.
+  // shared columns (an agent's thought levels), an agent's mode and its other options rows under
+  // its models, grouped values under their headings and an on/off option as one switch; Manage
+  // agents ends the menu.
   import type { Attachment } from "svelte/attachments";
   import { getAppState } from "../shell/app.svelte";
   import { composing } from "../shell/keys";
@@ -51,7 +52,11 @@
       const options = agentOptionsFor(item);
       const model = options.find((opt) => opt.category === "model") ?? null;
       const thought = options.find((opt) => opt.category === "thought_level") ?? null;
-      const extra = options.filter((opt) => opt.category === "mode");
+      // The mode first, then every other option the agent offers for its session.
+      const extra = [
+        ...options.filter((opt) => opt.category === "mode"),
+        ...options.filter((opt) => opt.category === "other"),
+      ];
       const named = matches(item.entry.name, item.entry.id);
       const rows = (model?.choices ?? []).filter((choice) => !query || named || matches(choice.name, choice.value));
       if (query && !named && rows.length === 0) return [];
@@ -84,8 +89,27 @@
       ),
     ]),
   ]);
-  /** A Mode row's cells: as many as the widest of its choices and the effort columns. */
-  const modeCells = $derived(Math.max(efforts.length, ...agentGroups.flatMap(({ extra }) => extra.map((opt) => opt.choices.length))));
+  /** An option's values in the order the agent lists them, each run of one group together. */
+  function grouped(choices: ChatConfigChoice[]): { group: string | null; choices: ChatConfigChoice[] }[] {
+    const runs: { group: string | null; choices: ChatConfigChoice[] }[] = [];
+    for (const choice of choices) {
+      const group = choice.group ?? null;
+      const last = runs.at(-1);
+      if (last && last.group === group) last.choices.push(choice);
+      else runs.push({ group, choices: [choice] });
+    }
+    return runs;
+  }
+
+  /** An option row's cells: as many as the widest run of its values and the effort columns. */
+  const modeCells = $derived(
+    Math.max(
+      efforts.length,
+      ...agentGroups.flatMap(({ extra }) =>
+        extra.flatMap((opt) => (opt.kind === "boolean" ? [1] : grouped(opt.choices).map((run) => run.choices.length))),
+      ),
+    ),
+  );
 
   /** What is not set up yet, agents and API providers together (D-CHAT-7). */
   const notSetUp = $derived([
@@ -152,7 +176,34 @@
   }
 
   const isAgent = (group: AgentGroup) => target?.engine === "acp" && target.agent === group.item.entry.id;
+
+  /** The mode the session's agent reports, when it is not the one chosen for its next turn. */
+  function reported(group: AgentGroup, option: ChatConfigOption): string | null {
+    if (!isAgent(group) || option.category !== "mode" || option.currentValue === "") return null;
+    return current(group, option) === option.currentValue ? null : option.currentValue;
+  }
 </script>
+
+{#snippet cells(group: AgentGroup, option: ChatConfigOption, choices: ChatConfigChoice[], value: string | null)}
+  {@const now = reported(group, option)}
+  {#each Array.from({ length: modeCells }, (_, index) => choices[index]) as choice, index (choice?.value ?? `empty-${index}`)}
+    {#if choice}
+      <button
+        class="item effort"
+        class:bypass={choice.bypassWarning && option.category === "mode"}
+        class:reported={now === choice.value}
+        title={choice.bypassWarning && option.category === "mode" ? "This mode may approve the agent's actions without asking" : undefined}
+        role="menuitemradio"
+        aria-label={`${group.item.entry.name} ${option.name} · ${choice.name}${now === choice.value ? " (the agent's mode now)" : ""}`}
+        aria-checked={isAgent(group) && value === choice.value}
+        disabled={c.choosing.has(session.id)}
+        onclick={() => pickAgent(group, [{ option, value: choice.value }])}
+      >{choice.name}</button>
+    {:else}
+      <span class="effort" aria-hidden="true"></span>
+    {/if}
+  {/each}
+{/snippet}
 
 {#snippet efforted(group: AgentGroup, choice: ChatConfigChoice | null, name: string)}
   {@const selected = isAgent(group) && (choice === null || current(group, group.model) === choice.value)}
@@ -231,7 +282,10 @@
             <p class="note failed">{item.availability.reason}</p>
           {:else}
             {#if group.model}
-              {#each group.rows as choice (choice.value)}
+              {#each group.rows as choice, index (choice.value)}
+                {#if choice.group && choice.group !== group.rows[index - 1]?.group}
+                  <p class="sublabel">{choice.group}</p>
+                {/if}
                 {@render efforted(group, choice, choice.name)}
               {/each}
             {:else}
@@ -239,25 +293,29 @@
             {/if}
             {#each group.extra as option (option.id)}
               {@const value = current(group, option)}
-              <div class="item-row" role="group" aria-label="{item.entry.name} {option.name}">
-                <span class="item name mode-name">{option.name}</span>
-                {#each Array.from({ length: modeCells }, (_, index) => option.choices[index]) as choice, index (choice?.value ?? `empty-${index}`)}
-                  {#if choice}
-                    <button
-                      class="item effort"
-                      class:bypass={choice.bypassWarning}
-                      title={choice.bypassWarning ? "This mode may approve the agent's actions without asking" : undefined}
-                      role="menuitemradio"
-                      aria-label={`${item.entry.name} ${option.name} · ${choice.name}`}
-                      aria-checked={isAgent(group) && value === choice.value}
-                      disabled={c.choosing.has(session.id)}
-                      onclick={() => pickAgent(group, [{ option, value: choice.value }])}
-                    >{choice.name}</button>
-                  {:else}
-                    <span class="effort" aria-hidden="true"></span>
-                  {/if}
+              {#if option.kind === "boolean"}
+                {@const on = value === "true"}
+                <div class="item-row" role="group" aria-label="{item.entry.name} {option.name}">
+                  <span class="item name mode-name">{option.name}</span>
+                  <button
+                    class="item effort switch"
+                    role="menuitemcheckbox"
+                    aria-label={`${item.entry.name} ${option.name}`}
+                    aria-checked={on}
+                    disabled={c.choosing.has(session.id)}
+                    onclick={() => pickAgent(group, [{ option, value: on ? "false" : "true" }])}
+                  >{on ? "On" : "Off"}</button>
+                  {#each Array.from({ length: modeCells - 1 }) as _, index (index)}<span class="effort" aria-hidden="true"></span>{/each}
+                </div>
+              {:else}
+                {#each grouped(option.choices) as run, index (run.group ?? `run-${index}`)}
+                  <div class="item-row" role="group" aria-label={`${item.entry.name} ${option.name}${run.group ? ` · ${run.group}` : ""}`}>
+                    <span class="item name mode-name" class:sub={index > 0 || run.group !== null}>{index === 0 ? option.name : ""}{#if run.group}<span class="run">{run.group}</span>{/if}</span>
+                    {@render cells(group, option, run.choices, value)}
+                  </div>
                 {/each}
-              </div>
+              {/if}
+              {#if option.description && option.category === "other"}<p class="note described">{option.description}</p>{/if}
             {/each}
           {/if}
         </div>
@@ -399,9 +457,16 @@
   .effort { flex: 0 1 52px; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 0; text-align: center; font-size: var(--text-small); }
   .effort[aria-checked="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--current-mark); }
   .item:hover:not(.selected .name) { background: var(--surface-group); }
-  /* An agent's Mode row: its name as a model's is, its choices in the effort cells. */
-  .mode-name { display: flex; align-items: center; cursor: default; }
+  /* An agent's option rows: the name as a model's is, its values in the effort cells; a
+     grouped option's heading beside its run of values, an on/off option one switch. */
+  .mode-name { display: flex; align-items: center; gap: 6px; cursor: default; }
   .mode-name:hover { background: none; }
+  .run { overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); font-size: var(--text-small); }
+  .sub .run { margin-left: auto; }
+  .sublabel { margin: 0; padding: 4px 8px 0; color: var(--ink-2); font-size: var(--text-small); }
+  .described { padding-top: 0; }
+  /* The mode the agent reports now, when it is not the one its next turn is given. */
+  .effort.reported { text-decoration: underline dotted; text-underline-offset: 3px; }
   .connect { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0 8px; }
   hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line-group); }
 </style>

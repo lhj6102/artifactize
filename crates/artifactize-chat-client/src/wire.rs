@@ -225,6 +225,8 @@ pub enum Reply {
     ReplayStart {
         session: Box<Session>,
         live_config_options: Vec<ConfigOption>,
+        #[serde(default)]
+        agent: AgentState,
         handoff_from: Option<String>,
         cursor: u64,
     },
