@@ -30,7 +30,7 @@ Packages: `chat-daemon` is `artifactize-chat`; the client seam is `artifactize-c
 ## Guarantees: agents and plugins
 
 - **CD-TARGETS**: a session runs on an ACP agent through `acp`, or on a direct provider model through the provider's turn driver with the daemon's own workspace tools. Both produce one conversation model.
-- **CD-AGENT-SESSIONS**: the daemon lists recent conversations from agents that advertise ACP list and load in a worktree that has explicit Workspace Trust. Opening one loads its history into the common conversation model and continuing it uses the agent’s session. The daemon has no per-agent history reader.
+- **CD-AGENT-SESSIONS**: the daemon lists recent conversations from agents that advertise ACP list and load in a worktree that has explicit Workspace Trust. Opening one loads its saved history into the common conversation model and says if only part could be shown. Continuing uses the agent’s session. The daemon has no per-agent history reader.
 - **CD-AGENT-UPDATE**: an explicitly requested built-in CLI update waits for that agent’s running Chat turns to finish. No new turn for that agent starts while its updater runs; other agents are independent.
 - **CD-PLUGINS**: plugins (MCP servers and skills) are configured in one way, the same for Artifactize's and for anyone else's, and a configured plugin is available to every session whichever target runs it.
 - **CD-NO-ARTIFACTIZE**: the daemon knows no `.artf`, Run or Verify state, and has no code path for one particular MCP server.

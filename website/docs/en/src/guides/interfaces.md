@@ -29,6 +29,8 @@ A Chat session works in its branch's worktree. If you check out a different bran
 4. Switch the session to **Graph** to see its branch's Current: the worktree's current declarations and what would happen on the next verify, much like `artifactize status`. It starts unchecked: select an Artifact to check its scope, or click **Check all** for the whole worktree (**Cancel check** stops it). **Refresh** rereads the declarations without checking, and Current is where you [read definitions](#read-definitions-in-current). The composer floats over the graph, so you can write to the agent while you look at it.
 5. With the MCP plugin connected, ask the agent to verify its work. Each Run the agent starts, reads or cancels shows in the conversation with its ID and status, also in a conversation opened from an agent's own sessions; **Open in Verify** opens that Run in **Verify**. Give pending sign-offs to a person in **Review**.
 
+In the project's Chat Pane, use **Find {agent} chats** to find recent conversations in that worktree and **Refresh agent chats** to check again. Open a conversation to see its saved history and continue with the same agent. Chat tells you if only part of the history could be shown.
+
 ### Codex permission modes {#codex-permission-modes}
 
 Choose a mode under Codex in the selector below the message box. The choice applies to later turns.

@@ -72,12 +72,17 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
             Authority::Bundled(workspace) => {
                 let workspace = workspace.clone();
                 let redact = redactor.clone();
-                // These requests may create or replace a child; the native admission
-                // gate checks the replacement independently before it can run. Resume can
-                // reuse an active driver; a vacant slot also permits a cold resume.
+                // These requests may operate before a CLI starts or after replay releases
+                // its read connection. Any replacement still goes through native admission.
                 let require_live = !matches!(
                     value["method"].as_str(),
-                    Some("initialize" | "session/new" | "session/list" | "session/load")
+                    Some(
+                        "initialize"
+                            | "session/new"
+                            | "session/list"
+                            | "session/load"
+                            | "session/close"
+                    )
                 );
                 crate::task::blocking(move || workspace.check(&redact, require_live))
                     .await
