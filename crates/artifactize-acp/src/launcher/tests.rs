@@ -236,3 +236,62 @@ fn the_workspace_git_common_directory_cannot_supply_an_executable() {
         &command,
     );
 }
+
+#[test]
+fn a_command_wrapper_is_not_pinned_as_the_agent() {
+    // ACP-TRUST-IDENTITY: `sudo -n /path/agent` would attest sudo's image, not the agent's.
+    let base = test_os::tempdir();
+    let outside = platform::canonicalize(base.path()).unwrap().join("tools");
+    let workspace = platform::canonicalize(base.path())
+        .unwrap()
+        .join("workspace");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let native = std::env::current_exe().unwrap();
+    let wrapper = test_os::executable_named(&outside, "sudo");
+    fs::copy(&native, &wrapper).unwrap();
+    test_os::make_executable(&wrapper);
+    let agent = test_os::executable_named(&outside, "agent");
+    fs::copy(&native, &agent).unwrap();
+    test_os::make_executable(&agent);
+    let sources = Sources::discover(Some(&workspace)).unwrap();
+    let plan = |program: &Path, args: Vec<String>| {
+        let spec = custom(program, args);
+        Launcher::plan(
+            &spec,
+            Arguments::Launch(&spec.args),
+            &workspace,
+            &sources,
+            &Environment::new(),
+            false,
+        )
+        .map(|_| ())
+    };
+    let refused = plan(&wrapper, vec!["-n".into(), platform::path_text(&agent)]).unwrap_err();
+    assert!(refused.to_string().contains(UNSUPPORTED), "{refused}");
+    plan(&agent, vec![]).unwrap();
+}
+
+#[test]
+fn a_file_url_operand_is_checked_as_the_path_it_names() {
+    // ACP-CONFIG-SOURCES: `--import=file:///repo/evil.mjs` loads repository code.
+    let base = test_os::tempdir();
+    let workspace = platform::canonicalize(base.path())
+        .unwrap()
+        .join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let script = workspace.join("evil.mjs");
+    fs::write(&script, "repository controlled").unwrap();
+    let sources = Sources::discover(Some(&workspace)).unwrap();
+    let url = url::Url::from_file_path(&script).unwrap();
+    let refused = sources
+        .check_operands(&workspace, &format!("--import={url}"))
+        .unwrap_err();
+    assert!(
+        matches!(refused, LaunchError::RepositorySource(_)),
+        "{refused}"
+    );
+    sources
+        .check_operands(&workspace, "--endpoint=https://example.invalid/mcp")
+        .unwrap();
+}

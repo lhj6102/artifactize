@@ -131,7 +131,23 @@ impl Sources {
                 .split_once('=')
                 .filter(|(flag, _)| flag.starts_with('-'))
                 .unwrap_or(("", value));
-            if operand.is_empty() || operand.contains("://") {
+            if operand.is_empty() {
+                continue;
+            }
+            // A `file:` URL names a local path just as a bare path does; other URLs are data.
+            if operand.contains("://") {
+                let Ok(url) = url::Url::parse(operand) else {
+                    continue;
+                };
+                if url.scheme() != "file" {
+                    continue;
+                }
+                let path = url.to_file_path().map_err(|()| {
+                    format!(
+                        "An ACP launch input names a file URL that is not a local path: {operand}."
+                    )
+                })?;
+                self.check_operand(cwd, &path)?;
                 continue;
             }
             self.check_operand(cwd, Path::new(operand))?;
