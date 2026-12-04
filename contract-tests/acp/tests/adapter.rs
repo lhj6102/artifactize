@@ -4,7 +4,8 @@ mod platform;
 mod saved_codex;
 
 use artifactize_acp::{
-    AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
+    AgentCommand, AgentId, ConfigCategory, ConfigKind, ConfigSelection, ContextUsage, Inventory,
+    LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus, UsageCost,
     catalog::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
@@ -1346,6 +1347,103 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         drop(connection);
         child.terminate().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let mut agent = fixture.agent();
+        agent.args.push("--session-state".into());
+        fixture.save(&fixture.state, agent).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        let mut follow = connection.follow_state();
+        let ready = connection.initialize().await.unwrap().capabilities;
+        assert!(ready.system_prompt_append && ready.standard_system_prompt);
+        let opened = connection.session_new(cwd, &[], Some("Chat guardrails")).await.unwrap();
+        let sid = opened.session_id.clone();
+
+        // Grouped values keep their headings, and an on/off option is one with two values.
+        let model = opened.config_options.iter().find(|option| option.id == "model").unwrap();
+        let groups: Vec<_> = model.choices.iter().map(|choice| (choice.value.as_str(), choice.group.as_deref())).collect();
+        assert_eq!(groups, [("small", Some("Fast")), ("large", Some("Deep"))]);
+        assert_eq!(model.choices[1].description.as_deref(), Some("Slower"));
+        let fast = opened.config_options.iter().find(|option| option.id == "fast").unwrap();
+        assert_eq!((fast.kind, fast.category, fast.current_value.as_str()), (ConfigKind::Boolean, ConfigCategory::Other, "false"));
+        assert_eq!(fast.description.as_deref(), Some("Answer sooner"));
+        let choose = ConfigSelection { id: "fast".into(), value: "true".into(), category: Some(ConfigCategory::Other) };
+        let applied = connection.apply_config_options(&opened, &[choose]).await.unwrap();
+        let now = applied.live_options.iter().find(|option| option.id == "fast").unwrap();
+        assert_eq!(now.current_value, "true");
+
+        // In a turn the reports reach the caller in order, typed, bounded and redacted.
+        let prompt = connection.start_prompt(&sid, "report state").await.unwrap();
+        let mut reported = Vec::new();
+        loop {
+            match connection.next_prompt_frame(prompt, &sid).await.unwrap() {
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { .. }) => {}
+                PromptFrame::Update(event) => reported.push(event),
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                frame => panic!("unexpected frame {frame:?}"),
+            }
+        }
+        assert!(!format!("{reported:?}").contains(SECRET), "ACP-REDACTED: session state");
+        let commands = vec![
+            AgentCommand { name: "compact".into(), description: "Compact the conversation".into(), hint: Some("[instructions]".into()) },
+            AgentCommand { name: "review".into(), description: reported_review(&reported), hint: None },
+        ];
+        let usage = ContextUsage { used: 1200, size: 200_000, cost: Some(UsageCost { amount: 0.5, currency: "USD".into() }) };
+        assert!(matches!(&reported[..], [
+            SessionEvent::CommandsUpdated { commands: listed },
+            SessionEvent::UsageUpdated { usage: first },
+            SessionEvent::TitleUpdated { title },
+        ] if *listed == commands && *first == usage && title.starts_with("Plan for ")), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
+        let state = follow.take(&sid).unwrap();
+        assert_eq!((state.commands, state.usage), (Some(commands), Some(usage)));
+        assert!(state.title.is_some_and(|title| title.starts_with("Plan for ") && !title.contains(SECRET)));
+        assert_eq!(state.options, None, "a turn checks its own options");
+
+        // Parked, the agent's reports are kept without making it look busy.
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        let mut idle = None;
+        while idle.as_ref().is_none_or(|state: &artifactize_acp::transport::SessionState| state.mode.is_none()) {
+            assert!(follow.changed().await);
+            if let Some(state) = follow.take(&sid) {
+                let merged = idle.get_or_insert_with(Default::default);
+                merged.usage = state.usage.or(merged.usage.take());
+                merged.mode = state.mode.or(merged.mode.take());
+            }
+        }
+        let idle = idle.unwrap();
+        assert_eq!(idle.usage.map(|usage| usage.used), Some(1500));
+        assert_eq!(idle.mode.as_deref(), Some("plan"));
+        assert!(connection.is_quiescent(), "a parked agent that only reports state stays reusable");
+
+        let events = observations(&fixture.observations);
+        let detail = |operation: &str| events.iter().find(|event| event["operation"] == operation).map(|event| event["detail"].clone()).unwrap();
+        assert_eq!(detail("client-capabilities")["session"]["configOptions"]["boolean"], serde_json::json!({}));
+        assert_eq!(detail("system-prompt"), serde_json::json!({"mode":"append","content":[{"type":"text","text":"Chat guardrails"}]}));
+        let set = detail("set-config");
+        assert_eq!((&set["type"], &set["value"]), (&serde_json::json!("boolean"), &serde_json::json!(true)));
+        drop(connection);
+        child.terminate().await;
+    }).await.unwrap();
+}
+
+/// The review command's description as delivered: its secret redacted, its words kept.
+fn reported_review(reported: &[SessionEvent]) -> String {
+    let Some(SessionEvent::CommandsUpdated { commands }) = reported.first() else {
+        panic!("commands come first: {reported:?}");
+    };
+    let review = commands
+        .iter()
+        .find(|command| command.name == "review")
+        .unwrap();
+    assert!(review.description.starts_with("Review with ") && !review.description.contains(SECRET));
+    review.description.clone()
 }
 
 #[test]
