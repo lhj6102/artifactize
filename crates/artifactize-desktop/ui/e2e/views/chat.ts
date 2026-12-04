@@ -344,7 +344,7 @@ export class Chat {
   async attachLink(uri: string): Promise<void> {
     await this.browser.$(`${MAIN} button[aria-label="Attach a link"]`).click();
     await fill(this.browser, `${MAIN} input[aria-label="Link to attach"]`, uri);
-    await this.browser.$(`${MAIN} button=Attach link`).click();
+    await this.browser.$(MAIN).$("button=Attach link").click();
     await holds(this.browser, async () => {
       const chips = this.browser.$(`${MAIN} ul[aria-label="Attachments"]`);
       return (await chips.isExisting()) && (await chips.getText()).includes(uri);
