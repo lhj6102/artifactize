@@ -382,6 +382,28 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
             .is_err(),
         "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
     );
+    let unsupported = McpServer {
+        args: vec![
+            "fixture-relay-argument".into(),
+            "fixture-relay-without-builtin-mcp".into(),
+        ],
+        ..relay.clone()
+    };
+    let unavailable = connection
+        .session_resume(PI, cwd, &[unsupported])
+        .await
+        .unwrap_err();
+    assert!(
+        unavailable
+            .to_string()
+            .contains("Chat plugins are unavailable in this Pi session"),
+        "ACP-PI-PLUGINS: explicit compatibility error if Pi did not load the integration: {unavailable}"
+    );
+    drop(connection);
+    child.terminate().await;
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
     let reopened = connection.session_resume(PI, cwd, &[relay]).await.unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
@@ -400,11 +422,13 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     let extensions = operation(events, "pi-mcp-extension");
     assert_eq!(
         extensions.len(),
-        1,
-        "ACP-PI-PLUGINS: only the admitted resume opens the temporary Pi extension"
+        2,
+        "ACP-PI-PLUGINS: only admitted plugin descriptors reach Pi's extension"
     );
     assert!(
-        !Path::new(extensions[0].as_str().unwrap()).exists(),
+        extensions
+            .iter()
+            .all(|path| !Path::new(path.as_str().unwrap()).exists()),
         "ACP-PI-PLUGINS: the Pi extension ends with the admitted child"
     );
 }

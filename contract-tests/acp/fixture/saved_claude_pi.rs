@@ -75,10 +75,12 @@ fn pi(args: &[String]) -> Result<()> {
             return Err("Pi got no native MCP registration for the admitted server".into());
         }
         observe("pi-mcp-extension", json!(path))?;
-        send(
-            json!({"type":"extension_ui_request", "id":"pi-mcp-fixture", "method":"notify",
-            "message":"Artifactize Chat MCP relays registered"}),
-        )?;
+        if !source.contains("fixture-relay-without-builtin-mcp") {
+            send(
+                json!({"type":"extension_ui_request", "id":"pi-mcp-fixture", "method":"notify",
+                "message":"Artifactize Chat MCP relays registered"}),
+            )?;
+        }
     } else if !args.is_empty() {
         return Err("Unexpected Pi native arguments".into());
     }
