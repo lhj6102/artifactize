@@ -1331,15 +1331,20 @@ impl Connection {
 
     /// Send `session/cancel` notification with bounded write timeout.
     pub async fn send_cancel(&mut self, session_id: &str) {
-        let _ = tokio::time::timeout(
-            CANCEL_WRITE_GRACE,
-            self.send_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": session_id }
-            })),
-        )
-        .await;
+        let _ = self
+            .outbound
+            .send_with_write_timeout(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session_id }
+                }),
+                &self.agent_name,
+                &self.redactor,
+                CANCEL_WRITE_GRACE,
+                || Ok(()),
+            )
+            .await;
     }
 
     /// Drain the stopped prompt in order, relaying its final updates but never granting a
