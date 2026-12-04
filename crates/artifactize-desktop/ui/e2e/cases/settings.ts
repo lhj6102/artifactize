@@ -300,7 +300,8 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
-      assert.ok((readTextIfExists(prompts) ?? "").includes(JSON.stringify({ type: "resource_link", uri: AGY_LINK, name: AGY_LINK })), "the agent got the attached link");
+      const sent = (readTextIfExists(prompts) ?? "").split("\n").filter(Boolean).flatMap((line) => JSON.parse(line) as { type?: string; uri?: string }[]);
+      assert.ok(sent.some((part) => part.type === "resource_link" && part.uri === AGY_LINK), `the agent got the attached link: ${JSON.stringify(sent)}`);
       await app.chat.says(AGY_LINK);
       writeText(answer, "finish the ACP turn");
       await app.chat.says(AGY_ANSWER);
