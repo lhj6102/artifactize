@@ -123,15 +123,12 @@ impl Sources {
     /// arguments or environment variables. Check explicit path operands and search path
     /// entries against the same roots as its command. Do not interpret ordinary data as paths.
     pub(crate) fn check_operands(&self, cwd: &Path, value: &str) -> Result<(), LaunchError> {
-        let value = value.trim_matches(['\"', '\'']);
-        let values = std::iter::once(value).chain(value.split_ascii_whitespace());
-        for value in values {
-            let value = value.trim_matches(['\"', '\'']);
-            let (_, operand) = value
-                .split_once('=')
-                .filter(|(flag, _)| flag.starts_with('-'))
-                .unwrap_or(("", value));
-            if operand.is_empty() || operand.contains("://") {
+        for operand in operands(value) {
+            if let Some(path) = file_url(operand)? {
+                self.check_operand(cwd, &path)?;
+                continue;
+            }
+            if operand.contains("://") {
                 continue;
             }
             self.check_operand(cwd, Path::new(operand))?;
@@ -139,6 +136,25 @@ impl Sources {
                 if !path.as_os_str().is_empty() && path != Path::new(operand) {
                     self.check_operand(cwd, &path)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// An agent's own configured arguments may name code or configuration by an explicit
+    /// location: an absolute path or a `file:` URL. Such a location is a launch input and must
+    /// lie outside the workspace and its repository. A relative operand is the agent's to
+    /// interpret in its workspace (ACP-WORKSPACE-SPAWN), like a subcommand such as `acp`.
+    pub(crate) fn check_explicit_operands(&self, value: &str) -> Result<(), LaunchError> {
+        for operand in operands(value) {
+            let path = match file_url(operand)? {
+                Some(path) => path,
+                None if Path::new(operand).is_absolute() => PathBuf::from(operand),
+                None => continue,
+            };
+            self.check(&path)?;
+            if platform::entry_exists(&path).map_err(|error| error.to_string())? {
+                self.resolve(&path)?;
             }
         }
         Ok(())
@@ -194,6 +210,38 @@ impl Sources {
         platform::launch_source::check_aliases(path, |alias| self.check(alias))?;
         Ok(resolved)
     }
+}
+
+/// The operands of one configured argument: the whole value and its whitespace-separated
+/// words, each unquoted, and a `--flag=value`'s value.
+fn operands(value: &str) -> impl Iterator<Item = &str> {
+    let value = value.trim_matches(['\"', '\'']);
+    std::iter::once(value)
+        .chain(value.split_ascii_whitespace())
+        .map(|value| {
+            let value = value.trim_matches(['\"', '\'']);
+            value
+                .split_once('=')
+                .filter(|(flag, _)| flag.starts_with('-'))
+                .map_or(value, |(_, operand)| operand)
+        })
+        .filter(|operand| !operand.is_empty())
+}
+
+/// The local path a `file:` URL names. Other URLs, and text that is not a URL, are not paths.
+fn file_url(operand: &str) -> Result<Option<PathBuf>, LaunchError> {
+    if !operand.contains("://") {
+        return Ok(None);
+    }
+    let Ok(url) = url::Url::parse(operand) else {
+        return Ok(None);
+    };
+    if url.scheme() != "file" {
+        return Ok(None);
+    }
+    url.to_file_path().map(Some).map_err(|()| {
+        format!("An ACP launch input names a file URL that is not a local path: {operand}.").into()
+    })
 }
 
 /// Version probes of an explicitly declared interpreter keep its script operand, but replace
@@ -272,6 +320,9 @@ impl Launcher {
         stage: Option<&Path>,
     ) -> Result<Self, LaunchError> {
         let args = arguments.cli();
+        for arg in args {
+            sources.check_explicit_operands(arg)?;
+        }
         let mut image = open_image(&command)?;
         if let Some(interpreter) =
             platform::image::python_zip(&mut image).map_err(|error| error.to_string())?
