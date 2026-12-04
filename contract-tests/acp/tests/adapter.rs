@@ -1488,6 +1488,21 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         }).collect();
         assert!(replay.contains("Earlier reply:"));
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
+        // The history keeps what the agent reported about its tool calls (ACP-TOOL-CONTENT).
+        let output: String = loaded.history.iter().filter_map(|event| match event {
+            SessionEvent::TerminalOutput { call_id, text, .. } if call_id == "old-command" => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(output.starts_with("built with ") && !output.contains(SECRET), "ACP-TOOL-CONTENT: a replayed command's output, redacted: {output:?}");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, exit: Some(exit), .. } if call_id == "old-command" && exit.exit_code == Some(0))), "ACP-TOOL-CONTENT: a replayed command's exit code");
+        let diffs: Vec<_> = loaded.history.iter().filter_map(|event| match event {
+            SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-edit" => Some(content.iter().filter_map(|item| match item {
+                ToolContent::Diff(diff) => Some(diff.path.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(diffs, [Path::new("a.rs"), Path::new("b.rs")], "ACP-TOOL-CONTENT: every replayed diff, in order");
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");

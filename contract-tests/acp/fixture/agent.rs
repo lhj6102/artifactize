@@ -175,6 +175,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }})
                         );
                     }
+                    // What the saved session kept of its tool calls: a command's output and
+                    // exit, and an edit's two diffs.
+                    for update in [
+                        json!({"sessionUpdate":"tool_call","toolCallId":"old-command","title":"cargo build","kind":"execute",
+                            "status":"in_progress","content":[{"type":"terminal","terminalId":"old-command"}]}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"old-command",
+                            "_meta":{"terminal_output_delta":{"terminal_id":"old-command","data":format!("built with {secret}\n")}}}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"old-command","status":"completed",
+                            "_meta":{"terminal_exit":{"terminal_id":"old-command","exit_code":0,"signal":null}}}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"old-edit","title":"Edit two files","kind":"edit",
+                        "status":"completed","content":[
+                            {"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
+                            {"type":"diff","path":"b.rs","oldText":"c","newText":"d"},
+                        ]}),
+                    ] {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}})
+                        );
+                    }
                     println!(
                         "{}",
                         json!({"jsonrpc":"2.0","id":"historical-permission","method":"session/request_permission","params":{

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -97,11 +97,21 @@ if (args === "--version") {
       model = params.value;
       result = { configOptions: config(model) };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_PERMISSION_PROMPT)) {
-      // Ask before editing, then answer with what the client chose.
+      // Run a command whose output streams, then ask before editing two files and answer with
+      // what the client chose.
+      update({ sessionUpdate: "tool_call", toolCallId: "test-docs", title: AGY_COMMAND_TITLE, kind: "execute", status: "in_progress",
+        content: [{ type: "terminal", terminalId: "test-docs" }] });
+      for (const data of AGY_COMMAND_OUTPUT) {
+        update({ sessionUpdate: "tool_call_update", toolCallId: "test-docs", _meta: { terminal_output_delta: { terminal_id: "test-docs", data } } });
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId: "test-docs", status: "failed",
+        _meta: { terminal_exit: { terminal_id: "test-docs", exit_code: AGY_COMMAND_EXIT, signal: null } } });
+      const diffs = AGY_PERMISSION_FILES.map((path) => ({ type: "diff", path, oldText: "Old notes\n", newText: `New notes for ${path}\n` }));
+      update({ sessionUpdate: "tool_call", toolCallId: "edit-notes", title: AGY_PERMISSION_TITLE, kind: "edit", status: "pending", content: diffs });
       const ask = 9001;
       console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
         sessionId,
-        toolCall: { toolCallId: "edit-notes", title: AGY_PERMISSION_TITLE, kind: "edit", status: "pending" },
+        toolCall: { toolCallId: "edit-notes", title: AGY_PERMISSION_TITLE, kind: "edit", status: "pending", content: diffs },
         options: AGY_PERMISSION_OPTIONS,
       } }));
       let chosen: string | undefined;
@@ -113,6 +123,7 @@ if (args === "--version") {
         const outcome = message.result?.outcome;
         chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
       }
+      update({ sessionUpdate: "tool_call_update", toolCallId: "edit-notes", status: chosen === "allow-once" ? "completed" : "cancelled" });
       chunk(agyChose(chosen));
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_VERIFY_PROMPT)) {
