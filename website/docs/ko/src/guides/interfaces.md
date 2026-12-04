@@ -40,7 +40,7 @@ Chat 세션은 해당 브랜치의 워크트리에서 작업합니다. 그곳에
 - **Auto review**: **Workspace access**와 같은 샌드박스를 사용합니다. Codex가 자동 검토할 수 있는 승인 요청은 MCP 도구를 포함해 직접 검토합니다. Codex가 사용자에게만 보낼 수 있는 MCP 도구 승인 요청을 보내면 Chat은 대신 묻지 않고 그 요청을 취소합니다.
 - **Full access**: 파일과 네트워크에 제한 없이 접근하며 승인을 요청하지 않습니다.
 
-Codex가 현재 워크스페이스에서 허용하는 [사용자 지정 권한 프로필](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md)도 세션을 열면 같은 메뉴에 이름으로 표시됩니다. 따로 모드를 고르지 않으면 Codex에서 활성화된 사용자 지정 프로필이 메뉴에 있을 때 그 프로필로 시작합니다. 없으면 **Auto review**로 시작합니다. 어떤 모드를 쓰든 Workspace Trust는 필요합니다.
+Codex가 현재 워크스페이스에서 허용하는 [사용자 지정 권한 프로필](https://github.com/agentclientprotocol/codex-acp/blob/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56/docs/permission-profiles.md)도 세션을 열면 같은 메뉴에 이름으로 표시됩니다. 메뉴에 Codex에서 활성화한 사용자 지정 프로필이 있으면 그 프로필이 기본값입니다. 그렇지 않으면 기본값은 **Auto review**입니다. 어떤 모드를 쓰든 Workspace Trust는 필요합니다.
 
 사용자가 승인하는 모드에서 Codex가 MCP 도구 사용 권한을 요청하면 Chat의 **Permission** 카드에서 허용하거나 거절할 수 있습니다. Codex와 Chat에 같은 이름의 MCP 서버가 있으면 Chat에 해당 이름이 표시됩니다. 서버 하나의 이름을 바꾸거나 서버 하나를 제거한 뒤 다시 시도하세요.
 

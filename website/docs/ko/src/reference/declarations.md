@@ -1,8 +1,8 @@
 # 선언(.artf) 레퍼런스 {#declarations-artf-reference}
 
-`.artifactize/`가 들어 있는 폴더를 하나의 프로젝트로 봅니다. `.artifactize/` 아래 어디에 있든 `.artf` 파일은 모두 `.artf` 언어로 쓴 코드이고, 이 파일들이 모여 하나의 프로그램이 됩니다. 한 파일에서 선언한 것은 다른 파일 어디서나 쓸 수 있습니다. 그 옆의 `.artfprofiles` 파일에는 Agent eval을 어떻게 실행할지 적습니다([Agent profile](#project-settings)). 이렇게 선언한 Artifact들이 어떻게 프로젝트 그래프를 이루는지는 [Artifact와 Artifact Graph](../concepts/artifacts.md)를 보세요.
+`.artifactize/`가 들어 있는 폴더를 하나의 프로젝트로 봅니다. `.artifactize/` 아래 어디에 있든 `.artf` 파일은 모두 `.artf` 언어로 쓴 코드이고, 이 파일들이 모여 하나의 프로그램이 됩니다. 한 파일에서 선언한 것은 다른 파일 어디서나 쓸 수 있습니다. 그 옆의 `.artfprofiles` 파일에는 Agent eval을 어떻게 실행할지 적습니다([Agent profile](#project-settings)). 이렇게 선언한 Artifact들이 어떻게 Artifact Graph를 이루는지는 [Artifact와 Artifact Graph](../concepts/artifacts.md)를 보세요.
 
-이 언어는 작고 선언적입니다. 읽는다고 해서 무언가 실행되지는 않습니다. Artifact와 그 eval, toolset을 선언할 뿐이고, 반복되는 모양은 `artf!` **매크로**로 한 번만 씁니다. `artifactize config check`가 이 코드를 검사합니다. 오류에는 파일, 줄, 열이 나오고, 매크로가 만든 코드라면 그 매크로를 부른 곳도 함께 나옵니다.
+`.artf`는 간결한 선언형 언어입니다. 읽는다고 해서 무언가 실행되지는 않습니다. Artifact와 그 eval, toolset을 선언할 뿐이고, 반복되는 모양은 `artf!` **매크로**로 한 번만 씁니다. `artifactize config check`가 이 코드를 검사합니다. 오류에는 파일, 줄, 열이 나오고, 매크로가 만든 코드라면 그 매크로를 부른 곳도 함께 나옵니다.
 
 ```rust
 // .artifactize/profiles.artfprofiles
