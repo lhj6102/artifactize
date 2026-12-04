@@ -97,6 +97,8 @@ fn respond(
                 observe("codex-history", params["threadId"].clone())?;
                 json!({"data":[
                     {"item":{"type":"agentMessage", "id":"saved-reply", "text":terminal["reply"]}},
+                    {"item":{"type":"mcpToolCall", "id":"saved-tool", "server":"handbook", "tool":"find",
+                        "status":"completed", "result":terminal["toolResult"], "error":null}},
                     {"item":{"type":"userMessage", "content":[{"type":"text", "text":terminal["question"]}]}},
                 ]})
             }
