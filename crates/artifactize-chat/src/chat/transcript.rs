@@ -410,7 +410,28 @@ impl Fold {
                     blocks.push(Block::Task { task: task.clone() });
                 }
             }
-            Kind::Links { links } => blocks.push(Block::Links { links: links.clone() }),
+            Kind::Links { links } => {
+                // An agent and the plugin relay it called through can both report one link.
+                let new: Vec<_> = {
+                    let shown: BTreeSet<&str> = blocks
+                        .iter()
+                        .flat_map(|block| match block {
+                            Block::Links { links } => links.as_slice(),
+                            Block::Task { task } => task.links.as_slice(),
+                            _ => &[],
+                        })
+                        .map(|link| link.uri.as_str())
+                        .collect();
+                    links
+                        .iter()
+                        .filter(|link| !shown.contains(link.uri.as_str()))
+                        .cloned()
+                        .collect()
+                };
+                if !new.is_empty() {
+                    blocks.push(Block::Links { links: new });
+                }
+            }
             Kind::Answer(answer) => {
                 self.turn.state = match outcome(answer) {
                     Outcome::Completed => {

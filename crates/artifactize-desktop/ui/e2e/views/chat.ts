@@ -349,6 +349,12 @@ export class Chat {
       (run) => /^run-/.test(run), "Chat shows a Run card"));
   }
 
+  /** The Runs the conversation refers to, in order, once it shows `count` of them. */
+  async runCards(count: number): Promise<string[]> {
+    return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll(`${log} [data-run]`)].map((card) => card.getAttribute("data-run") ?? ""), LOG),
+      (runs) => runs.length === count && runs.every((run) => /^run-/.test(run)), `Chat shows ${count} Run cards`);
+  }
+
   async runStatus(run: string, status: string): Promise<void> {
     const verdict = this.browser.$(`${LOG} [data-run=${JSON.stringify(run)}] b`);
     await holds(this.browser, async () => await verdict.getText() === status, `${run}'s Chat card shows ${status}`);

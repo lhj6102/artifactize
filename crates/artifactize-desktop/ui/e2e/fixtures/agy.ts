@@ -1,17 +1,47 @@
 // Stand-in `agy`: the CLI's version flag, manual sign-in on stdio, and ACP on stdio.
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
 const answer = process.env.DESKTOP_TEST_AGY_ANSWER;
 const saved = process.env.DESKTOP_TEST_AGY_SAVED === "1";
 const prompts = process.env.DESKTOP_TEST_AGY_PROMPTS;
+/** The command of the CLI's own Artifactize MCP server, as a JSON array, when it has one. */
+const ownServer = process.env.DESKTOP_TEST_AGY_MCP;
+/** A Run the saved terminal session verified, when it did. */
+const savedRun = process.env.DESKTOP_TEST_AGY_SAVED_RUN;
 if (!signedIn || !version || !answer || !prompts) throw new Error("agy must run in its fixture environment");
 const args = process.argv.slice(2).join(" ");
 const lines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+/** One MCP tool call on the CLI's own server, started in the session's folder for the call. */
+async function callOwnServer(cwd: string, name: string, toolArguments: object): Promise<{ content?: object[]; isError?: boolean }> {
+  if (!ownServer) throw new Error("the stand-in has no MCP server of its own");
+  const [command, ...rest] = JSON.parse(ownServer) as string[];
+  const server = spawn(command, rest, { cwd, stdio: ["pipe", "pipe", "ignore"] });
+  const replies = createInterface({ input: server.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  const send = (message: object) => server.stdin.write(`${JSON.stringify(message)}\n`);
+  const reply = async (id: number) => {
+    for (;;) {
+      const next = await replies.next();
+      if (next.done) throw new Error("the stand-in's MCP server closed before it answered");
+      const message = JSON.parse(next.value) as { id?: number; result?: { content?: object[]; isError?: boolean } };
+      if (message.id === id) return message.result ?? { isError: true };
+    }
+  };
+  send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agy", version: "fixture" } } });
+  await reply(1);
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: toolArguments } });
+  const result = await reply(2);
+  // Closing its input ends the server; the Run it started is the project's, not the server's.
+  server.stdin.end();
+  return result;
+}
 
 if (args === "--version") {
   console.log(`agy ${readFileSync(version, "utf8")}`);
@@ -28,17 +58,18 @@ if (args === "--version") {
 } else if (args === "acp" || args === "acp --sandbox --include-default-customizations=false") {
   let model = AGY_MODELS[0].value;
   let sessionId = "agy-fixture";
+  let cwd = process.cwd();
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
   const said = (prompt: unknown, text: string) => Array.isArray(prompt) && prompt.some((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string" && part.text.includes(text));
-  const chunk = (text: string, sessionUpdate = "agent_message_chunk") => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
-    sessionId, update: { sessionUpdate, content: { type: "text", text } },
-  } }));
+  const update = (change: object) => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: change } }));
+  const chunk = (text: string, sessionUpdate = "agent_message_chunk") => update({ sessionUpdate, content: { type: "text", text } });
   for (;;) {
     const next = await input.next();
     if (next.done) break;
     const { id, method, params } = JSON.parse(next.value) as { id: number; method: string; params: Record<string, unknown> };
     if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
+    if (typeof params?.cwd === "string") cwd = params.cwd;
     let result: object;
     if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: { auth: { logout: {} }, ...(saved ? { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } : {}) } };
     else if (method === "session/list" && saved && existsSync(signedIn)) {
@@ -49,6 +80,9 @@ if (args === "--version") {
       if (method === "session/load") {
         chunk(AGY_SAVED_PROMPT, "user_message_chunk");
         chunk(AGY_SAVED_REPLY);
+        // The terminal's verify, as its history keeps it: the tool's Run link and nothing else.
+        if (savedRun) update({ sessionUpdate: "tool_call", toolCallId: "verify-saved", title: AGY_VERIFY_TITLE, kind: "other", status: "completed",
+          content: [{ type: "content", content: { type: "resource_link", uri: `artifactize:run/${savedRun}`, name: savedRun } }] });
       }
       result = { configOptions: config(model) };
     }
@@ -80,6 +114,15 @@ if (args === "--version") {
         chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
       }
       chunk(agyChose(chosen));
+      result = { stopReason: "end_turn" };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_VERIFY_PROMPT)) {
+      // The CLI's own server answers, so the call never passes Chat's: the reference is what
+      // the tool returned.
+      update({ sessionUpdate: "tool_call", toolCallId: "verify-docs", title: AGY_VERIFY_TITLE, kind: "other", status: "in_progress" });
+      const called = await callOwnServer(cwd, "verify", { scope: { kind: "artifact", artifactId: "docs" } });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "verify-docs", status: called.isError ? "failed" : "completed",
+        content: (called.content ?? []).map((content) => ({ type: "content", content })) });
+      chunk(AGY_VERIFY_ANSWER);
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
       && model === AGY_MODELS[1].value && said(params.prompt, AGY_PROMPT)) {

@@ -1,8 +1,11 @@
 // Mode references as a person follows them across Verify, Review and Chat.
 import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
+import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
+import { antigravity } from "../fixtures/antigravity.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
-import { addRepository, artifactize, createRelease, request, requests } from "../fixtures/repo.ts";
+import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
 import { exists, nativePath, readText, writeText } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
@@ -190,6 +193,42 @@ export const scenarios: Scenario[] = [
       await app.chat.viewShown("Graph");
       await app.chat.show("Conversation");
       await app.chat.says(CONTINUE_ANSWER);
+    },
+  }),
+  scenario({
+    id: "chat-agent-run",
+    title: "An ACP agent's conversation loaded from its CLI shows the Run its history links to, and a verify on the agent's own Artifactize server shows its Run reference; Open in Verify opens each Run",
+    journeys: ["J-CHAT-RUN", "J-CHAT-AGENT-SESSIONS"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      const saved = request(fixture).runId;
+      // The CLI's own MCP server, as a person configures one: not the server Chat hands it.
+      const own = JSON.stringify([cli(), "--state-dir", fixture.state, "mcp"]);
+      return { fixture, args: ["--repo", fixture.repo], data: { saved },
+        env: { ...native.env, DESKTOP_TEST_AGY_SAVED: "1", DESKTOP_TEST_AGY_SAVED_RUN: saved, DESKTOP_TEST_AGY_MCP: own } };
+    },
+    run: async (app, { data: { saved } }) => {
+      await app.mode("Chat");
+      await app.chat.discoverAgent("Antigravity");
+      await app.chat.trustWorkspace();
+      await app.chat.openAgentSession(AGY_SAVED_TITLE, "Antigravity");
+      await app.chat.says(AGY_SAVED_REPLY);
+      assert.deepEqual(await app.chat.runCards(1), [saved], "the loaded history refers to the terminal's Run");
+      await app.chat.openRun(saved);
+      await app.graph.titled(saved);
+      await app.mode("Chat");
+      await app.chat.send(AGY_VERIFY_PROMPT);
+      await app.chat.says(AGY_VERIFY_ANSWER);
+      const [first, started] = await app.chat.runCards(2);
+      assert.equal(first, saved);
+      assert.notEqual(started, saved, "the agent's verify refers to the Run it started");
+      await app.chat.openRun(started);
+      await app.graph.titled(started);
+      await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === started && entry.shown), "Open in Verify expanded the branch and selected the agent's Run");
     },
   }),
   scenario({
