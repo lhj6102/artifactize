@@ -291,10 +291,15 @@ async fn current_token_at(
     }
     let old = file.token;
     let refresh_token = old.refresh_token.clone().ok_or(LOGIN_EXPIRED)?;
-    crate::secret::history::publish(storage, [old.access_token.as_str(), &refresh_token])?;
+    let previous = [
+        Some(old.access_token.as_str()),
+        Some(&refresh_token),
+        file.id_token.as_deref(),
+    ];
+    crate::secret::history::publish(storage, previous.into_iter().flatten())?;
     let refreshed = refresh(root, &refresh_token).await.map_err(|mut error| {
         error.message =
-            crate::secret::Inventory::new([old.access_token.clone(), refresh_token.clone()])
+            crate::secret::Inventory::new(previous.into_iter().flatten().map(str::to_owned))
                 .scrub(&error.message);
         error
     })?;
@@ -308,7 +313,12 @@ async fn current_token_at(
         );
     }
     let refresh_token = refreshed.refresh_token.clone().unwrap_or(refresh_token);
-    crate::secret::history::publish(storage, [refreshed.access_token.as_str(), &refresh_token])?;
+    let next = [
+        Some(refreshed.access_token.as_str()),
+        Some(&refresh_token),
+        refreshed.id_token.as_deref(),
+    ];
+    crate::secret::history::publish(storage, next.into_iter().flatten())?;
     auth_file::write_back(path, &refreshed, &refresh_token)?;
     Ok(Token {
         access_token: refreshed.access_token,

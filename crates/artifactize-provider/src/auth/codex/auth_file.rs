@@ -102,6 +102,7 @@ impl From<AuthFileError> for TokenError {
 
 pub(super) struct FileToken {
     pub(super) token: Token,
+    pub(super) id_token: Option<String>,
     pub(super) expires_at: Option<Timestamp>,
 }
 
@@ -227,6 +228,7 @@ pub(super) fn read_auth_file_at(path: &Path) -> Result<Option<FileToken>, AuthFi
         .or_else(|| claims.account_id())
         .ok_or_else(|| unreadable("its token names no ChatGPT account"))?;
     Ok(Some(FileToken {
+        id_token: tokens.id_token.0,
         token: Token {
             access_token: access_token.to_owned(),
             refresh_token: tokens.refresh_token.0.filter(|token| !token.is_empty()),
