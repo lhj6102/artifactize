@@ -23,10 +23,42 @@ file=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 work=$(mktemp -d "${TMPDIR:-/tmp}/artifactize-desktop-smoke.XXXXXXXX")
 app_pid=
 registered_mac=false
+
+linux_app_running() {
+    for stat in /proc/[0-9]*/stat; do
+        IFS= read -r process 2>/dev/null <"$stat" || continue
+        # After the parenthesized command: state, parent PID, process group ID.
+        fields=${process##*) }
+        case $fields in Z\ * | X\ *) continue ;; esac
+        fields=${fields#* }
+        fields=${fields#* }
+        [ "${fields%% *}" != "$app_pid" ] || return 0
+    done
+    return 1
+}
+
 cleanup() {
-    # Linux starts the app in its own process group: AppRun keeps it as a descendant.
-    if [ -n "$app_pid" ]; then kill -- "-$app_pid" 2>/dev/null || kill "$app_pid" 2>/dev/null || true; fi
-    if [ -n "${xvfb_pid:-}" ]; then kill "$xvfb_pid" 2>/dev/null || true; fi
+    if [ -n "$app_pid" ]; then
+        if [ "$group" = setsid ]; then
+            # Stop AppRun, the app and WebKit before removing their writable home and state.
+            kill -TERM "-$app_pid" 2>/dev/null || kill "$app_pid" 2>/dev/null || true
+            # wait reaps only the direct child; the rest can still be shutting down.
+            i=0
+            while linux_app_running; do
+                i=$((i + 1))
+                if [ "$i" -eq 10 ]; then kill -KILL "-$app_pid" 2>/dev/null || true; fi
+                [ "$i" -lt 100 ] || fail "$format: app processes did not stop during cleanup"
+                sleep 0.1
+            done
+        else
+            kill "$app_pid" 2>/dev/null || true
+        fi
+        wait "$app_pid" 2>/dev/null || true
+    fi
+    if [ -n "${xvfb_pid:-}" ]; then
+        kill "$xvfb_pid" 2>/dev/null || true
+        wait "$xvfb_pid" 2>/dev/null || true
+    fi
     if [ -n "${mount:-}" ]; then hdiutil detach -quiet "$mount" || true; fi
     if [ "$registered_mac" = true ]; then sudo -n rm -f /etc/paths.d/artifactize; fi
     rm -rf "$work"
