@@ -1,5 +1,5 @@
 //! Catalog, trust, sign-in and plugin settings at the daemon seam.
-use super::model::{AgentId, ConfigOption};
+use super::model::{AgentId, ConfigOption, PromptCapabilities};
 use artifactize_provider::llm::models::ListedModel;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -150,6 +150,9 @@ pub enum AgentAvailability {
         version: Option<String>,
         models: Vec<ListedModel>,
         config_options: Vec<ConfigOption>,
+        /// What the agent accepts in a message besides text and links.
+        #[serde(default)]
+        prompt: PromptCapabilities,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]

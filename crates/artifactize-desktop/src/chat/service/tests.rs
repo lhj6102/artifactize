@@ -83,6 +83,7 @@ fn view(session: Session, state: TurnState, blocks: Vec<Block>) -> View {
     View {
         session,
         turns: vec![Turn {
+            attachments: Vec::new(),
             user: "Verify release notes".into(),
             blocks,
             state,

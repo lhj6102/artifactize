@@ -125,6 +125,13 @@ pub(super) enum Block {
     Thinking { thinking: String },
     #[serde(rename = "toolCall")]
     ToolCall(Call),
+    #[serde(rename = "image")]
+    Image {
+        #[serde(default)]
+        data: String,
+        #[serde(rename = "mimeType", default)]
+        mime_type: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -314,6 +321,10 @@ fn display_hunks(diff: &str) -> Option<Vec<(String, String)>> {
 
 pub(super) fn text_chunk(update: &str, text: impl AsRef<str>) -> Value {
     json!({"sessionUpdate":update, "content":{"type":"text", "text":text.as_ref()}})
+}
+
+fn image_chunk(update: &str, data: String, mime_type: String) -> Value {
+    json!({"sessionUpdate":update, "content":{"type":"image", "mimeType":mime_type, "data":data}})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -578,21 +589,23 @@ impl Conversation {
     pub(super) fn replay_message(&mut self, message: Message, cwd: &Path) -> Vec<Value> {
         let mut history = Vec::new();
         match message {
-            Message::User { content } => {
-                let text = match content {
-                    UserContent::Text(text) => text,
-                    UserContent::Blocks(blocks) => blocks
-                        .into_iter()
-                        .filter_map(|block| match block {
-                            Block::Text { text } => Some(text),
-                            _ => None,
-                        })
-                        .collect(),
-                };
-                if !text.is_empty() {
+            Message::User { content } => match content {
+                UserContent::Text(text) if !text.is_empty() => {
                     history.push(text_chunk("user_message_chunk", text));
                 }
-            }
+                UserContent::Text(_) => {}
+                UserContent::Blocks(blocks) => {
+                    history.extend(blocks.into_iter().filter_map(|block| match block {
+                        Block::Text { text } if !text.is_empty() => {
+                            Some(text_chunk("user_message_chunk", text))
+                        }
+                        Block::Image { data, mime_type } => {
+                            Some(image_chunk("user_message_chunk", data, mime_type))
+                        }
+                        _ => None,
+                    }));
+                }
+            },
             Message::Assistant { content, .. } => {
                 history.extend(content.into_iter().filter_map(|block| match block {
                     Block::Text { text } => Some(text_chunk("agent_message_chunk", text)),
@@ -601,6 +614,9 @@ impl Conversation {
                     }
                     Block::ToolCall(call) => {
                         self.call(&call.id, &call.name, &call.arguments, Status::Pending, cwd)
+                    }
+                    Block::Image { data, mime_type } => {
+                        Some(image_chunk("agent_message_chunk", data, mime_type))
                     }
                     Block::Other => None,
                 }))
@@ -682,6 +698,7 @@ pub(super) struct Resource {
     uri: String,
     mime_type: Option<String>,
     text: Option<String>,
+    blob: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -708,13 +725,30 @@ pub(super) fn prompt(blocks: Vec<Value>) -> super::Result<Value> {
             }),
             PromptBlock::ResourceLink { uri } => message.push_str(&format!("\n[Context] {uri}")),
             PromptBlock::Resource { resource } => {
+                // Pi reads images beside the message; any other file's data it cannot read.
+                if let (Some(mime), Some(blob)) = (&resource.mime_type, &resource.blob)
+                    && mime.starts_with("image/")
+                {
+                    images.push(Image {
+                        kind: "image",
+                        mime_type: mime.clone(),
+                        data: blob.clone(),
+                    });
+                }
                 message.push_str(&format!("\n[Embedded Context] {}", resource.uri));
-                if let Some(mime) = resource.mime_type {
+                if let Some(mime) = &resource.mime_type {
                     message.push_str(&format!(" ({mime})"));
                 }
                 if let Some(text) = resource.text {
                     message.push('\n');
                     message.push_str(&text);
+                } else if resource.blob.is_some()
+                    && !resource
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.starts_with("image/"))
+                {
+                    message.push_str(" not readable by Pi");
                 }
             }
             PromptBlock::Audio { mime_type } => {

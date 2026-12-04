@@ -504,35 +504,86 @@ pub enum ChatToolContent {
 /// Images the conversation shows inline; any other type is named, never rendered.
 const INLINE_IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
+impl From<client::ContentBlock> for ChatToolContent {
+    fn from(content: client::ContentBlock) -> Self {
+        match content {
+            client::ContentBlock::Text { text, truncated } => Self::Text { text, truncated },
+            client::ContentBlock::Image {
+                mime_type, data, ..
+            } => Self::Image {
+                data: data.filter(|_| INLINE_IMAGES.contains(&mime_type.as_str())),
+                mime_type,
+            },
+            client::ContentBlock::Audio { mime_type, .. } => Self::Audio { mime_type },
+            client::ContentBlock::ResourceLink(link) => Self::Link {
+                uri: link.uri,
+                label: link.label,
+            },
+            client::ContentBlock::Resource {
+                uri,
+                mime_type,
+                text,
+                truncated,
+                ..
+            } => Self::Resource {
+                uri,
+                mime_type,
+                text,
+                truncated,
+            },
+        }
+    }
+}
+
+/// Something the person attaches to a message, as the composer read it.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatAttachment {
+    /// An image, its bytes base64.
+    Image { mime_type: String, data: String },
+    /// A text file, by its name, with its text.
+    File {
+        name: String,
+        mime_type: Option<String>,
+        text: String,
+    },
+    /// A link, sent as it was written and never opened by the app.
+    Link { uri: String },
+}
+
+impl From<ChatAttachment> for client::ContentBlock {
+    fn from(attachment: ChatAttachment) -> Self {
+        match attachment {
+            ChatAttachment::Image { mime_type, data } => Self::Image {
+                mime_type,
+                data: Some(data),
+                uri: None,
+            },
+            // The file is known by its name alone: the window never learns where it lies.
+            ChatAttachment::File {
+                name,
+                mime_type,
+                text,
+            } => Self::Resource {
+                uri: name,
+                mime_type,
+                text: Some(text),
+                blob: None,
+                truncated: false,
+            },
+            ChatAttachment::Link { uri } => Self::ResourceLink(client::Link { uri, label: None }),
+        }
+    }
+}
+
 impl From<client::ToolContent> for ChatToolContent {
     fn from(item: client::ToolContent) -> Self {
         match item {
-            client::ToolContent::Content { content } => match content {
-                client::ContentBlock::Text { text, truncated } => Self::Text { text, truncated },
-                client::ContentBlock::Image {
-                    mime_type, data, ..
-                } => Self::Image {
-                    data: data.filter(|_| INLINE_IMAGES.contains(&mime_type.as_str())),
-                    mime_type,
-                },
-                client::ContentBlock::Audio { mime_type, .. } => Self::Audio { mime_type },
-                client::ContentBlock::ResourceLink(link) => Self::Link {
-                    uri: link.uri,
-                    label: link.label,
-                },
-                client::ContentBlock::Resource {
-                    uri,
-                    mime_type,
-                    text,
-                    truncated,
-                    ..
-                } => Self::Resource {
-                    uri,
-                    mime_type,
-                    text,
-                    truncated,
-                },
-            },
+            client::ToolContent::Content { content } => content.into(),
             client::ToolContent::Diff(diff) => Self::Diff { diff: diff.into() },
             client::ToolContent::Terminal {
                 output, truncated, ..
@@ -692,6 +743,10 @@ pub enum ChatBlock {
     Notice {
         text: String,
     },
+    /// A message's image, audio, resource or link, in its place among the message's text.
+    Content {
+        content: ChatToolContent,
+    },
     Handoff {
         from: String,
         to: String,
@@ -782,6 +837,9 @@ impl From<client::Block> for ChatBlock {
                 content: content.into_iter().map(Into::into).collect(),
             },
             client::Block::Notice { text } => Self::Notice { text },
+            client::Block::Content { content } => Self::Content {
+                content: content.into(),
+            },
             client::Block::Task { task } => Self::Notice {
                 text: task
                     .message
@@ -827,6 +885,8 @@ impl From<client::TurnState> for ChatTurnState {
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurn {
     pub user: String,
+    /// What the person attached to the message, in order.
+    pub attachments: Vec<ChatToolContent>,
     pub blocks: Vec<ChatBlock>,
     pub state: ChatTurnState,
 }
@@ -1341,6 +1401,7 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
         }
         shown.push(ChatTurn {
             user: turn.user,
+            attachments: turn.attachments.into_iter().map(Into::into).collect(),
             blocks,
             state: turn.state.into(),
         });
@@ -1356,12 +1417,14 @@ pub async fn chat_send(
     app: tauri::State<'_, App>,
     id: SessionKey,
     text: String,
+    attachments: Vec<ChatAttachment>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSendResult, Failure> {
     let request = Request::Send {
         id: session_id(id),
         text,
         target: selection.map(TryInto::try_into).transpose()?,
+        attachments: attachments.into_iter().map(Into::into).collect(),
     };
     match app.chat.call(request).await.map_err(Failure::Action)? {
         Reply::Accepted => Ok(ChatSendResult::Accepted),
@@ -1626,6 +1689,7 @@ mod tests {
         };
         let turn = |blocks| Turn {
             user: "verify".into(),
+            attachments: Vec::new(),
             blocks,
             state: TurnState::Completed,
         };

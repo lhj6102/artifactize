@@ -81,6 +81,9 @@ pub enum Block {
     Notice {
         text: String,
     },
+    Content {
+        content: artifactize_chat_client::ContentBlock,
+    },
     Task {
         task: artifactize_chat_client::Task,
     },
@@ -123,6 +126,8 @@ pub enum TurnState {
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
     pub user: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<artifactize_chat_client::ContentBlock>,
     pub blocks: Vec<Block>,
     pub state: TurnState,
 }
@@ -137,10 +142,11 @@ struct Fold {
 }
 
 impl Fold {
-    fn new(user: String) -> Self {
+    fn new(user: String, attachments: Vec<artifactize_chat_client::ContentBlock>) -> Self {
         Self {
             turn: Turn {
                 user,
+                attachments,
                 blocks: Vec::new(),
                 state: TurnState::Interrupted,
             },
@@ -338,6 +344,11 @@ impl Fold {
             Kind::Notice { text } => {
                 blocks.push(Block::Notice { text: text.clone() });
             }
+            Kind::AcpContent { content } => {
+                blocks.push(Block::Content {
+                    content: content.clone(),
+                });
+            }
             Kind::Handoff(handoff) => {
                 blocks.push(Block::Handoff {
                     from: handoff.from.clone(),
@@ -514,7 +525,13 @@ pub(super) fn turns(
     {
         let Some(send) = event.send else { continue };
         if let Kind::Send(start) = &event.kind {
-            turns.insert(send, Fold::new(start.text.clone().unwrap_or_default()));
+            turns.insert(
+                send,
+                Fold::new(
+                    start.text.clone().unwrap_or_default(),
+                    start.attachments.clone(),
+                ),
+            );
         } else if let Some(fold) = turns.get_mut(&send) {
             fold.event(event);
         }

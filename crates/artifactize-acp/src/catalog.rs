@@ -575,6 +575,9 @@ pub enum AgentAvailability {
         version: Option<String>,
         models: Vec<ListedModel>,
         config_options: Vec<ConfigOption>,
+        /// What the agent accepts in a prompt besides text and links.
+        #[serde(default)]
+        prompt: crate::PromptCapabilities,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -989,6 +992,7 @@ fn scrub_availability(
             version,
             models,
             config_options,
+            prompt,
         } => {
             let Some(executable) = path(executable) else {
                 return AgentAvailability::Failed {
@@ -1011,6 +1015,7 @@ fn scrub_availability(
                     })
                     .collect(),
                 config_options: super::transport::redact_options(&config_options, redactor),
+                prompt,
             }
         }
         AgentAvailability::NotSetUp {
@@ -1262,11 +1267,12 @@ async fn run_live_probe(
     let version_str = detected_version;
     match result {
         // Return agent-advertised models and options only after redaction.
-        Ok((models, config_options)) => AgentAvailability::Ready {
+        Ok((models, config_options, prompt)) => AgentAvailability::Ready {
             executable: executable.to_path_buf(),
             version: version_str,
             models,
             config_options,
+            prompt,
         },
         Err(problem) => {
             let classified = if stderr_text.contains(super::wire::AUTH_LINK_MARKER) {

@@ -115,6 +115,8 @@ struct Rerouted {
 )]
 pub(super) enum Item {
     UserMessage {
+        #[serde(default)]
+        id: Option<String>,
         content: Vec<Input>,
     },
     AgentMessage {
@@ -563,11 +565,27 @@ impl Item {
         }
     }
 
+    /// What the saved item showed, each message's chunks naming the item they came from so two
+    /// saved messages of one role stay two.
     pub(super) fn history(self) -> Vec<Value> {
-        if let Self::UserMessage { content } = self {
-            return content.into_iter().filter_map(Input::history).collect();
+        let message = match &self {
+            Self::UserMessage { id, .. } => id.clone(),
+            Self::AgentMessage { id, .. } | Self::Reasoning { id, .. } | Self::Plan { id, .. } => {
+                Some(id.clone())
+            }
+            _ => None,
+        };
+        let mut updates: Vec<Value> = if let Self::UserMessage { content, .. } = self {
+            content.into_iter().filter_map(Input::history).collect()
+        } else {
+            Events::default().completed(&self).into_iter().collect()
+        };
+        if let Some(message) = message {
+            for update in &mut updates {
+                update["messageId"] = json!(message);
+            }
         }
-        Events::default().completed(&self).into_iter().collect()
+        updates
     }
 
     fn tool(&self, completed: bool) -> Option<(Tool, &'static str, Vec<Value>)> {

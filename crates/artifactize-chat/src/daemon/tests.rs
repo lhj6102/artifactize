@@ -192,7 +192,8 @@ async fn running_turn_outlives_the_idle_limit_after_its_client_disconnects() {
                 .call(Request::Send {
                     id: session.id.clone(),
                     text: "Finish after the gate opens.".into(),
-                    target: None
+                    target: None,
+                    attachments: Vec::new(),
                 })
                 .await
                 .unwrap(),

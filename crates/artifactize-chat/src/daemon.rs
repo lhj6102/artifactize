@@ -359,8 +359,13 @@ impl Daemon {
             Request::Read { .. } | Request::Attach { .. } => {
                 unreachable!("replay owns its RPC stream")
             }
-            Request::Send { id, text, target } => match chat
-                .send(&parse_id(&id)?, text, optional_target(target)?)
+            Request::Send {
+                id,
+                text,
+                target,
+                attachments,
+            } => match chat
+                .send(&parse_id(&id)?, text, attachments, optional_target(target)?)
                 .await
             {
                 Ok(()) => Reply::Accepted,

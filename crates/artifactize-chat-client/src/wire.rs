@@ -97,6 +97,9 @@ pub enum Request {
         id: SessionId,
         text: String,
         target: Option<Target>,
+        /// Images, files and links sent with the text, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentBlock>,
     },
     Stop {
         id: SessionId,

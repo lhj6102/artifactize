@@ -111,6 +111,7 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
     Ok(match kind {
         Kind::Send(send) => vec![Item::User {
             text: send.text.unwrap_or_default(),
+            attachments: send.attachments,
         }],
         Kind::Answer(answer) => vec![Item::TurnEnded {
             state: match answer {
@@ -211,6 +212,7 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
             summary: data.summary,
         })],
         Kind::Notice { text } => vec![block(Block::Notice { text })],
+        Kind::AcpContent { content } => vec![block(Block::Content { content })],
         Kind::Links { links } => vec![block(Block::Links { links })],
         Kind::Task(task) => vec![block(Block::Task { task })],
         Kind::Message(message) | Kind::ToolOutcome(message) => match message.message() {

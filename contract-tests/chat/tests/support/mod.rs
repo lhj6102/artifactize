@@ -562,6 +562,7 @@ impl Fixture {
                 id: id.clone(),
                 text: text.into(),
                 target: None,
+                attachments: Vec::new(),
             })
             .await
             .unwrap();

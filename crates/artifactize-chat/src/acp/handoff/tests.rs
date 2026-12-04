@@ -8,6 +8,7 @@ use crate::{
 fn handoff_includes_prose_and_completed_tool_summaries_but_excludes_thoughts_diffs_and_permissions()
 {
     let turns = vec![Turn {
+        attachments: Vec::new(),
         user: "Fix checkout rounding".into(),
         blocks: vec![
             Block::Thought {
@@ -80,6 +81,7 @@ fn handoff_respects_128_kib_cap_keeping_newest_turns() {
     let large_text = "x".repeat(40 * 1024);
     let turns: Vec<Turn> = (1..=6)
         .map(|i| Turn {
+            attachments: Vec::new(),
             user: format!("Prompt {i}"),
             blocks: vec![Block::Text {
                 text: format!("Answer {i}: {large_text}"),
@@ -97,6 +99,7 @@ fn handoff_respects_128_kib_cap_keeping_newest_turns() {
 fn single_oversized_turn_is_truncated_and_preserved_within_128_kib() {
     let huge = "y".repeat(200 * 1024);
     let turns = vec![Turn {
+        attachments: Vec::new(),
         user: "Explain the diff".into(),
         blocks: vec![Block::Text { text: huge }],
         state: TurnState::Completed,

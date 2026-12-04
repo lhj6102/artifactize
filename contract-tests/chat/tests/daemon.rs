@@ -278,6 +278,7 @@ async fn detached_turn(
             id: id.clone(),
             text: "disconnected fixture".into(),
             target: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -285,7 +286,7 @@ async fn detached_turn(
         matches!(sent, Reply::Accepted),
         "CD-SURVIVES-CLIENTS: start the turn before disconnecting"
     );
-    observed(&mut attached, |event| matches!(event, Follow::Change { item: Item::User { text }, .. } if text == "disconnected fixture")).await;
+    observed(&mut attached, |event| matches!(event, Follow::Change { item: Item::User { text, .. }, .. } if text == "disconnected fixture")).await;
     let saw = |role| {
         support::Observations::read(observations)
             .into_iter()
@@ -559,7 +560,7 @@ async fn check_permission_answers(
         let event = next(&mut attached).await;
         match &event {
             Follow::Change {
-                item: Item::User { text },
+                item: Item::User { text, .. },
                 ..
             } if text == prompt => prefix.push("user"),
             Follow::Change {
@@ -872,7 +873,7 @@ fn record_change(seen: &mut Vec<(u64, Ordered)>, event: &Follow) {
         return;
     };
     let item = match item {
-        Item::User { text } => Ordered::User(text.clone()),
+        Item::User { text, .. } => Ordered::User(text.clone()),
         Item::TextDelta {
             text,
             thought: false,
@@ -1767,6 +1768,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             id: id.clone(),
             text: "permission fixture".into(),
             target: None,
+            attachments: Vec::new(),
         };
         assert!(matches!(remote.call(send).await.unwrap(), Reply::Accepted));
         let (local_wait, remote_wait) = tokio::join!(

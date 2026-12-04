@@ -8,6 +8,7 @@ import {
   call,
   message,
   type BranchKey,
+  type ChatAgentAccepts,
   type ChatBranch,
   type ChatAgentSession,
   type ChatAgentSessions,
@@ -20,10 +21,15 @@ import {
 } from "../ipc/client";
 import { keyOf } from "../monitor/monitor-state.svelte";
 import { providerEntries, readAgent, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
+import { overBound, type Attached } from "./attachments";
 
 class Composer {
   draft = $state("");
   shown = $derived(this.draft);
+  /** What goes with the next message, in the order it was attached. */
+  attached = $state.raw<Attached[]>([]);
+  /** Why the last thing attached could not be. */
+  problem = $state<string | null>(null);
   #revision = 0;
 
   type(text: string): void {
@@ -32,12 +38,27 @@ class Composer {
     this.shown = text;
   }
 
+  attach(next: Attached): void {
+    this.problem = overBound(this.attached, next);
+    if (this.problem === null) this.attached = [...this.attached, next];
+  }
+
+  detach(at: number): void {
+    this.attached = this.attached.filter((_, index) => index !== at);
+    this.problem = null;
+  }
+
+  /** The message leaves the composer; a message the library did not take comes back. */
   begin(): (accepted: boolean) => void {
     const at = this.#revision;
+    const sent = this.attached;
     this.shown = "";
+    this.attached = [];
+    this.problem = null;
     return (accepted) => {
       if (at === this.#revision && (accepted || this.draft === "")) this.draft = "";
       this.shown = this.draft;
+      if (!accepted && this.attached.length === 0) this.attached = sent;
     };
   }
 }
@@ -68,7 +89,10 @@ export class ChatModeState {
   readonly sending = new SvelteMap<string, boolean>();
   readonly stopping = new SvelteMap<string, boolean>();
   readonly choosing = new SvelteMap<string, boolean>();
-  readonly rejected = new SvelteMap<string, { text: string; reason: string }>();
+  readonly rejected = new SvelteMap<string, { text: string; attached: Attached[]; reason: string }>();
+  /** What each agent said it reads in a message besides text and links, by agent ID. */
+  readonly accepts = new SvelteMap<string, ChatAgentAccepts>();
+  readonly #learning = new SvelteSet<string>();
   readonly respondingPermission = new SvelteSet<string>();
   readonly #marking = new SvelteSet<string>();
   /** The agents and API providers for the picker menu. */
@@ -330,9 +354,22 @@ export class ChatModeState {
       if (mine !== this.#reads || this.selected !== id) return;
       this.view = view;
       if (view.activity === "idle") this.stopping.delete(id);
+      if (view.session.target?.engine === "acp") void this.#learnAccepts(view.session.target.agent);
       if (acknowledge) this.acknowledge();
     } catch (failure) {
       if (mine === this.#reads && this.selected === id) this.error = message(failure);
+    }
+  }
+
+  /** Learn once what `agent` reads in a message, from its listing (the library keeps it warm). */
+  async #learnAccepts(agent: string): Promise<void> {
+    if (this.accepts.has(agent) || this.#learning.has(agent)) return;
+    this.#learning.add(agent);
+    try {
+      const availability = await readAgent(this.ipc, agent);
+      if (availability.kind === "ready") this.accepts.set(agent, availability.accepts);
+    } finally {
+      this.#learning.delete(agent);
     }
   }
 
@@ -378,13 +415,21 @@ export class ChatModeState {
     const composer = this.composer(id);
     if (!composer) return;
     const text = composer.shown;
+    const attached = composer.attached;
     if (text.trim() === "" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     const view = this.view?.session.id === id ? this.view : null;
     this.sending.set(id, true);
     this.rejected.delete(id);
     const finish = composer.begin();
     try {
-      const outcome = await call(this.ipc.chatSend(id, text, null));
+      const outcome = await call(
+        this.ipc.chatSend(
+          id,
+          text,
+          attached.map(({ attachment }) => attachment),
+          null,
+        ),
+      );
       if (outcome.kind === "trustRequired") {
         finish(false);
         this.trustPrompt = {
@@ -405,7 +450,7 @@ export class ChatModeState {
       void this.list();
     } catch (failure) {
       finish(false);
-      this.rejected.set(id, { text, reason: message(failure) });
+      this.rejected.set(id, { text, attached, reason: message(failure) });
     } finally {
       this.sending.delete(id);
     }
@@ -464,6 +509,7 @@ export class ChatModeState {
     const composer = this.composer(id);
     if (!rejected || !composer || composer.shown !== "") return;
     composer.type(rejected.text);
+    if (composer.attached.length === 0) composer.attached = rejected.attached;
     this.rejected.delete(id);
   }
 
@@ -541,6 +587,7 @@ export class ChatModeState {
       await Promise.all([
         ...listedAgents.map(async (entry) => {
           const availability = await readAgent(this.ipc, entry.id);
+          if (availability.kind === "ready") this.accepts.set(entry.id, availability.accepts);
           if (mine === this.#providerReads) {
             this.agents = this.agents.map((item) => (item.entry.id === entry.id ? { entry, availability } : item));
           }

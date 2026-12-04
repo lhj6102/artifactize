@@ -179,7 +179,7 @@ function backend() {
           state.running = true;
           state.turns = [
             ...state.turns,
-            { user: (args as { text: string }).text, blocks: [], state: { kind: "running" } },
+            { attachments: [], user: (args as { text: string }).text, blocks: [], state: { kind: "running" } },
           ];
           return { kind: "accepted" } satisfies ChatSendResult;
         case "chat_permission_respond":
@@ -257,6 +257,7 @@ function backend() {
                 ],
               },
             ],
+            accepts: { images: true, files: true },
           } satisfies ChatAgentAvailability;
         }
         case "providers_list":
@@ -318,7 +319,7 @@ it("lists sessions by project, sends a message and shows the turn as the library
   await screen.findByRole("button", { name: "Stop (Esc)" });
   expect(composer.value).toBe("");
   state.turns = [{
-    user: "Fix it and verify.",
+    attachments: [], user: "Fix it and verify.",
     blocks: [
       { kind: "text", text: "Looking at the total." },
       tool({ name: "edit", arguments: JSON.stringify({ path: "checkout/total.ts", old_text: "a", new_text: "b\nc" }), output: "ok", failed: false, toolKind: "edit", summary: "edit checkout/total.ts +2 −1" }),
@@ -343,7 +344,7 @@ it("lists sessions by project, sends a message and shows the turn as the library
 it("stops a running turn, which ends marked as stopped", async () => {
   const { state } = backend();
   state.running = true;
-  state.turns = [{ user: "Go", blocks: [tool({ name: "read", arguments: '{"path":"a.ts"}', output: null, failed: null, status: "running", toolKind: "read", summary: "read a.ts" })], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [tool({ name: "read", arguments: '{"path":"a.ts"}', output: null, failed: null, status: "running", toolKind: "read", summary: "read a.ts" })], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   // A tool still running reads in the present tense.
@@ -556,6 +557,7 @@ it("keeps the typed draft and enables the first Send only after a target is pick
     expect(calls.find(({ cmd }) => cmd === "chat_send")?.args).toEqual({
       id: session.id,
       text: "My first draft",
+      attachments: [],
       selection: null,
     }),
   );
@@ -608,7 +610,7 @@ it("opens a Run origin in Conversation even when the session was saved in Graph"
   const { calls, state } = backend();
   state.session = { ...session, view: "graph" };
   state.turns = [{
-    user: "Verify it", state: { kind: "completed" },
+    attachments: [], user: "Verify it", state: { kind: "completed" },
     blocks: [{ kind: "run", card: { id: "run-9", state: "green", failed: [], waiting: [] } }],
   }];
   const { app } = show();
@@ -698,7 +700,7 @@ const tool = (overrides: Partial<Extract<ChatBlock, { kind: "tool" }>> = {}): Ch
 it("folds consecutive routine successes, leaves pending and failed tools and Runs visible, and opens kept details", async () => {
   const { state } = backend();
   state.running = true;
-  state.turns = [{ user: "Go", state: { kind: "running" }, blocks: [
+  state.turns = [{ attachments: [], user: "Go", state: { kind: "running" }, blocks: [
     tool(), tool({ summary: "read two.ts" }),
     tool({ name: "run_command", toolKind: "command", summary: "ran cargo test", exitCode: 0, output: "first\n…\nlast", omittedLines: 38, outputTruncated: true }),
     tool({ summary: "read now.ts", output: null, failed: null, status: "running" }),
@@ -730,7 +732,7 @@ it("shows what an agent reported about a tool in its order: every diff, live out
   const { state } = backend();
   state.running = true;
   const diff = (path: string, newText: string) => ({ kind: "diff" as const, diff: { path, oldText: "old", newText, truncated: false } });
-  state.turns = [{ user: "Go", state: { kind: "running" }, blocks: [
+  state.turns = [{ attachments: [], user: "Go", state: { kind: "running" }, blocks: [
     tool({ name: "Edit two files", title: "Edit two files", toolKind: "edit", summary: "Edit two files", output: null, content: [
       { kind: "text", text: "Planning the edit", truncated: false },
       diff("a.rs", "first change"),
@@ -774,7 +776,7 @@ it("renders only the supported Markdown, opens its link through IPC and copies c
   try {
     const { calls, state } = backend();
     const literal = "  ## User content [not a link](https://example.org)\n";
-    state.turns = [{ user: literal, state: { kind: "completed" }, blocks: [{ kind: "text", text: [
+    state.turns = [{ attachments: [], user: literal, state: { kind: "completed" }, blocks: [{ kind: "text", text: [
       "A paragraph with `some_code` and [Reference](https://example.org/docs).", "", "- One", "- Two", "", "2. Ordered", "3. Items", "",
       "```ts", "  item()", "    other()", "```", "", "<img src=x onerror=alert(1)>", "", "# Literal heading", "", "[Unsafe](javascript:alert(1))",
     ].join("\n") }] }];
@@ -836,7 +838,7 @@ it("shows Stopping until the turn settles, including after the stop request has 
   state.running = true;
   let stop!: (value: boolean) => void;
   state.stop = () => new Promise((resolve) => { stop = resolve; });
-  state.turns = [{ user: "Go", blocks: [], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
@@ -859,7 +861,7 @@ it("shows a stop failure and an interrupted turn without resending it", async ()
   const { state, calls } = backend();
   state.running = true;
   state.stop = async () => { throw { kind: "action", message: "Unable to request a stop." }; };
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "Partial answer" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "Partial answer" }], state: { kind: "running" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   await fireEvent.click(await screen.findByRole("button", { name: "Stop (Esc)" }));
@@ -892,7 +894,7 @@ it("keeps where a session is read across streaming, sessions and views, and foll
   await fireEvent.scroll(log);
   await screen.findByRole("button", { name: "Scroll to end" });
   height = 1000;
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "A new answer" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "A new answer" }], state: { kind: "running" } }];
   await emit("session-changed", { session: session.id });
   await screen.findByText("A new answer");
   expect(log.scrollTop).toBe(125);
@@ -920,7 +922,7 @@ it("keeps where a session is read across streaming, sessions and views, and foll
   // to the end when a streaming chunk arrives in the same frame.
   log.scrollTop = 250;
   height = 1400;
-  state.turns = [{ user: "Go", blocks: [{ kind: "text", text: "Streamed while scrolling up" }], state: { kind: "running" } }];
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "Streamed while scrolling up" }], state: { kind: "running" } }];
   await emit("session-changed", { session: session.id });
   await screen.findByText("Streamed while scrolling up");
   await screen.findByRole("button", { name: "Scroll to end" });
@@ -962,7 +964,7 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
     view: "graph",
     target: { engine: "direct", backend: { kind: "builtin", provider: "openai" }, model: "gpt-5-codex", effort: "high" },
   };
-  state.turns = [{ user: "Earlier work", blocks: [{ kind: "text", text: "Done before." }], state: { kind: "completed" } }];
+  state.turns = [{ attachments: [], user: "Earlier work", blocks: [{ kind: "text", text: "Done before." }], state: { kind: "completed" } }];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const graph = await screen.findByRole("region", { name: "Current" });
@@ -977,7 +979,7 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
   expect(head.getAttribute("aria-expanded")).toBe("true");
   expect(within(head).getByLabelText("Running")).toBeTruthy();
   // The reply streams into the card, the newest message's alone.
-  state.turns = [state.turns[0], { user: "Rename the total", blocks: [{ kind: "text", text: "Renamed it." }], state: { kind: "completed" } }];
+  state.turns = [state.turns[0], { attachments: [], user: "Rename the total", blocks: [{ kind: "text", text: "Renamed it." }], state: { kind: "completed" } }];
   state.running = false;
   await emit("session-changed", { session: session.id });
   await within(card).findByText("Renamed it.");
@@ -1001,8 +1003,8 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
 it("finds text in the conversation from the stage header, steps through its places and closes with Esc", async () => {
   const { state } = backend();
   state.turns = [
-    { user: "Apply the discount", blocks: [{ kind: "text", text: "The DISCOUNT is applied twice." }], state: { kind: "completed" } },
-    { user: "Thanks", blocks: [{ kind: "text", text: "No other discount remains." }], state: { kind: "completed" } },
+    { attachments: [], user: "Apply the discount", blocks: [{ kind: "text", text: "The DISCOUNT is applied twice." }], state: { kind: "completed" } },
+    { attachments: [], user: "Thanks", blocks: [{ kind: "text", text: "No other discount remains." }], state: { kind: "completed" } },
   ];
   show();
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
@@ -1110,7 +1112,7 @@ it("asks for Workspace Trust on trustRequired and retries send automatically aft
       };
     }
     state.running = true;
-    state.turns = [{ user: "Run ACP", blocks: [], state: { kind: "running" } }];
+    state.turns = [{ attachments: [], user: "Run ACP", blocks: [], state: { kind: "running" } }];
     return { kind: "accepted" };
   };
   show();
@@ -1157,7 +1159,7 @@ it("sends the trusted message even when a read during the refused send still say
       };
     }
     state.running = true;
-    state.turns = [{ user: text, blocks: [], state: { kind: "running" } }];
+    state.turns = [{ attachments: [], user: text, blocks: [], state: { kind: "running" } }];
     return { kind: "accepted" };
   };
   show();
@@ -1183,7 +1185,7 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   };
   state.turns = [
     {
-      user: "Check and patch",
+      attachments: [], user: "Check and patch",
       state: { kind: "waitingPermission" },
       blocks: [
         { kind: "handoff", from: "Direct (codex)", to: "ACP (antigravity)", summary: "Prior context" },

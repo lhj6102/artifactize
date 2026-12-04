@@ -220,6 +220,28 @@ pub enum ContentBlock {
     },
 }
 
+/// What an agent accepts in a prompt besides text and resource links, as its `initialize`
+/// advertised it (ACP `promptCapabilities`). Only these kinds are ever offered or sent to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
+/// Who a conversation message's content is from: the user, the agent's reply or its thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageRole {
+    User,
+    Agent,
+    Thought,
+}
+
 /// One item of what an agent reported about a tool call, in the order it sent them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(

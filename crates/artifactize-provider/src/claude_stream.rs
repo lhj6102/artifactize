@@ -229,6 +229,11 @@ pub enum UserBlock {
     Text {
         text: String,
     },
+    /// An image the user pasted; its `source` as Claude Code saved it (base64 or a URL).
+    Image {
+        #[serde(default)]
+        source: Value,
+    },
     #[serde(
         alias = "mcp_tool_result",
         alias = "web_fetch_tool_result",

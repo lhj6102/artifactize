@@ -459,7 +459,10 @@ async fn run<D, F, Fut>(
         let result = match request["method"].as_str() {
             Some("initialize") => Ok(json!({
                 "protocolVersion": crate::wire::PROTOCOL_VERSION,
-                "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{},"close":{}}, "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
+                "agentCapabilities": {"loadSession":true, "sessionCapabilities":{"list":{},"load":{},"resume":{},"close":{}},
+                    // Every bridge hands images and embedded files to its CLI (`Driver::prompt`).
+                    "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
+                    "_meta":{"systemPrompt":{"append":kind != Kind::Pi}}},
                 "authMethods": [],
             })),
             Some("session/list") if matches_cwd() => {
