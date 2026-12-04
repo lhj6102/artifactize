@@ -279,7 +279,7 @@ impl VerifiedAcpLaunch {
         if let Some(kind) = native::Kind::of(&self.spec) {
             return bundled::start(self, worktree, inventory, kind, register).await;
         }
-        let (io, process, redactor) = self.admit(worktree, inventory, &[], None, register).await?;
+        let (io, process, redactor) = self.admit(worktree, inventory, None, register).await?;
         let connection = Connection::with_workspace_authority(
             &self.spec,
             io.stdout,
@@ -300,8 +300,7 @@ impl VerifiedAcpLaunch {
         &self,
         worktree: &Path,
         inventory: &Inventory,
-        session_args: &[OsString],
-        expected_workspace: Option<platform::FileIdentity>,
+        session: Option<(native::Invocation, platform::FileIdentity)>,
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
         let spec = &self.spec;
@@ -323,16 +322,20 @@ impl VerifiedAcpLaunch {
         })?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        if expected_workspace.is_some_and(|expected| expected != workspace) {
+        if session
+            .as_ref()
+            .is_some_and(|(_, expected)| *expected != workspace)
+        {
             return Err(Problem::Failed(
                 "ACP worktree changed before opening the bundled session.".into(),
             ));
         }
-        let stage = launcher.stage.map(Arc::new);
-        let script = stage.as_ref();
-        // Only typed native session selectors are added; the executable, launch flags,
-        // staging, and worktree all came from the checked launch plan.
-        launcher.args.extend_from_slice(session_args);
+        let mut stages: Vec<_> = launcher.stage.into_iter().map(Arc::new).collect();
+        if let Some((session, _)) = session {
+            // Add only native session selectors and privately staged, host-generated configuration.
+            launcher.args.extend(session.args);
+            stages.extend(session.stage.map(Arc::new));
+        }
         let launch = Launch {
             executable: launcher.executable,
             cwd: worktree,
@@ -344,8 +347,8 @@ impl VerifiedAcpLaunch {
             .spawn_native_registered(Console::Inherit, async |admission| {
                 let registration = register(admission.identity)?;
                 let live = LiveChild::identify(admission)?;
-                if let Some(script) = script {
-                    platform::script_stage::Stage::verify_async(script).await?;
+                for stage in &stages {
+                    platform::script_stage::Stage::verify_async(stage).await?;
                 }
                 if trust::check_trust(
                     &self.state,
@@ -391,7 +394,7 @@ impl VerifiedAcpLaunch {
             worktree: worktree.to_owned(),
             workspace,
             environment,
-            stage,
+            stages,
             live,
         });
         Ok((
@@ -414,7 +417,7 @@ pub(crate) struct WorkspaceAuthority {
     worktree: PathBuf,
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
-    stage: Option<Arc<platform::script_stage::Stage>>,
+    stages: Vec<Arc<platform::script_stage::Stage>>,
     live: LiveChild,
 }
 
@@ -424,7 +427,7 @@ impl WorkspaceAuthority {
     }
 
     fn check_live(&self) -> std::io::Result<()> {
-        if let Some(stage) = &self.stage {
+        for stage in &self.stages {
             stage.verify()?;
         }
         self.live.check()

@@ -101,6 +101,8 @@ Chat uses the [Artifactize MCP server](../reference/cli-and-mcp.md#mcp-stdio-ser
 
 Apply it with `artifactize-chat plugins --configure chat-plugins.json`. This replaces the Chat account's whole plugin list; keep the entries you still want in the array. `artifactize-chat plugins` shows the saved list. This does not change plugins in Claude Code or Codex.
 
+For Pi, use an up-to-date release with its built-in MCP extension enabled. Chat reports if it can't make the plugins available and doesn't change Pi's configuration.
+
 Ask the agent to verify your work. A completed Task does not mean the Run passed. Keep the Run ID it gives you and use Verify or `artifactize run show RUN_ID` to inspect the result where the Run was submitted. The Chat turn and its MCP Task are separate from the Run: ending the conversation or cancelling the Task does not cancel the Run. If the Run reaches `YELLOW`, complete the pending sign-offs in **Review**, not in Chat.
 
 ## Verify: branches and timelines {#pane}

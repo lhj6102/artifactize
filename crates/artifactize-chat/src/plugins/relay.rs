@@ -10,9 +10,11 @@ use artifactize_chat_client::{
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -206,7 +208,7 @@ impl ServerHandler for Server {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let turn = &self.route.turn;
         let inventory = crate::inventory(&turn.state);
@@ -217,7 +219,7 @@ impl ServerHandler for Server {
                 Ok(skills.call(request.arguments, &inventory))
             }
             Tools::Plugin { plugin, host } => tokio::select! {
-                result = invoke_plugin(turn, host.clone(), plugin, request) => result,
+                result = with_progress(context, invoke_plugin(turn, host.clone(), plugin, request)) => result,
                 _ = self.route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
             },
             _ => Err("No such Chat skill tool is available.".into()),
@@ -225,6 +227,35 @@ impl ServerHandler for Server {
         Ok(CallToolResponse::Complete(result.unwrap_or_else(|error| {
             CallToolResult::error(vec![ContentBlock::text(inventory.scrub(&error))])
         })))
+    }
+}
+
+/// Report that a relay request is still waiting, including while the daemon follows a Task.
+/// Pi and other MCP clients with inactivity timeouts keep waiting when they receive progress.
+async fn with_progress<T>(context: RequestContext<RoleServer>, call: impl Future<Output = T>) -> T {
+    let Some(token) = context.meta.get_progress_token() else {
+        return call.await;
+    };
+    // Leave headroom before Pi's default one-minute inactivity timeout.
+    const HEARTBEAT: Duration = Duration::from_secs(15);
+    let start = tokio::time::Instant::now();
+    let report = async {
+        let mut intervals = tokio::time::interval_at(start + HEARTBEAT, HEARTBEAT);
+        intervals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            intervals.tick().await;
+            let update =
+                ProgressNotificationParam::new(token.clone(), start.elapsed().as_secs_f64())
+                    .with_message("Waiting for the MCP plugin result.");
+            if context.peer.notify_progress(update).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::pin!(call);
+    tokio::select! {
+        result = &mut call => result,
+        () = report => call.await,
     }
 }
 

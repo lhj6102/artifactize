@@ -5,6 +5,8 @@ use artifactize_chat_client::{
 use serde_json::Value;
 #[path = "support/agent_settings.rs"]
 mod agent_settings;
+#[path = "support/pi_plugins.rs"]
+mod pi_plugins;
 mod support;
 use support::{Fixture, LIMIT, next, observed};
 

@@ -251,8 +251,7 @@ pub(super) async fn start<R: Send + 'static>(
                     .admit(
                         &authority.cwd,
                         &inventory,
-                        &invocation.args,
-                        Some(authority.workspace),
+                        Some((invocation, authority.workspace)),
                         |owner| register(owner),
                     )
                     .await

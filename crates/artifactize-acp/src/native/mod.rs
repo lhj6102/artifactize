@@ -83,6 +83,7 @@ impl Kind {
                 args: Vec::new(),
                 session_id: None,
                 shared_codex: false,
+                stage: None,
             });
         }
         let id = match resume {
@@ -103,6 +104,7 @@ impl Kind {
             ],
             session_id: Some(id),
             shared_codex: false,
+            stage: None,
         })
     }
 }
@@ -111,6 +113,7 @@ pub(crate) struct Invocation {
     pub(crate) args: Vec<std::ffi::OsString>,
     pub(crate) session_id: Option<String>,
     pub(crate) shared_codex: bool,
+    pub(crate) stage: Option<crate::platform::script_stage::Stage>,
 }
 
 pub(super) struct CliIo {
@@ -804,6 +807,9 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     let (io, codex) = if kind == Kind::Codex {
         (None, Some(connect_codex(open).await?))
     } else {
+        if kind == Kind::Pi {
+            invocation = pi::stage_plugins(invocation, cwd, &options.mcp_servers).await?;
+        }
         (Some(open(invocation).await?.cli()?), None)
     };
     let context = Context {

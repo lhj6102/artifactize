@@ -101,6 +101,8 @@ Chat은 ACP 에이전트를 쓰든 프로바이더에 직접 연결하든 [Artif
 
 `artifactize-chat plugins --configure chat-plugins.json`을 실행하면 Chat 계정의 플러그인 목록 전체를 바꿉니다. 계속 쓸 항목은 배열에 그대로 남겨 두세요. 저장된 목록은 `artifactize-chat plugins`로 확인합니다. 이 설정은 Claude Code나 Codex의 플러그인 목록에는 영향을 주지 않습니다.
 
+Pi를 쓴다면 최신 버전으로 업데이트하고 Pi에 내장된 MCP 확장을 켜 두세요. 플러그인을 사용할 수 없으면 Chat이 그 이유를 알려 줍니다. Chat은 Pi의 설정을 바꾸지 않습니다.
+
 에이전트에게 작업을 검증해 달라고 요청하세요. Task가 완료됐다고 해서 Run이 통과한 것은 아닙니다. 에이전트가 알려 준 Run ID를 기록하고 해당 Run을 제출한 환경에서 Verify 또는 `artifactize run show RUN_ID`로 결과를 확인합니다. Chat에서 진행 중인 작업과 MCP Task는 Run과 별개입니다. 대화를 끝내거나 Task를 취소해도 Run은 계속 실행됩니다. Run이 `YELLOW`로 끝나면 남은 승인 요청은 Chat이 아닌 **Review**에서 처리하세요.
 
 ## Verify: 브랜치와 타임라인 {#pane}
