@@ -9,10 +9,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
-    Context, Result, SavedSession,
+    Context, Result, SavedSession, Turn,
     events::Item,
     mode::{self, Modes},
     rpc::{self, Rpc},
+    state::State,
 };
 use crate::{
     platform,
@@ -54,8 +55,9 @@ struct Effort {
 
 pub(super) struct Session {
     pub id: String,
-    cwd: PathBuf,
-    model: String,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub state: State,
     effort: Option<String>,
     models: Vec<Model>,
     modes: Modes,
@@ -74,6 +76,7 @@ struct Opened {
 #[serde(rename_all = "camelCase")]
 struct Thread {
     id: String,
+    name: Option<String>,
     status: Option<ThreadStatus>,
     history_mode: Option<HistoryMode>,
     #[serde(default)]
@@ -161,12 +164,14 @@ async fn read_thread<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rpc: &mut Rpc<R, W>,
     id: &str,
     cwd: &Path,
+    observe: impl FnMut(&str, Value) -> Result<()>,
 ) -> Result<ThreadSummary> {
     let response: ReadThread = rpc
-        .call(
+        .call_observing(
             "thread/read",
             json!({"threadId": id, "includeTurns": false}),
             CONFIG_TIMEOUT,
+            observe,
         )
         .await?;
     if response.thread.id != id || !platform::paths_equal(cwd, &response.thread.cwd) {
@@ -236,8 +241,8 @@ impl Session {
         let wire_cwd = native_path(cwd)?;
         let mut params = json!({"cwd": wire_cwd});
         let replay = resume.is_some() && context.replay();
-        let (method, paginated, active) = if let Some(id) = resume {
-            let saved = read_thread(rpc, id, cwd).await?;
+        let (method, paginated, active, saved_name) = if let Some(id) = resume {
+            let saved = read_thread(rpc, id, cwd, |_, _| Ok(())).await?;
             let paginated = matches!(saved.history_mode, Some(HistoryMode::Paginated));
             params["threadId"] = json!(id);
             // Old rollouts only expose inline turns. Paginated threads can replay
@@ -247,9 +252,10 @@ impl Session {
                 "thread/resume",
                 paginated,
                 matches!(saved.status, Some(ThreadStatus::Active)),
+                saved.name,
             )
         } else {
-            ("thread/start", false, false)
+            ("thread/start", false, false, None)
         };
         let mut modes = Modes::discover(rpc, wire_cwd).await?;
         let servers = mcp_config(context.mcp_servers())?;
@@ -339,6 +345,7 @@ impl Session {
             id: thread.id,
             cwd: context.cwd().to_owned(),
             model,
+            state: State::new([thread.name.as_deref(), saved_name.as_deref()]),
             effort: opened.reasoning_effort,
             models,
             modes,
@@ -348,16 +355,26 @@ impl Session {
     }
 
     pub(super) async fn ensure_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        &self,
+        &mut self,
         rpc: &mut Rpc<R, W>,
+        turn: &Turn,
     ) -> Result<()> {
-        let thread = read_thread(rpc, &self.id, &self.cwd).await?;
+        let thread = read_thread(rpc, &self.id, &self.cwd, |method, params| {
+            self.state
+                .observe(&self.id, method, params)
+                .map_or(Ok(()), |update| turn.update(update))
+        })
+        .await?;
         // New Codex can interpret turn/start as steering an active turn. Don't send a
         // Chat prompt into a turn we already know is running in another client.
         if matches!(thread.status, Some(ThreadStatus::Active)) {
             return Err("Codex is already running a turn in this session.".into());
         }
         Ok(())
+    }
+
+    pub(super) fn permission_status(&self) -> (&str, &str, &str) {
+        self.modes.status()
     }
 
     fn model(&self) -> Option<&Model> {
@@ -497,7 +514,7 @@ fn append_config(
     }
 }
 
-fn native_path(path: &std::path::Path) -> Result<&str> {
+pub(super) fn native_path(path: &Path) -> Result<&str> {
     artifactize_foundation::platform::text::os_unicode(path.as_os_str())
         .ok_or_else(|| "Codex app-server requires paths encoded as Unicode.".into())
 }
