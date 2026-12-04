@@ -4,7 +4,7 @@ use artifactize_provider::claude_stream::{ClaudeToolUseId, ResultBlock, ResultCo
 use serde_json::{Map, Value, json};
 
 use super::plan::TaskChange;
-use crate::wire::{DIFF_BYTES, PERMISSION_DETAIL_BYTES, TOOL_OUTPUT_BYTES};
+use crate::wire::{DIFF_BYTES, LINK_BYTES, PERMISSION_DETAIL_BYTES, TOOL_LINKS, TOOL_OUTPUT_BYTES};
 
 pub(super) struct Call {
     pub(super) sequence: usize,
@@ -168,10 +168,13 @@ fn cap_diff(text: &str) -> String {
 pub(super) struct ToolResult {
     pub(super) text: String,
     pub(super) failed: bool,
+    links: Vec<Value>,
 }
 
 impl ToolResult {
-    pub(super) fn new(content: ResultContent, failed: bool) -> Self {
+    /// `sidecar` is the CLI's structured result beside the tool_result: for an MCP tool it
+    /// lists the `resource_link` blocks the server returned, which the text only names.
+    pub(super) fn new(content: ResultContent, failed: bool, sidecar: Option<&Value>) -> Self {
         // Allow one character beyond the client's output limit so the client can mark
         // its own truncation even when the CLI emits a much larger tool result.
         let limit = TOOL_OUTPUT_BYTES + char::MAX.len_utf8();
@@ -195,17 +198,53 @@ impl ToolResult {
             }
             ResultContent::Other(value) => add(&value.to_string()),
         }
-        Self { text, failed }
+        Self {
+            text,
+            failed,
+            links: resource_links(sidecar),
+        }
     }
 
     pub(super) fn update(&self, id: &ClaudeToolUseId) -> Value {
         let status = if self.failed { "failed" } else { "completed" };
         let mut update =
             json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status});
-        if !self.text.is_empty() {
-            update["content"] =
-                json!([{"type": "content", "content": {"type": "text", "text": self.text}}]);
+        let text = (!self.text.is_empty()).then(|| json!({"type": "text", "text": self.text}));
+        let content: Vec<_> = text
+            .into_iter()
+            .chain(self.links.iter().cloned())
+            .map(|block| json!({"type": "content", "content": block}))
+            .collect();
+        if !content.is_empty() {
+            update["content"] = json!(content);
         }
         update
     }
+}
+
+/// The MCP `resource_link` blocks Claude Code keeps beside a tool's text, as ACP content.
+fn resource_links(sidecar: Option<&Value>) -> Vec<Value> {
+    sidecar
+        .and_then(|sidecar| sidecar.get("resourceLinks"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|link| {
+            let uri = link.get("uri")?.as_str()?;
+            let name = link.get("name").and_then(Value::as_str).unwrap_or(uri);
+            (!uri.is_empty() && uri.len() <= LINK_BYTES).then(|| {
+                let mut block =
+                    json!({"type": "resource_link", "uri": uri, "name": field_text(name)});
+                if let Some(title) = link.get("title").and_then(Value::as_str) {
+                    block["title"] = json!(field_text(title));
+                }
+                block
+            })
+        })
+        .take(TOOL_LINKS)
+        .collect()
+}
+
+fn field_text(text: &str) -> &str {
+    &text[..text.floor_char_boundary(PERMISSION_DETAIL_BYTES)]
 }

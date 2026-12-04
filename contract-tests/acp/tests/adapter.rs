@@ -316,6 +316,7 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
                     output,
                     diff,
                     output_truncated: _,
+                    links: _,
                 }) => {
                     assert_eq!(title, "three", "ACP-TYPED-EDGE");
                     assert_eq!(summary, "three", "ACP-TYPED-EDGE");

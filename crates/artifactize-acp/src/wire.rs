@@ -47,7 +47,8 @@ pub use saved::{ListedSession, ReplayedSession, SessionPage};
 
 use super::{
     ConfigCategory, ConfigChoice, ConfigOption, ConfigSelection, PermissionOption,
-    PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolDiff, ToolLocation, ToolStatus,
+    PermissionOptionKind, PlanStep, PlanStepStatus, Problem, ToolDiff, ToolLink, ToolLocation,
+    ToolStatus,
 };
 
 /// Pinned ACP protocol version.
@@ -115,6 +116,10 @@ const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 pub const LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum persisted tool output per tool call.
 pub const TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+/// Maximum links kept from one tool call update.
+pub const TOOL_LINKS: usize = 50;
+/// Longest link kept from a tool call; a longer one is dropped, never cut.
+pub const LINK_BYTES: usize = 8 * 1024;
 /// Maximum persisted inline diff size per tool call.
 pub const DIFF_BYTES: usize = 512 * 1024;
 /// Maximum persisted final answer text per turn.
@@ -224,6 +229,8 @@ pub enum SessionEvent {
         output: Option<String>,
         diff: Option<ToolDiff>,
         output_truncated: bool,
+        /// The `resource_link` blocks of the tool's content, in order.
+        links: Vec<ToolLink>,
     },
     ToolCallUpdate {
         call_id: String,
@@ -235,6 +242,8 @@ pub enum SessionEvent {
         output: Option<String>,
         diff: Option<ToolDiff>,
         output_truncated: bool,
+        /// The `resource_link` blocks of the update's content, in order.
+        links: Vec<ToolLink>,
     },
     Plan {
         steps: Vec<PlanStep>,
@@ -2484,6 +2493,14 @@ enum RawContentBlock {
     Text {
         text: String,
     },
+    ResourceLink {
+        #[serde(default)]
+        uri: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
     #[serde(other)]
     Other,
 }
@@ -2627,24 +2644,40 @@ fn map_plan_status(status: Option<&str>) -> PlanStepStatus {
     }
 }
 
-fn extract_tool_content(
-    items: Vec<RawToolContent>,
-    redactor: &StreamRedactor,
-) -> (Option<String>, Option<ToolDiff>, bool) {
+/// What a tool call's content shows: its text, its last diff and the links it returned.
+#[derive(Default)]
+struct ToolContent {
+    output: Option<String>,
+    diff: Option<ToolDiff>,
+    output_truncated: bool,
+    links: Vec<ToolLink>,
+}
+
+fn extract_tool_content(items: Vec<RawToolContent>, redactor: &StreamRedactor) -> ToolContent {
     let mut output_parts = Vec::new();
-    let mut diff = None;
+    let mut content = ToolContent::default();
     for item in items {
         match item {
             RawToolContent::Content {
                 content: RawContentBlock::Text { text },
             } => output_parts.push(text),
+            RawToolContent::Content {
+                content: RawContentBlock::ResourceLink { uri, name, title },
+            } => {
+                if let Some(link) = tool_link(redactor, uri, title.or(name))
+                    && content.links.len() < TOOL_LINKS
+                    && !content.links.iter().any(|known| known.uri == link.uri)
+                {
+                    content.links.push(link);
+                }
+            }
             RawToolContent::Diff {
                 path,
                 old_text,
                 new_text,
             } => {
                 let (old_text, new_text, truncated) = bound_diff(old_text, new_text, redactor);
-                diff = Some(ToolDiff {
+                content.diff = Some(ToolDiff {
                     path: display_path(redactor, &path),
                     old_text,
                     new_text,
@@ -2654,15 +2687,27 @@ fn extract_tool_content(
             _ => {}
         }
     }
-    if output_parts.is_empty() {
-        (None, diff, false)
-    } else {
+    if !output_parts.is_empty() {
         // Redact BEFORE truncating so a secret straddling the cap boundary is replaced cleanly
         // and `[REDACTED]` expansion never exceeds `TOOL_OUTPUT_BYTES` (`ACP-REDACTED`).
         let joined = redactor.redact_all(&output_parts.join("\n"));
         let (bounded, truncated) = bound_text(&joined, TOOL_OUTPUT_BYTES);
-        (Some(bounded), diff, truncated)
+        content.output = Some(bounded);
+        content.output_truncated = truncated;
     }
+    content
+}
+
+/// A link is kept only whole: one that is empty, too long or names a secret is left out,
+/// since a redacted or cut URI would lead somewhere else.
+fn tool_link(redactor: &StreamRedactor, uri: String, label: Option<String>) -> Option<ToolLink> {
+    if uri.trim().is_empty() || uri.len() > LINK_BYTES || redactor.redact_all(&uri) != uri {
+        return None;
+    }
+    let label = label
+        .map(|label| safe_label(redactor, &label))
+        .filter(|label| !label.trim().is_empty());
+    Some(ToolLink { uri, label })
 }
 
 fn bound_diff(
@@ -2749,7 +2794,12 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             locations,
             content,
         } => {
-            let (output, diff, output_truncated) = extract_tool_content(content, redactor);
+            let ToolContent {
+                output,
+                diff,
+                output_truncated,
+                links,
+            } = extract_tool_content(content, redactor);
             let locations: Vec<ToolLocation> = locations
                 .into_iter()
                 .map(|loc| ToolLocation {
@@ -2774,6 +2824,7 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
                 output,
                 diff,
                 output_truncated,
+                links,
             })
         }
         RawUpdate::ToolCallUpdate {
@@ -2784,9 +2835,14 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
             locations,
             content,
         } => {
-            let (output, diff, output_truncated) = content
+            let ToolContent {
+                output,
+                diff,
+                output_truncated,
+                links,
+            } = content
                 .map(|items| extract_tool_content(items, redactor))
-                .unwrap_or((None, None, false));
+                .unwrap_or_default();
             let locations = locations.map(|locs| {
                 locs.into_iter()
                     .map(|loc| ToolLocation {
@@ -2806,6 +2862,7 @@ fn normalize_update(raw: RawUpdate, redactor: &StreamRedactor) -> Option<Session
                 output,
                 diff,
                 output_truncated,
+                links,
             })
         }
         RawUpdate::Plan { entries } => Some(SessionEvent::Plan {

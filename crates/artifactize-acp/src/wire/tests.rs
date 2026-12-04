@@ -389,6 +389,78 @@ fn location_and_diff_preserve_reversible_path_text() {
 }
 
 #[test]
+fn a_tool_calls_resource_links_reach_the_caller_whole_and_in_order() {
+    let secret = "sk-link-secret-token";
+    let link = |uri: &str, name: Option<&str>, title: Option<&str>| json!({"type": "content", "content": {"type": "resource_link", "uri": uri, "name": name, "title": title}});
+    let update = |content: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "verify", "status": "completed",
+                "content": content,
+            }}
+        })
+    };
+    let frame = update(json!([
+        {"type": "content", "content": {"type": "text", "text": "{\"run\":\"run-a\"}"}},
+        link("artifactize:run/run-a", Some("run-a"), Some("Run run-a")),
+        link("file:///notes.md", Some("notes.md"), None),
+        link("artifactize:run/run-a", Some("again"), None),
+        link(&format!("https://example.test/?key={secret}"), Some("secret"), None),
+        link(&format!("https://example.test/{}", "a".repeat(LINK_BYTES)), Some("long"), None),
+        link("", Some("empty"), None),
+    ]));
+    let redactor = StreamRedactor::new([secret.to_owned()]);
+    let Some(WireFrame::Update {
+        event:
+            SessionEvent::ToolCallUpdate {
+                output: Some(output),
+                links,
+                ..
+            },
+        ..
+    }) = parse_wire_frame(frame.to_string().as_bytes(), &redactor).unwrap()
+    else {
+        panic!("expected a tool call update");
+    };
+    assert_eq!(output, "{\"run\":\"run-a\"}", "links are not text output");
+    assert_eq!(
+        links,
+        [
+            ToolLink {
+                uri: "artifactize:run/run-a".into(),
+                label: Some("Run run-a".into()),
+            },
+            ToolLink {
+                uri: "file:///notes.md".into(),
+                label: Some("notes.md".into()),
+            },
+        ],
+        "a repeated, secret-bearing, oversized or empty link is left out"
+    );
+    let many: Vec<_> = (0..TOOL_LINKS + 5)
+        .map(|n| link(&format!("file:///{n}"), Some("n"), None))
+        .collect();
+    let Some(WireFrame::Update {
+        event: SessionEvent::ToolCallUpdate { links, .. },
+        ..
+    }) = parse_wire_frame(
+        update(json!(many)).to_string().as_bytes(),
+        &StreamRedactor::new([]),
+    )
+    .unwrap()
+    else {
+        panic!("expected a tool call update");
+    };
+    assert_eq!(
+        links.len(),
+        TOOL_LINKS,
+        "an update keeps a bounded number of links"
+    );
+}
+
+#[test]
 fn native_sign_in_banner_is_not_a_json_rpc_failure() {
     let banner = crate::test_os::sign_in_output(&format!("{AUTH_LINK_MARKER}\n"));
     assert!(matches!(

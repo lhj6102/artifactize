@@ -6,7 +6,7 @@
 //! redaction, and bounded display-event persistence.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::ControlFlow::{Break, Continue},
     path::Path,
     sync::Arc,
@@ -38,7 +38,7 @@ use crate::{
 
 use super::{
     AcpBinding, ConfigCategory, ConfigOption, ConfigSelection, PermissionStatus, PlanStep, Problem,
-    ToolDiff, ToolLocation, ToolStatus, WarmOwner, handoff,
+    ToolDiff, ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
     pool::{Pool, TakeOutcome, WarmChild},
     transport::{
         FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PermissionId, PromptFrame,
@@ -1215,6 +1215,8 @@ struct TurnAccumulator {
     persisted_bytes: usize,
     cap_noticed: bool,
     config_fallback_notices: usize,
+    /// Links this turn's tool calls already returned; an update repeating them adds nothing.
+    linked: BTreeSet<String>,
 }
 
 impl TurnAccumulator {
@@ -1230,6 +1232,33 @@ impl TurnAccumulator {
             persisted_bytes: 0,
             cap_noticed: false,
             config_fallback_notices: 0,
+            linked: BTreeSet::new(),
+        }
+    }
+
+    /// The links a tool call returned, relayed as given after the tool's own record
+    /// (`CD-LINKS-OPAQUE`), live and in a replayed history alike.
+    fn record_links(
+        &mut self,
+        links: Vec<ToolLink>,
+        redactor: &StreamRedactor,
+        recorder: &mut Recorder,
+    ) {
+        let links: Vec<_> = links
+            .into_iter()
+            .filter(|link| redactor.redact_all(&link.uri) == link.uri)
+            .filter(|link| !self.linked.contains(&link.uri))
+            .map(|link| artifactize_chat_client::Link {
+                label: link.label.map(|label| redactor.redact_all(&label)),
+                uri: link.uri,
+            })
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        let uris: Vec<_> = links.iter().map(|link| link.uri.clone()).collect();
+        if self.record_display(recorder, Kind::Links { links }) {
+            self.linked.extend(uris);
         }
     }
 
@@ -1402,6 +1431,7 @@ impl TurnAccumulator {
                 output,
                 diff,
                 output_truncated,
+                links,
             } => {
                 let tail_text = text_redactor.release();
                 self.push_text(&tail_text, recorder);
@@ -1435,6 +1465,7 @@ impl TurnAccumulator {
                         output_truncated: output_truncated || re_truncated,
                     }),
                 );
+                self.record_links(links, redactor, recorder);
             }
             SessionEvent::ToolCallUpdate {
                 call_id,
@@ -1446,6 +1477,7 @@ impl TurnAccumulator {
                 output,
                 diff,
                 output_truncated,
+                links,
             } => {
                 let redacted_diff = diff.map(|d| redact_diff(d, redactor));
                 let (redacted_output, re_truncated) = match output.as_deref() {
@@ -1474,6 +1506,7 @@ impl TurnAccumulator {
                         exit_code: None,
                     }),
                 );
+                self.record_links(links, redactor, recorder);
             }
             SessionEvent::Plan { steps } => {
                 let steps = steps

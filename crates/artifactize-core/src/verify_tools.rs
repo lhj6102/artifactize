@@ -65,6 +65,18 @@ impl ActionWait {
 }
 
 impl Call {
+    /// The existing Run this call names: the one `run_show` reads or `run_cancel` cancels.
+    pub fn run(&self) -> Option<&RunId> {
+        match &self.command {
+            Command::Inspect(Inspection {
+                read: Read::Run(show),
+                ..
+            }) => Some(&show.run),
+            Command::Verify(Verify::Cancel(run)) => Some(run),
+            _ => None,
+        }
+    }
+
     /// Extract an initial action wait so an asynchronous transport can own its observation.
     pub fn action_wait(&self) -> Option<ActionWait> {
         match &self.command {

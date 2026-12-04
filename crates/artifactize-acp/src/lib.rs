@@ -157,6 +157,15 @@ pub struct ToolLocation {
     pub line: Option<u32>,
 }
 
+/// A link an ACP tool call returned as a `resource_link`, relayed as the agent gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolLink {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// A bounded inline diff reported by an ACP tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

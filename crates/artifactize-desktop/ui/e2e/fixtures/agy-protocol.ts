@@ -17,3 +17,9 @@ export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";
 export const AGY_SAVED_REPLY = "Start with the migration notes.";
+
+/** A prompt the stand-in answers by calling `verify` on its own Artifactize MCP server, the one
+ * a person configures for the CLI, not the server Chat hands the session. */
+export const AGY_VERIFY_PROMPT = "Verify the release docs.";
+export const AGY_VERIFY_TITLE = "verify (artifactize MCP Server)";
+export const AGY_VERIFY_ANSWER = "Verify started on my own Artifactize server.";

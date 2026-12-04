@@ -120,3 +120,43 @@ fn replay_emits_the_user_assistant_and_tool_history_but_not_sidechains() {
 fn project_slug_uses_claude_ascii_replacement_of_utf16_units() {
     assert_eq!(slug("/team app/project_🦀"), "-team-app-project---");
 }
+
+#[test]
+fn replay_keeps_the_resource_links_the_transcript_saved_for_an_mcp_result() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("claude-config");
+    let cwd = fixture.path();
+    let dir = &project_directories(&root, cwd)[0];
+    fs::create_dir_all(dir).unwrap();
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"user", "cwd":platform::path_text(cwd), "sessionId":SESSION,
+        "message":{"content":"Verify the docs"}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"assistant", "message":{"content":[
+            {"type":"tool_use", "id":"toolu_verify", "name":"mcp__artifactize__verify", "input":{}}
+        ]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"user", "message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_verify", "content":"[Resource link: run-saved] artifactize:run/run-saved"}
+        ]}, "mcpMeta":{"resourceLinks":[
+            {"type":"resource_link", "uri":"artifactize:run/run-saved", "name":"run-saved"}
+        ]}}),
+    );
+    drop(file);
+
+    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let result = updates
+        .iter()
+        .find(|update| update["sessionUpdate"] == "tool_call_update")
+        .unwrap();
+    assert_eq!(
+        result["content"][1],
+        json!({"type":"content", "content":{"type":"resource_link", "uri":"artifactize:run/run-saved", "name":"run-saved"}})
+    );
+}
