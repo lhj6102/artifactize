@@ -180,7 +180,7 @@ impl Updates {
         let Some(call) = self.calls.remove(id) else {
             return Ok(());
         };
-        let result = ToolResult::new(content, is_error);
+        let result = ToolResult::new(content, is_error, sidecar);
         if let Some(update) = self.plans.apply(&call.plan, &result, sidecar) {
             emit(update)?;
         }

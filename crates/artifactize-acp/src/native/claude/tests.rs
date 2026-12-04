@@ -153,3 +153,45 @@ fn sends_native_multimodal_content_as_human_input() {
         ])
     );
 }
+
+#[test]
+fn an_mcp_results_resource_links_reach_acp_beside_its_text() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut updates = Updates::default();
+    let mut sent = Vec::new();
+    let run = "artifactize:run/run-live";
+    // Claude Code shows the model each link as a text line and keeps the blocks beside it.
+    let cli = [
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "verify", "name": "mcp__artifactize__verify", "input": {}},
+        ]}}),
+        json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "verify", "content": [
+                {"type": "text", "text": "{\"run\":\"run-live\"}"},
+                {"type": "text", "text": format!("[Resource link: run-live] {run}")},
+            ]},
+        ]}, "tool_use_result": {"content": [], "resourceLinks": [
+            {"type": "resource_link", "uri": run, "name": "run-live", "title": "Run run-live"},
+            {"type": "resource_link", "name": "no address"},
+        ]}}),
+    ];
+    for line in cli {
+        updates
+            .line(
+                serde_json::from_value(line).unwrap(),
+                cwd.path(),
+                |update| {
+                    sent.push(update);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        sent[1]["content"],
+        json!([
+            {"type": "content", "content": {"type": "text", "text": format!("{{\"run\":\"run-live\"}}\n[Resource link: run-live] {run}")}},
+            {"type": "content", "content": {"type": "resource_link", "uri": run, "name": "run-live", "title": "Run run-live"}},
+        ])
+    );
+}

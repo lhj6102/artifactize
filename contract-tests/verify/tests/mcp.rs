@@ -1680,6 +1680,35 @@ async fn a_run_link_verify_returns_reads_as_the_run_on_both_protocol_eras() {
             audit,
             "MCP-RUN-RESOURCE: the link reads the same JSON as run_show"
         );
+        for (tool, args) in [
+            ("run_show", json!({"run": run, "summary": true})),
+            ("run_cancel", json!({"run": run})),
+        ] {
+            let result = host.result(tool, args).await;
+            assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
+            let links: Vec<_> = result
+                .content
+                .iter()
+                .filter_map(|block| block.as_resource_link())
+                .map(|link| link.uri.as_str())
+                .collect();
+            assert_eq!(
+                links,
+                [link.uri.as_str()],
+                "MCP-RUN-RESOURCE: a {tool} result carries its Run link"
+            );
+        }
+        let missing = host
+            .result("run_show", json!({"run": "run-never-saved"}))
+            .await;
+        assert_eq!(missing.is_error, Some(true));
+        assert!(
+            missing
+                .content
+                .iter()
+                .all(|block| block.as_resource_link().is_none()),
+            "MCP-RUN-RESOURCE: a failed call links to no Run"
+        );
     }
     let run = modern
         .tool(

@@ -132,6 +132,7 @@ impl Server {
                     .await,
             ));
         }
+        let named = call.run().cloned();
         let result = call.execute(&context, transport.ct).await;
         match result {
             Ok(Output::Observation(observation)) if tasks_supported => Ok(CallToolResponse::Task(
@@ -141,7 +142,14 @@ impl Server {
                 encode(Ok(json!({"run": observation.run})), secrets)
                     .map(|result| response::with_run_link(result, &observation.run).into())
             }
-            result => encode(result, secrets).map(Into::into),
+            // A Run read or cancelled links to it as `verify` does; a failed call names no Run.
+            result => encode(result, secrets).map(|result| {
+                match named.filter(|_| result.is_error != Some(true)) {
+                    Some(run) => response::with_run_link(result, &run),
+                    None => result,
+                }
+                .into()
+            }),
         }
     }
 }

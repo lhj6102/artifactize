@@ -303,6 +303,9 @@ struct SavedLine {
     is_meta: bool,
     #[serde(default)]
     is_compact_summary: bool,
+    /// What the transcript keeps of an MCP result beside its text, such as its resource links.
+    #[serde(default)]
+    mcp_meta: Option<Value>,
     #[serde(flatten)]
     line: Line,
 }
@@ -344,9 +347,13 @@ fn read_history(file: File, cwd: &Path) -> Result<Vec<Value>> {
             }
             continue;
         }
-        let Ok(saved) = serde_json::from_slice::<SavedLine>(&bytes) else {
+        let Ok(mut saved) = serde_json::from_slice::<SavedLine>(&bytes) else {
             continue;
         };
+        // The live stream carries the same MCP fields in the tool result's sidecar.
+        if let (Line::User(user), Some(meta)) = (&mut saved.line, saved.mcp_meta.take()) {
+            user.tool_use_result.get_or_insert(meta);
+        }
         if saved.is_sidechain || saved.is_compact_summary {
             continue;
         }
