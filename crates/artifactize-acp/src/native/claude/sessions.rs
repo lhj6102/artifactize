@@ -306,6 +306,9 @@ struct SavedLine {
     is_meta: bool,
     #[serde(default)]
     is_compact_summary: bool,
+    /// The saved line's own ID: each user line is one message.
+    #[serde(default)]
+    uuid: Option<String>,
     /// What the transcript keeps of an MCP result beside its text, such as its resource links.
     #[serde(default)]
     mcp_meta: Option<Value>,
@@ -343,6 +346,26 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
         if saved.is_sidechain || saved.is_compact_summary {
             continue;
         }
+        // A user line is one message; an assistant message spans the lines of its blocks.
+        let message = match &saved.line {
+            Line::User(_) => saved.uuid.clone(),
+            Line::Assistant(assistant) => assistant
+                .message
+                .id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            _ => None,
+        };
+        let mut emit = |mut event: Value| {
+            if let Some(message) = &message
+                && event["sessionUpdate"]
+                    .as_str()
+                    .is_some_and(|kind| kind.ends_with("_chunk"))
+            {
+                event["messageId"] = json!(message);
+            }
+            emit(event)
+        };
         let projected = (|| {
             match saved.line {
                 Line::User(ref user) if !saved.is_meta => {
@@ -350,8 +373,14 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
                         UserContent::Text(text) => user_text(text, &mut emit)?,
                         UserContent::Blocks(blocks) => {
                             for block in blocks {
-                                if let UserBlock::Text { text } = block {
-                                    user_text(text, &mut emit)?;
+                                match block {
+                                    UserBlock::Text { text } => user_text(text, &mut emit)?,
+                                    UserBlock::Image { source } => {
+                                        if let Some(image) = user_image(source) {
+                                            emit(image)?;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -373,6 +402,17 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
     let _ = updates.finish("end_turn", emit);
     history.truncated |= truncated;
     Ok(history)
+}
+
+/// A pasted image Claude Code saved inline; one it saved as a URL stays a link, never fetched.
+fn user_image(source: &Value) -> Option<Value> {
+    let content = match source["type"].as_str()? {
+        "base64" => json!({"type": "image", "mimeType": source["media_type"].as_str()?,
+            "data": source["data"].as_str()?}),
+        "url" => json!({"type": "resource_link", "uri": source["url"].as_str()?, "name": "Image"}),
+        _ => return None,
+    };
+    Some(json!({"sessionUpdate": "user_message_chunk", "content": content}))
 }
 
 fn user_text(mut text: &str, mut emit: impl FnMut(Value) -> Result<()>) -> Result<()> {

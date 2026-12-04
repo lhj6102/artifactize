@@ -218,6 +218,8 @@ fn agent() -> Result<()> {
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
     let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
+    // More saved history than a replay may show.
+    let long_history = cwd.join("native-long-history").is_file();
     let mut mode = "local-only";
     let mode_options = |mode| {
         json!([{"id":"mode", "name":"Mode", "category":"mode", "type":"select",
@@ -252,7 +254,8 @@ fn agent() -> Result<()> {
         }
         match request["method"].as_str() {
             Some("initialize") => {
-                let mut capabilities = json!({"loadSession":true});
+                let mut capabilities = json!({"loadSession":true,
+                    "promptCapabilities":{"image":true,"embeddedContext":true}});
                 if saved {
                     capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
                 }
@@ -287,12 +290,43 @@ fn agent() -> Result<()> {
                         json!({"role":"native-session", "method":method}),
                     )?;
                     if method == "session/load" {
-                        send(
-                            &mut output,
-                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"From the terminal"}}}}),
-                        )?;
-                        chunk(&mut output, "Terminal answer. ")?;
-                        chunk(&mut output, AGENT_SECRET)?;
+                        // A message with the image it carried, and two answers told apart.
+                        let saved = |kind: &str, id: &str, content: Value| {
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture",
+                                "update":{"sessionUpdate":kind, "messageId":id, "content":content}}})
+                        };
+                        for update in [
+                            saved(
+                                "user_message_chunk",
+                                "u1",
+                                json!({"type":"text","text":"From the terminal"}),
+                            ),
+                            saved(
+                                "user_message_chunk",
+                                "u1",
+                                json!({"type":"image","mimeType":"image/png","data":"c2F2ZWQ="}),
+                            ),
+                            saved(
+                                "agent_message_chunk",
+                                "a1",
+                                json!({"type":"text","text":"Terminal answer. "}),
+                            ),
+                            saved(
+                                "agent_message_chunk",
+                                "a1",
+                                json!({"type":"text","text":AGENT_SECRET}),
+                            ),
+                            saved(
+                                "agent_message_chunk",
+                                "a2",
+                                json!({"type":"text","text":"Second terminal message."}),
+                            ),
+                        ] {
+                            send(&mut output, update)?;
+                        }
+                        for _ in 0..if long_history { 2_000 } else { 0 } {
+                            chunk(&mut output, ".")?;
+                        }
                         let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
                         for update in tool_reports(left, right).into_iter().take(5) {
                             send(
@@ -376,6 +410,36 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("attachments fixture") {
+                    // What arrived with the message, then two messages told apart by their IDs,
+                    // the first carrying an image.
+                    record(
+                        &mut observations,
+                        json!({"role":"prompt-blocks", "blocks":request["params"]["prompt"]}),
+                    )?;
+                    for (id, content) in [
+                        ("m1", json!({"type":"text", "text":"First message. "})),
+                        (
+                            "m1",
+                            json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
+                        ),
+                        ("m2", json!({"type":"text", "text":"Second message. "})),
+                        (
+                            "m2",
+                            json!({"type":"resource_link", "uri":"https://example.com/guide", "name":"guide"}),
+                        ),
+                        (
+                            "m2",
+                            json!({"type":"resource", "resource":{"uri":"file:///notes.md", "mimeType":"text/markdown", "text":"notes"}}),
+                        ),
+                    ] {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture",
+                                "update":{"sessionUpdate":"agent_message_chunk", "messageId":id, "content":content}}}),
+                        )?;
+                    }
+                }
                 if advertises_modes {
                     chunk(&mut output, &format!("Active mode: {mode}"))?;
                 }

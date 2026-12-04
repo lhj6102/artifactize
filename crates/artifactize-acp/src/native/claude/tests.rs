@@ -159,6 +159,22 @@ fn maps_claude_terminal_reasons_and_auth_errors() {
     );
 }
 
+/// What Chat sends with an image, a text file and a link reaches Claude Code as human input.
+#[test]
+fn a_chat_prompts_attachments_reach_claude_as_human_input() {
+    let blocks = prompt::convert(super::super::tests::chat_prompt()).unwrap();
+    assert_eq!(
+        wire::human_message("one", blocks.content)["message"]["content"],
+        json!([
+            {"type": "text", "text": "Compare these"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"}},
+            {"type": "text", "text": "notes.txt"},
+            {"type": "text", "text": "https://example.com/spec"},
+            {"type": "text", "text": "\n<context ref=\"notes.txt\">\none\ntwo\n</context>"},
+        ])
+    );
+}
+
 #[test]
 fn sends_native_multimodal_content_as_human_input() {
     let blocks = prompt::convert(vec![

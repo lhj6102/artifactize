@@ -704,16 +704,31 @@ impl Input {
     pub(super) fn history(self) -> Option<Value> {
         match self {
             Self::Text { text, .. } => Some(super::events::chunk("user_message_chunk", &text)),
-            Self::Image { url: Some(url) } => {
-                let (mime_type, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
-                Some(json!({"sessionUpdate": "user_message_chunk", "content": {
-                    "type": "image", "mimeType": mime_type, "data": data,
-                }}))
-            }
+            Self::Image { url: Some(url) } => Some(json!({
+                "sessionUpdate": "user_message_chunk", "content": saved_image(&url)?,
+            })),
             Self::LocalImage { path } => Some(super::events::chunk("user_message_chunk", &path)),
             _ => None,
         }
     }
+}
+
+/// An image a saved user message carried: a base64 `data:` URL becomes the image itself, by
+/// its type alone (`image/png;name=a.png` is `image/png`); an `http(s)` URL stays a link, never
+/// fetched.
+fn saved_image(url: &str) -> Option<Value> {
+    if let Some(inline) = url.strip_prefix("data:") {
+        let (header, data) = inline.split_once(',')?;
+        let mut parts = header.split(';');
+        let mime_type = parts.next()?.trim().to_ascii_lowercase();
+        if !mime_type.starts_with("image/") || !parts.any(|part| part.trim() == "base64") {
+            return None;
+        }
+        return Some(json!({"type": "image", "mimeType": mime_type, "data": data}));
+    }
+    url::Url::parse(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .then(|| json!({"type": "resource_link", "uri": url, "name": "Image"}))
 }
 
 #[derive(Deserialize)]

@@ -177,6 +177,7 @@ async fn cd_agent_update_waits_for_its_turns_and_leaves_other_agents_independent
                         id,
                         text: "Later update contract turn".into(),
                         target: None,
+                        attachments: Vec::new(),
                     })
                     .await
             }

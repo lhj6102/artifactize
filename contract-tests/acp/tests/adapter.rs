@@ -5,8 +5,8 @@ mod saved_codex;
 
 use artifactize_acp::{
     AgentCommand, AgentId, ConfigCategory, ConfigKind, ConfigSelection, ContentBlock, ContextUsage,
-    Inventory, LaunchError, PlanStepStatus, Problem, State, ToolContent, ToolKind, ToolLink,
-    ToolStatus, UsageCost,
+    Inventory, LaunchError, MessageRole, PlanStepStatus, Problem, PromptCapabilities, State,
+    ToolContent, ToolKind, ToolLink, ToolStatus, UsageCost,
     catalog::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
@@ -740,6 +740,296 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                 "done"
             ],
             "ACP-ORDER"
+        );
+        drop(connection);
+        process.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// What a message carries besides text, as the caller sees it: in order, `ContentChunk` text
+/// joined per message and role, other content as its own event.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Text(MessageRole, String),
+    Content(MessageRole, ContentBlock),
+    NewMessage(MessageRole),
+}
+
+#[tokio::test]
+async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
+    use base64::Engine as _;
+    let encode = |text: String| base64::engine::general_purpose::STANDARD.encode(text);
+    let fixture = Fixture::new().await;
+    let launch = fixture.consent().await;
+    let availability = catalog::probe_agent(
+        &fixture.id,
+        &State::at(&fixture.state),
+        Some(&fixture.workspace),
+        true,
+    )
+    .await;
+    assert!(
+        matches!(availability, AgentAvailability::Ready { prompt, .. } if prompt == PromptCapabilities {
+            image: true, audio: false, embedded_context: true,
+        }),
+        "ACP-PROMPT-CONTENT: the agent listing exposes the advertised capabilities"
+    );
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        assert_eq!(
+            connection.capabilities().unwrap().prompt,
+            PromptCapabilities {
+                image: true,
+                audio: false,
+                embedded_context: true,
+            }
+        );
+
+        // Only a kind the agent advertised goes to it, and media holding a secret never does.
+        let audio = ContentBlock::Audio {
+            mime_type: "audio/wav".into(),
+            data: Some("d2F2".into()),
+        };
+        let refused = connection.check_attachments(&[audio]).unwrap_err();
+        assert!(refused.to_string().contains("does not accept audio"), "{refused}");
+        let hidden = ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(encode(format!("PNG pixels {SECRET}"))),
+            uri: None,
+        };
+        assert!(
+            connection
+                .start_prompt_with(&sid, "attachments", &[hidden])
+                .await
+                .is_err()
+        );
+
+        let attachments = [
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some("aW1n".into()),
+                uri: None,
+            },
+            ContentBlock::Resource {
+                uri: "notes.txt".into(),
+                mime_type: Some("text/plain".into()),
+                text: Some(format!("token = {SECRET}\n")),
+                blob: None,
+                truncated: false,
+            },
+            ContentBlock::ResourceLink(ToolLink {
+                uri: "https://example.com/spec".into(),
+                label: None,
+            }),
+        ];
+        let prompt = connection
+            .start_prompt_with(&sid, &format!("attachments {SECRET}"), &attachments)
+            .await
+            .unwrap();
+        while !matches!(
+            connection.next_prompt_frame(prompt, &sid).await.unwrap(),
+            PromptFrame::Finished(_)
+        ) {}
+        let sent: Vec<Value> = observations(&fixture.observations)
+            .into_iter()
+            .filter(|seen| seen["operation"] == "prompt-blocks")
+            .map(|seen| seen["detail"].clone())
+            .collect();
+        assert_eq!(sent.len(), 1, "the refused prompt never reached the agent");
+        let file = sent[0][2]["resource"]["text"].as_str().unwrap();
+        assert!(!file.contains(SECRET) && file.starts_with("token = ") && file != "token = \n");
+        assert_eq!(
+            sent[0],
+            serde_json::json!([
+                {"type": "text", "text": "attachments [REDACTED]"},
+                {"type": "image", "mimeType": "image/png", "data": "aW1n"},
+                {"type": "resource", "resource": {"uri": "notes.txt", "mimeType": "text/plain", "text": file}},
+                {"type": "resource_link", "uri": "https://example.com/spec", "name": "https://example.com/spec"},
+            ]),
+            "the prompt's text, then its attachments whole and in order, the file's text redacted"
+        );
+
+        // A message's content in its place, two messages of one role told apart by their IDs.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let prompt = connection
+            .start_prompt(&sid, &format!("message content {origin}"))
+            .await
+            .unwrap();
+        let mut said: Vec<Said> = Vec::new();
+        loop {
+            let frame = connection.next_prompt_frame(prompt, &sid).await.unwrap();
+            assert!(!format!("{frame:?}").contains(SECRET), "ACP-REDACTED: {frame:?}");
+            let (role, text) = match frame {
+                PromptFrame::Finished(_) => break,
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) => {
+                    (MessageRole::Agent, text)
+                }
+                PromptFrame::Update(SessionEvent::AgentThoughtChunk { text }) => {
+                    (MessageRole::Thought, text)
+                }
+                PromptFrame::Update(SessionEvent::MessageContent { role, content }) => {
+                    said.push(Said::Content(role, content));
+                    continue;
+                }
+                PromptFrame::Update(SessionEvent::NewMessage { role }) => {
+                    said.push(Said::NewMessage(role));
+                    continue;
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            match said.last_mut() {
+                Some(Said::Text(last, joined)) if *last == role => joined.push_str(&text),
+                _ => said.push(Said::Text(role, text)),
+            }
+        }
+        let image = |data: Option<&str>, uri: Option<String>| {
+            Said::Content(
+                MessageRole::Agent,
+                ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: data.map(str::to_owned),
+                    uri,
+                },
+            )
+        };
+        assert_eq!(
+            said,
+            [
+                Said::Content(MessageRole::User, ContentBlock::Image {
+                    mime_type: "image/png".into(), data: Some("dXNlcg==".into()), uri: None,
+                }),
+                Said::Text(MessageRole::Agent, "First message ".into()),
+                Said::Text(MessageRole::Thought, "thinking".into()),
+                Said::Content(MessageRole::Thought, ContentBlock::Audio {
+                    mime_type: "audio/wav".into(), data: Some("d2F2".into()),
+                }),
+                Said::Text(MessageRole::Agent, "continues.".into()),
+                image(Some("aW1n"), Some(format!("{origin}/image.png"))),
+                image(None, None),
+                Said::NewMessage(MessageRole::Agent),
+                Said::Text(MessageRole::Agent, "Second message.".into()),
+                Said::Content(MessageRole::Agent, ContentBlock::Resource {
+                    uri: "note.txt".into(), mime_type: Some("text/plain".into()), text: Some("Agent note".into()), blob: None, truncated: false,
+                }),
+                Said::Content(
+                    MessageRole::Agent,
+                    ContentBlock::ResourceLink(ToolLink {
+                        uri: format!("{origin}/guide"),
+                        label: Some("guide".into()),
+                    })
+                ),
+            ],
+            "ACP-MESSAGE-CONTENT: preserve roles, message boundaries and addresses; an image with a secret keeps only its type"
+        );
+        drop(connection);
+        process.terminate().await;
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "ACP-MESSAGE-CONTENT: neither the image address nor the link was fetched");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prompt_attachments_refuse_size_count_and_secrets_before_sending() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let fixture = Fixture::new().await;
+    let mut spec = fixture.agent();
+    spec.args.push("--audio".into());
+    fixture.save(&fixture.state, spec).await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let link = |uri: String| ContentBlock::ResourceLink(ToolLink { uri, label: None });
+        let file = |uri: &str, text: String| ContentBlock::Resource {
+            uri: uri.into(),
+            mime_type: Some("text/plain".into()),
+            text: Some(text),
+            blob: None,
+            truncated: false,
+        };
+        let image = |repeats: usize| ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("YWJj".repeat(repeats)),
+            uri: None,
+        };
+        let audio = |data: String| ContentBlock::Audio {
+            mime_type: "audio/wav".into(),
+            data: Some(data),
+        };
+        let safe_link = link("https://example.com/spec".into());
+        // ACP-PROMPT-CONTENT: bounds are on all attachments together, not each in isolation.
+        let cases = [
+            (vec![safe_link.clone(); 11], "at most 10 attachments"),
+            (
+                vec![image(512 * 1024), image(512 * 1024 + 1)],
+                "at most 4 MiB",
+            ),
+            (vec![audio("YWJj".repeat(1024 * 1024 + 1))], "at most 4 MiB"),
+            (
+                vec![
+                    file("a.txt", "a".repeat(128 * 1024)),
+                    file("b.txt", "b".repeat(128 * 1024 + 1)),
+                ],
+                "at most 256 KiB",
+            ),
+            (
+                vec![link(format!("https://example.com/{SECRET}"))],
+                "contains a saved secret",
+            ),
+            (
+                vec![audio(STANDARD.encode(format!("recording bytes {SECRET}")))],
+                "recording contains a saved secret",
+            ),
+        ];
+        for (attachments, expected) in cases {
+            let refusal = connection
+                .start_prompt_with(&sid, "attachments", &attachments)
+                .await
+                .unwrap_err();
+            let diagnostic = refusal.to_string();
+            assert!(
+                diagnostic.contains(expected) && !diagnostic.contains(SECRET),
+                "ACP-PROMPT-CONTENT: {diagnostic}"
+            );
+        }
+        // The advertised audio modality really works, and all ten attachments are accepted.
+        let mut accepted = vec![safe_link; 9];
+        accepted.push(audio("d2F2".into()));
+        let prompt = connection
+            .start_prompt_with(&sid, "attachments", &accepted)
+            .await
+            .unwrap();
+        while !matches!(
+            connection.next_prompt_frame(prompt, &sid).await.unwrap(),
+            PromptFrame::Finished(_)
+        ) {}
+        let sent: Vec<_> = observations(&fixture.observations)
+            .into_iter()
+            .filter(|seen| seen["operation"] == "prompt-blocks")
+            .collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "ACP-PROMPT-CONTENT: no refused prompt reached the agent"
+        );
+        let blocks = sent[0]["detail"].as_array().unwrap();
+        assert_eq!(blocks.len(), 11, "text and ten attachments");
+        assert_eq!(
+            blocks[10],
+            serde_json::json!({"type":"audio", "mimeType":"audio/wav", "data":"d2F2"})
         );
         drop(connection);
         process.terminate().await;
@@ -1539,7 +1829,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
         // The history keeps what the agent reported about its tool calls (ACP-TOOL-CONTENT).
         let output: String = loaded.history.iter().filter_map(|event| match event {
-            SessionEvent::TerminalOutput { call_id, text, .. } if call_id == "old-command" => Some(text.as_str()),
+            SessionEvent::TerminalOutput { call_id, terminal_id, text, .. } if call_id == "old-command" && terminal_id == "old-command" => Some(text.as_str()),
             _ => None,
         }).collect();
         assert!(output.starts_with("built with ") && !output.contains(SECRET), "ACP-TOOL-CONTENT: a replayed command's output, redacted: {output:?}");
@@ -1548,7 +1838,13 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
             SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-edit" => Some(content.clone()),
             _ => None,
         });
-        assert_eq!(edit, Some(vec![diff("a.rs", Some("a"), "b"), diff("b.rs", Some("c"), "d")]), "ACP-TOOL-CONTENT: every replayed diff whole, in order");
+        let block = |content| ToolContent::Content { content };
+        assert_eq!(edit, Some(vec![
+            diff("a.rs", Some("a"), "b"), diff("b.rs", Some("c"), "d"),
+            block(ContentBlock::Image { mime_type: "image/png".into(), data: Some("aW1n".into()), uri: None }),
+            block(ContentBlock::Audio { mime_type: "audio/wav".into(), data: Some("d2F2".into()) }),
+            block(ContentBlock::Resource { uri: "edit.txt".into(), mime_type: None, text: Some("Saved edit notes".into()), blob: None, truncated: false }),
+        ]), "ACP-TOOL-CONTENT: every replayed diff, image, audio clip, and resource whole and in order");
         connection.session_close(&loaded.opened.session_id).await.unwrap();
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
@@ -2453,6 +2749,26 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
         }
         connection.clear_active_prompt();
     }
+    let unbound = connection
+        .start_prompt(
+            &session_id,
+            "Ask about checkout with a different native tool",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(connection.next_prompt_frame(unbound, &session_id).await.unwrap(),
+            PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer"
+        ),
+        "ACP-AGENT-QUESTIONS: a callback for a different native tool cannot ask a question or grant a permission"
+    );
+    assert!(matches!(
+        connection
+            .next_prompt_frame(unbound, &session_id)
+            .await
+            .unwrap(),
+        PromptFrame::Finished(StopReason::EndTurn)
+    ));
     for (message, answer, stop) in [
         (
             "Ask about checkout",
@@ -2803,7 +3119,19 @@ async fn an_explicitly_consented_python_agent_completes_a_turn() {
 }
 
 async fn agent_answer(connection: &mut Connection, sid: &str, text: &str) -> String {
-    let prompt = connection.start_prompt(sid, text).await.unwrap();
+    agent_answer_with(connection, sid, text, &[]).await
+}
+
+async fn agent_answer_with(
+    connection: &mut Connection,
+    sid: &str,
+    text: &str,
+    attachments: &[ContentBlock],
+) -> String {
+    let prompt = connection
+        .start_prompt_with(sid, text, attachments)
+        .await
+        .unwrap();
     let mut answer = String::new();
     loop {
         match connection.next_prompt_frame(prompt, sid).await.unwrap() {

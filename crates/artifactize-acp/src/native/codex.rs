@@ -130,6 +130,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Codex<R, W> {
             return Ok("cancelled");
         }
         let action = Command::parse(&blocks);
+        if action.is_some() {
+            super::check_command_content(&blocks)?;
+        }
         let start = match action {
             Some(Action::Answer(text)) => return commands::message(turn, &text),
             Some(Action::Local(command)) => {

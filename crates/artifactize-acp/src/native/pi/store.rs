@@ -413,7 +413,19 @@ fn replay_in(paths: &[PathBuf], cwd: &Path, id: &str) -> Result<Replay> {
             history.truncated = true;
             continue;
         };
-        if !history.push(conversation.replay_message(message, cwd)) {
+        let mut updates = conversation.replay_message(message, cwd);
+        // Each saved entry is one message: its chunks name it, so two of one role stay two.
+        if let Some(id) = entry.id {
+            for update in &mut updates {
+                if update["sessionUpdate"]
+                    .as_str()
+                    .is_some_and(|kind| kind.ends_with("_chunk"))
+                {
+                    update["messageId"] = serde_json::json!(id);
+                }
+            }
+        }
+        if !history.push(updates) {
             break;
         }
     }

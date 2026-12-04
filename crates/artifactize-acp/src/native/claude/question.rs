@@ -1,7 +1,32 @@
+use std::collections::HashMap;
+
+use artifactize_provider::claude_stream::ClaudeToolUseId;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::wire::{QuestionAnswer, QuestionField, QuestionOption};
+use crate::wire::{QuestionAnswer, QuestionField, QuestionOption, TURN_DISPLAY_EVENTS};
+
+pub(super) const TOOL: &str = "AskUserQuestion";
+
+/// Only a native tool-use block can identify a questionnaire. A later control callback
+/// cannot give its own tool ID that meaning, and an ID can be used for at most one answer.
+#[derive(Default)]
+pub(super) struct Calls(HashMap<ClaudeToolUseId, bool>);
+
+impl Calls {
+    pub(super) fn observe(&mut self, id: &ClaudeToolUseId, name: &str) {
+        let question = name == TOOL;
+        if let Some(candidate) = self.0.get_mut(id) {
+            *candidate &= question;
+        } else if self.0.len() < TURN_DISPLAY_EVENTS {
+            self.0.insert(id.clone(), question);
+        }
+    }
+
+    pub(super) fn take(&mut self, id: &ClaudeToolUseId) -> bool {
+        self.0.get_mut(id).is_some_and(std::mem::take)
+    }
+}
 
 #[derive(Deserialize)]
 struct Form {

@@ -407,18 +407,42 @@ impl Sink {
         self.take_using(turn, attempt, Inventory::default)
     }
 
-    pub(super) fn take_using(
+    /// Display is best-effort. If credentials change after a batch was projected, its
+    /// remaining events may contain a newly managed value, possibly split across events.
+    /// Leave that suffix to final delivery with a fresh inventory. Never hold a lock while
+    /// calling the observer: it can itself update credentials.
+    pub(super) fn deliver_using(
+        &self,
+        turn: usize,
+        attempt: usize,
+        inventory: impl Fn() -> Inventory,
+        observe: &mut impl FnMut(Delivery),
+    ) {
+        let mut projected = Inventory::default();
+        let events = self.take_using(turn, attempt, || {
+            projected = inventory();
+            projected.clone()
+        });
+        for event in events {
+            if inventory() != projected {
+                break;
+            }
+            observe(event);
+        }
+    }
+
+    fn take_using(
         &self,
         turn: usize,
         attempt: usize,
         current: impl FnOnce() -> Inventory,
     ) -> Vec<Delivery> {
-        if self.0.lock().unwrap().pending.is_empty() {
+        let mut buffer = self.0.lock().unwrap();
+        if buffer.pending.is_empty() {
             return Vec::new();
         }
-        let inventory = current();
-        let mut buffer = self.0.lock().unwrap();
-        buffer.update_inventory(inventory);
+        // Take the inventory against this batch, not before a writer could add to it.
+        buffer.update_inventory(current());
         let mut events = std::mem::take(&mut buffer.pending)
             .into_iter()
             .filter_map(|((kind, block), entry)| {

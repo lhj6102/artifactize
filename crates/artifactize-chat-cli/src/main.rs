@@ -330,7 +330,17 @@ async fn send(
     target: Option<Target>,
     json: bool,
 ) -> Result<(), String> {
-    match request(client, Request::Send { id, text, target }).await? {
+    match request(
+        client,
+        Request::Send {
+            id,
+            text,
+            target,
+            attachments: Vec::new(),
+        },
+    )
+    .await?
+    {
         Reply::Accepted if json => output(&Reply::Accepted),
         Reply::Accepted => Ok(()),
         Reply::TrustRequired(requirement) => {

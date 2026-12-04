@@ -84,6 +84,7 @@ fn view(session: Session, state: TurnState, blocks: Vec<Block>) -> View {
     View {
         session,
         turns: vec![Turn {
+            attachments: Vec::new(),
             user: "Verify release notes".into(),
             blocks,
             state,
@@ -134,6 +135,7 @@ async fn a_failed_default_plugin_setup_refuses_send_but_keeps_chat_readable() {
                 id: id.clone(),
                 text: "Check this".into(),
                 target: None,
+                attachments: Vec::new(),
             })
             .await
             .err()

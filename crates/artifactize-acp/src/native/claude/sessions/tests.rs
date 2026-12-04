@@ -254,3 +254,69 @@ fn replay_shows_the_diff_an_edit_applied_as_the_transcript_saved_it() {
         json!({"type":"diff", "path": path, "oldText": null, "newText":"new notes"})
     );
 }
+
+/// A saved conversation keeps the images a person pasted, and each saved message names itself:
+/// a user line by its own ID, an assistant message across the lines of its blocks by its message
+/// ID, so two user messages in a row stay two.
+#[test]
+fn replay_keeps_pasted_images_and_tells_each_saved_message_apart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("claude-config");
+    let cwd = fixture.path();
+    let dir = &project_directories(&root, cwd)[0];
+    fs::create_dir_all(dir).unwrap();
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    let cwd_text = platform::path_text(cwd);
+    for line in [
+        json!({"type":"user", "cwd":cwd_text, "sessionId":SESSION, "uuid":"u1", "parentUuid":null,
+            "message":{"content":[{"type":"text", "text":"Look at this"},
+                {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"aW1n"}}]}}),
+        json!({"type":"user", "uuid":"u2", "parentUuid":"u1",
+            "message":{"content":[{"type":"text", "text":"And this"},
+                {"type":"image", "source":{"type":"url", "url":"https://example.com/shot.png"}}]}}),
+        json!({"type":"assistant", "uuid":"a1", "parentUuid":"u2",
+            "message":{"id":"msg_1", "content":[{"type":"text", "text":"Both "}]}}),
+        json!({"type":"assistant", "uuid":"a2", "parentUuid":"a1",
+            "message":{"id":"msg_1", "content":[{"type":"text", "text":"seen"}]}}),
+    ] {
+        write_line(&mut file, line);
+    }
+    drop(file);
+    let events = replay_in(&root, cwd, SESSION).unwrap().events;
+    let chunk = |kind: &str, id: &str, content| json!({"sessionUpdate":kind, "content":content, "messageId":id});
+    assert_eq!(
+        events,
+        vec![
+            chunk(
+                "user_message_chunk",
+                "u1",
+                json!({"type":"text", "text":"Look at this"})
+            ),
+            chunk(
+                "user_message_chunk",
+                "u1",
+                json!({"type":"image", "mimeType":"image/png", "data":"aW1n"})
+            ),
+            chunk(
+                "user_message_chunk",
+                "u2",
+                json!({"type":"text", "text":"And this"})
+            ),
+            chunk(
+                "user_message_chunk",
+                "u2",
+                json!({"type":"resource_link", "uri":"https://example.com/shot.png", "name":"Image"})
+            ),
+            chunk(
+                "agent_message_chunk",
+                "msg_1",
+                json!({"type":"text", "text":"Both "})
+            ),
+            chunk(
+                "agent_message_chunk",
+                "msg_1",
+                json!({"type":"text", "text":"seen"})
+            ),
+        ]
+    );
+}

@@ -182,6 +182,14 @@ impl From<catalog::CatalogEntry> for ChatAgentCatalogEntry {
     }
 }
 
+/// The attachments an agent advertised it reads; a link goes to any agent.
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAgentAccepts {
+    pub images: bool,
+    pub files: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAgentModel {
@@ -212,6 +220,8 @@ pub enum ChatAgentAvailability {
         version: Option<String>,
         models: Vec<ChatAgentModel>,
         config_options: Vec<ChatConfigOption>,
+        /// What the agent accepts in a message besides text and links.
+        accepts: ChatAgentAccepts,
     },
     NotSetUp {
         executable: Option<PathKey>,
@@ -245,7 +255,12 @@ impl From<AgentAvailability> for ChatAgentAvailability {
                 version,
                 models,
                 config_options,
+                prompt,
             } => Self::Ready {
+                accepts: ChatAgentAccepts {
+                    images: prompt.image,
+                    files: prompt.embedded_context,
+                },
                 executable: PathKey::new(&executable),
                 version,
                 models: models

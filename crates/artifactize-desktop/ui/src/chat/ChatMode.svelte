@@ -11,7 +11,16 @@
   import { onMount, tick, untrack } from "svelte";
   import { Coalesced } from "../ipc/coalesced";
   import type { Attachment } from "svelte/attachments";
-  import { onSessionChanged, onStateChanged, type BranchKey, type ChatAgentCommand, type ChatRun, type ChatSession } from "../ipc/client";
+  import {
+    message,
+    onSessionChanged,
+    onStateChanged,
+    type BranchKey,
+    type ChatAgentCommand,
+    type ChatRun,
+    type ChatSession,
+    type ChatToolContent,
+  } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import { keyOf } from "../monitor/monitor-state.svelte";
   import Icon from "../shell/Icon.svelte";
@@ -23,6 +32,7 @@
   import { composing } from "../shell/keys";
   import { targetSummary } from "./model-providers";
   import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
+  import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
   import { activity } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
@@ -97,6 +107,80 @@
   let commandsClosedAt = $state<string | null>(null);
   const commandList = $derived(suggestion.kind === "commands" && commandsClosedAt !== typed ? suggestion.commands : []);
   const commandOn = $derived(Math.min(commandAt, Math.max(0, commandList.length - 1)));
+  /** The shown session's composer, and what its agent reads besides text and links. */
+  const drafting = $derived(session ? c.composer(session.id) : undefined);
+  const accepts = $derived(session?.target?.engine === "acp" ? (c.accepts.get(session.target.agent) ?? null) : null);
+  let picker = $state<HTMLInputElement>();
+
+  /** Attach picked or pasted files in order; the first that cannot be attached says why. */
+  async function attachFiles(files: File[]) {
+    const into = drafting;
+    const reads = accepts;
+    if (!into || !reads) return;
+    for (const file of files) {
+      try {
+        into.attach(await readFile(file, reads));
+      } catch (failure) {
+        into.problem = message(failure);
+      }
+      if (into.problem !== null) break;
+    }
+  }
+
+  /** A pasted image is attached; pasted text is typed as usual. */
+  function pasted(event: ClipboardEvent) {
+    const images = [...(event.clipboardData?.files ?? [])].filter((file) => IMAGE_TYPES.includes(file.type));
+    if (images.length === 0 || !accepts?.images) return;
+    if (!event.clipboardData?.types.includes("text/plain")) event.preventDefault();
+    void attachFiles(images);
+  }
+
+  function addLink() {
+    if (!drafting) return;
+    try {
+      drafting.attach(link(drafting.linkTyped));
+    } catch (failure) {
+      drafting.problem = message(failure);
+    }
+    if (drafting.problem === null) closeLink();
+  }
+
+  function closeLink() {
+    if (!drafting) return;
+    drafting.linking = false;
+    drafting.linkTyped = "";
+    c.panes.composer?.focus({ preventScroll: true });
+  }
+
+  function linkKey(event: KeyboardEvent) {
+    if (composing(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addLink();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeLink();
+    }
+  }
+
+  /** What the Attach button says it attaches. */
+  function attachLabel(images: boolean, files: boolean): string {
+    return files ? (images ? "Attach images or files" : "Attach files") : "Attach images";
+  }
+
+  /** What a sent attachment is called beside it. */
+  function attachmentName(item: ChatToolContent): string {
+    switch (item.kind) {
+      case "image":
+        return `Image (${item.mimeType})`;
+      case "resource":
+        return item.uri;
+      case "link":
+        return item.label ?? item.uri;
+      default:
+        return item.kind;
+    }
+  }
   /** The target New chat's session starts with, once the library said it for the chosen branch. */
   const answer = $derived(c.starting !== null && c.starting.worktree === c.worktree ? c.starting : null);
   const starting = $derived(answer?.target ?? null);
@@ -494,6 +578,9 @@
     {:else if part.block.kind === "handoff"}
       <!-- One quiet line, as a notice (D-CHAT-13). -->
       <p class="notice-block" role="status">Continued from {part.block.from} to {part.block.to}</p>
+    {:else if part.block.kind === "content"}
+      <!-- An image, resource or link the agent's message carried, in its place (D-CHAT-13). -->
+      <div class="content-block"><ToolContent items={[part.block.content]} /></div>
     {:else}
       {@render runCard(part.block.card)}
     {/if}
@@ -534,7 +621,7 @@
       <div class="rejected">
         <span class="failed" role="status">{rejected.reason}</span>
         <button class="button small quiet" onclick={() => void c.copy(rejected.text)}>Copy</button>
-        <button class="button small quiet" disabled={typed !== ""} onclick={() => { c.restore(current.id); c.panes.composer?.focus({ preventScroll: true }); }}>Restore</button>
+        <button class="button small quiet" disabled={!drafting?.empty} onclick={() => { c.restore(current.id); c.panes.composer?.focus({ preventScroll: true }); }}>Restore</button>
       </div>
     {/if}
     {#if commandList.length > 0}
@@ -561,6 +648,33 @@
       <p class="command-line"><span class="command-name">/{suggestion.command.name}</span> <span class="command-hint">{suggestion.command.hint}</span></p>
     {/if}
     <div class="box" class:off={current.unavailable !== null} class:pointer-edit={c.composerPointer}>
+      {#if drafting && (drafting.attached.length > 0 || (drafting.linking && current.target?.engine === "acp"))}
+        <div class="attached">
+          {#if drafting.attached.length > 0}
+            <ul class="chips" aria-label="Attachments">
+              {#each drafting.attached as item, at (at)}
+                <li class="chip">
+                  {#if item.attachment.kind === "image"}
+                    <img src="data:{item.attachment.mimeType};base64,{item.attachment.data}" alt="" />
+                  {:else}
+                    <Icon name={item.attachment.kind === "link" ? "link" : "file"} />
+                  {/if}
+                  <span class="chip-name">{item.name}</span>
+                  <button class="button icon-button quiet chip-remove" title="Remove {item.name}" aria-label="Remove {item.name}" onclick={() => drafting.detach(at)}><Icon name="remove" /></button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if drafting.linking && current.target?.engine === "acp"}
+            <div class="link-field">
+              <!-- svelte-ignore a11y_autofocus -->
+              <input class="bare-field" aria-label="Link to attach" placeholder="https://…" autofocus bind:value={drafting.linkTyped} onkeydown={linkKey} />
+              <button class="button small" disabled={drafting.linkTyped.trim() === ""} onclick={addLink}>Attach link</button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if drafting?.problem}<p class="failed attach-problem" role="status">{drafting.problem}</p>{/if}
       <textarea
         class="bare-field"
         rows="2"
@@ -575,9 +689,32 @@
         onkeydown={composerKey}
         aria-controls={commandList.length > 0 ? "chat-commands" : undefined}
         aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : undefined}
+        onpaste={pasted}
       ></textarea>
       <div class="row">
         <ModelPicker session={current} />
+        {#if current.target?.engine === "acp"}
+          {@const reads = c.accepts.get(current.target.agent)}
+          {#if reads && pickable(reads) !== null}
+            {@const label = attachLabel(reads.images, reads.files)}
+            <button class="button icon-button quiet" title={label} aria-label={label} disabled={current.unavailable !== null} onclick={() => picker?.click()}><Icon name="attach" /></button>
+            <input
+              class="picker"
+              type="file"
+              multiple
+              tabindex="-1"
+              aria-label={label}
+              accept={pickable(reads)}
+              bind:this={picker}
+              onchange={(event) => {
+                const files = [...(event.currentTarget.files ?? [])];
+                event.currentTarget.value = "";
+                void attachFiles(files);
+              }}
+            />
+          {/if}
+          <button class="button icon-button quiet" title="Attach a link" aria-label="Attach a link" aria-expanded={drafting?.linking ?? false} disabled={current.unavailable !== null} onclick={() => { if (drafting) drafting.linking = !drafting.linking; }}><Icon name="link" /></button>
+        {/if}
         <span class="spacer"></span>
         {#if agent.usage && current.target?.engine === "acp"}
           {@const usage = agent.usage}
@@ -802,7 +939,17 @@
                 <div class="convo" role="log" aria-label="Conversation" {@attach follow} {@attach marking} onscroll={(event) => remember(event.currentTarget)}>
                   <div class="column">
                     {#each turns as turn, at (at)}
-                      <div class="message">{turn.user}</div>
+                      <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
+                        {#each turn.attachments as item, index (index)}
+                          <li>
+                            {#if item.kind === "image" && item.data !== null}
+                              <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
+                            {:else}
+                              <Icon name={item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
+                            {/if}
+                          </li>
+                        {/each}
+                      </ul>{/if}</div>
                       <div class="turn">{@render turnBody(turn)}</div>
                     {/each}
                   </div>
@@ -1267,6 +1414,79 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  /* What a person attached, under their words: images small, files and links as quiet lines. */
+  .sent {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 6px 0 0;
+    padding: 0;
+    list-style: none;
+    white-space: normal;
+  }
+  .sent li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    color: var(--ink-2);
+  }
+  .sent img {
+    display: block;
+    max-width: 100%;
+    max-height: 160px;
+    border-radius: var(--radius-control);
+  }
+  .content-block { margin: 2px 0; }
+  /* The composer's attachments, above the text: one chip each, removable. */
+  .attached {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 6px 0;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+    height: var(--control);
+    padding: 0 2px 0 8px;
+    border: 1px solid var(--line-group);
+    border-radius: var(--radius-chip);
+    font-family: var(--mono);
+    color: var(--ink-2);
+  }
+  .chip img {
+    height: calc(var(--control) - 8px);
+    border-radius: 3px;
+  }
+  .chip-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .link-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .link-field input {
+    flex: 1;
+    min-width: 0;
+  }
+  .attach-problem { margin: 6px 8px 0; }
+  .picker { display: none; }
   .turn {
     display: flex;
     flex-direction: column;

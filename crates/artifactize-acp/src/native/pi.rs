@@ -139,6 +139,7 @@ impl Driver for Pi {
             return Ok("cancelled");
         }
         if let Some((command, args)) = commands::Builtin::invocation(&blocks) {
+            super::check_command_content(&blocks)?;
             return self.run_builtin(command, args, turn).await;
         }
         let fields = conversation::prompt(blocks)?;

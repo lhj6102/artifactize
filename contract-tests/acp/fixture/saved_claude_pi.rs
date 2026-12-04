@@ -140,7 +140,7 @@ fn pi(args: &[String]) -> Result<()> {
         if command == "prompt" {
             observe(
                 "pi-native-prompt",
-                json!({"session":session_id,"prompt":request["message"]}),
+                json!({"session":session_id,"prompt":request["message"],"images":request["images"]}),
             )?;
             send(json!({"type":"message_update", "assistantMessageEvent":{
                 "type":"text_delta", "delta":"Answer from saved Pi"

@@ -4,7 +4,7 @@ use crate::{
     agent::session::{self, Answer, DeliveryKind, Kind},
     types::SessionId,
 };
-use artifactize_chat_client::{self as client, Follow, Item, Reply};
+use artifactize_chat_client::{self as client, Block, Follow, Item, Reply, wire};
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use std::io;
 use tokio::io::AsyncWrite;
@@ -13,6 +13,7 @@ pub(super) async fn follow(
     daemon: &Daemon,
     output: &mut (impl AsyncWrite + Unpin),
     id: &SessionId,
+    revision: u16,
 ) -> io::Result<()> {
     let changed = daemon.chat.changed.notified();
     tokio::pin!(changed);
@@ -22,8 +23,11 @@ pub(super) async fn follow(
         Err(error) => return daemon.write(output, Reply::Failed(error)).await,
     };
     let replay = view(saved).map_err(io::Error::other)?;
+    if replay_requires_update(&replay, revision) {
+        return daemon.write(output, update_client()).await;
+    }
     let mut previous = state_key(&replay.session, &replay.live_config_options, &replay.agent)?;
-    write_pages(daemon, output, replay, cursor).await?;
+    write_replay(daemon, output, replay, cursor).await?;
     let owner = daemon.chat.owner();
     loop {
         (&mut changed).await;
@@ -42,6 +46,9 @@ pub(super) async fn follow(
         for (offset, event) in changes {
             let turn = event.send.unwrap_or(0);
             for item in items(event.kind).map_err(io::Error::other)? {
+                if item_requires_update(&item, revision) {
+                    return daemon.write(output, update_client()).await;
+                }
                 daemon
                     .write(
                         output,
@@ -82,6 +89,55 @@ pub(super) async fn write_pages(
     output: &mut (impl AsyncWrite + Unpin),
     replay: client::View,
     cursor: u64,
+    revision: u16,
+) -> io::Result<()> {
+    if replay_requires_update(&replay, revision) {
+        return daemon.write(output, update_client()).await;
+    }
+    write_replay(daemon, output, replay, cursor).await
+}
+
+/// Give an older client an update message rather than omitting history or sending an
+/// unknown item it cannot decode.
+fn update_client() -> Reply {
+    Reply::Failed("Update the Chat client to read this conversation.".into())
+}
+
+fn replay_requires_update(replay: &client::View, revision: u16) -> bool {
+    revision < wire::ATTACHMENTS_REVISION
+        && replay.turns.iter().any(|turn| {
+            !turn.attachments.is_empty()
+                || turn
+                    .blocks
+                    .iter()
+                    .any(|block| block_requires_update(block, revision))
+        })
+}
+
+fn item_requires_update(item: &Item, revision: u16) -> bool {
+    match item {
+        Item::User { attachments, .. } => {
+            revision < wire::ATTACHMENTS_REVISION && !attachments.is_empty()
+        }
+        Item::Block { block } => block_requires_update(block, revision),
+        Item::QuestionSettled { .. } => revision < wire::QUESTIONS_REVISION,
+        _ => false,
+    }
+}
+
+fn block_requires_update(block: &Block, revision: u16) -> bool {
+    match block {
+        Block::Question { .. } => revision < wire::QUESTIONS_REVISION,
+        Block::Content { .. } => revision < wire::ATTACHMENTS_REVISION,
+        _ => false,
+    }
+}
+
+async fn write_replay(
+    daemon: &Daemon,
+    output: &mut (impl AsyncWrite + Unpin),
+    replay: client::View,
+    cursor: u64,
 ) -> io::Result<()> {
     daemon
         .write(
@@ -112,13 +168,14 @@ fn state_key(
 }
 
 fn items(kind: Kind) -> Result<Vec<Item>, String> {
-    use client::{Block, ToolStatus, TurnState};
+    use client::{ToolStatus, TurnState};
     let block = |block| Item::Block {
         block: Box::new(block),
     };
     Ok(match kind {
         Kind::Send(send) => vec![Item::User {
             text: send.text.unwrap_or_default(),
+            attachments: send.attachments,
         }],
         Kind::Answer(answer) => vec![Item::TurnEnded {
             state: match answer {
@@ -236,6 +293,7 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
             summary: data.summary,
         })],
         Kind::Notice { text } => vec![block(Block::Notice { text })],
+        Kind::AcpContent { content } => vec![block(Block::Content { content })],
         Kind::Links { links } => vec![block(Block::Links { links })],
         Kind::Task(task) => vec![block(Block::Task { task })],
         Kind::Message(message) | Kind::ToolOutcome(message) => match message.message() {

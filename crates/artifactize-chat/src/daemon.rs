@@ -181,9 +181,17 @@ impl Daemon {
         // transport-issued principal before request parsing/dispatch, including Read,
         // Attach and Permission. Neither SSH nor the RPC payload supplies an account.
         self.chat.authorize(caller)?;
-        let Some(mut request) = self.receive(&mut stream).await? else {
+        let Some((revision, mut request)) = self.receive(&mut stream).await? else {
             return Ok(());
         };
+        if revision < request.required_revision() {
+            return self
+                .write(
+                    &mut stream,
+                    Reply::Failed("Update the Chat client to send that request.".into()),
+                )
+                .await;
+        }
         if request
             .workspace()
             .is_some_and(|workspace| !ipc::is_absolute(workspace))
@@ -198,7 +206,7 @@ impl Daemon {
         let request = match request {
             Request::Attach { id } => {
                 let id = parse_id(&id).map_err(io::Error::other)?;
-                return self.follow(stream, &id).await;
+                return self.follow(stream, &id, revision).await;
             }
             Request::Read { id } => {
                 match self
@@ -208,7 +216,14 @@ impl Daemon {
                 {
                     Ok((snapshot, cursor)) => {
                         let replay = view(snapshot).map_err(io::Error::other)?;
-                        return conversation::write_pages(&self, &mut stream, replay, cursor).await;
+                        return conversation::write_pages(
+                            &self,
+                            &mut stream,
+                            replay,
+                            cursor,
+                            revision,
+                        )
+                        .await;
                     }
                     Err(error) => return self.write(&mut stream, Reply::Failed(error)).await,
                 }
@@ -223,25 +238,24 @@ impl Daemon {
         self.write(&mut stream, reply).await
     }
 
-    async fn receive(&self, stream: &mut Stream) -> io::Result<Option<Request>> {
+    async fn receive(&self, stream: &mut Stream) -> io::Result<Option<(u16, Request)>> {
         let exchange = async {
             let hello: Hello = wire::read(stream).await?;
-            let revision = (hello.minimum..=hello.maximum)
-                .contains(&wire::REVISION)
-                .then_some(wire::REVISION);
+            let revision = wire::agreed(hello.minimum, hello.maximum);
             wire::write(
                 stream,
                 &Welcome {
-                    minimum: wire::REVISION,
+                    minimum: wire::MINIMUM_REVISION,
                     maximum: wire::REVISION,
                     revision,
                 },
             )
             .await?;
-            if revision.is_none() {
+            let Some(revision) = revision else {
                 return Ok(None);
-            }
-            wire::read(stream).await.map(Some)
+            };
+            let request = wire::read(stream).await?;
+            Ok(Some((revision, request)))
         };
         tokio::select! {
             biased;
@@ -359,8 +373,13 @@ impl Daemon {
             Request::Read { .. } | Request::Attach { .. } => {
                 unreachable!("replay owns its RPC stream")
             }
-            Request::Send { id, text, target } => match chat
-                .send(&parse_id(&id)?, text, optional_target(target)?)
+            Request::Send {
+                id,
+                text,
+                target,
+                attachments,
+            } => match chat
+                .send(&parse_id(&id)?, text, attachments, optional_target(target)?)
                 .await
             {
                 Ok(()) => Reply::Accepted,
@@ -575,10 +594,10 @@ impl Daemon {
             .ok_or_else(|| "No pending sign-in with that id.".into())
     }
 
-    async fn follow(&self, stream: Stream, id: &SessionId) -> io::Result<()> {
+    async fn follow(&self, stream: Stream, id: &SessionId, revision: u16) -> io::Result<()> {
         let (mut input, mut output) = tokio::io::split(stream);
         let mut closed = [0u8; 1];
-        let observe = conversation::follow(self, &mut output, id);
+        let observe = conversation::follow(self, &mut output, id, revision);
         tokio::pin!(observe);
         tokio::select! { result = &mut observe => result, _ = input.read(&mut closed) => Ok(()), _ = self.shutdown.cancelled() => Ok(()) }
     }
