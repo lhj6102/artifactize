@@ -6,6 +6,7 @@ mod platform;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -24,6 +25,7 @@ const LIVE: &str = "bd0b530e-49df-4209-bf94-eab342a728f9";
 const COLD: &str = "cd2b0a3c-da51-4b34-a71c-a6310ca96eac";
 const FOREIGN: &str = "f3afbe6a-1129-4c6a-b9dd-93c1e862f7ea";
 const PI: &str = "77f9b228-35b4-4aef-a272-fa46c5d3ddf4";
+const LONG_PI: &str = "a25012a1-31a7-43a5-98ef-f0f429ad6e54";
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[test]
@@ -41,7 +43,7 @@ fn native_case(agent: &str) {
     let workspace = dir(&root.path().join("workspace"));
     let tools = dir(&root.path().join("tools"));
     let config = dir(&root.path().join("native-config"));
-    let pi_store = dir(&config.join("pi-sessions"));
+    let pi_store = dir(&workspace.join(".pi").join("visible-sessions"));
     let home = dir(&root.path().join("home"));
     let probes = dir(&root.path().join("probes"));
     copy_image(env!("CARGO_BIN_EXE_acp-contract-agent"), &tools, agent);
@@ -74,7 +76,8 @@ fn native_case(agent: &str) {
         .env("ARTIFACTIZE_STATE_HOME", root.path().join("verify-profile"))
         .env("CLAUDE_CONFIG_DIR", &config)
         .env("PI_CODING_AGENT_DIR", &config)
-        .env("PI_CODING_AGENT_SESSION_DIR", &pi_store)
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env("CONTRACT_SAVED_STORE", &pi_store)
         .env("OBSERVATIONS", root.path().join("events.jsonl"))
         .output()
         .unwrap();
@@ -138,7 +141,7 @@ async fn saved_sessions_from_native_cli() {
         let launch = verify_launch(&state, &workspace, &agent).unwrap().unwrap();
         match agent.as_str() {
             "claude" => claude(&launch, &workspace, &events).await,
-            "pi" => pi(&launch, &workspace, &events, &config.join("pi-sessions")).await,
+            "pi" => pi(&launch, &workspace, &events, &workspace.join(".pi").join("visible-sessions")).await,
             _ => unreachable!("fixture case must name a built-in agent"),
         }
         let after = [&config, &home, &workspace].map(|path| snapshot(path));
@@ -186,10 +189,12 @@ fn create_claude_store(config: &Path, home: &Path, cwd: &Path) {
         jsonl(
             &projects.join(format!("{id}.jsonl")),
             [
-                json!({"type":"user", "cwd":directory, "sessionId":id, "message":{"content":"Earlier terminal question"}}),
-                json!({"type":"assistant", "cwd":directory, "sessionId":id, "message":{"content":[
-                    {"type":"text","text":"Earlier terminal answer"}
-                ]}}),
+                json!({"type":"user", "uuid":"root", "parentUuid":null, "cwd":directory, "sessionId":id, "message":{"content":"Earlier terminal question"}}),
+                json!({"type":"user", "uuid":"abandoned", "parentUuid":"root", "message":{"content":"Abandoned direction"}}),
+                json!({"type":"assistant", "uuid":"abandoned-reply", "parentUuid":"abandoned", "message":{"id":"old-reply", "content":[{"type":"text", "text":"Abandoned reply"}]}}),
+                json!({"type":"assistant", "uuid":"answer", "parentUuid":"root", "message":{"id":"active-reply", "content":[{"type":"text", "text":"Earlier terminal answer"}]}}),
+                json!({"type":"system", "subtype":"compact_boundary", "uuid":"boundary", "parentUuid":null, "logicalParentUuid":"answer"}),
+                json!({"type":"user", "uuid":"summary", "parentUuid":"boundary", "isCompactSummary":true, "message":{"content":"Internal summary"}}),
                 json!({"type":"custom-title", "sessionId":id, "customTitle":title}),
             ],
         );
@@ -219,23 +224,50 @@ fn create_pi_store(config: &Path, cwd: &Path) {
         json!({(cwd.to_str().unwrap()):true}).to_string(),
     )
     .unwrap();
-    fs::write(config.join("settings.json"), b"{\"theme\":\"dark\"}\n").unwrap();
-    fs::write(dir(&cwd.join(".pi")).join("settings.json"), b"{}\n").unwrap();
-    let store = config.join("pi-sessions");
+    fs::write(
+        config.join("settings.json"),
+        br#"{"sessionDir":"wrong-default"}"#,
+    )
+    .unwrap();
+    let project = dir(&cwd.join(".pi"));
+    fs::write(
+        project.join("settings.json"),
+        br#"{"sessionDir":".pi/visible-sessions"}"#,
+    )
+    .unwrap();
+    let store = project.join("visible-sessions");
     let other = dir(&cwd.parent().unwrap().join("foreign"));
     for (id, directory) in [(PI, cwd), (FOREIGN, other.as_path())] {
         jsonl(
             &pi_path(&store, id),
             [
                 json!({"type":"session", "version":3, "cwd":directory, "id":id, "timestamp":"2025-01-01T00:00:00.000Z"}),
-                json!({"type":"message", "message":{"role":"user", "content":"Earlier terminal question"}}),
-                json!({"type":"message", "message":{"role":"assistant", "content":[
+                json!({"type":"message", "id":"root", "parentId":null, "message":{"role":"user", "content":"Earlier terminal question"}}),
+                json!({"type":"message", "id":"abandoned", "parentId":"root", "message":{"role":"user", "content":"Abandoned direction"}}),
+                json!({"type":"compaction", "id":"compact", "parentId":"root", "summary":"Internal context"}),
+                json!({"type":"message", "id":"answer", "parentId":"compact", "message":{"role":"assistant", "content":[
                     {"type":"text", "text":"Earlier terminal answer"}
                 ]}}),
                 json!({"type":"session_info", "name":"Terminal Pi"}),
             ],
         );
     }
+    let mut file = fs::File::create(pi_path(&store, LONG_PI)).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"session", "version":3, "cwd":cwd, "id":LONG_PI})
+    )
+    .unwrap();
+    // One native JSONL record alone is bigger than the ACP or Pi RPC frame limit.
+    write!(file, r#"{{"type":"message","id":"giant","parentId":null,"message":{{"role":"assistant","content":[{{"type":"text","text":""#).unwrap();
+    let chunk = vec![b'x'; 1024 * 1024];
+    for _ in 0..33 {
+        file.write_all(&chunk).unwrap();
+    }
+    writeln!(file, "\"}}]}}}}").unwrap();
+    writeln!(file, "{}", json!({"type":"message", "id":"recent", "parentId":"giant", "message":{"role":"user", "content":"Earlier terminal question"}})).unwrap();
+    writeln!(file, "{}", json!({"type":"message", "id":"reply", "parentId":"recent", "message":{"role":"assistant", "content":[{"type":"text", "text":"Earlier terminal answer"}]}})).unwrap();
 }
 
 fn jsonl(path: &Path, records: impl IntoIterator<Item = Value>) {
@@ -300,7 +332,13 @@ async fn claude(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path) {
     );
     let loaded = connection.session_replay(LIVE, cwd).await.unwrap();
     assert_replayed(&loaded.history);
+    assert!(!loaded.truncated);
+    assert!(
+        !events.exists(),
+        "loading Claude never starts or forks the CLI"
+    );
     let id = loaded.opened.session_id;
+    connection.session_close(&id).await.unwrap();
     assert_ne!(
         id, LIVE,
         "ACP-SAVED-SESSIONS: live terminal owner keeps its original ID"
@@ -345,15 +383,32 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     let first = connection.session_list(cwd, None).await.unwrap();
     assert_eq!(
         first.sessions.len(),
-        1,
+        2,
         "ACP-SAVED-SESSIONS: omit unrelated sessions in Pi's shared store"
     );
-    assert_eq!(first.sessions[0].id, PI);
-    assert_eq!(first.sessions[0].title.as_deref(), Some("Terminal Pi"));
+    let listed = first
+        .sessions
+        .iter()
+        .find(|session| session.id == PI)
+        .unwrap();
+    assert_eq!(listed.title.as_deref(), Some("Terminal Pi"));
+    assert!(connection.session_replay(FOREIGN, cwd).await.is_err());
     let loaded = connection.session_replay(PI, cwd).await.unwrap();
     assert_eq!(loaded.opened.session_id, PI);
     assert_replayed(&loaded.history);
-    assert_eq!(operation(events, "pi-get-messages"), [json!(PI)]);
+    assert!(!loaded.truncated);
+    connection.session_close(PI).await.unwrap();
+    let long = connection.session_replay(LONG_PI, cwd).await.unwrap();
+    assert_replayed(&long.history);
+    assert!(
+        long.truncated,
+        "a skipped oversized native record is reported"
+    );
+    connection.session_close(LONG_PI).await.unwrap();
+    assert!(
+        !events.exists(),
+        "loading Pi never launches the CLI or switches its session"
+    );
     drop(connection);
     child.terminate().await;
 
@@ -364,12 +419,12 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
     assert_eq!(
         operation(events, "pi-get-messages"),
-        [json!(PI)],
+        [],
         "ACP-SAVED-SESSIONS: cold Pi resume does not fetch historical messages"
     );
     assert_eq!(
         operation(events, "pi-switch"),
-        vec![json!({"id":PI,"path":pi_path(store, PI)}); 2]
+        [json!({"id":PI,"path":pi_path(store, PI)})]
     );
     assert_eq!(operation(events, "pi-native-prompt")[0]["session"], PI);
     drop(connection);

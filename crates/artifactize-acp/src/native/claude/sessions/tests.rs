@@ -96,7 +96,7 @@ fn replay_emits_the_user_assistant_and_tool_history_but_not_sidechains() {
     writeln!(file, "{{invalid").unwrap();
     drop(file);
 
-    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let updates = replay_in(&root, cwd, SESSION).unwrap().events;
     let kinds: Vec<_> = updates
         .iter()
         .map(|update| update["sessionUpdate"].as_str().unwrap())
@@ -150,7 +150,7 @@ fn replay_keeps_the_resource_links_the_transcript_saved_for_an_mcp_result() {
     );
     drop(file);
 
-    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let updates = replay_in(&root, cwd, SESSION).unwrap().events;
     let result = updates
         .iter()
         .find(|update| update["sessionUpdate"] == "tool_call_update")

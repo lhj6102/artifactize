@@ -145,6 +145,20 @@ impl Connection {
             .opened)
     }
 
+    /// Best-effort graceful release before the caller disposes of the process tree.
+    pub async fn session_close(&mut self, id: &str) -> Result<(), Problem> {
+        if !self
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.close_session)
+        {
+            return Ok(());
+        }
+        self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE)
+            .await?;
+        Ok(())
+    }
+
     async fn reopen(
         &mut self,
         open: Open<'_>,
@@ -204,6 +218,9 @@ impl Connection {
                         id: response,
                         reply: Reply::Loaded(raw),
                     } if id == response => {
+                        truncated |= matches!(open, Open::Replay)
+                            && self.outbound.is_bundled()
+                            && raw.meta.artifactize.replay_truncated;
                         let opened = self.received_session(RawSession {
                             session_id: raw.session_id.unwrap_or_else(|| session.to_owned()),
                             config_options: raw.config_options,

@@ -76,12 +76,13 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
-        [THREAD, THREAD, "another-saved-thread"]
+        [THREAD, "another-saved-thread"],
+        "ACP-SAVED-SESSIONS: only continuation attaches to the native thread"
     );
     assert_eq!(
         details("codex-history").collect::<Vec<_>>(),
-        [THREAD],
-        "ACP-SAVED-SESSIONS: fresh resume must not replay the history again"
+        [THREAD, THREAD],
+        "ACP-SAVED-SESSIONS: replay reads the boundary and one older page; resume reads neither"
     );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
@@ -111,13 +112,11 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     let second = json!({"cwd":workspace, "cursor":"page-two"});
     assert_eq!(
         records("codex-profile-list").collect::<Vec<_>>(),
-        [
-            &first, &second, &first, &second, &first, &second, &first, &second
-        ],
+        [&first, &second, &first, &second, &first, &second],
         "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
     );
     let configs: Vec<_> = records("codex-config-read").collect();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 3);
     assert!(
         configs
             .iter()
@@ -363,13 +362,14 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         .unwrap();
     assert_eq!(
         loaded.opened.session_id, THREAD,
-        "ACP-SAVED-SESSIONS: attach, do not fork the Codex thread"
+        "ACP-SAVED-SESSIONS: the replay identifies the original Codex thread"
     );
     assert!(loaded.pending_fork.is_none());
-    assert_mode(
-        &loaded.opened.config_options,
-        "permission-profile:terminal-project",
-    );
+    assert!(!loaded.truncated);
+    connection
+        .session_close(&loaded.opened.session_id)
+        .await
+        .unwrap();
     assert!(
         matches!(loaded.history.as_slice(), [SessionEvent::UserMessageChunk { text: question }, SessionEvent::AgentMessageChunk { text: answer }] if question == QUESTION && answer == REPLY),
         "ACP-SAVED-SESSIONS: load returns the terminal's typed conversation in order: {:?}",
