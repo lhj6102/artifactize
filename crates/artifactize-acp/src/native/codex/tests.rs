@@ -543,3 +543,73 @@ async fn proxy_load_pages_history_but_resume_neither_reads_nor_replays_it() {
         );
     }
 }
+
+#[test]
+fn a_running_command_streams_its_output_and_ends_with_its_exit_code() {
+    let mut events = Events::default();
+    let mut notify = |method: &str, fields: Value| {
+        events
+            .notification(
+                method,
+                event(method, "live", fields)["params"].clone(),
+                "thread",
+                "live",
+            )
+            .unwrap()
+    };
+    let command = |status: &str, output: Value, exit: Value| {
+        json!({"item": {"id": "cmd", "type": "commandExecution", "command": "cargo test",
+            "status": status, "aggregatedOutput": output, "exitCode": exit}})
+    };
+    let started = notify(
+        "item/started",
+        command("inProgress", Value::Null, Value::Null),
+    )
+    .unwrap();
+    assert_eq!(started["sessionUpdate"], "tool_call");
+    assert_eq!(
+        started["content"],
+        json!([{"type": "terminal", "terminalId": "cmd"}]),
+        "the command's output goes to its terminal"
+    );
+    let delta = notify(
+        "item/commandExecution/outputDelta",
+        json!({"itemId": "cmd", "delta": "running 3 tests\n"}),
+    )
+    .unwrap();
+    assert_eq!(
+        delta,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "cmd",
+            "_meta": {"terminal_output_delta": {"terminal_id": "cmd", "data": "running 3 tests\n"}}})
+    );
+    assert!(
+        notify(
+            "item/commandExecution/outputDelta",
+            json!({"itemId": "other", "delta": "not ours"}),
+        )
+        .is_none(),
+        "output of an item the turn never started is not shown"
+    );
+    let completed = notify(
+        "item/completed",
+        command("failed", json!("running 3 tests\n1 failed\n"), json!(101)),
+    )
+    .unwrap();
+    assert_eq!(completed["sessionUpdate"], "tool_call_update");
+    assert_eq!(completed["status"], "failed");
+    assert_eq!(
+        completed["_meta"],
+        json!({"terminal_exit": {"terminal_id": "cmd", "exit_code": 101, "signal": null}})
+    );
+    assert_eq!(
+        completed["content"][0]["content"]["text"], "running 3 tests\n1 failed\n",
+        "the whole output replaces the live one"
+    );
+    // A replayed thread has only the completed item: the same end, with its exit code.
+    let replayed = events::Item::history(
+        serde_json::from_value(command("completed", json!("ok\n"), json!(0))["item"].clone())
+            .unwrap(),
+    );
+    assert_eq!(replayed[0]["sessionUpdate"], "tool_call");
+    assert_eq!(replayed[0]["_meta"]["terminal_exit"]["exit_code"], 0);
+}

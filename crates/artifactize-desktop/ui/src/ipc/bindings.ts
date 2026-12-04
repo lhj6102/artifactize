@@ -584,7 +584,11 @@ export type ChatAgentSessions = {
 
 export type ChatAgentTier = "preset" | "registry" | "custom";
 
-export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; diff: ChatToolDiff | null } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
+export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string | null; name: string; title: string | null; arguments: string; output: string | null; failed: boolean | null; toolKind: ChatToolKind; status: ChatToolStatus; summary: string; exitCode: number | null; omittedLines: number; outputTruncated: boolean; locations: ChatToolLocation[]; 
+/**  What the agent reported, in its order (ACP agents). */
+content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
+/**  The tool call the request is about, and what it shows of it. */
+callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
 { kind: "run"; card: ChatRun };
 
@@ -716,6 +720,14 @@ export type ChatSession = {
 export type ChatSessionView = "conversation" | "graph";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
+
+/**
+ *  One item of what an agent reported about a tool call, in its order, as the conversation shows
+ *  it. An image carries its data only for a raster type the window shows inline.
+ */
+export type ChatToolContent = { kind: "text"; text: string; truncated: boolean } | { kind: "image"; mimeType: string; data: string | null } | { kind: "audio"; mimeType: string } | { kind: "resource"; uri: string; mimeType: string | null; text: string | null; truncated: boolean } | { kind: "link"; uri: string; label: string | null } | { kind: "diff"; diff: ChatToolDiff } | 
+/**  A command's output so far; `truncated` when earlier output was left out. */
+{ kind: "terminal"; output: string; truncated: boolean };
 
 export type ChatToolDiff = {
 	path: string,

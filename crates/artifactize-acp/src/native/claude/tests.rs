@@ -37,7 +37,7 @@ fn claude_text_and_tools_reach_acp_once_and_in_order() {
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Café"}}),
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "!"}}),
             json!({"sessionUpdate": "tool_call", "toolCallId": "one", "title": format!("Read: {}", crate::platform::path_text(&cwd.path().join("test.txt"))),
-               "kind": "read", "locations": [{"path": crate::platform::path_text(&cwd.path().join("test.txt"))}],
+               "name": "Read", "kind": "read", "locations": [{"path": crate::platform::path_text(&cwd.path().join("test.txt"))}],
                "rawInput": {"file_path": "test.txt"}, "status": "in_progress"}),
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "The file"}}]}),
         ]
@@ -193,5 +193,83 @@ fn an_mcp_results_resource_links_reach_acp_beside_its_text() {
             {"type": "content", "content": {"type": "text", "text": format!("{{\"run\":\"run-live\"}}\n[Resource link: run-live] {run}")}},
             {"type": "content", "content": {"type": "resource_link", "uri": run, "name": "run-live", "title": "Run run-live"}},
         ])
+    );
+}
+
+/// Every update the CLI's `lines` give, in order.
+fn bridged(lines: Vec<Value>, cwd: &std::path::Path) -> Vec<Value> {
+    let mut updates = Updates::default();
+    let mut sent = Vec::new();
+    for line in lines {
+        updates
+            .line(serde_json::from_value(line).unwrap(), cwd, |update| {
+                sent.push(update);
+                Ok(())
+            })
+            .unwrap();
+    }
+    sent
+}
+
+#[test]
+fn a_read_names_its_lines_and_an_edit_shows_the_diff_claude_applied() {
+    let cwd = tempfile::tempdir().unwrap();
+    let file = cwd.path().join("total.ts");
+    let path = crate::platform::path_text(&file);
+    let sent = bridged(
+        vec![
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "read", "name": "Read", "input": {"file_path": "total.ts", "offset": 10, "limit": 11}},
+                {"type": "tool_use", "id": "edit", "name": "Edit", "input": {"file_path": "total.ts", "old_string": "a", "new_string": "b"}},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "read", "content": [{"type": "text", "text": "10 a"}]},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "edit", "content": "The file was updated."},
+            ]}, "tool_use_result": {"filePath": path, "structuredPatch": [
+                {"oldStart": 9, "oldLines": 3, "newStart": 9, "newLines": 3, "lines": [" before", "-a", "+b", " after"]},
+                {"oldStart": 40, "oldLines": 1, "newStart": 40, "newLines": 1, "lines": ["-a2", "+b2"]},
+            ]}}),
+        ],
+        cwd.path(),
+    );
+    assert_eq!(sent[0]["name"], "Read", "the CLI's own tool name");
+    assert_eq!(sent[0]["title"], format!("Read: {path} (lines 10-20)"));
+    assert_eq!(sent[0]["locations"], json!([{"path": path, "line": 10}]));
+    let applied = sent
+        .iter()
+        .find(|update| update["toolCallId"] == "edit" && update["status"] == "completed")
+        .unwrap();
+    assert_eq!(
+        applied["content"],
+        json!([
+            {"type": "diff", "path": path, "oldText": "before\na\nafter\n", "newText": "before\nb\nafter\n"},
+            {"type": "diff", "path": path, "oldText": "a2\n", "newText": "b2\n"},
+            {"type": "content", "content": {"type": "text", "text": "The file was updated."}},
+        ]),
+        "every hunk Claude Code applied, then its text"
+    );
+}
+
+#[test]
+fn a_tools_image_result_reaches_acp_as_an_image() {
+    let cwd = tempfile::tempdir().unwrap();
+    let sent = bridged(
+        vec![
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "shot", "name": "Read", "input": {"file_path": "shot.png"}},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "shot", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                ]},
+            ]}}),
+        ],
+        cwd.path(),
+    );
+    assert_eq!(
+        sent[1]["content"],
+        json!([{"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}}])
     );
 }

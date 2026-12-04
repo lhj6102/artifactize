@@ -160,3 +160,42 @@ fn replay_keeps_the_resource_links_the_transcript_saved_for_an_mcp_result() {
         json!({"type":"content", "content":{"type":"resource_link", "uri":"artifactize:run/run-saved", "name":"run-saved"}})
     );
 }
+
+#[test]
+fn replay_shows_the_diff_an_edit_applied_as_the_transcript_saved_it() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("claude-config");
+    let cwd = fixture.path();
+    let dir = &project_directories(&root, cwd)[0];
+    fs::create_dir_all(dir).unwrap();
+    let path = platform::path_text(&cwd.join("notes.md"));
+    let mut file = File::create(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    write_line(
+        &mut file,
+        json!({"type":"user", "cwd":platform::path_text(cwd), "sessionId":SESSION,
+        "message":{"content":"Fix the notes"}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"assistant", "message":{"content":[
+            {"type":"tool_use", "id":"toolu_edit", "name":"Write", "input":{"file_path": path, "content":"new notes"}}
+        ]}}),
+    );
+    write_line(
+        &mut file,
+        json!({"type":"user", "message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_edit", "content":"File created."}
+        ]}, "toolUseResult":{"type":"create", "filePath": path, "content":"new notes", "structuredPatch":[]}}),
+    );
+    drop(file);
+
+    let updates = replay_in(&root, cwd, SESSION).unwrap();
+    let result = updates
+        .iter()
+        .find(|update| update["sessionUpdate"] == "tool_call_update")
+        .unwrap();
+    assert_eq!(
+        result["content"][0],
+        json!({"type":"diff", "path": path, "oldText": null, "newText":"new notes"})
+    );
+}

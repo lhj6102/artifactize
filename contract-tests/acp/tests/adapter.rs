@@ -4,7 +4,8 @@ mod platform;
 mod saved_codex;
 
 use artifactize_acp::{
-    AgentId, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolKind, ToolStatus,
+    AgentId, ContentBlock, Inventory, LaunchError, PlanStepStatus, Problem, State, ToolContent,
+    ToolKind, ToolStatus,
     catalog::{
         self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
     },
@@ -313,10 +314,8 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
                     status,
                     summary,
                     locations,
-                    output,
-                    diff,
-                    output_truncated: _,
-                    links: _,
+                    content,
+                    ..
                 }) => {
                     assert_eq!(title, "three", "ACP-TYPED-EDGE");
                     assert_eq!(summary, "three", "ACP-TYPED-EDGE");
@@ -328,8 +327,13 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
                         Path::new("source.rs"),
                         "ACP-TYPED-EDGE"
                     );
-                    assert!(diff.is_none(), "ACP-TYPED-EDGE");
-                    let output = output.unwrap();
+                    assert!(
+                        content
+                            .iter()
+                            .all(|item| !matches!(item, ToolContent::Diff(_))),
+                        "ACP-TYPED-EDGE"
+                    );
+                    let output = texts(&content);
                     assert!(
                         output.starts_with("tool detail"),
                         "ACP-REDACTED: preserve ordinary text"
@@ -452,8 +456,7 @@ async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
                     title,
                     summary,
                     locations,
-                    output,
-                    diff,
+                    content,
                     ..
                 }) => {
                     bounded_tool(
@@ -461,8 +464,8 @@ async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
                         &title,
                         &summary,
                         &locations,
-                        &output.unwrap(),
-                        &diff.unwrap(),
+                        &texts(&content),
+                        first_diff(&content),
                     );
                     order.push("tool call");
                 }
@@ -471,17 +474,17 @@ async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
                     title,
                     summary,
                     locations,
-                    output,
-                    diff,
+                    content,
                     ..
                 }) => {
+                    let content = content.unwrap();
                     bounded_tool(
                         &call_id,
                         &title.unwrap(),
                         &summary.unwrap(),
                         &locations.unwrap(),
-                        &output.unwrap(),
-                        &diff.unwrap(),
+                        &texts(&content),
+                        first_diff(&content),
                     );
                     order.push("tool update");
                 }
@@ -548,6 +551,155 @@ async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
                 "finished",
             ],
             "ACP-ORDER: events arrive in the agent's order before turn end"
+        );
+        drop(connection);
+        process.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// The text of a tool call's content, joined.
+fn texts(content: &[ToolContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolContent::Content {
+                content: ContentBlock::Text { text, .. },
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn first_diff(content: &[ToolContent]) -> &artifactize_acp::ToolDiff {
+    content
+        .iter()
+        .find_map(|item| match item {
+            ToolContent::Diff(diff) => Some(diff),
+            _ => None,
+        })
+        .expect("a diff")
+}
+
+#[tokio::test]
+async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
+    let fixture = Fixture::new().await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let prompt = connection.start_prompt(&sid, "tool content").await.unwrap();
+        let mut order = Vec::new();
+        let mut output = String::new();
+        loop {
+            let frame = connection.next_prompt_frame(prompt, &sid).await.unwrap();
+            assert!(
+                !format!("{frame:?}").contains(SECRET),
+                "ACP-REDACTED: {frame:?}"
+            );
+            match frame {
+                PromptFrame::Update(SessionEvent::ToolCall { call_id, .. }) if call_id == "cmd" => {
+                    order.push("command")
+                }
+                PromptFrame::Update(SessionEvent::TerminalOutput {
+                    call_id,
+                    terminal_id,
+                    text,
+                    ..
+                }) => {
+                    assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "cmd"));
+                    output.push_str(&text);
+                    order.push("output");
+                }
+                PromptFrame::Update(SessionEvent::ToolCallUpdate {
+                    call_id,
+                    status,
+                    exit,
+                    content,
+                    ..
+                }) => match call_id.as_str() {
+                    "cmd" => {
+                        assert_eq!(status, Some(ToolStatus::Failed));
+                        assert_eq!(
+                            exit.and_then(|exit| exit.exit_code),
+                            Some(2),
+                            "ACP-TOOL-CONTENT: exit code"
+                        );
+                        order.push("exit");
+                    }
+                    "edit" => {
+                        assert_eq!(
+                            content,
+                            Some(Vec::new()),
+                            "ACP-TOOL-CONTENT: a cleared result"
+                        );
+                        order.push("cleared");
+                    }
+                    other => {
+                        assert_eq!(
+                            other, "unannounced",
+                            "ACP-TOOL-CONTENT: a call never announced"
+                        );
+                        assert_eq!(texts(&content.unwrap()), "late");
+                        order.push("unannounced");
+                    }
+                },
+                PromptFrame::Update(SessionEvent::ToolCall { content, .. }) => {
+                    let kinds: Vec<_> = content
+                        .iter()
+                        .map(|item| match item {
+                            ToolContent::Content {
+                                content: ContentBlock::Text { .. },
+                            } => "text".to_owned(),
+                            ToolContent::Content {
+                                content: ContentBlock::Image { data, .. },
+                            } => format!("image {}", data.as_deref().unwrap_or("withheld")),
+                            ToolContent::Diff(diff) => format!("diff {}", diff.path.display()),
+                            other => panic!("unexpected {other:?}"),
+                        })
+                        .collect();
+                    assert_eq!(
+                        kinds,
+                        ["text", "diff a.rs", "diff b.rs", "image aW1n"],
+                        "ACP-TOOL-CONTENT: every item in the agent's order"
+                    );
+                    order.push("edit");
+                }
+                PromptFrame::Permission(request) => {
+                    assert_eq!(request.call_id.as_deref(), Some("edit"));
+                    assert_eq!(request.status, Some(ToolStatus::Pending));
+                    assert_eq!(first_diff(&request.content).new_text, "b");
+                    assert_eq!(request.options.len(), 1);
+                    order.push("permission");
+                }
+                PromptFrame::Update(SessionEvent::AgentMessageChunk { .. }) => order.push("done"),
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                frame => panic!("unexpected typed frame {frame:?}"),
+            }
+        }
+        assert!(
+            output.starts_with("running ") && output.ends_with(" done\n"),
+            "ACP-TOOL-CONTENT: the command's output as written: {output:?}"
+        );
+        order.dedup();
+        assert_eq!(
+            order,
+            [
+                "command",
+                "output",
+                "exit",
+                "edit",
+                "permission",
+                "cleared",
+                "unannounced",
+                "done"
+            ],
+            "ACP-ORDER"
         );
         drop(connection);
         process.terminate().await;

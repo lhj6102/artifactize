@@ -128,6 +128,69 @@ pub struct ToolDiff {
     pub truncated: bool,
 }
 
+/// One block of content an agent sent, as Chat keeps it: text, media or a resource. Media and
+/// blob `data` is base64, left out when it was too large to keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ContentBlock {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    Image {
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+    },
+    Audio {
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+    },
+    ResourceLink(Link),
+    Resource {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+}
+
+/// One item of what an agent reported about a tool call, in the order it sent them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ToolContent {
+    Content {
+        content: ContentBlock,
+    },
+    Diff(ToolDiff),
+    /// A running command's output, as it was written so far.
+    Terminal {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        output: String,
+        /// Earlier output was left out to keep it bounded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+}
+
 /// Lifecycle state of a Chat tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,8 +421,10 @@ pub enum Block {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         locations: Vec<ToolLocation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff: Option<ToolDiff>,
+        /// What an agent reported about the call, in its order: text, media, resources, links,
+        /// diffs and live command output.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolContent>,
     },
     Plan {
         steps: Vec<PlanStep>,
@@ -375,6 +440,11 @@ pub enum Block {
         status: PermissionStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_option_id: Option<String>,
+        /// The tool call the request is about, and what it shows of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        content: Vec<ToolContent>,
     },
     Notice {
         text: String,

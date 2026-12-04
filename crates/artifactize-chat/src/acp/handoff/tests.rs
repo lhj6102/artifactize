@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    acp::{PermissionOption, PermissionOptionKind, PermissionStatus, ToolDiff},
+    acp::{PermissionOption, PermissionOptionKind, PermissionStatus},
     chat::{ToolKind, ToolResult, TurnState},
 };
 
@@ -31,12 +31,14 @@ fn handoff_includes_prose_and_completed_tool_summaries_but_excludes_thoughts_dif
                 status: ToolStatus::Completed,
                 summary: "Edited checkout/total.ts +2 -1".into(),
                 locations: Vec::new(),
-                diff: Some(ToolDiff {
-                    path: "checkout/total.ts".into(),
-                    old_text: Some("old diff secret".into()),
-                    new_text: "new diff secret".into(),
-                    truncated: false,
-                }),
+                content: vec![artifactize_chat_client::ToolContent::Diff(
+                    artifactize_chat_client::ToolDiff {
+                        path: "checkout/total.ts".into(),
+                        old_text: Some("old diff secret".into()),
+                        new_text: "new diff secret".into(),
+                        truncated: false,
+                    },
+                )],
             },
             Block::Permission {
                 permission_id: "p1".into(),
@@ -52,6 +54,8 @@ fn handoff_includes_prose_and_completed_tool_summaries_but_excludes_thoughts_dif
                 }],
                 status: PermissionStatus::Delivered,
                 selected_option_id: Some("allow".into()),
+                call_id: None,
+                content: Vec::new(),
             },
             Block::Text {
                 text: "Moved rounding after discount.".into(),

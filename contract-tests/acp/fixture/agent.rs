@@ -253,6 +253,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     prose("A new reply in the same native session");
                 } else if let Some(count) = prompt.strip_prefix("wide ") {
                     wide_events(&update, secret.as_str(), count.parse()?);
+                } else if prompt == "tool content" {
+                    tool_content_events(&update, &prose, &secret);
                 } else if prompt == "nothing in the repository configures ACP" {
                     prose("independent conversation");
                 } else {
@@ -321,6 +323,55 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
     );
     // Keep an update after the permission request so deferring permissions to turn end is observable.
     update(json!({"sessionUpdate":"current_mode_update", "currentModeId":wide}));
+}
+
+/// What agents report about tool calls beyond text: a command's live output (split across a
+/// secret, in both adapters' conventions) and exit code, several diffs and media, a permission
+/// request about a call, a cleared result and an update for a call never announced.
+fn tool_content_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {
+    let (left, right) = secret.split_at(secret.len() / 2);
+    update(
+        json!({"sessionUpdate":"tool_call","toolCallId":"cmd","title":"cargo test","kind":"execute",
+        "status":"in_progress","content":[{"type":"terminal","terminalId":"cmd"}]}),
+    );
+    update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd",
+        "_meta":{"terminal_output_delta":{"terminal_id":"cmd","data":format!("running {left}")}}}),
+    );
+    update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd",
+        "_meta":{"terminal_output":{"terminal_id":"cmd","data":format!("{right} done\n")}}}),
+    );
+    update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"failed",
+        "_meta":{"terminal_exit":{"terminal_id":"cmd","exit_code":2,"signal":null}}}),
+    );
+    update(
+        json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit two files","kind":"edit",
+        "status":"pending","content":[
+            {"type":"content","content":{"type":"text","text":"Two edits"}},
+            {"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
+            {"type":"diff","path":"b.rs","oldText":null,"newText":"new"},
+            {"type":"content","content":{"type":"image","mimeType":"image/png","data":"aW1n"}},
+        ]}),
+    );
+    println!(
+        "{}",
+        json!({"jsonrpc":"2.0","id":"edit-permission","method":"session/request_permission","params":{
+            "sessionId":"fixture",
+            "toolCall":{"toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
+                "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
+            "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],
+        }})
+    );
+    update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","content":[]}),
+    );
+    update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"unannounced","status":"completed",
+        "content":[{"type":"content","content":{"type":"text","text":"late"}}]}),
+    );
+    prose("done");
 }
 
 fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {

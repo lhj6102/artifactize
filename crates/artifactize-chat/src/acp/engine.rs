@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use artifactize_chat_client as client;
 use artifactize_provider::secret::StreamRedactor;
 use rig_core::message::Message;
 use tokio::sync::Notify;
@@ -24,7 +25,7 @@ use crate::{
         error::{Code, Failure},
         session::{
             AcpPermissionEvent, AcpPlanEvent, AcpToolCallEvent, AcpToolUpdateEvent, Delivery,
-            DeliveryKind, DeliveryState, HandoffEvent, Kind, Recorder,
+            DeliveryKind, DeliveryState, HandoffEvent, Kind, Recorder, TerminalOutput,
         },
     },
     chat::{Outcome, ToolKind, Turn},
@@ -38,7 +39,7 @@ use crate::{
 
 use super::{
     AcpBinding, ConfigCategory, ConfigOption, ConfigSelection, PermissionStatus, PlanStep, Problem,
-    ToolDiff, ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
+    ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
     pool::{Pool, TakeOutcome, WarmChild},
     transport::{
         FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PermissionId, PromptFrame,
@@ -52,6 +53,8 @@ const CAS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum reserved config-fallback notices recorded outside the normal display cap so genuine
 /// model/effort changes still surface without allowing unbounded transcript growth.
 const MAX_CONFIG_FALLBACK_NOTICES: usize = 32;
+/// A command's output waiting to be recorded is recorded at once when it reaches this size.
+const OUTPUT_PART_BYTES: usize = 64 * 1024;
 /// Maximum byte length of one config-fallback notice.
 const CONFIG_FALLBACK_NOTICE_BYTES: usize = 512;
 
@@ -790,6 +793,7 @@ async fn execute_on_child(
             Ok(Break(Interrupt::Cancelled)) => break Err(Failure::cancelled()),
             Ok(Break(Interrupt::TimedOut)) => break Err(Failure::timeout()),
             Ok(Break(interrupt @ (Interrupt::Permission | Interrupt::CheckReceipts))) => {
+                state.flush_output(recorder);
                 if matches!(interrupt, Interrupt::CheckReceipts)
                     && input
                         .receipts
@@ -911,6 +915,8 @@ async fn execute_on_child(
                             options: slot.options,
                             status: PermissionStatus::Cancelled,
                             selected_option_id: None,
+                            call_id: None,
+                            content: Vec::new(),
                         }),
                     );
                 }
@@ -1044,6 +1050,8 @@ async fn admit_permission(
     let summary = redactor.redact_all(&req.summary);
     let detail = req.detail.as_deref().map(|d| redactor.redact_all(d));
     let (options, agent_option_ids) = display_permission_options(req.options, redactor);
+    let call_id = req.call_id.as_deref().map(|id| redactor.redact_all(id));
+    let content = tool_content(req.content, redactor);
     // Redact agent-supplied text RPC IDs before persisting; raw `req.rpc_id` stays in memory
     // on `PendingPermissionSlot` strictly for sending the ACP JSON-RPC reply.
     let rpc_request_id = req.rpc_id.label().to_owned();
@@ -1078,6 +1086,8 @@ async fn admit_permission(
                 options,
                 status: PermissionStatus::Cancelled,
                 selected_option_id: None,
+                call_id,
+                content,
             }),
         );
         recorder.notify();
@@ -1095,6 +1105,8 @@ async fn admit_permission(
             options: options.clone(),
             status: PermissionStatus::Pending,
             selected_option_id: None,
+            call_id,
+            content,
         }),
     );
     recorder.notify();
@@ -1184,6 +1196,8 @@ async fn process_pending_permissions(
                 options: slot.options,
                 status,
                 selected_option_id,
+                call_id: None,
+                content: Vec::new(),
             }),
         );
         recorder.notify();
@@ -1217,6 +1231,19 @@ struct TurnAccumulator {
     config_fallback_notices: usize,
     /// Links this turn's tool calls already returned; an update repeating them adds nothing.
     linked: BTreeSet<String>,
+    /// Command output not recorded yet, per tool call and terminal, in the order it began.
+    output: Vec<PendingOutput>,
+    /// Display events and bytes live command output used: at most a quarter of the turn's.
+    output_events: usize,
+    output_bytes: usize,
+    output_capped: bool,
+}
+
+struct PendingOutput {
+    call_id: String,
+    terminal_id: String,
+    text: String,
+    truncated: bool,
 }
 
 impl TurnAccumulator {
@@ -1233,7 +1260,84 @@ impl TurnAccumulator {
             cap_noticed: false,
             config_fallback_notices: 0,
             linked: BTreeSet::new(),
+            output: Vec::new(),
+            output_events: 0,
+            output_bytes: 0,
+            output_capped: false,
         }
+    }
+
+    /// A command's output is recorded in parts, a few times a second at most: the next part waits
+    /// until the turn's tick, the agent's next event, or until it grows past a recordable size.
+    fn push_output(
+        &mut self,
+        call_id: String,
+        terminal_id: String,
+        text: &str,
+        truncated: bool,
+        recorder: &mut Recorder,
+    ) {
+        let at =
+            match self.output.iter().position(|pending| {
+                pending.call_id == call_id && pending.terminal_id == terminal_id
+            }) {
+                Some(at) => at,
+                None => {
+                    self.output.push(PendingOutput {
+                        call_id,
+                        terminal_id,
+                        text: String::new(),
+                        truncated: false,
+                    });
+                    self.output.len() - 1
+                }
+            };
+        let pending = &mut self.output[at];
+        pending.text.push_str(text);
+        pending.truncated |= truncated;
+        if pending.text.len() >= OUTPUT_PART_BYTES {
+            let pending = self.output.remove(at);
+            self.record_output(pending, recorder);
+        }
+    }
+
+    fn flush_output(&mut self, recorder: &mut Recorder) {
+        for pending in std::mem::take(&mut self.output) {
+            self.record_output(pending, recorder);
+        }
+    }
+
+    fn record_output(&mut self, pending: PendingOutput, recorder: &mut Recorder) {
+        if self.output_capped || (pending.text.is_empty() && !pending.truncated) {
+            return;
+        }
+        let (text, cut) = bound_text(&pending.text, super::transport::TOOL_OUTPUT_BYTES);
+        if self.output_events >= TURN_DISPLAY_EVENTS / 4
+            || self.output_bytes + text.len() > TURN_PERSISTED_BYTES / 4
+        {
+            self.output_capped = true;
+            recorder.event(Kind::Notice {
+                text: format!(
+                    "{} wrote more command output than a turn keeps live; the rest shows when each command ends.",
+                    self.agent_name
+                ),
+            });
+            return;
+        }
+        self.output_events += 1;
+        self.output_bytes += text.len();
+        self.record_display(
+            recorder,
+            Kind::AcpToolUpdate(AcpToolUpdateEvent {
+                call_id: pending.call_id,
+                terminal_output: Some(TerminalOutput {
+                    terminal_id: pending.terminal_id,
+                    text,
+                    truncated: pending.truncated || cut,
+                }),
+                ..Default::default()
+            }),
+        );
     }
 
     /// The links a tool call returned, relayed as given after the tool's own record
@@ -1395,6 +1499,7 @@ impl TurnAccumulator {
         thought_redactor: &mut StreamRedactor,
         recorder: &mut Recorder,
     ) {
+        self.flush_output(recorder);
         let tail_thought = thought_redactor.flush();
         self.push_thought(&tail_thought, recorder);
         let tail_text = text_redactor.flush();
@@ -1410,6 +1515,10 @@ impl TurnAccumulator {
         thought_redactor: &mut StreamRedactor,
         recorder: &mut Recorder,
     ) {
+        if !matches!(event, SessionEvent::TerminalOutput { .. }) {
+            // Output a command wrote before anything else the agent sent shows before it.
+            self.flush_output(recorder);
+        }
         match event {
             SessionEvent::AgentMessageChunk { text } => {
                 let tail_thought = thought_redactor.release();
@@ -1424,28 +1533,19 @@ impl TurnAccumulator {
             SessionEvent::ToolCall {
                 call_id,
                 title,
+                name,
                 tool_kind,
                 status,
                 summary,
                 locations,
-                output,
-                diff,
-                output_truncated,
+                input,
+                content,
                 links,
+                exit,
             } => {
                 let tail_text = text_redactor.release();
                 self.push_text(&tail_text, recorder);
                 self.flush_prose_segment(recorder);
-                let redacted_diff = diff.map(|d| redact_diff(d, redactor));
-                let (redacted_output, re_truncated) = match output.as_deref() {
-                    Some(o) => {
-                        let redacted = redactor.redact_all(o);
-                        let (bounded, trunc) =
-                            bound_text(&redacted, super::transport::TOOL_OUTPUT_BYTES);
-                        (Some(bounded), trunc)
-                    }
-                    None => (None, false),
-                };
                 let title = redactor.redact_all(&title);
                 self.record_display(
                     recorder,
@@ -1453,16 +1553,17 @@ impl TurnAccumulator {
                         call_id: redactor.redact_all(&call_id),
                         name: title.clone(),
                         plugin_name: None,
-                        tool_name: None,
+                        tool_name: name.map(|name| redactor.redact_all(&name)),
                         title,
                         tool_kind,
                         status,
                         summary: redactor.redact_all(&summary),
-                        arguments: String::new(),
+                        arguments: input
+                            .map_or_else(String::new, |input| redactor.redact_all(&input)),
                         locations: redact_locations(locations, redactor),
-                        output: redacted_output,
-                        diff: redacted_diff,
-                        output_truncated: output_truncated || re_truncated,
+                        content: tool_content(content, redactor),
+                        exit_code: exit.and_then(|exit| exit.exit_code),
+                        legacy: Default::default(),
                     }),
                 );
                 self.record_links(links, redactor, recorder);
@@ -1470,44 +1571,48 @@ impl TurnAccumulator {
             SessionEvent::ToolCallUpdate {
                 call_id,
                 title,
+                name,
                 tool_kind,
                 status,
                 summary,
                 locations,
-                output,
-                diff,
-                output_truncated,
+                input,
+                content,
                 links,
+                exit,
             } => {
-                let redacted_diff = diff.map(|d| redact_diff(d, redactor));
-                let (redacted_output, re_truncated) = match output.as_deref() {
-                    Some(o) => {
-                        let redacted = redactor.redact_all(o);
-                        let (bounded, trunc) =
-                            bound_text(&redacted, super::transport::TOOL_OUTPUT_BYTES);
-                        (Some(bounded), trunc)
-                    }
-                    None => (None, false),
-                };
                 let failed = status.map(|s| s == ToolStatus::Failed);
                 self.record_display(
                     recorder,
                     Kind::AcpToolUpdate(AcpToolUpdateEvent {
                         call_id: redactor.redact_all(&call_id),
                         title: title.as_deref().map(|t| redactor.redact_all(t)),
+                        tool_name: name.map(|name| redactor.redact_all(&name)),
                         tool_kind,
                         status,
                         summary: summary.as_deref().map(|s| redactor.redact_all(s)),
+                        arguments: input.map(|input| redactor.redact_all(&input)),
                         locations: locations.map(|locations| redact_locations(locations, redactor)),
-                        output: redacted_output,
-                        diff: redacted_diff,
-                        output_truncated: output_truncated || re_truncated,
+                        content: content.map(|content| tool_content(content, redactor)),
                         failed,
-                        exit_code: None,
+                        exit_code: exit.and_then(|exit| exit.exit_code),
+                        ..Default::default()
                     }),
                 );
                 self.record_links(links, redactor, recorder);
             }
+            SessionEvent::TerminalOutput {
+                call_id,
+                terminal_id,
+                text,
+                truncated,
+            } => self.push_output(
+                redactor.redact_all(&call_id),
+                redactor.redact_all(&terminal_id),
+                &redactor.redact_all(&text),
+                truncated,
+                recorder,
+            ),
             SessionEvent::Plan { steps } => {
                 let steps = steps
                     .into_iter()
@@ -1635,7 +1740,68 @@ fn redact_locations(
         .collect()
 }
 
-fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> ToolDiff {
+/// The agent's tool content as Chat keeps it, redacted again with Chat's own secrets: text is
+/// redacted, a URI or media that names a secret is left out whole.
+fn tool_content(
+    content: Vec<artifactize_acp::ToolContent>,
+    redactor: &StreamRedactor,
+) -> Vec<client::ToolContent> {
+    use artifactize_acp::{ContentBlock as Edge, ToolContent as EdgeContent};
+    use client::ContentBlock;
+    let text = |text: String| redactor.redact_all(&text);
+    let whole = |value: String| (redactor.redact_all(&value) == value).then_some(value);
+    content
+        .into_iter()
+        .map(|item| match item {
+            EdgeContent::Content { content } => client::ToolContent::Content {
+                content: match content {
+                    Edge::Text { text: t, truncated } => ContentBlock::Text {
+                        text: text(t),
+                        truncated,
+                    },
+                    Edge::Image {
+                        mime_type,
+                        data,
+                        uri,
+                    } => ContentBlock::Image {
+                        mime_type: text(mime_type),
+                        data: data.and_then(whole),
+                        uri: uri.and_then(whole),
+                    },
+                    Edge::Audio { mime_type, data } => ContentBlock::Audio {
+                        mime_type: text(mime_type),
+                        data: data.and_then(whole),
+                    },
+                    Edge::ResourceLink(link) => ContentBlock::ResourceLink(client::Link {
+                        label: link.label.map(text),
+                        uri: whole(link.uri).unwrap_or_default(),
+                    }),
+                    Edge::Resource {
+                        uri,
+                        mime_type,
+                        text: body,
+                        blob,
+                        truncated,
+                    } => ContentBlock::Resource {
+                        uri: whole(uri).unwrap_or_default(),
+                        mime_type: mime_type.map(text),
+                        text: body.map(text),
+                        blob: blob.and_then(whole),
+                        truncated,
+                    },
+                },
+            },
+            EdgeContent::Diff(diff) => client::ToolContent::Diff(redact_diff(diff, redactor)),
+            EdgeContent::Terminal { terminal_id } => client::ToolContent::Terminal {
+                terminal_id: text(terminal_id),
+                output: String::new(),
+                truncated: false,
+            },
+        })
+        .collect()
+}
+
+fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> client::ToolDiff {
     let half = super::transport::DIFF_BYTES / 2;
     let (old_text, old_trunc) = match diff.old_text.as_deref() {
         Some(t) => {
@@ -1650,7 +1816,7 @@ fn redact_diff(diff: artifactize_acp::ToolDiff, redactor: &StreamRedactor) -> To
         &redacted_new,
         super::transport::DIFF_BYTES.saturating_sub(half),
     );
-    ToolDiff {
+    client::ToolDiff {
         path: redactor.redact_all(&artifactize_acp::platform::path_text(&diff.path)),
         old_text,
         new_text,
