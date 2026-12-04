@@ -612,6 +612,15 @@ async fn items<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             Err(error) => return Err(error.into()),
         };
+        if page
+            .next_cursor
+            .as_ref()
+            .is_some_and(|next| !cursors.insert(next.clone()))
+        {
+            // A stalled page may repeat items already displayed. Stop before accepting it.
+            history.truncated = true;
+            return Ok(());
+        }
         if page.data.len() > limit {
             history.truncated = true;
         }
@@ -624,7 +633,7 @@ async fn items<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Ok(());
         };
         remaining -= limit;
-        if remaining == 0 || !cursors.insert(next.clone()) {
+        if remaining == 0 {
             history.truncated = true;
             return Ok(());
         }
