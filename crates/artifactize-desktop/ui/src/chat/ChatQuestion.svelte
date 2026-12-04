@@ -1,44 +1,15 @@
 <script lang="ts">
-  import { message, type ChatBlock, type ChatQuestionAnswer } from "../ipc/client";
+  import type { ChatBlock } from "../ipc/client";
+  import { getAppState } from "../shell/app.svelte";
 
-  let { question, respond }: {
+  let { question, sessionId }: {
     question: Extract<ChatBlock, { kind: "question" }>;
-    respond: (answers: ChatQuestionAnswer[] | null) => Promise<boolean>;
+    sessionId: string;
   } = $props();
 
-  class Draft {
-    answers = $state<Record<number, ChatQuestionAnswer>>({});
-    busy = $state(false);
-    error = $state<string | null>(null);
-
-    choices(index: number, choice: number, checked: boolean, multiple: boolean): void {
-      const previous = this.answers[index] ?? { choices: [], text: "" };
-      const choices = multiple
-        ? checked ? [...previous.choices, choice] : previous.choices.filter((value) => value !== choice)
-        : [choice];
-      this.answers[index] = { ...previous, choices };
-    }
-
-    text(index: number, value: string): void {
-      this.answers[index] = { choices: this.answers[index]?.choices ?? [], text: value };
-    }
-
-    async send(answers: ChatQuestionAnswer[] | null): Promise<void> {
-      if (this.busy) return;
-      this.busy = true;
-      this.error = null;
-      try {
-        if (await respond(answers)) this.answers = {};
-      } catch (failure) {
-        this.error = message(failure);
-      } finally {
-        this.busy = false;
-      }
-    }
-  }
-
-  const draft = new Draft();
-  const answers = $derived(question.fields.map((_, index) => draft.answers[index] ?? { choices: [], text: "" }));
+  const { chat } = getAppState();
+  const draft = $derived(chat.questionDraft(question.questionId));
+  const answers = $derived(question.fields.map((_, index) => draft?.answers[index] ?? { choices: [], text: "" }));
   const complete = $derived(answers.every((answer) => answer.choices.length > 0 || answer.text.trim() !== ""));
 </script>
 
@@ -50,9 +21,9 @@
     </span>
   </div>
   {#if question.status === "pending"}
-    <form onsubmit={(event) => { event.preventDefault(); if (complete) void draft.send(answers); }}>
+    <form onsubmit={(event) => { event.preventDefault(); if (complete) void chat.respondQuestion(sessionId, question.questionId, answers); }}>
       {#each question.fields as field, index (index)}
-        <fieldset disabled={draft.busy}>
+        <fieldset disabled={draft?.busy}>
           <legend>{field.question}</legend>
           {#if field.header && field.header !== field.question}<p class="hint">{field.header}</p>{/if}
           {#each field.options as option, choice (choice)}
@@ -60,8 +31,8 @@
               <input
                 type={field.multiple ? "checkbox" : "radio"}
                 name={`${question.questionId}-${index}`}
-                checked={draft.answers[index]?.choices.includes(choice) ?? false}
-                onchange={(event) => draft.choices(index, choice, event.currentTarget.checked, field.multiple)}
+                checked={draft?.answers[index]?.choices.includes(choice) ?? false}
+                onchange={(event) => chat.chooseQuestion(question.questionId, index, choice, event.currentTarget.checked, field.multiple)}
               />
               <span>{option.label}{#if option.description}<small>{option.description}</small>{/if}</span>
             </label>
@@ -71,17 +42,17 @@
               <span>{field.options.length ? "Other answer or note" : "Your answer"}</span>
               <input
                 type={field.secret ? "password" : "text"} autocomplete="off" maxlength="4096"
-                value={draft.answers[index]?.text ?? ""}
-                oninput={(event) => draft.text(index, event.currentTarget.value)}
+                value={draft?.answers[index]?.text ?? ""}
+                oninput={(event) => chat.typeQuestion(question.questionId, index, event.currentTarget.value)}
               />
             </label>
           {/if}
         </fieldset>
       {/each}
-      {#if draft.error}<p class="notice" role="alert">{draft.error}</p>{/if}
+      {#if draft?.error}<p class="notice" role="alert">{draft?.error}</p>{/if}
       <div class="actions">
-        <button class="button small" type="button" disabled={draft.busy} onclick={() => void draft.send(null)}>Cancel question</button>
-        <button class="button primary small" type="submit" disabled={draft.busy || !complete}>Answer</button>
+        <button class="button small" type="button" disabled={draft?.busy} onclick={() => void chat.respondQuestion(sessionId, question.questionId, null)}>Cancel question</button>
+        <button class="button primary small" type="submit" disabled={draft?.busy || !complete}>Answer</button>
       </div>
     </form>
   {:else}

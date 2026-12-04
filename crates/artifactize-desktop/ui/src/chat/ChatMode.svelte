@@ -412,7 +412,7 @@
       {#if session}
         {@const sid = session.id}
         {#key question.questionId}
-          <ChatQuestion {question} respond={(answers) => c.respondQuestion(sid, question.questionId, answers)} />
+          <ChatQuestion {question} sessionId={sid} />
         {/key}
       {/if}
     {:else if part.block.kind === "permission"}

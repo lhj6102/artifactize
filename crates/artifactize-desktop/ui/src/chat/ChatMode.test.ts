@@ -5,6 +5,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { tick } from "svelte";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
@@ -595,7 +596,7 @@ it("switches a session to its library-owned Graph with the same composer, and ke
   expect(calls.find(({ cmd }) => cmd === "current_open")?.args).toEqual({ branch: session.branchKey, refresh: false });
   expect(calls.some(({ cmd }) => cmd === "current_scan")).toBe(false);
   app.mode = "verify";
-  await waitFor(() => expect(app.mode).toBe("verify"));
+  await tick();
   app.mode = "chat";
   expect((await screen.findByRole("tab", { name: "Graph" })).getAttribute("aria-selected")).toBe("true");
   await fireEvent.click(screen.getByRole("tab", { name: "Conversation" }));

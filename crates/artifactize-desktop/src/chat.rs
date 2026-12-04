@@ -715,10 +715,15 @@ impl From<client::Block> for ChatBlock {
                         )
                     })
                     .unwrap_or_default();
-                let (name, tool_kind) =
+                let (name, tool_kind, summary) =
                     match verify_tool(plugin_name.as_deref(), tool_name.as_deref()) {
-                        Some(verify) => (verify.to_owned(), ChatToolKind::Verify),
-                        None => (name, tool_kind.into()),
+                        Some(verify) => (
+                            verify.to_owned(),
+                            ChatToolKind::Verify,
+                            run_link::requested_run(&arguments)
+                                .map_or_else(String::new, |run| run.to_string()),
+                        ),
+                        None => (name, tool_kind.into(), summary),
                     };
                 Self::Tool {
                     call_id,
@@ -1605,6 +1610,28 @@ mod tests {
         assert_eq!(verify_tool(Some("other"), Some("verify")), None);
         // A name alone, even one that looks like the plugin's, identifies no plugin tool.
         assert_eq!(verify_tool(None, Some("artifactize__verify")), None);
+    }
+
+    #[test]
+    fn verify_activity_gives_the_ui_a_typed_run_summary() {
+        let card = ChatBlock::from(client::Block::Tool {
+            call_id: None,
+            name: "artifactize__run_show".into(),
+            plugin_name: Some(plugin::NAME.into()),
+            tool_name: Some("run_show".into()),
+            title: None,
+            arguments: r#"{"run":"run-fixture"}"#.into(),
+            result: None,
+            tool_kind: client::ToolKind::Other,
+            status: client::ToolStatus::Running,
+            summary: "a native tool summary".into(),
+            locations: Vec::new(),
+            diff: None,
+        });
+        assert!(
+            matches!(card, ChatBlock::Tool { summary, tool_kind: ChatToolKind::Verify, .. }
+            if summary == "run-fixture")
+        );
     }
 
     #[tokio::test]

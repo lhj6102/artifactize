@@ -43,6 +43,24 @@ class Composer {
   }
 }
 
+class QuestionDraft {
+  answers = $state<Record<number, ChatQuestionAnswer>>({});
+  busy = $state(false);
+  error = $state<string | null>(null);
+
+  choice(index: number, choice: number, checked: boolean, multiple: boolean): void {
+    const previous = this.answers[index] ?? { choices: [], text: "" };
+    const choices = multiple
+      ? checked ? [...previous.choices, choice] : previous.choices.filter((value) => value !== choice)
+      : [choice];
+    this.answers[index] = { ...previous, choices };
+  }
+
+  text(index: number, value: string): void {
+    this.answers[index] = { choices: this.answers[index]?.choices ?? [], text: value };
+  }
+}
+
 export class ChatModeState {
   composerPointer = $state(false);
   /** The library's sessions, newest activity first. */
@@ -71,6 +89,26 @@ export class ChatModeState {
   readonly choosing = new SvelteMap<string, boolean>();
   readonly rejected = new SvelteMap<string, { text: string; reason: string }>();
   readonly respondingPermission = new SvelteSet<string>();
+  readonly #questionDrafts = new SvelteMap<string, QuestionDraft>();
+
+  questionDraft(id: string): QuestionDraft | undefined { return this.#questionDrafts.get(id); }
+
+  #editQuestion(id: string): QuestionDraft {
+    let draft = this.questionDraft(id);
+    if (!draft) {
+      draft = new QuestionDraft();
+      this.#questionDrafts.set(id, draft);
+    }
+    return draft;
+  }
+
+  chooseQuestion(id: string, index: number, choice: number, checked: boolean, multiple: boolean): void {
+    this.#editQuestion(id).choice(index, choice, checked, multiple);
+  }
+
+  typeQuestion(id: string, index: number, text: string): void {
+    this.#editQuestion(id).text(index, text);
+  }
   readonly #marking = new SvelteSet<string>();
   /** The agents and API providers for the picker menu. */
   agents = $state.raw<MenuAgent[]>([]);
@@ -214,6 +252,7 @@ export class ChatModeState {
     if (opening !== this.#opening) return;
     ++this.#views;
     if (this.selected !== id) {
+      this.#questionDrafts.clear();
       this.view = null;
       this.picking = false;
       this.find = null;
@@ -330,6 +369,11 @@ export class ChatModeState {
       const view = await call(this.ipc.chatOpen(id));
       if (mine !== this.#reads || this.selected !== id) return;
       this.view = view;
+      for (const questionId of this.#questionDrafts.keys()) {
+        const pending = view.turns.some(({ blocks }) => blocks.some((block) =>
+          block.kind === "question" && block.status === "pending" && block.questionId === questionId));
+        if (!pending) this.#questionDrafts.delete(questionId);
+      }
       if (view.activity === "idle") this.stopping.delete(id);
       if (acknowledge) this.acknowledge();
     } catch (failure) {
@@ -460,11 +504,21 @@ export class ChatModeState {
     }
   }
 
-  async respondQuestion(sessionId: string, questionId: string, answers: ChatQuestionAnswer[] | null): Promise<boolean> {
-    const accepted = await call(this.ipc.chatQuestionRespond(sessionId, questionId, answers));
-    if (this.selected === sessionId) await this.read();
-    void this.list();
-    return accepted;
+  async respondQuestion(sessionId: string, questionId: string, answers: ChatQuestionAnswer[] | null): Promise<void> {
+    const draft = this.#editQuestion(questionId);
+    if (draft.busy) return;
+    draft.busy = true;
+    draft.error = null;
+    try {
+      const accepted = await call(this.ipc.chatQuestionRespond(sessionId, questionId, answers));
+      draft.busy = accepted;
+      if (accepted) draft.answers = {};
+      if (this.selected === sessionId) await this.read();
+      void this.list();
+    } catch (failure) {
+      draft.busy = false;
+      draft.error = message(failure);
+    }
   }
 
   restore(id: string): void {
