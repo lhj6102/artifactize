@@ -378,6 +378,9 @@ fn tool_content_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &
             {"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
             {"type":"diff","path":"b.rs","oldText":null,"newText":"new"},
             {"type":"content","content":{"type":"image","mimeType":"image/png","data":"aW1n"}},
+            {"type":"content","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2"}},
+            {"type":"content","content":{"type":"resource_link","uri":"https://example.com/guide","name":"guide","title":"Guide"}},
+            {"type":"content","content":{"type":"resource","resource":{"uri":"file:///notes.md","mimeType":"text/markdown","text":"# Notes"}}},
         ]}),
     );
     println!(
