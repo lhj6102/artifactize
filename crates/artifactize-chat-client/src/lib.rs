@@ -1,8 +1,11 @@
 //! The Chat API used by terminal and desktop clients. Each connection is authenticated by the
 //! local OS or by SSH's remote OS account; there is no Chat account or network listener.
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -30,9 +33,17 @@ pub struct Client {
 enum Location {
     Local {
         state: PathBuf,
-        executable: Option<PathBuf>,
+        daemon: Option<Daemon>,
     },
     Remote(Host),
+}
+
+type Environment = BTreeMap<OsString, OsString>;
+
+#[derive(Clone)]
+struct Daemon {
+    executable: PathBuf,
+    environment: Option<Arc<Environment>>,
 }
 
 /// An OpenSSH login destination; the SSH client's usual configuration and authentication apply.
@@ -128,27 +139,30 @@ impl Client {
         Self {
             location: Location::Local {
                 state,
-                executable: None,
+                daemon: None,
             },
         }
     }
-    /// The application-provided executable, used by packaged desktop installs next to the app.
+    /// Use the named local daemon executable with the client's ordinary environment.
     pub fn local_with_daemon(state: PathBuf, executable: PathBuf) -> Self {
         Self {
             location: Location::Local {
                 state,
-                executable: Some(executable),
+                daemon: Some(Daemon {
+                    executable,
+                    environment: None,
+                }),
             },
         }
     }
-    /// Start a missing local daemon from `executable`: an application that brings the daemon
-    /// with it. A remote client is unchanged; its host starts its own daemon.
-    pub fn with_daemon(mut self, executable: PathBuf) -> Self {
-        if let Location::Local {
-            executable: daemon, ..
-        } = &mut self.location
-        {
-            *daemon = Some(executable);
+    /// Start a missing local daemon from `executable` with the caller-provided environment.
+    /// A remote client is unchanged; its host starts its own daemon.
+    pub fn with_daemon(mut self, executable: PathBuf, environment: Environment) -> Self {
+        if let Location::Local { daemon, .. } = &mut self.location {
+            *daemon = Some(Daemon {
+                executable,
+                environment: Some(Arc::new(environment)),
+            });
         }
         self
     }
@@ -170,16 +184,16 @@ impl Client {
             maximum: wire::REVISION,
         };
         let (mut channel, welcome) = match &self.location {
-            Location::Local { state, executable } => {
+            Location::Local { state, daemon } => {
                 let greeted = connect_or_start(state, hello, start, || {
                     let discovered;
-                    let executable = if let Some(executable) = executable {
-                        executable
+                    let (executable, environment) = if let Some(daemon) = daemon {
+                        (&daemon.executable, daemon.environment.as_deref())
                     } else {
                         discovered = platform::daemon_executable().map_err(Error::Refused)?;
-                        &discovered
+                        (&discovered, None)
                     };
-                    Ok(platform::launch_daemon(executable, state)?)
+                    Ok(platform::launch_daemon(executable, state, environment)?)
                 })
                 .await?;
                 let Some((stream, welcome)) = greeted else {
