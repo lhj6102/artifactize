@@ -1326,6 +1326,10 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert_eq!(next.sessions.len(), 1);
         let saved = &next.sessions[0];
         assert_eq!(saved.title.as_deref(), Some("Terminal plan"));
+        // A listed session's reported directory decides nothing: opening it anywhere but the
+        // admitted directory is refused, and the agent is told the admitted one.
+        assert!(connection.session_replay(&saved.id, &fixture.state).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
+        assert!(connection.session_resume(&saved.id, &fixture.state, &[]).await.is_err(), "ACP-SAVED-SESSIONS: resuming in another directory is refused");
         let loaded = connection.session_replay(&saved.id, cwd).await.unwrap();
         assert_eq!(loaded.opened.session_id, saved.id);
         assert!(loaded.truncated && loaded.history.len() < 2_100, "ACP-SAVED-SESSIONS: an oversized replay is truncated below the fixture’s output");
@@ -1344,6 +1348,10 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
         let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
         assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
+        assert!(
+            events.iter().filter(|event| matches!(event["operation"].as_str(), Some("session/load" | "session/resume"))).all(|event| event["detail"]["cwd"].as_str().map(PathBuf::from).as_deref() == Some(cwd.as_path())),
+            "ACP-SAVED-SESSIONS: a reopened session runs in the admitted directory"
+        );
         drop(connection);
         child.terminate().await;
     }).await.unwrap();

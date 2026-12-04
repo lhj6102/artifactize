@@ -165,7 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "session/load" | "session/resume" if saved_case => {
                 assert_eq!(request["params"]["sessionId"], "fixture");
                 resumed = method == "session/resume";
-                observe(method, json!("fixture"))?;
+                observe(
+                    method,
+                    json!({"session":"fixture","cwd":request["params"]["cwd"]}),
+                )?;
                 if !resumed {
                     for (session, kind, text) in [
                         ("fixture", "user_message_chunk", "Earlier question"),

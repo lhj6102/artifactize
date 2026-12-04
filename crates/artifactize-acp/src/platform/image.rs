@@ -145,10 +145,47 @@ pub(crate) fn node_filename() -> &'static str {
 
 /// Other general-purpose interpreters cannot run with a verified script plan. Also catch
 /// common code operands passed to a renamed interpreter, instead of treating it as a CLI.
+/// A command wrapper (`sudo`, `nohup`, ...) runs another program named in its arguments,
+/// so the image it attests is not the agent's: it is refused like an interpreter.
 pub(crate) fn unresolved_runner(path: &Path, args: &[String]) -> bool {
     let Some(name) = program_name(path) else {
         return false;
     };
+    let wrapper = [
+        "sudo",
+        "doas",
+        "pkexec",
+        "su",
+        "runuser",
+        "runas",
+        "nohup",
+        "nice",
+        "ionice",
+        "taskset",
+        "chrt",
+        "timeout",
+        "stdbuf",
+        "setsid",
+        "chroot",
+        "flock",
+        "xargs",
+        "systemd-run",
+        "unshare",
+        "nsenter",
+        "firejail",
+        "bwrap",
+        "strace",
+        "ltrace",
+        "gdb",
+        "valgrind",
+        "time",
+        "caffeinate",
+        "arch",
+        "script",
+    ];
+    if wrapper.contains(&name.as_str()) {
+        return true;
+    }
     let runner = [
         "sh",
         "bash",
