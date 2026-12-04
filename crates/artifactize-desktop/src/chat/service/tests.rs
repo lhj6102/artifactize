@@ -95,6 +95,61 @@ fn view(session: Session, state: TurnState, blocks: Vec<Block>) -> View {
 }
 
 #[tokio::test]
+async fn a_failed_default_plugin_setup_refuses_send_but_keeps_chat_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut chat, mut listener) = daemon(root.path());
+    chat.plugin = tokio::sync::OnceCell::new();
+    chat.cli = Ok(root.path().join("artifactize"));
+    let shown = session(root.path(), "main");
+    let id = shown.id.clone();
+    let server = async {
+        let (call, mut stream) = request(&mut listener).await;
+        assert!(matches!(call, Request::Plugins));
+        wire::write(&mut stream, &Reply::Plugins(Vec::new()))
+            .await
+            .unwrap();
+        let (call, mut stream) = request(&mut listener).await;
+        let Request::ConfigurePlugins { plugins } = call else {
+            panic!("expected plugin setup")
+        };
+        assert!(
+            plugins
+                .iter()
+                .any(|plugin| plugin.name == super::super::plugin::NAME)
+        );
+        wire::write(
+            &mut stream,
+            &Reply::Failed("Plugin configuration is not writable.".into()),
+        )
+        .await
+        .unwrap();
+        // No Send reaches the daemon; the next operation is a transcript read.
+        let (call, stream) = request(&mut listener).await;
+        assert!(matches!(call, Request::Read { id: asked } if asked == id));
+        replay(stream, view(shown, TurnState::Completed, Vec::new()), 1).await;
+    };
+    let desktop = async {
+        let error = chat
+            .call(Request::Send {
+                id: id.clone(),
+                text: "Check this".into(),
+                target: None,
+            })
+            .await
+            .err()
+            .expect("Send must be refused");
+        assert!(
+            error.contains("Artifactize plugin") && error.contains("not writable"),
+            "{error}"
+        );
+        assert_eq!(chat.open(id.clone()).await.unwrap().session.id, id);
+    };
+    timeout(DEADLINE, async { tokio::join!(server, desktop) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn an_attach_replay_refreshes_a_turn_that_finished_after_the_read() {
     let root = tempfile::tempdir().unwrap();
     let (chat, mut listener) = daemon(root.path());

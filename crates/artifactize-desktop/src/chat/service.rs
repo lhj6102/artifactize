@@ -85,14 +85,18 @@ impl Chat {
         &self.verify_state
     }
 
-    /// One request to the daemon, once Chat has the default plugin.
+    /// One request to the daemon. A new turn needs the default plugin; existing sessions
+    /// can still be read and their turns stopped if setup fails.
     pub async fn call(&self, request: Request) -> Result<Reply, String> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         self.used.store(true, Ordering::Release);
-        // Chat still works without the plugin, its sessions then without Verify; the next
-        // request tries again.
-        if let Err(error) = self.plugin.get_or_try_init(|| self.configure(client)).await {
-            eprintln!("cannot give Chat the Artifactize plugin: {error}");
+        if matches!(&request, Request::Send { .. }) {
+            self.plugin
+                .get_or_try_init(|| self.configure(client))
+                .await
+                .map_err(|error| {
+                    format!("Cannot configure the Artifactize plugin for Chat: {error}")
+                })?;
         }
         client
             .call(request)
@@ -117,11 +121,16 @@ impl Chat {
         else {
             return Err(unexpected());
         };
-        if let Some(plugins) = plugin::merged(&configured, ours) {
-            client
-                .call(Request::ConfigurePlugins { plugins })
-                .await
-                .map_err(|error| error.to_string())?;
+        if let Some(plugins) = plugin::merged(&configured, ours)
+            && !matches!(
+                client
+                    .call(Request::ConfigurePlugins { plugins })
+                    .await
+                    .map_err(|error| error.to_string())?,
+                Reply::Accepted
+            )
+        {
+            return Err(unexpected());
         }
         Ok(())
     }
