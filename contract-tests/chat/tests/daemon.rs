@@ -72,6 +72,45 @@ async fn cc_agent_modes_are_live_and_apply_to_the_next_turn() {
             "CC-AGENT-MODES: the agent uses the selected mode for its next turn"
         );
     }
+
+    // In another checkout the same agent reports no modes: neither checkout takes the other's.
+    let other = fixture.root.path().join("other-checkout");
+    std::fs::create_dir_all(&other).unwrap();
+    fixture.allow(&agent, &other).await;
+    let Reply::Session(elsewhere) = fixture
+        .client
+        .call(Request::Create {
+            workspace: other,
+            branch: None,
+            target: Some(Target::Acp {
+                agent: agent.clone(),
+                config: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a session in the other checkout")
+    };
+    fixture.post(&elsewhere.id, "Report your active mode").await;
+    let modes = |view: &artifactize_chat_client::View| {
+        view.live_config_options
+            .iter()
+            .find(|option| option.category == ConfigCategory::Mode)
+            .map(|mode| mode.current_value.clone())
+    };
+    let there = fixture.settled(&elsewhere.id, 1).await;
+    assert_eq!(
+        modes(&there),
+        None,
+        "CC-AGENT-MODES: another checkout's options stay with it"
+    );
+    let here = fixture.settled(&session.id, 2).await;
+    assert_eq!(
+        modes(&here).as_deref(),
+        Some("permission-profile:team"),
+        "CC-AGENT-MODES: this checkout keeps its options and selection"
+    );
 }
 
 #[tokio::test]
@@ -116,10 +155,33 @@ async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twi
     };
     let replay = fixture.settled(&imported.id, 1).await;
     assert_eq!(replay.turns[0].user, "From the terminal");
+    assert_eq!(
+        replay.turns[0].attachments,
+        [artifactize_chat_client::ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("c2F2ZWQ=".into()),
+            uri: None,
+        }],
+        "CD-ATTACHMENTS: an opened conversation keeps the image its message carried"
+    );
+    let texts: Vec<_> = replay.turns[0]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert!(
-        replay.turns[0].blocks.iter().any(
-            |block| matches!(block, Block::Text { text } if text.contains("Terminal answer."))
-        )
+        matches!(texts.as_slice(), [first, "Second terminal message."] if first.starts_with("Terminal answer. ")),
+        "CD-ATTACHMENTS: the agent's two saved messages stay apart: {texts:?}"
+    );
+    assert!(
+        !replay.turns[0]
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Notice { .. })),
+        "CD-AGENT-SESSIONS: a history shown whole says nothing about a part"
     );
     support::scrubbed(&serde_json::to_string(&replay).unwrap());
     let command = tool(&replay.turns[0], "command");
@@ -150,6 +212,47 @@ async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twi
         .map(|row| row["method"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(methods, ["session/load", "session/resume"]);
+}
+
+#[tokio::test]
+async fn cd_agent_sessions_say_when_only_part_of_a_saved_history_shows() {
+    let fixture = Fixture::start().await;
+    for flag in ["native-sessions", "native-long-history"] {
+        std::fs::write(fixture.worktree.join(flag), "").unwrap();
+    }
+    let target = fixture.configure_agent().await;
+    let artifactize_chat_client::Target::Acp { agent, .. } = target else {
+        unreachable!()
+    };
+    let Reply::AgentSessions(recent) = fixture
+        .client
+        .call(Request::AgentSessions {
+            workspace: fixture.worktree.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("agent session listing")
+    };
+    let Reply::Session(imported) = fixture
+        .client
+        .call(Request::OpenAgentSession {
+            workspace: fixture.worktree.clone(),
+            agent,
+            id: recent.sessions[0].id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("saved Chat after replay")
+    };
+    let replay = fixture.settled(&imported.id, 1).await;
+    assert_eq!(replay.turns[0].user, "From the terminal");
+    assert!(
+        replay.turns[0].blocks.iter().any(|block| matches!(block,
+            Block::Notice { text } if text.contains("Only a bounded portion"))),
+        "CD-AGENT-SESSIONS, CC-OPERATIONS: an opened conversation says only part of its history shows"
+    );
 }
 
 #[tokio::test]
@@ -548,12 +651,16 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
             other => format!("{other:?}"),
         })
         .collect();
-    assert!(
-        matches!(&shape[..3], [first, image, second]
-            if first == "text: begin. First message. "
-                && image == "content: \"image\""
-                && second.starts_with("text: Second message. ")),
-        "the agent's image in its place, and its two messages apart: {shape:?}"
+    assert_eq!(
+        shape[..5],
+        [
+            "text: begin. First message. ",
+            "content: \"image\"",
+            "text: Second message. ",
+            "content: \"resource_link\"",
+            "content: \"resource\"",
+        ],
+        "the agent's image, link and file in their places, and its two messages apart"
     );
 
     let sent: Vec<Value> = fixture
@@ -581,6 +688,88 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
     support::scrubbed(&blocks.to_string());
 }
 
+async fn read(
+    fixture: &Fixture,
+    id: &artifactize_chat_client::SessionId,
+) -> artifactize_chat_client::View {
+    let Reply::View(view) = fixture
+        .client
+        .call(Request::Read { id: id.clone() })
+        .await
+        .unwrap()
+    else {
+        panic!("read the conversation")
+    };
+    *view
+}
+
+/// CD-ATTACHMENTS: a direct model takes text only, and a daemon released before attachments
+/// never receives one: its client refuses the message, and text still goes.
+#[tokio::test]
+async fn cd_attachments_never_reach_a_direct_model_or_an_older_daemon() {
+    use artifactize_chat_client::{ContentBlock, Error, Link};
+    let link = || {
+        vec![ContentBlock::ResourceLink(Link {
+            uri: "https://example.com/spec".into(),
+            label: None,
+        })]
+    };
+
+    let provider = support::provider::Provider::start().await;
+    let fixture = Fixture::start_for(Some(&provider.endpoint)).await;
+    let session = fixture.session(Some(direct_target())).await;
+    let refused = fixture
+        .client
+        .call(Request::Send {
+            id: session.id.clone(),
+            text: "Read this".into(),
+            target: None,
+            attachments: link(),
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Refused(reason)) if reason.contains("agent")),
+        "a direct model's message carries text only"
+    );
+    assert!(read(&fixture, &session.id).await.turns.is_empty());
+    drop(fixture);
+
+    let versions = tempfile::tempdir().unwrap();
+    let older = support::versions::attachment_free_daemon(versions.path());
+    let fixture = Fixture::start_release(&older).await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let refused = fixture
+        .client
+        .call(Request::Send {
+            id: session.id.clone(),
+            text: "attachments fixture".into(),
+            target: None,
+            attachments: link(),
+        })
+        .await;
+    let Err(Error::Version(reason)) = &refused else {
+        panic!("the client refuses to send attachments to an older daemon");
+    };
+    assert!(
+        reason.contains("daemon") && reason.contains("Update"),
+        "the refusal names the daemon to update: {reason}"
+    );
+    assert!(read(&fixture, &session.id).await.turns.is_empty());
+    assert!(
+        fixture
+            .observations()
+            .iter()
+            .all(|row| row["role"] != "prompt"),
+        "the older daemon received nothing"
+    );
+    fixture.post(&session.id, "text still goes").await;
+    assert_eq!(
+        fixture.settled(&session.id, 1).await.turns[0].user,
+        "text still goes"
+    );
+}
+
 #[tokio::test]
 async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
     let fixture = Fixture::start().await;
@@ -589,8 +778,12 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
     let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
     next(&mut attached).await;
     fixture.post(&session.id, "tool reports fixture").await;
+    let mut live = Vec::new();
     let (permission, call_id, diffs) = loop {
         let event = next(&mut attached).await;
+        if let Some(Block::Tool { .. }) = changed_block(&event) {
+            live.push(changed_block(&event).unwrap().clone());
+        }
         if let Some(Block::Permission {
             permission_id,
             call_id,
@@ -606,6 +799,54 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
         (Some("edit"), 1),
         "CD-TOOL-REPORTS: a permission request names its tool call and shows what the agent showed of it"
     );
+    // As the turn runs: the command's output as it is written, how it ended, and every diff.
+    let reports = |call: &str| {
+        live.iter()
+            .filter_map(move |block| match block {
+                Block::Tool {
+                    call_id: Some(id),
+                    content,
+                    result,
+                    status,
+                    ..
+                } if id == call => Some((content, result, status)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let written: String = reports("command")
+        .iter()
+        .flat_map(|(content, ..)| content.iter())
+        .filter_map(|item| match item {
+            artifactize_chat_client::ToolContent::Terminal { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect();
+    support::scrubbed(&written);
+    assert!(
+        written.starts_with("testing ") && written.ends_with(" failed\n"),
+        "CD-TOOL-REPORTS: the command's output streams as it is written: {written:?}"
+    );
+    assert!(
+        reports("command").iter().any(|(_, result, status)| {
+            **status == artifactize_chat_client::ToolStatus::Failed
+                && result.as_ref().and_then(|result| result.exit_code) == Some(2)
+        }),
+        "CD-TOOL-REPORTS: how the command ended shows live"
+    );
+    let shown: Vec<_> = reports("edit")
+        .iter()
+        .flat_map(|(content, ..)| content.iter())
+        .filter_map(|item| match item {
+            artifactize_chat_client::ToolContent::Diff(diff) => Some(diff.path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [std::path::PathBuf::from("a.rs"), "b.rs".into()],
+        "CD-TOOL-REPORTS: every diff shows live, in order"
+    );
     assert!(matches!(
         fixture
             .client
@@ -617,6 +858,11 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
             .await,
         Ok(Reply::Flag(true))
     ));
+    observed(&mut attached, |event| {
+        matches!(changed_block(event), Some(Block::Tool { call_id: Some(id), content, .. })
+            if id == "unannounced" && !content.is_empty())
+    })
+    .await;
     let view = fixture.settled(&session.id, 1).await;
     support::scrubbed(&serde_json::to_string(&view).unwrap());
     let turn = &view.turns[0];
