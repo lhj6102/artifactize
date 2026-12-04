@@ -136,10 +136,11 @@ impl ErrorData {
             &mut self.error_kind,
             &mut self.message,
             &mut self.additional_details,
-        ] {
-            if let Some(text) = text {
-                *text = safe(text);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *text = safe(text);
         }
         if let Some(rate) = &mut self.rate_limit {
             rate.status = safe(&rate.status);
@@ -188,7 +189,7 @@ impl RawRpcError<'_> {
         data.redact(safe);
         ReceivedError {
             code: self.code,
-            message: safe(self.message.trim()),
+            message: display_text(&safe(self.message.trim())),
             data,
             legacy_detail: self.data.map_or_else(String::new, |raw| safe(raw.get())),
         }
@@ -219,10 +220,10 @@ impl ReceivedError {
             Some(detail)
                 if !detail.is_empty() && detail != message && !message.contains(detail) =>
             {
-                if message.is_empty() {
-                    detail.to_owned()
+                if message.is_empty() || message.eq_ignore_ascii_case("internal error") {
+                    display_text(detail)
                 } else {
-                    safe(&format!("{message}: {detail}"))
+                    display_text(&safe(&format!("{message}: {detail}")))
                 }
             }
             _ if !message.is_empty() => message.clone(),

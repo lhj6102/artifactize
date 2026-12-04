@@ -340,6 +340,9 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     turn.update(update)?;
                 }
             }
+            Frame::Reply(reply, result) if Some(reply) == interrupted => {
+                let _: Value = rpc::decode("turn/interrupt", result)?;
+            }
             _ => {}
         }
     }
