@@ -9,7 +9,7 @@ use std::{
 };
 
 use artifactize_acp::{
-    ConfigCategory, ConfigSelection, catalog,
+    ConfigCategory, ConfigSelection, ToolLink, catalog,
     transport::{Connection, McpServer, PromptFrame, QuestionAnswer, StopReason},
 };
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ const THREAD: &str = "018f28e9-2608-70c4-9db2-a0cefbe2b101";
 const QUESTION: &str = "What did we decide from the terminal?";
 const REPLY: &str = "The terminal chose the shared app server.";
 const CONTINUATION: &str = "Continued the same daemon-owned conversation.";
+const FIXTURE_SECRET: &str = "fixture-history-credential";
 
 #[test]
 fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
@@ -42,6 +43,12 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         json!({
             "id": THREAD, "cwd": workspace, "title": "Terminal decision",
             "question": QUESTION, "reply": REPLY, "continuation": CONTINUATION,
+            "toolResult": {"content":[
+                {"type":"text", "text":"See the saved guide."},
+                {"type":"resource_link", "uri":"notes:saved%2Fguide", "name":"guide",
+                 "title":format!("Guide ({FIXTURE_SECRET})")},
+                {"type":"resource_link", "uri":format!("notes:private?key={FIXTURE_SECRET}"), "name":"Private"},
+            ], "structuredContent":null, "_meta":null},
         })
         .to_string(),
     )
@@ -336,7 +343,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         ["read-only", "workspace-write", "agent", "agent-full-access"],
         "ACP-CODEX-MODES: presets remain selectable before opening, but not isolated profiles"
     );
-    let inventory = Inventory::default();
+    let inventory = Inventory::new([FIXTURE_SECRET.to_owned()]);
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
     let listed = connection.session_list(workspace, None).await.unwrap();
@@ -374,8 +381,14 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "permission-profile:terminal-project",
     );
     assert!(
-        matches!(loaded.history.as_slice(), [SessionEvent::UserMessageChunk { text: question }, SessionEvent::AgentMessageChunk { text: answer }] if question == QUESTION && answer == REPLY),
-        "ACP-SAVED-SESSIONS: load returns the terminal's typed conversation in order: {:?}",
+        matches!(loaded.history.as_slice(), [
+            SessionEvent::UserMessageChunk { text: question },
+            SessionEvent::ToolCall { output: Some(output), links, .. },
+            SessionEvent::AgentMessageChunk { text: answer },
+        ] if question == QUESTION && answer == REPLY && output == "See the saved guide."
+            && links == &[ToolLink { uri: "notes:saved%2Fguide".into(), label: Some("Guide ([REDACTED])".into()) }]),
+        "ACP-SAVED-SESSIONS / ACP-REDACTED: load returns the terminal's typed conversation in order \
+         with the safe link intact and no secret-bearing URI: {:?}",
         loaded.history,
     );
     drop(connection);
