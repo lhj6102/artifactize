@@ -417,9 +417,8 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     let reopened = connection.session_resume(PI, cwd, &[]).await.unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
-    assert_eq!(
-        operation(events, "pi-get-messages"),
-        [],
+    assert!(
+        operation(events, "pi-get-messages").is_empty(),
         "ACP-SAVED-SESSIONS: cold Pi resume does not fetch historical messages"
     );
     assert_eq!(

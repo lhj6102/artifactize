@@ -2224,7 +2224,7 @@ struct RawSession {
 #[serde(rename_all = "camelCase")]
 struct RawSessionLoadResult {
     #[serde(default, rename = "_meta")]
-    meta: RawSessionLoadMeta,
+    meta: Option<RawSessionLoadMeta>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -2238,7 +2238,7 @@ struct RawSessionLoadResult {
 #[derive(Default, Deserialize)]
 struct RawSessionLoadMeta {
     #[serde(default)]
-    artifactize: RawArtifactizeLoadMeta,
+    artifactize: Option<RawArtifactizeLoadMeta>,
 }
 
 #[derive(Default, Deserialize)]

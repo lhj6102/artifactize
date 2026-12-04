@@ -316,9 +316,9 @@ struct SavedLine {
 fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Result<Replay> {
     let snapshot = Snapshot::read(file).map_err(|_| "Cannot read the Claude Code transcript.")?;
     let mut history = Replay::default();
-    history.truncated = snapshot.truncated;
+    let mut truncated = snapshot.truncated;
     let mut updates = Updates::default();
-    let lines = branches::active(&snapshot, rewind, &mut history.truncated);
+    let lines = branches::active(&snapshot, rewind, &mut truncated);
     let mut emit = |event| {
         history
             .push(vec![event])
@@ -326,8 +326,10 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
             .ok_or_else(|| "Claude Code replay reached its display limit.".into())
     };
     for bytes in lines {
-        let mut saved: SavedLine = serde_json::from_slice(bytes)
-            .map_err(|_| "Cannot read a Claude Code conversation record.")?;
+        let Ok(mut saved) = serde_json::from_slice::<SavedLine>(bytes) else {
+            truncated = true;
+            continue;
+        };
         // The live stream carries the same MCP fields in the tool result's sidecar.
         if let (Line::User(user), Some(meta)) = (&mut saved.line, saved.mcp_meta.take()) {
             user.tool_use_result.get_or_insert(meta);
@@ -358,10 +360,12 @@ fn read_history(file: File, cwd: &Path, rewind: Option<&branches::Rewind>) -> Re
             Ok::<_, String>(())
         })();
         if projected.is_err() {
+            history.truncated |= truncated;
             return Ok(history);
         }
     }
     let _ = updates.finish("end_turn", emit);
+    history.truncated |= truncated;
     Ok(history)
 }
 

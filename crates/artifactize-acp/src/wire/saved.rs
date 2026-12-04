@@ -220,7 +220,10 @@ impl Connection {
                     } if id == response => {
                         truncated |= matches!(open, Open::Replay)
                             && self.outbound.is_bundled()
-                            && raw.meta.artifactize.replay_truncated;
+                            && raw
+                                .meta
+                                .and_then(|meta| meta.artifactize)
+                                .is_some_and(|meta| meta.replay_truncated);
                         let opened = self.received_session(RawSession {
                             session_id: raw.session_id.unwrap_or_else(|| session.to_owned()),
                             config_options: raw.config_options,
