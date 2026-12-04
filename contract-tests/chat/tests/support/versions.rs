@@ -58,8 +58,12 @@ pub fn different_clients(root: &Path) -> [(PathBuf, &'static str); 2] {
 pub fn attachment_free_daemon(root: &Path) -> PathBuf {
     let source = source();
     let build = prepare(root, &source, "daemon-r1", 1, "artifactize-chat", "daemon");
+    // Its own name: the shared target directory keeps serving the current daemon to every
+    // other test.
+    let binary = "chat-daemon-r1-release";
+    rename_target(&build.join("daemon"), "artifactize-chat-daemon", binary);
     let _lock = build_lock();
-    compile(&source, &build, "artifactize-chat-daemon")
+    compile(&source, &build, binary)
 }
 
 /// A workspace of the client at `version` and one crate built on it.
