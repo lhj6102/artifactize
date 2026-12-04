@@ -1409,11 +1409,13 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
             SessionEvent::CommandsUpdated { commands: listed },
             SessionEvent::UsageUpdated { usage: first },
             SessionEvent::TitleUpdated { title },
-        ] if *listed == commands && *first == usage && title.starts_with("Plan for ")), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
+            SessionEvent::ConfigOptionsUpdated { .. },
+            SessionEvent::ModeChanged { mode_id },
+        ] if *listed == commands && *first == usage && title.starts_with("Plan for ") && mode_id == "ask"), "ACP-ORDER, ACP-TYPED-EDGE: {reported:?}");
         let state = follow.take(&sid).unwrap();
         assert_eq!((state.commands, state.usage), (Some(commands), Some(usage)));
         assert!(state.title.is_some_and(|title| title.starts_with("Plan for ") && !title.contains(SECRET)));
-        assert_eq!(state.options, None, "a turn checks its own options");
+        assert_eq!((state.options, state.mode), (None, None), "ACP-SESSION-STATE: a turn's options and mode stay that turn's events");
 
         // Parked, the agent's reports are kept without making it look busy.
         connection.clear_active_prompt();
@@ -1424,13 +1426,28 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
             if let Some(state) = follow.take(&sid) {
                 let merged = idle.get_or_insert_with(Default::default);
                 merged.usage = state.usage.or(merged.usage.take());
+                merged.options = state.options.or(merged.options.take());
                 merged.mode = state.mode.or(merged.mode.take());
             }
         }
         let idle = idle.unwrap();
-        assert_eq!(idle.usage.map(|usage| usage.used), Some(1500));
+        assert_eq!(idle.usage.as_ref().map(|usage| usage.used), Some(1500));
         assert_eq!(idle.mode.as_deref(), Some("plan"));
+        let parked = idle.options_over(&[]).expect("ACP-SESSION-STATE: options reported while parked are kept");
+        let mode = parked.iter().find(|option| option.id == "mode").unwrap();
+        assert_eq!(mode.current_value, "plan", "ACP-SESSION-STATE: the parked mode change applies over the parked options");
         assert!(connection.is_quiescent(), "a parked agent that only reports state stays reusable");
+
+        // The next request reads only its own frames: nothing reported while parked.
+        let quiet = connection.start_prompt(&sid, "quiet").await.unwrap();
+        loop {
+            match connection.next_prompt_frame(quiet, &sid).await.unwrap() {
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                frame => panic!("ACP-SESSION-STATE: a parked report was read by the next turn: {frame:?}"),
+            }
+        }
+        connection.clear_active_prompt();
+        assert_eq!(follow.take(&sid), None, "ACP-SESSION-STATE: parked reports were taken once");
 
         let events = observations(&fixture.observations);
         let detail = |operation: &str| events.iter().find(|event| event["operation"] == operation).map(|event| event["detail"].clone()).unwrap();
@@ -1514,6 +1531,23 @@ async fn acp_sign_in_case() {
         [serde_json::json!({"methodId":"browser"})],
         "ACP-AUTH: the chosen method is asked for once"
     );
+    let workspace = fixture.workspace.canonicalize().unwrap();
+    for event in events
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+    {
+        // The agent canonicalized its cwd and the allocated probe directories as it ran.
+        let cwd = Path::new(event["cwd"].as_str().unwrap());
+        let probes = event["probeDirs"].as_array().unwrap();
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe.as_str().is_some_and(|path| Path::new(path) == cwd))
+                && !cwd.starts_with(&workspace),
+            "ACP-AUTH, ACP-PROBES-ISOLATED: the sign-in runs in its own probe directory, not {}",
+            cwd.display()
+        );
+    }
     assert!(
         matches!(probe().await, AgentAvailability::Ready { .. }),
         "ACP-AUTH: signed in, the agent's Chat is ready"

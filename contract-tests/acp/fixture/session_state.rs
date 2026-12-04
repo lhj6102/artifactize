@@ -1,5 +1,5 @@
 //! An ACP agent that reports session state: commands, usage, a title, a grouped option and an
-//! on/off option, in a turn and again once the turn is over.
+//! on/off option, in a turn and again once the turn is over; a `quiet` turn reports nothing.
 use super::observe;
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,9 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 json!({"configOptions":options(fast)})
             }
+            "session/prompt" if params["prompt"][0]["text"] == "quiet" => {
+                json!({"stopReason":"end_turn"})
+            }
             "session/prompt" => {
                 for report in [
                     json!({"sessionUpdate":"available_commands_update","availableCommands":[
@@ -46,6 +49,8 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
                     json!({"sessionUpdate":"usage_update","used":1200,"size":200_000,"cost":{"amount":0.5,"currency":"USD"}}),
                     json!({"sessionUpdate":"usage_update","used":"not a number","size":200_000}),
                     json!({"sessionUpdate":"session_info_update","title":format!("Plan   for {secret}")}),
+                    json!({"sessionUpdate":"config_option_update","configOptions":options(fast)}),
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}),
                     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reported"}}),
                 ] {
                     update(&report);
@@ -59,10 +64,13 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
             json!({"jsonrpc":"2.0","id":request["id"],"result":result})
         );
         std::io::stdout().flush()?;
-        if method == "session/prompt" {
-            std::thread::spawn(|| {
+        if method == "session/prompt" && params["prompt"][0]["text"] != "quiet" {
+            std::thread::spawn(move || {
                 std::thread::sleep(IDLE_REPORT_DELAY);
                 update(&json!({"sessionUpdate":"usage_update","used":1500,"size":200_000}));
+                update(
+                    &json!({"sessionUpdate":"config_option_update","configOptions":options(fast)}),
+                );
                 update(&json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}));
             });
         }
