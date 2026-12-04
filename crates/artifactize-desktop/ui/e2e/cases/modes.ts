@@ -229,7 +229,7 @@ export const scenarios: Scenario[] = [
 
       await app.chat.send("Ask once more; I will stop the turn");
       await app.chat.question(question, "Waiting for your answer");
-      await app.chat.stop("Ask once more; I will stop the turn");
+      await app.chat.stop(question);
       await app.chat.question(question, "Cancelled");
     },
   }),
