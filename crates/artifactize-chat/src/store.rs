@@ -20,7 +20,8 @@ mod receipts {
     }
 }
 
-const SCHEMA_VERSION: u32 = 3;
+const MCP_SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = MCP_SCHEMA_VERSION;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -101,7 +102,7 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
              CREATE TABLE chat_direct_defaults(backend TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
     }
-    if version < 3 {
+    if version < MCP_SCHEMA_VERSION {
         tx.execute_batch("CREATE TABLE chat_mcp_settings(slot INTEGER PRIMARY KEY CHECK(slot = 1), data TEXT NOT NULL);")?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }

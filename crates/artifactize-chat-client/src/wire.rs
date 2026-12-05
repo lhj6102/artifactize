@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 6;
+pub const REVISION: u16 = MCP_REVISION;
 /// The first revision supporting managed MCP servers.
 pub(crate) const MCP_REVISION: u16 = 6;
 /// The oldest revision this side still speaks.
