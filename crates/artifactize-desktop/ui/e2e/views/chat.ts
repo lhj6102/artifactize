@@ -6,6 +6,8 @@ import { chooseOption, holds, until } from "./wait.ts";
 const MAIN = `main[aria-label="Chat"]:not([hidden]) section[aria-label="Chat's main area"]`;
 const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
+/** What waits above the composer's text, apart from what sent messages show in the log. */
+const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 type PermissionCard = { status: string; options: string[]; diffs: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
@@ -371,6 +373,39 @@ export class Chat {
     return composer.getValue();
   }
 
+  /** Write `text` in the composer in place of what it held, without sending it. */
+  async write(text: string): Promise<void> {
+    await fill(this.browser, `${MAIN} textarea[aria-label="Message"]`, text);
+  }
+
+  /** Type `typed` at the composer's caret and name `name` from the `@` list's `group`
+   * (J-CHAT-MENTION); returns what the composer then holds. */
+  async mention(typed: string, group: "Files" | "Artifacts" | "Runs", name: string): Promise<string> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    const before = await composer.getValue();
+    await composer.addValue(typed);
+    await holds(this.browser, async () => (await composer.getValue()) === before + typed, `the composer shows ${typed} typed`);
+    const option = this.browser.$(`${MAIN} [role="listbox"][aria-label="Mentions"] [role="group"][aria-label="${group}"]`).$(`button[role="option"]*=${name}`);
+    await option.waitForDisplayed({ timeoutMsg: `the @ list offers ${name} under ${group}` });
+    await option.click();
+    await holds(this.browser, async () => (await composer.getValue()).endsWith(`@${name} `), `the composer names @${name}`);
+    return composer.getValue();
+  }
+
+  /** The names of what waits above the composer's text, in order. */
+  async attached(): Promise<string[]> {
+    const chips = this.browser.$(COMPOSER_CHIPS);
+    if (!(await chips.isExisting())) return [];
+    return chips.$$("li").map(async (chip) => (await chip.getText()).trim());
+  }
+
+  /** The names of what the conversation's last message with attachments shows under it. */
+  async sentAttachments(): Promise<string[]> {
+    const lists = await this.browser.$$(`${LOG} ul[aria-label="Attachments"]`).getElements();
+    const last = lists.at(-1);
+    return last ? last.$$("li").map(async (item) => (await item.getText()).trim()) : [];
+  }
+
   /** Send what the composer holds. */
   async sendTyped(): Promise<void> {
     const send = this.browser.$(`${MAIN} button[aria-label="Send (Enter)"]`);
@@ -392,7 +427,7 @@ export class Chat {
     await fill(this.browser, `${MAIN} input[aria-label="Link to attach"]`, uri);
     await this.browser.$(MAIN).$("button=Attach link").click();
     await holds(this.browser, async () => {
-      const chips = this.browser.$(`${MAIN} ul[aria-label="Attachments"]`);
+      const chips = this.browser.$(COMPOSER_CHIPS);
       return (await chips.isExisting()) && (await chips.getText()).includes(uri);
     }, `the composer holds the link ${uri}`);
   }

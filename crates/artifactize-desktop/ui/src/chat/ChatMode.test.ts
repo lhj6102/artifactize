@@ -10,6 +10,7 @@ import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
   ChatBlock,
+  ChatMentions,
   ChatSendResult,
   ChatSession,
   ChatSessionView,
@@ -541,6 +542,108 @@ it("offers the agent's commands and usage in the composer, and its grouped and o
       },
     }),
   );
+});
+
+it("names files, Artifacts and Runs with @ from the library's list, as chips that go with the message (J-CHAT-MENTION)", async () => {
+  const acpSession: ChatSession = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  const found: ChatMentions = {
+    files: [{ path: "release/notes.md", folder: false }, { path: "release", folder: true }],
+    artifacts: [{ name: "release", definition: ".artifactize/release.artf", line: 3 }],
+    runs: [{ id: "run-7", state: "red", createdAt: 0, comment: "ship it" }],
+  };
+  const sent: ChatTurn = {
+    user: "Look at @release/notes.md and @run-7",
+    attachments: [
+      { kind: "mention", mention: { kind: "file", path: "release/notes.md", folder: false } },
+      { kind: "mention", mention: { kind: "run", id: "run-7" } },
+    ],
+    blocks: [],
+    state: { kind: "completed" },
+  };
+  let turns: ChatTurn[] = [];
+  const { calls, state } = backendWith((cmd, args) => {
+    switch (cmd) {
+      case "chat_open":
+        return chatViewOf(acpSession, false, turns);
+      case "chat_list":
+        return [acpSession];
+      case "chat_mentions":
+        // The library lists what matches the typed text; nothing matches `zz`.
+        return (args as { query: string }).query === "zz" ? { files: [], artifacts: [], runs: [] } : found;
+      case "chat_send":
+        turns = [sent];
+        return { kind: "accepted" } satisfies ChatSendResult;
+      default:
+        return undefined;
+    }
+  });
+  state.antigravitySignedIn = true;
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+  // The checkout's index is read ahead, before any `@`.
+  await waitFor(() => expect(calls.some(({ cmd, args }) => cmd === "chat_mentions" && args.query === "")).toBe(true));
+
+  // `@` lists the three groups; the keyboard moves along them and Enter names one.
+  composer.value = "Look at @";
+  await fireEvent.input(composer, { target: { value: "Look at @", selectionStart: 9 } });
+  const list = await screen.findByRole("listbox", { name: "Mentions" });
+  expect(within(list).getAllByRole("group").map((group) => group.getAttribute("aria-label"))).toEqual(["Files", "Artifacts", "Runs"]);
+  const options = within(list).getAllByRole("option");
+  expect(options.map((option) => option.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+    "release/notes.md",
+    "release/",
+    "release .artifactize/release.artf:3",
+    "run-7 RED ship it",
+  ]);
+  expect(calls.find(({ cmd, args }) => cmd === "chat_mentions" && args.query === "")?.args.worktree).toBe(session.worktree);
+  // While an input method composes, the list's keys are its own.
+  await fireEvent.keyDown(composer, { key: "ArrowDown", isComposing: true });
+  expect(options[0].getAttribute("aria-selected")).toBe("true");
+  await fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+  expect(composer.value).toBe("Look at @");
+  await fireEvent.keyDown(composer, { key: "ArrowUp" });
+  await waitFor(() => expect(options[3].getAttribute("aria-selected")).toBe("true"));
+  await fireEvent.keyDown(composer, { key: "ArrowDown" });
+  await waitFor(() => expect(options[0].getAttribute("aria-selected")).toBe("true"));
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() => expect(composer.value).toBe("Look at @release/notes.md "));
+  expect(screen.queryByRole("listbox", { name: "Mentions" })).toBeNull();
+  const chips = screen.getByRole("list", { name: "Attachments" });
+  expect(within(chips).getByText("release/notes.md")).toBeTruthy();
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+
+  // Text that names nothing lists nothing; Esc closes the list and Tab then stays the field's.
+  await fireEvent.input(composer, { target: { value: "Look at @release/notes.md @zz", selectionStart: 29 } });
+  await waitFor(() => expect(calls.some(({ cmd, args }) => cmd === "chat_mentions" && args.query === "zz")).toBe(true));
+  await waitFor(() => expect(screen.queryByRole("listbox", { name: "Mentions" })).toBeNull());
+  await fireEvent.input(composer, { target: { value: "Look at @release/notes.md and @", selectionStart: 31 } });
+  await screen.findByRole("listbox", { name: "Mentions" });
+  await fireEvent.keyDown(composer, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("listbox", { name: "Mentions" })).toBeNull());
+  await fireEvent.input(composer, { target: { value: "Look at @release/notes.md and @r", selectionStart: 32 } });
+  const reopened = await screen.findByRole("listbox", { name: "Mentions" });
+  // A click names a Run; naming the same file again attaches it once.
+  await fireEvent.click(within(reopened).getByRole("option", { name: /run-7/ }));
+  await waitFor(() => expect(composer.value).toBe("Look at @release/notes.md and @run-7 "));
+  expect(within(chips).getAllByRole("listitem").map((chip) => chip.textContent?.trim())).toEqual(["release/notes.md", "run-7"]);
+  await fireEvent.input(composer, { target: { value: "Look at @release/notes.md and @run-7 @", selectionStart: 38 } });
+  await fireEvent.click(within(await screen.findByRole("listbox", { name: "Mentions" })).getByRole("option", { name: "release/notes.md" }));
+  await waitFor(() => expect(composer.value).toBe("Look at @release/notes.md and @run-7 @release/notes.md "));
+  expect(within(chips).getAllByRole("listitem")).toHaveLength(2);
+
+  // Removing a chip leaves the text; what is attached goes with the message as mentions.
+  await fireEvent.click(within(chips).getByRole("button", { name: "Remove run-7" }));
+  expect(within(chips).getAllByRole("listitem")).toHaveLength(1);
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_send")?.args.attachments).toEqual([
+    { kind: "mention", mention: { kind: "file", path: "release/notes.md", folder: false } },
+  ]));
+
+  // The conversation shows the message with what it named, each by its name and icon.
+  const message = await screen.findByText(/Look at @release\/notes\.md and @run-7/);
+  const named = within(message).getByRole("list", { name: "Attachments" });
+  expect(within(named).getAllByRole("listitem").map((item) => item.textContent?.trim())).toEqual(["release/notes.md", "run-7"]);
 });
 
 /** A library with no session yet whose providers answer once `answer` is called, the custom
