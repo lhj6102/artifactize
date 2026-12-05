@@ -8,9 +8,11 @@
 use artifactize_chat_client::{self as client, Reply, Request, SessionId};
 use artifactize_core::{
     monitor::live::{self, Current, CurrentArtifact},
+    platform,
     project::{EvalCondition, selection::Selection},
     runs,
     types::{ArtifactName, RunId},
+    workspace::canonical_target,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -197,7 +199,7 @@ impl Mentions {
 async fn read_index(worktree: PathBuf) -> Result<Arc<Index>, Failure> {
     crate::failure::joined(
         tokio::task::spawn_blocking(move || {
-            if !worktree.is_dir() {
+            if !platform::is_directory(&worktree) {
                 return Err(Failure::Missing(
                     "This checkout cannot be read now.".to_owned(),
                 ));
@@ -326,7 +328,7 @@ pub async fn chat_mentions(
     worktree: PathKey,
     query: String,
 ) -> Result<ChatMentions, Failure> {
-    let worktree = worktree.to_path();
+    let worktree = checkout(&worktree.to_path())?;
     let index = app.mentions.index(&worktree).await?;
     let query = query.trim();
     let files = best(&index.files, query, SHOWN_FILES, |entry| entry.text.clone())
@@ -374,6 +376,12 @@ pub async fn chat_mentions(
     })
 }
 
+/// A checkout as the platform resolves it, so one folder is one index however it is spelled.
+fn checkout(worktree: &Path) -> Result<PathBuf, Failure> {
+    canonical_target(worktree)
+        .map_err(|_| Failure::Missing("This checkout cannot be read now.".to_owned()))
+}
+
 /// The checkout session `id` works in now.
 async fn worktree(app: &App, id: &SessionId) -> Result<PathBuf, Failure> {
     match app
@@ -382,7 +390,7 @@ async fn worktree(app: &App, id: &SessionId) -> Result<PathBuf, Failure> {
         .await
         .map_err(Failure::Read)?
     {
-        Reply::View(view) => Ok(view.session.worktree),
+        Reply::View(view) => checkout(&view.session.worktree),
         _ => Err(Failure::Action(super::service::unexpected())),
     }
 }
@@ -426,7 +434,19 @@ async fn resolve(
             let shown = artifactize_tools::files::path_text(&path);
             let gone = || Failure::Missing(format!("@{shown} is no longer in this checkout."));
             let found = inside(worktree, &path).ok_or_else(gone)?;
-            if (folder && !found.is_dir()) || (!folder && !found.is_file()) {
+            // A link in the checkout names what it leads to: only what lies inside goes.
+            let target = canonical_target(&found).map_err(|_| gone())?;
+            if !platform::is_within(&target, worktree) {
+                return Err(Failure::Invalid(format!(
+                    "@{shown} leads outside this checkout, so it is not sent."
+                )));
+            }
+            let kind_holds = if folder {
+                platform::is_directory(&target)
+            } else {
+                platform::is_regular_file(&target)
+            };
+            if !kind_holds {
                 return Err(gone());
             }
             file_link(&found, &shown, folder).ok_or_else(gone)
@@ -751,7 +771,13 @@ mod tests {
         assert_eq!(inside(root, Path::new("../elsewhere")), None);
         assert_eq!(inside(root, Path::new("src/../../elsewhere")), None);
         assert_eq!(inside(root, Path::new("")), None);
-        assert_eq!(inside(root, &std::env::temp_dir()), None);
+        assert_eq!(
+            inside(
+                root,
+                &artifactize_tools::files::current_directory().unwrap()
+            ),
+            None
+        );
     }
 
     fn run(state: runs::State, failed: &[&str], waiting: &[&str]) -> runs::Reference {
@@ -790,9 +816,13 @@ mod tests {
 
     #[test]
     fn the_conversation_names_again_what_was_mentioned_and_nothing_else() {
-        let file_uri = url::Url::from_file_path(std::env::temp_dir().join("notes.md"))
-            .unwrap()
-            .to_string();
+        let file_uri = url::Url::from_file_path(
+            artifactize_tools::files::current_directory()
+                .unwrap()
+                .join("notes.md"),
+        )
+        .unwrap()
+        .to_string();
         assert_eq!(
             sent(&file(&file_uri, Some("release/notes.md"))),
             Some(ChatMention::File {
@@ -826,7 +856,9 @@ mod tests {
 
     #[test]
     fn a_file_or_folder_links_to_its_file_uri_by_its_path() {
-        let folder = std::env::temp_dir().join("release");
+        let folder = artifactize_tools::files::current_directory()
+            .unwrap()
+            .join("release");
         let Some(client::ContentBlock::ResourceLink(link)) = file_link(&folder, "release", true)
         else {
             panic!("a folder is a resource link");
