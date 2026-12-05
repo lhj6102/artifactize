@@ -24,7 +24,7 @@ use artifactize_provider::claude_stream::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     time::{Instant, sleep, timeout, timeout_at},
 };
 
@@ -66,7 +66,7 @@ const MCP_STATUS_INTERVAL: Duration = Duration::from_millis(25);
 const INTERRUPT_DRAIN: Duration = Duration::from_secs(5);
 
 pub(super) struct Claude {
-    channel: Channel<ChildStdout, ChildStdin>,
+    channel: Channel<ChildStdout, crate::process::AdmittedStdin>,
     id: String,
     cwd: PathBuf,
     config: Config,

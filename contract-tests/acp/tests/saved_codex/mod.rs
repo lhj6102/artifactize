@@ -87,13 +87,18 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
-        [THREAD, "another-saved-thread"],
+        [THREAD, "another-saved-thread", "active-terminal-thread"],
         "ACP-SAVED-SESSIONS: only continuation attaches to the native thread"
     );
     assert_eq!(
         details("codex-history").collect::<Vec<_>>(),
         [THREAD, THREAD],
         "ACP-SAVED-SESSIONS: replay reads the boundary and one older page; resume reads neither"
+    );
+    assert_eq!(
+        details("codex-question-cancelled").collect::<Vec<_>>(),
+        ["dismiss-question", "stop-question"],
+        "ACP-AGENT-QUESTIONS: both actions cancel the specific native request without answers"
     );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
@@ -124,12 +129,13 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     assert_eq!(
         records("codex-profile-list").collect::<Vec<_>>(),
         [
-            &first, &second, &first, &second, &first, &second, &first, &second
+            &first, &second, &first, &second, &first, &second, &first, &second, &first, &second,
+            &first, &second
         ],
         "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
     );
     let configs: Vec<_> = records("codex-config-read").collect();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 6);
     assert!(
         configs
             .iter()
@@ -151,9 +157,14 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     assert!(active.get("sandbox").is_none());
     assert_eq!(active["runtimeWorkspaceRoots"], json!([active["cwd"]]));
     let start: Vec<_> = records("codex-start-settings").collect();
-    let [start] = start.as_slice() else {
-        panic!("a single native start")
+    let [start, selected] = start.as_slice() else {
+        panic!("one default start and one start with an allowed active profile")
     };
+    assert_eq!(
+        selected["permissions"], "fresh-project",
+        "ACP-CODEX-MODES: start the workspace in the allowed active profile"
+    );
+    assert!(selected.get("sandbox").is_none());
     assert_eq!(start["sandbox"], "workspace-write");
     assert_eq!(start["approvalPolicy"], "on-request");
     assert_eq!(start["approvalsReviewer"], "auto_review");
@@ -189,6 +200,7 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         "ACP-PROMPT-CONTENT: Codex receives the image and embedded file as native input"
     );
     let turn_modes: Vec<_> = records("codex-turn-settings")
+        .filter(|params| !matches!(params["input"][0]["text"].as_str(), Some("dismiss-question" | "stop-question")))
         .map(|params| json!({
             "threadId": params["threadId"], "approvalPolicy": params["approvalPolicy"],
             "approvalsReviewer": params["approvalsReviewer"], "sandboxPolicy": params["sandboxPolicy"],
@@ -516,6 +528,63 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         opened.config_options = applied.live_options;
         mcp_turn(&mut connection, &opened.session_id, selected, root).await;
     }
+    for (label, stop) in [("dismiss-question", false), ("stop-question", true)] {
+        let turn = connection
+            .start_prompt(&opened.session_id, label)
+            .await
+            .unwrap();
+        let PromptFrame::Question(request) = connection
+            .next_prompt_frame(turn, &opened.session_id)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the pending native question");
+        };
+        if stop {
+            connection.send_cancel(&opened.session_id).await;
+        } else {
+            assert!(
+                connection
+                    .send_question_response(request.id, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        loop {
+            match connection
+                .next_prompt_frame(turn, &opened.session_id)
+                .await
+                .unwrap()
+            {
+                PromptFrame::Finished(reason) => {
+                    assert_eq!(
+                        reason,
+                        if stop {
+                            StopReason::Cancelled
+                        } else {
+                            StopReason::EndTurn
+                        }
+                    );
+                    break;
+                }
+                PromptFrame::QuestionWithdrawn(_) => {}
+                frame => panic!("unexpected frame after dismissing the question: {frame:?}"),
+            }
+        }
+        connection.clear_active_prompt();
+    }
+    drop(connection);
+    process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    std::fs::write(root.join("preferred-profile"), "").unwrap();
+    let preferred = connection.session_new(workspace, &[], None).await.unwrap();
+    assert_mode(
+        &preferred.config_options,
+        "permission-profile:fresh-project",
+    );
+    std::fs::remove_file(root.join("preferred-profile")).unwrap();
     drop(connection);
     process.terminate().await;
 
@@ -532,6 +601,16 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "Resume with an unavailable profile",
     )
     .await;
+    drop(connection);
+    process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let active = connection
+        .session_resume("active-terminal-thread", workspace, &[])
+        .await
+        .unwrap();
+    assert_eq!(active.session_id, "active-terminal-thread");
     drop(connection);
     process.terminate().await;
 

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
@@ -40,7 +40,7 @@ use rpc::{Frame, Id, Rpc};
 use session::Session;
 use state::State;
 
-pub(super) type AppServer = Rpc<ChildStdout, ChildStdin>;
+pub(super) type AppServer = Rpc<ChildStdout, crate::process::AdmittedStdin>;
 
 pub(super) async fn connect(io: CliIo) -> Result<AppServer> {
     let mut rpc = Rpc::new(io.stdout, io.stdin);
@@ -72,7 +72,7 @@ pub(super) async fn replay(
     session::replay(rpc, id, cwd).await
 }
 
-pub(super) struct Codex<R = ChildStdout, W = ChildStdin> {
+pub(super) struct Codex<R = ChildStdout, W = crate::process::AdmittedStdin> {
     rpc: Option<Rpc<R, W>>,
     session: Session,
 }

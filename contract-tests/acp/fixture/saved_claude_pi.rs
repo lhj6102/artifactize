@@ -61,6 +61,23 @@ fn claude(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Unix mode bits are checked while the CLI has the file. Windows uses DACLs, not mode bits.
+#[cfg(unix)]
+fn assert_private_extension(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for path in [path, path.parent().ok_or("the extension has no directory")?] {
+        if path.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err("Pi's extension is accessible to other OS users".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn assert_private_extension(_: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 fn pi(args: &[String]) -> Result<()> {
     if let [flag, path] = args {
         if flag != "--extension" {
@@ -71,11 +88,44 @@ fn pi(args: &[String]) -> Result<()> {
             return Err("Pi got executable extension code from the workspace".into());
         }
         let source = std::fs::read_to_string(&path)?;
-        if !source.contains("pi.registerMcpServer") || !source.contains("fixture-relay-argument") {
-            return Err("Pi got no native MCP registration for the admitted server".into());
+        let entries = source
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("const configEntries = JSON.parse(")?
+                    .strip_suffix(");")
+            })
+            .ok_or("Pi got no native registration descriptors")?;
+        let payload = serde_json::from_str::<String>(entries)?;
+        let registrations: Value = serde_json::from_str(&payload)?;
+        let [registration] = registrations
+            .as_array()
+            .ok_or("invalid server list")?
+            .as_slice()
+        else {
+            return Err("expected exactly one MCP registration".into());
+        };
+        let expected = std::env::current_dir()?
+            .parent()
+            .ok_or("workspace has no parent")?
+            .join("tools")
+            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX))
+            .canonicalize()?;
+        let command = registration[1]["command"]
+            .as_str()
+            .ok_or("missing MCP command")?;
+        let args = &registration[1]["args"];
+        let name = registration[0].as_str().ok_or("missing MCP server name")?;
+        if !source.contains("pi.registerMcpServer")
+            || !name.starts_with("workspace_tools_")
+            || PathBuf::from(command).canonicalize()? != expected
+            || args[0] != "fixture-relay-argument"
+            || registration[1]["env"]["FIXTURE_RELAY_MARKER"] != "registered"
+        {
+            return Err("Pi got the wrong registration for the admitted MCP server".into());
         }
+        assert_private_extension(&path)?;
         observe("pi-mcp-extension", json!(path))?;
-        if !source.contains("fixture-relay-without-builtin-mcp") {
+        if args[1] != "fixture-relay-without-builtin-mcp" {
             send(
                 json!({"type":"extension_ui_request", "id":"pi-mcp-fixture", "method":"notify",
                 "message":"Artifactize Chat MCP relays registered"}),

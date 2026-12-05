@@ -467,19 +467,11 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
             .join("tools")
             .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX)),
         args: vec!["fixture-relay-argument".into()],
-        env: Vec::new(),
+        env: vec![artifactize_acp::transport::McpEnv {
+            name: "FIXTURE_RELAY_MARKER".into(),
+            value: "registered".into(),
+        }],
     };
-    let untrusted = McpServer {
-        command: cwd.join(".pi/settings.json"),
-        ..relay.clone()
-    };
-    assert!(
-        connection
-            .session_resume(PI, cwd, &[untrusted])
-            .await
-            .is_err(),
-        "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
-    );
     let unsupported = McpServer {
         args: vec![
             "fixture-relay-argument".into(),

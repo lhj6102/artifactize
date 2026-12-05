@@ -65,7 +65,12 @@ fn respond(
                 }
             }
             "thread/read" | "thread/resume" => {
-                if method == "thread/read" && params["threadId"] == "another-saved-thread" {
+                if method == "thread/read"
+                    && matches!(
+                        params["threadId"].as_str(),
+                        Some("another-saved-thread" | "active-terminal-thread")
+                    )
+                {
                     thread = params["threadId"].clone();
                 }
                 if params["threadId"] != thread {
@@ -78,14 +83,15 @@ fn respond(
                 } else if thread == *saved || thread == "another-saved-thread" {
                     reopened = true;
                 }
-                let profile = if thread == "another-saved-thread" {
+                let active = thread == "active-terminal-thread";
+                let profile = if thread == "another-saved-thread" || active {
                     "restricted"
                 } else if reopened {
                     "terminal-project"
                 } else {
                     ":workspace"
                 };
-                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":"idle"}}, "model":"fixture-codex",
+                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":if active {"active"} else {"idle"}, "activeFlags":[]}}, "model":"fixture-codex",
                     "activePermissionProfile":{"id":profile},
                     "approvalPolicy":"never", "approvalsReviewer":"auto_review"})
             }
@@ -130,6 +136,8 @@ fn respond(
                 };
                 let config = if home.join("mcp-name-collision").is_file() {
                     json!({"mcp_servers":{"chat_fixture":{"url":"https://example.test/mcp"}}})
+                } else if home.join("preferred-profile").is_file() {
+                    json!({"default_permissions":"fresh-project"})
                 } else {
                     config
                 };
@@ -193,6 +201,39 @@ fn respond(
                         return Err(format!("wrong {label} approval decision: {reply}").into());
                     }
                 }
+                if matches!(label, "dismiss-question" | "stop-question") {
+                    let input = json!({"id":"pending-input", "method":"item/tool/requestUserInput", "params":{
+                        "threadId":thread, "turnId":"live", "itemId":"pending-question", "questions":[{
+                            "id":"answer", "header":"Choice", "question":"Should this message be sent?", "options":null
+                        }]
+                    }});
+                    socket.send(Message::Text(input.to_string().into()))?;
+                    if label == "stop-question" {
+                        let interrupt = read_frame(&mut socket)?;
+                        if interrupt["method"] != "turn/interrupt"
+                            || interrupt["params"]["turnId"] != "live"
+                        {
+                            return Err(format!(
+                                "Stop did not interrupt the live turn: {interrupt}"
+                            )
+                            .into());
+                        }
+                        socket.send(Message::Text(
+                            json!({"id":interrupt["id"], "result":{}})
+                                .to_string()
+                                .into(),
+                        ))?;
+                    }
+                    let reply = read_frame(&mut socket)?;
+                    if reply["id"] != "pending-input" || reply["result"] != json!({"answers":{}}) {
+                        return Err(format!("Codex received an affirmative answer after dismissing or stopping: {reply}").into());
+                    }
+                    observe("codex-question-cancelled", json!(label))?;
+                    socket.send(Message::Text(json!({"method":"turn/completed", "params":{
+                        "threadId":thread, "turn":{"id":"live", "status":if label == "stop-question" {"interrupted"} else {"completed"}, "items":[]},
+                    }}).to_string().into()))?;
+                    continue;
+                }
                 if label == "workspace-write" {
                     let input = json!({"id":"native-input", "method":"item/tool/requestUserInput", "params":{
                         "threadId":thread, "turnId":"live", "itemId":"question", "questions":[{
@@ -249,6 +290,13 @@ fn respond(
         ))?;
     }
     Ok(())
+}
+
+fn read_frame(socket: &mut WebSocket<Socket>) -> Result<Value, Box<dyn std::error::Error>> {
+    let Message::Text(text) = socket.read()? else {
+        return Err("expected native JSON-RPC text frame".into());
+    };
+    Ok(serde_json::from_str(&text)?)
 }
 
 fn ask(

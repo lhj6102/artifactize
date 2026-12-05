@@ -5,7 +5,7 @@ use crate::{
     launcher::{Arguments, Launcher, Sources},
     native::{self, CliIo},
     platform,
-    process::LiveChild,
+    process::{AdmittedStdin, LiveChild},
     task::blocking,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
@@ -409,6 +409,8 @@ impl VerifiedAcpLaunch {
             )
             .0
         });
+        let live = Arc::new(live);
+        let stdin = AdmittedStdin::new(stdin, &live);
         let authority = Arc::new(WorkspaceAuthority {
             launch: self.clone(),
             worktree: worktree.to_owned(),
@@ -438,7 +440,7 @@ pub(crate) struct WorkspaceAuthority {
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
     stages: Vec<Arc<platform::script_stage::Stage>>,
-    live: LiveChild,
+    live: Arc<LiveChild>,
 }
 
 impl WorkspaceAuthority {

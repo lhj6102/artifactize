@@ -89,8 +89,11 @@ impl Sources {
             .transpose()?;
         let toplevel = match (&identity.worktree_path, &workspace) {
             (Some(path), _) => Some(path.clone()),
-            // Keep the enclosing checkout excluded even when Git is unavailable.
-            (None, Some(path)) => platform::launch_source::checkout_root(path)?,
+            (None, Some(path)) if platform::launch_source::checkout_root(path)?.is_some() => {
+                return Err(io::Error::other(
+                    "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
+                ));
+            }
             _ => None,
         };
         let mut repository: Vec<_> = toplevel.into_iter().collect();
@@ -520,6 +523,10 @@ impl Script<'_> {
         let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
+                // Node also walks ancestors for node_modules, even with global search disabled.
+                // Install the host-owned resolver before importing any package code.
+                let guard = Path::new("only-staged.mjs");
+                snapshot.generated(guard, NODE_RESOLVER)?;
                 let target = if let Some(package) = node_root(&entry, sources)? {
                     let relative = entry
                         .strip_prefix(&package)
@@ -573,6 +580,14 @@ impl Script<'_> {
             Some(stage) => stage.path().join(path),
             None => path,
         };
+        if matches!(self.runtime, Runtime::Node) {
+            let guard = staged_path(PathBuf::from("only-staged.mjs"));
+            if guard.is_absolute() {
+                let url = url::Url::from_file_path(&guard)
+                    .map_err(|()| "Cannot address the staged Node resolver by file URL.")?;
+                launch_args.push(format!("--import={url}").into());
+            }
+        }
         if let Some(libraries) = libraries {
             launch_args.push(
                 platform::paths::join_search_path(libraries.into_iter().map(staged_path))
@@ -595,6 +610,23 @@ impl Script<'_> {
         })
     }
 }
+
+/// Restrict both ESM and CommonJS startup resolution to the package that was attested.
+const NODE_RESOLVER: &[u8] = br#"
+import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { isAbsolute, relative, sep } from 'node:path';
+const root = fileURLToPath(new URL('.', import.meta.url));
+registerHooks({resolve(specifier, context, nextResolve) {
+    const result = nextResolve(specifier, context);
+    if (result.url.startsWith('node:')) return result;
+    if (result.url.startsWith('file:')) {
+        const path = relative(root, fileURLToPath(result.url));
+        if (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)) return result;
+    }
+    throw new Error('An ACP launch can import only its consented Node package and built-in modules.');
+}});
+"#;
 
 /// Use the staged script and pinned third-party libraries rather than re-reading startup
 /// configuration from a virtualenv, system site directory or workspace.
@@ -762,6 +794,17 @@ impl<'a> Snapshot<'a> {
             }
         }
         seen.pop();
+        Ok(())
+    }
+
+    fn generated(&mut self, target: &Path, bytes: &[u8]) -> Result<(), LaunchError> {
+        self.field(platform::paths::fingerprint_bytes(target));
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        self.field(&digest);
+        if let Some(draft) = &mut self.draft {
+            draft.create(target, false)?.write_all(bytes)?;
+            draft.record(target, digest, bytes.len() as u64, false);
+        }
         Ok(())
     }
 

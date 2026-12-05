@@ -6,12 +6,15 @@ use std::{
     io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    process::ChildStdin,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -127,6 +130,51 @@ impl LiveChild {
     }
 }
 
+/// Check the actual process on every native pipe write, including retries after the pipe
+/// becomes writable again. A bundled bridge cannot accidentally use an unguarded raw pipe.
+pub(crate) struct AdmittedStdin {
+    pipe: ChildStdin,
+    live: Option<Arc<LiveChild>>,
+}
+
+impl AdmittedStdin {
+    pub(crate) fn new(pipe: ChildStdin, live: &Arc<LiveChild>) -> Self {
+        Self {
+            pipe,
+            live: Some(live.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(pipe: ChildStdin) -> Self {
+        Self { pipe, live: None }
+    }
+}
+
+impl AsyncWrite for AdmittedStdin {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(live) = &self.live {
+            live.check()?;
+        }
+        Pin::new(&mut self.pipe).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(live) = &self.live {
+            live.check()?;
+        }
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
 /// An isolated agent invocation retains its pinned image and staged code.
 pub(crate) struct IsolatedChild {
     child: Child,
@@ -187,7 +235,7 @@ pub(crate) async fn spawn_isolated(
 /// Non-workspace ACP traffic is limited to model inspection and sign-out. Every write
 /// still checks the admitted native image and any staged script.
 pub(crate) struct IsolatedAuthority {
-    live: LiveChild,
+    live: Arc<LiveChild>,
     script: Option<Arc<Stage>>,
     cwd: PathBuf,
 }
@@ -235,13 +283,15 @@ pub(crate) async fn spawn_isolated_acp(
     )
     .await?;
     live.validate(&mut child).await?;
+    let live = Arc::new(live);
+    let stdout = child.stdout().take().expect("isolated ACP stdout is piped");
+    let stdin = child.stdin().take().expect("isolated ACP stdin is piped");
+    let stdin = AdmittedStdin::new(stdin, &live);
     let authority = IsolatedAuthority {
         live,
         script: child.script.clone(),
         cwd: cwd.to_owned(),
     };
-    let stdout = child.stdout().take().expect("isolated ACP stdout is piped");
-    let stdin = child.stdin().take().expect("isolated ACP stdin is piped");
     let connection = IsolatedConnection::new(spec, stdout, stdin, redactor, authority, bundled);
     Ok((child, connection))
 }

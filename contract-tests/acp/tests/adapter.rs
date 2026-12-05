@@ -1869,13 +1869,18 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { text: Some(text), .. } } if text == "Saved attachment")), "ACP-MESSAGE-CONTENT: a saved resource");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::ResourceLink(link) } if link.uri == "fixture:notes")), "ACP-MESSAGE-CONTENT: a saved link");
         connection.session_close(&loaded.opened.session_id).await.unwrap();
+        let timed_out = tokio::time::timeout(DEADLINE, connection.session_close("never-acknowledges"))
+            .await.expect("ACP-SAVED-SESSIONS: the client itself bounds an unanswered close");
+        assert!(timed_out.is_err(), "the still-live peer did not acknowledge the request");
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
         let events = observations(&fixture.observations);
+        let closed: Vec<_> = events.iter().filter(|event| event["operation"] == "session/close").filter_map(|event| event["detail"].as_str()).collect();
+        assert_eq!(closed, [saved.id.as_str(), "never-acknowledges"], "ACP-SAVED-SESSIONS: each close targets the selected session");
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
         let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
-        assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
+        assert_eq!(reopened, ["session/load", "session/close", "session/close", "session/resume"]);
         assert!(
             events.iter().filter(|event| matches!(event["operation"].as_str(), Some("session/load" | "session/resume"))).all(|event| event["detail"]["cwd"].as_str().map(PathBuf::from).as_deref() == Some(cwd.as_path())),
             "ACP-SAVED-SESSIONS: a reopened session runs in the admitted directory"

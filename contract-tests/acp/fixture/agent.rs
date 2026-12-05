@@ -168,8 +168,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     json!({"sessions":sessions,"nextCursor":"recent-next"})
                 }
             }
-            "session/close" if saved_case => {
-                observe("session/close", request["params"]["sessionId"].clone())?;
+            "session/close" => {
+                let id = &request["params"]["sessionId"];
+                observe("session/close", id.clone())?;
+                if !saved_case || id == "never-acknowledges" {
+                    // Keep the pipe open but deliberately do not reply to this request.
+                    continue;
+                }
                 json!({})
             }
             "session/load" | "session/resume" if saved_case => {

@@ -589,7 +589,7 @@ impl FakeCli {
         .unwrap();
         let mut io = Some(CliIo {
             stdout: lines.into_inner().into_inner(),
-            stdin: child.stdin.take().unwrap(),
+            stdin: crate::process::AdmittedStdin::fixture(child.stdin.take().unwrap()),
         });
         let params = json!({"cwd":cwd.path(), "mcpServers":[]});
         let (rx, tx, bridge) = native::start(

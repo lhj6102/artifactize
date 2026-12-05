@@ -531,7 +531,7 @@ impl FakePi {
             .spawn()
             .unwrap();
         let mut io = Some(CliIo {
-            stdin: child.stdin.take().unwrap(),
+            stdin: crate::process::AdmittedStdin::fixture(child.stdin.take().unwrap()),
             stdout: child.stdout.take().unwrap(),
         });
         let (reader, requests, bridge) = start(

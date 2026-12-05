@@ -26,7 +26,7 @@ use tokio::{
     io::{
         AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
     },
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
@@ -122,7 +122,7 @@ pub(crate) struct Invocation {
 }
 
 pub(super) struct CliIo {
-    pub(super) stdin: ChildStdin,
+    pub(super) stdin: crate::process::AdmittedStdin,
     pub(super) stdout: ChildStdout,
 }
 
