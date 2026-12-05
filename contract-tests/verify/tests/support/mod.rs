@@ -9,7 +9,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -66,7 +66,7 @@ impl Drop for ChildGuard {
     }
 }
 
-pub(crate) fn binary() -> &'static Path {
+fn built_binary() -> &'static Path {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
         // Cargo's binary-path variable only names the contract package's own fixture binary.
@@ -105,11 +105,51 @@ pub(crate) fn binary() -> &'static Path {
     })
 }
 
+/// Own a private copy of Cargo's CLI until our callers and durable workers have finished.
+/// Several Projects can share the same candidate; the last one releases its directory.
+struct Candidate {
+    _root: tempfile::TempDir,
+    executable: PathBuf,
+}
+
+fn candidate() -> Arc<Candidate> {
+    static ACTIVE: Mutex<Weak<Candidate>> = Mutex::new(Weak::new());
+    let mut current = ACTIVE.lock().unwrap();
+    if let Some(candidate) = current.upgrade() {
+        return candidate;
+    }
+    let root = tempfile::tempdir().expect("own a private CLI candidate");
+    let source = built_binary();
+    let executable = root
+        .path()
+        .join(source.file_name().expect("Cargo executable filename"));
+    // Cargo's public target filename can briefly disappear while another suite links it.
+    // Retry only that moment during fixture setup, never a failed test or running candidate.
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        match platform::copy_executable(source, &executable) {
+            Ok(()) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline =>
+            {
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("snapshot the built Verify CLI: {error}"),
+        }
+    }
+    let owned = Arc::new(Candidate {
+        _root: root,
+        executable,
+    });
+    *current = Arc::downgrade(&owned);
+    owned
+}
+
 pub(crate) struct Project {
     _root: tempfile::TempDir,
     pub repo: PathBuf,
     pub state: PathBuf,
-    unbundled_cli: Option<PathBuf>,
+    candidate: Arc<Candidate>,
 }
 
 impl Project {
@@ -126,34 +166,8 @@ impl Project {
             _root,
             repo,
             state,
-            unbundled_cli: None,
+            candidate: candidate(),
         }
-    }
-
-    /// Use the build without a sibling Desktop, so doctor falls back to the host's
-    /// installation just as it does in the library test process.
-    pub fn with_unbundled_cli(mut self) -> Self {
-        let bin = self.repo.with_file_name("bin");
-        fs::create_dir(&bin).expect("own an unbundled CLI directory");
-        let alias = bin.join(format!("artifactize{}", std::env::consts::EXE_SUFFIX));
-        // A copy written by this multithreaded process can leave its write handle in a child
-        // forked meanwhile, and Linux then refuses to execute it (ETXTBSY). A hard link never
-        // opens the file for writing; otherwise copy in a separate process.
-        if fs::hard_link(binary(), &alias).is_err() {
-            #[cfg(unix)]
-            assert!(
-                Command::new("cp")
-                    .arg(binary())
-                    .arg(&alias)
-                    .status()
-                    .is_ok_and(|status| status.success()),
-                "copy the unbundled CLI"
-            );
-            #[cfg(not(unix))]
-            platform::program_alias(binary(), &bin, "artifactize");
-        }
-        self.unbundled_cli = Some(alias);
-        self
     }
 
     pub fn sibling(&self, name: &str) -> PathBuf {
@@ -176,10 +190,7 @@ impl Project {
     }
 
     pub fn executable(&self) -> &Path {
-        match &self.unbundled_cli {
-            Some(executable) => executable,
-            None => binary(),
-        }
+        &self.candidate.executable
     }
 
     pub fn command_for_state(&self, cwd: &Path, state: &Path) -> Command {

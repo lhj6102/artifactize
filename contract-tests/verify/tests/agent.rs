@@ -186,7 +186,7 @@ async fn mcp_profile_variables_choose_only_the_runs_profiles_and_preserve_reuse(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
-    let project = Project::new().with_unbundled_cli();
+    let project = Project::new();
     agent_project(&project, "offline", 3);
     let provider = Provider::start(vec![
         call("one"),
