@@ -14,6 +14,7 @@ import type {
   ChatSendResult,
   ChatSession,
   ChatSessionView,
+  ChatShelf,
   ChatTarget,
   ChatTurn,
   ChatView,
@@ -58,6 +59,8 @@ const DEFAULT_TARGET: ChatTarget = {
 const session: ChatSession = {
   id: "chat-1",
   title: "Fix checkout rounding",
+  name: null,
+  shelf: "listed",
   worktree: "/work/app",
   project: "app",
   branch: "fix/rounding",
@@ -1285,8 +1288,9 @@ it("finds text in the conversation from the stage header, steps through its plac
   const main = screen.getByLabelText("Chat's main area");
   await within(main).findByRole("log", { name: "Conversation" });
   const tools = within(main).getByRole("toolbar", { name: "Tools" });
-  // Find is the Conversation's own tool, the find icon alone, then the session's Move.
-  expect(within(tools).getAllByRole("button").map((tool) => tool.getAttribute("aria-label"))).toEqual(["Find (Ctrl+F)", "Move to another checkout"]);
+  // Find is the Conversation's own tool, the find icon alone, then the session's actions and
+  // its Move, last.
+  expect(within(tools).getAllByRole("button").map((tool) => tool.getAttribute("aria-label"))).toEqual(["Find (Ctrl+F)", "Chat actions", "Move to another checkout"]);
   await fireEvent.click(within(tools).getByRole("button", { name: "Find (Ctrl+F)" }));
   const field = within(tools).getByRole<HTMLInputElement>("textbox", { name: "Find in the conversation" });
   expect(document.activeElement).toBe(field);
@@ -1346,6 +1350,115 @@ it("moves a session to another checkout from its Move tool, refusing while a tur
   await emit("session-changed", { session: session.id });
   await waitFor(() => expect((within(main).getByRole("button", { name: "Move to another checkout" }) as HTMLButtonElement).disabled).toBe(true));
   expect(within(main).getByRole("button", { name: "Move to another checkout" }).getAttribute("title")).toBe("Stop the running turn to move the chat");
+});
+
+it("renames, pins, archives and removes a session from its row's actions and its stage tools, an archived one read-only (J-CHAT-SESSIONS, J-CHAT-ARCHIVE)", async () => {
+  const { calls, state } = backendWith((cmd, args) => extra(cmd, args));
+  const own = "Fix checkout rounding";
+  let removed = false;
+  function extra(cmd: string, args: Record<string, unknown>): unknown {
+    switch (cmd) {
+      case "chat_list": {
+        const query = (args as { query: string | null }).query ?? "";
+        if (query.includes("is:gone")) throw { kind: "read", message: "Unknown `is:gone`; use is:pinned or is:archived." };
+        const archived = query.includes("is:archived");
+        return removed ? [] : [state.session].filter((item) => (item.shelf === "archived") === archived);
+      }
+      case "chat_rename": {
+        const name = (args as { name: string | null }).name;
+        state.session = { ...state.session, name, title: name ?? own };
+        return state.session;
+      }
+      case "chat_shelve":
+        state.session = { ...state.session, shelf: (args as { shelf: ChatShelf }).shelf };
+        return state.session;
+      case "chat_remove":
+        removed = true;
+        return true;
+    }
+    return undefined;
+  }
+  const pane = () => screen.getByRole("region", { name: "Chats" });
+  const row = (name: RegExp) => within(pane()).getByRole("button", { name }).closest("li")!;
+  async function choose(trigger: HTMLElement, item: string) {
+    await fireEvent.click(trigger);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  }
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  await within(main).findByRole("log", { name: "Conversation" });
+
+  // Rename from the row: the field holds the name it is shown by; a name wins, emptied it goes back.
+  await choose(within(row(/Fix checkout rounding/)).getByRole("button", { name: "Chat actions" }), "Rename…");
+  let dialog = await screen.findByRole("dialog", { name: "Rename chat" });
+  const field = within(dialog).getByRole<HTMLInputElement>("textbox", { name: "Name" });
+  expect(field.value).toBe(own);
+  await fireEvent.input(field, { target: { value: "Rounding fix" } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rename chat" })).toBeNull());
+  expect(calls.filter(({ cmd }) => cmd === "chat_rename").at(-1)?.args).toEqual({ id: session.id, name: "Rounding fix" });
+  await within(pane()).findByRole("button", { name: /Rounding fix/ });
+  await choose(within(main).getByRole("button", { name: "Chat actions" }), "Rename…");
+  dialog = await screen.findByRole("dialog", { name: "Rename chat" });
+  await fireEvent.input(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "  " } });
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_rename").at(-1)?.args).toEqual({ id: session.id, name: null }));
+  await within(pane()).findByRole("button", { name: /Fix checkout rounding/ });
+
+  // Pin: the row is marked, and Pin becomes Unpin.
+  await choose(within(row(/Fix checkout rounding/)).getByRole("button", { name: "Chat actions" }), "Pin");
+  await waitFor(() => expect(within(row(/Fix checkout rounding/)).getByRole("img", { name: "Pinned" })).toBeTruthy());
+  await fireEvent.click(within(row(/Fix checkout rounding/)).getByRole("button", { name: "Chat actions" }));
+  expect(await screen.findByRole("menuitem", { name: "Unpin" })).toBeTruthy();
+  await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+  // Archive from the stage: gone from the Pane, still shown, its composer off with Unarchive.
+  await choose(within(main).getByRole("button", { name: "Chat actions" }), "Archive");
+  expect(calls.filter(({ cmd }) => cmd === "chat_shelve").at(-1)?.args).toEqual({ id: session.id, shelf: "archived" });
+  await waitFor(() => expect(within(pane()).queryByRole("button", { name: /Fix checkout rounding/ })).toBeNull());
+  expect((await within(main).findByText("This chat is archived.")).textContent).toBe("This chat is archived.");
+  expect(within(main).getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).disabled).toBe(true);
+  // The Pane's search lists it under is:archived, and says why it refuses an unknown term.
+  await fireEvent.click(within(pane()).getByRole("button", { name: "Search chats" }));
+  const search = within(pane()).getByRole("searchbox", { name: "Search chats" });
+  await fireEvent.input(search, { target: { value: "is:gone" } });
+  expect((await within(pane()).findByRole("status")).textContent).toBe("Unknown `is:gone`; use is:pinned or is:archived.");
+  await fireEvent.input(search, { target: { value: "is:archived" } });
+  await within(pane()).findByRole("button", { name: /Fix checkout rounding/ });
+  await fireEvent.click(within(main).getByRole("button", { name: "Unarchive" }));
+  await waitFor(() => expect(within(main).queryByText("This chat is archived.")).toBeNull());
+  expect(calls.filter(({ cmd }) => cmd === "chat_shelve").at(-1)?.args).toEqual({ id: session.id, shelf: "listed" });
+  expect(within(main).getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).disabled).toBe(false);
+
+  // Remove asks once, naming it and saying the agent keeps its own record; removed, it is gone.
+  await choose(within(main).getByRole("button", { name: "Chat actions" }), "Remove…");
+  dialog = await screen.findByRole("dialog", { name: "Remove chat" });
+  expect(within(dialog).getByText(own)).toBeTruthy();
+  expect(within(dialog).getByText(/the agent keeps its own record, which ACP cannot delete/)).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove chat" })).toBeNull());
+  expect(calls.filter(({ cmd }) => cmd === "chat_remove").at(-1)?.args).toEqual({ id: session.id });
+  await waitFor(() => expect(within(main).queryByRole("log", { name: "Conversation" })).toBeNull());
+});
+
+it("refuses archiving and removing a session while its turn runs, saying why", async () => {
+  const { state } = backend();
+  state.running = true;
+  state.session = { ...state.session, activity: "running" };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  await within(main).findByRole("button", { name: "Stop (Esc)" });
+  await fireEvent.click(within(main).getByRole("button", { name: "Chat actions" }));
+  for (const name of ["Archive", "Remove…"]) {
+    const item = await screen.findByRole("menuitem", { name });
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(item.getAttribute("title")).toBe("Stop the running turn first");
+  }
+  expect(screen.getByRole("menuitem", { name: "Rename…" }).getAttribute("aria-disabled")).not.toBe("true");
 });
 
 it("starts New chat from a project's row on that project's branch", async () => {

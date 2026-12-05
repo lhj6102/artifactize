@@ -270,6 +270,9 @@ impl Client {
                 Request::Send { .. } => {
                     "The Chat daemon running on the host is older than this client and cannot take images, files or links. Update or restart it, then send them again."
                 }
+                Request::Rename { .. } | Request::Shelve { .. } => {
+                    "Update the Chat daemon on the host to rename, pin or archive chats."
+                }
                 _ => "Update the Chat daemon on the host to answer agent questions.",
             };
             return Err(Error::Version(reason));

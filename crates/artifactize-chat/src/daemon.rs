@@ -299,8 +299,13 @@ impl Daemon {
                     sessions: sessions(listed.sessions)?,
                 })
             }
-            Request::Sessions { worktree, query } => Reply::Sessions(sessions(
-                chat.list(worktree.as_deref(), query.as_deref()).await?,
+            Request::Sessions {
+                worktree,
+                query,
+                with_archived,
+            } => Reply::Sessions(sessions(
+                chat.list(worktree.as_deref(), query.as_deref(), with_archived)
+                    .await?,
             )?),
             Request::AgentSessions { workspace } => {
                 Reply::AgentSessions(chat.agent_sessions(&workspace).await?)
@@ -347,6 +352,12 @@ impl Daemon {
                     .map_err(string)?,
             )?)),
             Request::Remove { id } => Reply::Flag(chat.remove(&parse_id(&id)?).await?),
+            Request::Rename { id, name } => Reply::Session(Box::new(session(
+                chat.rename(&parse_id(&id)?, name.as_deref()).await?,
+            )?)),
+            Request::Shelve { id, shelf } => Reply::Session(Box::new(session(
+                chat.shelve(&parse_id(&id)?, cast(shelf)?).await?,
+            )?)),
             Request::Choose { id, target } => Reply::Session(Box::new(session(
                 chat.set_target(&parse_id(&id)?, cast(target)?).await?,
             )?)),
@@ -655,7 +666,9 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
         label: cast(saved.label())?,
         outcome: cast(saved.outcome())?,
         unseen: saved.unseen(),
-        title: saved.title,
+        title: saved.shown_title().to_owned(),
+        name: saved.name,
+        shelf: cast(saved.shelf)?,
         worktree: saved.worktree,
         repository: cast(saved.repository)?,
         target: cast(saved.target)?,

@@ -341,11 +341,45 @@ pub enum ChatSessionView {
     Graph,
 }
 
+/// Where a session stands among the others: listed, pinned first in its project, or archived
+/// out of the Pane's list, read-only until it is unarchived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatShelf {
+    Listed,
+    Pinned,
+    Archived,
+}
+
+impl From<client::Shelf> for ChatShelf {
+    fn from(shelf: client::Shelf) -> Self {
+        match shelf {
+            client::Shelf::Listed => Self::Listed,
+            client::Shelf::Pinned => Self::Pinned,
+            client::Shelf::Archived => Self::Archived,
+        }
+    }
+}
+
+impl From<ChatShelf> for client::Shelf {
+    fn from(shelf: ChatShelf) -> Self {
+        match shelf {
+            ChatShelf::Listed => Self::Listed,
+            ChatShelf::Pinned => Self::Pinned,
+            ChatShelf::Archived => Self::Archived,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSession {
     pub id: SessionKey,
+    /// The name it is shown by: a person's, else the title its agent or first message gave it.
     pub title: String,
+    /// The name a person gave it, if any.
+    pub name: Option<String>,
+    pub shelf: ChatShelf,
     pub worktree: PathKey,
     pub project: String,
     pub branch: String,
@@ -375,6 +409,8 @@ impl From<client::Session> for ChatSession {
         Self {
             id: session_key(&session.id),
             title: session.title,
+            name: session.name,
+            shelf: session.shelf.into(),
             worktree: PathKey::new(&session.worktree),
             project: label.project,
             branch: label.branch,
@@ -1340,6 +1376,46 @@ pub async fn chat_set_worktree(
     session_reply(&app, request, Failure::Action).await
 }
 
+/// Name a session; `null` or a blank name gives it back the title its agent or first message
+/// gave it.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_rename(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    name: Option<String>,
+) -> Result<ChatSession, Failure> {
+    let request = Request::Rename {
+        id: session_id(id),
+        name,
+    };
+    session_reply(&app, request, Failure::Action).await
+}
+
+/// Pin, unpin, archive or unarchive a session. Archiving closes its agent's session; the
+/// library refuses it while a turn runs.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_shelve(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    shelf: ChatShelf,
+) -> Result<ChatSession, Failure> {
+    let request = Request::Shelve {
+        id: session_id(id),
+        shelf: shelf.into(),
+    };
+    session_reply(&app, request, Failure::Action).await
+}
+
+/// Remove a session and its conversation from Artifactize for good. The agent's own record of
+/// its session stays: ACP has no way to delete it. `false` when it was already gone.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_remove(app: tauri::State<'_, App>, id: SessionKey) -> Result<bool, Failure> {
+    flag(&app, Request::Remove { id: session_id(id) }).await
+}
+
 /// Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
 /// next turn without sending a message.
 #[tauri::command]
@@ -1356,7 +1432,8 @@ pub async fn chat_set_target(
     session_reply(&app, request, Failure::Action).await
 }
 
-/// List saved sessions newest first. `null` applies no worktree or query filter.
+/// List saved sessions newest first, each project's pinned ones first. `null` applies no
+/// worktree or query filter; archived sessions are listed only for `is:archived`.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_list(
@@ -1369,6 +1446,7 @@ pub async fn chat_list(
         .call(Request::Sessions {
             worktree: worktree.map(|key| key.to_path()),
             query,
+            with_archived: false,
         })
         .await
         .map_err(Failure::Read)?

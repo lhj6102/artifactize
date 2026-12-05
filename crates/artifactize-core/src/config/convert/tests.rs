@@ -136,6 +136,29 @@ fn old_declarations_read_back_as_the_same_project() {
 }
 
 #[test]
+fn a_shared_file_never_takes_a_name_that_differs_from_another_only_in_case() {
+    let views = json!({"agent_tools": {"read": {"builtin": "read"}}});
+    let converted = convert(
+        &[
+            old("Tools", json!({"path": "src/", "views": views})),
+            old("b", json!({"path": "README.md", "views": views})),
+        ],
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let names: Vec<_> = converted
+        .files
+        .iter()
+        .map(|(file, _)| file.clone())
+        .collect();
+    assert_eq!(
+        names,
+        ["Tools.artf", "b.artf", "tools-2.artf"].map(PathBuf::from)
+    );
+}
+
+#[test]
 fn identical_tools_are_one_shared_toolset_and_variants_named_profiles() {
     let views = json!({"agent_tools": {"read": {"builtin": "read"}}});
     let agent = |model: &str| json!({"kind": "agent", "backend": "codex", "model": model});

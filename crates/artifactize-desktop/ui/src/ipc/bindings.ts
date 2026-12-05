@@ -27,10 +27,29 @@ branch: string } |
 	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
 	/**  Move a saved Chat to one of the live choices without adding a message. */
 	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
+	/**
+	 *  Name a session; `null` or a blank name gives it back the title its agent or first message
+	 *  gave it.
+	 */
+	chatRename: (id: string, name: string | null) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_rename", { id, name })),
+	/**
+	 *  Pin, unpin, archive or unarchive a session. Archiving closes its agent's session; the
+	 *  library refuses it while a turn runs.
+	 */
+	chatShelve: (id: string, shelf: ChatShelf) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_shelve", { id, shelf })),
+	/**
+	 *  Remove a session and its conversation from Artifactize for good. The agent's own record of
+	 *  its session stays: ACP has no way to delete it. `false` when it was already gone.
+	 */
+	chatRemove: (id: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_remove", { id })),
 	/**  Navigate to the newest usable Chat of a branch, or its newest saved Chat if none can work. */
 	chatLatestForBranch: (branch: BranchKey) => typedError<{
 	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
 	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
 	worktree: PathKey,
 	project: string,
 	branch: string,
@@ -58,7 +77,10 @@ branch: string } |
 { kind: "detached"; common: PathKey; path: PathKey } | 
 /**  A folder outside Git. */
 { kind: "folder"; path: PathKey } | null) => typedError<{ engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null, Failure>(__TAURI_INVOKE("chat_default_target", { worktree, branch })),
-	/**  List saved sessions newest first. `null` applies no worktree or query filter. */
+	/**
+	 *  List saved sessions newest first, each project's pinned ones first. `null` applies no
+	 *  worktree or query filter; archived sessions are listed only for `is:archived`.
+	 */
 	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
 	/**  List agent-owned sessions for one folder, subject to Workspace Trust. */
 	chatAgentSessions: (workspace: PathKey) => typedError<ChatAgentSessions, Failure>(__TAURI_INVOKE("chat_agent_sessions", { workspace })),
@@ -834,7 +856,11 @@ export type ChatSendResult = { kind: "accepted" } | { kind: "trustRequired"; req
 
 export type ChatSession = {
 	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
 	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
 	worktree: PathKey,
 	project: string,
 	branch: string,
@@ -851,6 +877,12 @@ export type ChatSession = {
 };
 
 export type ChatSessionView = "conversation" | "graph";
+
+/**
+ *  Where a session stands among the others: listed, pinned first in its project, or archived
+ *  out of the Pane's list, read-only until it is unarchived.
+ */
+export type ChatShelf = "listed" | "pinned" | "archived";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 

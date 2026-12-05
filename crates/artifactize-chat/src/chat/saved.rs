@@ -235,6 +235,8 @@ impl Chat {
         let session = Session {
             id: id.clone(),
             title,
+            name: None,
+            shelf: Shelf::Listed,
             worktree: worktree.clone(),
             repository: Some(checkout.clone()),
             target: Some(target),

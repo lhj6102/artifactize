@@ -8,7 +8,7 @@
   import { Coalesced } from "./ipc/coalesced";
   import { listen } from "@tauri-apps/api/event";
   import type { Attachment } from "svelte/attachments";
-  import { call, message, subscribe, onActiveReviewChanged, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onStateChanged } from "./ipc/client";
+  import { call, message, subscribe, onActiveReviewChanged, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSessionChanged, onStateChanged } from "./ipc/client";
   import { PET_OPEN } from "./pet/pet";
   import Monitor from "./monitor/Monitor.svelte";
   import ReviewMode from "./review/ReviewMode.svelte";
@@ -57,6 +57,12 @@
       browsing.request();
       counting.request();
     });
+    // The shown Run's "Chat · {session}" follows its session: renamed, archived, or removed and
+    // gone (J-RUN-ORIGIN).
+    const unsession = onSessionChanged((session) => {
+      const run = browse.view?.run;
+      if (run?.kind === "read" && run.origin?.kind === "chat" && run.origin.sessionId === session) browsing.request();
+    });
     // What Human tools print, for whichever review or Artifact shows it.
     const unlogged = onHumanToolLog((logs) => app.logged(logs));
     // Each step of the shown Current's scan.
@@ -83,6 +89,7 @@
       clearInterval(clock);
       unwatched();
       unchanged();
+      unsession();
       unlogged();
       unscanned();
       unfinished();
