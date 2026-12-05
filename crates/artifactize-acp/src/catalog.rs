@@ -617,6 +617,22 @@ pub enum AgentAvailability {
     },
 }
 
+impl AgentAvailability {
+    /// Update the model catalogue from the ACP session's advertised config options, preserving
+    /// per-model effort data already discovered by a probe for the other, non-active models.
+    pub fn update_config(&mut self, options: Vec<ConfigOption>) {
+        if let Self::Ready {
+            models,
+            config_options,
+            ..
+        } = self
+        {
+            *models = crate::wire::listed_models(&options, models);
+            *config_options = options;
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedAgents {

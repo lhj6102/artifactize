@@ -30,8 +30,9 @@ export const scenarios: Scenario[] = [
       await w.petChoose("RED");
       await w.petAddIssue("Checking the notes.");
       assert.deepEqual(await w.petLayout(), { overflow: [], submitAtRight: true });
-      await w.mode("Review");
-      await app.review.until((shown) => shown.verdict === "RED" && shown.issues.join() === "Checking the notes.", "Review shows the pet's verdict and issue, one draft");
+      await w.petOpenReview(`${NOTES}/signoff`);
+      await app.review.until((shown) => shown.stage === "Yours" && shown.verdict === "RED" && shown.issues.join() === "Checking the notes.", "Review shows the pet's claimed draft");
+      await app.until(async () => !(await w.petShown()), "the pet hid while its claimed review was in front");
       const beforePoint = "Checking the notes before pointing.";
       await app.review.enter(beforePoint);
       const label = await w.runTool("files.view");
@@ -51,10 +52,16 @@ export const scenarios: Scenario[] = [
       const points = await w.pointsUntil((rows) => rows.length === 1 && /^release\.md L2:C\d+$/.test(rows[0]), "the line is in Points");
       assert.equal(await app.review.value(), beforePoint, "Point adds to Points without writing into the issue field");
       assert.deepEqual((await app.review.read())!.issues, ["Checking the notes."], "Point writes no issue");
+      // Away from Review, the pet's Point arms the open viewer of the review's Artifact.
+      await w.mode("Verify");
+      await w.pet();
+      await w.petUntil((shown) => shown.point, "the pet can Point in the open viewer");
+      await w.petPoint();
       await w.viewer(label);
-      await w.point();
+      await w.stripUntil((shown) => shown.pointing, "the pet armed the open viewer");
       await w.clickLine(3);
-      const both = await w.pointsUntil((rows) => rows.length === 2 && /^release\.md L3:C\d+$/.test(rows[1]), "the second point was added to the draft");
+      await w.mode("Review");
+      const both = await w.pointsUntil((rows) => rows.length === 2 && /^release\.md L3:C\d+$/.test(rows[1]), "the place clicked after the pet's Point was added to the draft");
       await w.removePoint(both[1]);
       await w.pointsUntil((rows) => rows.length === 1 && rows[0] === points[0], "Remove takes only the second point out of the draft");
       // Away from Review the pet shows the same draft's remaining Point.
@@ -79,13 +86,48 @@ export const scenarios: Scenario[] = [
       await w.petSubmit();
       await app.until(async () => !(await w.petShown()), "submission hid the pet while Verify is still shown");
       await w.mode("Review");
-      await app.review.until((shown) => shown.completed.includes(`Checked the totals: ${points[0]}`) && !shown.sections.includes("Points"), "the submitted review shows its result without Points");
+      await app.review.until((shown) => /verdict\s*RED/.test(shown.completed) && shown.completed.includes(`Checked the totals: ${points[0]}`)
+        && !shown.sections.includes("Points"), "the submitted review shows RED with its issues and no Points");
       const saved = request(fixture, `${NOTES}/signoff`);
       assert.equal(saved.status, "RED", "the review is settled");
       assert.deepEqual(saved.result?.issues, [{ reason: "Checking the notes." }, { reason: `Checked the totals: ${points[0]}` }], "its issues, one each");
       // Closing the viewer's window closes it alone.
       await w.closeViewer(label);
       assert.deepEqual(await w.viewers(), []);
+    },
+  }),
+
+  scenario({
+    id: "review-point-restart",
+    title: "an added Point survives the desktop app restarting in the same draft as the verdict and issues",
+    journeys: ["J-HUMAN-DRAFT"],
+    alone: true,
+    prepare: async (own) => {
+      const fixture = await createNotes(own);
+      return { fixture, args: ["review"], data: { id: request(fixture, `${NOTES}/signoff`).id } };
+    },
+    run: async (app) => {
+      const w = windows();
+      await w.claimReview(`${NOTES}/signoff`);
+      await app.review.choose("RED");
+      await app.review.addIssue("Leave the total for tomorrow.");
+      const label = await w.runTool("files.view");
+      await w.viewer(label);
+      await w.choose("Files", "release.md");
+      await w.documentUntil((doc) => doc.lines[1] === "Totals are rounded.", "release notes shown");
+      await w.point();
+      await w.clickLine(2);
+      const points = await w.pointsUntil((rows) => rows.length === 1 && /^release\.md L2:C\d+$/.test(rows[0]), "the pointed place is in the draft");
+      await w.closeViewer(label);
+      await app.review.release();
+      return points[0];
+    },
+    restarted: async (app, { data: { id } }, point) => {
+      const w = windows();
+      await app.review.openListed(id);
+      await app.review.claim();
+      await app.review.until((shown) => shown.stage === "Yours" && shown.verdict === "RED" && shown.issues.join() === "Leave the total for tomorrow.", "the restarted review shows its saved claim, verdict and issue");
+      await w.pointsUntil((rows) => rows.length === 1 && rows[0] === point, "the same Point survives the restart");
     },
   }),
 
@@ -130,14 +172,14 @@ export const scenarios: Scenario[] = [
       await w.claimReview("page/signoff");
       const page = await w.runTool("html.view");
       assert.equal(await w.viewer(page), "page — HTML Viewer");
-      const frame = await w.frameUntil((shown) => shown !== null, "the plugin's page framed");
-      assert.equal(frame?.sandbox, "allow-scripts", "the page runs sandboxed, without the app's origin");
-      assert.match(frame?.src ?? "", /viewer/, "served from the viewer's own scheme");
       // The page reached the bridge and, once its inner page loaded, reported the page and its
       // title: the strip's one status line says so, in place of Loading, a page that did not
       // connect or a page that did not load.
       const strip = await w.stripUntil((shown) => shown.page === "checkout/index.html · Checkout", "the HTML Viewer reports the loaded Checkout document");
       assert.ok(!strip.items.some((item) => item.startsWith("Loading") || item.includes("did not connect") || item.includes("did not load")), "no connection or load failure in the strip");
+      const frame = await w.frameUntil((shown) => shown?.shown === true, "the loaded plugin's frame is displayed and reachable in the Viewer");
+      assert.equal(frame?.sandbox, "allow-scripts", "the page runs sandboxed, without the app's origin");
+      assert.match(frame?.src ?? "", /viewer/, "served from the viewer's own scheme");
       assert.equal(strip.point, true, "the claimed review can Point in the plugin");
       await w.main();
     },

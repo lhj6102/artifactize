@@ -3,6 +3,45 @@ use crate::{store::RunView, test_request::request};
 use serde_json::json;
 
 #[test]
+fn deep_saved_part_chain_rolls_up_a_failed_leaf() {
+    // Enough nested Parts to be unsafe for recursion on a Monitor thread's stack.
+    const PARTS: usize = 16_000;
+    let root = "part-0";
+    let leaf = format!("part-{PARTS}");
+    let eval = format!("{leaf}/check");
+    let request = request(&eval, "RED", json!({}));
+    let relations: Vec<_> = (0..PARTS)
+        .map(|at| {
+            json!({
+                "source": format!("part-{}", at + 1),
+                "target": format!("part-{at}"),
+                "kind": "part"
+            })
+        })
+        .collect();
+    let run: RunView = serde_json::from_value(json!({
+        "id": "run-1", "repoPath": crate::test_os::temp_root().join("repo"),
+        "stateDir": crate::test_os::temp_root().join("state"), "status": "RED",
+        "createdAt": "2026-01-01T00:00:00Z", "completedAt": "2026-01-01T00:00:01Z",
+        "selection": {"kind": "all"}, "requests": [request.request],
+        "definitions": {
+            "artifacts": {(root): {}, (leaf.clone()): {}},
+            "evals": [{"id": eval, "target": leaf}], "relations": relations
+        }
+    }))
+    .unwrap();
+    let requests = [request];
+    let states = super::states::States::new(&super::Saved {
+        run: &run,
+        requests: &requests,
+    });
+    assert_eq!(
+        states.completion(&root.parse().unwrap()),
+        super::states::Completion::Failed { verdict: true }
+    );
+}
+
+#[test]
 fn eval_detail_keeps_request_instruction_and_result_outside_technical() {
     let request = request(
         "app/check",

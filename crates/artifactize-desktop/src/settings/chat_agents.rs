@@ -386,6 +386,26 @@ pub async fn chat_agents_list(
     Ok(list(&app).await?.into_iter().map(Into::into).collect())
 }
 
+/// Read the last model and option listings without starting any agent.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_agent_catalogues(
+    app: tauri::State<'_, App>,
+) -> Result<BTreeMap<String, ChatAgentAvailability>, Failure> {
+    match app
+        .chat
+        .call(Request::CachedAgentCatalogues)
+        .await
+        .map_err(Failure::Setting)?
+    {
+        Reply::AgentCatalogues(cached) => Ok(cached
+            .into_iter()
+            .map(|(agent, availability)| (agent.to_string(), availability.into()))
+            .collect()),
+        _ => Err(Failure::Setting(crate::chat::unexpected())),
+    }
+}
+
 /// Probe one ACP Chat agent strictly inside an empty private tempdir.
 #[tauri::command]
 #[specta::specta]

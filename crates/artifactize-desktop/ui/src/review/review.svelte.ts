@@ -322,11 +322,7 @@ export class Review {
   async submit(typed = ""): Promise<Settled | null> {
     if (!this.submittable(typed)) return null;
     // A running tool ends first: submitting settles the review its run belongs to.
-    if (this.busy?.tool) {
-      const idle = this.#state.idle;
-      this.cancel();
-      await idle;
-    }
+    if (this.busy?.tool) await this.cancelWork();
     const verdict = this.verdict;
     const state = this.#state;
     if (this.busy || this.settled || !verdict) return null;
@@ -395,12 +391,11 @@ export class Review {
     if (this.busy) void this.ipc.humanCancel(this.busy.job);
   }
 
-  /** Esc closes one thing at a time: the running work first; `true` means leave the review. */
-  escape(): boolean {
-    if (this.busy) {
-      this.cancel();
-      return false;
-    }
-    return true;
+  /** Stop the running work before leaving or submitting the review. */
+  cancelWork(): Promise<void> | undefined {
+    if (!this.busy) return;
+    const idle = this.#state.idle;
+    this.cancel();
+    return idle;
   }
 }

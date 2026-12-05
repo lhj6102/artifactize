@@ -38,6 +38,15 @@ export async function readProvider(ipc: Commands, name: string): Promise<ModelsR
   }
 }
 
+/** Cache reads do not wait for sign-in checks or launch any agents. */
+export async function readAgentCatalogues(ipc: Commands): Promise<Record<string, ChatAgentAvailability>> {
+  try {
+    return (await call(ipc.chatAgentCatalogues())) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export async function readAgent(ipc: Commands, id: string): Promise<ChatAgentAvailability> {
   try {
     return await call(ipc.chatAgentProbe(id, false));

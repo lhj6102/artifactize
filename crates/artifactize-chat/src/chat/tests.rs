@@ -32,6 +32,57 @@ fn a_saved_target_runs_on_the_agent_catalogs_names() {
     assert_eq!(openai.clone().current(), openai);
 }
 
+#[tokio::test]
+async fn removing_chat_joins_preparation_before_deleting_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = StateOwner::take(&root.path().join("chat"), None).unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let chat = Chat::at(owner);
+    let session = chat
+        .create_for_branch(&workspace, None, None)
+        .await
+        .unwrap();
+    let (completion, done) = tokio::sync::watch::channel(());
+    let cancel = CancellationToken::new();
+    chat.active.state.lock().unwrap().warming.insert(
+        session.id.clone(),
+        prespawn::Warming {
+            done,
+            cancel: cancel.clone(),
+        },
+    );
+
+    let remove = chat.remove(&session.id);
+    tokio::pin!(remove);
+    assert!(futures_util::poll!(&mut remove).is_pending());
+    assert!(
+        cancel.is_cancelled(),
+        "the pending startup was asked to stop"
+    );
+    assert!(
+        chat.open_snapshot(&session.id).await.is_ok(),
+        "the row cannot close before startup has stopped"
+    );
+    assert!(
+        chat.claim(&session.id).is_err(),
+        "a turn cannot start while closure owns the session"
+    );
+    {
+        // Let the fixture's preparation finish its cleanup and notify its joiners.
+        chat.active
+            .state
+            .lock()
+            .unwrap()
+            .warming
+            .remove(&session.id);
+        drop(completion);
+    }
+    assert!(remove.await.unwrap());
+    assert!(chat.open_snapshot(&session.id).await.is_err());
+    chat.close().await.unwrap();
+}
+
 /// An ACP agent's own tool call returns the links its tool gave, once each, whether the turn
 /// runs live or its history is replayed from the agent; a link the plugin relay also reported
 /// shows once.

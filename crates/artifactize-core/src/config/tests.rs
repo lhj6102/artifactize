@@ -558,3 +558,38 @@ fn an_aspect_selects_any_number_of_unique_paths() {
         assert!(error.contains("select must contain"), "{error}");
     }
 }
+
+#[test]
+fn deep_toolset_aliases_fail_at_the_declaration_edge() {
+    use std::fmt::Write;
+
+    let mut source = String::new();
+    // All aliases resolve and none refer to themselves. A normal worker stack must never
+    // be asked to unwind the entire chain just to report an invalid declaration.
+    for i in 0..1024 {
+        writeln!(source, "tool t{i} = t{}", i + 1).unwrap();
+    }
+    source.push_str("tool t1024 = files\nartf app : t0 = { path = \"docs/\" }\n");
+    let project = Project::new(&[("deep.artf", &source)]);
+    let error = project.error();
+    assert!(error.contains("Toolset aliases nest more than"), "{error}");
+    assert!(error.contains("deep.artf"), "{error}");
+}
+
+#[test]
+fn oversized_definition_reports_the_source_file() {
+    let project = Project::new(&[("large.artf", "")]);
+    let path = project.0.path().join(".artifactize/large.artf");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let error = project.error();
+    assert!(error.contains("large.artf"), "{error}");
+    assert!(
+        error.contains("Definition source exceeds 16 MiB"),
+        "{error}"
+    );
+}

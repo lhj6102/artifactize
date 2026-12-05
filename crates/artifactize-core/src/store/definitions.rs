@@ -86,8 +86,12 @@ pub struct Graph {
     pub artifacts: Field<BTreeMap<crate::types::ArtifactName, Artifact>>,
     #[serde(default, skip_serializing_if = "missing")]
     pub evals: Field<Vec<Eval>>,
-    #[serde(default, skip_serializing_if = "missing")]
-    pub relations: Field<Vec<Relation>>,
+    #[serde(
+        default,
+        skip_serializing_if = "missing",
+        deserialize_with = "read_relations"
+    )]
+    relations: Field<Vec<Relation>>,
     #[serde(default, skip_serializing_if = "missing")]
     pub components: Field<Vec<Component>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,10 +177,10 @@ impl Graph {
         }
     }
     pub fn relations(&self) -> &[Relation] {
-        match &self.relations {
-            Field::Value(relations) => relations,
-            _ => &[],
-        }
+        self.relations.value().map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn relation_field(&self) -> &Field<Vec<Relation>> {
+        &self.relations
     }
     pub fn components(&self) -> &[Component] {
         match &self.components {
@@ -515,6 +519,50 @@ impl<'de> Deserialize<'de> for Relation {
         })
     }
 }
+/// Validate just part edges at the saved boundary. Other relations may form reference
+/// cycles. Use an explicit queue so even a deep, acyclic saved graph is safe to read.
+fn read_relations<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Field<Vec<Relation>>, D::Error> {
+    use crate::types::ArtifactName;
+    let relations = Field::<Vec<Relation>>::deserialize(deserializer)?;
+    let mut remaining = BTreeMap::<&ArtifactName, usize>::new();
+    let mut parents = BTreeMap::<&ArtifactName, Vec<&ArtifactName>>::new();
+    for relation in relations.value().into_iter().flatten() {
+        if matches!(relation.kind, RelationKind::Part) {
+            parents
+                .entry(&relation.source)
+                .or_default()
+                .push(&relation.target);
+            remaining.entry(&relation.source).or_default();
+            *remaining.entry(&relation.target).or_default() += 1;
+        }
+    }
+    let mut leaves: Vec<_> = remaining
+        .iter()
+        .filter_map(|(&name, &parts)| (parts == 0).then_some(name))
+        .collect();
+    let mut resolved = 0;
+    while let Some(part) = leaves.pop() {
+        resolved += 1;
+        for &parent in parents.get(part).into_iter().flatten() {
+            let count = remaining
+                .get_mut(parent)
+                .expect("every part edge counts toward its parent");
+            *count -= 1;
+            if *count == 0 {
+                leaves.push(parent);
+            }
+        }
+    }
+    if resolved != remaining.len() {
+        return Err(serde::de::Error::custom(
+            "Saved Artifact part relations contain a cycle.",
+        ));
+    }
+    Ok(relations)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum RelationKind {

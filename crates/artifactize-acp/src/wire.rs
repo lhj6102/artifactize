@@ -616,6 +616,18 @@ impl Connection {
         self.parked_rx_lines = Some(self.signals.rx_lines.load(Ordering::SeqCst));
     }
 
+    /// Resume a prepared `session/new` as a turn. Idle config reports become the opening
+    /// snapshot; later changes are queued for the normal pre-prompt mode/config checks.
+    pub fn engage_prepared(&mut self, opened: &mut OpenedSession) {
+        if let Some(options) = self.signals.reported.engage(
+            &opened.session_id,
+            &self.signals.engaged,
+            &opened.config_options,
+        ) {
+            opened.config_options = options;
+        }
+    }
+
     /// Follow what the agent reports about its sessions, in a turn and while parked.
     pub fn follow_state(&self) -> StateFollow {
         self.signals.reported.follow()
@@ -1321,22 +1333,7 @@ impl Connection {
         else {
             return Ok((Vec::new(), config));
         };
-        let mut models: Vec<ListedModel> = model_opt
-            .choices
-            .iter()
-            .filter_map(|choice| {
-                Some(ListedModel::new(
-                    choice.value.parse().ok()?,
-                    choice.name.clone(),
-                ))
-            })
-            .collect();
-        for model in models
-            .iter_mut()
-            .filter(|model| model.slug.as_str() == model_opt.current_value)
-        {
-            *model = listed_with_thought(model, &config);
-        }
+        let mut models = listed_models(&config, &[]);
         if !session.uses_legacy_models {
             for model in models
                 .iter_mut()
@@ -2145,8 +2142,9 @@ async fn stdout_reader_loop(
         if let WireFrame::Update { session_id, event } = &parsed
             && state::is_state(event)
         {
-            let idle = !signals.engaged.load(Ordering::SeqCst);
-            signals.reported.fold(session_id, event, idle);
+            let idle = signals
+                .reported
+                .receive(session_id, event, &signals.engaged);
             if idle {
                 continue;
             }
@@ -2710,6 +2708,36 @@ pub(crate) fn method_not_found_reply(id: RpcId) -> Value {
             "message": "Artifactize does not provide this ACP capability."
         }
     })
+}
+
+pub(crate) fn listed_models(config: &[ConfigOption], previous: &[ListedModel]) -> Vec<ListedModel> {
+    let Some(option) = config
+        .iter()
+        .find(|opt| opt.category == ConfigCategory::Model)
+    else {
+        return Vec::new();
+    };
+    option
+        .choices
+        .iter()
+        .filter_map(|choice| {
+            let slug = choice.value.parse().ok()?;
+            let base = ListedModel::new(slug, choice.name.clone());
+            if choice.value == option.current_value {
+                return Some(listed_with_thought(&base, config));
+            }
+            Some(
+                previous
+                    .iter()
+                    .find(|model| model.slug == base.slug)
+                    .map_or(base, |model| {
+                        let mut model = model.clone();
+                        model.display_name.clone_from(&choice.name);
+                        model
+                    }),
+            )
+        })
+        .collect()
 }
 
 fn listed_with_thought(model: &ListedModel, config: &[ConfigOption]) -> ListedModel {
