@@ -21,6 +21,7 @@ fn sessions() -> Request {
     Request::Sessions {
         worktree: None,
         query: None,
+        with_archived: false,
     }
 }
 

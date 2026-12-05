@@ -580,6 +580,24 @@ pub enum SessionView {
     Graph,
 }
 
+/// Where a session stands among the others: listed, pinned first in its project, or archived
+/// out of the list with its agent's session closed until it is unarchived.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shelf {
+    #[default]
+    Listed,
+    Pinned,
+    Archived,
+}
+
+impl Shelf {
+    /// Neither pinned nor archived: the default, left out of the wire.
+    pub fn is_listed(&self) -> bool {
+        *self == Self::Listed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -788,7 +806,16 @@ pub struct AgentSessions {
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: SessionId,
+    /// The name it is shown by: the one a person gave it, else the title its agent or its
+    /// first message gave it.
     pub title: String,
+    /// The name a person gave it, which wins over the agent's title until it is cleared.
+    /// Unset fields are left out, so a session nobody named or shelved reads as it did
+    /// before revision 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Shelf::is_listed")]
+    pub shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     pub worktree: PathBuf,
     pub repository: Option<Identity>,

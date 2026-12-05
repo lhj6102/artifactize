@@ -61,6 +61,8 @@ fn session(root: &Path, branch: &str) -> Session {
     Session {
         id: "chat-session".parse().unwrap(),
         title: "Release notes".into(),
+        name: None,
+        shelf: client::Shelf::Listed,
         worktree: root.join(branch),
         repository: None,
         branch: Place::Git {
@@ -220,7 +222,8 @@ async fn a_run_can_find_its_session_on_the_new_checkout_without_a_cached_origin(
             call,
             Request::Sessions {
                 worktree: None,
-                query: None
+                query: None,
+                with_archived: true,
             }
         ));
         wire::write(&mut stream, &Reply::Sessions(listed))
@@ -250,6 +253,79 @@ async fn a_run_can_find_its_session_on_the_new_checkout_without_a_cached_origin(
             Some(RunOrigin::Chat { session_id, title })
                 if session_id == session_key(&id) && title == "Release notes"
         ));
+    };
+    timeout(DEADLINE, async { tokio::join!(server, desktop) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_runs_origin_follows_its_sessions_new_name_and_goes_once_it_is_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let (chat, mut listener) = daemon(root.path());
+    let origin = session(root.path(), "main");
+    let id = origin.id.clone();
+    let run = "run-of-the-session".parse().unwrap();
+    let mut renamed = origin.clone();
+    renamed.title = "Checkout rounding".into();
+    renamed.name = Some("Checkout rounding".into());
+    renamed.shelf = client::Shelf::Archived;
+    let server = async {
+        let (call, mut stream) = request(&mut listener).await;
+        assert!(matches!(
+            call,
+            Request::Sessions {
+                with_archived: true,
+                ..
+            }
+        ));
+        wire::write(&mut stream, &Reply::Sessions(vec![origin.clone()]))
+            .await
+            .unwrap();
+        let (call, stream) = request(&mut listener).await;
+        assert!(matches!(call, Request::Read { id: asked } if asked == id));
+        let links = vec![Block::Links {
+            links: vec![Link {
+                uri: "artifactize:run/run-of-the-session".into(),
+                label: None,
+            }],
+        }];
+        replay(stream, view(origin, TurnState::Completed, links), 3).await;
+        // Renamed and archived: listed under its new name, its conversation not read again.
+        let (call, mut stream) = request(&mut listener).await;
+        assert!(matches!(
+            call,
+            Request::Sessions {
+                with_archived: true,
+                ..
+            }
+        ));
+        wire::write(&mut stream, &Reply::Sessions(vec![renamed]))
+            .await
+            .unwrap();
+        // Removed: no session is listed, so none refers to the Run.
+        let (call, mut stream) = request(&mut listener).await;
+        assert!(matches!(call, Request::Sessions { .. }));
+        wire::write(&mut stream, &Reply::Sessions(Vec::new()))
+            .await
+            .unwrap();
+    };
+    let desktop = async {
+        assert!(matches!(
+            chat.run_origin(&run).await,
+            Some(RunOrigin::Chat { title, .. }) if title == "Release notes"
+        ));
+        assert!(matches!(
+            chat.run_origin(&run).await,
+            Some(RunOrigin::Chat { session_id, title })
+                if session_id == session_key(&id) && title == "Checkout rounding"
+        ));
+        assert!(matches!(
+            chat.known_origin(&run),
+            Some(RunOrigin::Chat { title, .. }) if title == "Checkout rounding"
+        ));
+        assert!(chat.run_origin(&run).await.is_none());
+        assert!(chat.known_origin(&run).is_none());
     };
     timeout(DEADLINE, async { tokio::join!(server, desktop) })
         .await

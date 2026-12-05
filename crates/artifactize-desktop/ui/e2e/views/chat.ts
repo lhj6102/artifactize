@@ -90,6 +90,76 @@ export class Chat {
     await holds(this.browser, async () => await this.shownBranch() === branch, `the session's row names ${branch}`);
   }
 
+  /** Choose `action` from the Chat actions of the session titled `title` in the Pane, or of the
+   * shown session in the stage header when `title` is null, and wait until its menu closed. */
+  private async act(title: string | null, action: string): Promise<void> {
+    const trigger = title === null
+      ? this.browser.$(`${MAIN} > header button[aria-label="Chat actions"]`)
+      : this.browser.$(`//section[@aria-label="Chats"]//li[button[contains(concat(" ", normalize-space(@class), " "), " session ")][.//span[contains(concat(" ", normalize-space(@class), " "), " title ") and normalize-space(.)=${JSON.stringify(title)}]]]/button[@aria-label="Chat actions"]`);
+    await trigger.waitForExist({ timeoutMsg: `${title ?? "the shown session"} has its Chat actions` });
+    await trigger.click();
+    const item = this.browser.$('[role="menu"][aria-label="Chat actions"]').$(`[role="menuitem"]=${action}`);
+    await item.waitForDisplayed({ timeoutMsg: `the Chat actions menu offers ${action}` });
+    await item.click();
+    await this.browser.$('[role="menu"][aria-label="Chat actions"]').waitForExist({ reverse: true, timeoutMsg: `the Chat actions menu closed once ${action} was chosen` });
+  }
+
+  /** The sessions' titles as the Pane lists them, in its order. */
+  order(): Promise<string[]> {
+    return this.browser.execute(() => [...document.querySelectorAll<HTMLElement>('[aria-label="Chats"] button.session .title')].map((title) => title.innerText.trim()));
+  }
+
+  /** Rename the session titled `title` from its row's actions to `name`; the row then reads it. */
+  async rename(title: string, name: string): Promise<void> {
+    await this.act(title, "Rename…");
+    const dialog = '[role="dialog"].rename-chat';
+    await this.browser.$(dialog).waitForDisplayed({ timeoutMsg: "Rename chat opened" });
+    await holds(this.browser, async () => await this.browser.$(`${dialog} input[aria-label="Name"]`).getValue() === title, `Rename chat holds the name ${title}`);
+    await fill(this.browser, `${dialog} input[aria-label="Name"]`, name);
+    await this.browser.$(dialog).$("button=Rename").click();
+    await this.browser.$(dialog).waitForDisplayed({ reverse: true, timeoutMsg: "Rename chat closed once the session was renamed" });
+    await holds(this.browser, async () => (await this.order()).includes(name), `the Pane lists the session as ${name}`);
+  }
+
+  /** Pin the session titled `title` from its row's actions; its row then shows the pin. */
+  async pin(title: string): Promise<void> {
+    await this.act(title, "Pin");
+    await holds(this.browser, () => this.browser.execute((name) => [...document.querySelectorAll('[aria-label="Chats"] button.session')]
+      .some((row) => row.querySelector(".title")?.textContent?.trim() === name && !!row.querySelector('[role="img"][aria-label="Pinned"]')), title), `${title}'s row shows it pinned`);
+  }
+
+  /** Archive the shown session from the stage header's actions: its composer then says so. */
+  async archive(): Promise<void> {
+    await this.act(null, "Archive");
+    await holds(this.browser, () => this.archivedShown(), "the shown session says it is archived, its composer off");
+  }
+
+  /** Whether the shown session says it is archived, above a composer that takes no text. */
+  archivedShown(): Promise<boolean> {
+    return this.browser.execute((main) => {
+      const line = [...document.querySelectorAll(`${main} .composer [role="status"]`)].find((each) => each.textContent?.includes("This chat is archived."));
+      return !!line && document.querySelector<HTMLTextAreaElement>(`${main} textarea[aria-label="Message"]`)?.disabled === true;
+    }, MAIN);
+  }
+
+  /** Unarchive the shown session from its composer's line. */
+  async unarchive(): Promise<void> {
+    await this.browser.$(`${MAIN} .composer`).$("button=Unarchive").click();
+    await holds(this.browser, async () => !(await this.archivedShown()), "the shown session takes messages again");
+  }
+
+  /** Remove the session titled `title` from its row's actions; what Remove chat says. */
+  async remove(title: string): Promise<string> {
+    await this.act(title, "Remove…");
+    const dialog = this.browser.$('[role="dialog"].remove-chat');
+    await dialog.waitForDisplayed({ timeoutMsg: "Remove chat opened" });
+    const said = (await dialog.getText()).replace(/\s+/g, " ").trim();
+    await dialog.$("button=Remove").click();
+    await dialog.waitForDisplayed({ reverse: true, timeoutMsg: "Remove chat closed once the session was removed" });
+    await holds(this.browser, async () => !(await this.order()).includes(title), `the Pane no longer lists ${title}`);
+    return said;
+  }
+
   /** New chat from a project's row: its New chat cell, shown under the pointer or the keyboard. */
   async newChatIn(project: string): Promise<void> {
     const cell = this.browser.$(`[aria-label="Chats"] button[aria-label="New chat in ${project}"]`);
@@ -131,11 +201,11 @@ export class Chat {
 
   /** The model the shown session's selector names. */
   selected(): Promise<string> {
-    return this.browser.$(`${MAIN} button[aria-haspopup="menu"]`).getText();
+    return this.browser.$(`${MAIN} .composer button[aria-haspopup="menu"]`).getText();
   }
 
   async model(name: string, exclude?: string): Promise<void> {
-    await this.browser.$(`${MAIN} button[aria-haspopup="menu"]`).click();
+    await this.browser.$(`${MAIN} .composer button[aria-haspopup="menu"]`).click();
     const menu = '[role="menu"][aria-label="Targets"]';
     if (exclude) {
       const other = this.browser.$(menu).$(`[role="menuitemradio"]=${exclude}`);
