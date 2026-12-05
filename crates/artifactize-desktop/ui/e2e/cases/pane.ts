@@ -214,7 +214,8 @@ export const scenarios: Scenario[] = [
     prepare: async (own) => {
       const body = Array.from({ length: PAGING_REVIEWS }, (_, at) => humanEval(`check-${at}`, `Check ${at}`, `Review item ${at}.`)).join("\n");
       const fixture = createProject(own, [[["items"], "items", { tools: "files", body }]], false);
-      await verifyWaiting(fixture);
+      // Every review waits before the list is read, so no later one lands on its first page.
+      await verifyWaiting(fixture, fixture.repo, PAGING_REVIEWS);
       return { fixture, args: ["review"], data: null };
     },
     run: async (app) => {
