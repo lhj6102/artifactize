@@ -510,7 +510,7 @@ struct FakePi {
 
 impl FakePi {
     async fn open(scenario: &str) -> Self {
-        use super::super::{CliIo, Input, Kind, start};
+        use super::super::{CliIo, Input, Kind, Link, start};
         use std::process::Stdio;
 
         let cwd = crate::test_os::tempdir();
@@ -537,7 +537,7 @@ impl FakePi {
         let (reader, requests, bridge) = start(
             Kind::Pi,
             cwd.path().to_owned(),
-            move |_| std::future::ready(Ok(io.take().unwrap())),
+            move |_| std::future::ready(Ok(Link::Stdio(io.take().unwrap()))),
             None,
         );
         let mut acp = Self {

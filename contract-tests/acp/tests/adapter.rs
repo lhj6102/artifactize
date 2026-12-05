@@ -2145,6 +2145,19 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
         connection.clear_active_prompt();
         assert_eq!(follow.take(&sid), None, "ACP-SESSION-STATE: parked reports were taken once");
 
+        let mut unread = connection.follow_state();
+        let trigger = connection.start_prompt(&sid, "park one report").await.unwrap();
+        assert!(matches!(connection.next_prompt_frame(trigger, &sid).await.unwrap(), PromptFrame::Finished(StopReason::EndTurn)));
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(unread.changed().await, "the idle report is waiting, not yet consumed");
+        assert!(connection.is_quiescent(), "ACP-SESSION-STATE: an unread parked report does not make the agent busy");
+        let quiet = connection.start_prompt(&sid, "quiet").await.unwrap();
+        assert!(matches!(connection.next_prompt_frame(quiet, &sid).await.unwrap(), PromptFrame::Finished(StopReason::EndTurn)),
+            "ACP-SESSION-STATE: a quiet request does not receive the unread parked report");
+        assert_eq!(unread.take(&sid).unwrap().mode.as_deref(), Some("ask"));
+        connection.clear_active_prompt();
+
         let events = observations(&fixture.observations);
         let detail = |operation: &str| events.iter().find(|event| event["operation"] == operation).map(|event| event["detail"].clone()).unwrap();
         assert_eq!(detail("client-capabilities")["session"]["configOptions"]["boolean"], serde_json::json!({}));
@@ -2709,8 +2722,25 @@ async fn pinned_installs(root: &Path, state: &State) {
     );
     let workspace = root.join("workspace");
     assert!(
-        matches!(catalog::probe_agent(&agent.id, state, Some(&workspace), true).await, AgentAvailability::NotSetUp { auth_methods, .. } if auth_methods.iter().any(|method| method.id == "browser"))
+        matches!(catalog::probe_agent(&agent.id, state, Some(&workspace), true).await,
+            AgentAvailability::NotSetUp { auth_methods, .. } if auth_methods.len() == 1 && auth_methods[0].id == "browser"),
+        "ACP-AUTH: the Registry agent offers only its native sign-in method"
     );
+    for method in ["shell", "key", "unknown"] {
+        assert!(
+            sign_in::authenticate(
+                &agent.id,
+                method,
+                state,
+                Some(&workspace),
+                &Inventory::default(),
+                Default::default()
+            )
+            .await
+            .is_err(),
+            "ACP-AUTH: Registry sign-in refuses a method that the agent does not implement natively"
+        );
+    }
     sign_in::authenticate(
         &agent.id,
         "browser",

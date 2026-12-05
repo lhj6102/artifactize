@@ -85,9 +85,16 @@ fn codex_reopens_saved_sessions_without_reusing_an_unproven_daemon() {
         details("codex-shared-connect").next().is_none(),
         "the terminal daemon cannot prove its startup inputs and must not be reused",
     );
+    // Linux has a kernel peer PID for the Unix socket. Elsewhere without that proof
+    // the same saved conversation is opened through the admitted stdio process instead.
+    let service = if cfg!(target_os = "linux") {
+        "codex-owned-socket"
+    } else {
+        "codex-private-connect"
+    };
     assert!(
-        details("codex-private-connect").any(|detail| detail == THREAD),
-        "ACP-SAVED-SESSIONS: the admitted private app server opens the saved conversation"
+        details(service).any(|detail| detail == THREAD),
+        "ACP-SAVED-SESSIONS: use the admissible shared app server when present, otherwise the verified private process"
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),

@@ -24,7 +24,14 @@ pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept()?;
         if let Ok(socket) = accept(stream) {
-            respond(Wire::Socket(Box::new(socket)), &home, &terminal)?;
+            respond(
+                Wire::Socket {
+                    stream: Box::new(socket),
+                    owned: false,
+                },
+                &home,
+                &terminal,
+            )?;
         }
     }
 }
@@ -41,7 +48,8 @@ fn respond(
     let mut mcp_registered = false;
     let mut appended_after_boundary = false;
     let kind = match socket {
-        Wire::Socket(_) => "codex-shared-connect",
+        Wire::Socket { owned: true, .. } => "codex-owned-socket",
+        Wire::Socket { owned: false, .. } => "codex-shared-connect",
         Wire::Pipes { .. } => "codex-private-connect",
     };
     let process = std::process::id();
@@ -337,7 +345,10 @@ fn respond(
 type Error = Box<dyn std::error::Error>;
 
 enum Wire<'a> {
-    Socket(Box<WebSocket<Socket>>),
+    Socket {
+        stream: Box<WebSocket<Socket>>,
+        owned: bool,
+    },
     Pipes {
         input: io::Lines<io::StdinLock<'a>>,
         output: io::StdoutLock<'a>,
@@ -347,7 +358,7 @@ enum Wire<'a> {
 impl Wire<'_> {
     fn read(&mut self) -> Result<Option<Message>, Error> {
         match self {
-            Self::Socket(socket) => socket.read().map(Some).or_else(|error| match error {
+            Self::Socket { stream, .. } => stream.read().map(Some).or_else(|error| match error {
                 tungstenite::Error::ConnectionClosed => Ok(None),
                 error => Err(error.into()),
             }),
@@ -360,7 +371,7 @@ impl Wire<'_> {
 
     fn send(&mut self, message: Message) -> Result<(), Error> {
         match self {
-            Self::Socket(socket) => Ok(socket.send(message)?),
+            Self::Socket { stream, .. } => Ok(stream.send(message)?),
             Self::Pipes { output, .. } => {
                 let Message::Text(text) = message else {
                     return Err("expected text on fixture stdio".into());
@@ -389,7 +400,7 @@ fn ask(socket: &mut Wire<'_>, request: Value) -> Result<Value, Error> {
     Ok(reply["result"].clone())
 }
 
-pub(super) fn app_server() -> Result<(), Error> {
+pub(super) fn app_server(args: &[String]) -> Result<(), Error> {
     if let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
         let path = home.join("terminal-session.json");
         if path.is_file() {
@@ -398,6 +409,22 @@ pub(super) fn app_server() -> Result<(), Error> {
                 .as_str()
                 .ok_or("saved Codex cwd must be Unicode")?;
             if Path::new(workspace).canonicalize()? == std::env::current_dir()?.canonicalize()? {
+                if let [listen, address] = args
+                    && listen == "--listen"
+                    && let Some(path) = address.strip_prefix("unix://")
+                {
+                    let listener = platform::listen_at(Path::new(path))?;
+                    let (stream, _) = listener.accept()?;
+                    let stream = accept(stream)?;
+                    return respond(
+                        Wire::Socket {
+                            stream: Box::new(stream),
+                            owned: true,
+                        },
+                        &home,
+                        &terminal,
+                    );
+                }
                 return respond(
                     Wire::Pipes {
                         input: io::stdin().lock().lines(),

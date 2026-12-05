@@ -871,12 +871,23 @@ impl<'a> Snapshot<'a> {
         self.field(platform::paths::fingerprint_bytes(target));
         let executable = platform::image::executable(&file).map_err(|e| e.to_string())?;
         self.field(&[u8::from(executable)]);
+        // Compiled helpers cannot be re-checked by the source loader at execution time.
+        // A Python self-extracting entry is the exception: its pinned ZIP bytes are read
+        // as data by the loader, and the native stub is never run.
+        if platform::image::native(&mut file)? && !target.starts_with("script") {
+            if target.starts_with("lib") {
+                // Unrelated Python site packages can contain native extensions. Omit
+                // those files; the loader will refuse a non-source import that needs one.
+                self.field(b"excluded native Python extension");
+                return Ok(());
+            }
+            return Err("Cannot verify a native helper in the staged agent package. Use the provider's direct native executable or a source-only launcher.".into());
+        }
         let mut output = self
             .draft
             .as_mut()
-            .map(|draft| draft.create(target, executable))
-            .transpose()
-            .map_err(|e| e.to_string())?;
+            .map(|draft| draft.create(target, false))
+            .transpose()?;
         let before = self.bytes;
         let mut hash = Sha256::new();
         let mut bytes = [0; CHUNK_BYTES];
@@ -898,7 +909,7 @@ impl<'a> Snapshot<'a> {
         let digest: [u8; 32] = hash.finalize().into();
         self.field(&digest);
         if let Some(draft) = &mut self.draft {
-            draft.record(target, digest, self.bytes - before, executable);
+            draft.record(target, digest, self.bytes - before, false);
         }
         Ok(())
     }

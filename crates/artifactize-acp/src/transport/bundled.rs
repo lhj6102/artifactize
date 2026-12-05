@@ -13,7 +13,10 @@ use super::{
     AgentProcess, Connection, DirectProcess, Inventory, Problem, ProcessKind, StreamRedactor,
     VerifiedAcpLaunch, blocking, outbound, platform, process,
 };
-use crate::native::{self, Invocation, Kind};
+use crate::{
+    native::{self, Invocation, Kind, Link},
+    platform::owned_codex,
+};
 
 pub(crate) struct Authority {
     launch: VerifiedAcpLaunch,
@@ -186,6 +189,37 @@ pub(super) async fn start<R: Send + 'static>(
                 if let Some(process) = authority.take_child()? {
                     let _ = process.terminate().await;
                 }
+                if kind == Kind::Codex
+                    && let Some(endpoint) = owned_codex::Endpoint::create(&authority.cwd)
+                    && let Some(address) = endpoint.listen_arg()
+                {
+                    let mut bootstrap = kind.invocation(None)?;
+                    bootstrap.args.extend(["--listen".into(), address]);
+                    match authority
+                        .launch
+                        .admit(
+                            &authority.cwd,
+                            &inventory,
+                            Some((bootstrap, authority.workspace)),
+                            |owner| register(owner),
+                        )
+                        .await
+                    {
+                        Ok((io, process, _)) => {
+                            match endpoint.connect(process.authority.live.clone(), io).await {
+                                Ok(socket) => {
+                                    authority.install(Slot::Active(Box::new(process)))?;
+                                    return Ok(Link::OwnedSocket(socket));
+                                }
+                                Err(_) => {
+                                    let _ = process.terminate().await;
+                                }
+                            }
+                        }
+                        Err(Problem::Failed(_)) => {} // Older Codex versions may reject --listen.
+                        Err(problem) => return Err(native::Error::from(problem)),
+                    }
+                }
                 let (io, process, _) = authority
                     .launch
                     .admit(
@@ -197,7 +231,7 @@ pub(super) async fn start<R: Send + 'static>(
                     .await
                     .map_err(native::Error::from)?;
                 authority.install(Slot::Active(Box::new(process)))?;
-                Ok(io)
+                Ok(Link::Stdio(io))
             }
         },
         None,

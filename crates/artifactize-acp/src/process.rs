@@ -121,6 +121,11 @@ impl LiveChild {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owner_pid(&self) -> u32 {
+        self.owner.pid.get()
+    }
+
     pub fn check(&self) -> io::Result<()> {
         if self.image.is_current(self.owner) {
             Ok(())

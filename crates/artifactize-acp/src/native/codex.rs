@@ -48,6 +48,14 @@ pub(super) async fn connect(io: CliIo) -> Result<AppServer> {
     Ok(rpc)
 }
 
+pub(super) async fn connect_owned(
+    socket: Box<dyn crate::platform::owned_codex::Socket>,
+) -> Result<AppServer> {
+    let mut rpc = Rpc::shared_socket(socket).await?;
+    rpc.initialize().await?;
+    Ok(rpc)
+}
+
 pub(super) async fn list(
     cwd: &Path,
     rpc: &mut AppServer,

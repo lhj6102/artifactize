@@ -123,6 +123,20 @@ pub(crate) struct CliIo {
     pub(super) stdout: ChildStdout,
 }
 
+pub(crate) enum Link {
+    Stdio(CliIo),
+    OwnedSocket(Box<dyn platform::owned_codex::Socket>),
+}
+
+impl Link {
+    fn stdio(self) -> Result<CliIo> {
+        match self {
+            Self::Stdio(io) => Ok(io),
+            Self::OwnedSocket(_) => Err("Expected admitted CLI pipes.".into()),
+        }
+    }
+}
+
 struct Context {
     cwd: PathBuf,
     options: OpenOptions,
@@ -348,7 +362,7 @@ pub(crate) fn start<F, Fut>(
 )
 where
     F: FnMut(Invocation) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<CliIo>> + Send,
+    Fut: Future<Output = Result<Link>> + Send,
 {
     let (client, agent) = tokio::io::duplex(PIPE_BYTES);
     let (client_out, client_in) = tokio::io::split(client);
@@ -487,7 +501,7 @@ async fn run<D, F, Fut>(
 ) where
     D: Driver,
     F: FnMut(Invocation) -> Fut,
-    Fut: Future<Output = Result<CliIo>>,
+    Fut: Future<Output = Result<Link>>,
 {
     let mut session: Option<Session<D>> = None;
     let mut catalog = None;
@@ -781,7 +795,7 @@ fn error_frame(id: &Value, code: i64, message: &str) -> Value {
 /// Bound a bundled list page without reading more session files on later pages.
 const SESSION_PAGE_SIZE: usize = 25;
 
-async fn list<Fut: Future<Output = Result<CliIo>>>(
+async fn list<Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     cursor: &Value,
@@ -845,7 +859,7 @@ fn list_page<'a>(
     json!({"sessions":sessions,"nextCursor":next})
 }
 
-async fn private_codex<Fut: Future<Output = Result<CliIo>>>(
+async fn private_codex<Fut: Future<Output = Result<Link>>>(
     pending: &mut Option<codex::AppServer>,
     open: &mut impl FnMut(Invocation) -> Fut,
 ) -> Result<codex::AppServer> {
@@ -854,11 +868,13 @@ async fn private_codex<Fut: Future<Output = Result<CliIo>>>(
     }
     // An existing terminal daemon cannot prove which startup environment or loaded code
     // preceded our connection. Only use the app server we start through ACP admission.
-    let io = open(Kind::Codex.invocation(None)?).await?;
-    codex::connect(io).await
+    match open(Kind::Codex.invocation(None)?).await? {
+        Link::Stdio(io) => codex::connect(io).await,
+        Link::OwnedSocket(socket) => codex::connect_owned(socket).await,
+    }
 }
 
-async fn read_saved<Fut: Future<Output = Result<CliIo>>>(
+async fn read_saved<Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     id: &str,
@@ -889,7 +905,7 @@ async fn read_saved<Fut: Future<Output = Result<CliIo>>>(
     .map_err(|_| "Saved agent replay stopped unexpectedly.")?
 }
 
-async fn open_session<D: Driver, Fut: Future<Output = Result<CliIo>>>(
+async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     kind: Kind,
     cwd: &Path,
     options: OpenOptions,
@@ -928,7 +944,7 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<CliIo>>>(
         if kind == Kind::Pi {
             invocation = pi::stage_plugins(invocation, cwd, &options.mcp_servers).await?;
         }
-        (Some(open(invocation).await?), None)
+        (Some(open(invocation).await?.stdio()?), None)
     };
     let context = Context {
         cwd: cwd.to_owned(),
