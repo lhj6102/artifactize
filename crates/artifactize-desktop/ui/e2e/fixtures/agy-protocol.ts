@@ -31,6 +31,9 @@ export const AGY_STOP_FINAL = "The agent finished cleaning up after Stop.";
 export const AGY_COMMAND = { name: "release-notes", description: "Draft the release notes" };
 export const AGY_COMMAND_ANSWER = "Drafted the release notes.";
 export const AGY_USAGE = { used: 50000, size: 200000 };
+/** A message that names a file, an Artifact and a Run with `@`, and what the stand-in answers. */
+export const AGY_MENTION_PROMPT = "Read what I named.";
+export const AGY_MENTION_ANSWER = "Read the named file, Artifact and Run.";
 /** A session the fixture's terminal started and the desktop can load through ACP. */
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";
