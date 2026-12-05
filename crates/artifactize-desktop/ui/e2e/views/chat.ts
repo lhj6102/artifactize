@@ -298,7 +298,8 @@ export class Chat {
   /** Click `action` (Accept, Revise… or Reject) on the newest plan card titled `title`. */
   async choosePlan(title: string, action: "Accept" | "Revise…" | "Reject"): Promise<void> {
     const card = `(//main[@aria-label="Chat"]//*[contains(concat(" ", normalize-space(@class), " "), " plan-card ") and @aria-label=${JSON.stringify(`Plan: ${title}`)}])[last()]`;
-    const button = this.browser.$(`${card}//button[normalize-space(.)=${JSON.stringify(action)}]`);
+    // A button's first words are the action; an option the agent may keep says so under them.
+    const button = this.browser.$(`${card}//button[span[1][normalize-space(.)=${JSON.stringify(action)}]]`);
     await button.waitForEnabled({ timeoutMsg: `${action} on the plan card ${title} is enabled` });
     await button.click();
   }

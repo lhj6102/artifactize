@@ -66,6 +66,11 @@ if (args === "--version") {
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
   const said = (prompt: unknown, text: string) => Array.isArray(prompt) && prompt.some((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string" && part.text.includes(text));
+  /** The message's own last line: what Chat puts before a message (a handoff of earlier turns)
+   * may repeat earlier messages, never this one's last line. */
+  const lastLine = (prompt: unknown) => Array.isArray(prompt)
+    ? (prompt.find((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string")?.text as string | undefined)?.trimEnd().split("\n").at(-1) ?? ""
+    : "";
   const embeds = (prompt: unknown) => Array.isArray(prompt) && prompt.some((part: { type?: unknown }) => part.type === "resource");
   const update = (change: object) => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: change } }));
   const chunk = (text: string, sessionUpdate = "agent_message_chunk") => update({ sessionUpdate, content: { type: "text", text } });
@@ -116,7 +121,7 @@ if (args === "--version") {
       chunk(AGY_MENTION_ANSWER);
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
-      && (said(params.prompt, AGY_PLAN_PROMPT) || said(params.prompt, AGY_PLAN_REVISE))) {
+      && (lastLine(params.prompt) === AGY_PLAN_PROMPT || lastLine(params.prompt).startsWith(AGY_PLAN_REVISE))) {
       // The plan's steps and the pending call, then a request to leave plan mode that shows the
       // plan; it answers with the option chosen.
       planAsks += 1;
