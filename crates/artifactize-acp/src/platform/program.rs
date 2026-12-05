@@ -37,7 +37,7 @@ pub fn git_output<'a>(
     let canonical = super::canonicalize(&program).ok()?;
     // Checkout discovery cannot depend on which repository already won discovery. A Git
     // executable from any checkout (including a sibling or an alias into it) is not host Git.
-    let in_checkout = |path| {
+    let in_checkout = |path: &Path| {
         super::launch_source::repository_root(path)
             .ok()
             .is_none_or(|root| root.is_some())
@@ -45,6 +45,17 @@ pub fn git_output<'a>(
     if super::is_within(&canonical, &scope) || in_checkout(&program) || in_checkout(&canonical) {
         return None;
     }
+    super::launch_source::check_aliases(&program, |alias| {
+        if in_checkout(alias) {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Git lookup traverses a checkout alias",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .ok()?;
     let mut command = std::process::Command::new(canonical);
     command
         .args(args)

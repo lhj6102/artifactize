@@ -12,6 +12,7 @@ publish = false
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true
 base64 = "0.22"
+goblin = "0.10.7"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 semver = { version = "1.0.28", features = ["serde"] }

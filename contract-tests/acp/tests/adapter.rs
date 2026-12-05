@@ -962,7 +962,7 @@ async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
 }
 
 #[tokio::test]
-async fn a_text_only_agent_receives_links_but_not_unadvertised_attachments() {
+async fn a_text_only_agent_receives_links_and_text_but_not_unadvertised_binary_attachments() {
     let fixture = Fixture::new().await;
     let mut agent = fixture.agent();
     agent.args.push("--text-only".into());
@@ -974,18 +974,20 @@ async fn a_text_only_agent_receives_links_but_not_unadvertised_attachments() {
         assert_eq!(connection.capabilities().unwrap().prompt, PromptCapabilities::default());
         for attachment in [
             ContentBlock::Image { mime_type: "image/png".into(), data: Some("aW1n".into()), uri: None },
-            ContentBlock::Resource { uri: "notes.txt".into(), mime_type: Some("text/plain".into()), text: Some("Note".into()), blob: None, truncated: false },
+            ContentBlock::Resource { uri: "sample.bin".into(), mime_type: None, text: None, blob: Some("aW1n".into()), truncated: false },
         ] {
             assert!(connection.start_prompt_with(&sid, "attachments unsupported", &[attachment]).await.is_err());
         }
         let link = ContentBlock::ResourceLink(ToolLink { uri: "https://example.test/note".into(), label: None });
-        let turn = connection.start_prompt_with(&sid, "attachments link", &[link]).await.unwrap();
+        let file = ContentBlock::Resource { uri: "notes.txt".into(), mime_type: Some("text/plain".into()), text: Some("Note".into()), blob: None, truncated: false };
+        let turn = connection.start_prompt_with(&sid, "attachments link", &[link, file]).await.unwrap();
         while !matches!(connection.next_prompt_frame(turn, &sid).await.unwrap(), PromptFrame::Finished(_)) {}
         let sent: Vec<_> = observations(&fixture.observations).into_iter()
             .filter(|seen| seen["operation"] == "prompt-blocks").map(|seen| seen["detail"].clone()).collect();
         assert_eq!(sent, [serde_json::json!([
             {"type":"text", "text":"attachments link"},
             {"type":"resource_link", "uri":"https://example.test/note", "name":"https://example.test/note"},
+            {"type":"text", "text":"<context ref=\"notes.txt\">\nNote\n</context>"},
         ])], "ACP-PROMPT-CONTENT: links do not need optional capability flags");
         drop(connection);
         process.terminate().await;
@@ -1924,6 +1926,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert_eq!(next.sessions.len(), 1);
         let saved = &next.sessions[0];
         assert_eq!(saved.title.as_deref(), Some("Terminal plan"));
+        assert_eq!(saved.cwd, *cwd, "ACP-SAVED-SESSIONS: retain the admitted directory the agent reported");
         // A listed session's reported directory decides nothing: opening it anywhere but the
         // admitted directory is refused, and the agent is told the admitted one.
         assert!(connection.session_replay(&saved.id, &fixture.state).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
@@ -2591,16 +2594,19 @@ fn serve_registry(binary: Vec<u8>) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let target = |name: &str| {
-        serde_json::json!({ artifactize_acp::platform::registry_platform(): {
-            "archive": format!("{root}/{name}"), "args": ["--acp-sign-in"], "sha256": digest,
-        }})
+    let target = |name: &str, pin: Option<&str>| {
+        let mut binary =
+            serde_json::json!({ "archive": format!("{root}/{name}"), "args": ["--acp-sign-in"] });
+        if let Some(pin) = pin {
+            binary["sha256"] = serde_json::json!(pin);
+        }
+        serde_json::json!({ artifactize_acp::platform::registry_platform(): binary })
     };
     let index = serde_json::json!({ "agents": [
         { "id": "contract-registry", "name": "Contract Registry Agent", "version": "1.2.3",
-          "distribution": { "binary": target("contract-registry") } },
-        { "id": "claude-acp", "name": "Claude adapter", "version": "0.9.1",
-          "distribution": { "binary": target("claude-acp") } },
+          "distribution": { "binary": target("contract-registry", Some(&digest)) } },
+        { "id": "contract-unpinned", "name": "Unpinned Registry Agent", "version": "1.2.3",
+          "distribution": { "binary": target("contract-unpinned", None) } },
     ]})
     .to_string();
     std::thread::spawn(move || {
@@ -2656,11 +2662,17 @@ fn registry_agents_install_pinned() {
 async fn pinned_installs(root: &Path, state: &State) {
     let runtimes = root.join("runtimes");
     let entries = catalog::discover_registry().await.unwrap();
+    let unpinned = entries
+        .iter()
+        .find(|entry| entry.id.as_str() == "contract-unpinned")
+        .unwrap();
+    assert!(unpinned.spec.artifact_sha256.is_none());
+    let refused = catalog::install_registry_agent(state, &runtimes, None, unpinned.spec.clone())
+        .await
+        .unwrap_err();
     assert!(
-        !entries
-            .iter()
-            .any(|entry| entry.id.as_str() == "claude-acp"),
-        "a built-in agent's Chat adapter is set up from the agent"
+        refused.contains("Unsigned Registry binary"),
+        "ACP-OWNS: a downloadable binary without a pin is refused: {refused}"
     );
     let entry = entries
         .into_iter()
@@ -2687,15 +2699,11 @@ async fn pinned_installs(root: &Path, state: &State) {
         .unwrap();
     // The saved command has portable path text; canonicalize both paths before comparing.
     let command = std::fs::canonicalize(&agent.command).unwrap();
-    let directory = runtimes
-        .join("contract-registry")
-        .join("1.2.3")
-        .canonicalize()
-        .unwrap();
-    assert!(
-        command.starts_with(&directory),
-        "ACP-OWNS: {} is not in the pinned runtime directory",
-        agent.command
+    let published = entry.spec.artifact_sha256.as_deref().unwrap();
+    assert_eq!(
+        fixture_image_pin(&command),
+        published,
+        "ACP-OWNS: the installed executable matches the independently computed published pin"
     );
     verify_launch(state, &root.join("workspace"), &agent.id)
         .expect("ACP-OWNS: the installed executable is usable by the adapter")

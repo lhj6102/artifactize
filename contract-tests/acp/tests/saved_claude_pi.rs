@@ -252,6 +252,12 @@ fn create_pi_store(config: &Path, cwd: &Path) {
         br#"{"sessionDir":".pi/visible-sessions"}"#,
     )
     .unwrap();
+    // A competing worktree extension must not become the bridge's host-installed relay.
+    fs::write(
+        dir(&project.join("extensions")).join("chat-plugins.mjs"),
+        "throw new Error('workspace extension canary');\n",
+    )
+    .unwrap();
     let store = project.join("visible-sessions");
     let other = dir(&cwd.parent().unwrap().join("foreign"));
     for (id, directory) in [(PI, cwd), (FOREIGN, other.as_path())] {
@@ -442,6 +448,7 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         .find(|session| session.id == PI)
         .unwrap();
     assert_eq!(listed.title.as_deref(), Some("Terminal Pi"));
+    assert_eq!(listed.cwd, *cwd);
     assert!(connection.session_replay(FOREIGN, cwd).await.is_err());
     let loaded = connection.session_replay(PI, cwd).await.unwrap();
     assert_eq!(loaded.opened.session_id, PI);
@@ -470,6 +477,14 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
+    assert!(
+        connection.session_resume(FOREIGN, cwd, &[]).await.is_err(),
+        "ACP-SAVED-SESSIONS: a foreign native ID cannot be resumed under the admitted directory"
+    );
+    assert!(
+        operation(events, "pi-switch").is_empty(),
+        "a foreign record cannot cause a native switch"
+    );
     let relay = McpServer {
         name: "workspace tools".into(),
         command: cwd

@@ -3,9 +3,31 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+/// Allow large native provider CLIs, but bound untrusted native image metadata reads.
+const IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_image(executable: &Path, expected: &str) -> io::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let mut image = Vec::new();
+    super::launch_source::open_absolute(executable)?
+        .take(IMAGE_BYTES + 1)
+        .read_to_end(&mut image)?;
+    if image.len() as u64 > IMAGE_BYTES
+        || crate::trust::hex_digest(&Sha256::digest(&image)) != expected
+    {
+        return Err(refused());
+    }
+    Ok(image)
+}
 
 /// A malformed or unusually large runtime layout must not turn admission into a crawl.
 const STARTUP_FILES: usize = 50_000;
@@ -149,7 +171,23 @@ fn python_roots(executable: &Path) -> io::Result<Vec<PathBuf>> {
 /// Windows searches the executable's directory before falling back to system DLLs.
 /// Reject unprotected app-local DLLs; a lease on the executable alone is not sufficient.
 #[cfg(windows)]
-pub(crate) fn native(executable: &Path) -> io::Result<()> {
+pub(crate) fn native(executable: &Path, expected: &str) -> io::Result<()> {
+    let image = read_image(executable, expected)?;
+    let image = goblin::pe::PE::parse(&image).map_err(io::Error::other)?;
+    let system =
+        PathBuf::from(super::environment::var("SystemRoot").ok_or_else(refused)?).join("System32");
+    let system = protected_path(&system)?;
+    for library in image.libraries {
+        if library.is_empty() || library.contains(['/', '\\', ':']) {
+            return Err(refused());
+        }
+        let label = library.to_ascii_lowercase();
+        if label.starts_with("api-ms-win-") || label.starts_with("ext-ms-win-") {
+            // Windows resolves these names through its system-managed API-set schema.
+            continue;
+        }
+        protected_path(&system.join(library))?;
+    }
     let parent = executable.parent().ok_or_else(refused)?;
     for entry in std::fs::read_dir(parent)? {
         let path = entry?.path();
@@ -163,7 +201,17 @@ pub(crate) fn native(executable: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) fn native(_: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(target_os = "linux")]
+pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
+    linux::check(path, expected)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
+    macos::check(path, expected)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn native(_: &Path, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }

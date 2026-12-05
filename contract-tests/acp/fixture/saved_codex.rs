@@ -95,7 +95,7 @@ fn respond(
                     observe("codex-attach", params["threadId"].clone())?;
                     observe(
                         "codex-attach-process",
-                        json!({"id": params["threadId"], "pid": process}),
+                        json!({"id": params["threadId"], "pid": process, "transport": kind}),
                     )?;
                     observe("codex-resume-settings", params.clone())?;
                 } else if thread == *saved || thread == "another-saved-thread" {

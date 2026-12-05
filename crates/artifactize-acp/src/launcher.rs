@@ -424,9 +424,9 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            platform::runtime_inputs::native(&command)?;
             let executable =
                 Executable::from_file(&command, image).map_err(|error| error.to_string())?;
+            platform::runtime_inputs::native(&command, &executable.sha256())?;
             // Catalog presets name the provider's direct CLI; other native entries must
             // name an independently pinned native artifact. Do not bless an arbitrary
             // launcher merely because it does not match one of the recognized wrappers.
@@ -545,7 +545,6 @@ impl Script<'_> {
                 })?
             }
         };
-        platform::runtime_inputs::native(&runtime_path)?;
         if matches!(self.runtime, Runtime::Python) {
             platform::runtime_inputs::python(&runtime_path)?;
             platform::image::reject_python_path_override(&runtime_path)
@@ -556,6 +555,7 @@ impl Script<'_> {
             return Err(UNSUPPORTED.into());
         }
         let executable = snapshot(&runtime_path, image)?;
+        platform::runtime_inputs::native(&runtime_path, &executable.sha256())?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v3");

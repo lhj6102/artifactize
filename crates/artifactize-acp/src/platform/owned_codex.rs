@@ -60,7 +60,8 @@ async fn peer(path: &Path, live: &LiveChild) -> io::Result<tokio::net::UnixStrea
             live.check()?;
             match tokio::net::UnixStream::connect(path).await {
                 Ok(pipe) => {
-                    if pipe.peer_cred()?.pid() != i32::try_from(live.owner_pid()).ok() {
+                    let expected = i32::try_from(live.owner_pid()).map_err(io::Error::other)?;
+                    if pipe.peer_cred()?.pid() != Some(expected) {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
                     live.check()?;

@@ -130,6 +130,10 @@ fn codex_reopens_saved_sessions_without_reusing_an_unproven_daemon() {
     let resumed = recorded("codex-attach-process")
         .find(|record| record["id"] == THREAD)
         .unwrap();
+    assert_eq!(
+        resumed["transport"], service,
+        "ACP-SAVED-SESSIONS: attachment goes through the already available, verified shared socket when the host can attest it"
+    );
     assert!(
         recorded("codex-history-process").all(|process| *process == resumed["pid"]),
         "ACP-SAVED-SESSIONS: replay and the later attach share the same live, adapter-owned app server"
