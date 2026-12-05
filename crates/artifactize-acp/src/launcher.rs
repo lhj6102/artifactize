@@ -299,7 +299,6 @@ pub(crate) struct Launcher {
     pub executable: Executable,
     pub args: Vec<OsString>,
     pub stage: Option<platform::script_stage::Stage>,
-    pub codex_images: Vec<String>,
 }
 
 impl Launcher {
@@ -394,7 +393,6 @@ impl Launcher {
                 executable,
                 args: args.iter().map(Into::into).collect(),
                 stage: None,
-                codex_images: Vec::new(),
             });
         }
         let mut bytes = Vec::new();
@@ -594,7 +592,6 @@ impl Script<'_> {
             executable,
             args: launch_args,
             stage,
-            codex_images: snapshot.codex_images,
         })
     }
 }
@@ -654,7 +651,6 @@ struct Snapshot<'a> {
     files: usize,
     bytes: u64,
     digest: Sha256,
-    codex_images: Vec<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -665,7 +661,6 @@ impl<'a> Snapshot<'a> {
             files: 0,
             bytes: 0,
             digest: Sha256::new(),
-            codex_images: Vec::new(),
         }
     }
 
@@ -803,13 +798,6 @@ impl<'a> Snapshot<'a> {
         }
         let digest: [u8; 32] = hash.finalize().into();
         self.field(&digest);
-        // An installed npm wrapper may ship its native Codex image inside the package.
-        // Record only a native image whose bytes already entered this consent fingerprint.
-        if platform::image::program_name(target).as_deref() == Some("codex")
-            && platform::image::native(&mut file)?
-        {
-            self.codex_images.push(trust::hex_digest(&digest));
-        }
         if let Some(draft) = &mut self.draft {
             draft.record(target, digest, self.bytes - before, executable);
         }

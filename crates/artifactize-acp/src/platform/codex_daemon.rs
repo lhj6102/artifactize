@@ -6,9 +6,12 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{environment, home_directory, image::Image};
 
@@ -60,13 +63,57 @@ pub(crate) fn endpoint(env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
 /// A local connection should settle immediately; a missing daemon falls back to stdio.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn connect(path: &Path, digests: Vec<String>) -> io::Result<(SharedIo, Peer)> {
+pub(crate) async fn connect(path: &Path, digest: String) -> io::Result<(SharedIo, Arc<Peer>)> {
     let (socket, pid) = tokio::time::timeout(CONNECT_TIMEOUT, os::connect(path)).await??;
     let peer = crate::task::blocking(move || {
         let owner = child_identity(pid)?;
-        let image = Image::for_peer(owner, &digests)?;
+        let image = Image::for_peer(owner, &digest)?;
         Ok::<_, io::Error>(Peer { owner, image })
     })
     .await??;
-    Ok((socket, peer))
+    let peer = Arc::new(peer);
+    Ok((
+        Box::new(Authenticated {
+            socket,
+            peer: peer.clone(),
+        }),
+        peer,
+    ))
+}
+
+/// Keep the proof on the native socket, including the WebSocket handshake, instead of
+/// relying on an earlier ACP frame admission. Pending writes are checked again on repoll.
+struct Authenticated {
+    socket: SharedIo,
+    peer: Arc<Peer>,
+}
+
+impl AsyncRead for Authenticated {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Authenticated {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.peer.check()?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.peer.check()?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
 }

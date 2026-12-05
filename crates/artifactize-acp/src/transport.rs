@@ -70,7 +70,7 @@ impl VerifiedAcpLaunch {
             &self.spec.id,
             &self.state,
             Some(worktree),
-            Some(&sources),
+            &sources,
         )
         .map_err(|error| launch_problem(error, &self.redactor(inventory)))?;
         let redactor = inventory.stream_with(
@@ -82,8 +82,15 @@ impl VerifiedAcpLaunch {
         let environment_digest = active_spec.environment_digest();
         // A reconfigured agent cannot use the old proof. Still validate the new declaration
         // with its own environment so an invalid source never produces a trust offer.
-        let updated_env = (environment_digest != self.spec.environment_digest())
-            .then(|| active_spec.managed_env(inventory));
+        let updated_env = if environment_digest != self.spec.environment_digest() {
+            let trusted = self
+                .state
+                .launch_inventory(&sources)
+                .map_err(|error| launch_problem(error, &redactor))?;
+            Some(active_spec.managed_env(&trusted))
+        } else {
+            None
+        };
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
@@ -176,8 +183,8 @@ pub fn verify_launch(
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
     let identity = repository::identify(worktree);
     let sources = Sources::new(Some(worktree), &identity)?;
-    let inventory = state.inventory();
-    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), Some(&sources))
+    let inventory = state.launch_inventory(&sources)?;
+    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), &sources)
         .map_err(|error| error.redacted(&inventory.stream()))?;
     let environment = spec.managed_env(&inventory);
     let redactor = inventory.stream_with(spec.known_secrets());
@@ -244,6 +251,14 @@ impl VerifiedAcpLaunch {
         inventory.stream_with(self.spec.known_secrets())
     }
 
+    fn inventory(&self, worktree: &Path) -> Result<Inventory, Problem> {
+        let sources = Sources::discover(Some(worktree))
+            .map_err(|error| Problem::Failed(error.to_string()))?;
+        self.state
+            .launch_inventory(&sources)
+            .map_err(|error| launch_problem(error, &Inventory::default().stream()))
+    }
+
     /// Check consent again and bind warm reuse to the originally admitted live image, directory,
     /// and launch. `false` means retire the child rather than send another ACP prompt to it.
     pub fn recheck_reuse(
@@ -251,7 +266,7 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
-        let inventory = self.state.inventory();
+        let inventory = self.inventory(worktree)?;
         let env = self.spec.managed_env(&inventory);
         let (_, directory) =
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
@@ -308,9 +323,10 @@ impl VerifiedAcpLaunch {
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
         let spec = &self.spec;
+        let trusted = self.inventory(worktree)?;
+        let environment = spec.managed_env(&trusted);
         let mut inventory = inventory.clone();
-        inventory.merge(self.state.inventory());
-        let environment = spec.managed_env(&inventory);
+        inventory.merge(trusted);
         let redactor = inventory.stream_with(spec.known_secrets());
         let launch = self.clone();
         let candidate = worktree.to_owned();
@@ -438,7 +454,7 @@ impl WorkspaceAuthority {
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
-        let inventory = self.launch.state.inventory();
+        let inventory = self.launch.inventory(&self.worktree)?;
         let (_, directory) = self
             .launch
             .open_and_reverify_before_exec(&self.worktree, &self.environment, false, &inventory)

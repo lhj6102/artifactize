@@ -54,12 +54,7 @@ fn list_scopes_shared_storage_and_prefers_the_saved_title() {
         listed[0].updated_at.as_deref(),
         Some("2025-01-01T00:00:00Z")
     );
-    let selected = find_session(
-        platform::os_unicode(path.as_os_str()).unwrap(),
-        "keep",
-        &workspace,
-    )
-    .unwrap();
+    let (selected, _, _) = find_in(&[store], &workspace, "keep").unwrap();
     assert_eq!(selected, path);
 }
 

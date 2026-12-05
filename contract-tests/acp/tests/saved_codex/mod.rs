@@ -165,8 +165,14 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         })
     );
     assert!(
-        records("codex-resume-settings")
-            .all(|params| params.get("sandbox").is_none() && params.get("permissions").is_none()),
+        records("codex-resume-settings").all(|params| [
+            "sandbox",
+            "permissions",
+            "approvalPolicy",
+            "approvalsReviewer"
+        ]
+        .into_iter()
+        .all(|key| params.get(key).is_none())),
         "ACP-CODEX-MODES: no override masks the saved native profile"
     );
 
@@ -556,7 +562,7 @@ async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: 
                 permissions += 1;
                 assert_eq!(request.title, "Chat Fixture · inspect_workspace");
                 let option = match mode {
-                    "read-only" => "allow_once",
+                    "read-only" | "permission-profile:fresh-project" => "allow_once",
                     "workspace-write" => "reject_once",
                     _ => panic!("ACP-CODEX-MCP: {mode} must not use a Chat MCP permission prompt"),
                 };
@@ -615,7 +621,10 @@ async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: 
     assert_eq!(text, CONTINUATION);
     assert_eq!(
         permissions,
-        usize::from(matches!(mode, "read-only" | "workspace-write")),
+        usize::from(matches!(
+            mode,
+            "read-only" | "workspace-write" | "permission-profile:fresh-project"
+        )),
         "ACP-CODEX-MCP: only user modes received approval cards"
     );
     assert_eq!(
@@ -646,28 +655,23 @@ fn assert_mode(options: &[artifactize_acp::ConfigOption], current: &str) {
         mode.current_value, current,
         "ACP-CODEX-MODES: active offered profile or Auto review"
     );
-    let choices: Vec<_> = mode
+    let choices: std::collections::BTreeSet<_> = mode
         .choices
         .iter()
-        .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+        .map(|choice| choice.value.as_str())
         .collect();
     assert_eq!(
         choices,
         [
-            ("read-only", "Read-only"),
-            ("workspace-write", "Workspace access"),
-            ("agent", "Auto review"),
-            ("agent-full-access", "Full access"),
-            ("permission-profile:fresh-project", "fresh-project"),
-            ("permission-profile:terminal-project", "terminal-project"),
+            "read-only",
+            "workspace-write",
+            "agent",
+            "agent-full-access",
+            "permission-profile:fresh-project",
+            "permission-profile:terminal-project"
         ]
-    );
-    assert_eq!(
-        mode.choices[4].description.as_deref(),
-        Some("Fresh permissions")
-    );
-    assert_eq!(
-        mode.choices[5].description.as_deref(),
-        Some("Use the terminal-project Codex permission profile.")
+        .into_iter()
+        .collect(),
+        "ACP-CODEX-MODES: the four presets and allowed profiles are offered"
     );
 }

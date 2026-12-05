@@ -259,6 +259,8 @@ struct Beginning {
     queued: VecDeque<Frame>,
     cancel_by: Option<Instant>,
     mcp_review: McpReview,
+    /// A shared compaction inferred from notifications is display-only, not ours to control.
+    controls_turn: bool,
 }
 
 enum Begin {
@@ -289,6 +291,7 @@ async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut bytes = 0;
     let mut turn_id = None;
     let mut acknowledged = false;
+    let mut identified_by_reply = false;
     loop {
         let (frame, size) = tokio::select! {
             biased;
@@ -315,19 +318,20 @@ async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 if let Some(id) = started.turn.map(|turn| turn.id).filter(|id| !id.is_empty()) {
                     turn_id = Some(id);
+                    identified_by_reply = true;
                 } else if kind != StartKind::Compact {
                     return Err("Codex app-server did not identify the started turn.".into());
                 }
                 acknowledged = true;
             }
             Frame::Request(..) | Frame::Event(..) => {
-                // Compaction normally acknowledges with {}. Its started notification supplies
-                // the ID, and can arrive before or after the acknowledgement.
+                // Compaction normally acknowledges with {}. A shared server also reports
+                // turns from other clients, so only a compaction item identifies progress.
                 if kind == StartKind::Compact
                     && turn_id.is_none()
                     && let Frame::Event(method, params) = &frame
                 {
-                    turn_id = compact_id(method, params, thread).map(str::to_owned);
+                    turn_id = compact_id(method, params, thread, rpc.shared()).map(str::to_owned);
                 }
                 // Keep early events ordered, but don't publish or answer a permission until
                 // the app-server acknowledges the request and we have its turn ID.
@@ -347,17 +351,18 @@ async fn begin<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 queued,
                 cancel_by,
                 mcp_review,
+                controls_turn: !rpc.shared() || identified_by_reply,
             }));
         }
     }
 }
 
-fn compact_id<'a>(method: &str, params: &'a Value, thread: &str) -> Option<&'a str> {
+fn compact_id<'a>(method: &str, params: &'a Value, thread: &str, shared: bool) -> Option<&'a str> {
     if params["threadId"].as_str() != Some(thread) {
         return None;
     }
     match method {
-        "turn/started" => params["turn"]["id"].as_str(),
+        "turn/started" if !shared => params["turn"]["id"].as_str(),
         "item/started" if params["item"]["type"] == "contextCompaction" => {
             params["turnId"].as_str()
         }
@@ -491,12 +496,16 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         mut queued,
         mut cancel_by,
         mcp_review,
+        controls_turn,
     }: Beginning,
     active: &mut Active<'a>,
 ) -> Result<End> {
     let mut interrupted = None;
     loop {
         if turn.is_cancelled() && interrupted.is_none() {
+            if !controls_turn {
+                break Ok(End::Cancelled);
+            }
             let deadline = *cancel_by.get_or_insert_with(|| Instant::now() + PROMPT_CANCEL_GRACE);
             // Ignore pending client replies after stop, including one already queued locally.
             interrupted = Some(
@@ -559,6 +568,9 @@ async fn drive<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         match frame {
             Frame::Request(rpc_id, method, params) => {
+                if !controls_turn {
+                    continue;
+                }
                 if rpc.shared()
                     && (params["threadId"].as_str() != Some(thread)
                         || params["turnId"].as_str() != Some(&id))

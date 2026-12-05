@@ -49,9 +49,14 @@ impl State {
         }
     }
 
-    pub(crate) fn inventory(&self) -> Inventory {
-        let location = self.credentials.as_ref();
-        Inventory::read_keys(location)
+    pub(crate) fn launch_inventory(&self, sources: &Sources) -> Result<Inventory, LaunchError> {
+        if let Some(location) = &self.credentials {
+            let path = location.path();
+            sources.check(path)?;
+            sources.check(&platform::paths::canonical_target(path)?)?;
+            platform::launch_source::check_aliases(path, |alias| sources.check(alias))?;
+        }
+        Ok(Inventory::read_keys(self.credentials.as_ref()))
     }
 }
 

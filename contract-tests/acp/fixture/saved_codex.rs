@@ -38,6 +38,7 @@ fn respond(
     let saved = &terminal["id"];
     let mut thread = saved.clone();
     let mut reopened = false;
+    let mut mcp_registered = false;
     observe("codex-shared-connect", saved.clone())?;
     while let Ok(message) = socket.read() {
         let Message::Text(text) = message else {
@@ -137,6 +138,9 @@ fn respond(
             "thread/start" => {
                 thread = json!("new-thread");
                 observe("codex-start-settings", params.clone())?;
+                mcp_registered = params["config"]["mcp_servers"]["chat_fixture"]["command"]
+                    .as_str()
+                    .is_some_and(|command| Path::new(command).is_file());
                 json!({"thread":{"id":thread, "cwd":cwd}, "model":"fixture-codex",
                     "activePermissionProfile":{"id":params["permissions"].as_str().unwrap_or(":workspace")}})
             }
@@ -161,8 +165,17 @@ fn respond(
                 let label = params["input"][0]["text"].as_str().unwrap_or_default();
                 if matches!(
                     label,
-                    "read-only" | "workspace-write" | "agent" | "agent-full-access"
+                    "read-only"
+                        | "workspace-write"
+                        | "agent"
+                        | "agent-full-access"
+                        | "permission-profile:fresh-project"
                 ) {
+                    if !mcp_registered {
+                        return Err(
+                            "Codex did not receive its supplied chat_fixture command".into()
+                        );
+                    }
                     let approval = json!({"id":"chat-mcp", "method":"mcpServer/elicitation/request", "params":{
                         "threadId":thread, "turnId":"live", "serverName":"chat_fixture",
                         "mode":"form", "message":"Use the workspace MCP tool?",
@@ -170,11 +183,12 @@ fn respond(
                         "_meta":{"codex_approval_kind":"mcp_tool_call", "tool_name":"inspect_workspace"}
                     }});
                     let reply = ask(&mut socket, approval)?;
-                    let expected = if label == "read-only" {
-                        "accept"
-                    } else {
-                        "cancel"
-                    };
+                    let expected =
+                        if matches!(label, "read-only" | "permission-profile:fresh-project") {
+                            "accept"
+                        } else {
+                            "cancel"
+                        };
                     if reply["action"] != expected {
                         return Err(format!("wrong {label} approval decision: {reply}").into());
                     }

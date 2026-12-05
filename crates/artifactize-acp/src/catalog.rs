@@ -701,22 +701,20 @@ pub fn resolve_spec(
     state: &State,
     repo: Option<&Path>,
 ) -> Result<AgentSpec, String> {
-    resolve_spec_with_sources(agent_id, state, repo, None).map_err(|error| error.to_string())
+    let sources = Sources::discover(repo).map_err(|error| error.to_string())?;
+    resolve_spec_with_sources(agent_id, state, repo, &sources).map_err(|error| error.to_string())
 }
 
 pub(crate) fn resolve_spec_with_sources(
     agent_id: &AgentId,
     state: &State,
     repo: Option<&Path>,
-    sources: Option<&Sources>,
+    sources: &Sources,
 ) -> Result<AgentSpec, LaunchError> {
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
         return Ok(AgentSpec::from_preset(preset));
     }
-    let storage = match sources {
-        Some(sources) => Storage::inspect_launch(state, repo, sources)?,
-        None => Storage::inspect(state, repo, Tokens::Agents)?,
-    };
+    let storage = Storage::inspect_launch(state, repo, sources)?;
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -864,17 +862,20 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let inventory = state.inventory();
-    let spec = match Sources::discover(repo)
-        .map_err(LaunchError::from)
-        .and_then(|sources| resolve_spec_with_sources(agent_id, state, repo, Some(&sources)))
-    {
-        Ok(spec) => spec,
+    let validated = (|| {
+        let sources = Sources::discover(repo)?;
+        let inventory = state.launch_inventory(&sources)?;
+        let spec = resolve_spec_with_sources(agent_id, state, repo, &sources)
+            .map_err(|error| error.redacted(&inventory.stream()))?;
+        Ok::<_, LaunchError>((spec, inventory))
+    })();
+    let (spec, inventory) = match validated {
+        Ok(launch) => launch,
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: None,
                 version: None,
-                error: error.redacted(&inventory.stream()).to_string(),
+                error: error.to_string(),
             };
         }
     };
@@ -1962,9 +1963,9 @@ pub fn compute_launcher_fingerprint(
     worktree: &Path,
     state: &State,
 ) -> Result<LauncherFingerprint, LaunchError> {
-    let inventory = state.inventory();
-    let redactor = inventory.stream_with(spec.known_secrets());
     let sources = Sources::discover(Some(worktree))?;
+    let inventory = state.launch_inventory(&sources)?;
+    let redactor = inventory.stream_with(spec.known_secrets());
     Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),

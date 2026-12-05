@@ -32,7 +32,7 @@ enum Slot {
     #[default]
     Vacant,
     Active(Box<DirectProcess>),
-    Shared(codex_daemon::Peer),
+    Shared(Arc<codex_daemon::Peer>),
     Closed,
 }
 
@@ -46,7 +46,7 @@ impl Authority {
         redactor: &StreamRedactor,
         require_live: bool,
     ) -> Result<(), Problem> {
-        let inventory = self.launch.state.inventory();
+        let inventory = self.launch.inventory(&self.cwd)?;
         let (_, directory) = self
             .launch
             .open_and_reverify_before_exec(&self.cwd, &self.environment, false, &inventory)
@@ -111,7 +111,7 @@ impl Authority {
     }
 
     async fn connect_codex(self: Arc<Self>, inventory: &Inventory) -> Result<Link, String> {
-        let (endpoint, digests) = blocking({
+        let (endpoint, digest) = blocking({
             let this = self.clone();
             let inventory = inventory.clone();
             move || {
@@ -122,15 +122,10 @@ impl Authority {
                 this.require_directory(&directory)
                     .map_err(|error| error.to_string())?;
                 let digest = launcher.executable.sha256();
-                let digests = if digest == this.launch.fingerprint.executable_sha256 {
-                    vec![digest]
-                } else {
-                    launcher.codex_images
-                };
-                if digests.is_empty() {
-                    return Err(
-                        "The admitted launcher has no verified native Codex image.".to_owned()
-                    );
+                // A script launch pins a package, not the particular child image its code
+                // will execute. Use stdio rather than attaching to an ambiguous peer.
+                if digest != launcher.fingerprint.executable_sha256 {
+                    return Err("Shared Codex requires an admitted native executable.".to_owned());
                 }
                 let endpoint = codex_daemon::endpoint(&this.environment)
                     .ok_or("No local Codex daemon socket.")?;
@@ -143,12 +138,12 @@ impl Authority {
                     .parent()
                     .ok_or("No local Codex daemon socket directory.")?;
                 sources.resolve(parent).map_err(|error| error.to_string())?;
-                Ok((endpoint, digests))
+                Ok((endpoint, digest))
             }
         })
         .await
         .map_err(|error| error.to_string())??;
-        let (socket, peer) = codex_daemon::connect(&endpoint, digests)
+        let (socket, peer) = codex_daemon::connect(&endpoint, digest)
             .await
             .map_err(|error| error.to_string())?;
         self.install(Slot::Shared(peer))?;
@@ -206,15 +201,16 @@ pub(super) async fn start<R: Send + 'static>(
     kind: Kind,
     register: impl Fn(process::ChildIdentity) -> std::io::Result<R> + Send + Sync + 'static,
 ) -> Result<(Connection, AgentProcess), Problem> {
+    let trusted = launch.inventory(cwd)?;
     let mut inventory = inventory.clone();
-    inventory.merge(launch.state.inventory());
+    inventory.merge(trusted.clone());
     let redactor = launch.redactor(&inventory);
     let authority = blocking({
         let launch = launch.clone();
         let cwd = cwd.to_owned();
         let inventory = inventory.clone();
         move || {
-            let environment = launch.spec.managed_env(&inventory);
+            let environment = launch.spec.managed_env(&trusted);
             let (_, directory) =
                 launch.open_and_reverify_before_exec(&cwd, &environment, false, &inventory)?;
             let workspace = platform::file_identity(&directory)

@@ -31,7 +31,7 @@ impl Image {
     /// installation path than the CLI binary that was granted Workspace Trust.
     pub fn for_peer(
         owner: artifactize_foundation::platform::process::ChildIdentity,
-        expected: &[String],
+        expected: &str,
     ) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
         let mut file = peer_image(owner.pid.get())?;
@@ -48,7 +48,7 @@ impl Image {
             hasher.update(&buffer[..size]);
         }
         let digest = crate::trust::hex_digest(&hasher.finalize());
-        if !expected.contains(&digest) {
+        if expected != digest {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let image = Self {
@@ -158,6 +158,8 @@ pub(crate) fn unresolved_runner(path: &Path, args: &[String]) -> bool {
         "su",
         "runuser",
         "runas",
+        "wsl",
+        "wslhost",
         "nohup",
         "nice",
         "ionice",

@@ -615,7 +615,8 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                 "ACP-REDACTED: {frame:?}"
             );
             match frame {
-                PromptFrame::Update(SessionEvent::ToolCall { call_id, .. }) if call_id == "cmd" => {
+                PromptFrame::Update(SessionEvent::ToolCall { call_id, content, .. }) if call_id == "cmd" => {
+                    assert!(matches!(content.as_slice(), [ToolContent::Terminal { terminal_id }] if terminal_id == "terminal-cmd"));
                     order.push("command")
                 }
                 PromptFrame::Update(SessionEvent::TerminalOutput {
@@ -624,8 +625,11 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                     text,
                     ..
                 }) => {
-                    assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "cmd"));
+                    assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "terminal-cmd"));
                     output.push_str(&text);
+                    if output.ends_with(" done\n") {
+                        std::fs::write(fixture.observations.with_extension("terminal-seen"), "").unwrap();
+                    }
                     if order.last() != Some(&"output") {
                         order.push("output");
                     }
@@ -796,7 +800,10 @@ async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
             mime_type: "audio/wav".into(),
             data: Some("d2F2".into()),
         };
-        let refused = connection.check_attachments(&[audio]).unwrap_err();
+        let refused = connection
+            .start_prompt_with(&sid, "attachments unadvertised audio", &[audio])
+            .await
+            .unwrap_err();
         assert!(refused.to_string().contains("does not accept audio"), "{refused}");
         let hidden = ContentBlock::Image {
             mime_type: "image/png".into(),
@@ -1060,11 +1067,21 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             panic!("ACP-TYPED-EDGE: expected a typed RPC error, got {error:?}");
         };
         assert_eq!(rpc.code, -32001, "ACP-TYPED-EDGE: preserve the wire code");
-        assert_eq!(
-            rpc.data.additional_details.as_deref(),
-            Some("Agent diagnostic: [REDACTED]"),
-            "ACP-REDACTED: expose recognized data only after scrubbing credentials"
-        );
+        let detail = rpc
+            .data
+            .additional_details
+            .as_deref()
+            .expect("ACP-TYPED-EDGE: retain recognized diagnostic data");
+        for (text, prefix) in [
+            (&*rpc.failure.message, "fixture RPC error:"),
+            (detail, "Agent diagnostic:"),
+        ] {
+            assert!(text.contains(prefix) && text.contains("[REDACTED]") && !text.contains(SECRET));
+            assert!(
+                text.len() < WIDE_FIELD_BYTES,
+                "ACP-REDACTED: public message and recognized details are bounded"
+            );
+        }
         for (format, rendered) in [
             ("Display", error.to_string()),
             ("Debug", format!("{error:?}")),
@@ -1829,7 +1846,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
         // The history keeps what the agent reported about its tool calls (ACP-TOOL-CONTENT).
         let output: String = loaded.history.iter().filter_map(|event| match event {
-            SessionEvent::TerminalOutput { call_id, terminal_id, text, .. } if call_id == "old-command" && terminal_id == "old-command" => Some(text.as_str()),
+            SessionEvent::TerminalOutput { call_id, terminal_id, text, .. } if call_id == "old-command" && terminal_id == "old-terminal" => Some(text.as_str()),
             _ => None,
         }).collect();
         assert!(output.starts_with("built with ") && !output.contains(SECRET), "ACP-TOOL-CONTENT: a replayed command's output, redacted: {output:?}");
@@ -1845,6 +1862,12 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
             block(ContentBlock::Audio { mime_type: "audio/wav".into(), data: Some("d2F2".into()) }),
             block(ContentBlock::Resource { uri: "edit.txt".into(), mime_type: None, text: Some("Saved edit notes".into()), blob: None, truncated: false }),
         ]), "ACP-TOOL-CONTENT: every replayed diff, image, audio clip, and resource whole and in order");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-command" && matches!(content.as_slice(), [ToolContent::Terminal { terminal_id }] if terminal_id == "old-terminal"))), "ACP-TOOL-CONTENT: the saved call names its terminal");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, content: Some(content), .. } if call_id == "old-edit" && content.is_empty())), "ACP-TOOL-CONTENT: a saved result can be cleared");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, content: Some(content), .. } if call_id == "old-unannounced" && texts(content) == "Saved late result")), "ACP-TOOL-CONTENT: replay retains an unannounced call update");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Thought, content: ContentBlock::Audio { data: Some(data), .. } } if data == "d2F2")), "ACP-MESSAGE-CONTENT: saved audio in a thought");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { text: Some(text), .. } } if text == "Saved attachment")), "ACP-MESSAGE-CONTENT: a saved resource");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::ResourceLink(link) } if link.uri == "fixture:notes")), "ACP-MESSAGE-CONTENT: a saved link");
         connection.session_close(&loaded.opened.session_id).await.unwrap();
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
@@ -2048,6 +2071,13 @@ async fn acp_sign_in_case() {
         .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
     fixture.save(&fixture.state, agent).await;
     let state = State::at(&fixture.state);
+    let catalog = catalog::list_catalog(&state, Some(&fixture.workspace)).unwrap();
+    assert!(
+        catalog
+            .iter()
+            .any(|entry| entry.id.as_str() == "claude" && entry.tier == catalog::AgentTier::Preset),
+        "ACP-OWNS: the provider’s built-in agent appears in the Chat catalog"
+    );
     let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
     let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
         panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
@@ -2062,19 +2092,21 @@ async fn acp_sign_in_case() {
         "ACP-AUTH: only the methods the agent runs itself are offered"
     );
     let inventory = Inventory::default();
-    let refused = sign_in::authenticate(
-        &fixture.id,
-        "shell",
-        &state,
-        Some(&fixture.workspace),
-        &inventory,
-        Default::default(),
-    )
-    .await;
-    assert!(
-        refused.is_err(),
-        "ACP-AUTH: a method the agent does not run itself is refused"
-    );
+    for method in ["shell", "unadvertised"] {
+        assert!(
+            sign_in::authenticate(
+                &fixture.id,
+                method,
+                &state,
+                Some(&fixture.workspace),
+                &inventory,
+                Default::default(),
+            )
+            .await
+            .is_err(),
+            "ACP-AUTH: an unknown method or one the agent does not run itself is refused"
+        );
+    }
     sign_in::authenticate(
         &fixture.id,
         "browser",
@@ -2118,19 +2150,22 @@ async fn acp_sign_in_case() {
         "ACP-AUTH: signed in, the agent's Chat is ready"
     );
     let claude: AgentId = "claude".parse().unwrap();
+    let before = observations(&fixture.observations);
+    let refused = sign_in::authenticate(
+        &claude,
+        "browser",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
-        sign_in::authenticate(
-            &claude,
-            "browser",
-            &state,
-            Some(&fixture.workspace),
-            &inventory,
-            Default::default()
-        )
-        .await
-        .is_err(),
-        "ACP-AUTH: a built-in agent signs in only with its own CLI"
+        refused.contains("own CLI"),
+        "ACP-AUTH: refusal is native sign-in policy, not an unavailable CLI or method: {refused}"
     );
+    assert_eq!(observations(&fixture.observations), before);
 }
 
 /// The review command's description as delivered: its secret redacted, its words kept.
@@ -2815,10 +2850,37 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
             .send_question_response(question.id, answer.as_deref())
             .await
             .unwrap();
+        if answer.is_some() {
+            let announce = connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap();
+            let PromptFrame::Update(SessionEvent::ToolCall { call_id, .. }) = announce else {
+                panic!("expected a native tool call before its permission: {announce:?}");
+            };
+            let permission = connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap();
+            let PromptFrame::Permission(permission) = permission else {
+                panic!("expected consent before sending Claude’s tool response: {permission:?}");
+            };
+            assert_eq!(permission.call_id.as_deref(), Some(call_id.as_str()));
+            connection
+                .send_permission_selected(permission.rpc_id, "allow_once")
+                .await
+                .unwrap();
+        }
         assert!(
             matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer")
         );
+        if answer.is_some() {
+            assert!(
+                matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
+                PromptFrame::Update(SessionEvent::ToolCallUpdate { call_id, .. }) if call_id == "tool-question")
+            );
+        }
         assert!(matches!(
             connection
                 .next_prompt_frame(turn, &session_id)

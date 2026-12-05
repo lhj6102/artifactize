@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{events, question, rpc};
@@ -27,7 +27,7 @@ struct Command {
     command: Option<String>,
     cwd: Option<String>,
     network_approval_context: Option<Network>,
-    additional_permissions: Option<Profile>,
+    additional_permissions: Option<Map<String, Value>>,
     available_decisions: Option<Vec<Value>>,
 }
 
@@ -41,20 +41,6 @@ struct Network {
 #[serde(rename_all = "camelCase")]
 struct Files {
     grant_root: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Permissions {
-    permissions: Profile,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Profile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    network: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_system: Option<Map<String, Value>>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -101,22 +87,6 @@ impl Decision {
     }
 }
 
-const ALLOW_TURN: OptionSpec = OptionSpec::new(
-    "allow_permissions_turn",
-    "Yes, grant for this turn",
-    "allow_once",
-);
-const ALLOW_SESSION: OptionSpec = OptionSpec::new(
-    "allow_permissions_session",
-    "Yes, grant for this session",
-    "allow_always",
-);
-const REJECT_PERMISSIONS: OptionSpec = OptionSpec::new(
-    "reject_permissions",
-    "No, continue without permissions",
-    "reject_once",
-);
-
 struct OptionSpec {
     id: &'static str,
     name: &'static str,
@@ -135,7 +105,6 @@ impl OptionSpec {
 
 enum Outcome {
     Decisions(Vec<Decision>),
-    Profile(Profile),
     Mcp,
     LegacyMcp { question_id: String },
 }
@@ -156,7 +125,6 @@ impl Request {
         match method {
             COMMAND => Self::command(Self::scope(params, thread, turn)?, events),
             FILES => Some(Self::files(Self::scope(params, thread, turn)?, events)),
-            PERMISSIONS => Some(Self::permissions(Self::scope(params, thread, turn)?)),
             _ => None,
         }
     }
@@ -235,11 +203,13 @@ impl Request {
 
     fn command(request: Scoped<Command>, events: &events::Events) -> Option<Self> {
         let command = request.data;
+        // The native grant can include arbitrary additional filesystem/network scope. Do not
+        // approve that through a command card whose description may omit or truncate it.
+        if command.additional_permissions.is_some() {
+            return None;
+        }
         let decisions = match command.available_decisions {
             Some(values) => values.iter().filter_map(Decision::parse).collect(),
-            None if command.additional_permissions.is_some() => {
-                vec![Decision::Accept, Decision::Cancel]
-            }
             None => vec![
                 Decision::Accept,
                 Decision::AcceptForSession,
@@ -270,9 +240,6 @@ impl Request {
             command.command.map(|command| format!("Command: {command}")),
             command.cwd.map(|cwd| format!("Directory: {cwd}")),
             net.map(|net| format!("Network: {net}")),
-            command
-                .additional_permissions
-                .map(|profile| format!("Requested permissions: {}", json!(profile))),
         ]);
         let tool_call = call(&request.item_id, title, "execute", previous, description);
         Some(Self {
@@ -309,24 +276,6 @@ impl Request {
         }
     }
 
-    fn permissions(request: Scoped<Permissions>) -> Self {
-        let profile = request.data.permissions;
-        let description = details([
-            request.reason,
-            Some(format!("Requested permissions: {}", json!(profile))),
-        ]);
-        Self {
-            tool_call: call(
-                &request.item_id,
-                "Grant additional permissions",
-                "other",
-                None,
-                description,
-            ),
-            outcome: Outcome::Profile(profile),
-        }
-    }
-
     pub(super) fn offer(&self) -> (Value, Vec<Value>) {
         let options = match &self.outcome {
             Outcome::Decisions(decisions) => decisions
@@ -340,10 +289,6 @@ impl Request {
             .into_iter()
             .map(OptionSpec::json)
             .collect(),
-            Outcome::Profile(_) => [ALLOW_TURN, ALLOW_SESSION, REJECT_PERMISSIONS]
-                .into_iter()
-                .map(OptionSpec::json)
-                .collect(),
         };
         (self.tool_call.clone(), options)
     }
@@ -372,20 +317,16 @@ impl Request {
                 };
                 json!({"answers": {question_id: {"answers": [label]}}})
             }
-            Outcome::Profile(profile) => match selected {
-                Some(value) if value == ALLOW_TURN.id => profile_reply(json!(profile), "turn"),
-                Some(value) if value == ALLOW_SESSION.id => {
-                    profile_reply(json!(profile), "session")
-                }
-                _ => profile_reply(json!({}), "turn"),
-            },
         }
     }
 
     pub(super) fn cancelled(method: &str) -> Option<Value> {
         match method {
             COMMAND | FILES => Some(Decision::Cancel.reply()),
-            PERMISSIONS => Some(profile_reply(json!({}), "turn")),
+            // Do not grant an opaque native profile from a display-only ACP prompt.
+            PERMISSIONS => {
+                Some(json!({"permissions": {}, "scope": "turn", "strictAutoReview": false}))
+            }
             question::METHOD => Some(json!({ "answers": {} })),
             MCP => Some(mcp_reply("cancel", Value::Null)),
             "item/tool/call" => Some(json!({ "success": false, "contentItems": [] })),
@@ -396,10 +337,6 @@ impl Request {
 
 pub(super) fn mcp_reply(action: &str, meta: Value) -> Value {
     json!({"action": action, "content": null, "_meta": meta})
-}
-
-fn profile_reply(profile: Value, scope: &str) -> Value {
-    json!({ "permissions": profile, "scope": scope, "strictAutoReview": false })
 }
 
 fn details(lines: impl IntoIterator<Item = Option<String>>) -> String {

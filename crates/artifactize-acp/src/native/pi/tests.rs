@@ -198,15 +198,14 @@ fn session_discovery_checks_the_native_header_and_workspace() {
     let workspace = tempfile::tempdir().unwrap();
     let foreign = tempfile::tempdir().unwrap();
     let path = dir.path().join("record_foo.jsonl");
-    let current = dir.path().join("record_new.jsonl");
-    let current = current.to_str().unwrap();
+    let roots = [dir.path().to_owned()];
     write_header(&path, "foo", foreign.path());
-    assert!(store::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::resume_from(&roots, workspace.path(), "foo").is_err());
     write_header(&path, "bar", workspace.path());
-    assert!(store::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::resume_from(&roots, workspace.path(), "foo").is_err());
     write_header(&path, "foo", workspace.path());
     assert_eq!(
-        store::find_session(current, "foo", workspace.path()).unwrap(),
+        store::resume_from(&roots, workspace.path(), "foo").unwrap(),
         path
     );
 }
@@ -418,7 +417,7 @@ async fn advertises_and_handles_bridge_commands_over_acp() {
     assert_eq!(
         acp.text("/export").await,
         [answer(
-            "Nothing to export yet (empty session file). Send a prompt first."
+            "Nothing to export yet (no session messages). Send a prompt first."
         )]
     );
     write_header(&session_file, SESSION_ID, acp.cwd.path());
@@ -624,7 +623,14 @@ fn pi_rpc_fixture() {
             json!({"type":"response", "id":req["id"], "command":command, "success":true});
         let data = match command {
             "get_state" => {
-                json!({"model":model, "thinkingLevel":"off", "sessionId":SESSION_ID, "sessionName":title, "sessionFile":SESSION_FILE, "messageCount":3, "autoCompactionEnabled":auto})
+                let message_count = if std::fs::read_to_string(SESSION_FILE)
+                    .is_ok_and(|text| !text.trim().is_empty())
+                {
+                    3
+                } else {
+                    0
+                };
+                json!({"model":model, "thinkingLevel":"off", "sessionId":SESSION_ID, "sessionName":title, "sessionFile":SESSION_FILE, "messageCount":message_count, "autoCompactionEnabled":auto})
             }
             "get_available_models" => json!({"models":[model]}),
             "get_available_thinking_levels" => json!({"levels":["off"]}),

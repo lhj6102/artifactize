@@ -458,42 +458,66 @@ impl Claude {
                 None
             };
             let response = if let Some(updated_input) = answered {
+                // The CLI's description is not itself authority to allow a native tool.
+                // Collect the answers separately, then ask for explicit one-time consent.
+                let call = updates.permission(
+                    &self.cwd,
+                    &tool_use_id,
+                    question::TOOL,
+                    &Value::Null,
+                    |update| turn.update(update),
+                )?;
+                if !tool_permission(turn, call, ("Send answers", "Do not send")).await? {
+                    return self.send(&wire::reply(&request_id, json!({
+                        "behavior":"deny", "toolUseID":tool_use_id,
+                        "message":"The question was cancelled.", "decisionClassification":"user_reject",
+                    }))).await;
+                }
                 json!({"behavior": "allow", "toolUseID": tool_use_id, "updatedInput": updated_input, "decisionClassification": "user_temporary"})
             } else {
                 json!({"behavior": "deny", "toolUseID": tool_use_id, "message": "The question was cancelled.", "decisionClassification": "user_reject"})
             };
             return self.send(&wire::reply(&request_id, response)).await;
         }
-        let selection = if turn.is_cancelled() {
-            None
+        let allowed = if turn.is_cancelled() {
+            false
         } else {
             let call =
                 updates.permission(&self.cwd, &tool_use_id, &tool_name, &input, |update| {
                     turn.update(update)
                 })?;
-            let (allow, reject) = if tool_name == updates::EXIT_PLAN_MODE {
+            let labels = if tool_name == updates::EXIT_PLAN_MODE {
                 ("Approve plan", "Reject plan")
             } else {
                 ("Allow once", "Deny")
             };
-            turn.permission(
-                call,
-                vec![
-                    json!({"optionId": "allow_once", "kind": "allow_once", "name": allow}),
-                    json!({"optionId": "reject_once", "kind": "reject_once", "name": reject}),
-                ],
-            )
-            .await?
+            tool_permission(turn, call, labels).await?
         };
         // The selected ACP option is the only grant. CLI descriptions, paths,
         // and suggestions have no effect on the grant or its scope.
-        let response = if selection.as_deref() == Some("allow_once") && !turn.is_cancelled() {
+        let response = if allowed {
             json!({"behavior": "allow", "toolUseID": tool_use_id, "updatedInput": input, "decisionClassification": "user_temporary"})
         } else {
             json!({"behavior": "deny", "toolUseID": tool_use_id, "message": "Permission denied by the ACP client.", "decisionClassification": "user_reject"})
         };
         self.send(&wire::reply(&request_id, response)).await
     }
+}
+
+async fn tool_permission(turn: &Turn, call: Value, (allow, reject): (&str, &str)) -> Result<bool> {
+    if turn.is_cancelled() {
+        return Ok(false);
+    }
+    let chosen = turn
+        .permission(
+            call,
+            vec![
+                json!({"optionId":"allow_once", "kind":"allow_once", "name":allow}),
+                json!({"optionId":"reject_once", "kind":"reject_once", "name":reject}),
+            ],
+        )
+        .await?;
+    Ok(chosen.as_deref() == Some("allow_once") && !turn.is_cancelled())
 }
 
 enum Event {
