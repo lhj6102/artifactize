@@ -17,7 +17,9 @@
     onStateChanged,
     type BranchKey,
     type ChatAgentCommand,
+    type ChatMention,
     type ChatRun,
+    type ChatRunState,
     type ChatSession,
     type ChatToolContent,
   } from "../ipc/client";
@@ -33,6 +35,7 @@
   import { targetSummary } from "./model-providers";
   import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
+  import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
   import { activity } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
@@ -108,6 +111,28 @@
   let commandsClosedAt = $state<string | null>(null);
   const commandList = $derived(suggestion.kind === "commands" && commandsClosedAt !== typed ? suggestion.commands : []);
   const commandOn = $derived(Math.min(commandAt, Math.max(0, commandList.length - 1)));
+  /** Where the caret stands in the composer, which says the `@` word being typed. */
+  let caret = $state(0);
+  /** The `@` word the caret ends, for an agent (J-CHAT-MENTION); `/` commands come first. */
+  const mentionWord = $derived(session?.target?.engine === "acp" && commandList.length === 0 ? mentionAt(typed, caret) : null);
+  /** The mention the keyboard is on, and the text the list was closed at with Esc. */
+  let mentionAtKey = $state(0);
+  let mentionsClosedAt = $state<string | null>(null);
+  /** What `@` found for the shown session's checkout, in its three groups. */
+  const mentionGroups = $derived.by(() => {
+    const shown = c.mentions;
+    if (!session || !mentionWord || mentionsClosedAt === typed || shown?.worktree !== session.worktree) return [];
+    const { files, artifacts, runs } = shown.found;
+    type Item = { mention: ChatMention; detail: string; state: ChatRunState | null | undefined };
+    const groups: { label: string; items: Item[] }[] = [
+      { label: "Files", items: files.map(({ path, folder }) => ({ mention: { kind: "file", path, folder }, detail: "", state: undefined })) },
+      { label: "Artifacts", items: artifacts.map(({ name, definition, line }) => ({ mention: { kind: "artifact", name }, detail: `${definition}:${line}`, state: undefined })) },
+      { label: "Runs", items: runs.map(({ id, state, comment }) => ({ mention: { kind: "run", id }, detail: comment ?? "", state })) },
+    ];
+    return groups.filter((group) => group.items.length > 0);
+  });
+  const mentionList = $derived(mentionGroups.flatMap((group) => group.items));
+  const mentionOn = $derived(Math.min(mentionAtKey, Math.max(0, mentionList.length - 1)));
   /** The shown session's composer, and what its agent reads besides text and links. */
   const drafting = $derived(session ? c.composer(session.id) : undefined);
   const accepts = $derived(session?.target?.engine === "acp" ? (c.accepts.get(session.target.agent) ?? null) : null);
@@ -178,6 +203,8 @@
         return item.uri;
       case "link":
         return item.label ?? item.uri;
+      case "mention":
+        return mentionName(item.mention);
       default:
         return item.kind;
     }
@@ -240,15 +267,15 @@
   }
 
   /** A Run card's status word and its icon's status. */
-  function runStatus(card: ChatRun): { word: string; status: "RUNNING" | "GREEN" | "RED" | "ERROR" | "YELLOW" | "WAITING_HUMAN" | "QUEUED" | "INCOMPLETE" } {
-    switch (card.state) {
+  function runStatus(state: ChatRunState | null): { word: string; status: "RUNNING" | "GREEN" | "RED" | "ERROR" | "YELLOW" | "WAITING_HUMAN" | "QUEUED" | "INCOMPLETE" } {
+    switch (state) {
       case "green":
         return { word: "GREEN", status: "GREEN" };
       case "red":
         return { word: "RED", status: "RED" };
       case "error":
       case "cancelled":
-        return { word: (card.state ?? "").toUpperCase(), status: "ERROR" };
+        return { word: (state ?? "").toUpperCase(), status: "ERROR" };
       case "incomplete":
         return { word: "INCOMPLETE", status: "INCOMPLETE" };
       case "yellow":
@@ -267,9 +294,39 @@
     }
   }
 
-  function write(text: string) {
+  function write(text: string, at = text.length) {
     if (session) c.composer(session.id)?.type(text);
     commandAt = 0;
+    moved(text, at);
+  }
+
+  /** The caret moved: ask what the `@` word it ends names, or close the list when it ends none. */
+  function moved(text: string, at: number) {
+    const before = mentionWord;
+    caret = at;
+    const word = session?.target?.engine === "acp" ? mentionAt(text, at) : null;
+    if (word && session) {
+      if (before?.start !== word.start || before.query !== word.query) mentionAtKey = 0;
+      void c.findMentions(session.worktree, word.query);
+    } else {
+      c.closeMentions();
+    }
+  }
+
+  /** Name `mention` in the `@` word's place and attach it, once; the caret follows the name. */
+  async function chooseMention(mention: ChatMention) {
+    const word = mentionWord;
+    if (!session || !drafting || !word) return;
+    if (!drafting.attached.some(({ attachment }) => attachment.kind === "mention" && sameMention(attachment.mention, mention))) {
+      drafting.attach({ attachment: { kind: "mention", mention }, name: mentionName(mention) });
+      if (drafting.problem !== null) return;
+    }
+    const next = withMention(typed, word, mention);
+    write(next.text, next.caret);
+    const field = c.panes.composer;
+    field?.focus({ preventScroll: true });
+    await tick();
+    field?.setSelectionRange(next.caret, next.caret);
   }
 
   /** Put a command in the composer, ready for what it takes. */
@@ -300,6 +357,26 @@
       if (event.key === "Escape" && !running) {
         event.preventDefault();
         commandsClosedAt = typed;
+        return;
+      }
+    }
+    // While mentions are listed, the arrows move along them, Enter or Tab names one and Esc
+    // closes the list.
+    if (mentionList.length > 0) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : mentionList.length - 1;
+        mentionAtKey = (mentionOn + step) % mentionList.length;
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        void chooseMention(mentionList[mentionOn].mention);
+        return;
+      }
+      if (event.key === "Escape" && !running) {
+        event.preventDefault();
+        mentionsClosedAt = typed;
         return;
       }
     }
@@ -491,7 +568,7 @@
 </script>
 
 {#snippet runCard(card: ChatRun)}
-  {@const status = runStatus(card)}
+  {@const status = runStatus(card.state)}
   {@const attention = [...card.failed, ...card.waiting].join(", ")}
   <div class="run" data-run={card.id}>
     <span class={tone(status.status)}><Icon name={statusIcon(status.status)} /></span>
@@ -656,6 +733,40 @@
       </div>
     {:else if suggestion.kind === "hint"}
       <p class="command-line"><span class="command-name">/{suggestion.command.name}</span> <span class="command-hint">{suggestion.command.hint}</span></p>
+    {:else if mentionList.length > 0}
+      <!-- What `@` names, in the `/` list's look: the checkout's files and folders, its Artifacts and its Runs (J-CHAT-MENTION). -->
+      <div class="commands" id="chat-mentions" role="listbox" aria-label="Mentions">
+        {#each mentionGroups as group (group.label)}
+          <div class="mention-group" role="group" aria-label={group.label}>
+            <p class="mention-label" aria-hidden="true">{group.label}</p>
+            {#each group.items as item (mentionName(item.mention))}
+              {@const index = mentionList.indexOf(item)}
+              <button
+                type="button"
+                class="command"
+                class:on={index === mentionOn}
+                id={`chat-mention-${index}`}
+                role="option"
+                aria-selected={index === mentionOn}
+                tabindex="-1"
+                onpointerdown={(event) => event.preventDefault()}
+                onclick={() => void chooseMention(item.mention)}
+              >
+                {#if item.state !== undefined}
+                  {@const status = runStatus(item.state)}
+                  <span class="mention-icon {tone(status.status)}"><Icon name={statusIcon(status.status)} /></span>
+                  <span class="command-name">{mentionName(item.mention)}</span>
+                  <b class="mention-verdict {tone(status.status)}">{status.word}</b>
+                {:else}
+                  <span class="mention-icon quiet"><Icon name={mentionIcon(item.mention)} /></span>
+                  <span class="command-name">{mentionName(item.mention)}</span>
+                {/if}
+                {#if item.detail}<span class="command-description">{item.detail}</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {/each}
+      </div>
     {/if}
     <div class="box" class:off class:pointer-edit={c.composerPointer}>
       {#if drafting && (drafting.attached.length > 0 || (drafting.linking && current.target?.engine === "acp"))}
@@ -666,6 +777,8 @@
                 <li class="chip">
                   {#if item.attachment.kind === "image"}
                     <img src="data:{item.attachment.mimeType};base64,{item.attachment.data}" alt="" />
+                  {:else if item.attachment.kind === "mention"}
+                    <Icon name={mentionIcon(item.attachment.mention)} />
                   {:else}
                     <Icon name={item.attachment.kind === "link" ? "link" : "file"} />
                   {/if}
@@ -695,10 +808,12 @@
         value={typed}
         onpointerdown={() => (c.composerPointer = true)}
         onblur={() => (c.composerPointer = false)}
-        oninput={(event) => write(event.currentTarget.value)}
+        oninput={(event) => write(event.currentTarget.value, event.currentTarget.selectionStart)}
         onkeydown={composerKey}
-        aria-controls={commandList.length > 0 ? "chat-commands" : undefined}
-        aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : undefined}
+        onkeyup={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) moved(event.currentTarget.value, event.currentTarget.selectionStart); }}
+        onclick={(event) => moved(event.currentTarget.value, event.currentTarget.selectionStart)}
+        aria-controls={commandList.length > 0 ? "chat-commands" : mentionList.length > 0 ? "chat-mentions" : undefined}
+        aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : mentionList.length > 0 ? `chat-mention-${mentionOn}` : undefined}
         onpaste={pasted}
       ></textarea>
       <div class="row">
@@ -959,7 +1074,7 @@
                             {#if item.kind === "image" && item.data !== null}
                               <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
                             {:else}
-                              <Icon name={item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
+                              <Icon name={item.kind === "mention" ? mentionIcon(item.mention) : item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
                             {/if}
                           </li>
                         {/each}
@@ -1374,7 +1489,7 @@
   .age.running { color: var(--running); }
   .age.failed { color: var(--red); }
   .age.finished { color: var(--ink); }
-  /* A session's row (D-CHAT-18): lit whole under the pointer, its actions' more icon in the
+  /* A session's row (D-CHAT-19): lit whole under the pointer, its actions' more icon in the
    * age's place while the pointer or the keyboard is on it or its menu is open; a pinned
    * session's pin before its age. */
   .session-row {
@@ -1717,6 +1832,14 @@
   .command-hint { color: var(--ink-2); font-size: var(--text-small); white-space: nowrap; }
   .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-small); }
   .command-line { margin: 0 0 6px; padding: 0 8px; font-size: var(--text-small); overflow-wrap: anywhere; }
+  /* The `@` list's groups, labelled as the target menu's are (D-CHAT-18). */
+  .mention-group { display: flex; flex-direction: column; }
+  .mention-label { margin: 0; padding: 8px 8px 4px; color: var(--ink-2); font-size: var(--text-label); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+  .mention-group:first-child .mention-label { padding-top: 4px; }
+  .mention-icon { display: inline-flex; align-self: center; }
+  .mention-icon.quiet { color: var(--ink-3); }
+  /* A Run's verdict word, in its colour as its reference has it (D-CHAT-5). */
+  .mention-verdict { font-size: var(--text-small); font-weight: inherit; white-space: nowrap; }
   /* The context gauge: a ring filled as the context fills, its share and the cost beside it. */
   .usage { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
   .ring { width: 14px; height: 14px; transform: rotate(-90deg); }

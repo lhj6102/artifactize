@@ -46,7 +46,7 @@
 </DropdownMenu.Root>
 
 <style>
-  /* On a session's row (D-CHAT-18): the more icon alone in the row's last 36px cell, the cell's
+  /* On a session's row (D-CHAT-19): the more icon alone in the row's last 36px cell, the cell's
    * whole height its button, drawn while the pointer or the keyboard is on the row or its menu
    * is open, in the age's place. */
   .more {
