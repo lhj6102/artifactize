@@ -412,8 +412,8 @@ pub(crate) async fn run_isolated(
     collect(&mut child, deadline, cancel).await
 }
 
-/// Run an installed updater in place. The verified-image launch stages a copy; a self-updater
-/// must see its real executable or package path to find and replace the actual installation.
+/// Run the installed CLI's native updater, never its unverified shell wrapper. A supported
+/// script updater executes its verified entrypoint with the host's normal update environment.
 pub(crate) async fn run_update(
     spec: &AgentSpec,
     args: &[&str],
@@ -466,15 +466,24 @@ pub(crate) async fn run_update(
         false,
     )
     .map_err(io::Error::other)?;
-    if verified.fingerprint.executable_sha256 != verified.executable.sha256() {
-        return Err(io::Error::other(
-            "Cannot verify this script-based agent updater in place. Use the installed package manager to update it.",
-        ));
-    }
     if verified.fingerprint.resolved_executable != program.canonical_path() {
         return Err(io::Error::other(
             "The installed ACP updater changed during admission.",
         ));
+    }
+    if verified.fingerprint.executable_sha256 != verified.executable.sha256() {
+        // Only the interpreted entrypoint is known, not the behavior of the outer
+        // shell/batch shim. Execute the byte-checked plan, exactly as for a probe.
+        let mut child = spawn_isolated(
+            spec,
+            Arguments::Launch(&update_args),
+            cwd,
+            worktree,
+            &env,
+            Invocation::Probe,
+        )
+        .await?;
+        return collect(&mut child, deadline, cancel).await;
     }
     let mut command = program.command(args)?;
     command
