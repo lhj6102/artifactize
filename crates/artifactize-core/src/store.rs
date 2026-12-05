@@ -1,4 +1,7 @@
-//! The state database and storage maintenance.
+//! The state database and storage maintenance: the Verify state directory, Runs and their
+//! requests, and Human review records. `artifactize-core` with `artifactize-tools` is the
+//! `artifactize-engine` package (project-specs/verify-engine/engine.md), so this module is the
+//! engine's own state store (VE-ENGINE-OWNS), not a crate apart from it.
 
 use std::path::{Path, PathBuf};
 
