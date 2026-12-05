@@ -79,7 +79,7 @@
     {#if shown.length > 0}<div class="perm-content"><ToolContent items={shown} /></div>{/if}
     {#if touches.length > 0}
       <p class="plan-touches">
-        <span class="estimate">May touch, estimated from the plan:</span>
+        <span>May touch, estimated from the plan:</span>
         {#each touches as name (name)}
           <span class="touched"><span class="touched-icon"><Icon name="artifact" /></span><span class="mono">{name}</span></span>
         {/each}
@@ -89,23 +89,14 @@
       {@const sid = sessionId}
       <div class="perm-actions">
         {#if choices.accept}
-          <button type="button" class="button small" disabled={busy} onclick={() => respond(choices.accept!.optionId)}>
-            <span>Accept</span>
-            {#if choices.accept.persistsInAgentSettings}
-              <span class="perm-persist">May be saved in agent settings</span>
-            {/if}
-          </button>
+          {@render option(choices.accept.optionId, "Accept", choices.accept.persistsInAgentSettings)}
         {/if}
         {#if choices.reject}
-          <button type="button" class="button small" disabled={busy} onclick={() => void chat.revisePlan(sid, permission.permissionId, choices.reject!.optionId)}>
+          {@const reject = choices.reject.optionId}
+          <button type="button" class="button small" disabled={busy} onclick={() => void chat.revisePlan(sid, permission.permissionId, reject)}>
             <span>Revise…</span>
           </button>
-          <button type="button" class="button small" disabled={busy} onclick={() => respond(choices.reject!.optionId)}>
-            <span>Reject</span>
-            {#if choices.reject.persistsInAgentSettings}
-              <span class="perm-persist">May be saved in agent settings</span>
-            {/if}
-          </button>
+          {@render option(reject, "Reject", choices.reject.persistsInAgentSettings)}
         {/if}
         {#each choices.others as other (other.optionId)}
           {@render option(other.optionId, other.name, other.persistsInAgentSettings)}
