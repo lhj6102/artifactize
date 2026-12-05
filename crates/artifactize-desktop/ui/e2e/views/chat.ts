@@ -8,6 +8,9 @@ const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
 /** What waits above the composer's text, apart from what sent messages show in the log. */
 const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
+/** A first question can follow ACP initialize (15 s) plus session/open (30 s),
+ * including the admitted executable rechecks before those requests reach the agent. */
+const QUESTION_START_TIMEOUT = 60_000;
 type PermissionCard = { status: string; options: string[]; diffs: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
@@ -302,7 +305,8 @@ export class Chat {
     await holds(this.browser, () => this.browser.execute((log, question, status) => {
       const card = [...document.querySelectorAll(`${log} [aria-label="Agent question"]`)].at(-1);
       return !!card?.textContent?.includes(question) && card.querySelector('[role="status"]')?.textContent?.trim() === status;
-    }, LOG, text, state), `the latest agent question about ${text} is ${state}`);
+    }, LOG, text, state), `the latest agent question about ${text} is ${state}`,
+    state === "Waiting for your answer" ? QUESTION_START_TIMEOUT : undefined);
   }
 
   async answerQuestion(option: string): Promise<void> {
