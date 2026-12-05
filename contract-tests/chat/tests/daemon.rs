@@ -2920,53 +2920,143 @@ fn assert_padding(turn: &artifactize_chat_client::Turn) {
 #[tokio::test]
 async fn cd_recovery_interrupts_and_reaps_an_agent_and_refuses_its_old_permission() {
     let mut fixture = Fixture::start().await;
-    tokio::time::timeout(LIMIT, async {
-        std::fs::write(fixture.root.path().join("agent-alive"), "the agent ignores transport EOF").unwrap();
-        let target = fixture.configure_agent().await;
-        let idle = fixture.session(Some(target.clone())).await;
-        fixture.post(&idle.id, "settled before the crash").await;
-        assert_eq!(fixture.settled(&idle.id, 1).await.turns[0].state, TurnState::Completed);
-        let session = fixture.session(Some(target)).await;
-        let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
-        next(&mut attached).await;
-        fixture.post(&session.id, "permission fixture").await;
-        let permission = observed(&mut attached, |event| matches!(changed_block(event), Some(Block::Permission { .. }))).await;
-        let Some(Block::Permission { permission_id, .. }) = changed_block(&permission) else { unreachable!() };
-        let permission_id = permission_id.clone();
-        let Reply::View(before) = fixture.client.call(Request::Read { id: session.id.clone() }).await.unwrap() else { panic!("read in-flight turn"); };
-        let turn = &before.turns[0];
-        assert!(turn.blocks.iter().any(|block| matches!(block, Block::Plan { steps } if steps.iter().any(|step| step.content == "Fixture plan step"))));
-        assert!(turn.blocks.iter().any(|block| matches!(block, Block::Permission { permission_id: id, .. } if id == &permission_id)));
-        let agents: Vec<_> = fixture.observations().iter().filter(|row| row["role"] == "agent")
-            .filter_map(|row| row["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok())).collect();
-        assert!(agents.last().is_some_and(|pid| support::running(*pid)), "CD-RECOVERY: the permission requester is alive before the crash");
-        fixture.restart().await;
-        let mut after = fixture.client.attach(session.id.clone()).await.unwrap();
-        let Follow::Replay { view, .. } = next(&mut after).await else { panic!("recovered replay"); };
-        assert!(!view.session.running);
-        assert_eq!(view.turns[0].state, TurnState::Interrupted);
-        assert_eq!(view.turns[0].user, "permission fixture");
-        for block in &turn.blocks {
-            assert!(view.turns[0].blocks.iter().any(|saved| match (block, saved) {
-                // An interrupted request can now be closed, but cannot disappear or lose its content.
-                (Block::Permission { permission_id: before_id, title: before_title, options: before_options, .. }, Block::Permission { permission_id: after_id, title: after_title, options: after_options, .. }) => before_id == after_id && before_title == after_title && before_options == after_options,
-                _ => as_value!(block) == as_value!(saved),
-            }), "CD-RECOVERY: pre-crash block was lost: {block:?}");
-        }
-        support::wait_for(|| agents.iter().all(|pid| !support::running(*pid)).then_some(())).await;
-        let answer = fixture.client.call(Request::Permission { id: session.id.clone(), request: permission_id, choice: "yes".into() }).await;
-        assert!(refused_permission(&answer), "CD-PERMISSION-ONCE: healthy successor refuses pre-restart permission");
-        assert_eq!(fixture.observations().iter().filter(|row| row["role"] == "agent").count(), agents.len(),
-            "CD-RECOVERY: starting and reading from the successor doesn't start a replacement agent");
-        fixture.post(&session.id, "explicit recovery follow-up").await;
-        let view = fixture.settled(&session.id, 2).await;
-        assert_eq!(view.turns.len(), 2);
-        assert_eq!(view.turns[0].state, TurnState::Interrupted);
-        assert_eq!(view.turns[1].user, "explicit recovery follow-up");
-        let prompts = fixture.observations().into_iter().filter(|row| row["role"] == "prompt").collect::<Vec<_>>();
-        assert_eq!(prompts.len(), 3, "CD-RECOVERY: restarting did not repeat either pre-crash prompt");
-        assert!(prompts[2]["text"].as_str().unwrap().ends_with("explicit recovery follow-up"));
-    }).await.unwrap();
+    std::fs::write(
+        fixture.root.path().join("agent-alive"),
+        "the agent ignores transport EOF",
+    )
+    .unwrap();
+    let target = fixture.configure_agent().await;
+    let idle = fixture.session(Some(target.clone())).await;
+    fixture.post(&idle.id, "settled before the crash").await;
+    assert_eq!(
+        fixture.settled(&idle.id, 1).await.turns[0].state,
+        TurnState::Completed
+    );
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    fixture.post(&session.id, "permission fixture").await;
+    let permission = observed(&mut attached, |event| {
+        matches!(changed_block(event), Some(Block::Permission { .. }))
+    })
+    .await;
+    let Some(Block::Permission { permission_id, .. }) = changed_block(&permission) else {
+        unreachable!()
+    };
+    let permission_id = permission_id.clone();
+    let Reply::View(before) = fixture
+        .client
+        .call(Request::Read {
+            id: session.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("read in-flight turn");
+    };
+    let turn = &before.turns[0];
+    assert!(turn.blocks.iter().any(|block| matches!(block, Block::Plan { steps } if steps.iter().any(|step| step.content == "Fixture plan step"))));
+    assert!(turn.blocks.iter().any(
+        |block| matches!(block, Block::Permission { permission_id: id, .. } if id == &permission_id)
+    ));
+    let agents: Vec<_> = fixture
+        .observations()
+        .iter()
+        .filter(|row| row["role"] == "agent")
+        .filter_map(|row| row["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()))
+        .collect();
+    assert!(
+        agents.last().is_some_and(|pid| support::running(*pid)),
+        "CD-RECOVERY: the permission requester is alive before the crash"
+    );
+    fixture.restart().await;
+    let mut after = fixture.client.attach(session.id.clone()).await.unwrap();
+    let Follow::Replay { view, .. } = next(&mut after).await else {
+        panic!("recovered replay");
+    };
+    assert!(!view.session.running);
+    assert_eq!(view.turns[0].state, TurnState::Interrupted);
+    assert_eq!(view.turns[0].user, "permission fixture");
+    for block in &turn.blocks {
+        assert!(
+            view.turns[0]
+                .blocks
+                .iter()
+                .any(|saved| match (block, saved) {
+                    // An interrupted request can now be closed, but cannot disappear or lose its content.
+                    (
+                        Block::Permission {
+                            permission_id: before_id,
+                            title: before_title,
+                            options: before_options,
+                            ..
+                        },
+                        Block::Permission {
+                            permission_id: after_id,
+                            title: after_title,
+                            options: after_options,
+                            ..
+                        },
+                    ) =>
+                        before_id == after_id
+                            && before_title == after_title
+                            && before_options == after_options,
+                    _ => as_value!(block) == as_value!(saved),
+                }),
+            "CD-RECOVERY: pre-crash block was lost: {block:?}"
+        );
+    }
+    support::wait_for(|| {
+        agents
+            .iter()
+            .all(|pid| !support::running(*pid))
+            .then_some(())
+    })
+    .await;
+    let answer = fixture
+        .client
+        .call(Request::Permission {
+            id: session.id.clone(),
+            request: permission_id,
+            choice: "yes".into(),
+        })
+        .await;
+    assert!(
+        refused_permission(&answer),
+        "CD-PERMISSION-ONCE: healthy successor refuses pre-restart permission"
+    );
+    assert_eq!(
+        fixture
+            .observations()
+            .iter()
+            .filter(|row| row["role"] == "agent")
+            .count(),
+        agents.len(),
+        "CD-RECOVERY: starting and reading from the successor doesn't start a replacement agent"
+    );
+    fixture
+        .post(&session.id, "explicit recovery follow-up")
+        .await;
+    let view = fixture.settled(&session.id, 2).await;
+    assert_eq!(view.turns.len(), 2);
+    assert_eq!(view.turns[0].state, TurnState::Interrupted);
+    assert_eq!(view.turns[1].user, "explicit recovery follow-up");
+    let prompts = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts.len(),
+        3,
+        "CD-RECOVERY: restarting did not repeat either pre-crash prompt"
+    );
+    assert!(
+        prompts[2]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("explicit recovery follow-up")
+    );
 }
 
 #[tokio::test]
@@ -3465,255 +3555,234 @@ async fn cd_workspace_tools_and_plugins_follow_a_move_for_both_targets() {
 
     let provider = support::provider::Provider::start().await;
     let (mut fixture, store_audit) = Fixture::start_with_store_audit(&provider.endpoint).await;
-    // The trace stops the daemon and its peers at syscalls. Bound each independent
-    // turn rather than charging all traced work against one aggregate watchdog.
-    let (moved, id, before_calls, after_move) = tokio::time::timeout(LIMIT, async {
-        let gate = fixture.root.path().join("finished-direct-task");
-        std::fs::write(&gate, "already complete").unwrap();
-        std::fs::write(fixture.worktree.join("notes.txt"), ORIGINAL_NOTES).unwrap();
-        let moved = fixture.root.path().join("moved-direct-workspace");
-        std::fs::create_dir(&moved).unwrap();
-        std::fs::write(moved.join("notes.txt"), MOVED_NOTES).unwrap();
-        let plugin = Plugin {
-            name: "fixture__server".into(),
-            command: support::native_fixture(),
-            args: vec![
-                "mcp".into(),
-                gate.to_str().unwrap().into(),
-                fixture.observations.to_str().unwrap().into(),
-                "unauthorized".into(),
-            ],
-            env: Default::default(),
-            skills: vec![Skill {
-                name: "fixture-skill".into(),
-                instructions: format!(
-                    "---\ndescription: {}\n---\n{}",
-                    support::provider::SKILL_DESCRIPTION,
-                    support::provider::SKILL_BODY
-                ),
-            }],
-        };
+    let gate = fixture.root.path().join("finished-direct-task");
+    std::fs::write(&gate, "already complete").unwrap();
+    std::fs::write(fixture.worktree.join("notes.txt"), ORIGINAL_NOTES).unwrap();
+    let moved = fixture.root.path().join("moved-direct-workspace");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::write(moved.join("notes.txt"), MOVED_NOTES).unwrap();
+    let plugin = Plugin {
+        name: "fixture__server".into(),
+        command: support::native_fixture(),
+        args: vec![
+            "mcp".into(),
+            gate.to_str().unwrap().into(),
+            fixture.observations.to_str().unwrap().into(),
+            "unauthorized".into(),
+        ],
+        env: Default::default(),
+        skills: vec![Skill {
+            name: "fixture-skill".into(),
+            instructions: format!(
+                "---\ndescription: {}\n---\n{}",
+                support::provider::SKILL_DESCRIPTION,
+                support::provider::SKILL_BODY
+            ),
+        }],
+    };
+    fixture
+        .client
+        .call(Request::ConfigurePlugins {
+            plugins: vec![plugin],
+        })
+        .await
+        .unwrap();
+    let before_calls = fixture.observations().len();
+    let run = fixture
+        .cli()
+        .arg("run")
+        .arg(&fixture.worktree)
+        .args([
+            "workspace-before",
+            "--backend",
+            "gemini",
+            "--model",
+            "gemini-2.5-flash",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = support::turn_output(run).await;
+    let id = fixture.find_session("workspace-before").await.id;
+    assert!(
+        output.contains(id.as_str()) && output.contains(&format!("{ANSWER}: {ORIGINAL_NOTES}")),
+        "CC-CLI: run identifies the direct session and renders its answer"
+    );
+    let before = fixture.settled(&id, 1).await;
+    assert_direct_turn(&before.turns[0], ORIGINAL_NOTES);
+    fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
+    let after_move = fixture.observations().len();
+
+    assert!(matches!(
         fixture
             .client
-            .call(Request::ConfigurePlugins {
-                plugins: vec![plugin],
+            .call(Request::Move {
+                id: id.clone(),
+                workspace: moved.clone()
             })
             .await
-            .unwrap();
-        let before_calls = fixture.observations().len();
-        let output = support::cli_stdout(
-            fixture
-                .cli()
-                .arg("run")
-                .arg(&fixture.worktree)
-                .args([
-                    "workspace-before",
-                    "--backend",
-                    "gemini",
-                    "--model",
-                    "gemini-2.5-flash",
-                ])
-                .output()
-                .await
-                .unwrap(),
-        );
-        let id = fixture.find_session("workspace-before").await.id;
-        assert!(
-            output.contains(id.as_str()) && output.contains(&format!("{ANSWER}: {ORIGINAL_NOTES}")),
-            "CC-CLI: run identifies the direct session and renders its answer"
-        );
-        let before = fixture.settled(&id, 1).await;
-        assert_direct_turn(&before.turns[0], ORIGINAL_NOTES);
-        fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
-        (moved, id, before_calls, fixture.observations().len())
-    })
-    .await
-    .expect("initial direct workspace turn watchdog");
-
-    tokio::time::timeout(LIMIT, async {
-        assert!(matches!(
-            fixture
-                .client
-                .call(Request::Move {
-                    id: id.clone(),
-                    workspace: moved.clone()
-                })
-                .await
-                .unwrap(),
-            Reply::Session(_)
-        ));
-        let mut stream = fixture.client.attach(id.clone()).await.unwrap();
-        // `next` checks every event, including replay and state, not just answer text.
-        let Follow::Replay { view, .. } = next(&mut stream).await else {
-            panic!("CC-ATTACH / CD-SCRUBBED: expected the replay before sending the direct turn");
-        };
-        assert_direct_turn(&view.turns[0], ORIGINAL_NOTES);
-        fixture
-            .post(
-                &id,
-                &format!(
-                    "{} workspace-after",
-                    support::spellings(support::AMBIENT_SECRET).join(" ")
-                ),
-            )
-            .await;
-        let mut delivered = String::new();
-        let mut ended = false;
-        let mut relocated = false;
-        let mut task_id = None;
-        let mut completed_task = false;
-        loop {
-            let event = next(&mut stream).await;
-            if let Some(Block::Task { task }) = changed_block(&event) {
-                match task.status {
-                    TaskStatus::Working => task_id = Some(task.id.clone()),
-                    TaskStatus::Completed if task_id.as_ref() == Some(&task.id) => {
-                        completed_task = true
-                    }
-                    _ => {}
+            .unwrap(),
+        Reply::Session(_)
+    ));
+    let mut stream = fixture.client.attach(id.clone()).await.unwrap();
+    // `next` checks every event, including replay and state, not just answer text.
+    let Follow::Replay { view, .. } = next(&mut stream).await else {
+        panic!("CC-ATTACH / CD-SCRUBBED: expected the replay before sending the direct turn");
+    };
+    assert_direct_turn(&view.turns[0], ORIGINAL_NOTES);
+    fixture
+        .post(
+            &id,
+            &format!(
+                "{} workspace-after",
+                support::spellings(support::AMBIENT_SECRET).join(" ")
+            ),
+        )
+        .await;
+    let mut delivered = String::new();
+    let mut ended = false;
+    let mut relocated = false;
+    let mut task_id = None;
+    let mut completed_task = false;
+    loop {
+        let event = next(&mut stream).await;
+        if let Some(Block::Task { task }) = changed_block(&event) {
+            match task.status {
+                TaskStatus::Working => task_id = Some(task.id.clone()),
+                TaskStatus::Completed if task_id.as_ref() == Some(&task.id) => {
+                    completed_task = true
                 }
-            }
-            match event {
-                Follow::State { session, .. } if session.running && !relocated => {
-                    let moved_back = fixture
-                        .client
-                        .call(Request::Move {
-                            id: id.clone(),
-                            workspace: fixture.worktree.clone(),
-                        })
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(moved_back, Reply::Session(_)),
-                        "CC-OPERATIONS: move a running direct session"
-                    );
-                    relocated = true;
-                    provider.release();
-                }
-                Follow::Change {
-                    item:
-                        Item::TextDelta {
-                            text,
-                            thought: false,
-                        },
-                    ..
-                } => {
-                    delivered.push_str(&text);
-                }
-                Follow::Change {
-                    item: Item::TurnEnded { state },
-                    ..
-                } => {
-                    assert_eq!(
-                        state,
-                        TurnState::Completed,
-                        "CD-SCRUBBED: the direct canary turn reached its answer"
-                    );
-                    ended = true;
-                }
-                Follow::State { session, .. } if ended && !session.running => break,
                 _ => {}
             }
         }
-        assert!(
-            completed_task,
-            "CD-TASKS: an attached direct client sees the same Task progress to completion"
-        );
-        // Also check what a client reconstructs if a spelling straddles deltas.
-        support::scrubbed(&delivered);
-        let moved_answer = format!("{ANSWER}: {MOVED_NOTES}");
-        assert!(
-            delivered.contains(&moved_answer),
-            "CD-SCRUBBED: live deltas include the provider answer that carried the canaries"
-        );
-        let after = fixture.settled(&id, 2).await;
-        assert_direct_turn(&after.turns[1], MOVED_NOTES);
-        fixture.assert_plugin_workspace(after_move, &moved);
-        support::scrubbed(&serde_json::to_string(&after).unwrap());
+        match event {
+            Follow::State { session, .. } if session.running && !relocated => {
+                let moved_back = fixture
+                    .client
+                    .call(Request::Move {
+                        id: id.clone(),
+                        workspace: fixture.worktree.clone(),
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(moved_back, Reply::Session(_)),
+                    "CC-OPERATIONS: move a running direct session"
+                );
+                relocated = true;
+                provider.release();
+            }
+            Follow::Change {
+                item:
+                    Item::TextDelta {
+                        text,
+                        thought: false,
+                    },
+                ..
+            } => {
+                delivered.push_str(&text);
+            }
+            Follow::Change {
+                item: Item::TurnEnded { state },
+                ..
+            } => {
+                assert_eq!(
+                    state,
+                    TurnState::Completed,
+                    "CD-SCRUBBED: the direct canary turn reached its answer"
+                );
+                ended = true;
+            }
+            Follow::State { session, .. } if ended && !session.running => break,
+            _ => {}
+        }
+    }
+    assert!(
+        completed_task,
+        "CD-TASKS: an attached direct client sees the same Task progress to completion"
+    );
+    // Also check what a client reconstructs if a spelling straddles deltas.
+    support::scrubbed(&delivered);
+    let moved_answer = format!("{ANSWER}: {MOVED_NOTES}");
+    assert!(
+        delivered.contains(&moved_answer),
+        "CD-SCRUBBED: live deltas include the provider answer that carried the canaries"
+    );
+    let after = fixture.settled(&id, 2).await;
+    assert_direct_turn(&after.turns[1], MOVED_NOTES);
+    fixture.assert_plugin_workspace(after_move, &moved);
+    support::scrubbed(&serde_json::to_string(&after).unwrap());
+    fixture
+        .assert_cli_transcript_scrubbed(&id, &moved_answer)
+        .await;
+    let rows = fixture.observations();
+    let direct = &rows[before_calls..];
+    assert!(
+        direct.iter().any(|row| row["role"] == "plugin")
+            && direct
+                .iter()
+                .filter(|row| row["role"] == "plugin")
+                .all(|row| {
+                    row["label"] == "unauthorized"
+                        && row["grantsMatch"] == true
+                        && row["direct_only"] == false
+                }),
+        "CD-SCRUBBED: Gemini direct turns do not grant the unconfigured plugin credentials"
+    );
+    let mut messages = direct
+        .iter()
+        .filter(|row| row["role"] == "peer-received" && row["peer"] == "mcp");
+    assert!(
+        messages.clone().any(|row| row["method"] == "tools/call")
+            && messages.all(|row| row["clean"] == true),
+        "CD-SCRUBBED: every MCP message from the direct turn is checked for managed credentials"
+    );
+    fixture.assert_logs_scrubbed();
+
+    let counts = fixture.observations().len();
+    fixture
+        .post(&id, "next turn after the live move workspace-before")
+        .await;
+    let returned = fixture.settled(&id, 3).await;
+    assert_direct_turn(&returned.turns[2], ORIGINAL_NOTES);
+    fixture.assert_plugin_workspace(counts, &fixture.worktree);
+
+    let target = fixture.configure_agent().await;
+    let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
+        unreachable!()
+    };
+    fixture.allow(agent, &moved).await;
+    let acp = fixture.session(Some(target)).await;
+    let before_calls = fixture.observations().len();
+    fixture.post(&acp.id, "before move plugin fixture").await;
+    assert_eq!(
+        fixture.settled(&acp.id, 1).await.turns[0].state,
+        TurnState::Completed
+    );
+    fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
+
+    assert!(matches!(
         fixture
-            .assert_cli_transcript_scrubbed(&id, &moved_answer)
-            .await;
-        let rows = fixture.observations();
-        let direct = &rows[before_calls..];
-        assert!(
-            direct.iter().any(|row| row["role"] == "plugin")
-                && direct
-                    .iter()
-                    .filter(|row| row["role"] == "plugin")
-                    .all(|row| {
-                        row["label"] == "unauthorized"
-                            && row["grantsMatch"] == true
-                            && row["direct_only"] == false
-                    }),
-            "CD-SCRUBBED: Gemini direct turns do not grant the unconfigured plugin credentials"
-        );
-        let mut messages = direct
-            .iter()
-            .filter(|row| row["role"] == "peer-received" && row["peer"] == "mcp");
-        assert!(
-            messages.clone().any(|row| row["method"] == "tools/call")
-                && messages.all(|row| row["clean"] == true),
-            "CD-SCRUBBED: every MCP message from the direct turn is checked for managed credentials"
-        );
-        fixture.assert_logs_scrubbed();
-    })
-    .await
-    .expect("live direct workspace move watchdog");
+            .client
+            .call(Request::Move {
+                id: acp.id.clone(),
+                workspace: moved.clone()
+            })
+            .await
+            .unwrap(),
+        Reply::Session(_)
+    ));
+    let after_move = fixture.observations().len();
 
-    tokio::time::timeout(LIMIT, async {
-        let counts = fixture.observations().len();
-        fixture
-            .post(&id, "next turn after the live move workspace-before")
-            .await;
-        let returned = fixture.settled(&id, 3).await;
-        assert_direct_turn(&returned.turns[2], ORIGINAL_NOTES);
-        fixture.assert_plugin_workspace(counts, &fixture.worktree);
-    })
-    .await
-    .expect("next direct workspace turn watchdog");
+    fixture.post(&acp.id, "after move plugin fixture").await;
+    assert_eq!(
+        fixture.settled(&acp.id, 2).await.turns[1].state,
+        TurnState::Completed
+    );
+    fixture.assert_plugin_workspace(after_move, &moved);
+    fixture.assert_logs_scrubbed();
 
-    let (acp, after_move) = tokio::time::timeout(LIMIT, async {
-        let target = fixture.configure_agent().await;
-        let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
-            unreachable!()
-        };
-        fixture.allow(agent, &moved).await;
-        let acp = fixture.session(Some(target)).await;
-        let before_calls = fixture.observations().len();
-        fixture.post(&acp.id, "before move plugin fixture").await;
-        assert_eq!(
-            fixture.settled(&acp.id, 1).await.turns[0].state,
-            TurnState::Completed
-        );
-        fixture.assert_plugin_workspace(before_calls, &fixture.worktree);
-
-        assert!(matches!(
-            fixture
-                .client
-                .call(Request::Move {
-                    id: acp.id.clone(),
-                    workspace: moved.clone()
-                })
-                .await
-                .unwrap(),
-            Reply::Session(_)
-        ));
-        (acp, fixture.observations().len())
-    })
-    .await
-    .expect("initial ACP workspace turn and move watchdog");
-
-    tokio::time::timeout(LIMIT, async {
-        fixture.post(&acp.id, "after move plugin fixture").await;
-        assert_eq!(
-            fixture.settled(&acp.id, 2).await.turns[1].state,
-            TurnState::Completed
-        );
-        fixture.assert_plugin_workspace(after_move, &moved);
-        fixture.assert_logs_scrubbed();
-    })
-    .await
-    .expect("moved ACP workspace turn watchdog");
     store_audit.assert_owned(&fixture.observations());
     support::shutdown(&mut fixture.daemon).await;
 }
@@ -4583,12 +4652,7 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
     assert!(!saved.turns[0].blocks.iter().any(
         |block| matches!(block, Block::Permission { title, .. } if title == "Late permission")
     ));
-    support::cli_stdout(
-        tokio::time::timeout(LIMIT, send.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    support::turn_output(send).await;
     for request in &pending {
         assert!(saved.turns[0].blocks.iter().any(|block| matches!(block, Block::Permission { permission_id, status: artifactize_chat_client::PermissionStatus::Cancelled, .. } if permission_id == request)), "CD-PERMISSION-ONCE: the settled conversation marks every request cancelled");
         let stale = fixture
@@ -4641,108 +4705,104 @@ async fn cd_stop_settles_open_permissions_and_cc_cli_send_attaches_to_the_same_t
 #[tokio::test]
 async fn cd_session_workspace_move_during_permission_takes_effect_only_next_turn() {
     let fixture = Fixture::start().await;
-    tokio::time::timeout(LIMIT, async {
-        let target = fixture.configure_agent().await;
-        let next_workspace = fixture.root.path().join("queued-workspace");
-        std::fs::create_dir(&next_workspace).unwrap();
-        std::fs::write(fixture.worktree.join("workspace-marker"), "original").unwrap();
-        std::fs::write(next_workspace.join("workspace-marker"), "new").unwrap();
-        let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
-            unreachable!()
-        };
-        fixture.allow(agent, &next_workspace).await;
-        let session = fixture.session(Some(target)).await;
-        let mut attachment = fixture.client.attach(session.id.clone()).await.unwrap();
-        next(&mut attachment).await;
-        fixture.post(&session.id, "permission fixture").await;
-        let permission = observed(&mut attachment, |change| {
-            matches!(changed_block(change), Some(Block::Permission { .. }))
-        })
-        .await;
-        let Some(Block::Permission { permission_id, .. }) = changed_block(&permission) else {
-            unreachable!()
-        };
-        let replied = fixture
-            .client
-            .call(Request::Move {
-                id: session.id.clone(),
-                workspace: next_workspace.clone(),
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(replied, Reply::Session(_)),
-            "CC-OPERATIONS: move accepted"
-        );
-        let choice = fixture
-            .client
-            .call(Request::Permission {
-                id: session.id.clone(),
-                request: permission_id.clone(),
-                choice: "yes".into(),
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(choice, Reply::Flag(true)),
-            "CC-OPERATIONS: active workspace permission remains answerable after the move"
-        );
-        observed(&mut attachment, |change| {
-            matches!(
-                change,
-                Follow::Change {
-                    item: Item::TurnEnded {
-                        state: TurnState::Completed
-                    },
-                    ..
-                }
-            )
-        })
-        .await;
-        observed(
-            &mut attachment,
-            |change| matches!(change, Follow::State { session, .. } if !session.running),
-        )
-        .await;
-        assert!(
-            fixture
-                .observations()
-                .iter()
-                .any(|row| row["role"] == "workspace-action" && row["text"] == "original"),
-            "CD-SESSION-WORKSPACE: active work after Move acts in the original workspace"
-        );
-        fixture
-            .post(&session.id, "Continue in new workspace.")
-            .await;
-        observed(&mut attachment, |change| {
-            matches!(
-                change,
-                Follow::Change {
-                    item: Item::TurnEnded {
-                        state: TurnState::Completed
-                    },
-                    ..
-                }
-            )
-        })
-        .await;
-        let observed: Vec<_> = fixture
-            .observations()
-            .into_iter()
-            .filter(|row| row["role"] == "prompt")
-            .map(|row| std::fs::canonicalize(row["cwd"].as_str().unwrap()).unwrap())
-            .collect();
-        assert_eq!(
-            observed,
-            [
-                std::fs::canonicalize(&fixture.worktree).unwrap(),
-                std::fs::canonicalize(next_workspace).unwrap()
-            ],
-            "CD-SESSION-WORKSPACE: agent working directory changes exactly once, on the next prompt"
-        );
+    let target = fixture.configure_agent().await;
+    let next_workspace = fixture.root.path().join("queued-workspace");
+    std::fs::create_dir(&next_workspace).unwrap();
+    std::fs::write(fixture.worktree.join("workspace-marker"), "original").unwrap();
+    std::fs::write(next_workspace.join("workspace-marker"), "new").unwrap();
+    let artifactize_chat_client::Target::Acp { agent, .. } = &target else {
+        unreachable!()
+    };
+    fixture.allow(agent, &next_workspace).await;
+    let session = fixture.session(Some(target)).await;
+    let mut attachment = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attachment).await;
+    fixture.post(&session.id, "permission fixture").await;
+    let permission = observed(&mut attachment, |change| {
+        matches!(changed_block(change), Some(Block::Permission { .. }))
     })
-    .await
-    .unwrap();
+    .await;
+    let Some(Block::Permission { permission_id, .. }) = changed_block(&permission) else {
+        unreachable!()
+    };
+    let replied = fixture
+        .client
+        .call(Request::Move {
+            id: session.id.clone(),
+            workspace: next_workspace.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(replied, Reply::Session(_)),
+        "CC-OPERATIONS: move accepted"
+    );
+    let choice = fixture
+        .client
+        .call(Request::Permission {
+            id: session.id.clone(),
+            request: permission_id.clone(),
+            choice: "yes".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(choice, Reply::Flag(true)),
+        "CC-OPERATIONS: active workspace permission remains answerable after the move"
+    );
+    observed(&mut attachment, |change| {
+        matches!(
+            change,
+            Follow::Change {
+                item: Item::TurnEnded {
+                    state: TurnState::Completed
+                },
+                ..
+            }
+        )
+    })
+    .await;
+    observed(
+        &mut attachment,
+        |change| matches!(change, Follow::State { session, .. } if !session.running),
+    )
+    .await;
+    assert!(
+        fixture
+            .observations()
+            .iter()
+            .any(|row| row["role"] == "workspace-action" && row["text"] == "original"),
+        "CD-SESSION-WORKSPACE: active work after Move acts in the original workspace"
+    );
+    fixture
+        .post(&session.id, "Continue in new workspace.")
+        .await;
+    observed(&mut attachment, |change| {
+        matches!(
+            change,
+            Follow::Change {
+                item: Item::TurnEnded {
+                    state: TurnState::Completed
+                },
+                ..
+            }
+        )
+    })
+    .await;
+    let observed: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt")
+        .map(|row| std::fs::canonicalize(row["cwd"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            std::fs::canonicalize(&fixture.worktree).unwrap(),
+            std::fs::canonicalize(next_workspace).unwrap()
+        ],
+        "CD-SESSION-WORKSPACE: agent working directory changes exactly once, on the next prompt"
+    );
 }
 
 #[tokio::test]

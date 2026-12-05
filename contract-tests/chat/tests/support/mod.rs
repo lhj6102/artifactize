@@ -25,7 +25,13 @@ mod secrets;
 pub use secrets::{AGENT_SECRET, AMBIENT_SECRET, GEMINI_SECRET, PLUGIN_SECRET, spellings};
 pub mod versions;
 
+// Hang guard for one fixture operation, not for an entire test scenario.
 pub const LIMIT: Duration = Duration::from_secs(25);
+// A cold ACP turn can include initialize (15s), open (30s), configuration (10s)
+// and their checked writes before it publishes anything. Bound a state transition,
+// not the sum of independent turns, daemon restarts and fixture setup.
+const CONVERSATION_WATCHDOG: Duration = Duration::from_secs(90);
+// Poll only OS/filesystem observations without a portable change stream.
 const READY_CHECK: Duration = Duration::from_millis(25);
 const PEER_LEASE: &str = "CHAT_FIXTURE_PEER_LEASE";
 
@@ -694,7 +700,21 @@ impl Observations {
 
 /// Wait for the specified one-based turn, not the idle state from before it was submitted.
 pub async fn settled(client: &Client, id: &SessionId, turn: usize) -> View {
-    wait_for_view(client, id, |view| turn_settled(view, turn)).await
+    wait_for_saved_view(
+        client,
+        id,
+        |view| turn_settled(view, turn),
+        |event| match event {
+            Follow::State { session, .. } => !session.running,
+            Follow::Change {
+                turn: number,
+                item: artifactize_chat_client::Item::TurnEnded { .. },
+                ..
+            } => *number == turn,
+            _ => false,
+        },
+    )
+    .await
 }
 
 pub fn turn_settled(view: &View, turn: usize) -> bool {
@@ -709,8 +729,22 @@ pub fn turn_settled(view: &View, turn: usize) -> bool {
 }
 
 pub async fn wait_for_view(client: &Client, id: &SessionId, ready: impl Fn(&View) -> bool) -> View {
-    tokio::time::timeout(LIMIT, async {
-        loop {
+    wait_for_saved_view(client, id, ready, |event| {
+        matches!(event, Follow::State { .. } | Follow::Change { .. })
+    })
+    .await
+}
+
+/// Follow's initial replay closes the gap between the first Read and subscribing.
+/// Attach is only a wakeup; a separate Read still proves the exact persisted state.
+async fn wait_for_saved_view(
+    client: &Client,
+    id: &SessionId,
+    ready: impl Fn(&View) -> bool,
+    changed: impl Fn(&Follow) -> bool,
+) -> View {
+    tokio::time::timeout(CONVERSATION_WATCHDOG, async {
+        let read = || async {
             let Some(Reply::View(view)) = client
                 .call_if_running(Request::Read { id: id.clone() })
                 .await
@@ -718,10 +752,29 @@ pub async fn wait_for_view(client: &Client, id: &SessionId, ready: impl Fn(&View
             else {
                 panic!("read returned no conversation");
             };
-            if ready(&view) {
-                return *view;
+            *view
+        };
+        let view = read().await;
+        if ready(&view) {
+            return view;
+        }
+        let mut attachment = client.attach(id.clone()).await.unwrap();
+        loop {
+            let event = attachment
+                .next()
+                .await
+                .expect("follow while waiting for saved state");
+            let check = match &event {
+                Follow::Replay { view, .. } => ready(view),
+                Follow::Removed => panic!("conversation was removed while waiting for {id}"),
+                _ => changed(&event),
+            };
+            if check {
+                let view = read().await;
+                if ready(&view) {
+                    return view;
+                }
             }
-            tokio::time::sleep(READY_CHECK).await;
         }
     })
     .await
@@ -736,10 +789,15 @@ pub async fn configure_agent_for(
 ) -> Target {
     use sha2::{Digest, Sha256};
     let executable = native_fixture();
-    let digest: String = Sha256::digest(std::fs::read(&executable).unwrap())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    // All fresh profiles use the same read-only Cargo-built fixture. Product trust
+    // and admission still fingerprint it independently at their normal boundaries.
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    let digest = DIGEST.get_or_init(|| {
+        Sha256::digest(std::fs::read(&executable).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    });
     let id: AgentId = "fixture-agent".parse().unwrap();
     let agent = CustomAgent {
         id: id.clone(),
@@ -762,7 +820,7 @@ pub async fn configure_agent_for(
         ]
         .into(),
         registry: None,
-        entrypoint_sha256: Some(digest),
+        entrypoint_sha256: Some(digest.clone()),
         secret_env_keys: Vec::new(),
     };
     let saved = client
@@ -976,24 +1034,35 @@ pub fn prepend_to_path(dir: &Path) -> std::ffi::OsString {
         .unwrap()
 }
 
-pub async fn next(attachment: &mut Attachment) -> Follow {
-    let event = tokio::time::timeout(LIMIT, attachment.next())
-        .await
-        .expect("follow watchdog")
-        .expect("follow stream remains open");
-    scrubbed(&serde_json::to_string(&event).unwrap());
-    event
+/// Wait for the CLI attached to a turn to finish rendering it and exit.
+pub async fn turn_output(child: Child) -> String {
+    cli_stdout(
+        tokio::time::timeout(CONVERSATION_WATCHDOG, child.wait_with_output())
+            .await
+            .expect("CLI turn output watchdog")
+            .unwrap(),
+    )
 }
+
+pub async fn next(attachment: &mut Attachment) -> Follow {
+    observed(attachment, |_| true).await
+}
+
 pub async fn observed(
     attachment: &mut Attachment,
     mut expected: impl FnMut(&Follow) -> bool,
 ) -> Follow {
-    loop {
-        let event = next(attachment).await;
-        if expected(&event) {
-            return event;
+    tokio::time::timeout(CONVERSATION_WATCHDOG, async {
+        loop {
+            let event = attachment.next().await.expect("follow stream remains open");
+            scrubbed(&serde_json::to_string(&event).unwrap());
+            if expected(&event) {
+                return event;
+            }
         }
-    }
+    })
+    .await
+    .expect("expected follow event watchdog")
 }
 
 pub const SSH_CASE: &str = "CHAT_CONTRACT_SSH_CASE";
