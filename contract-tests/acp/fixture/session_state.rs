@@ -34,7 +34,12 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 json!({"configOptions":options(fast)})
             }
-            "session/prompt" if params["prompt"][0]["text"] == "quiet" => {
+            "session/prompt"
+                if matches!(
+                    params["prompt"][0]["text"].as_str(),
+                    Some("quiet" | "park one report")
+                ) =>
+            {
                 json!({"stopReason":"end_turn"})
             }
             "session/prompt" => {
@@ -64,7 +69,12 @@ pub fn serve(secret: &str) -> Result<(), Box<dyn std::error::Error>> {
             json!({"jsonrpc":"2.0","id":request["id"],"result":result})
         );
         std::io::stdout().flush()?;
-        if method == "session/prompt" && params["prompt"][0]["text"] != "quiet" {
+        if method == "session/prompt" && params["prompt"][0]["text"] == "park one report" {
+            std::thread::spawn(move || {
+                std::thread::sleep(IDLE_REPORT_DELAY);
+                update(&json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}));
+            });
+        } else if method == "session/prompt" && params["prompt"][0]["text"] != "quiet" {
             std::thread::spawn(move || {
                 std::thread::sleep(IDLE_REPORT_DELAY);
                 update(

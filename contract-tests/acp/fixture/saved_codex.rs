@@ -24,13 +24,20 @@ pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept()?;
         if let Ok(socket) = accept(stream) {
-            respond(socket, &home, &terminal)?;
+            respond(
+                Wire::Socket {
+                    stream: Box::new(socket),
+                    owned: false,
+                },
+                &home,
+                &terminal,
+            )?;
         }
     }
 }
 
 fn respond(
-    mut socket: WebSocket<Socket>,
+    mut socket: Wire<'_>,
     home: &Path,
     terminal: &Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -38,8 +45,16 @@ fn respond(
     let saved = &terminal["id"];
     let mut thread = saved.clone();
     let mut reopened = false;
-    observe("codex-shared-connect", saved.clone())?;
-    while let Ok(message) = socket.read() {
+    let mut mcp_registered = false;
+    let mut appended_after_boundary = false;
+    let kind = match socket {
+        Wire::Socket { owned: true, .. } => "codex-owned-socket",
+        Wire::Socket { owned: false, .. } => "codex-shared-connect",
+        Wire::Pipes { .. } => "codex-private-connect",
+    };
+    let process = std::process::id();
+    observe(kind, saved.clone())?;
+    while let Some(message) = socket.read()? {
         let Message::Text(text) = message else {
             continue;
         };
@@ -64,7 +79,12 @@ fn respond(
                 }
             }
             "thread/read" | "thread/resume" => {
-                if method == "thread/read" && params["threadId"] == "another-saved-thread" {
+                if method == "thread/read"
+                    && matches!(
+                        params["threadId"].as_str(),
+                        Some("another-saved-thread" | "active-terminal-thread")
+                    )
+                {
                     thread = params["threadId"].clone();
                 }
                 if params["threadId"] != thread {
@@ -73,28 +93,42 @@ fn respond(
                 if method == "thread/resume" {
                     reopened = true;
                     observe("codex-attach", params["threadId"].clone())?;
+                    observe(
+                        "codex-attach-process",
+                        json!({"id": params["threadId"], "pid": process, "transport": kind}),
+                    )?;
                     observe("codex-resume-settings", params.clone())?;
                 } else if thread == *saved || thread == "another-saved-thread" {
                     reopened = true;
                 }
-                let profile = if thread == "another-saved-thread" {
+                let active = thread == "active-terminal-thread";
+                let profile = if thread == "another-saved-thread" || active {
                     "restricted"
                 } else if reopened {
                     "terminal-project"
                 } else {
                     ":workspace"
                 };
-                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":"idle"}}, "model":"fixture-codex",
+                json!({"thread":{"id":thread, "cwd":cwd, "historyMode":"paginated", "status":{"type":if active {"active"} else {"idle"}, "activeFlags":[]}}, "model":"fixture-codex",
                     "activePermissionProfile":{"id":profile},
                     "approvalPolicy":"never", "approvalsReviewer":"auto_review"})
             }
             "thread/items/list" => {
                 observe("codex-history", params["threadId"].clone())?;
+                observe("codex-history-process", json!(process))?;
                 if params["cursor"].is_null() {
-                    assert_eq!(params["limit"], 1);
-                    json!({"data":[
-                        {"item":{"type":"agentMessage", "id":"saved-follow-up", "text":"A separate saved reply"}},
-                    ], "nextCursor":"before-saved-reply"})
+                    if appended_after_boundary {
+                        // The continuing native conversation gained a new item after the
+                        // loader observed the durable head. Only its saved cursor excludes it.
+                        json!({"data":[{"item":{"type":"agentMessage", "id":"late-native", "text":"Appended after replay began"}}], "nextCursor":"late-tail"})
+                    } else {
+                        appended_after_boundary = true;
+                        observe(
+                            "codex-appended-during-load",
+                            json!("Appended after replay began"),
+                        )?;
+                        json!({"data":[{"item":{"type":"agentMessage", "id":"saved-follow-up", "text":"A separate saved reply"}}], "nextCursor":"before-saved-reply"})
+                    }
                 } else {
                     assert_eq!(params["cursor"], "before-saved-reply");
                     json!({"data":[
@@ -129,6 +163,8 @@ fn respond(
                 };
                 let config = if home.join("mcp-name-collision").is_file() {
                     json!({"mcp_servers":{"chat_fixture":{"url":"https://example.test/mcp"}}})
+                } else if home.join("preferred-profile").is_file() {
+                    json!({"default_permissions":"fresh-project"})
                 } else {
                     config
                 };
@@ -137,6 +173,20 @@ fn respond(
             "thread/start" => {
                 thread = json!("new-thread");
                 observe("codex-start-settings", params.clone())?;
+                let registration = &params["config"]["mcp_servers"]["chat_fixture"];
+                mcp_registered = if let Some(command) = registration["command"].as_str() {
+                    let expected = home
+                        .join("tools")
+                        .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+                    if Path::new(command).canonicalize()? != expected.canonicalize()?
+                        || registration != &json!({"command":command, "args":[], "env":{}})
+                    {
+                        return Err("The supplied MCP config changed Codex's approval policy or lost the server descriptor".into());
+                    }
+                    true
+                } else {
+                    false
+                };
                 json!({"thread":{"id":thread, "cwd":cwd}, "model":"fixture-codex",
                     "activePermissionProfile":{"id":params["permissions"].as_str().unwrap_or(":workspace")}})
             }
@@ -159,10 +209,31 @@ fn respond(
                         .into(),
                 ))?;
                 let label = params["input"][0]["text"].as_str().unwrap_or_default();
+                if label == "native-mcp-auto-review" {
+                    // Simulate an eligible call that the guardian handles without a client request.
+                    if !mcp_registered
+                        || params["approvalPolicy"] != "on-request"
+                        || params["approvalsReviewer"] != "auto_review"
+                    {
+                        return Err(
+                            "Codex did not retain its native MCP reviewer and policy".into()
+                        );
+                    }
+                    observe("codex-native-mcp-decision", json!("approved by guardian"))?;
+                }
                 if matches!(
                     label,
-                    "read-only" | "workspace-write" | "agent" | "agent-full-access"
+                    "read-only"
+                        | "workspace-write"
+                        | "agent"
+                        | "agent-full-access"
+                        | "permission-profile:fresh-project"
                 ) {
+                    if !mcp_registered {
+                        return Err(
+                            "Codex did not receive its supplied chat_fixture command".into()
+                        );
+                    }
                     let approval = json!({"id":"chat-mcp", "method":"mcpServer/elicitation/request", "params":{
                         "threadId":thread, "turnId":"live", "serverName":"chat_fixture",
                         "mode":"form", "message":"Use the workspace MCP tool?",
@@ -170,14 +241,48 @@ fn respond(
                         "_meta":{"codex_approval_kind":"mcp_tool_call", "tool_name":"inspect_workspace"}
                     }});
                     let reply = ask(&mut socket, approval)?;
-                    let expected = if label == "read-only" {
-                        "accept"
-                    } else {
-                        "cancel"
-                    };
+                    let expected =
+                        if matches!(label, "read-only" | "permission-profile:fresh-project") {
+                            "accept"
+                        } else {
+                            "cancel"
+                        };
                     if reply["action"] != expected {
                         return Err(format!("wrong {label} approval decision: {reply}").into());
                     }
+                }
+                if matches!(label, "dismiss-question" | "stop-question") {
+                    let input = json!({"id":"pending-input", "method":"item/tool/requestUserInput", "params":{
+                        "threadId":thread, "turnId":"live", "itemId":"pending-question", "questions":[{
+                            "id":"answer", "header":"Choice", "question":"Should this message be sent?", "options":null
+                        }]
+                    }});
+                    socket.send(Message::Text(input.to_string().into()))?;
+                    if label == "stop-question" {
+                        let interrupt = read_frame(&mut socket)?;
+                        if interrupt["method"] != "turn/interrupt"
+                            || interrupt["params"]["turnId"] != "live"
+                        {
+                            return Err(format!(
+                                "Stop did not interrupt the live turn: {interrupt}"
+                            )
+                            .into());
+                        }
+                        socket.send(Message::Text(
+                            json!({"id":interrupt["id"], "result":{}})
+                                .to_string()
+                                .into(),
+                        ))?;
+                    }
+                    let reply = read_frame(&mut socket)?;
+                    if reply["id"] != "pending-input" || reply["result"] != json!({"answers":{}}) {
+                        return Err(format!("Codex received an affirmative answer after dismissing or stopping: {reply}").into());
+                    }
+                    observe("codex-question-cancelled", json!(label))?;
+                    socket.send(Message::Text(json!({"method":"turn/completed", "params":{
+                        "threadId":thread, "turn":{"id":"live", "status":if label == "stop-question" {"interrupted"} else {"completed"}, "items":[]},
+                    }}).to_string().into()))?;
+                    continue;
                 }
                 if label == "workspace-write" {
                     let input = json!({"id":"native-input", "method":"item/tool/requestUserInput", "params":{
@@ -237,20 +342,101 @@ fn respond(
     Ok(())
 }
 
-fn ask(
-    socket: &mut WebSocket<Socket>,
-    request: Value,
-) -> Result<Value, Box<dyn std::error::Error>> {
+type Error = Box<dyn std::error::Error>;
+
+enum Wire<'a> {
+    Socket {
+        stream: Box<WebSocket<Socket>>,
+        owned: bool,
+    },
+    Pipes {
+        input: io::Lines<io::StdinLock<'a>>,
+        output: io::StdoutLock<'a>,
+    },
+}
+
+impl Wire<'_> {
+    fn read(&mut self) -> Result<Option<Message>, Error> {
+        match self {
+            Self::Socket { stream, .. } => stream.read().map(Some).or_else(|error| match error {
+                tungstenite::Error::ConnectionClosed => Ok(None),
+                error => Err(error.into()),
+            }),
+            Self::Pipes { input, .. } => Ok(input
+                .next()
+                .transpose()?
+                .map(|line| Message::Text(line.into()))),
+        }
+    }
+
+    fn send(&mut self, message: Message) -> Result<(), Error> {
+        match self {
+            Self::Socket { stream, .. } => Ok(stream.send(message)?),
+            Self::Pipes { output, .. } => {
+                let Message::Text(text) = message else {
+                    return Err("expected text on fixture stdio".into());
+                };
+                writeln!(output, "{text}")?;
+                Ok(output.flush()?)
+            }
+        }
+    }
+}
+
+fn read_frame(socket: &mut Wire<'_>) -> Result<Value, Error> {
+    let Some(Message::Text(text)) = socket.read()? else {
+        return Err("expected native JSON-RPC text frame".into());
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn ask(socket: &mut Wire<'_>, request: Value) -> Result<Value, Error> {
     let id = request["id"].clone();
     socket.send(Message::Text(request.to_string().into()))?;
-    let Message::Text(reply) = socket.read()? else {
-        return Err("expected reply to native request".into());
-    };
-    let reply: Value = serde_json::from_str(&reply)?;
+    let reply = read_frame(socket)?;
     if reply["id"] != id {
         return Err("wrong reply to native request".into());
     }
     Ok(reply["result"].clone())
+}
+
+pub(super) fn app_server(args: &[String]) -> Result<(), Error> {
+    if let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
+        let path = home.join("terminal-session.json");
+        if path.is_file() {
+            let terminal: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let workspace = terminal["cwd"]
+                .as_str()
+                .ok_or("saved Codex cwd must be Unicode")?;
+            if Path::new(workspace).canonicalize()? == std::env::current_dir()?.canonicalize()? {
+                if let [listen, address] = args
+                    && listen == "--listen"
+                    && let Some(path) = address.strip_prefix("unix://")
+                {
+                    let listener = platform::listen_at(Path::new(path))?;
+                    let (stream, _) = listener.accept()?;
+                    let stream = accept(stream)?;
+                    return respond(
+                        Wire::Socket {
+                            stream: Box::new(stream),
+                            owned: true,
+                        },
+                        &home,
+                        &terminal,
+                    );
+                }
+                return respond(
+                    Wire::Pipes {
+                        input: io::stdin().lock().lines(),
+                        output: io::stdout().lock(),
+                    },
+                    &home,
+                    &terminal,
+                );
+            }
+        }
+    }
+    probe()
 }
 
 // The isolated catalog probe gets a different configuration from the workspace app server.

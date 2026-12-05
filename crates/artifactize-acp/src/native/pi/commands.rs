@@ -1,10 +1,6 @@
 //! The bridge's built-ins and the native commands Pi expands itself.
 
-use std::{
-    collections::HashSet,
-    io::{self, BufRead, BufReader},
-    path::Path,
-};
+use std::collections::HashSet;
 
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
@@ -220,38 +216,16 @@ impl Pi {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ExportState {
-            session_file: Option<String>,
             message_count: Option<u64>,
         }
 
         const NO_MESSAGES: &str =
             "Nothing to export yet (no session messages). Send a prompt first.";
         let state: ExportState = self.rpc.request(Command::GetState, json!({})).await?;
-        let Some(file) = state.session_file.filter(|file| !file.is_empty()) else {
-            return Ok(NO_MESSAGES.into());
-        };
+        // Pi owns its transcript and reads it when carrying out export. A state report
+        // cannot tell the host to open a filesystem path on Pi's behalf.
         if state.message_count.unwrap_or(0) == 0 {
             return Ok(NO_MESSAGES.into());
-        }
-        let file = self
-            .cwd
-            .join(platform::external_path(&file).map_err(|e| e.to_string())?);
-        // Older Pi versions fail export with an uncorrelated error if there is no JSONL to read.
-        match crate::task::blocking(move || has_session_content(&file)).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                return Ok(
-                    "Nothing to export yet (empty session file). Send a prompt first.".into(),
-                );
-            }
-            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(NO_MESSAGES.into());
-            }
-            _ => {
-                return Ok(
-                    "Couldn't read session file for export. Try sending a prompt first.".into(),
-                );
-            }
         }
         let safe_id: String = self
             .session_id
@@ -277,15 +251,6 @@ impl Pi {
             |path| format!("Session exported: {}", display_path(path)),
         ))
     }
-}
-
-fn has_session_content(path: &Path) -> io::Result<bool> {
-    for line in BufReader::new(platform::open_regular(path)?).lines() {
-        if !line?.trim().is_empty() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn display_path(text: &str) -> String {

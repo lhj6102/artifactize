@@ -4,7 +4,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::wire::{LINK_BYTES, PERMISSION_DETAIL_BYTES, TOOL_LINKS};
+use crate::{
+    native::tool_title,
+    wire::{LINK_BYTES, PERMISSION_DETAIL_BYTES, TOOL_LINKS},
+};
 
 use super::{rpc, session::Input};
 
@@ -548,8 +551,8 @@ impl Events {
 
 pub(super) struct Tool {
     id: String,
-    title: String,
-    kind: &'static str,
+    pub title: String,
+    pub kind: &'static str,
     pub locations: Vec<String>,
 }
 
@@ -631,7 +634,8 @@ impl Item {
                         ),
                         "read",
                     ),
-                    _ => (command.clone(), "execute"),
+                    _ if command.trim().is_empty() => ("Run command".into(), "execute"),
+                    _ => (format!("Run command: {command}"), "execute"),
                 };
                 paths.extend(
                     command_actions
@@ -657,7 +661,22 @@ impl Item {
             } => {
                 paths.extend(changes.iter().map(Change::target).map(str::to_owned));
                 content = Change::content(changes);
-                ("Edit files".into(), "edit", *status)
+                let (title, kind) = if !changes.is_empty()
+                    && changes
+                        .iter()
+                        .all(|change| matches!(change.kind, ChangeKind::Delete))
+                {
+                    ("Delete files", "delete")
+                } else if !changes.is_empty()
+                    && changes.iter().all(|change| {
+                        matches!(change.kind, ChangeKind::Update { move_path: Some(_) })
+                    })
+                {
+                    ("Move files", "move")
+                } else {
+                    ("Edit files", "edit")
+                };
+                (title.into(), kind, *status)
             }
             Self::McpToolCall {
                 server,
@@ -669,7 +688,7 @@ impl Item {
             } => {
                 content.extend(result.iter().flat_map(ToolResult::acp));
                 content.extend(error.as_ref().map(|error| tool_text(&error.message)));
-                (format!("{server}: {tool}"), "other", *status)
+                (tool_title::mcp(server, tool), "other", *status)
             }
             Self::DynamicToolCall {
                 tool,
@@ -684,7 +703,17 @@ impl Item {
                         .filter_map(ToolContent::text)
                         .map(tool_text),
                 );
-                (tool.clone(), "other", *status)
+                let (title, kind) = match tool.as_str() {
+                    "tool_search" => ("Find tools".into(), "search"),
+                    "list_mcp_resources" => ("List MCP resources".into(), "read"),
+                    "list_mcp_resource_templates" => ("List MCP resource templates".into(), "read"),
+                    "read_mcp_resource" => ("Read MCP resource".into(), "fetch"),
+                    _ => (
+                        tool_title::qualified_mcp(tool).unwrap_or_else(|| tool.clone()),
+                        "other",
+                    ),
+                };
+                (title, kind, *status)
             }
             Self::WebSearch { query, .. } => (
                 format!("Search the web for {query}"),
@@ -697,7 +726,18 @@ impl Item {
             }
             Self::ImageGeneration { .. } => ("Generate image".into(), "other", Status::InProgress),
             Self::CollabAgentToolCall { tool, status, .. } => {
-                (format!("Subagent: {tool}"), "other", *status)
+                let title = match tool.as_str() {
+                    "spawnAgent" => "Run subagent",
+                    "sendInput" | "sendMessage" => "Message subagent",
+                    "followupTask" => "Assign follow-up task",
+                    "resumeAgent" => "Resume subagent",
+                    "wait" => "Wait for subagent",
+                    "closeAgent" => "Close subagent",
+                    "interruptAgent" => "Interrupt subagent",
+                    "listAgents" => "List subagents",
+                    _ => "Use subagent",
+                };
+                (title.into(), "other", *status)
             }
             Self::ContextCompaction { .. } => {
                 ("Compact context".into(), "other", Status::InProgress)

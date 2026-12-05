@@ -33,7 +33,11 @@ async fn workspace_launch() -> (tempfile::TempDir, VerifiedAcpLaunch) {
             env: Default::default(),
             secret_env_keys: vec![],
             registry: None,
-            entrypoint_sha256: None,
+            entrypoint_sha256: Some(
+                artifactize_foundation::platform::executable::Executable::open(&source)
+                    .unwrap()
+                    .sha256(),
+            ),
         },
         Default::default(),
         &[],
@@ -85,7 +89,7 @@ async fn workspace_send_requires_current_image_and_owner() {
             workspace,
             environment: environment.clone(),
             stages: Vec::new(),
-            live: LiveChild::test_binding(image, owner),
+            live: Arc::new(LiveChild::test_binding(image, owner)),
         };
         let (stdin, mut receiver) = duplex(256);
         let mut outbound = Outbound::new(stdin, Authority::Workspace(Arc::new(authority)));
@@ -128,7 +132,7 @@ fn cancel_reaches_the_agent_after_slow_workspace_revalidation() {
             let authority = WorkspaceAuthority {
                 environment: launch.spec.build_env(true),
                 workspace: platform::file_identity(&platform::open_verified_worktree(&cwd).unwrap()).unwrap(),
-                live: LiveChild::test_binding(&image, owner),
+                live: Arc::new(LiveChild::test_binding(&image, owner)),
                 worktree: cwd,
                 launch: launch.clone(),
                 stages: Vec::new(),

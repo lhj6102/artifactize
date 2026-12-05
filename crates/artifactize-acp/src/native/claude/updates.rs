@@ -15,8 +15,8 @@ use artifactize_provider::claude_stream::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub(super) use self::plan::Plans;
 use self::tool::{Call, Tool, ToolResult};
+pub(super) use self::{plan::Plans, tool::EXIT_PLAN_MODE};
 use super::{Result, question};
 use crate::wire::{FINAL_ANSWER_BYTES, TURN_DISPLAY_EVENTS};
 
@@ -122,7 +122,7 @@ impl Updates {
         let tool = Tool::new(cwd, name, input);
         // Permissions can race the consolidated assistant message. Present the call first
         // if necessary so the ACP request always refers to a tool the client knows about.
-        let call = tool.description(id);
+        let call = tool.description(id, "pending");
         if !self.calls.contains_key(id) {
             emit(tool.started(id, "pending"))?;
             self.track(id, &tool, input, true, true)?;

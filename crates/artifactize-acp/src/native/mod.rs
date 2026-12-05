@@ -8,6 +8,7 @@ pub(crate) use codex::mode::is_profile as is_codex_profile;
 mod error;
 mod pi;
 mod replay;
+mod tool_title;
 
 pub(crate) use self::error::Error;
 
@@ -25,7 +26,7 @@ use tokio::{
     io::{
         AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
     },
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
@@ -86,7 +87,6 @@ impl Kind {
             return Ok(Invocation {
                 args: Vec::new(),
                 session_id: None,
-                shared_codex: false,
                 stage: None,
             });
         }
@@ -107,7 +107,6 @@ impl Kind {
                 id.clone().into(),
             ],
             session_id: Some(id),
-            shared_codex: false,
             stage: None,
         })
     }
@@ -116,25 +115,24 @@ impl Kind {
 pub(crate) struct Invocation {
     pub(crate) args: Vec<std::ffi::OsString>,
     pub(crate) session_id: Option<String>,
-    pub(crate) shared_codex: bool,
     pub(crate) stage: Option<crate::platform::script_stage::Stage>,
 }
 
-pub(super) struct CliIo {
-    pub(super) stdin: ChildStdin,
+pub(crate) struct CliIo {
+    pub(super) stdin: crate::process::AdmittedStdin,
     pub(super) stdout: ChildStdout,
 }
 
 pub(crate) enum Link {
-    Cli(CliIo),
-    Shared(crate::platform::codex_daemon::SharedIo),
+    Stdio(CliIo),
+    OwnedSocket(Box<dyn platform::owned_codex::Socket>),
 }
 
 impl Link {
-    fn cli(self) -> Result<CliIo> {
+    fn stdio(self) -> Result<CliIo> {
         match self {
-            Self::Cli(io) => Ok(io),
-            Self::Shared(_) => Err("Expected admitted CLI pipes.".into()),
+            Self::Stdio(io) => Ok(io),
+            Self::OwnedSocket(_) => Err("Expected admitted CLI pipes.".into()),
         }
     }
 }
@@ -507,6 +505,7 @@ async fn run<D, F, Fut>(
 {
     let mut session: Option<Session<D>> = None;
     let mut catalog = None;
+    let mut codex = None;
     let mut replayed = None;
     let next_permission = Arc::new(AtomicU64::new(1));
     let admitted_cwd = platform::path_text(cwd);
@@ -536,7 +535,15 @@ async fn run<D, F, Fut>(
                 if kind == Kind::Codex && session.is_some() {
                     Err("List Codex sessions before opening a conversation.".into())
                 } else {
-                    list(kind, cwd, &params["cursor"], &mut open, &mut catalog).await
+                    list(
+                        kind,
+                        cwd,
+                        &params["cursor"],
+                        &mut open,
+                        &mut catalog,
+                        &mut codex,
+                    )
+                    .await
                 }
             }
             Some("session/list") => Err(Error::invalid(
@@ -546,7 +553,7 @@ async fn run<D, F, Fut>(
                 "Close the active ACP session before replaying saved history.",
             )),
             Some("session/load") if matches_cwd() => match params["sessionId"].as_str() {
-                Some(id) => match read_saved(kind, cwd, id, &mut open).await {
+                Some(id) => match read_saved(kind, cwd, id, &mut open, &mut codex).await {
                     Ok((session_id, history)) => {
                         for update in history.events {
                             if output
@@ -651,6 +658,7 @@ async fn run<D, F, Fut>(
                             (resume, pending_fork),
                             &mut open,
                             initial_session_id.take(),
+                            &mut codex,
                         )
                         .await
                         {
@@ -793,6 +801,7 @@ async fn list<Fut: Future<Output = Result<Link>>>(
     cursor: &Value,
     open: &mut impl FnMut(Invocation) -> Fut,
     catalog: &mut Option<Vec<SavedSession>>,
+    codex: &mut Option<codex::AppServer>,
 ) -> Result<Value> {
     let cursor = match cursor {
         Value::Null => None,
@@ -800,8 +809,9 @@ async fn list<Fut: Future<Output = Result<Link>>>(
         _ => return Err(Error::invalid("Invalid ACP list cursor.")),
     };
     if kind == Kind::Codex {
-        let mut rpc = connect_codex(open).await?;
+        let mut rpc = private_codex(codex, open).await?;
         let (sessions, next) = codex::list(cwd, &mut rpc, cursor).await?;
+        *codex = Some(rpc);
         return Ok(list_page(cwd, sessions.iter(), next));
     }
     if catalog.is_none() || cursor.is_none() {
@@ -849,18 +859,19 @@ fn list_page<'a>(
     json!({"sessions":sessions,"nextCursor":next})
 }
 
-async fn connect_codex<Fut: Future<Output = Result<Link>>>(
+async fn private_codex<Fut: Future<Output = Result<Link>>>(
+    pending: &mut Option<codex::AppServer>,
     open: &mut impl FnMut(Invocation) -> Fut,
 ) -> Result<codex::AppServer> {
-    let mut invocation = Kind::Codex.invocation(None)?;
-    invocation.shared_codex = true;
-    if let Ok(Link::Shared(socket)) = open(invocation).await
-        && let Ok(rpc) = codex::connect_shared(socket).await
-    {
-        return Ok(rpc);
+    if let Some(admitted) = pending.take() {
+        return Ok(admitted);
     }
-    let io = open(Kind::Codex.invocation(None)?).await?.cli()?;
-    codex::connect(io).await
+    // An existing terminal daemon cannot prove which startup environment or loaded code
+    // preceded our connection. Only use the app server we start through ACP admission.
+    match open(Kind::Codex.invocation(None)?).await? {
+        Link::Stdio(io) => codex::connect(io).await,
+        Link::OwnedSocket(socket) => codex::connect_owned(socket).await,
+    }
 }
 
 async fn read_saved<Fut: Future<Output = Result<Link>>>(
@@ -868,10 +879,13 @@ async fn read_saved<Fut: Future<Output = Result<Link>>>(
     cwd: &Path,
     id: &str,
     open: &mut impl FnMut(Invocation) -> Fut,
+    codex: &mut Option<codex::AppServer>,
 ) -> Result<(String, replay::Replay)> {
     if kind == Kind::Codex {
-        let mut rpc = connect_codex(open).await?;
-        return Ok((id.to_owned(), codex::replay(cwd, &mut rpc, id).await?));
+        let mut rpc = private_codex(codex, open).await?;
+        let replay = codex::replay(cwd, &mut rpc, id).await?;
+        *codex = Some(rpc);
+        return Ok((id.to_owned(), replay));
     }
     let (cwd, id) = (cwd.to_owned(), id.to_owned());
     crate::task::blocking(move || match kind {
@@ -898,6 +912,7 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     (resume, pending_fork): (Option<&str>, Option<&str>),
     open: &mut impl FnMut(Invocation) -> Fut,
     initial_session_id: Option<String>,
+    cached_codex: &mut Option<codex::AppServer>,
 ) -> Result<Session<D>> {
     let mut invocation = kind.invocation(resume)?;
     if kind == Kind::Claude
@@ -924,12 +939,12 @@ async fn open_session<D: Driver, Fut: Future<Output = Result<Link>>>(
     }
     let session_id = initial_session_id.or_else(|| invocation.session_id.clone());
     let (io, codex) = if kind == Kind::Codex {
-        (None, Some(connect_codex(open).await?))
+        (None, Some(private_codex(cached_codex, open).await?))
     } else {
         if kind == Kind::Pi {
             invocation = pi::stage_plugins(invocation, cwd, &options.mcp_servers).await?;
         }
-        (Some(open(invocation).await?.cli()?), None)
+        (Some(open(invocation).await?.stdio()?), None)
     };
     let context = Context {
         cwd: cwd.to_owned(),
