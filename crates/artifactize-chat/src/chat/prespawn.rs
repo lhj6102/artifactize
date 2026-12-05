@@ -1,9 +1,11 @@
 //! Prepare the first ACP session without creating a turn or exercising its tools.
 
+use std::sync::Arc;
+
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Chat, ChatTarget};
+use super::{ActiveTurns, Chat, ChatTarget};
 use crate::{
     acp::{
         AcpBinding, WarmOwner,
@@ -20,12 +22,64 @@ pub(super) struct Warming {
     pub cancel: CancellationToken,
 }
 
+/// Prevent a new Send or preparation until the caller has committed a session's closure.
+#[must_use = "hold until the session mutation is committed"]
+pub(super) struct ClosedAgent {
+    active: Arc<ActiveTurns>,
+    id: SessionId,
+}
+
+impl Drop for ClosedAgent {
+    fn drop(&mut self) {
+        self.active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .closing_agent
+            .remove(&self.id);
+    }
+}
+
 impl Chat {
+    /// Join pending preparation and retire a parked agent through the same cleanup as idle
+    /// expiry. Hold the returned guard through the caller's remove/archive transaction, so no
+    /// new startup can publish an ACP binding to a session being closed.
+    pub(super) async fn close_session_agent(&self, id: &SessionId) -> Result<ClosedAgent, String> {
+        let (closed, done) = {
+            let mut active = self.active.state.lock().expect("Chat active turns lock");
+            if active.turns.contains_key(id) {
+                return Err("Cannot close a Chat session during its turn.".into());
+            }
+            if !active.closing_agent.insert(id.clone()) {
+                return Err("This Chat session is already closing its agent.".into());
+            }
+            let done = active.warming.get(id).map(|warming| {
+                warming.cancel.cancel();
+                warming.done.clone()
+            });
+            (
+                ClosedAgent {
+                    active: self.active.clone(),
+                    id: id.clone(),
+                },
+                done,
+            )
+        };
+        if let Some(mut done) = done {
+            let _ = done.changed().await;
+        }
+        if let Some(child) = self.pool.take_any(id) {
+            self.retire_warm(child).await;
+        }
+        Ok(closed)
+    }
+
     /// Queue preparation without waiting for the executable or opening a Trust prompt.
     pub(crate) fn prespawn(&self, id: &SessionId) {
         let mut active = self.active.state.lock().expect("Chat active turns lock");
         if active.closed
             || active.turns.contains_key(id)
+            || active.closing_agent.contains(id)
             || active.warming.contains_key(id)
             || active.warming.len() >= MAX_WARM_SESSIONS
             || self.pool.contains(id)

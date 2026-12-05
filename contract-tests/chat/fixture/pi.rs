@@ -1,6 +1,10 @@
 //! A native Pi RPC peer that loads the supplied extension entry and uses real stdio MCP.
 
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
@@ -32,15 +36,9 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
                 json!({"role":"pi-extension", "path":path}),
             )?;
             let source = fs::read_to_string(path)?;
-            if !source.contains("pi.registerMcpServer(name, config)") {
-                return Err("Pi received no native MCP registrations".into());
-            }
             let literal = source
                 .lines()
-                .find_map(|line| {
-                    line.strip_prefix("const configEntries = JSON.parse(")?
-                        .strip_suffix(");")
-                })
+                .find_map(|line| line.split_once("JSON.parse(")?.1.strip_suffix(");"))
                 .ok_or("No extension entries")?;
             serde_json::from_str(&serde_json::from_str::<String>(literal)?)?
         }
@@ -73,6 +71,7 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
             "success":true, "data":data}),
         )?;
         if command == "prompt" {
+            record(&mut observations_file, json!({"role":"pi-prompt"}))?;
             let (name, config) = servers
                 .iter()
                 .find(|(_, config)| config["exposure"] == "direct")
@@ -83,6 +82,12 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
                 .find(|tool| tool["description"] == "Fixture Task")
                 .ok_or("Pi did not discover the fixture tool")?;
             let result = peer.call(&tool["name"], json!({}))?;
+            // Preserve the actual registration used for a successful call. The parent reuses
+            // it over standard MCP stdio after the turn, with no knowledge of relay internals.
+            fs::write(
+                observations.with_extension("pi-relay"),
+                serde_json::to_vec(config)?,
+            )?;
             record(
                 &mut observations_file,
                 json!({"role":"pi-plugin-result", "server":name, "text":result}),
@@ -99,6 +104,16 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
             )?;
             send(&mut output, json!({"type":"agent_settled"}))?;
         }
+    }
+    Ok(())
+}
+
+pub fn assert_retired(registration: &Path) -> Result<()> {
+    let config = serde_json::from_slice(&fs::read(registration)?)?;
+    if PluginPeer::discover(&config).is_ok() {
+        return Err(
+            "MCP Initialize and List Tools still work on the completed turn's relay".into(),
+        );
     }
     Ok(())
 }

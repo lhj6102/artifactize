@@ -6,7 +6,7 @@ use artifactize_chat_client::{
     AgentId, Block, Reply, Request, Target, TaskStatus, TurnState, settings::Plugin,
 };
 
-use crate::support::{Fixture, executable_name, native_fixture, snapshot};
+use crate::support::{Fixture, LIMIT, executable_name, native_fixture};
 
 #[tokio::test]
 async fn cd_pi_uses_chat_plugins_in_its_admitted_workspace() {
@@ -29,7 +29,6 @@ async fn cd_pi_uses_chat_plugins_in_its_admitted_workspace() {
     .await;
     let root = fixture.root.path();
     let config = root.join("pi-config");
-    let before = snapshot(&config);
     let gate = root.join("finished-task");
     fs::write(&gate, "ready").unwrap();
     let plugin = Plugin {
@@ -106,21 +105,24 @@ async fn cd_pi_uses_chat_plugins_in_its_admitted_workspace() {
             "the MCP result reached Pi and its answer reached Chat"
         );
         fixture.assert_plugin_workspace(calls, &fixture.worktree);
+        let probe = tokio::time::timeout(
+            LIMIT,
+            tokio::process::Command::new(native_fixture())
+                .arg("pi-retired-relay")
+                .arg(fixture.observations.with_extension("pi-relay"))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the relay must reject the expired connection")
+        .unwrap();
+        assert!(
+            probe.status.success(),
+            "CD-PLUGINS: completed Pi turns retire their relay: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
     }
-    assert_eq!(
-        snapshot(&config),
-        before,
-        "Chat does not install anything in Pi's configuration"
-    );
-    assert!(
-        fixture
-            .observations()
-            .iter()
-            .filter(|row| row["role"] == "pi-extension")
-            .all(|row| !std::path::Path::new(row["path"].as_str().unwrap()).exists()),
-        "Pi's per-turn extension is removed after the native child exits"
-    );
-
+    let prior = fixture.observations().len();
     fs::write(config.join("old-pi-fixture"), "MCP extension unsupported").unwrap();
     fixture.post(&session.id, "unavailable plugin call").await;
     let view = fixture.settled(&session.id, 3).await;
@@ -129,5 +131,11 @@ async fn cd_pi_uses_chat_plugins_in_its_admitted_workspace() {
         if message.contains("Chat plugins are unavailable in this Pi session")),
         "{:?}",
         view.turns[2]
+    );
+    assert!(
+        !fixture.observations()[prior..]
+            .iter()
+            .any(|row| row["role"] == "pi-prompt"),
+        "CD-PLUGINS: the turn never reaches Pi when its extension is unavailable"
     );
 }

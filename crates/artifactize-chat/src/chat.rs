@@ -14,7 +14,7 @@ mod transcript;
 mod updating;
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry as Slot},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry as Slot},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -677,6 +677,7 @@ struct Turns {
     closed: bool,
     turns: BTreeMap<SessionId, ActiveEntry>,
     warming: BTreeMap<SessionId, prespawn::Warming>,
+    closing_agent: BTreeSet<SessionId>,
 }
 
 #[derive(Clone)]
@@ -1222,21 +1223,9 @@ impl Chat {
     }
 
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
-        if self
-            .active
-            .state
-            .lock()
-            .expect("Chat active turns lock")
-            .turns
-            .contains_key(id)
-        {
-            return Err("Cannot remove a Chat session during its turn.".into());
-        }
+        let _closed = self.close_session_agent(id).await?;
         if !self.receipts.remove_chat(id).await? {
             return Ok(false);
-        }
-        if let Some(child) = self.pool.take_any(id) {
-            let _ = child.terminate().await;
         }
         crate::agent::session::remove(self.owner(), id)?;
         self.changed.notify_waiters();
@@ -2178,6 +2167,9 @@ impl Chat {
         let mut active = self.active.state.lock().expect("Chat active turns lock");
         if active.closed {
             return Err("Chat is closing.".into());
+        }
+        if active.closing_agent.contains(id) {
+            return Err("This Chat session is closing its agent.".into());
         }
         match active.turns.entry(id.clone()) {
             Slot::Occupied(_) => Err("This Chat session already has an active turn.".into()),

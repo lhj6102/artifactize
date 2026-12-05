@@ -21,6 +21,7 @@ pub struct Provider {
 #[derive(Default)]
 struct Controls {
     release: Notify,
+    detached_read: Notify,
     prompts: Mutex<Vec<String>>,
 }
 
@@ -43,6 +44,14 @@ impl Provider {
 
     pub fn release(&self) {
         self.controls.release.notify_one();
+    }
+
+    pub async fn detached_response_read(&self) {
+        tokio::time::timeout(super::LIMIT, self.controls.detached_read.notified())
+            .await
+            .expect(
+                "CD-SURVIVES-CLIENTS: provider response connection closes before Chat reattaches",
+            );
     }
 
     pub fn prompts(&self) -> Vec<String> {
@@ -141,6 +150,20 @@ async fn respond(mut stream: TcpStream, reply: fn(&Value) -> Value, controls: &C
     // The recovery scenario may have killed the daemon that owned the HTTP stream.
     let _ = stream.write_all(reply.as_bytes()).await;
     let _ = stream.shutdown().await;
+    if held
+        && controls
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|prompt| prompt.ends_with("detached held direct turn"))
+    {
+        // Wait for the caller to close after consuming the SSE response, not just for our write
+        // to finish into a socket buffer. No Chat client may reconnect until then.
+        if matches!(stream.read(&mut [0]).await, Ok(0)) {
+            controls.detached_read.notify_one();
+        }
+    }
 }
 
 fn last_prompt(input: &Value) -> &str {

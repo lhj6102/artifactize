@@ -29,7 +29,12 @@ pub fn ssh_relay(account: SshAccount, arguments: &[std::ffi::OsString]) -> super
         SshAccount::Primary => "fixture-user",
         SshAccount::Alternate => "fixture-other",
     };
-    let mut relay = Command::new(root.join(&arguments[0]));
+    // Only a program installed by this fixture may be run as the remote command.
+    let executable = Path::new(&arguments[0]);
+    if executable.file_name() != Some(executable.as_os_str()) {
+        return Err("SSH must select an installed remote program".into());
+    }
+    let mut relay = Command::new(root.join(executable));
     relay
         .args(&arguments[1..])
         .env("CHAT_FIXTURE_ACCOUNT_NAME", name)
@@ -44,24 +49,29 @@ pub fn ssh_relay(account: SshAccount, arguments: &[std::ffi::OsString]) -> super
 }
 
 #[cfg(windows)]
-pub fn ssh_relay(account: SshAccount, _arguments: &[std::ffi::OsString]) -> super::Result<()> {
-    use tokio::{io, net::windows::named_pipe::ClientOptions};
-    // The Windows runner has no disposable account token/profile database. The remote
-    // behavior contract still goes through the SSH command and the real daemon's pipe.
-    let key = match account {
-        SshAccount::Primary => "CHAT_FIXTURE_SSH_PIPE",
-        SshAccount::Alternate => "CHAT_FIXTURE_SSH_ALT_PIPE",
+pub fn ssh_relay(account: SshAccount, arguments: &[std::ffi::OsString]) -> super::Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CHAT_FIXTURE_SSH_ROOT").ok_or("Missing SSH fixture")?,
+    );
+    let name = match account {
+        SshAccount::Primary => "fixture-user",
+        SshAccount::Alternate => "fixture-other",
     };
-    let endpoint = std::env::var_os(key).ok_or("Missing remote pipe")?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()?
-        .block_on(async {
-            let mut daemon = ClientOptions::new().open(endpoint)?;
-            let mut transport = io::join(io::stdin(), io::stdout());
-            io::copy_bidirectional(&mut transport, &mut daemon).await?;
-            Ok(())
-        })
+    let executable = Path::new(&arguments[0]);
+    if executable.file_name() != Some(executable.as_os_str()) {
+        return Err("SSH must select an installed remote program".into());
+    }
+    // Run the real fixed relay, inheriting SSH's streams. Its test-only OS boundary first
+    // verifies its real token profile, then maps the authenticated fixture account to its own
+    // home. No endpoint is passed; the relay resolves and authenticates the named pipe itself.
+    let status = Command::new(root.join(executable).with_extension("exe"))
+        .args(&arguments[1..])
+        .env("CHAT_CONTRACT_REMOTE_HOME", root.join(name))
+        .status()?;
+    if !status.success() {
+        return Err(format!("The real Windows relay returned {status}").into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

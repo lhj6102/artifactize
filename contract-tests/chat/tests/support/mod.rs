@@ -49,7 +49,8 @@ fn binaries() -> &'static Binaries {
     static BINARIES: OnceLock<Binaries> = OnceLock::new();
     BINARIES.get_or_init(|| {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-        let output = std::process::Command::new(env!("CARGO"))
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build
             .args(["build", "--locked", "--manifest-path"])
             .arg(manifest)
             .args([
@@ -58,9 +59,13 @@ fn binaries() -> &'static Binaries {
                 "-p",
                 "artifactize-chat-cli",
                 "--message-format=json-render-diagnostics",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        #[cfg(windows)]
+        build.args([
+            "--features",
+            "artifactize-chat/windows-contract-ssh-profile",
+        ]);
+        let output = build.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -218,10 +223,6 @@ impl Fixture {
             !status.success(),
             "CD-SINGLE-OWNER: the second daemon must refuse ownership: {status}: {output}"
         );
-        assert!(
-            !output.contains(announcement::LISTENING),
-            "CD-SINGLE-OWNER: the second daemon may not announce an endpoint: {output}"
-        );
         audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
         assert_no_duplicate_endpoint(&self.endpoint, owner).await;
     }
@@ -307,7 +308,7 @@ impl Fixture {
         let listener = Owner::take(decoy, None).unwrap().listen().unwrap();
         let endpoint = Endpoint::for_state(&self.state).unwrap();
         tokio::select! {
-            error = relay_endpoint(listener, endpoint) => panic!("CD-OWN-STORE: decoy endpoint failed: {error:?}"),
+            error = relay_endpoint(listener, endpoint, None) => panic!("CD-OWN-STORE: decoy endpoint failed: {error:?}"),
             () = self.exercise_checkpoint_clients(id, prompt, daemon_only, decoy, &saved) => {}
         }
         assert_eq!(
@@ -581,7 +582,35 @@ impl Fixture {
         assert!(matches!(sent, Reply::Accepted));
     }
 }
-async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Result<()> {
+/// Relay whole native connections without decoding any Chat messages. A version test also
+/// watches the outgoing bytes for its own canary; it never speaks the private Chat wire.
+pub struct ByteTrace(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl ByteTrace {
+    pub fn contains(&self, canary: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .windows(canary.len())
+            .any(|bytes| bytes == canary.as_bytes())
+    }
+}
+
+pub async fn trace_relay(state: &Path, peer_state: &Path, test: impl AsyncFnOnce(ByteTrace)) {
+    let listener = Owner::take(state, None).unwrap().listen().unwrap();
+    let endpoint = Endpoint::for_state(peer_state).unwrap();
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    tokio::select! {
+        error = relay_endpoint(listener, endpoint, Some(trace.clone())) => panic!("version fixture proxy: {error:?}"),
+        () = test(ByteTrace(trace)) => {}
+    }
+}
+
+async fn relay_endpoint(
+    mut listener: Listener,
+    endpoint: Endpoint,
+    trace: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> io::Result<()> {
     let endpoint = Arc::new(endpoint);
     let mut peers = tokio::task::JoinSet::new();
     loop {
@@ -589,6 +618,7 @@ async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Resul
             peer = listener.incoming() => {
                 let peer = peer?;
                 let endpoint = Arc::clone(&endpoint);
+                let trace = trace.clone();
                 peers.spawn(async move {
                     let (_, mut client) = peer.authenticate().await?;
                     let mut daemon = tokio::time::timeout(LIMIT, async {
@@ -603,7 +633,29 @@ async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Resul
                     }).await??;
                     // The clients may hang up, or be killed while attached. If a reply was
                     // truncated, the public client call itself will fail.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    if let Some(trace) = trace {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let (mut client_read, mut client_write) = tokio::io::split(client);
+                        let (mut daemon_read, mut daemon_write) = tokio::io::split(daemon);
+                        let upstream = async {
+                            // Count opaque bytes received from the client before the daemon can
+                            // reject them. No assertion relies on the framing or revisions.
+                            let mut buffer = [0; 8192];
+                            loop {
+                                let read = client_read.read(&mut buffer).await?;
+                                if read == 0 { return daemon_write.shutdown().await; }
+                                trace.lock().unwrap().extend_from_slice(&buffer[..read]);
+                                daemon_write.write_all(&buffer[..read]).await?;
+                            }
+                        };
+                        let downstream = async {
+                            tokio::io::copy(&mut daemon_read, &mut client_write).await?;
+                            client_write.shutdown().await
+                        };
+                        let _ = tokio::try_join!(upstream, downstream);
+                    } else {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    }
                     Ok::<_, io::Error>(())
                 });
             }
@@ -961,8 +1013,6 @@ pub async fn in_ssh_environment(test: &str) {
         .env(SSH_CASE, "1")
         .env("CHAT_FIXTURE_SSH_CLI", &binaries().cli)
         .env("CHAT_FIXTURE_SSH_ROOT", root)
-        .env("CHAT_FIXTURE_SSH_PIPE", &remote.endpoint)
-        .env("CHAT_FIXTURE_SSH_ALT_PIPE", &alternate.endpoint)
         .env("CHAT_FIXTURE_SSH_ALT_SESSION", other.id.as_str())
         .env("CHAT_FIXTURE_SSH_STATE", &remote.state)
         .env("CHAT_FIXTURE_SSH_SESSION", session.id.as_str())

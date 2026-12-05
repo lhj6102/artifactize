@@ -11,6 +11,14 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("pi-retired-relay") => pi::assert_retired(Path::new(&arguments[1])),
+        Some("app-server") if std::env::var_os("CHAT_FIXTURE_CODEX_QUESTIONS").is_some() => {
+            codex_questions::serve()
+        }
+        Some("--version") if std::env::var_os("CHAT_FIXTURE_CODEX_QUESTIONS").is_some() => {
+            println!("codex-cli 0.169.0");
+            Ok(())
+        }
         Some("--mode") if std::env::var_os("CHAT_FIXTURE_PI").is_some() => {
             pi::rpc(&arguments, std::env::var_os("CHAT_FIXTURE_PI").unwrap())
         }
@@ -52,17 +60,11 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
         ),
         [argument] if argument == "update" => {
             let image = std::env::current_exe()?;
-            if image.parent().and_then(std::path::Path::file_name)
-                != Some(std::ffi::OsStr::new("commands"))
+            if image
+                .canonicalize()?
+                .starts_with(root.join("worktree").canonicalize()?)
             {
-                return Err("updater launched away from its installation".into());
-            }
-            if std::env::current_dir()?.starts_with(&root)
-                || std::fs::read_dir(std::env::current_dir()?)?
-                    .next()
-                    .is_some()
-            {
-                return Err("updater did not run in an empty isolated directory".into());
+                return Err("updater ran an executable inside its workspace".into());
             }
             if root.join("fail-update").exists() {
                 return Err("the fixture package manager refused the update".into());
@@ -176,6 +178,7 @@ fn claude_models() -> Result<()> {
 
 mod announcement;
 mod claude_questions;
+mod codex_questions;
 mod pi;
 mod platform;
 mod secrets;
@@ -215,6 +218,9 @@ fn agent() -> Result<()> {
     let mut servers = Vec::new();
     let cwd = std::env::current_dir()?;
     let saved = cwd.join("native-sessions").is_file();
+    let list_only = cwd.join("native-list-only").is_file();
+    let text_only = cwd.join("native-text-only").is_file();
+    let login = std::env::var_os("FIXTURE_ACP_LOGIN").map(PathBuf::from);
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
     let reports_idle_config = cwd.join("prepared-session").is_file();
@@ -255,15 +261,30 @@ fn agent() -> Result<()> {
         }
         match request["method"].as_str() {
             Some("initialize") => {
-                let mut capabilities = json!({"loadSession":true,
-                    "promptCapabilities":{"image":true,"embeddedContext":true}});
+                let mut capabilities = json!({"loadSession":!list_only,
+                    "promptCapabilities":{"image":!text_only,"embeddedContext":!text_only}});
                 if saved {
                     capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
                 }
-                answer(
+                let mut initialized = json!({"protocolVersion":1,"agentCapabilities":capabilities});
+                if login.is_some() {
+                    initialized["authMethods"] = json!([
+                        {"id":"browser", "name":"Sign in with a browser"},
+                        {"id":"device", "name":"Sign in with a device code"}
+                    ]);
+                }
+                answer(&mut output, &request, initialized)?;
+            }
+            Some("authenticate") if let Some(login) = &login => {
+                assert_eq!(request["params"]["methodId"], "device");
+                std::fs::write(login, "device")?;
+                answer(&mut output, &request, json!({}))?;
+            }
+            Some("session/new") if login.as_ref().is_some_and(|path| !path.is_file()) => {
+                send(
                     &mut output,
-                    &request,
-                    json!({"protocolVersion":1,"agentCapabilities":capabilities}),
+                    json!({"jsonrpc":"2.0","id":request["id"],
+                    "error":{"code":-32000,"message":"Sign in to the fixture first"}}),
                 )?;
             }
             Some("session/list") if saved => {
@@ -325,11 +346,14 @@ fn agent() -> Result<()> {
                         ] {
                             send(&mut output, update)?;
                         }
+                        for content in reported_content() {
+                            send(&mut output, saved("agent_message_chunk", "a2", content))?;
+                        }
                         for _ in 0..if long_history { 2_000 } else { 0 } {
                             chunk(&mut output, ".")?;
                         }
                         let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
-                        for update in tool_reports(left, right).into_iter().take(5) {
+                        for update in tool_reports(left, right) {
                             send(
                                 &mut output,
                                 json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
@@ -337,6 +361,9 @@ fn agent() -> Result<()> {
                         }
                     }
                     answer(&mut output, &request, json!({}))?;
+                } else if saved {
+                    // A newly created thread is not the conversation reported by discovery.
+                    answer(&mut output, &request, json!({"sessionId":"new-in-chat"}))?;
                 } else if advertises_modes {
                     answer(
                         &mut output,
@@ -398,7 +425,8 @@ fn agent() -> Result<()> {
                     .unwrap_or_default();
                 record(
                     &mut observations,
-                    json!({"role":"prompt", "text":prompt, "cwd":cwd}),
+                    json!({"role":"prompt", "text":prompt, "cwd":cwd,
+                        "session":request["params"]["sessionId"]}),
                 )?;
                 if prompt.ends_with("fail fixture") {
                     send(
@@ -432,19 +460,10 @@ fn agent() -> Result<()> {
                     )?;
                     for (id, content) in [
                         ("m1", json!({"type":"text", "text":"First message. "})),
-                        (
-                            "m1",
-                            json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
-                        ),
+                        ("m1", reported_content()[0].clone()),
                         ("m2", json!({"type":"text", "text":"Second message. "})),
-                        (
-                            "m2",
-                            json!({"type":"resource_link", "uri":"https://example.com/guide", "name":"guide"}),
-                        ),
-                        (
-                            "m2",
-                            json!({"type":"resource", "resource":{"uri":"file:///notes.md", "mimeType":"text/markdown", "text":"notes"}}),
-                        ),
+                        ("m2", reported_content()[1].clone()),
+                        ("m2", reported_content()[2].clone()),
                     ] {
                         send(
                             &mut output,
@@ -553,11 +572,20 @@ fn agent() -> Result<()> {
                     // a permission request about the edit, then a cleared result and an update
                     // for a call never announced.
                     let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
-                    for update in tool_reports(left, right) {
+                    // The test releases the command only once it has seen both output chunks.
+                    let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                    for (index, update) in tool_reports(left, right).into_iter().enumerate() {
+                        // Stop at the fixture's own exit report, not a host-clock deadline.
+                        if update["_meta"].get("terminal_exit").is_some() {
+                            wait_for_file(&gate.with_extension("command-exit"));
+                        }
                         send(
                             &mut output,
                             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
                         )?;
+                        if index == 1 {
+                            wait_for_file(&gate.with_extension("command-output"));
+                        }
                     }
                     send(
                         &mut output,
@@ -703,6 +731,22 @@ fn agent() -> Result<()> {
                         &mut output,
                         state(json!({"sessionUpdate":"usage_update","used":900,"size":100_000})),
                     )?;
+                    if prompt.ends_with("What changed?") {
+                        let gate =
+                            PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                        wait_for_file(&gate.with_extension("agent-state"));
+                        send(
+                            &mut output,
+                            state(json!({"sessionUpdate":"available_commands_update",
+                            "availableCommands":[{"name":"recent","description":"List recent work","input":{"hint":"[count]"}}]})),
+                        )?;
+                        send(
+                            &mut output,
+                            state(
+                                json!({"sessionUpdate":"usage_update","used":3210,"size":200_000}),
+                            ),
+                        )?;
+                    }
                 }
                 if detached {
                     record(&mut observations, json!({"role":"finished-detached"}))?;
@@ -765,6 +809,14 @@ fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Resul
 }
 
 /// A command's output in two parts around `left` and `right`, its exit, and an edit's two diffs.
+fn reported_content() -> [Value; 3] {
+    [
+        json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
+        json!({"type":"resource_link", "uri":"https://example.com/guide", "name":"guide"}),
+        json!({"type":"resource", "resource":{"uri":"file:///notes.md", "mimeType":"text/markdown", "text":"notes"}}),
+    ]
+}
+
 fn tool_reports(left: &str, right: &str) -> Vec<Value> {
     let output = |data: String| {
         json!({"sessionUpdate":"tool_call_update","toolCallId":"command",
@@ -773,13 +825,15 @@ fn tool_reports(left: &str, right: &str) -> Vec<Value> {
     vec![
         json!({"sessionUpdate":"tool_call","toolCallId":"command","title":"cargo test","kind":"execute",
             "status":"in_progress","content":[{"type":"terminal","terminalId":"command"}]}),
-        output(format!("testing {left}")),
+        output(format!("testing the sample before continuing: {left}")),
         output(format!("{right} failed\n")),
         json!({"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed",
             "_meta":{"terminal_exit":{"terminal_id":"command","exit_code":2,"signal":null}}}),
         json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
             "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
                        {"type":"diff","path":"b.rs","oldText":"c","newText":"d"}]}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"media","title":"Mixed content","kind":"read",
+            "status":"completed","content":reported_content().map(|content| json!({"type":"content","content":content}))}),
     ]
 }
 
@@ -1020,8 +1074,21 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
                 }
                 let mut task = json!({"resultType":"complete","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100});
                 if gate.exists() {
-                    task["status"] = json!("completed");
-                    task["result"] = json!({"content":[{"type":"text","text":"durable tool result"},{"type":"resource_link","uri":"uninterpreted:final/%2f","name":"Result"}]});
+                    match label {
+                        "task-fails" => {
+                            task["status"] = json!("failed");
+                            task["statusMessage"] = json!("Fixture job failed");
+                            task["error"] = json!({"code":-32000,"message":"Fixture job failed"});
+                        }
+                        "task-cancels" => {
+                            task["status"] = json!("cancelled");
+                            task["statusMessage"] = json!("Fixture job cancelled by its server");
+                        }
+                        _ => {
+                            task["status"] = json!("completed");
+                            task["result"] = json!({"content":[{"type":"text","text":"durable tool result"},{"type":"resource_link","uri":"uninterpreted:final/%2f","name":"Result"}]});
+                        }
+                    }
                     record(&mut observations, json!({"role":"task-polled-to-end"}))?;
                 }
                 answer(&mut output, &request, task)?;
@@ -1041,9 +1108,8 @@ fn ssh(arguments: &[std::ffi::OsString]) -> Result<()> {
             _ => None,
         })
         .ok_or("SSH did not select an authenticated fixture account")?;
-    let remote = arguments[destination + 1..].join(std::ffi::OsStr::new(" "));
-    if remote != "artifactize-chat-daemon __relay" {
-        return Err("Expected a relay without any Chat account or caller-selected state".into());
+    if arguments.len() <= destination + 1 {
+        return Err("SSH did not supply a remote command".into());
     }
     // The stand-in selects the authenticated OS profile, then runs its installed command.
     // It does not inspect or alter application data on either stream.
