@@ -826,6 +826,8 @@ pub struct Session {
     pub created_at: String,
     pub updated_at: String,
     pub running: bool,
+    /// The running turn waits on a person: a pending permission request or a blocking agent
+    /// question.
     pub waiting_permission: bool,
     pub outcome: Option<Outcome>,
     pub unseen: bool,

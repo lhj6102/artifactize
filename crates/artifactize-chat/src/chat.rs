@@ -411,7 +411,8 @@ pub struct Session {
     pub(crate) acp_binding: Option<AcpBinding>,
     /// Live ownership of a turn, read separately from the saved session.
     pub running: bool,
-    /// Derived live from `running && has_pending_permission`; never persisted in `Activity`.
+    /// Derived live while a turn runs and waits on a person: a pending permission request or a
+    /// blocking agent question (CC-TYPED); never persisted in `Activity`.
     pub waiting_permission: bool,
     /// Live ACP `configOptions` snapshot while a turn is running.
     pub live_config_options: Vec<ConfigOption>,

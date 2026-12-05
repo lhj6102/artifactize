@@ -590,7 +590,10 @@ export type ChatActivity =
 "idle" | 
 /**  A turn runs. */
 "running" | 
-/**  A turn runs and waits for an answer to a permission request. */
+/**
+ *  A turn runs and waits on a person: an answer to a permission request or to a blocking
+ *  agent question, which the library reports alike as `waiting_permission`.
+ */
 "waitingPermission";
 
 /**  The attachments an agent advertised it reads; a link goes to any agent. */

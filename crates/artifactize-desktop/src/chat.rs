@@ -322,12 +322,13 @@ pub enum ChatActivity {
     Idle,
     /// A turn runs.
     Running,
-    /// A turn runs and waits for an answer to a permission request.
+    /// A turn runs and waits on a person: an answer to a permission request or to a blocking
+    /// agent question, which the library reports alike as `waiting_permission`.
     WaitingPermission,
 }
 
 impl ChatActivity {
-    /// From the library's live flags; a permission waits only while its turn runs.
+    /// From the library's live flags; a permission or a question waits only while its turn runs.
     fn new(running: bool, waiting_permission: bool) -> Self {
         match (running, waiting_permission) {
             (false, _) => Self::Idle,
