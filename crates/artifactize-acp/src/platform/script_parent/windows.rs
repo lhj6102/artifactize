@@ -9,12 +9,21 @@ use windows_sys::Win32::{
         WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
     },
     System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
 };
 
 pub(super) fn verify(directory: &File) -> io::Result<()> {
+    verify_owner(directory, true)
+}
+
+pub(in crate::platform) fn verify_runtime(file: &File) -> io::Result<()> {
+    verify_owner(file, false)
+}
+
+fn verify_owner(directory: &File, trust_current_user: bool) -> io::Result<()> {
     let mut owner: PSID = ptr::null_mut();
     let mut acl: *mut ACL = ptr::null_mut();
     let mut descriptor = Local(ptr::null_mut());
@@ -44,7 +53,7 @@ pub(super) fn verify(directory: &File) -> io::Result<()> {
         // SAFETY: all SIDs come from a live descriptor or a validated string conversion.
         !candidate.is_null()
             && unsafe {
-                EqualSid(candidate, sid.0) != 0
+                (trust_current_user && EqualSid(candidate, sid.0) != 0)
                     || EqualSid(candidate, installer.0) != 0
                     || IsWellKnownSid(candidate, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(candidate, WinLocalSystemSid) != 0
@@ -91,8 +100,12 @@ pub(super) fn verify(directory: &File) -> io::Result<()> {
                     | WRITE_OWNER
                     | GENERIC_ALL
                     | GENERIC_WRITE;
-                if ace.Mask & REPLACE != 0 && !trusted((&raw const ace.SidStart).cast_mut().cast())
-                {
+                let rights = if trust_current_user {
+                    REPLACE
+                } else {
+                    REPLACE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA
+                };
+                if ace.Mask & rights != 0 && !trusted((&raw const ace.SidStart).cast_mut().cast()) {
                     return Err(super::unprotected());
                 }
             }
