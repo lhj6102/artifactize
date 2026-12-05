@@ -12,10 +12,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use tokio::sync::{Notify, watch};
@@ -27,16 +24,6 @@ use crate::{
     store::{Capacity, Claim, Execution, Receipts, Request},
     types::{EvalId, ExecutionId, ReuseKey, RunId},
 };
-
-/// Result broadcast to every Run that joined an in-flight execution.
-#[derive(Clone, Copy)]
-pub(crate) enum InFlightOutcome {
-    /// The producer settled this execution (GREEN, RED, or non-cancelled operational error).
-    Completed,
-    /// The producer yielded, was cancelled, or stopped without a reusable result; waiters
-    /// should re-run their claim pass to start or reuse cleanly.
-    Released,
-}
 
 /// Unique in-flight deduplication identity: reuse key + canonical serialized profile JSON.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,9 +41,26 @@ impl SharingKey {
     }
 }
 
-struct InFlightEntry {
-    execution_id: ExecutionId,
-    sender: watch::Sender<Option<InFlightOutcome>>,
+/// Two-phase state of an in-flight execution in memory so concurrent Runs never observe an
+/// uncommitted `execution_id` before SQLite `claim_execution` persists it (preventing
+/// `FOREIGN KEY constraint failed` races on `requests.execution_id`).
+enum InFlightState {
+    /// Producer is persisting the execution row in SQLite. Waiters receive `Some(Some(id))`
+    /// once committed, or `Some(None)` if rolled back (reuse/wait-human/error).
+    Reserving {
+        execution_id: ExecutionId,
+        notify: watch::Sender<Option<Option<ExecutionId>>>,
+    },
+    /// Execution row is committed in SQLite and actively running.
+    Committed(ExecutionId),
+}
+
+impl InFlightState {
+    fn execution_id(&self) -> &ExecutionId {
+        match self {
+            Self::Reserving { execution_id, .. } | Self::Committed(execution_id) => execution_id,
+        }
+    }
 }
 
 struct HeldMutex {
@@ -66,9 +70,25 @@ struct HeldMutex {
     tags: Vec<MutexTag>,
 }
 
+/// Serialized engine lifecycle state held inside `Mutex<Registry>` so idle shutdown and
+/// incoming submissions cannot race.
+enum Lifecycle {
+    Running { pending_submissions: usize },
+    ShuttingDown,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self::Running {
+            pending_submissions: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Registry {
-    in_flight: BTreeMap<SharingKey, InFlightEntry>,
+    lifecycle: Lifecycle,
+    in_flight: BTreeMap<SharingKey, InFlightState>,
     held_backends: BTreeMap<Backend, u32>,
     held_mutexes: Vec<HeldMutex>,
     active_runs: BTreeMap<RunId, CancellationToken>,
@@ -97,12 +117,21 @@ pub(crate) struct ExecutionLease {
 }
 
 impl ExecutionLease {
-    /// Settle the lease with a final execution outcome, waking all joined Runs immediately.
-    pub(crate) fn complete(mut self, outcome: InFlightOutcome) {
-        self.release_with(outcome);
+    /// Promote this reservation from `Reserving` to `Committed` after SQLite `claim_execution`
+    /// persists the execution row, releasing any concurrent claimers waiting on the key.
+    fn commit(&self) {
+        if let Some(sharing) = &self.sharing_key {
+            self.coordinator
+                .commit_in_flight(sharing, &self.execution_id);
+        }
     }
 
-    fn release_with(&mut self, outcome: InFlightOutcome) {
+    /// Release this lease explicitly after persisting settlement to SQLite, waking waiters.
+    pub(crate) fn complete(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
         if self.released {
             return;
         }
@@ -112,14 +141,13 @@ impl ExecutionLease {
             &self.execution_id,
             self.backend.as_ref(),
             self.has_mutex,
-            outcome,
         );
     }
 }
 
 impl Drop for ExecutionLease {
     fn drop(&mut self) {
-        self.release_with(InFlightOutcome::Released);
+        self.release_inner();
     }
 }
 
@@ -135,8 +163,6 @@ pub(crate) struct Coordinator {
     wake: watch::Sender<u64>,
     /// Wakes the idle shutdown watcher whenever active Runs or pending submissions change.
     activity: Notify,
-    pending_submissions: AtomicUsize,
-    shutting_down: AtomicBool,
 }
 
 impl Coordinator {
@@ -149,8 +175,6 @@ impl Coordinator {
             registry: Mutex::default(),
             wake,
             activity: Notify::new(),
-            pending_submissions: AtomicUsize::new(0),
-            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -167,23 +191,43 @@ impl Coordinator {
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        matches!(
+            self.registry.lock().unwrap().lifecycle,
+            Lifecycle::ShuttingDown
+        )
     }
 
     /// Atomically begin shutdown only if no Runs or pending submissions are active.
     pub(crate) fn try_begin_shutdown(&self) -> bool {
-        let registry = self.registry.lock().unwrap();
-        if registry.active_runs.is_empty() && self.pending_submissions.load(Ordering::SeqCst) == 0 {
-            self.shutting_down.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
+        let mut registry = self.registry.lock().unwrap();
+        match registry.lifecycle {
+            Lifecycle::Running {
+                pending_submissions: 0,
+            } if registry.active_runs.is_empty() => {
+                registry.lifecycle = Lifecycle::ShuttingDown;
+                true
+            }
+            Lifecycle::ShuttingDown => true,
+            _ => false,
         }
+    }
+
+    /// Force transition to shutting down (e.g. fatal listener error or removed state dir),
+    /// rejecting any new submissions while active Runs drain.
+    pub(crate) fn begin_draining(&self) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.lifecycle = Lifecycle::ShuttingDown;
     }
 
     pub(crate) fn is_idle(&self) -> bool {
         let registry = self.registry.lock().unwrap();
-        registry.active_runs.is_empty() && self.pending_submissions.load(Ordering::SeqCst) == 0
+        registry.active_runs.is_empty()
+            && matches!(
+                registry.lifecycle,
+                Lifecycle::Running {
+                    pending_submissions: 0
+                } | Lifecycle::ShuttingDown
+            )
     }
 
     pub(crate) fn activity_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -200,16 +244,20 @@ impl Coordinator {
     }
 
     pub(crate) fn begin_submission(self: &Arc<Self>) -> Option<SubmissionGuard> {
-        self.pending_submissions.fetch_add(1, Ordering::SeqCst);
-        if self.shutting_down.load(Ordering::SeqCst) {
-            self.pending_submissions.fetch_sub(1, Ordering::SeqCst);
-            self.activity.notify_waiters();
-            return None;
+        let mut registry = self.registry.lock().unwrap();
+        match &mut registry.lifecycle {
+            Lifecycle::Running {
+                pending_submissions,
+            } => {
+                *pending_submissions += 1;
+                drop(registry);
+                self.activity.notify_waiters();
+                Some(SubmissionGuard {
+                    coordinator: self.clone(),
+                })
+            }
+            Lifecycle::ShuttingDown => None,
         }
-        self.activity.notify_waiters();
-        Some(SubmissionGuard {
-            coordinator: self.clone(),
-        })
     }
 
     pub(crate) fn register_run(&self, id: RunId, cancellation: CancellationToken) {
@@ -233,6 +281,45 @@ impl Coordinator {
             true
         } else {
             false
+        }
+    }
+
+    /// Cancel every currently active Run (used when the engine must shut down abruptly).
+    pub(crate) fn cancel_all_active(&self) {
+        let tokens: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .active_runs
+            .values()
+            .cloned()
+            .collect();
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    fn commit_in_flight(&self, sharing_key: &SharingKey, execution_id: &ExecutionId) {
+        let notify = {
+            let mut registry = self.registry.lock().unwrap();
+            match registry.in_flight.get(sharing_key) {
+                Some(InFlightState::Reserving {
+                    execution_id: current,
+                    ..
+                }) if current == execution_id => {
+                    let Some(InFlightState::Reserving { notify, .. }) = registry.in_flight.insert(
+                        sharing_key.clone(),
+                        InFlightState::Committed(execution_id.clone()),
+                    ) else {
+                        unreachable!()
+                    };
+                    Some(notify)
+                }
+                _ => None,
+            }
+        };
+        if let Some(notify) = notify {
+            let _ = notify.send(Some(Some(execution_id.clone())));
         }
     }
 
@@ -272,7 +359,7 @@ impl Coordinator {
                 registry
                     .in_flight
                     .values()
-                    .any(|entry| &entry.execution_id == joined_id)
+                    .any(|entry| matches!(entry, InFlightState::Committed(id) if id == joined_id))
             };
             if still_in_flight {
                 return Ok(EngineClaim::Wait(joined_id.clone()));
@@ -307,83 +394,106 @@ impl Coordinator {
         }
 
         // 3. In-memory single-owner deduplication, mutex, and backend slot arbitration.
+        let mut capacity = capacity;
         let backend_limit = capacity.as_ref().map(|cap| cap.limit);
         let backend = backend_limit.and_then(|_| execution.options.backend.clone());
         let has_mutex = !execution.options.mutex.is_empty();
-        let reserved = {
-            let mut registry = self.registry.lock().unwrap();
-            // Deduplicate identical in-flight evals across concurrent Runs in memory.
-            if let Some(sharing) = &sharing_key
-                && let Some(entry) = registry.in_flight.get(sharing)
-            {
-                return Ok(EngineClaim::Wait(entry.execution_id.clone()));
-            }
-            if !allow_start {
-                None
-            } else {
-                // Check backend stop before reserving a slot.
-                if let Some(capacity) = capacity
-                    && (capacity.stopped)()
+        let reserved = loop {
+            let pending_wait =
                 {
-                    return Ok(EngineClaim::BudgetExhausted);
-                }
-                // Check in-memory mutex tag conflicts.
-                if has_mutex {
-                    for held in &registry.held_mutexes {
-                        if execution
-                            .options
-                            .mutex
-                            .iter()
-                            .any(|tag| held.tags.iter().any(|existing| tag.conflicts(existing)))
+                    let mut registry = self.registry.lock().unwrap();
+                    // Deduplicate identical in-flight evals across concurrent Runs in memory.
+                    // Never expose an uncommitted `execution_id`: if another task is still
+                    // persisting its claim in SQLite, wait for that reservation to commit or roll back.
+                    if let Some(sharing) = &sharing_key
+                        && let Some(entry) = registry.in_flight.get(sharing)
+                    {
+                        match entry {
+                            InFlightState::Committed(id) => {
+                                return Ok(EngineClaim::Wait(id.clone()));
+                            }
+                            InFlightState::Reserving { notify, .. } => Some(notify.subscribe()),
+                        }
+                    } else {
+                        if !allow_start {
+                            break None;
+                        }
+                        // Check backend stop before reserving a slot.
+                        if let Some(cap) = capacity.take()
+                            && (cap.stopped)()
                         {
-                            return Ok(EngineClaim::Mutex {
-                                eval_id: held.eval_id.clone(),
-                                run_id: held.run_id.clone(),
+                            return Ok(EngineClaim::BudgetExhausted);
+                        }
+                        // Check in-memory mutex tag conflicts.
+                        if has_mutex {
+                            for held in &registry.held_mutexes {
+                                if execution.options.mutex.iter().any(|tag| {
+                                    held.tags.iter().any(|existing| tag.conflicts(existing))
+                                }) {
+                                    return Ok(EngineClaim::Mutex {
+                                        eval_id: held.eval_id.clone(),
+                                        run_id: held.run_id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        // Check in-memory backend slot limit.
+                        if let (Some(backend_name), Some(limit)) = (&backend, backend_limit) {
+                            let held = registry
+                                .held_backends
+                                .get(backend_name)
+                                .copied()
+                                .unwrap_or(0);
+                            if held >= limit {
+                                return Ok(EngineClaim::Full);
+                            }
+                            *registry
+                                .held_backends
+                                .entry(backend_name.clone())
+                                .or_insert(0) += 1;
+                        }
+                        if has_mutex {
+                            registry.held_mutexes.push(HeldMutex {
+                                execution_id: execution.id.clone(),
+                                eval_id: execution.provenance.eval_id.clone(),
+                                run_id: execution.provenance.run_id.clone(),
+                                tags: execution.options.mutex.clone(),
                             });
                         }
-                    }
-                }
-                // Check in-memory backend slot limit.
-                if let (Some(backend_name), Some(limit)) = (&backend, backend_limit) {
-                    let held = registry
-                        .held_backends
-                        .get(backend_name)
-                        .copied()
-                        .unwrap_or(0);
-                    if held >= limit {
-                        return Ok(EngineClaim::Full);
-                    }
-                    *registry
-                        .held_backends
-                        .entry(backend_name.clone())
-                        .or_insert(0) += 1;
-                }
-                if has_mutex {
-                    registry.held_mutexes.push(HeldMutex {
-                        execution_id: execution.id.clone(),
-                        eval_id: execution.provenance.eval_id.clone(),
-                        run_id: execution.provenance.run_id.clone(),
-                        tags: execution.options.mutex.clone(),
-                    });
-                }
-                if let Some(sharing) = &sharing_key {
-                    let (sender, _) = watch::channel(None);
-                    registry.in_flight.insert(
-                        sharing.clone(),
-                        InFlightEntry {
+                        if let Some(sharing) = &sharing_key {
+                            let (notify, _) = watch::channel(None);
+                            registry.in_flight.insert(
+                                sharing.clone(),
+                                InFlightState::Reserving {
+                                    execution_id: execution.id.clone(),
+                                    notify,
+                                },
+                            );
+                        }
+                        break Some(ExecutionLease {
+                            coordinator: self.clone(),
+                            sharing_key: sharing_key.clone(),
                             execution_id: execution.id.clone(),
-                            sender,
-                        },
-                    );
+                            backend: backend.clone(),
+                            has_mutex,
+                            released: false,
+                        });
+                    }
+                };
+            if let Some(mut rx) = pending_wait {
+                if let Ok(resolved) = rx.wait_for(|state| state.is_some()).await
+                    && let Some(Some(committed_id)) = resolved.as_ref()
+                {
+                    return Ok(EngineClaim::Wait(committed_id.clone()));
                 }
-                Some(ExecutionLease {
-                    coordinator: self.clone(),
-                    sharing_key: sharing_key.clone(),
-                    execution_id: execution.id.clone(),
-                    backend: backend.clone(),
-                    has_mutex,
-                    released: false,
-                })
+                // Reservation rolled back (e.g. producer hit Reuse / WaitHuman / error);
+                // retry the claim loop cleanly so we observe the real DB state.
+                if request.execution_id.is_none()
+                    && let Some(key) = execution.key.as_ref().filter(|_| keyed)
+                    && let Some(cached) = self.receipts.lookup_cached(key).await?
+                {
+                    return Ok(EngineClaim::Reuse(Box::new(cached)));
+                }
             }
         };
 
@@ -408,6 +518,7 @@ impl Coordinator {
         match db_claim {
             Ok(Claim::Owned) => {
                 let lease = reserved.expect("allow_start was true when DB returned Owned");
+                lease.commit();
                 Ok(EngineClaim::Owned(lease))
             }
             Ok(other) => {
@@ -436,9 +547,8 @@ impl Coordinator {
         execution_id: &ExecutionId,
         backend: Option<&Backend>,
         has_mutex: bool,
-        outcome: InFlightOutcome,
     ) {
-        let sender = {
+        let aborted_notify = {
             let mut registry = self.registry.lock().unwrap();
             if let Some(backend) = backend
                 && let Some(count) = registry.held_backends.get_mut(backend)
@@ -457,16 +567,19 @@ impl Coordinator {
                 if registry
                     .in_flight
                     .get(key)
-                    .is_some_and(|entry| &entry.execution_id == execution_id)
+                    .is_some_and(|entry| entry.execution_id() == execution_id)
                 {
-                    registry.in_flight.remove(key).map(|entry| entry.sender)
+                    match registry.in_flight.remove(key) {
+                        Some(InFlightState::Reserving { notify, .. }) => Some(notify),
+                        _ => None,
+                    }
                 } else {
                     None
                 }
             })
         };
-        if let Some(sender) = sender {
-            let _ = sender.send(Some(outcome));
+        if let Some(notify) = aborted_notify {
+            let _ = notify.send(Some(None));
         }
         self.wake.send_modify(|generation| {
             *generation = generation.wrapping_add(1);
@@ -482,9 +595,15 @@ pub(crate) struct SubmissionGuard {
 
 impl Drop for SubmissionGuard {
     fn drop(&mut self) {
-        self.coordinator
-            .pending_submissions
-            .fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut registry = self.coordinator.registry.lock().unwrap();
+            if let Lifecycle::Running {
+                pending_submissions,
+            } = &mut registry.lifecycle
+            {
+                *pending_submissions = pending_submissions.saturating_sub(1);
+            }
+        }
         self.coordinator.activity.notify_waiters();
     }
 }
@@ -502,6 +621,7 @@ mod tests {
     fn sample_execution(
         id: &str,
         run_id: &str,
+        repo: &std::path::Path,
         key: Option<ReuseKey>,
         backend: Option<Backend>,
         mutex: Vec<MutexTag>,
@@ -533,7 +653,7 @@ mod tests {
             },
             usage: None,
             provenance: Provenance {
-                repo_path: PathBuf::from("/tmp/repo"),
+                repo_path: repo.to_path_buf(),
                 run_id: run_id.parse().unwrap(),
                 request_id: format!("{run_id}-1").parse::<RequestId>().unwrap(),
                 eval_id: "app/check".parse().unwrap(),
@@ -603,7 +723,7 @@ mod tests {
         }
     }
 
-    fn sample_run(id: &str, state: &std::path::Path) -> crate::store::Run {
+    fn sample_run(id: &str, repo: &std::path::Path, state: &std::path::Path) -> crate::store::Run {
         crate::store::Run {
             modes: Default::default(),
             control: None,
@@ -612,7 +732,7 @@ mod tests {
             origin: None,
             comment: None,
             id: id.parse().unwrap(),
-            repo_path: PathBuf::from("/tmp/repo"),
+            repo_path: repo.to_path_buf(),
             repository: Default::default(),
             state_dir: state.to_path_buf(),
             state: crate::store::RunState::Running,
@@ -638,6 +758,7 @@ mod tests {
     async fn coordinator_deduplicates_and_arbitrates_capacity_and_mutex_in_memory() {
         let root = crate::test_os::tempdir();
         let state = root.path().join("state");
+        let repo = root.path().join("repo");
         let receipts = Receipts::open_state(&state).await.unwrap();
         let owner = crate::process::child_identity(std::process::id()).unwrap();
         let coordinator = Coordinator::new(state.clone(), owner, receipts);
@@ -645,14 +766,33 @@ mod tests {
         let key: ReuseKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .parse()
             .unwrap();
-        let exec1 = sample_execution("exec-1", "run-1", Some(key.clone()), None, vec![], owner);
+        let exec1 = sample_execution(
+            "exec-1",
+            "run-1",
+            &repo,
+            Some(key.clone()),
+            None,
+            vec![],
+            owner,
+        );
         let req1 = sample_request("run-1", Some(key.clone()));
-        let exec2 = sample_execution("exec-2", "run-2", Some(key.clone()), None, vec![], owner);
+        let exec2 = sample_execution(
+            "exec-2",
+            "run-2",
+            &repo,
+            Some(key.clone()),
+            None,
+            vec![],
+            owner,
+        );
         let req2 = sample_request("run-2", Some(key));
         for (run_id, req) in [("run-1", &req1), ("run-2", &req2)] {
             coordinator
                 .receipts()
-                .create_run(&sample_run(run_id, &state), std::slice::from_ref(req))
+                .create_run(
+                    &sample_run(run_id, &repo, &state),
+                    std::slice::from_ref(req),
+                )
                 .await
                 .unwrap();
         }
@@ -703,18 +843,30 @@ mod tests {
         let b1 = sample_execution(
             "exec-b1",
             "run-b1",
+            &repo,
             None,
             Some(backend.clone()),
             vec![],
             owner,
         );
         let rb1 = sample_request("run-b1", None);
-        let b2 = sample_execution("exec-b2", "run-b2", None, Some(backend), vec![], owner);
+        let b2 = sample_execution(
+            "exec-b2",
+            "run-b2",
+            &repo,
+            None,
+            Some(backend),
+            vec![],
+            owner,
+        );
         let rb2 = sample_request("run-b2", None);
         for (run_id, req) in [("run-b1", &rb1), ("run-b2", &rb2)] {
             coordinator
                 .receipts()
-                .create_run(&sample_run(run_id, &state), std::slice::from_ref(req))
+                .create_run(
+                    &sample_run(run_id, &repo, &state),
+                    std::slice::from_ref(req),
+                )
                 .await
                 .unwrap();
         }
@@ -764,14 +916,25 @@ mod tests {
 
         // Mutex tag arbitration
         let tag: MutexTag = "use-computer:display".parse().unwrap();
-        let m1 = sample_execution("exec-m1", "run-m1", None, None, vec![tag.clone()], owner);
+        let m1 = sample_execution(
+            "exec-m1",
+            "run-m1",
+            &repo,
+            None,
+            None,
+            vec![tag.clone()],
+            owner,
+        );
         let rm1 = sample_request("run-m1", None);
-        let m2 = sample_execution("exec-m2", "run-m2", None, None, vec![tag], owner);
+        let m2 = sample_execution("exec-m2", "run-m2", &repo, None, None, vec![tag], owner);
         let rm2 = sample_request("run-m2", None);
         for (run_id, req) in [("run-m1", &rm1), ("run-m2", &rm2)] {
             coordinator
                 .receipts()
-                .create_run(&sample_run(run_id, &state), std::slice::from_ref(req))
+                .create_run(
+                    &sample_run(run_id, &repo, &state),
+                    std::slice::from_ref(req),
+                )
                 .await
                 .unwrap();
         }
@@ -830,6 +993,165 @@ mod tests {
         assert!(coordinator.try_begin_shutdown());
         assert!(coordinator.is_shutting_down());
         assert!(coordinator.begin_submission().is_none());
+
+        let receipts = coordinator.receipts().clone();
+        drop(coordinator);
+        receipts.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_phase_reservation_hides_uncommitted_ids_and_recovers_on_rollback() {
+        let dir = crate::test_os::tempdir();
+        let state = dir.path().join("state");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let receipts = Receipts::open(&state, &repo).await.unwrap();
+        let owner = crate::process::child_identity(std::process::id()).unwrap();
+        let coordinator = Coordinator::new(state.clone(), owner, receipts);
+        let key: ReuseKey = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .parse()
+            .unwrap();
+        let profile = StoredProfile::Runtime {
+            command: "true".into(),
+            args: Vec::new(),
+            timeout_ms: Field::Missing,
+        };
+        let sharing = SharingKey {
+            reuse_key: key.clone(),
+            profile_json: serde_json::to_string(&profile).unwrap(),
+        };
+
+        // Case 1: While producer is in `Reserving`, a concurrent waiter blocks until commit
+        // and only then receives `EngineClaim::Wait(committed_id)`.
+        let r1 = sample_request("run-tp1", Some(key.clone()));
+        let r2 = sample_request("run-tp2", Some(key.clone()));
+        for (run_id, req) in [("run-tp1", &r1), ("run-tp2", &r2)] {
+            coordinator
+                .receipts()
+                .create_run(
+                    &sample_run(run_id, &repo, &state),
+                    std::slice::from_ref(req),
+                )
+                .await
+                .unwrap();
+        }
+        let e1 = sample_execution(
+            "exec-tp1",
+            "run-tp1",
+            &repo,
+            Some(key.clone()),
+            None,
+            Vec::new(),
+            owner,
+        );
+        let e2 = sample_execution(
+            "exec-tp2",
+            "run-tp2",
+            &repo,
+            Some(key.clone()),
+            None,
+            Vec::new(),
+            owner,
+        );
+        let (notify, _) = watch::channel(None);
+        {
+            let mut reg = coordinator.registry.lock().unwrap();
+            reg.in_flight.insert(
+                sharing.clone(),
+                InFlightState::Reserving {
+                    execution_id: e1.id.clone(),
+                    notify,
+                },
+            );
+        }
+        let waiter_coord = coordinator.clone();
+        let waiter_e2 = e2.clone();
+        let waiter_r2 = r2.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_coord
+                .claim(None, true, &waiter_e2, &waiter_r2, true, None)
+                .await
+                .unwrap()
+        });
+        // Yield so waiter subscribes while still in `Reserving`.
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter must not observe an uncommitted execution_id"
+        );
+        let lease = ExecutionLease {
+            coordinator: coordinator.clone(),
+            sharing_key: Some(sharing.clone()),
+            execution_id: e1.id.clone(),
+            backend: None,
+            has_mutex: false,
+            released: false,
+        };
+        lease.commit();
+        match waiter.await.unwrap() {
+            EngineClaim::Wait(id) => assert_eq!(id, e1.id),
+            _ => panic!("expected Wait after commit"),
+        }
+        drop(lease);
+
+        // Case 2: If a reserving producer rolls back without committing, the waiter wakes
+        // up, retries, and cleanly acquires `EngineClaim::Owned`.
+        let (notify2, _) = watch::channel(None);
+        {
+            let mut reg = coordinator.registry.lock().unwrap();
+            reg.in_flight.insert(
+                sharing.clone(),
+                InFlightState::Reserving {
+                    execution_id: e1.id.clone(),
+                    notify: notify2,
+                },
+            );
+        }
+        let rollback_lease = ExecutionLease {
+            coordinator: coordinator.clone(),
+            sharing_key: Some(sharing),
+            execution_id: e1.id.clone(),
+            backend: None,
+            has_mutex: false,
+            released: false,
+        };
+        let waiter_coord = coordinator.clone();
+        let waiter_e2 = e2.clone();
+        let waiter_r2 = r2.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_coord
+                .claim(None, true, &waiter_e2, &waiter_r2, true, None)
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        // Drop without committing -> notifies `Some(None)` so waiter retries and owns it.
+        drop(rollback_lease);
+        let owned_lease = match waiter.await.unwrap() {
+            EngineClaim::Owned(lease) => lease,
+            _ => panic!("expected Owned after producer rollback"),
+        };
+        let mut done_e2 = e2;
+        let mut done_r2 = r2;
+        let result = crate::store::ExecutionResult::Runtime(crate::store::RuntimeResult::exited(
+            0,
+            String::new,
+            std::time::Duration::ZERO,
+        ));
+        let at = crate::broker::now();
+        done_e2.state = ExecutionState::Completed {
+            result: result.clone(),
+            at,
+        };
+        done_r2.execution_id = Some(done_e2.id.clone());
+        done_r2.state = RequestState::completed(result, at);
+        coordinator
+            .receipts()
+            .complete_execution(&done_e2, &done_r2)
+            .await
+            .unwrap();
+        owned_lease.complete();
 
         let receipts = coordinator.receipts().clone();
         drop(coordinator);

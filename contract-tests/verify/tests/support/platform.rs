@@ -43,19 +43,29 @@ pub(crate) fn interrupt(pid: u32) -> io::Result<()> {
 /// Terminate a fixture-owned process unexpectedly to verify crash recovery.
 pub(crate) fn kill_process(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
-    // SAFETY: the caller passes the live fixture engine PID it observed from the state.
-    let killed = unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 };
+    {
+        // SAFETY: the caller passes the live fixture engine PID it observed from the state.
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 } {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
     #[cfg(windows)]
-    let killed = {
+    {
         let status = Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()?;
-        status.success()
-    };
-    if killed {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "taskkill failed for pid {pid} with {status}"
+            )))
+        }
     }
 }
 

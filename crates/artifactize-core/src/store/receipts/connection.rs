@@ -136,6 +136,15 @@ pub(crate) struct NotifyingConnection {
 }
 impl NotifyingConnection {
     pub(in crate::store) async fn finish<T>(self, result: Result<T, String>) -> Result<T, String> {
+        if self.writes.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let _ = self
+                .inner
+                .call(|db| -> Result<(), rusqlite::Error> {
+                    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    Ok(())
+                })
+                .await;
+        }
         store::connection::finish(self.inner, result).await
     }
     pub(crate) fn new(inner: Connection, state: &Path) -> Self {
@@ -254,9 +263,25 @@ impl Receipts {
                         )?;
                         transaction.pragma_update(None, "user_version", STATE_SCHEMA_VERSION)?;
                     }
-                    transaction.execute_batch(store::migrations::REQUEST_LIST_INDEX)?;
-                    transaction.execute_batch(store::migrations::PERFORMANCE_INDEXES)?;
                     transaction.commit()?;
+                    // Create each missing additive index in its own short IMMEDIATE transaction
+                    // followed by a PASSIVE WAL checkpoint so upgrading a large database never
+                    // builds all indexes inside one giant write transaction.
+                    for (name, sql) in store::migrations::ADDITIVE_INDEXES {
+                        let exists: bool = db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                            [name],
+                            |row| row.get(0),
+                        )?;
+                        if !exists {
+                            let tx = db.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
+                            tx.execute_batch(sql)?;
+                            tx.commit()?;
+                            let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        }
+                    }
                     Ok(())
                 })
                 .await;
@@ -358,7 +383,7 @@ pub(in crate::store) fn schema_initialized(
 /// Reject non-regular state files and an unsupported database schema without creating or
 /// modifying any files on disk.
 pub(crate) fn check_existing_state(state: &Path) -> Result<(), String> {
-    match state_schema(state)? {
+    match read_schema_version_readonly(state)? {
         Some(version)
             if version != 0
                 && !(store::migrations::FIRST_VERSION..=STATE_SCHEMA_VERSION)
@@ -385,27 +410,35 @@ pub(in crate::store) fn check_files(state: &Path) -> Result<(), String> {
     }
 }
 
-/// The state database's schema version, read without creating it; `None` without a database.
-/// `doctor` reports it.
-pub fn state_schema(state: &Path) -> Result<Option<u32>, String> {
+/// Read `user_version` strictly read-only without running schema upgrades or creating files.
+fn read_schema_version_readonly(state: &Path) -> Result<Option<u32>, String> {
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     regular_files(&state)?;
     let database = state.join(DATABASE);
     if !crate::platform::paths::target_exists(&database).map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let read = || -> Result<u32, rusqlite::Error> {
-        let db = rusqlite::Connection::open_with_flags(
-            &database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        store::wait_when_busy(&db)?;
-        db.pragma_query_value(None, "user_version", |row| row.get(0))
+    let db = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    store::wait_when_busy(&db).map_err(|e| e.to_string())?;
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// The state database's schema version, read without creating it; `None` without a database.
+/// `doctor` reports it.
+pub fn state_schema(state: &Path) -> Result<Option<u32>, String> {
+    let Some(version) = read_schema_version_readonly(state)? else {
+        return Ok(None);
     };
-    let version = read().map_err(|e| e.to_string())?;
     if (store::migrations::FIRST_VERSION..STATE_SCHEMA_VERSION).contains(&version) {
+        let state = canonical_target(state).map_err(|e| e.to_string())?;
         store::migrations::open_existing(&state)?;
-        return read().map(Some).map_err(|e| e.to_string());
+        return read_schema_version_readonly(&state);
     }
     Ok(Some(version))
 }

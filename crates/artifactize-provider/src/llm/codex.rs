@@ -82,6 +82,7 @@ pub struct Codex {
     /// The validated API root; text only where the HTTP adapter wants it.
     base: reqwest::Url,
     location: Result<crate::auth::Location, String>,
+    env: crate::platform::Env,
     http: reqwest::Client,
     /// Keep used and rotated credentials protected even after a later rotation removes them.
     known: std::sync::Mutex<crate::secret::Inventory>,
@@ -92,11 +93,13 @@ impl Codex {
         model: &crate::names::ModelId,
         base: reqwest::Url,
         location: Result<crate::auth::Location, String>,
+        env: crate::platform::Env,
     ) -> Result<Self, String> {
         Ok(Self {
             model: model.clone(),
             base,
             location,
+            env,
             http: super::http_client()?,
             known: std::sync::Mutex::default(),
         })
@@ -110,12 +113,12 @@ impl Codex {
     /// Callers must never print or log the token it carries.
     pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
         let location = self.location.as_ref().map_err(String::as_str);
-        let before = crate::secret::Inventory::read(None);
+        let before = crate::secret::Inventory::read_in(None, &self.env);
         self.known
             .lock()
             .expect("known credentials lock")
             .merge(before);
-        let token = auth::access_token(location).await?;
+        let token = auth::access_token_in(location, &self.env).await?;
         {
             let mut known = self.known.lock().expect("known credentials lock");
             known.include(token.access_token.clone());

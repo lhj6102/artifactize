@@ -590,6 +590,8 @@ async fn concurrent_overlapping_verifies_deduplicate_shared_evals_without_lock_e
     let project = Project::new();
     let mut declarations = String::new();
     declarations.push_str(&artifact("shared", &runtime("check", "gate-count")));
+    // Six simultaneous submissions (mixing CLI and library entry points) exceed typical dual-run
+    // contention while keeping CI fixture memory and process spawn overhead modest.
     const CONCURRENT: usize = 6;
     for index in 0..CONCURRENT {
         let name = format!("leaf-{index}");

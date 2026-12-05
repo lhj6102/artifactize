@@ -73,7 +73,14 @@ impl Inventory {
     /// Read the credentials of this profile without authenticating, refreshing, or initiating
     /// HTTP: the saved API keys and custom keys, and the tokens of the Codex CLI's own store.
     pub fn read(providers: Option<&crate::auth::Location>) -> Self {
-        Self::read_values(providers).unwrap_or_else(|_| Self::withheld())
+        Self::read_in(providers, &crate::platform::Env::process())
+    }
+
+    pub(crate) fn read_in(
+        providers: Option<&crate::auth::Location>,
+        env: &crate::platform::Env,
+    ) -> Self {
+        Self::read_values_in(providers, env).unwrap_or_else(|_| Self::withheld())
     }
 
     /// Read credentials for a boundary that must report an unavailable inventory.
@@ -82,12 +89,15 @@ impl Inventory {
         if let Some(location) = providers {
             location.refusal(crate::auth::providers::FILE)?;
         }
-        Self::read_values(providers)
+        Self::read_values_in(providers, &crate::platform::Env::process())
     }
 
-    fn read_values(providers: Option<&crate::auth::Location>) -> Result<Self, String> {
-        let providers = crate::auth::providers::secret_values(providers)?;
-        let codex = crate::auth::codex::secret_values()?;
+    fn read_values_in(
+        providers: Option<&crate::auth::Location>,
+        env: &crate::platform::Env,
+    ) -> Result<Self, String> {
+        let providers = crate::auth::providers::secret_values_in(providers, env)?;
+        let codex = crate::auth::codex::secret_values_in(env)?;
         Ok(Self::new(providers.chain(codex)))
     }
 

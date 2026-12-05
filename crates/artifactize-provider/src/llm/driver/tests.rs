@@ -171,6 +171,7 @@ async fn rotated_keys_are_removed_from_failures_unavailable_replies_and_tool_eve
                     base: server.base.parse().unwrap(),
                     key: None,
                     location: Some(location.clone()),
+                    env: crate::platform::Env::process(),
                 },
                 &model,
                 Ok(location.clone()),

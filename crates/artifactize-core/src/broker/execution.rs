@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -43,6 +45,7 @@ pub(super) async fn execute(
     cancellation: CancellationToken,
     deferred_human: bool,
     lease: Option<crate::runs::engine::ExecutionLease>,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Result<Request, String> {
     if matches!(prepared, Ok(Prepared::Human)) && !cancellation.is_cancelled() {
         request.state = if deferred_human {
@@ -79,7 +82,7 @@ pub(super) async fn execute(
                 .find(|eval| eval.id == request.eval_id)
                 .expect("included eval");
             let mut recorder = agent::session::Recorder::new(saving.as_ref(), &request, &session);
-            let review = agent::execute(
+            let review = agent::execute_with_env(
                 &config,
                 eval,
                 &run_dir,
@@ -87,6 +90,7 @@ pub(super) async fn execute(
                 &mut recorder,
                 cancellation.clone(),
                 &tools,
+                caller_env.clone(),
             )
             .await;
             let cleaned = tools.close().await;
@@ -152,7 +156,16 @@ pub(super) async fn execute(
             .iter()
             .find(|eval| eval.id == request.eval_id)
             .expect("included eval");
-        match cache::recheck(&config, eval, &run_dir, parallelism, cancellation.clone()).await {
+        match cache::recheck_with_env(
+            &config,
+            eval,
+            &run_dir,
+            parallelism,
+            cancellation.clone(),
+            caller_env.clone(),
+        )
+        .await
+        {
             Ok(Some(value)) if &value == expected => outcome,
             Ok(_) => Err((
                 "Fingerprint changed during review.".into(),
@@ -177,12 +190,13 @@ pub(super) async fn execute(
             .find(|eval| eval.id == request.eval_id)
             .expect("included eval");
         if cache::live_input(&config, eval).is_some() {
-            match cache::recheck_observations(
+            match cache::recheck_observations_with_env(
                 &config,
                 &request.fingerprints,
                 &run_dir,
                 parallelism,
                 cancellation.clone(),
+                caller_env.clone(),
             )
             .await
             {
@@ -227,16 +241,7 @@ pub(super) async fn execute(
     stops.record(&request);
     receipts.complete_execution(&execution, &request).await?;
     if let Some(lease) = lease {
-        let outcome = if execution.verdict().is_some()
-            || !matches!(
-                execution.error_code(),
-                Some(crate::types::FailureCode::Cancelled | crate::types::FailureCode::OwnerDied)
-            ) {
-            crate::runs::engine::InFlightOutcome::Completed
-        } else {
-            crate::runs::engine::InFlightOutcome::Released
-        };
-        lease.complete(outcome);
+        lease.complete();
     }
     Ok(request)
 }

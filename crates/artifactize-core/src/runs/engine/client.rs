@@ -29,7 +29,10 @@ struct Connected {
     stream: Stream,
 }
 
-async fn connect_once(endpoint: &EngineEndpoint) -> Result<Handshake, std::io::Error> {
+async fn connect_once(
+    endpoint: &EngineEndpoint,
+    request_idle_shutdown_on_mismatch: bool,
+) -> Result<Handshake, std::io::Error> {
     let mut stream = endpoint.connect().await?;
     write_frame(
         &mut stream,
@@ -45,7 +48,18 @@ async fn connect_once(endpoint: &EngineEndpoint) -> Result<Handshake, std::io::E
             version: VERSION, ..
         } => Handshake::Ready(Connected { stream }),
         ServerFrame::Welcome { version, .. } => Handshake::Incompatible(version),
-        ServerFrame::Incompatible { server_version } => Handshake::Incompatible(server_version),
+        ServerFrame::Incompatible { server_version } => {
+            if request_idle_shutdown_on_mismatch
+                && write_frame(&mut stream, &ClientFrame::ShutdownIfIdle)
+                    .await
+                    .is_ok()
+                && matches!(read_frame(&mut stream).await, Ok(ServerFrame::Ack))
+            {
+                Handshake::ShuttingDown
+            } else {
+                Handshake::Incompatible(server_version)
+            }
+        }
         ServerFrame::ShuttingDown => Handshake::ShuttingDown,
         other => {
             return Err(std::io::Error::other(format!(
@@ -62,7 +76,7 @@ enum Handshake {
 }
 
 async fn try_connect_existing(endpoint: &EngineEndpoint) -> Result<Option<Connected>, String> {
-    match tokio::time::timeout(RPC_TIMEOUT, connect_once(endpoint)).await {
+    match tokio::time::timeout(RPC_TIMEOUT, connect_once(endpoint, false)).await {
         Ok(Ok(Handshake::Ready(connected))) => Ok(Some(connected)),
         Ok(Ok(Handshake::ShuttingDown)) | Ok(Err(_)) | Err(_) => Ok(None),
         Ok(Ok(Handshake::Incompatible(server_version))) => Err(format!(
@@ -79,23 +93,23 @@ async fn connect_or_start(context: &Context) -> Result<Connected, String> {
     let mut backoff = RETRY_INITIAL;
     let mut last_spawn: Option<tokio::time::Instant> = None;
     loop {
-        match tokio::time::timeout(RPC_TIMEOUT, connect_once(&endpoint)).await {
+        match tokio::time::timeout(RPC_TIMEOUT, connect_once(&endpoint, true)).await {
             Ok(Ok(Handshake::Ready(connected))) => return Ok(connected),
             Ok(Ok(Handshake::ShuttingDown)) => {
-                // Engine is draining to idle; retry until it releases its lock and restart.
+                // Engine is draining to idle (or accepted an upgrade shutdown); retry until
+                // it releases `engine.lock` and restart cleanly.
                 last_spawn = None;
             }
             Ok(Ok(Handshake::Incompatible(server_version))) => {
-                if try_shutdown_idle(&endpoint).await {
-                    last_spawn = None;
-                } else {
-                    return Err(format!(
-                        "Verify engine protocol mismatch: client expects version {VERSION}, running engine serves version {server_version} and has active Runs."
-                    ));
-                }
+                return Err(format!(
+                    "Verify engine protocol mismatch: client expects version {VERSION}, running engine serves version {server_version} and has active Runs."
+                ));
             }
             Ok(Err(_)) => {
-                if last_spawn.is_none_or(|at| at.elapsed() >= RESPAWN_AFTER) {
+                // Never spawn storms while an already-starting engine holds `engine.lock`.
+                if last_spawn.is_none_or(|at| at.elapsed() >= RESPAWN_AFTER)
+                    && !endpoint.is_locked()
+                {
                     process::launch_engine(&context.executable, &context.state, &context.repo)
                         .map_err(|error| format!("Verify engine handoff failed: {error}"))?;
                     last_spawn = Some(tokio::time::Instant::now());
@@ -111,32 +125,6 @@ async fn connect_or_start(context: &Context) -> Result<Connected, String> {
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(RETRY_CAP);
     }
-}
-
-async fn try_shutdown_idle(endpoint: &EngineEndpoint) -> bool {
-    let Ok(mut stream) = endpoint.connect().await else {
-        return false;
-    };
-    if write_frame(
-        &mut stream,
-        &ClientFrame::Hello {
-            version: VERSION,
-            identity: endpoint.identity.clone(),
-        },
-    )
-    .await
-    .is_err()
-    {
-        return false;
-    }
-    let _reply: Result<ServerFrame, _> = read_frame(&mut stream).await;
-    if write_frame(&mut stream, &ClientFrame::ShutdownIfIdle)
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    matches!(read_frame(&mut stream).await, Ok(ServerFrame::Ack))
 }
 
 /// Submit a Run through the single-owner Verify engine daemon, starting it on demand if needed.
@@ -178,15 +166,22 @@ pub(crate) async fn submit_run(
             request_args_hash: request_args_hash.clone(),
             origin: context.origin.clone(),
         };
-        let reply = async {
-            write_frame(&mut connected.stream, &frame)
-                .await
-                .map_err(|error| error.to_string())?;
-            read_frame::<_, ServerFrame>(&mut connected.stream)
-                .await
-                .map_err(|error| error.to_string())
+        let wrote = tokio::time::timeout(RPC_TIMEOUT, write_frame(&mut connected.stream, &frame))
+            .await
+            .map_err(|_| "Timed out sending Run submission to the Verify engine.".to_owned())?;
+        if let Err(error) = wrote {
+            if tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(RETRY_INITIAL).await;
+                continue;
+            }
+            return Err(error.to_string());
         }
-        .await;
+        let reply = tokio::time::timeout(
+            RPC_TIMEOUT,
+            read_frame::<_, ServerFrame>(&mut connected.stream),
+        )
+        .await
+        .map_err(|_| "Timed out waiting for Verify engine submission reply.".to_owned())?;
         match reply {
             Ok(ServerFrame::Submitted {
                 run,
@@ -208,12 +203,14 @@ pub(crate) async fn submit_run(
                     "Unexpected Verify engine reply to submission: {other:?}"
                 ));
             }
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                // Connection closed mid-race with idle shutdown; retry once on a fresh engine.
+            Err(error) if request_key.is_some() && tokio::time::Instant::now() < deadline => {
+                // Only idempotent keyed submissions retry after `write_frame` succeeded;
+                // unkeyed submissions must not risk creating a duplicate Run.
+                let _ = error;
                 tokio::time::sleep(RETRY_INITIAL).await;
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         }
     }
 }

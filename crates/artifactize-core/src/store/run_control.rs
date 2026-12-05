@@ -227,7 +227,7 @@ impl Receipts {
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let executions = {
                     let mut statement = transaction.prepare(
-                        "SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN') AND json_extract(data,'$.provenance.runId')=?3",
+                        "SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN') AND json_valid(data) AND json_extract(data,'$.provenance.runId')=?3",
                     )?;
                     statement.query_map(params![owner.pid.get(), owner.start_time as i64, id], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
                 };
@@ -376,8 +376,9 @@ pub(crate) async fn read_keyed_run(
     let expected_args_hash = expected_args_hash.map(str::to_owned);
     crate::task::joined(
         tokio::task::spawn_blocking(move || -> Result<Option<RunId>, String> {
+            super::receipts::regular_files(&state)?;
             let path = state.join(super::DATABASE);
-            if !path.is_file() {
+            if !crate::platform::paths::target_exists(&path).map_err(|error| error.to_string())? {
                 return Ok(None);
             }
             super::receipts::check_files(&state)?;

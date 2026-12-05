@@ -84,8 +84,12 @@ pub(crate) fn now() -> Result<Timestamp, String> {
 
 /// The sign-in root: its loopback test endpoint, else `https://auth.openai.com`.
 pub fn auth_root() -> Result<Url, String> {
+    auth_root_in(&crate::platform::Env::process())
+}
+
+pub(crate) fn auth_root_in(env: &crate::platform::Env) -> Result<Url, String> {
     Ok(
-        crate::llm::variable_endpoint(AUTH_URL_VARIABLE)?.map_or_else(
+        crate::llm::variable_endpoint_in(AUTH_URL_VARIABLE, |name| env.var(name))?.map_or_else(
             || Url::parse(AUTH_ROOT).expect("built-in Codex auth URL"),
             crate::llm::TestEndpoint::into_url,
         ),
@@ -104,7 +108,11 @@ fn endpoint(root: &Url, route: &str) -> Result<Url, String> {
 
 /// The Codex CLI's store: `auth.json` in its home. `None` only when no home is known.
 pub fn auth_file() -> Option<PathBuf> {
-    crate::platform::codex_home().map(|home| home.join("auth.json"))
+    auth_file_in(&crate::platform::Env::process())
+}
+
+pub(crate) fn auth_file_in(env: &crate::platform::Env) -> Option<PathBuf> {
+    env.codex_home().map(|home| home.join("auth.json"))
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -263,8 +271,15 @@ async fn refresh(root: &Url, refresh_token: &str) -> Result<Refreshed, TokenErro
 
 /// A usable token from the Codex CLI's store, refreshed there when it is about to expire.
 pub(crate) async fn access_token(location: Result<&Location, &str>) -> Result<Token, TokenError> {
-    let path = auth_file().ok_or(LOGIN_REQUIRED)?;
-    current_token_at(&Storage::new(location?)?, &path, &auth_root()?, now).await
+    access_token_in(location, &crate::platform::Env::process()).await
+}
+
+pub(crate) async fn access_token_in(
+    location: Result<&Location, &str>,
+    env: &crate::platform::Env,
+) -> Result<Token, TokenError> {
+    let path = auth_file_in(env).ok_or(LOGIN_REQUIRED)?;
+    current_token_at(&Storage::new(location?)?, &path, &auth_root_in(env)?, now).await
 }
 
 fn usable(file: &FileToken, now: Timestamp) -> bool {
@@ -430,7 +445,11 @@ mod tests;
 
 /// The token values the Codex CLI's store holds, read without refreshing or sending anything.
 pub(crate) fn secret_values() -> Result<Vec<String>, String> {
-    match auth_file() {
+    secret_values_in(&crate::platform::Env::process())
+}
+
+pub(crate) fn secret_values_in(env: &crate::platform::Env) -> Result<Vec<String>, String> {
+    match auth_file_in(env) {
         Some(path) => Ok(auth_file::secret_values(&path)?),
         None => Ok(Vec::new()),
     }

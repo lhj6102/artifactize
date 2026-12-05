@@ -12,6 +12,15 @@ use tokio::net::{UnixListener, UnixStream};
 pub(crate) type Stream = UnixStream;
 pub(crate) struct Listener {
     listener: UnixListener,
+    address: PathBuf,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if validate_socket(&self.address).is_ok() {
+            let _ = fs::remove_file(&self.address);
+        }
+    }
 }
 pub(crate) fn user() -> io::Result<String> {
     artifactize_foundation::platform::private::user_identity()
@@ -90,7 +99,10 @@ pub(crate) fn listen(address: &Path) -> io::Result<Listener> {
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(address)?;
-    Ok(Listener { listener })
+    Ok(Listener {
+        listener,
+        address: address.to_path_buf(),
+    })
 }
 pub(crate) async fn connect(address: &Path) -> io::Result<Stream> {
     validate_socket(address)?;

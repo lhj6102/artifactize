@@ -376,7 +376,12 @@ pub(crate) async fn execute_in(
     };
     crate::platform::release_free_memory();
     let prepared = inputs
-        .prepare(&runs, &parallelism, cancellation.clone())
+        .prepare(
+            &runs,
+            &parallelism,
+            cancellation.clone(),
+            caller_env.clone(),
+        )
         .await?;
     if cancellation.is_cancelled() {
         return Err("Project preparation was cancelled.".into());
@@ -414,7 +419,7 @@ pub(crate) async fn execute_in(
         Session::open_for_run(&state, &config.root, run.id.clone(), caller_env.as_deref())?;
     // Results from a fake provider must never reach the shared review store.
     if remote.is_some()
-        && let Some(variable) = crate::llm::active_test_endpoint()
+        && let Some(variable) = crate::llm::active_test_endpoint_in(caller_env.as_ref())
     {
         return Err(format!(
             "{variable} points Agent reviews at a local test endpoint; set ARTIFACTIZE_REMOTE=off so their results stay out of the review store."
@@ -644,20 +649,42 @@ pub(crate) async fn execute_in(
     }
     // The reuse history is collected once per Run, before it ends so that whoever waits for
     // the end also sees a failure, which only warns.
-    if let Err(error) = receipts.collect_history().await {
-        crate::process::append_worker_diagnostic(
-            &run.state_dir,
-            &run.id,
-            &format!("Cache GC failed: {error}"),
-        );
-    }
+    let evicted_executions = match receipts.collect_history().await {
+        Ok(evicted) => evicted,
+        Err(error) => {
+            crate::process::append_worker_diagnostic(
+                &run.state_dir,
+                &run.id,
+                &format!("Cache GC failed: {error}"),
+            );
+            Vec::new()
+        }
+    };
     receipts.finish(&run, &requests).await?;
-    if let Err(error) = receipts.collect_retention(limits.state_retention()).await {
-        crate::process::append_worker_diagnostic(
-            &run.state_dir,
-            &run.id,
-            &format!("State retention failed: {error}"),
-        );
+    match receipts
+        .collect_retention_with_candidates(limits.state_retention(), evicted_executions)
+        .await
+    {
+        Ok(report) if !report.removed_run_ids.is_empty() => {
+            if let Err(error) =
+                store::retention::remove_run_directories(&run.state_dir, report.removed_run_ids)
+                    .await
+            {
+                crate::process::append_worker_diagnostic(
+                    &run.state_dir,
+                    &run.id,
+                    &format!("State retention directory cleanup failed: {error}"),
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::process::append_worker_diagnostic(
+                &run.state_dir,
+                &run.id,
+                &format!("State retention failed: {error}"),
+            );
+        }
     }
     let _ = receipts.checkpoint_passive().await;
     // Saved Agent conversations past their size bound are collected; a failure only warns.

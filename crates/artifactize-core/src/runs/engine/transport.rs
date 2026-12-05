@@ -87,6 +87,11 @@ impl EngineEndpoint {
         }
     }
 
+    /// Non-blocking check for whether another process currently holds `engine.lock`.
+    pub fn is_locked(&self) -> bool {
+        matches!(self.take_owner(), Ok(None))
+    }
+
     pub fn listen(&self) -> io::Result<Listener> {
         self.validate()?;
         os::listen(&self.address)

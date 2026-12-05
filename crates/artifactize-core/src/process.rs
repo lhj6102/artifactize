@@ -722,6 +722,10 @@ pub(crate) fn append_worker_diagnostic(
     }
 }
 
+/// Truncate `engine.stderr` on fresh engine launch once it exceeds 1 MiB so long-lived
+/// state directories do not accumulate unbounded daemon diagnostics.
+const MAX_ENGINE_STDERR_BYTES: u64 = 1024 * 1024;
+
 /// Spawn the single-owner Verify engine daemon for `state`, detached from the caller's stdio
 /// and lifetime. Its cwd is `state` so it never pins any repository directory.
 pub(crate) fn launch_engine(
@@ -730,11 +734,20 @@ pub(crate) fn launch_engine(
     repo: &std::path::Path,
 ) -> Result<ChildIdentity, Error> {
     platform::create_private_dir_all(state).map_err(Error::Spawn)?;
+    let stderr_path = state.join("engine.stderr");
     let mut options = platform::private_options();
     options.write(true).create(true).append(true);
-    let stderr = options
-        .open(state.join("engine.stderr"))
-        .map_err(Error::Spawn)?;
+    let stderr = platform::open_no_follow(&mut options, &stderr_path).map_err(Error::Spawn)?;
+    let metadata = stderr.metadata().map_err(Error::Spawn)?;
+    if !metadata.is_file() {
+        return Err(Error::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "engine.stderr must be a regular file",
+        )));
+    }
+    if metadata.len() >= MAX_ENGINE_STDERR_BYTES {
+        stderr.set_len(0).map_err(Error::Spawn)?;
+    }
     let program = resolve_with(program, repo, platform::environment::var).map_err(Error::Spawn)?;
     let args = [
         std::ffi::OsStr::new("--state-dir"),
@@ -745,7 +758,7 @@ pub(crate) fn launch_engine(
     command
         .current_dir(state)
         .env_clear()
-        .envs(platform::environment::snapshot())
+        .envs(platform::environment::for_engine())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))

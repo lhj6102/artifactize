@@ -376,3 +376,249 @@ async fn retention_preserves_newest_terminal_run_per_eval_in_live_checkout() {
     assert!(crate::store::read_run(&state, &targeted.id).await.is_ok());
     receipts.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn retention_expires_settled_yellow_reclaims_defs_and_dirs_and_prune_removes_orphans() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let live_repo = root.path().join("live-repo");
+    let gone_repo = root.path().join("gone-repo");
+    std::fs::create_dir_all(&live_repo).unwrap();
+    std::fs::create_dir_all(&gone_repo).unwrap();
+
+    let receipts = Receipts::open(&state, &live_repo).await.unwrap();
+    let old_ts = Timestamp::new(OffsetDateTime::now_utc() - time::Duration::days(120)).unwrap();
+    let recent_ts = Timestamp::now();
+    let ok_result = crate::store::ExecutionResult::Runtime(crate::store::RuntimeResult::exited(
+        0,
+        String::new,
+        std::time::Duration::ZERO,
+    ));
+
+    // 1. Settled YELLOW Run (status=YELLOW, all requests terminal) — MUST expire.
+    let mut settled_yellow = sample_run(
+        "run-yel001",
+        &gone_repo,
+        &state,
+        RunState::Yellow { at: old_ts },
+    );
+    settled_yellow.definitions = serde_json::from_value(serde_json::json!({
+        "version": 5,
+        "artifacts": {
+            "old-art": {
+                "path": "old-only.md",
+                "kind": "file"
+            }
+        },
+        "evals": [],
+        "relations": []
+    }))
+    .unwrap();
+    let settled_req = sample_request(
+        &settled_yellow.id,
+        "1",
+        RequestState::completed(ok_result.clone(), old_ts),
+        None,
+    );
+    receipts
+        .create_run(&settled_yellow, &[settled_req])
+        .await
+        .unwrap();
+    let settled_dir = state.join("runs").join(settled_yellow.id.as_str());
+    std::fs::create_dir_all(settled_dir.join("output")).unwrap();
+    std::fs::write(settled_dir.join("output/log.txt"), "expired").unwrap();
+
+    // 2. Unsettled YELLOW Run (status=YELLOW, WAITING_HUMAN request) — MUST stay protected.
+    let unsettled_yellow = sample_run(
+        "run-yel002",
+        &gone_repo,
+        &state,
+        RunState::Yellow { at: old_ts },
+    );
+    let mut waiting_req =
+        sample_request(&unsettled_yellow.id, "1", RequestState::WaitingHuman, None);
+    waiting_req.profile = StoredProfile::Human {};
+    waiting_req.requested_profile = StoredProfile::Human {};
+    receipts
+        .create_run(&unsettled_yellow, &[waiting_req])
+        .await
+        .unwrap();
+
+    // 3. Retained live Run with its own definition record — MUST keep its definition records.
+    let mut live_run = sample_run(
+        "run-live02",
+        &live_repo,
+        &state,
+        RunState::Green { at: recent_ts },
+    );
+    live_run.definitions = serde_json::from_value(serde_json::json!({
+        "version": 5,
+        "artifacts": {
+            "live-art": {
+                "path": "live-only.md",
+                "kind": "file"
+            }
+        },
+        "evals": [],
+        "relations": []
+    }))
+    .unwrap();
+    let live_req = sample_request(
+        &live_run.id,
+        "1",
+        RequestState::completed(ok_result, recent_ts),
+        None,
+    );
+    receipts.create_run(&live_run, &[live_req]).await.unwrap();
+
+    std::fs::remove_dir(&gone_repo).unwrap();
+
+    let policy = StateRetention::new(true, 1, 30).unwrap();
+    let report = receipts.collect_retention(policy).await.unwrap();
+    assert_eq!(report.runs_removed, 1, "only settled YELLOW Run expires");
+    assert_eq!(report.removed_run_ids, vec![settled_yellow.id.clone()]);
+    assert!(
+        report.definition_records_removed >= 1,
+        "unreferenced definition_records from expired Run must be reclaimed"
+    );
+    assert!(
+        crate::store::read_run(&state, &settled_yellow.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::store::read_run(&state, &unsettled_yellow.id)
+            .await
+            .is_ok()
+    );
+    let live_loaded = crate::store::read_run(&state, &live_run.id).await.unwrap();
+    assert!(
+        live_loaded
+            .run
+            .definitions
+            .graph()
+            .and_then(|graph| graph.artifacts.value())
+            .is_some_and(|artifacts| artifacts.contains_key("live-art"))
+    );
+
+    // Directory cleanup removes the expired Run's `<state>/runs/<id>` tree.
+    remove_run_directories(&state, report.removed_run_ids)
+        .await
+        .unwrap();
+    assert!(!settled_dir.exists());
+
+    // Close receipts and verify `prune` also discovers orphaned `<state>/runs/run-*` directories
+    // absent from SQLite without mutating `state.sqlite`.
+    receipts.close().await.unwrap();
+    let orphan_dir = state.join("runs").join("run-orphan01");
+    std::fs::create_dir_all(orphan_dir.join("output")).unwrap();
+    std::fs::write(orphan_dir.join("output/leftover.txt"), "orphan").unwrap();
+    let db_before = std::fs::read(state.join(crate::store::DATABASE)).unwrap();
+    let pruned = crate::store::prune::prune(&state, None, None, false).unwrap();
+    assert!(
+        pruned
+            .removed
+            .iter()
+            .any(|path| path.ends_with("run-orphan01")),
+        "prune must remove orphaned run-* directories: {:?}",
+        pruned.removed
+    );
+    assert!(!orphan_dir.exists());
+    assert_eq!(
+        std::fs::read(state.join(crate::store::DATABASE)).unwrap(),
+        db_before,
+        "prune must leave state.sqlite byte-for-byte unchanged"
+    );
+}
+
+#[tokio::test]
+async fn retention_preserves_latest_request_attempt_by_sequence_not_completion_time() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let receipts = Receipts::open(&state, &repo).await.unwrap();
+    let earlier_completion =
+        Timestamp::new(OffsetDateTime::now_utc() - time::Duration::days(100)).unwrap();
+    let later_completion =
+        Timestamp::new(OffsetDateTime::now_utc() - time::Duration::days(99)).unwrap();
+    let ok_result = crate::store::ExecutionResult::Runtime(crate::store::RuntimeResult::exited(
+        0,
+        String::new,
+        std::time::Duration::ZERO,
+    ));
+
+    // Run A is admitted first (lower `sequence`) for `app/a`, but finished later.
+    let run_a = sample_run(
+        "run-seq001",
+        &repo,
+        &state,
+        RunState::Green {
+            at: later_completion,
+        },
+    );
+    let mut req_a = sample_request(
+        &run_a.id,
+        "a",
+        RequestState::completed(ok_result.clone(), later_completion),
+        None,
+    );
+    req_a.eval_id = "app/a".parse().unwrap();
+    receipts.create_run(&run_a, &[req_a]).await.unwrap();
+
+    // Run B is admitted second (higher `sequence` — the true `"last"` attempt for `status`)
+    // even though its completion timestamp is earlier than Run A's.
+    let run_b = sample_run(
+        "run-seq002",
+        &repo,
+        &state,
+        RunState::Green {
+            at: earlier_completion,
+        },
+    );
+    let mut req_b = sample_request(
+        &run_b.id,
+        "a",
+        RequestState::completed(ok_result, earlier_completion),
+        None,
+    );
+    req_b.eval_id = "app/a".parse().unwrap();
+    receipts.create_run(&run_b, &[req_b]).await.unwrap();
+
+    // Run C is a newer Run for a DIFFERENT eval (`app/b`) so it takes the per-repo newest slot.
+    let run_c = sample_run(
+        "run-seq003",
+        &repo,
+        &state,
+        RunState::Green {
+            at: Timestamp::now(),
+        },
+    );
+    let mut req_c = sample_request(
+        &run_c.id,
+        "b",
+        RequestState::completed(
+            crate::store::ExecutionResult::Runtime(crate::store::RuntimeResult::exited(
+                0,
+                String::new,
+                std::time::Duration::ZERO,
+            )),
+            Timestamp::now(),
+        ),
+        None,
+    );
+    req_c.eval_id = "app/b".parse().unwrap();
+    receipts.create_run(&run_c, &[req_c]).await.unwrap();
+
+    let policy = StateRetention::new(true, 1, 30).unwrap();
+    let report = receipts.collect_retention(policy).await.unwrap();
+    assert_eq!(report.runs_removed, 1, "only superseded Run A expires");
+    assert_eq!(report.removed_run_ids, vec![run_a.id.clone()]);
+    assert!(
+        crate::store::read_run(&state, &run_b.id).await.is_ok(),
+        "Run B has the highest request_attempts.sequence for app/a and must stay"
+    );
+    assert!(crate::store::read_run(&state, &run_c.id).await.is_ok());
+    receipts.close().await.unwrap();
+}

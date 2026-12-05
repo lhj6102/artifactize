@@ -35,6 +35,33 @@ pub(crate) fn for_command() -> BTreeMap<OsString, OsString> {
     for_command_from(&snapshot())
 }
 
+/// The environment of the shared Verify engine daemon: [`snapshot`] without per-caller
+/// credentials, test endpoints, Codex home, agent timeouts, or remote store overrides.
+/// Each submitted Run carries its own `caller_env` snapshot instead of inheriting Caller 1's.
+pub(crate) fn for_engine() -> BTreeMap<OsString, OsString> {
+    const PER_CALLER_EXACT: [&str; 10] = [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "CODEX_HOME",
+        "ARTIFACTIZE_AGENT_TIMEOUT_MS",
+        "ARTIFACTIZE_OPENAI_BASE_URL",
+        "ARTIFACTIZE_ANTHROPIC_BASE_URL",
+        "ARTIFACTIZE_GEMINI_BASE_URL",
+        "ARTIFACTIZE_CODEX_BASE_URL",
+        "ARTIFACTIZE_CODEX_AUTH_URL",
+    ];
+    const REMOTE_PREFIX: &str = "ARTIFACTIZE_REMOTE";
+    let mut environment = snapshot();
+    environment.retain(|name, _| {
+        !PER_CALLER_EXACT
+            .iter()
+            .any(|var| same_name(name, OsStr::new(var)))
+            && !starts_with_name_prefix(name, REMOTE_PREFIX)
+    });
+    environment
+}
+
 /// Filter a captured caller environment for an authored command, stripping artifactize's own
 /// `ARTIFACTIZE_*` variables just as [`for_command`] does for the current process.
 pub(crate) fn for_command_from(
@@ -121,12 +148,12 @@ pub(crate) fn lookup<'a>(
 }
 
 #[cfg(unix)]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
+pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
 #[cfg(windows)]
-fn same_name(left: &OsStr, right: &OsStr) -> bool {
+pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     let left: Vec<_> = left.encode_wide().collect();
@@ -139,6 +166,28 @@ fn same_name(left: &OsStr, right: &OsStr) -> bool {
     unsafe {
         CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL
     }
+}
+
+#[cfg(unix)]
+fn starts_with_name_prefix(name: &OsStr, prefix: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    name.as_bytes().starts_with(prefix.as_bytes())
+}
+
+#[cfg(windows)]
+fn starts_with_name_prefix(name: &OsStr, prefix: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let name: Vec<_> = name.encode_wide().collect();
+    let prefix: Vec<_> = OsStr::new(prefix).encode_wide().collect();
+    if name.len() < prefix.len() {
+        return false;
+    }
+    let Ok(len) = i32::try_from(prefix.len()) else {
+        return false;
+    };
+    // SAFETY: both UTF-16 slices remain live for `len` code units; no pointer is retained.
+    unsafe { CompareStringOrdinal(name.as_ptr(), len, prefix.as_ptr(), len, 1) == CSTR_EQUAL }
 }
 
 /// Have a child allocate its ordinary temporary files within its owned run directory.

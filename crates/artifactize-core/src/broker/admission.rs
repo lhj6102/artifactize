@@ -535,6 +535,7 @@ impl<'a> Scheduler<'a, '_> {
             let parallelism = self.parallelism.clone();
             let agent = request.profile.kind() == crate::config::ProfileKind::Agent;
             let stops = stops.clone();
+            let caller_env = self.caller_env.clone();
             self.tasks.spawn(async move {
                 let mut execution = execution;
                 // An Agent result pins the files its tools execute, hashed before the
@@ -551,16 +552,20 @@ impl<'a> Scheduler<'a, '_> {
                                         saving,
                                         ..
                                     } => match tools::Registry::new(&config, &request.eval_id) {
-                                        Ok(registry) => Ok(execution::Prepared::Agent {
-                                            state: state.clone(),
-                                            session,
-                                            saving,
-                                            tools: registry.sessions(
-                                                &state,
-                                                None,
-                                                cancellation.clone(),
-                                            ),
-                                        }),
+                                        Ok(registry) => {
+                                            let registry =
+                                                registry.with_caller_env(caller_env.clone());
+                                            Ok(execution::Prepared::Agent {
+                                                state: state.clone(),
+                                                session,
+                                                saving,
+                                                tools: registry.sessions(
+                                                    &state,
+                                                    None,
+                                                    cancellation.clone(),
+                                                ),
+                                            })
+                                        }
                                         Err(error) => Err(error),
                                     },
                                     prepared => Ok(prepared),
@@ -583,6 +588,7 @@ impl<'a> Scheduler<'a, '_> {
                     cancellation,
                     deferred_human,
                     lease,
+                    caller_env,
                 )
                 .await?;
                 Ok((index, request))

@@ -166,6 +166,12 @@ fn state_retention_defaults_validates_and_preserves_beside_other_limits() {
             .state_retention(),
         StateRetention::new(true, 25, 14).unwrap()
     );
+    assert_eq!(
+        read(r#"{"stateRetention":{"maxRuns":1000000,"maxAgeDays":3650}}"#)
+            .unwrap()
+            .state_retention(),
+        StateRetention::new(true, 1_000_000, 3650).unwrap()
+    );
     for (text, error) in [
         (
             r#"{"stateRetention":{"maxRuns":0}}"#,
@@ -180,7 +186,7 @@ fn state_retention_defaults_validates_and_preserves_beside_other_limits() {
             "stateRetention.maxRuns must be between 1 and",
         ),
         (
-            r#"{"stateRetention":{"maxAgeDays":36501}}"#,
+            r#"{"stateRetention":{"maxAgeDays":3651}}"#,
             "stateRetention.maxAgeDays must be between 1 and",
         ),
         (r#"{"stateRetention":{"unknown":1}}"#, "unknown field"),
