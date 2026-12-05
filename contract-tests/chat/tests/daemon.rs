@@ -4364,6 +4364,9 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                     "CD-QUESTION-ONCE: two clients racing valid answers get exactly one winner"
                 ),
             };
+            // The client settles the question before the bridge asks permission to
+            // forward its answer. Observe both transitions without discarding either.
+            assert_question_settlement(&mut stream, question_id, expected).await;
             let consent = observed(&mut stream, |event| {
                 matches!(
                     changed_block(event),
@@ -4410,7 +4413,6 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 },
                 "only the winning client's valid answer reaches the native agent"
             );
-            assert_question_settlement(&mut stream, question_id, expected).await;
             assert!(read(&fixture, &session.id).await.session.running);
             let other = if first_won {
                 &other_client
