@@ -105,7 +105,8 @@ process ends by telling the user what you found or changed.
    [Declarations](https://artifactize.dev/docs/reference/declarations.html) and
    section 4's starter.
 6. Validate with `config_check`, then show with `status`, given the same selector as the
-   verification you agreed on, what would run and what would be reused.
+   verification you agreed on and run with default execution options, what would run and
+   what would be reused.
 7. Tell the user what changed, then run the first verification with them (below).
 
 **Adopting it gradually in a large repository**: start with the area that hurts most,
@@ -126,8 +127,8 @@ is its own Artifact and which evals consume it; for an Artifact that grew, split
 along what is edited independently. Validate the edited declarations with `config_check`
 and compare `status` before and after: the edited
 input and its real consumers should need review; independent parts should still be
-reused. Changing an Agent or Human eval's instruction or `red_at` threshold, or a runtime
-eval's command, arguments or `deps`, changes what it judges; a title, tags, comments, the
+reused. Changing an Agent or Human eval's instruction, an Agent eval's `red_at` threshold,
+or a runtime eval's command, arguments or `deps`, changes what it judges; a title, tags, comments, the
 profile or tool declarations do not.
 
 **"Why did this run again?" or "verify is slow"**: read `status` for what changed and
@@ -143,7 +144,8 @@ for a targeted scope). Keep the Run ID, including when it comes in an MCP Task:
 artifactize owns the Run, so ending your turn does not stop it. Read the results with
 `run_show` (CLI: `artifactize run show RUN_ID --json`). While machine work can still run,
 use a bounded read such as `run_show` with `{"run": "RUN_ID", "seconds": 30}`
-(CLI: follow `artifactize run watch RUN_ID`). Use `request_show` for a request's saved
+(CLI: `artifactize run show RUN_ID --wait --timeout-ms 30000`, which waits for the Run to
+settle and stops waiting at the timeout). Use `request_show` for a request's saved
 result or `request_logs` for runtime output. Tell the user what ran, what was reused,
 and who needs to act next. If the outcome is `YELLOW`, stop observing and name the
 sign-offs for a person to answer in Review. Keep the focus on the result the user needs;
