@@ -36,7 +36,7 @@ fn peer_lease(root: &Path) -> PathBuf {
 #[track_caller]
 pub fn scrubbed(text: &str) {
     assert!(
-        !secrets::contains_managed(text, None),
+        !secrets::contains_managed(text),
         "CD-SCRUBBED: plain or escaped managed credential in public output"
     );
 }

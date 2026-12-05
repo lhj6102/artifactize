@@ -73,6 +73,13 @@ async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
         "{refusal}"
     );
     assert_eq!(version().await, "2.1.335");
+    std::fs::copy(
+        native_fixture(),
+        fixture.worktree.join(executable_name("claude")),
+    )
+    .unwrap();
+    let shadow = fixture.root.path().join("workspace-shadow-ran");
+    assert!(!shadow.exists());
     assert_eq!(
         client
             .update_agent(agent.clone(), Some(fixture.worktree.clone()))
@@ -80,6 +87,10 @@ async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
             .unwrap(),
         "2.1.336",
         "the reported version comes from the installed CLI, not the updater's stdout",
+    );
+    assert!(
+        !shadow.exists(),
+        "CC-OPERATIONS: the updater must not execute the workspace shadow, even just to read its version"
     );
     assert_eq!(version().await, "2.1.336");
     std::fs::write(fixture.root.path().join("fail-update"), "").unwrap();

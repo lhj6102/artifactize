@@ -1434,7 +1434,7 @@ impl Chat {
             {
                 Ok(prepared) => {
                     let _ = accepted.send(Ok(()));
-                    chat.finish(prepared, text, active).await;
+                    chat.finish(prepared, active).await;
                 }
                 Err(error) => {
                     drop(active);
@@ -1626,14 +1626,19 @@ impl Chat {
                     }
                 };
 
-                // Checked again with the agent's own secrets too, before anything is recorded.
-                let attachments = match &engine {
-                    _ if attachments.is_empty() => Vec::new(),
-                    ChatEngine::Acp { launch, .. } => acp::engine::accepted_attachments(
-                        attachments.to_vec(),
-                        &launch.redactor(&crate::inventory(&self.state)),
-                    )
-                    .map_err(SendError::Failed)?,
+                // Global provider keys were checked at admission. A verified ACP launch also
+                // knows the credentials private to that agent. Use the same scrubbed text in
+                // the title, durable user event, history, and eventual agent prompt.
+                let (text, attachments) = match &engine {
+                    ChatEngine::Acp { launch, .. } => {
+                        let inventory = crate::inventory(&self.state);
+                        let attached = acp::engine::accepted_attachments(
+                            attachments.to_vec(),
+                            &launch.redactor(&inventory),
+                        ).map_err(SendError::Failed)?;
+                        (launch.scrub_text(&inventory, text), attached)
+                    }
+                    _ if attachments.is_empty() => (text.to_owned(), Vec::new()),
                     _ => {
                         return Err(SendError::Failed(
                             "Images, files and links can be sent to an agent only; this model takes text."
@@ -1645,6 +1650,10 @@ impl Chat {
                     return Err(SendError::Failed(
                         "Chat stopped before accepting the turn.".into(),
                     ));
+                }
+                // The inventory withholds text if its credential source could not be opened.
+                if text.trim().is_empty() {
+                    return Err(SendError::Failed("Chat could not safely read the message text.".into()));
                 }
 
                 if send == 1 {
@@ -1659,12 +1668,12 @@ impl Chat {
                 let mut recorder = Recorder::chat(self.owner(), id, send)?;
                 recorder.observe(self.changed.clone());
                 recorder.event(Kind::Send(Send {
-                    text: Some(text.to_owned()),
+                    text: Some(text.clone()),
                     engine: Some(effective_engine_label),
                     attachments: attachments.clone(),
                     ..Send::default()
                 }));
-                let prompt = rig_core::message::Message::user(text.to_owned());
+                let prompt = rig_core::message::Message::user(text.clone());
                 recorder.message(1, &prompt, false);
                 recorder.check_saved()?;
                 session.updated_at = crate::broker::now();
@@ -1684,6 +1693,7 @@ impl Chat {
                     acp_binding,
                     agent_access,
                     attachments,
+                    text,
                 ))
             }
             .await;
@@ -1693,16 +1703,26 @@ impl Chat {
             prepared
         }
         .await;
-        let (session, recorder, send, history, engine, acp_binding, agent_access, attachments) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    return Err(error);
-                }
-            };
+        let (
+            session,
+            recorder,
+            send,
+            history,
+            engine,
+            acp_binding,
+            agent_access,
+            attachments,
+            text,
+        ) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Err(error);
+            }
+        };
         Ok(Prepared {
             session,
             send,
+            text,
             attachments,
             engine,
             acp_binding,
@@ -1714,10 +1734,11 @@ impl Chat {
         })
     }
 
-    async fn finish(&self, prepared: Prepared, text: String, active: Active) {
+    async fn finish(&self, prepared: Prepared, active: Active) {
         let Prepared {
             mut session,
             send,
+            text,
             attachments,
             engine,
             acp_binding,
@@ -2311,6 +2332,8 @@ fn previous_engine_label(
 struct Prepared {
     session: Session,
     send: usize,
+    /// The canonical user text, scrubbed for this target before acceptance or prompt delivery.
+    text: String,
     /// What the user attached, as the agent's turn may send it.
     attachments: Vec<ContentBlock>,
     engine: ChatEngine,

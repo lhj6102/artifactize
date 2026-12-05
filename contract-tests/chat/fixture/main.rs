@@ -52,6 +52,14 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
     let root = PathBuf::from(
         std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").ok_or("Missing update directory")?,
     );
+    let image = std::env::current_exe()?;
+    if image.starts_with(root.join("worktree")) {
+        std::fs::write(
+            root.join("workspace-shadow-ran"),
+            "workspace executable invoked",
+        )?;
+        return Err("the workspace shadow ran instead of the installed CLI".into());
+    }
     let version = root.join("updated-version");
     match args {
         [argument] if argument == "--version" => println!(
@@ -59,13 +67,6 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
             std::fs::read_to_string(version).unwrap_or_else(|_| "2.1.335".into())
         ),
         [argument] if argument == "update" => {
-            let image = std::env::current_exe()?;
-            if image
-                .canonicalize()?
-                .starts_with(root.join("worktree").canonicalize()?)
-            {
-                return Err("updater ran an executable inside its workspace".into());
-            }
             if root.join("fail-update").exists() {
                 return Err("the fixture package manager refused the update".into());
             }
@@ -164,6 +165,16 @@ fn claude_models() -> Result<()> {
             )?;
             continue;
         }
+        if let Some(root) = &questions
+            && request["type"] == "control_response"
+            && request["response"]["request_id"]
+                .as_str()
+                .is_some_and(|id| matches!(id, "question-race" | "question-dismiss"))
+        {
+            // Also catch a duplicate that followed the in-turn native barrier.
+            std::fs::write(root.join("unsolicited-question-response"), "duplicate")?;
+            return Err("unsolicited native question response".into());
+        }
         let body = match request["request"]["subtype"].as_str() {
             Some("initialize") => {
                 json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
@@ -259,9 +270,7 @@ fn agent() -> Result<()> {
             "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some(AGENT_SECRET)),
         }),
     )?;
-    'requests: while let Some(request) =
-        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-    {
+    'requests: while let Some(request) = receive_peer(&mut input, &mut observations, "acp")? {
         // Also observe replies which arrive after the first response settled the prompt.
         if permission_reply(&request, &mut observations)? {
             continue;
@@ -527,9 +536,7 @@ fn agent() -> Result<()> {
                             json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":call,"title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
                         )?;
                     }
-                    while let Some(response) =
-                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                    {
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {
                             let outcome = &response["result"]["outcome"];
                             if let Some(option) = outcome["optionId"].as_str() {
@@ -546,12 +553,9 @@ fn agent() -> Result<()> {
                             if remaining == 0 {
                                 if cancelled {
                                     if requests.len() == 2 {
-                                        while let Some(frame) = receive_peer(
-                                            &mut input,
-                                            &mut observations,
-                                            "acp",
-                                            Some(AGENT_SECRET),
-                                        )? {
+                                        while let Some(frame) =
+                                            receive_peer(&mut input, &mut observations, "acp")?
+                                        {
                                             if frame["method"] == "session/cancel" {
                                                 break;
                                             }
@@ -566,12 +570,9 @@ fn agent() -> Result<()> {
                                             json!({"jsonrpc":"2.0","id":"late-consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"late","title":"Late permission","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
                                         )?;
                                         // The late request must be answered without creating a user-facing card.
-                                        while let Some(frame) = receive_peer(
-                                            &mut input,
-                                            &mut observations,
-                                            "acp",
-                                            Some(AGENT_SECRET),
-                                        )? {
+                                        while let Some(frame) =
+                                            receive_peer(&mut input, &mut observations, "acp")?
+                                        {
                                             if frame["id"] == "late-consent" {
                                                 permission_reply(&frame, &mut observations)?;
                                                 break;
@@ -625,9 +626,7 @@ fn agent() -> Result<()> {
                                 "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
                             "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
                     )?;
-                    while let Some(response) =
-                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                    {
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {
                             break;
                         }
@@ -709,9 +708,8 @@ fn agent() -> Result<()> {
                         json!({"jsonrpc":"2.0","id":PROBE,"method":"_contract/detached_progress","params":{}}),
                     )?;
                     loop {
-                        let reply =
-                            receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                                .ok_or("Detached agent lost its ACP peer before the probe reply")?;
+                        let reply = receive_peer(&mut input, &mut observations, "acp")?
+                            .ok_or("Detached agent lost its ACP peer before the probe reply")?;
                         if reply["id"] == PROBE && reply.get("method").is_none() {
                             record(&mut observations, json!({"role":"detached-progress-reply"}))?;
                             break;
@@ -800,17 +798,15 @@ fn agent() -> Result<()> {
 fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
     std::env::var(authorized).ok().as_deref() == expected
         && std::env::vars_os().all(|(key, value)| {
-            (key == authorized && expected.is_some())
-                || !contains_managed(&value.to_string_lossy(), None)
+            (key == authorized && expected.is_some()) || !contains_managed(&value.to_string_lossy())
         })
-        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy(), None))
+        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy()))
 }
 
 fn receive_peer(
     input: &mut impl BufRead,
     observations: &mut std::fs::File,
     peer: &str,
-    granted: Option<&str>,
 ) -> Result<Option<Value>> {
     let mut raw = String::new();
     if input.read_line(&mut raw)? == 0 {
@@ -818,7 +814,7 @@ fn receive_peer(
     }
     let message: Value = serde_json::from_str(&raw)?;
     let decoded = message.to_string();
-    let clean = !contains_managed(&raw, granted) && !contains_managed(&decoded, granted);
+    let clean = !contains_managed(&raw) && !contains_managed(&decoded);
     record(
         observations,
         json!({"role":"peer-received", "peer":peer, "method":message["method"], "clean":clean}),
@@ -1060,8 +1056,7 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
     let server_name = std::fs::read_to_string(gate.with_extension("server-identity"))
         .unwrap_or_else(|_| "unrelated-test-plugin".into());
     eprintln!("fixture plugin stderr: {credential}");
-    let grant = (label == "authorized").then_some(PLUGIN_SECRET);
-    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp", grant)? {
+    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp")? {
         match request["method"].as_str() {
             Some("initialize") => {
                 record(

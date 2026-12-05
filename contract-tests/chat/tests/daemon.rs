@@ -1440,9 +1440,14 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
     let session = fixture.session(Some(target)).await;
-    let send = |attachments: Vec<ContentBlock>| Request::Send {
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    let Follow::Replay { cursor, view } = next(&mut attached).await else {
+        panic!("initial replay")
+    };
+    assert!(view.turns.is_empty());
+    let send = |text: &str, attachments: Vec<ContentBlock>| Request::Send {
         id: session.id.clone(),
-        text: "attachments fixture".into(),
+        text: text.into(),
         target: None,
         attachments,
     };
@@ -1452,19 +1457,36 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
         base64::engine::general_purpose::STANDARD.encode(format!("PNG {}", support::AGENT_SECRET));
     let refused = fixture
         .client
-        .call(send(vec![ContentBlock::Image {
-            mime_type: "image/png".into(),
-            data: Some(hidden),
-            uri: None,
-        }]))
+        .call(send(
+            "Rejected secret image canary",
+            vec![ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some(hidden),
+                uri: None,
+            }],
+        ))
         .await;
     assert!(
         matches!(&refused, Err(artifactize_chat_client::Error::Refused(reason)) if reason.contains("secret")),
         "media holding a secret is refused"
     );
 
-    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
-    next(&mut attached).await;
+    let mut after_refusal = fixture.client.attach(session.id.clone()).await.unwrap();
+    let Follow::Replay {
+        cursor: after,
+        view,
+    } = next(&mut after_refusal).await
+    else {
+        panic!("replay after refusal")
+    };
+    assert!(
+        view.turns.is_empty(),
+        "CD-ATTACHMENTS: the rejected message is not recorded"
+    );
+    assert_eq!(
+        after, cursor,
+        "CD-ATTACHMENTS: rejection did not append a transcript change"
+    );
     let image = ContentBlock::Image {
         mime_type: "image/png".into(),
         data: Some("aW1n".into()),
@@ -1484,22 +1506,35 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
     assert!(matches!(
         fixture
             .client
-            .call(send(vec![image.clone(), file, link.clone()]))
+            .call(send(
+                "attachments fixture",
+                vec![image.clone(), file, link.clone()]
+            ))
             .await
             .unwrap(),
         Reply::Accepted
     ));
-    let live = observed(&mut attached, |event| {
-        matches!(event, Follow::Change { item: Item::User { attachments, .. }, .. } if !attachments.is_empty())
-    })
-    .await;
-    let Follow::Change {
-        item: Item::User { attachments, .. },
-        ..
-    } = live
-    else {
-        unreachable!()
+    let (user_sequence, attachments) = loop {
+        match next(&mut attached).await {
+            Follow::Change {
+                sequence,
+                turn,
+                item: Item::User { text, attachments },
+            } => {
+                assert_eq!(turn, 1);
+                assert_eq!(
+                    text, "attachments fixture",
+                    "CD-ATTACHMENTS: the first live user item is the accepted message, not the rejected one"
+                );
+                break (sequence, attachments);
+            }
+            Follow::Change { .. } => panic!(
+                "CD-ATTACHMENTS: unexpected transcript change before the accepted user message"
+            ),
+            _ => {}
+        }
     };
+    assert!(user_sequence > cursor);
     let mut live_content = Vec::new();
     loop {
         let event = next(&mut attached).await;
@@ -1572,6 +1607,16 @@ async fn cc_attachments_reach_the_agent_and_every_message_shows_them() {
         .filter(|row| row["role"] == "prompt-blocks")
         .collect();
     assert_eq!(sent.len(), 1, "only the accepted message reached the agent");
+    let prompts = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "CD-ATTACHMENTS: no rejected prompt reached the agent even without its attachment"
+    );
     let blocks = &sent[0]["blocks"];
     assert_eq!(
         blocks[1],
@@ -2564,6 +2609,50 @@ async fn cd_tasks_publish_terminal_failure_and_cancellation() {
 }
 
 #[tokio::test]
+async fn cd_scrubbed_granted_agent_env_secret_is_not_prompt_or_conversation_text() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut attached).await, Follow::Replay { .. }));
+    let prompt = format!(
+        "Do not echo this saved credential: {}",
+        support::spellings(support::AGENT_SECRET).join(" ")
+    );
+    fixture.post(&session.id, &prompt).await;
+    let saved = fixture.settled(&session.id, 1).await;
+    assert_eq!(saved.turns[0].state, TurnState::Completed);
+    let rows = fixture.observations();
+    assert!(
+        rows.iter()
+            .any(|row| row["role"] == "agent" && row["grantsMatch"] == true),
+        "positive control: the configured credential reached the agent through its environment"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["role"] == "peer-received" && row["method"] == "session/prompt")
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row["role"] == "peer-received")
+            .all(|row| row["clean"] == true),
+        "CD-SCRUBBED: granting the agent this environment variable does not grant it the same value in a prompt"
+    );
+    let live = observed(&mut attached, |event| {
+        matches!(
+            event,
+            Follow::Change {
+                item: Item::User { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    support::scrubbed(&as_value!(&live).to_string());
+    support::scrubbed(&as_value!(&saved).to_string());
+}
+
+#[tokio::test]
 async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_credentials() {
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
@@ -2751,7 +2840,7 @@ async fn cd_tasks_and_links_change_live_and_peers_never_receive_ungranted_creden
         rows.iter()
             .filter(|row| row["role"] == "peer-received")
             .all(|row| row["clean"] == true),
-        "CD-SCRUBBED: every ACP/MCP message is checked, including fields peers do not interpret or echo"
+        "CD-SCRUBBED: every ACP/MCP frame excludes managed secrets, including credentials granted only through the receiving peer's environment"
     );
     for label in ["authorized", "unauthorized"] {
         assert!(
@@ -4147,6 +4236,7 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
     let other_client = Client::local(fixture.state.clone());
     let mut stream = fixture.client.attach(session.id.clone()).await.unwrap();
     assert!(matches!(next(&mut stream).await, Follow::Replay { .. }));
+    let mut original_cards = Vec::new();
 
     for (turn, expected, prompt) in [
         (
@@ -4186,6 +4276,9 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
         };
         assert_eq!(fields[0].question, "Choose the inputs");
         assert!(fields[0].multiple);
+        let mut card = as_value!(changed_block(&opened).unwrap());
+        card["status"] = as_value!(expected);
+        original_cards.push((question_id.clone(), card));
         let accepted = |reply| matches!(reply, Reply::Flag(true));
         let request = |id, answers| Request::AnswerQuestion {
             id,
@@ -4249,7 +4342,9 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 },
                 "only the winning client's valid answer reaches the native agent"
             );
+            assert_question_settlement(&mut stream, question_id, expected).await;
             finish("race");
+            assert_one_native_question_response(&fixture, "race").await;
         } else if turn == 2 {
             assert!(accepted(
                 other_client
@@ -4263,9 +4358,7 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 "a dismissal reaches the question's native request"
             );
             assert!(decision["answer"].is_null());
-            observed(&mut stream, |event| matches!(event, Follow::Change {
-                item: Item::QuestionSettled { question_id: settled, status: QuestionStatus::Cancelled }, ..
-            } if settled == question_id)).await;
+            assert_question_settlement(&mut stream, question_id, expected).await;
             assert!(read(&fixture, &session.id).await.session.running);
             assert!(
                 !accepted(
@@ -4278,6 +4371,7 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 "a second client cannot answer a dismissed question while the turn is still live"
             );
             finish("dismiss");
+            assert_one_native_question_response(&fixture, "dismiss").await;
         } else {
             assert!(accepted(
                 other_client
@@ -4294,12 +4388,16 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             (&ended.state, turn),
             (TurnState::Completed, 1 | 2) | (TurnState::Stopped, 3)
         ));
-        assert!(ended.blocks.iter().any(|block| matches!(block, Block::Question { question_id: id, status, .. } if id == question_id && *status == expected)));
+        assert_question_card(ended, question_id, &original_cards[turn - 1].1);
+        assert_no_question_response(&as_value!(&saved.turns));
+        observe_question_turn_end(&mut stream, turn).await;
         assert!(
-            ["private, reply", "other, reply", "late reply"]
-                .iter()
-                .all(|answer| !as_value!(&saved).to_string().contains(answer)),
-            "CD-QUESTION-ONCE: Chat persists the status without the submitted answer"
+            !fixture
+                .root
+                .path()
+                .join("unsolicited-question-response")
+                .exists(),
+            "CD-QUESTION-ONCE: the native peer must not receive another answer after settlement"
         );
         assert!(
             !accepted(
@@ -4328,12 +4426,17 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
     let Some(Block::Question { question_id, .. }) = changed_block(&opened) else {
         unreachable!()
     };
+    let mut card = as_value!(changed_block(&opened).unwrap());
+    card["status"] = as_value!(QuestionStatus::Cancelled);
+    original_cards.push((question_id.clone(), card));
     fixture.restart().await;
     let saved = fixture.settled(&session.id, 4).await;
     assert_eq!(saved.turns[3].state, TurnState::Interrupted);
-    assert!(saved.turns[3].blocks.iter().any(|block| matches!(block,
-        Block::Question { question_id: id, status: QuestionStatus::Cancelled, .. } if id == question_id)),
-        "CD-QUESTION-ONCE: a question does not remain answerable across a daemon restart");
+    assert_eq!(saved.turns.len(), original_cards.len());
+    for (turn, (id, card)) in saved.turns.iter().zip(&original_cards) {
+        assert_question_card(turn, id, card);
+    }
+    assert_no_question_response(&as_value!(&saved.turns));
     assert!(matches!(
         other_client
             .call(Request::AnswerQuestion {
@@ -4345,6 +4448,107 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             .unwrap(),
         Reply::Flag(false)
     ));
+}
+
+/// Only public Chat data is observed here. The question card keeps the exact original
+/// fields, while selected choices and free text are not written back by settlement.
+fn assert_no_question_response(value: &Value) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                assert!(
+                    !matches!(
+                        name.as_str(),
+                        "choices" | "answers" | "selectedChoices" | "selected_choices"
+                    ),
+                    "CD-QUESTION-ONCE: the submitted response is not conversation data"
+                );
+                assert_no_question_response(value);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(assert_no_question_response),
+        Value::String(text) => assert!(
+            ["private, reply", "other, reply", "late reply"]
+                .iter()
+                .all(|answer| !text.contains(answer))
+        ),
+        _ => {}
+    }
+}
+
+fn assert_question_card(turn: &artifactize_chat_client::Turn, question_id: &str, expected: &Value) {
+    let cards = turn
+        .blocks
+        .iter()
+        .filter(
+            |block| matches!(block, Block::Question { question_id: id, .. } if id == question_id),
+        )
+        .map(|block| as_value!(block))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cards.as_slice(),
+        std::slice::from_ref(expected),
+        "CD-QUESTION-ONCE: settlement retains the original card, changing only its status"
+    );
+}
+
+async fn assert_question_settlement(
+    stream: &mut artifactize_chat_client::Attachment,
+    question_id: &str,
+    status: artifactize_chat_client::QuestionStatus,
+) {
+    loop {
+        let Follow::Change { item, .. } = next(stream).await else {
+            continue;
+        };
+        assert_no_question_response(&as_value!(&item));
+        match item {
+            Item::QuestionSettled {
+                question_id: id,
+                status: got,
+            } => {
+                assert_eq!((id.as_str(), got), (question_id, status));
+                return;
+            }
+            Item::TurnEnded { .. } => {
+                panic!("the live question did not settle before the turn ended")
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn observe_question_turn_end(
+    stream: &mut artifactize_chat_client::Attachment,
+    expected_turn: usize,
+) {
+    loop {
+        let Follow::Change { turn, item, .. } = next(stream).await else {
+            continue;
+        };
+        assert_no_question_response(&as_value!(&item));
+        if matches!(item, Item::TurnEnded { .. }) {
+            assert_eq!(turn, expected_turn);
+            return;
+        }
+    }
+}
+
+async fn assert_one_native_question_response(fixture: &Fixture, case: &str) {
+    let probe = fixture
+        .root
+        .path()
+        .join(format!("question-{case}-responses"));
+    let count = support::wait_for(|| {
+        std::fs::read_to_string(&probe)
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+    })
+    .await;
+    assert_eq!(
+        count, 1,
+        "CD-QUESTION-ONCE: the accepted action is the first and only wire response to the native request ({case})"
+    );
 }
 
 #[tokio::test]
