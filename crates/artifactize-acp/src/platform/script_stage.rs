@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -68,12 +68,38 @@ impl Draft {
         );
     }
 
-    pub fn finish(self) -> io::Result<Stage> {
+    pub fn finish(mut self) -> io::Result<Stage> {
+        const CATALOG: &str = ".acp-content.json";
+        let manifest = Path::new(CATALOG);
+        if self.entries.contains_key(manifest) {
+            return Err(io::Error::other(
+                "ACP package occupies the snapshot catalog path",
+            ));
+        }
+        let files = self
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| match entry {
+                Entry::Directory => None,
+                Entry::File { sha256, .. } => {
+                    Some((super::path_text(path), crate::trust::hex_digest(sha256)))
+                }
+            })
+            .collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&files).map_err(io::Error::other)?;
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        self.create(manifest, false)?.write_all(&bytes)?;
+        self.record(manifest, sha256, bytes.len() as u64, false);
+        let catalog = Catalog {
+            path: self.directory.path().join(manifest),
+            digest: crate::trust::hex_digest(&sha256),
+        };
         let root = private::PinnedDir::open(self.directory.path())?;
         Ok(Stage {
             root,
             directory: self.directory,
             entries: self.entries,
+            catalog,
         })
     }
 }
@@ -85,11 +111,22 @@ pub(crate) struct Stage {
     root: private::PinnedDir,
     directory: PrivateTempDir,
     entries: BTreeMap<PathBuf, Entry>,
+    catalog: Catalog,
+}
+
+#[derive(Clone)]
+pub(crate) struct Catalog {
+    pub path: PathBuf,
+    pub digest: String,
 }
 
 impl Stage {
     pub fn path(&self) -> &Path {
         self.directory.path()
+    }
+
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
     }
 
     pub async fn verify_async(stage: &Arc<Self>) -> io::Result<()> {

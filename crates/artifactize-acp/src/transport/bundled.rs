@@ -13,11 +13,7 @@ use super::{
     AgentProcess, Connection, DirectProcess, Inventory, Problem, ProcessKind, StreamRedactor,
     VerifiedAcpLaunch, blocking, outbound, platform, process,
 };
-use crate::{
-    launcher::Sources,
-    native::{self, Invocation, Kind, Link},
-    platform::codex_daemon,
-};
+use crate::native::{self, Invocation, Kind};
 
 pub(crate) struct Authority {
     launch: VerifiedAcpLaunch,
@@ -32,7 +28,6 @@ enum Slot {
     #[default]
     Vacant,
     Active(Box<DirectProcess>),
-    Shared(Arc<codex_daemon::Peer>),
     Closed,
 }
 
@@ -60,9 +55,6 @@ impl Authority {
                 .authority
                 .check_live()
                 .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
-            Slot::Shared(peer) if require_live => peer
-                .check()
-                .map_err(|error| Problem::Failed(error.to_string()))?,
             Slot::Closed => {
                 return Err(Problem::Failed(
                     "The bundled ACP bridge has stopped.".into(),
@@ -109,46 +101,6 @@ impl Authority {
         *active = slot;
         Ok(())
     }
-
-    async fn connect_codex(self: Arc<Self>, inventory: &Inventory) -> Result<Link, String> {
-        let (endpoint, digest) = blocking({
-            let this = self.clone();
-            let inventory = inventory.clone();
-            move || {
-                let (launcher, directory) = this
-                    .launch
-                    .open_and_reverify_before_exec(&this.cwd, &this.environment, false, &inventory)
-                    .map_err(|error| error.to_string())?;
-                this.require_directory(&directory)
-                    .map_err(|error| error.to_string())?;
-                let digest = launcher.executable.sha256();
-                // A script launch pins a package, not the particular child image its code
-                // will execute. Use stdio rather than attaching to an ambiguous peer.
-                if digest != launcher.fingerprint.executable_sha256 {
-                    return Err("Shared Codex requires an admitted native executable.".to_owned());
-                }
-                let endpoint = codex_daemon::endpoint(&this.environment)
-                    .ok_or("No local Codex daemon socket.")?;
-                let sources =
-                    Sources::discover(Some(&this.cwd)).map_err(|error| error.to_string())?;
-                sources
-                    .check(&endpoint)
-                    .map_err(|error| error.to_string())?;
-                let parent = endpoint
-                    .parent()
-                    .ok_or("No local Codex daemon socket directory.")?;
-                sources.resolve(parent).map_err(|error| error.to_string())?;
-                Ok((endpoint, digest))
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        let (socket, peer) = codex_daemon::connect(&endpoint, digest)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.install(Slot::Shared(peer))?;
-        Ok(Link::Shared(socket))
-    }
 }
 
 pub(super) struct Process {
@@ -167,11 +119,6 @@ impl Process {
         }
         match &mut *self.authority.active.lock().expect("bundled child lock") {
             Slot::Active(process) => process.reusable(launch, workspace),
-            Slot::Shared(peer) => {
-                workspace == self.authority.workspace
-                    && self.authority.launch.runtime_fingerprint() == launch.runtime_fingerprint()
-                    && peer.check().is_ok()
-            }
             _ => false,
         }
     }
@@ -239,9 +186,6 @@ pub(super) async fn start<R: Send + 'static>(
                 if let Some(process) = authority.take_child()? {
                     let _ = process.terminate().await;
                 }
-                if invocation.shared_codex {
-                    return Ok(authority.connect_codex(&inventory).await?);
-                }
                 let (io, process, _) = authority
                     .launch
                     .admit(
@@ -253,7 +197,7 @@ pub(super) async fn start<R: Send + 'static>(
                     .await
                     .map_err(native::Error::from)?;
                 authority.install(Slot::Active(Box::new(process)))?;
-                Ok(Link::Cli(io))
+                Ok(io)
             }
         },
         None,

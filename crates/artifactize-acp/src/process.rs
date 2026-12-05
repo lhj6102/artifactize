@@ -439,6 +439,22 @@ pub(crate) async fn run_update(
                     .is_ok_and(|root| root.is_none())
         })
     });
+    // Resolve the same shim and code inputs as a probe before running the real updater.
+    let update_args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let verified = Launcher::plan(
+        spec,
+        Arguments::Launch(&update_args),
+        cwd,
+        &sources,
+        &env,
+        false,
+    )
+    .map_err(io::Error::other)?;
+    if verified.fingerprint.resolved_executable != program.canonical_path() {
+        return Err(io::Error::other(
+            "The installed ACP updater changed during admission.",
+        ));
+    }
     let mut command = program.command(args)?;
     command
         .current_dir(cwd)

@@ -10,10 +10,11 @@ use std::{
 };
 
 use artifactize_foundation::platform::executable::Executable;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    catalog::AgentSpec,
+    catalog::{AgentSpec, AgentTier},
     platform::{self, launch_source::open_absolute},
     redactor::StreamRedactor,
     trust::{self, LauncherFingerprint},
@@ -162,9 +163,8 @@ impl Sources {
                 None => continue,
             };
             self.check(&path)?;
-            if platform::entry_exists(&path).map_err(|error| error.to_string())? {
-                self.resolve(&path)?;
-            }
+            self.check(&platform::paths::resolve_target(&path)?)?;
+            platform::launch_source::check_aliases(&path, |alias| self.check(alias))?;
         }
         Ok(())
     }
@@ -302,6 +302,7 @@ pub(crate) struct Launcher {
     pub executable: Executable,
     pub args: Vec<OsString>,
     pub stage: Option<platform::script_stage::Stage>,
+    node: Option<NodeCatalogs>,
 }
 
 impl Launcher {
@@ -319,7 +320,25 @@ impl Launcher {
         let declared = resolve_program(&spec.program, resolution.path(), env)
             .map_err(|error| format!("Cannot find ACP executable {:?}: {error}.", spec.program))?;
         let command = sources.resolve(&declared)?;
+        for value in spec
+            .extra_env
+            .values()
+            .map(String::as_str)
+            .chain(spec.secret_env.values().map(|secret| secret.expose()))
+        {
+            sources.check_explicit_operands(value)?;
+        }
+        if let Some(search) = platform::environment::lookup(env, "PATH") {
+            for directory in
+                std::env::split_paths(search).filter(|directory| directory.is_absolute())
+            {
+                sources.check(&directory)?;
+                sources.check(&platform::paths::resolve_target(&directory)?)?;
+                platform::launch_source::check_aliases(&directory, |alias| sources.check(alias))?;
+            }
+        }
         Self::open(
+            spec,
             (declared, command),
             arguments,
             cwd,
@@ -329,7 +348,19 @@ impl Launcher {
         )
     }
 
+    pub(crate) fn add_stage(
+        &mut self,
+        stage: &platform::script_stage::Stage,
+    ) -> Result<(), LaunchError> {
+        if let Some(node) = &mut self.node {
+            node.catalogs.push(stage.catalog().clone());
+            self.args[node.arg] = node.preload()?;
+        }
+        Ok(())
+    }
+
     fn open(
+        spec: &AgentSpec,
         (declared, command): (PathBuf, PathBuf),
         arguments: Arguments<'_>,
         cwd: &Path,
@@ -391,11 +422,23 @@ impl Launcher {
             }
             let executable =
                 Executable::from_file(&command, image).map_err(|error| error.to_string())?;
+            // Catalog presets name the provider's direct CLI; other native entries must
+            // name an independently pinned native artifact. Do not bless an arbitrary
+            // launcher merely because it does not match one of the recognized wrappers.
+            if spec.tier != AgentTier::Preset {
+                let digest = spec.entrypoint_sha256.as_deref().ok_or(
+                    "Cannot verify this agent launcher. Configure a supported script launcher or supply the SHA-256 of the agent's direct native executable.",
+                )?;
+                if !digest.eq_ignore_ascii_case(&executable.sha256()) {
+                    return Err("Cannot verify this agent launcher. The direct executable differs from its configured SHA-256; confirm the installed artifact before replacing its pin.".into());
+                }
+            }
             return Ok(Self {
                 fingerprint: LauncherFingerprint::for_image(&executable, args),
                 executable,
                 args: args.iter().map(Into::into).collect(),
                 stage: None,
+                node: None,
             });
         }
         let mut bytes = Vec::new();
@@ -508,7 +551,11 @@ impl Script<'_> {
         let executable = snapshot(&runtime_path, image)?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
-        snapshot.field(b"acp-script-launch-v2");
+        snapshot.field(b"acp-script-launch-v3");
+        snapshot.field(match self.runtime {
+            Runtime::Node => NODE_RESOLVER.as_bytes(),
+            Runtime::Python => PYTHON_ENTRY.as_bytes(),
+        });
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
         snapshot.field(platform::path_text(&runtime_path).as_bytes());
         snapshot.field(executable.sha256().as_bytes());
@@ -523,10 +570,6 @@ impl Script<'_> {
         let (target, libraries) = match self.runtime {
             Runtime::Node => {
                 launch_args.push(OsString::from("--no-global-search-paths"));
-                // Node also walks ancestors for node_modules, even with global search disabled.
-                // Install the host-owned resolver before importing any package code.
-                let guard = Path::new("only-staged.mjs");
-                snapshot.generated(guard, NODE_RESOLVER)?;
                 let target = if let Some(package) = node_root(&entry, sources)? {
                     let relative = entry
                         .strip_prefix(&package)
@@ -580,14 +623,22 @@ impl Script<'_> {
             Some(stage) => stage.path().join(path),
             None => path,
         };
-        if matches!(self.runtime, Runtime::Node) {
-            let guard = staged_path(PathBuf::from("only-staged.mjs"));
-            if guard.is_absolute() {
-                let url = url::Url::from_file_path(&guard)
-                    .map_err(|()| "Cannot address the staged Node resolver by file URL.")?;
-                launch_args.push(format!("--import={url}").into());
+        let node = match (&self.runtime, &stage) {
+            (Runtime::Node, Some(stage)) => {
+                let node = NodeCatalogs {
+                    arg: launch_args.len(),
+                    catalogs: vec![stage.catalog().clone()],
+                };
+                launch_args.push(node.preload()?);
+                Some(node)
             }
-        }
+            (Runtime::Python, Some(stage)) => {
+                launch_args.push(stage.catalog().path.clone().into_os_string());
+                launch_args.push(stage.catalog().digest.clone().into());
+                None
+            }
+            _ => None,
+        };
         if let Some(libraries) = libraries {
             launch_args.push(
                 platform::paths::join_search_path(libraries.into_iter().map(staged_path))
@@ -607,30 +658,39 @@ impl Script<'_> {
             executable,
             args: launch_args,
             stage,
+            node,
         })
     }
 }
 
-/// Restrict both ESM and CommonJS startup resolution to the package that was attested.
-const NODE_RESOLVER: &[u8] = br#"
-import { registerHooks } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import { isAbsolute, relative, sep } from 'node:path';
-const root = fileURLToPath(new URL('.', import.meta.url));
-registerHooks({resolve(specifier, context, nextResolve) {
-    const result = nextResolve(specifier, context);
-    if (result.url.startsWith('node:')) return result;
-    if (result.url.startsWith('file:')) {
-        const path = relative(root, fileURLToPath(result.url));
-        if (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)) return result;
-    }
-    throw new Error('An ACP launch can import only its consented Node package and built-in modules.');
-}});
-"#;
+const NODE_RESOLVER: &str = include_str!("launcher/node-loader.mjs");
+const PYTHON_ENTRY: &str = include_str!("launcher/python-loader.py");
 
-/// Use the staged script and pinned third-party libraries rather than re-reading startup
-/// configuration from a virtualenv, system site directory or workspace.
-const PYTHON_ENTRY: &str = "import os, runpy, sys; libs, entry, *args = sys.argv[1:]; sys.path[:0] = [os.path.dirname(entry), *filter(None, libs.split(os.pathsep))]; sys.argv[:] = [entry, *args]; runpy.run_path(entry, run_name='__main__')";
+struct NodeCatalogs {
+    arg: usize,
+    catalogs: Vec<platform::script_stage::Catalog>,
+}
+
+impl NodeCatalogs {
+    fn preload(&self) -> Result<OsString, LaunchError> {
+        let catalogs = self
+            .catalogs
+            .iter()
+            .map(|catalog| {
+                platform::os_unicode(catalog.path.as_os_str())
+                    .map(|path| (path, &catalog.digest))
+                    .ok_or("Cannot verify a staged Node path that is not Unicode.")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let catalogs = serde_json::to_string(&catalogs).expect("a list of strings serializes");
+        let source = format!("const sealedCatalogs = {catalogs};\n{NODE_RESOLVER}");
+        Ok(format!(
+            "--import=data:text/javascript;base64,{}",
+            STANDARD.encode(source)
+        )
+        .into())
+    }
+}
 
 fn open_image(path: &Path) -> Result<File, LaunchError> {
     let file = open_absolute(path).map_err(|error| {
@@ -794,17 +854,6 @@ impl<'a> Snapshot<'a> {
             }
         }
         seen.pop();
-        Ok(())
-    }
-
-    fn generated(&mut self, target: &Path, bytes: &[u8]) -> Result<(), LaunchError> {
-        self.field(platform::paths::fingerprint_bytes(target));
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        self.field(&digest);
-        if let Some(draft) = &mut self.draft {
-            draft.create(target, false)?.write_all(bytes)?;
-            draft.record(target, digest, bytes.len() as u64, false);
-        }
         Ok(())
     }
 

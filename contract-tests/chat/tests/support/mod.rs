@@ -666,11 +666,17 @@ pub async fn configure_agent_for(
     observations: &Path,
     worktree: &Path,
 ) -> Target {
+    use sha2::{Digest, Sha256};
+    let executable = native_fixture();
+    let digest: String = Sha256::digest(std::fs::read(&executable).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let id: AgentId = "fixture-agent".parse().unwrap();
     let agent = CustomAgent {
         id: id.clone(),
         name: "Fixture agent".into(),
-        command: native_fixture().to_str().unwrap().into(),
+        command: executable.to_str().unwrap().into(),
         args: vec!["agent".into()],
         env: [
             (
@@ -688,7 +694,7 @@ pub async fn configure_agent_for(
         ]
         .into(),
         registry: None,
-        entrypoint_sha256: None,
+        entrypoint_sha256: Some(digest),
         secret_env_keys: Vec::new(),
     };
     let saved = client

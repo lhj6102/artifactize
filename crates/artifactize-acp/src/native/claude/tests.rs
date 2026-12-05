@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{Config, Updates, prompt, stop, wire};
 use crate::{
-    native::{self, CliIo, Kind, Link},
+    native::{self, CliIo, Kind},
     test_os,
 };
 
@@ -595,7 +595,7 @@ impl FakeCli {
         let (rx, tx, bridge) = native::start(
             Kind::Claude,
             cwd.path().to_owned(),
-            move |_| std::future::ready(Ok(Link::Cli(io.take().unwrap()))),
+            move |_| std::future::ready(Ok(io.take().unwrap())),
             None,
         );
         let mut client = Self {

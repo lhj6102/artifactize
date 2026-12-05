@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return saved_codex::serve();
     }
     if args.first().is_some_and(|arg| arg == "app-server") {
-        return saved_codex::probe();
+        return saved_codex::app_server();
     }
     if let Some(result) = saved_claude_pi::dispatch(&args) {
         return result;

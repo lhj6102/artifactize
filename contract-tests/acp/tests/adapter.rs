@@ -37,6 +37,14 @@ const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
 const DECOY_IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-decoy");
 
+fn fixture_image_pin(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     workspace: PathBuf,
@@ -96,7 +104,7 @@ impl Fixture {
             ]),
             secret_env_keys: vec![],
             registry: None,
-            entrypoint_sha256: None,
+            entrypoint_sha256: Some(fixture_image_pin(&self.program)),
         }
     }
 
@@ -1216,19 +1224,6 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .spawn(&fixture.workspace, &Inventory::default())
             .await
             .unwrap();
-        // The launch is already consented. Reuse is optional; a fresh child must also
-        // be able to work in the workspace.
-        if !matches!(
-            launch.recheck_reuse(&fixture.workspace, &mut process),
-            Ok(true)
-        ) {
-            drop(connection);
-            process.terminate().await;
-            (connection, process) = launch
-                .spawn(&fixture.workspace, &Inventory::default())
-                .await
-                .expect("ACP-WORKSPACE-SPAWN: fresh launch for an admitted workspace");
-        }
         let session_id = session(&mut connection, &fixture.workspace).await;
         let prompt = connection
             .start_prompt(&session_id, "work in the workspace")
@@ -1249,6 +1244,10 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             "ACP-WORKSPACE-SPAWN: the workspace turn completes"
         );
         connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(connection.is_quiescent());
+        assert!(launch.recheck_reuse(&fixture.workspace, &mut process).unwrap(),
+            "ACP-TRUST: the same parked child is eligible for reuse before changing the proposed launch");
         fixture.assert_workspace_spawn(1);
         fixture.grant(other).await;
         let other_launch = verify_launch(&State::at(&fixture.state), &fixture.workspace, &other_id)
@@ -1320,6 +1319,11 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .grant(fixture.requirement(&fixture.workspace, &fixture.id))
             .await;
         copy_image(&fixture.program, DECOY_IMAGE);
+        assert!(
+            verify_launch(&State::at(&fixture.state), &fixture.workspace, &fixture.id).is_err(),
+            "the changed image cannot run under the old direct executable pin"
+        );
+        fixture.save(&fixture.state, fixture.agent()).await;
         let new = fixture.requirement(&fixture.workspace, &fixture.id);
         assert_ne!(
             new.fingerprint.executable_sha256,
@@ -2184,7 +2188,7 @@ async fn acp_sign_in_case() {
         "ACP-AUTH: only the methods the agent runs itself are offered"
     );
     let inventory = Inventory::default();
-    for method in ["shell", "unadvertised"] {
+    for method in ["shell", "key", "unadvertised"] {
         assert!(
             sign_in::authenticate(
                 &fixture.id,
@@ -2704,6 +2708,19 @@ async fn pinned_installs(root: &Path, state: &State) {
         ),
         "ACP-AUTH: authenticate the installed Registry agent using its advertised method"
     );
+    let log = observations(&root.join("events.jsonl"));
+    let asked: Vec<_> = log
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+        .collect();
+    let [request] = asked.as_slice() else {
+        panic!("exactly one observed Registry authenticate request: {asked:?}")
+    };
+    assert_eq!(request["detail"], serde_json::json!({"methodId":"browser"}));
+    assert!(
+        in_allocated_probe(request, &workspace),
+        "ACP-PROBES-ISOLATED: Registry authentication uses an allocated probe directory"
+    );
 }
 
 #[test]
@@ -3201,6 +3218,10 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             "original pinned code"
         );
         fixture.assert_workspace_spawn(1);
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(connection.is_quiescent() && launch.recheck_reuse(&fixture.workspace, &mut child).unwrap(),
+            "ACP-TRUST: the unchanged package's parked child can be reused before its source changes");
         // The child uses a separate staged tree, so the installed source is not open.
         std::fs::write(&dependency, "export default 'updated pinned code';").unwrap();
         assert!(

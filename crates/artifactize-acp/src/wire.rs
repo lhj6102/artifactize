@@ -1920,20 +1920,17 @@ impl IsolatedConnection {
     ) -> Self {
         if let Some((kind, invocation)) = bundled {
             let mut io = Some(crate::native::CliIo { stdout, stdin });
-            let (stdout, stdin, task) = crate::native::start(
-                kind,
-                authority.cwd().to_owned(),
-                move |request| {
-                    std::future::ready(if request.shared_codex {
-                        Err("An isolated probe cannot attach to the user's Codex daemon.".into())
-                    } else {
-                        io.take().map(crate::native::Link::Cli).ok_or_else(|| {
+            let (stdout, stdin, task) =
+                crate::native::start(
+                    kind,
+                    authority.cwd().to_owned(),
+                    move |_| {
+                        std::future::ready(io.take().ok_or_else(|| {
                             "The isolated CLI has already opened its session.".into()
-                        })
-                    })
-                },
-                invocation.session_id,
-            );
+                        }))
+                    },
+                    invocation.session_id,
+                );
             let mut connection = Connection::new(
                 spec,
                 stdout,

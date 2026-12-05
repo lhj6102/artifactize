@@ -490,6 +490,22 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         ],
         ..relay.clone()
     };
+    let fresh_unavailable = connection
+        .session_new(cwd, std::slice::from_ref(&unsupported), None)
+        .await
+        .unwrap_err();
+    assert!(
+        fresh_unavailable
+            .to_string()
+            .contains("Chat plugins are unavailable in this Pi session"),
+        "ACP-PI-PLUGINS: a fresh Pi session must also load its configured MCP integration"
+    );
+    drop(connection);
+    child.terminate().await;
+    assert_extensions_cleaned(events, 1);
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
     let unavailable = connection
         .session_resume(PI, cwd, &[unsupported])
         .await
@@ -502,6 +518,26 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     );
     drop(connection);
     child.terminate().await;
+
+    assert_extensions_cleaned(events, 2);
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
+    let fresh = connection
+        .session_new(cwd, std::slice::from_ref(&relay), None)
+        .await
+        .unwrap();
+    assert_eq!(fresh.session_id, "fresh");
+    let extensions = operation(events, "pi-mcp-extension");
+    assert_eq!(
+        extensions.len(),
+        3,
+        "ACP-PI-PLUGINS: the fresh session registers its supplied server"
+    );
+    assert!(Path::new(extensions[2].as_str().unwrap()).is_file());
+    drop(connection);
+    child.terminate().await;
+    assert_extensions_cleaned(events, 3);
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
@@ -526,17 +562,21 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     );
     drop(connection);
     child.terminate().await;
+    assert_extensions_cleaned(events, 4);
+}
+
+fn assert_extensions_cleaned(events: &Path, count: usize) {
     let extensions = operation(events, "pi-mcp-extension");
     assert_eq!(
         extensions.len(),
-        2,
+        count,
         "ACP-PI-PLUGINS: only admitted plugin descriptors reach Pi's extension"
     );
     assert!(
         extensions
             .iter()
             .all(|path| !Path::new(path.as_str().unwrap()).exists()),
-        "ACP-PI-PLUGINS: the Pi extension ends with the admitted child"
+        "ACP-PI-PLUGINS: the extension ends with its own child, before another child starts"
     );
 }
 

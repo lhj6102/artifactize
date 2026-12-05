@@ -27,65 +27,6 @@ impl Image {
         })
     }
 
-    /// Bind an existing image by its running bytes, which may live at a different
-    /// installation path than the CLI binary that was granted Workspace Trust.
-    pub fn for_peer(
-        owner: artifactize_foundation::platform::process::ChildIdentity,
-        expected: &str,
-    ) -> io::Result<Self> {
-        use sha2::{Digest, Sha256};
-        let mut file = peer_image(owner.pid.get())?;
-        let identity = file_identity(&file)?;
-        let mut hasher = Sha256::new();
-        // Keep the image read bounded in memory, including large native installations.
-        const HASH_CHUNK: usize = 64 * 1024;
-        let mut buffer = [0; HASH_CHUNK];
-        loop {
-            let size = file.read(&mut buffer)?;
-            if size == 0 {
-                break;
-            }
-            hasher.update(&buffer[..size]);
-        }
-        let digest = crate::trust::hex_digest(&hasher.finalize());
-        if expected != digest {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let image = Self {
-            identity,
-            _file: file,
-        };
-        if !image.is_current_peer(owner) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(image)
-    }
-
-    pub fn is_current_peer(
-        &self,
-        owner: artifactize_foundation::platform::process::ChildIdentity,
-    ) -> bool {
-        self.is_current(owner) && self.verify_mapping(owner.pid.get()).is_ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn verify_mapping(&self, pid: u32) -> io::Result<()> {
-        mapped_executable(i32::try_from(pid).map_err(io::Error::other)?, self.identity)
-            .then_some(())
-            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
-    }
-
-    #[cfg(windows)]
-    fn verify_mapping(&self, pid: u32) -> io::Result<()> {
-        super::codex_daemon::verify_peer_image(pid, &self._file)
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn verify_mapping(&self, _: u32) -> io::Result<()> {
-        // Linux's running_image opens the kernel's actual executable directly.
-        Ok(())
-    }
-
     pub fn is_current(
         &self,
         owner: artifactize_foundation::platform::process::ChildIdentity,
@@ -503,16 +444,6 @@ fn running_identity(pid: u32) -> io::Result<FileIdentity> {
     file_identity(&running_image(pid)?)
 }
 
-#[cfg(unix)]
-fn peer_image(pid: u32) -> io::Result<File> {
-    running_image(pid)
-}
-
-#[cfg(windows)]
-fn peer_image(pid: u32) -> io::Result<File> {
-    super::codex_daemon::open_peer_image(pid)
-}
-
 #[cfg(target_os = "linux")]
 fn running_image(pid: u32) -> io::Result<File> {
     // Read the kernel's live image link, including a nameless or unlinked image.
@@ -536,63 +467,6 @@ fn running_image(pid: u32) -> io::Result<File> {
     }
     let name = std::ffi::CStr::from_bytes_until_nul(&bytes).map_err(io::Error::other)?;
     super::open_executable(Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())))
-}
-
-#[cfg(target_os = "macos")]
-fn mapped_executable(pid: i32, image: FileIdentity) -> bool {
-    // sys/proc_info.h's PROC_PIDREGIONPATHINFO returns a region followed by its vnode.
-    // Keep just the region fields and the vnode device/inode; the tail reserves the
-    // rest of vinfo_stat, vnode_info and MAXPATHLEN bytes for the path.
-    #[repr(C)]
-    struct RegionVnode {
-        protection: u32,
-        region_prefix: [u32; 19],
-        address: u64,
-        size: u64,
-        dev: u32,
-        mode: u16,
-        links: u16,
-        inode: u64,
-        vnode_tail: [u8; 136],
-        path: [u8; 1024],
-    }
-    const PROC_PIDREGIONPATHINFO: i32 = 8;
-    const EXECUTE: u32 = 4;
-    // The executable's text is near the front; bound the walk for an unrelated peer.
-    const REGIONS: usize = 4096;
-    let (volume, index) = image.parts();
-    let mut address = 0;
-    for _ in 0..REGIONS {
-        let mut region = std::mem::MaybeUninit::<RegionVnode>::zeroed();
-        let size = std::mem::size_of::<RegionVnode>() as i32;
-        // SAFETY: a writable, correctly aligned kernel result buffer remains alive for the call.
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                PROC_PIDREGIONPATHINFO,
-                address,
-                region.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if read != size {
-            return false;
-        }
-        // SAFETY: exactly a RegionVnode was written; all fields are integer values or bytes.
-        let region = unsafe { region.assume_init() };
-        if region.protection & EXECUTE != 0
-            && u64::from(region.dev) == volume
-            && u128::from(region.inode) == index
-        {
-            return true;
-        }
-        let next = region.address.saturating_add(region.size);
-        if next <= address {
-            break;
-        }
-        address = next;
-    }
-    false
 }
 
 #[cfg(windows)]

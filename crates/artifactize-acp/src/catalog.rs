@@ -327,6 +327,7 @@ pub struct CustomAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Expected bytes of a direct native entrypoint, not the checksum of an opaque wrapper.
     pub entrypoint_sha256: Option<String>,
 }
 
@@ -366,6 +367,7 @@ pub struct AgentSpec {
     pub name: String,
     pub tier: AgentTier,
     pub program: String,
+    pub(crate) entrypoint_sha256: Option<String>,
     pub args: Vec<String>,
     pub version_args: Vec<String>,
     pub minimum_version: Option<semver::Version>,
@@ -387,6 +389,7 @@ impl AgentSpec {
             name: preset.agent().name.to_owned(),
             tier: AgentTier::Preset,
             program: preset.program().to_owned(),
+            entrypoint_sha256: None,
             args: preset.args().iter().map(|arg| (*arg).to_owned()).collect(),
             version_args: preset
                 .version_args
@@ -738,6 +741,7 @@ pub(crate) fn resolve_spec_with_sources(
         name: custom.name,
         tier,
         program: custom.command,
+        entrypoint_sha256: custom.entrypoint_sha256,
         args: custom.args,
         version_args: vec!["--version".into()],
         minimum_version: None,
@@ -771,6 +775,11 @@ pub async fn save_custom_agent(
     }
     if agent.command.trim().is_empty() {
         return Err("Custom ACP agent command cannot be empty.".into());
+    }
+    if let Some(digest) = &agent.entrypoint_sha256
+        && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("The direct ACP executable pin must be a SHA-256 digest.".into());
     }
     let secrets_storage = Storage::new(state, repo, Tokens::Secrets)?;
     let _secrets_lock = secrets_storage.lock(SECRETS_LOCK).await?;

@@ -33,7 +33,11 @@ async fn workspace_launch() -> (tempfile::TempDir, VerifiedAcpLaunch) {
             env: Default::default(),
             secret_env_keys: vec![],
             registry: None,
-            entrypoint_sha256: None,
+            entrypoint_sha256: Some(
+                artifactize_foundation::platform::executable::Executable::open(&source)
+                    .unwrap()
+                    .sha256(),
+            ),
         },
         Default::default(),
         &[],

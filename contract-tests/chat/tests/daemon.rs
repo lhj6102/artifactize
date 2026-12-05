@@ -3200,6 +3200,38 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 ),
                 "CD-QUESTION-ONCE: a second client cannot dismiss the accepted answer"
             );
+            let consent = observed(&mut stream, |event| {
+                matches!(
+                    changed_block(event),
+                    Some(Block::Permission {
+                        status: artifactize_chat_client::PermissionStatus::Pending,
+                        ..
+                    })
+                )
+            })
+            .await;
+            let Some(Block::Permission {
+                permission_id,
+                options,
+                ..
+            }) = changed_block(&consent)
+            else {
+                unreachable!()
+            };
+            let send = options
+                .iter()
+                .find(|option| option.name == "Send answers")
+                .expect("the native agent needs consent before forwarding the answer");
+            assert!(accepted(
+                other_client
+                    .call(Request::Permission {
+                        id: session.id.clone(),
+                        request: permission_id.clone(),
+                        choice: send.option_id.clone(),
+                    })
+                    .await
+                    .unwrap()
+            ));
         } else if turn == 2 {
             assert!(accepted(
                 other_client

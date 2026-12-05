@@ -271,7 +271,25 @@ fn a_command_wrapper_is_not_pinned_as_the_agent() {
     };
     let refused = plan(&wrapper, vec!["-n".into(), platform::path_text(&agent)]).unwrap_err();
     assert!(refused.to_string().contains(UNSUPPORTED), "{refused}");
-    plan(&agent, vec![]).unwrap();
+    assert!(
+        plan(&agent, vec![])
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot verify this agent launcher")
+    );
+    let mut spec = custom(&agent, vec![]);
+    spec.entrypoint_sha256 = Some(Executable::open(&agent).unwrap().sha256());
+    assert!(
+        Launcher::plan(
+            &spec,
+            Arguments::Launch(&[]),
+            &workspace,
+            &sources,
+            &Environment::new(),
+            false
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -328,10 +346,11 @@ fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
         );
     }
     let sources = Sources::discover(Some(&workspace)).unwrap();
-    let spec = custom(
+    let mut spec = custom(
         &agent,
         vec!["acp".into(), "--endpoint=https://example.invalid".into()],
     );
+    spec.entrypoint_sha256 = Some(Executable::open(&agent).unwrap().sha256());
     Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
@@ -341,4 +360,99 @@ fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
         false,
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn staged_code_is_checked_when_the_runtime_loads_it() {
+    use tokio::io::AsyncReadExt;
+    let base = test_os::tempdir();
+    let workspace = base.path().join("workspace");
+    let package = base.path().join("package");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    for (runtime, entry, original, changed, staged) in [
+        (
+            "node",
+            "agent.mjs",
+            "import './dependency.mjs';",
+            "console.log('replacement executed')",
+            "package/dependency.mjs",
+        ),
+        (
+            "python",
+            "agent.py",
+            "print('original')",
+            "print('replacement executed')",
+            "script/agent.py",
+        ),
+    ] {
+        let entry_path = package.join(entry);
+        fs::write(&entry_path, original).unwrap();
+        fs::write(package.join("dependency.mjs"), "console.log('original');").unwrap();
+        let installed = platform::program::resolve(Path::new(runtime), &workspace)
+            .or_else(|error| {
+                if runtime == "python" {
+                    platform::program::resolve(Path::new("python3"), &workspace)
+                } else {
+                    Err(error)
+                }
+            })
+            .expect("the installed test runtime");
+        let spec = custom(&installed, vec![platform::path_text(&entry_path)]);
+        let sources = Sources::discover(Some(&workspace)).unwrap();
+        let env = spec.build_env(true);
+        let launcher = Launcher::plan(
+            &spec,
+            Arguments::Launch(&spec.args),
+            &workspace,
+            &sources,
+            &env,
+            true,
+        )
+        .unwrap();
+        let stage = launcher.stage.unwrap();
+        stage.verify().unwrap();
+        // Simulate a changed source after pre-exec admission verified the entire stage.
+        fs::write(stage.path().join(staged), changed).unwrap();
+        let mut child = artifactize_foundation::platform::process::spawn_verified(
+            artifactize_foundation::platform::executable::Launch {
+                executable: launcher.executable,
+                directory: platform::open_verified_worktree(&workspace).unwrap(),
+                cwd: &workspace,
+                args: &launcher.args,
+                environment: &env,
+            },
+        )
+        .await
+        .unwrap();
+        let (stdout, stderr) = (
+            child.stdout().take().unwrap(),
+            child.stderr().take().unwrap(),
+        );
+        let stdout = async {
+            let mut text = String::new();
+            let _ = stdout.take(16_384).read_to_string(&mut text).await.unwrap();
+            text
+        };
+        let stderr = async {
+            let mut text = String::new();
+            let _ = stderr.take(16_384).read_to_string(&mut text).await.unwrap();
+            text
+        };
+        let (stdout, stderr, status) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(stdout, stderr, child.wait())
+            })
+            .await
+            .unwrap();
+        assert!(
+            stdout.is_empty() && !status.unwrap().success(),
+            "{runtime} ran the changed source: {stdout}"
+        );
+        assert!(
+            stderr.contains("import changed since consent"),
+            "{runtime}: {stderr}"
+        );
+    }
 }

@@ -350,11 +350,16 @@ impl VerifiedAcpLaunch {
                 "ACP worktree changed before opening the bundled session.".into(),
             ));
         }
-        let mut stages: Vec<_> = launcher.stage.into_iter().map(Arc::new).collect();
+        let mut stages: Vec<_> = launcher.stage.take().into_iter().map(Arc::new).collect();
         if let Some((session, _)) = session {
             // Add only native session selectors and privately staged, host-generated configuration.
+            if let Some(stage) = session.stage {
+                launcher
+                    .add_stage(&stage)
+                    .map_err(|error| launch_problem(error, &redactor))?;
+                stages.push(Arc::new(stage));
+            }
             launcher.args.extend(session.args);
-            stages.extend(session.stage.map(Arc::new));
         }
         let launch = Launch {
             executable: launcher.executable,

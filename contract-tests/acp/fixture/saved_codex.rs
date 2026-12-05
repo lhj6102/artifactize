@@ -24,13 +24,13 @@ pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept()?;
         if let Ok(socket) = accept(stream) {
-            respond(socket, &home, &terminal)?;
+            respond(Wire::Socket(Box::new(socket)), &home, &terminal)?;
         }
     }
 }
 
 fn respond(
-    mut socket: WebSocket<Socket>,
+    mut socket: Wire<'_>,
     home: &Path,
     terminal: &Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -39,8 +39,13 @@ fn respond(
     let mut thread = saved.clone();
     let mut reopened = false;
     let mut mcp_registered = false;
-    observe("codex-shared-connect", saved.clone())?;
-    while let Ok(message) = socket.read() {
+    let mut appended_after_boundary = false;
+    let kind = match socket {
+        Wire::Socket(_) => "codex-shared-connect",
+        Wire::Pipes { .. } => "codex-private-connect",
+    };
+    observe(kind, saved.clone())?;
+    while let Some(message) = socket.read()? {
         let Message::Text(text) = message else {
             continue;
         };
@@ -98,10 +103,18 @@ fn respond(
             "thread/items/list" => {
                 observe("codex-history", params["threadId"].clone())?;
                 if params["cursor"].is_null() {
-                    assert_eq!(params["limit"], 1);
-                    json!({"data":[
-                        {"item":{"type":"agentMessage", "id":"saved-follow-up", "text":"A separate saved reply"}},
-                    ], "nextCursor":"before-saved-reply"})
+                    if appended_after_boundary {
+                        // The continuing native conversation gained a new item after the
+                        // loader observed the durable head. Only its saved cursor excludes it.
+                        json!({"data":[{"item":{"type":"agentMessage", "id":"late-native", "text":"Appended after replay began"}}], "nextCursor":"late-tail"})
+                    } else {
+                        appended_after_boundary = true;
+                        observe(
+                            "codex-appended-during-load",
+                            json!("Appended after replay began"),
+                        )?;
+                        json!({"data":[{"item":{"type":"agentMessage", "id":"saved-follow-up", "text":"A separate saved reply"}}], "nextCursor":"before-saved-reply"})
+                    }
                 } else {
                     assert_eq!(params["cursor"], "before-saved-reply");
                     json!({"data":[
@@ -315,27 +328,82 @@ fn respond(
     Ok(())
 }
 
-fn read_frame(socket: &mut WebSocket<Socket>) -> Result<Value, Box<dyn std::error::Error>> {
-    let Message::Text(text) = socket.read()? else {
+type Error = Box<dyn std::error::Error>;
+
+enum Wire<'a> {
+    Socket(Box<WebSocket<Socket>>),
+    Pipes {
+        input: io::Lines<io::StdinLock<'a>>,
+        output: io::StdoutLock<'a>,
+    },
+}
+
+impl Wire<'_> {
+    fn read(&mut self) -> Result<Option<Message>, Error> {
+        match self {
+            Self::Socket(socket) => socket.read().map(Some).or_else(|error| match error {
+                tungstenite::Error::ConnectionClosed => Ok(None),
+                error => Err(error.into()),
+            }),
+            Self::Pipes { input, .. } => Ok(input
+                .next()
+                .transpose()?
+                .map(|line| Message::Text(line.into()))),
+        }
+    }
+
+    fn send(&mut self, message: Message) -> Result<(), Error> {
+        match self {
+            Self::Socket(socket) => Ok(socket.send(message)?),
+            Self::Pipes { output, .. } => {
+                let Message::Text(text) = message else {
+                    return Err("expected text on fixture stdio".into());
+                };
+                writeln!(output, "{text}")?;
+                Ok(output.flush()?)
+            }
+        }
+    }
+}
+
+fn read_frame(socket: &mut Wire<'_>) -> Result<Value, Error> {
+    let Some(Message::Text(text)) = socket.read()? else {
         return Err("expected native JSON-RPC text frame".into());
     };
     Ok(serde_json::from_str(&text)?)
 }
 
-fn ask(
-    socket: &mut WebSocket<Socket>,
-    request: Value,
-) -> Result<Value, Box<dyn std::error::Error>> {
+fn ask(socket: &mut Wire<'_>, request: Value) -> Result<Value, Error> {
     let id = request["id"].clone();
     socket.send(Message::Text(request.to_string().into()))?;
-    let Message::Text(reply) = socket.read()? else {
-        return Err("expected reply to native request".into());
-    };
-    let reply: Value = serde_json::from_str(&reply)?;
+    let reply = read_frame(socket)?;
     if reply["id"] != id {
         return Err("wrong reply to native request".into());
     }
     Ok(reply["result"].clone())
+}
+
+pub(super) fn app_server() -> Result<(), Error> {
+    if let Some(home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
+        let path = home.join("terminal-session.json");
+        if path.is_file() {
+            let terminal: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let workspace = terminal["cwd"]
+                .as_str()
+                .ok_or("saved Codex cwd must be Unicode")?;
+            if Path::new(workspace).canonicalize()? == std::env::current_dir()?.canonicalize()? {
+                return respond(
+                    Wire::Pipes {
+                        input: io::stdin().lock().lines(),
+                        output: io::stdout().lock(),
+                    },
+                    &home,
+                    &terminal,
+                );
+            }
+        }
+    }
+    probe()
 }
 
 // The isolated catalog probe gets a different configuration from the workspace app server.

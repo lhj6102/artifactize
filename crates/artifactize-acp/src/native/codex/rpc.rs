@@ -1,19 +1,23 @@
 use std::time::Duration;
 
+#[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(test)]
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
 use super::approval::Request;
-use crate::{
-    platform::codex_daemon::SharedIo,
-    wire::{ErrorData, INITIALIZE_TIMEOUT, LINE_BYTES, error::AUTH_REQUIRED},
-};
+use crate::wire::{ErrorData, INITIALIZE_TIMEOUT, LINE_BYTES, error::AUTH_REQUIRED};
+
+#[cfg(test)]
+trait Shared: AsyncRead + AsyncWrite + Unpin + Send {}
+#[cfg(test)]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Shared for T {}
 
 // A local WebSocket handshake should return immediately; reserve most of the
 // session-open deadline for the native stdio fallback if there is no daemon.
@@ -141,7 +145,8 @@ enum Transport<R, W> {
         // Keep a partially read frame across `select!` cancellation.
         line: Vec<u8>,
     },
-    Shared(Box<WebSocketStream<SharedIo>>),
+    #[cfg(test)]
+    Shared(Box<WebSocketStream<Box<dyn Shared>>>),
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
@@ -165,7 +170,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         Self::shared_socket(Box::new(tokio::io::join(stdout, stdin))).await
     }
 
-    pub(super) async fn shared_socket(stream: SharedIo) -> Result<Self> {
+    #[cfg(test)]
+    async fn shared_socket(stream: Box<dyn Shared>) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(LINE_BYTES as usize))
             .max_frame_size(Some(LINE_BYTES as usize));
@@ -185,7 +191,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     }
 
     pub(super) fn shared(&self) -> bool {
-        matches!(self.transport, Transport::Shared(_))
+        match self.transport {
+            Transport::Stdio { .. } => false,
+            #[cfg(test)]
+            Transport::Shared(_) => true,
+        }
     }
 
     pub(super) async fn initialize(&mut self) -> Result<()> {
@@ -213,6 +223,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             return Err(Error::Protocol("Codex app-server request is too large."));
         }
         match &mut self.transport {
+            #[cfg(test)]
             Transport::Shared(socket) => socket
                 .send(Message::Text(text.into()))
                 .await
@@ -258,6 +269,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
 
     pub(super) async fn receive(&mut self) -> Result<(Frame, usize)> {
         match &mut self.transport {
+            #[cfg(test)]
             Transport::Shared(socket) => loop {
                 match socket.next().await {
                     Some(Ok(Message::Text(text))) => {

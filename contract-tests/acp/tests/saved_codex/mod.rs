@@ -24,7 +24,7 @@ const CONTINUATION: &str = "Continued the same daemon-owned conversation.";
 const FIXTURE_SECRET: &str = "fixture-history-credential";
 
 #[test]
-fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
+fn codex_reopens_saved_sessions_without_reusing_an_unproven_daemon() {
     let root = platform::root();
     let root = root.path();
     let workspace = make_directory(root.join("workspace"));
@@ -82,8 +82,12 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         "ACP-BUILT-IN-CHAT: the separate ACP adapter on PATH was not started",
     );
     assert!(
-        details("codex-shared-connect").any(|detail| detail == THREAD),
-        "ACP-SAVED-SESSIONS: Codex conversations use the terminal's shared control socket",
+        details("codex-shared-connect").next().is_none(),
+        "the terminal daemon cannot prove its startup inputs and must not be reused",
+    );
+    assert!(
+        details("codex-private-connect").any(|detail| detail == THREAD),
+        "ACP-SAVED-SESSIONS: the admitted private app server opens the saved conversation"
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
@@ -104,6 +108,11 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         details("codex-native-mcp-decision").collect::<Vec<_>>(),
         ["approved by guardian"],
         "ACP-CODEX-MCP: Codex can decide an eligible tool call without the ACP client"
+    );
+    assert_eq!(
+        details("codex-appended-during-load").collect::<Vec<_>>(),
+        ["Appended after replay began"],
+        "ACP-SAVED-SESSIONS: the native conversation advances while replay still reads its frozen cursor"
     );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(

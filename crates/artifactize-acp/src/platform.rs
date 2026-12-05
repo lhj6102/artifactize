@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) mod codex_daemon;
 pub mod environment;
 pub(crate) mod image;
 pub(crate) mod launch_source;

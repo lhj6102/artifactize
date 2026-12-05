@@ -48,14 +48,6 @@ pub(super) async fn connect(io: CliIo) -> Result<AppServer> {
     Ok(rpc)
 }
 
-pub(super) async fn connect_shared(
-    io: crate::platform::codex_daemon::SharedIo,
-) -> Result<AppServer> {
-    let mut rpc = Rpc::shared_socket(io).await?;
-    rpc.initialize().await?;
-    Ok(rpc)
-}
-
 pub(super) async fn list(
     cwd: &Path,
     rpc: &mut AppServer,
