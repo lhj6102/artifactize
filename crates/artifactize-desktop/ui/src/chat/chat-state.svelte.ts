@@ -10,6 +10,7 @@ import {
   type BranchKey,
   type ChatAgentAccepts,
   type ChatBranch,
+  type ChatMentions,
   type ChatAgentSession,
   type ChatAgentSessions,
   type ChatQuestionAnswer,
@@ -124,6 +125,12 @@ export class ChatModeState {
   readonly accepts = new SvelteMap<string, ChatAgentAccepts>();
   readonly #learning = new SvelteSet<string>();
   readonly respondingPermission = new SvelteSet<string>();
+  /** What `@` last found in a checkout for the text after it (J-CHAT-MENTION). */
+  mentions = $state.raw<{ worktree: string; query: string; found: ChatMentions } | null>(null);
+  #mentionAsks = 0;
+  #asked: string | null = null;
+  /** Checkouts whose `@` index the library was asked to read ahead. */
+  readonly #warmed = new SvelteSet<string>();
   readonly #questionDrafts = new SvelteMap<string, QuestionDraft>();
 
   questionDraft(id: string): QuestionDraft | undefined { return this.#questionDrafts.get(id); }
@@ -410,11 +417,45 @@ export class ChatModeState {
         if (!pending) this.#questionDrafts.delete(questionId);
       }
       if (view.activity === "idle") this.stopping.delete(id);
-      if (view.session.target?.engine === "acp") void this.#learnAccepts(view.session.target.agent);
+      if (view.session.target?.engine === "acp") {
+        void this.#learnAccepts(view.session.target.agent);
+        this.#warmMentions(view.session.worktree);
+      }
       if (acknowledge) this.acknowledge();
     } catch (failure) {
       if (mine === this.#reads && this.selected === id) this.error = message(failure);
     }
+  }
+
+  /** Ask the library what `@` followed by `query` names in `worktree`; a later ask wins, and
+   * the same ask is not repeated while the list stays open. A failed ask lists nothing. */
+  async findMentions(worktree: string, query: string): Promise<void> {
+    const asked = `${worktree}\n${query}`;
+    if (this.#asked === asked) return;
+    this.#asked = asked;
+    const mine = ++this.#mentionAsks;
+    try {
+      const found = await call(this.ipc.chatMentions(worktree, query));
+      if (mine === this.#mentionAsks) this.mentions = { worktree, query, found };
+    } catch {
+      if (mine === this.#mentionAsks) this.mentions = null;
+    }
+  }
+
+  /** The `@` list closed: the next `@` asks the library again. */
+  closeMentions(): void {
+    if (this.#asked === null && this.mentions === null) return;
+    this.#asked = null;
+    ++this.#mentionAsks;
+    this.mentions = null;
+  }
+
+  /** Have the library read a checkout's `@` index once, before the first `@` is typed, so the
+   * list shows from it at once. */
+  #warmMentions(worktree: string): void {
+    if (this.#warmed.has(worktree)) return;
+    this.#warmed.add(worktree);
+    void call(this.ipc.chatMentions(worktree, "")).catch(() => this.#warmed.delete(worktree));
   }
 
   /** Learn once what `agent` reads in a message, from its listing (the library keeps it warm). */

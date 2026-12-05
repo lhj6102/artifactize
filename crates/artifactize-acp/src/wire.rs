@@ -3827,7 +3827,9 @@ pub(crate) fn prompt_attachments(
                 blob,
                 ..
             } => {
-                if !accepts.embedded_context {
+                // Every agent reads text (ACP's baseline): a text resource goes to an agent
+                // without embedded context as the same text under its URI; data cannot.
+                if !accepts.embedded_context && (text.is_none() || blob.is_some()) {
                     return Err(refused("attached files"));
                 }
                 let uri = tool_link(redactor, uri.clone(), None)
@@ -3852,6 +3854,13 @@ pub(crate) fn prompt_attachments(
                         resource["blob"] = json!(checked_media("file", blob.as_ref())?);
                     }
                     _ => return Err("An attached file must hold either text or data.".into()),
+                }
+                if !accepts.embedded_context {
+                    let text = resource["text"].as_str().unwrap_or_default();
+                    return Ok(json!({
+                        "type": "text",
+                        "text": format!("<context ref=\"{uri}\">\n{text}\n</context>"),
+                    }));
                 }
                 Ok(json!({"type": "resource", "resource": resource}))
             }
