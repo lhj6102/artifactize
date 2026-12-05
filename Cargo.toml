@@ -57,3 +57,8 @@ tauri-plugin-wdio-webdriver = { path = "crates/artifactize-desktop/vendor/tauri-
 # seconds in dev builds (tests and the desktop E2E candidate); release builds already optimize it.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The native Chat peer is repeatedly hashed and staged through the real ACP admission path.
+# Debug symbols increase that work under parallel contract runs but are not part of the fixture.
+[profile.dev.package.contract-tests-chat]
+strip = "debuginfo"
