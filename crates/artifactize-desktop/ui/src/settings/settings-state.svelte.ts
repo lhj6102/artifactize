@@ -1,3 +1,4 @@
+import { readAgentCatalogues } from "../chat/model-providers";
 import { createContext } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import {
@@ -693,6 +694,14 @@ export class SettingsState {
     this.#clearModels();
     const read = this.#modelReads;
     this.listing = true;
+    if (choice.kind === "agent") {
+      void readAgentCatalogues(this.#commands).then((cached) => {
+        const probe = cached[choice.id];
+        if (read === this.#modelReads && this.listing && probe?.kind === "ready" && probe.models.length > 0) {
+          this.models = this.#agentModels(probe, null);
+        }
+      });
+    }
     try {
       const listing = await this.#readModels(choice);
       if (read === this.#modelReads) this.models = listing;
@@ -719,6 +728,10 @@ export class SettingsState {
       info?.review.kind === "harness" ? call(this.#commands.modelsList(choice.id)) : Promise.resolve(null),
     ]);
     this.chatAgentProbes.set(choice.id, probe);
+    return this.#agentModels(probe, review);
+  }
+
+  #agentModels(probe: ChatAgentAvailability, review: ModelsResult | null): ModelsListing {
     // Chat's models first, as the agent offers them; Review's after, each listed once.
     const models: ListedModel[] =
       probe.kind === "ready" ? probe.models.map((model) => ({ slug: model.slug, displayName: model.displayName, chat: true, review: false })) : [];

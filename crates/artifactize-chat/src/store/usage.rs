@@ -14,8 +14,7 @@ use time::Date;
 use super::{Error, Receipts};
 use crate::types::SessionId;
 
-/// Created on every open and never dropped, so a daemon of an older version keeps using a
-/// state this one wrote. `currency` is empty for a report that named no cost, whose `amount`
+/// Added by schema 3. `currency` is empty for a report that named no cost, whose `amount`
 /// stays 0.
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chat_usage(
     day TEXT NOT NULL,

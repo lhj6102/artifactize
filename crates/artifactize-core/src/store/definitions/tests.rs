@@ -368,3 +368,22 @@ fn saved_uri_targets_keep_old_null_kind_wires_and_restore_typed_live_and_aspect_
         .is_err()
     );
 }
+
+#[test]
+fn saved_part_relations_reject_cycles_but_reference_edges_may_point_back() {
+    let part = |source, target| json!({"source": source, "target": target, "kind": "part"});
+    for relations in [vec![part("a", "a")], vec![part("a", "b"), part("b", "a")]] {
+        let error =
+            serde_json::from_value::<Definitions>(json!({"relations": relations})).unwrap_err();
+        assert!(
+            error.to_string().contains("part relations contain a cycle"),
+            "{error}"
+        );
+    }
+    let saved = json!({"relations": [
+        part("a", "b"),
+        {"source": "b", "target": "a", "kind": "instruction", "name": "b", "evalId": "a/check"},
+    ]});
+    let definitions: Definitions = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(definitions).unwrap(), saved);
+}

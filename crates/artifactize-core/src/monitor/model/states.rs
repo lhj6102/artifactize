@@ -311,9 +311,10 @@ pub(super) struct States<'a> {
     pub derivations: std::cell::Cell<usize>,
     pub index: Index<'a>,
     pub running: bool,
-    views: RefCell<HashMap<&'a EvalId, Option<EvalView>>>,
+    classifications: HashMap<&'a EvalId, EvalView>,
+    views: RefCell<HashMap<&'a EvalId, EvalView>>,
     effective: RefCell<HashMap<&'a EvalId, Option<EvalStatus>>>,
-    completions: RefCell<HashMap<&'a ArtifactName, Completion>>,
+    completions: HashMap<&'a ArtifactName, Completion>,
     waits: RefCell<HashMap<&'a ArtifactName, Vec<ArtifactName>>>,
     held: HashMap<&'a EvalId, bool>,
 }
@@ -329,9 +330,10 @@ impl<'a> States<'a> {
             derivations: std::cell::Cell::new(0),
             index: Index::new(saved),
             running: run.status().is_open(),
+            classifications: HashMap::new(),
             views: RefCell::new(HashMap::new()),
             effective: RefCell::new(HashMap::new()),
-            completions: RefCell::new(HashMap::new()),
+            completions: HashMap::new(),
             waits: RefCell::new(HashMap::new()),
             held: HashMap::new(),
         };
@@ -345,49 +347,62 @@ impl<'a> States<'a> {
             });
             states.held.insert(eval, held);
         }
-        for artifact in states.upstream_first() {
-            states.completion(artifact);
+        states.classifications = states
+            .index
+            .execution_order
+            .iter()
+            .map(|&eval| (eval, states.derive(eval)))
+            .collect();
+        states.completions = states.part_completions();
+        for artifact in &states.index.order {
             states.waits_of(artifact);
         }
         states
     }
 
-    /// Every Artifact after the Artifacts its evals depend on (an iterative depth-first
-    /// post-order; projected Artifact cycles may come either way).
-    fn upstream_first(&self) -> Vec<&'a ArtifactName> {
-        let mut done = HashSet::new();
+    /// Roll up after each Artifact's parts, without recursing on even very deep saved graphs.
+    fn part_completions(&self) -> HashMap<&'a ArtifactName, Completion> {
         let mut seen = HashSet::new();
-        let mut ordered = Vec::with_capacity(self.index.order.len());
-        for &start in &self.index.order {
+        let mut completions = HashMap::with_capacity(self.index.order.len());
+        // A partial older snapshot may name a part directly without an Artifact row of its own.
+        let roots = self
+            .index
+            .order
+            .iter()
+            .copied()
+            .chain(self.index.parts.keys().copied());
+        for start in roots {
             if !seen.insert(start) {
                 continue;
             }
-            let mut stack = vec![(start, self.dependencies(start), 0)];
-            while let Some((artifact, dependencies, next)) = stack.last_mut() {
-                if let Some(&dependency) = dependencies.get(*next) {
-                    *next += 1;
-                    if seen.insert(dependency) {
-                        let dependencies = self.dependencies(dependency);
-                        stack.push((dependency, dependencies, 0));
+            let mut stack = vec![(start, self.parts_of(start).iter())];
+            while let Some((artifact, parts)) = stack.last_mut() {
+                if let Some(&part) = parts.next() {
+                    if seen.insert(part) {
+                        stack.push((part, self.parts_of(part).iter()));
                     }
                 } else {
-                    if done.insert(*artifact) {
-                        ordered.push(*artifact);
-                    }
+                    let own = self.own_completion(artifact);
+                    let completion = self
+                        .parts_of(artifact)
+                        .iter()
+                        .map(|part| completions[part])
+                        .chain([own])
+                        .min_by_key(|completion| match completion {
+                            Completion::Failed { verdict } => (completion.rank(), *verdict),
+                            _ => (completion.rank(), true),
+                        })
+                        .expect("each rollup includes its own completion");
+                    completions.insert(*artifact, completion);
                     stack.pop();
                 }
             }
         }
-        ordered
+        completions
     }
 
-    fn dependencies(&self, artifact: &ArtifactName) -> Vec<&'a ArtifactName> {
-        let mut seen = HashSet::new();
-        self.evals(artifact)
-            .iter()
-            .flat_map(|eval| self.upstream(eval).iter().copied())
-            .filter(|name| seen.insert(*name))
-            .collect()
+    fn parts_of(&self, artifact: &ArtifactName) -> &[&'a ArtifactName] {
+        self.index.parts.get(artifact).map_or(&[], Vec::as_slice)
     }
 
     /// The Artifact id as borrowed from the index, for memo keys.
@@ -439,14 +454,24 @@ impl<'a> States<'a> {
 
     pub fn view(&self, eval: &'a EvalId) -> EvalView {
         if let Some(view) = self.views.borrow().get(eval) {
-            // Artifact-level presentation can revisit an Eval through a projected cycle.
-            return view.clone().unwrap_or(EvalView::NotRun(NotRun::Unreviewed));
+            return view.clone();
         }
-        self.views.borrow_mut().insert(eval, None);
         #[cfg(any(test, feature = "test-support"))]
         self.derivations.set(self.derivations.get() + 1);
-        let view = self.derive(eval);
-        self.views.borrow_mut().insert(eval, Some(view.clone()));
+        let mut view = self
+            .classifications
+            .get(eval)
+            .cloned()
+            .unwrap_or_else(|| self.derive(eval));
+        match &mut view {
+            EvalView::BlockedBy(artifacts) => self.rank_artifacts(artifacts),
+            EvalView::WaitingOn(waits) | EvalView::NotRun(NotRun::Dependency(waits)) => {
+                self.rank_artifacts(&mut waits.artifacts);
+                waits.root = self.root(&waits.artifacts);
+            }
+            _ => {}
+        }
+        self.views.borrow_mut().insert(eval, view.clone());
         view
     }
 
@@ -493,7 +518,9 @@ impl<'a> States<'a> {
         match status {
             Some(RequestStatus::Deferred) => EvalStatus::Deferred,
             // A provisional result stands once nothing it relies on is pending any more.
-            Some(RequestStatus::Provisional) if self.pending(eval).is_empty() => EvalStatus::Green,
+            Some(RequestStatus::Provisional) if self.pending_gates(eval).next().is_none() => {
+                EvalStatus::Green
+            }
             Some(RequestStatus::Provisional) => EvalStatus::Provisional,
             Some(RequestStatus::Green) => EvalStatus::Green,
             Some(RequestStatus::Red) => EvalStatus::Red,
@@ -509,6 +536,8 @@ impl<'a> States<'a> {
             .all(|eval| self.effective(eval) == EvalStatus::Green)
     }
 
+    /// Classify a row without looking up other Artifacts' completions or describing root waits.
+    /// A rollup needs this classification; only a shown row needs the ranked reasons.
     fn derive(&self, eval: &'a EvalId) -> EvalView {
         let Some(view) = self.request(eval) else {
             // A saved result the Run used without a request of its own.
@@ -544,7 +573,7 @@ impl<'a> States<'a> {
             | RequestStatus::WaitDependency
             | RequestStatus::Unreviewed
             | RequestStatus::Blocked => {
-                let unmet = self.unmet(eval);
+                let unmet = self.unmet_artifacts(eval);
                 let blocking: Vec<_> = unmet
                     .iter()
                     .filter(|artifact| self.gate_blocks(eval, artifact))
@@ -558,7 +587,7 @@ impl<'a> States<'a> {
                 }
                 if !unmet.is_empty() {
                     let waits = Waits {
-                        root: self.root(&unmet),
+                        root: None,
                         artifacts: unmet,
                     };
                     return if self.running {
@@ -592,34 +621,42 @@ impl<'a> States<'a> {
         ))
     }
 
-    /// The Artifacts of this Eval's gates that pass only provisionally: a sign-off not yet
-    /// submitted, or a result that relies on one.
-    fn pending(&self, eval: &EvalId) -> Vec<ArtifactName> {
-        let mut artifacts: Vec<_> = self
-            .index
+    fn rank_artifacts(&self, artifacts: &mut [ArtifactName]) {
+        artifacts
+            .sort_by_key(|artifact| (self.completion(artifact).rank(), self.position(artifact)));
+    }
+
+    fn pending_gates(&self, eval: &EvalId) -> impl Iterator<Item = &'a EvalId> + '_ {
+        self.index
             .gates
             .get(eval)
             .into_iter()
             .flatten()
-            .filter(|&&gate| {
+            .copied()
+            .filter(|gate| {
                 matches!(
                     self.effective(gate),
                     EvalStatus::Deferred | EvalStatus::Provisional
                 )
             })
+    }
+
+    /// Gates that pass only provisionally: a sign-off not yet submitted or an eval relying on one.
+    fn pending(&self, eval: &EvalId) -> Vec<ArtifactName> {
+        let mut artifacts: Vec<_> = self
+            .pending_gates(eval)
             .map(|gate| self.index.targets[gate])
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .cloned()
             .collect();
+        self.rank_artifacts(&mut artifacts);
         artifacts
-            .sort_by_key(|artifact| (self.completion(artifact).rank(), self.position(artifact)));
-        artifacts.into_iter().cloned().collect()
     }
 
-    /// Only this Eval's gates contribute waits; its own Artifact and cycle peers never do.
-    fn unmet(&self, eval: &EvalId) -> Vec<ArtifactName> {
-        let mut artifacts: Vec<_> = self
-            .index
+    /// Only this Eval's gates contribute waits; its Artifact and cycle peers never do.
+    fn unmet_artifacts(&self, eval: &EvalId) -> Vec<ArtifactName> {
+        self.index
             .gates
             .get(eval)
             .into_iter()
@@ -628,49 +665,25 @@ impl<'a> States<'a> {
             .map(|gate| self.index.targets[gate])
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect();
-        artifacts
-            .sort_by_key(|artifact| (self.completion(artifact).rank(), self.position(artifact)));
-        artifacts.into_iter().cloned().collect()
-    }
-
-    fn views_of(&self, artifact: &ArtifactName) -> Vec<EvalView> {
-        self.evals(artifact)
-            .iter()
-            .map(|eval| self.view(eval))
+            .cloned()
             .collect()
     }
 
-    /// The Artifact's completion from its eval rows; done rows whose own gates are unmet
-    /// do not complete it. A part that is not complete keeps its parent from it too.
+    /// The Artifact's completion includes any parts, from the saved graph's rollup.
     pub fn completion(&self, artifact: &ArtifactName) -> Completion {
-        if let Some(completion) = self.completions.borrow().get(artifact) {
-            return *completion;
-        }
-        let own = self.own_completion(artifact);
-        let completion = self
-            .index
-            .parts
+        self.completions
             .get(artifact)
-            .into_iter()
-            .flatten()
-            .map(|part| self.completion(part))
-            .chain([own])
-            .min_by_key(|completion| match completion {
-                Completion::Failed { verdict } => (completion.rank(), *verdict),
-                _ => (completion.rank(), true),
-            })
-            .expect("its own completion");
-        if let Some(id) = self.key(artifact) {
-            self.completions.borrow_mut().insert(id, completion);
-        }
-        completion
+            .copied()
+            .unwrap_or(Completion::Complete)
     }
 
     fn own_completion(&self, artifact: &ArtifactName) -> Completion {
-        let views = self.views_of(artifact);
-        let busy = views
-            .iter()
+        let views = || {
+            self.evals(artifact)
+                .iter()
+                .map(|eval| &self.classifications[eval])
+        };
+        let busy = views()
             .filter_map(|view| match view {
                 EvalView::InProgress(Activity::Running) => Some(Busy::Running),
                 EvalView::InProgress(Activity::Human(_)) => Some(Busy::Human),
@@ -678,23 +691,17 @@ impl<'a> States<'a> {
                 _ => None,
             })
             .min();
-        if views
-            .iter()
-            .any(|view| matches!(view, EvalView::Failed { .. }))
-        {
+        if views().any(|view| matches!(view, EvalView::Failed { .. })) {
             // ERROR before RED, like the Artifact's own row; blocking follows `blocks`.
             Completion::Failed {
-                verdict: !views.contains(&EvalView::Failed { verdict: false }),
+                verdict: !views().any(|view| *view == EvalView::Failed { verdict: false }),
             }
         } else if let Some(busy) = busy {
             Completion::InProgress(busy)
-        } else if views.iter().any(|view| !matches!(view, EvalView::Done(_))) || !self.met(artifact)
-        {
+        } else if views().any(|view| !matches!(view, EvalView::Done(_))) || !self.met(artifact) {
             Completion::Waiting {
                 blocked: self.blocks(artifact)
-                    || views
-                        .iter()
-                        .any(|view| matches!(view, EvalView::BlockedBy(_))),
+                    || views().any(|view| matches!(view, EvalView::BlockedBy(_))),
             }
         } else {
             Completion::Complete
@@ -748,8 +755,12 @@ impl<'a> States<'a> {
             } else {
                 EvalStatus::Wait
             };
-            if matches!(self.view(eval), EvalView::Done(_)) && self.effective(eval) == wanted {
-                for id in self.unmet(eval) {
+            if matches!(self.classifications[eval], EvalView::Done(_))
+                && self.effective(eval) == wanted
+            {
+                let mut unmet = self.unmet_artifacts(eval);
+                self.rank_artifacts(&mut unmet);
+                for id in unmet {
                     if (!blocked || self.gate_blocks(eval, &id)) && !x.contains(&id) {
                         x.push(id);
                     }
@@ -773,16 +784,20 @@ impl<'a> States<'a> {
             return x.clone();
         }
         let mut x = self.held(artifact, false);
-        for view in self.views_of(artifact) {
+        for view in self
+            .evals(artifact)
+            .iter()
+            .map(|eval| &self.classifications[eval])
+        {
             if let EvalView::WaitingOn(waits) | EvalView::NotRun(NotRun::Dependency(waits)) = view {
-                for id in waits.artifacts {
-                    if !x.contains(&id) {
-                        x.push(id);
+                for id in &waits.artifacts {
+                    if !x.contains(id) {
+                        x.push(id.clone());
                     }
                 }
             }
         }
-        x.sort_by_key(|id| (self.completion(id).rank(), self.position(id)));
+        self.rank_artifacts(&mut x);
         if let Some(id) = self.key(artifact) {
             self.waits.borrow_mut().insert(id, x.clone());
         }
@@ -792,7 +807,7 @@ impl<'a> States<'a> {
     /// The Artifacts this Artifact's blocked evals are blocked by.
     pub fn blockers_of(&self, artifact: &ArtifactName) -> Vec<crate::types::ArtifactName> {
         let mut x = self.held(artifact, true);
-        for view in self.views_of(artifact) {
+        for view in self.evals(artifact).iter().map(|eval| self.view(eval)) {
             if let EvalView::BlockedBy(blockers) = view {
                 for id in blockers {
                     if !x.contains(&id) {

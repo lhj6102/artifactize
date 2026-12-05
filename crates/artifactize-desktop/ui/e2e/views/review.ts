@@ -2,9 +2,8 @@
 // instruction, its tools, each tool run's line, its Points, its issues as bubbles, the issues
 // box and the decision bar (where the claim stands, GREEN / RED, why Submit waits, Submit) and
 // its Debug facts; each action waits for what it shows.
-import { clickRowGutter } from "../input.ts";
+import { clickRowGutter, dispatchInput, nativeInput } from "../input.ts";
 import { fill, press, typeText } from "../keys.ts";
-import { nativeInput } from "../input.ts";
 import { holds, until } from "./wait.ts";
 
 /** The review as read: where its claim stands (`Waiting`, `Yours`, `Taken`, "" once submitted),
@@ -57,6 +56,20 @@ export class Review {
     }, this.root);
   }
 
+  /** The issue controls are between the request and the decision bar, not inside the bar. */
+  issuesAboveDecision(): Promise<boolean> {
+    return this.browser.execute((root) => {
+      const review = document.querySelector(root);
+      const request = review?.querySelector('[aria-label="Instruction"]')?.getBoundingClientRect();
+      const box = review?.querySelector("[data-issues]")?.closest(".box");
+      const issues = box?.getBoundingClientRect();
+      const bar = review?.querySelector('[role="group"][aria-label="Decision"]');
+      const decision = bar?.getBoundingClientRect();
+      return !!(request && issues && decision && issues.height > 0 && decision.height > 0
+        && request.bottom <= issues.top && issues.bottom <= decision.top && !bar?.contains(box ?? null));
+    }, this.root);
+  }
+
   read(): Promise<Shown | null> {
     return this.browser.execute((root) => {
       const review = document.querySelector<HTMLElement>(root);
@@ -69,14 +82,17 @@ export class Review {
         ["Runs", ".run"], ["Points", '[aria-label="Points"]'], ["Issues", '[aria-label="Issues"]'], ["Result", '[aria-label="Result"]'],
         ["Claim line", ".bottom > .quiet"], ["Issues box", "[data-issues]"], ["Decision", '[aria-label="Decision"]'],
       ];
+      const sections = new Set([...review.querySelectorAll(parts.map(([, selector]) => selector).join(", "))]
+        .map((element) => parts.find(([, selector]) => element.matches(selector))![0]));
       const submit = bar?.querySelector<HTMLButtonElement>("button.submit");
+      const completed = review.querySelector<HTMLElement>('[role="group"][aria-label="Result"]');
       const failed = bar?.querySelector(".why.failed")?.textContent?.trim() ?? "";
       return {
         stage: taken ? "Taken" : bar?.querySelector(".stage")?.textContent?.trim() ?? "",
         claimant: taken?.[1] ?? "",
-        sections: parts.filter(([, selector]) => review.querySelector(selector)).map(([name]) => name),
+        sections: [...sections],
         verdict: review.querySelector('[role="radiogroup"][aria-label="Verdict"] [aria-checked="true"]')?.textContent?.trim() ?? "",
-        completed: review.querySelector<HTMLElement>('[role="group"][aria-label="Result"]')?.innerText ?? "",
+        completed: completed?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ? completed.innerText : "",
         readOnly: taken !== null,
         running: bar?.querySelector('.busy [aria-label]')?.getAttribute("aria-label")
           ?? review.querySelector('.run button.fold:is([aria-label^="Running "], [aria-label^="Opening "])')?.getAttribute("aria-label") ?? "",
@@ -110,6 +126,16 @@ export class Review {
   async list(): Promise<{ id: string; name: string }[]> {
     return this.browser.execute(() => [...document.querySelectorAll<HTMLElement>('[aria-label="Human reviews"] [role="option"]')]
       .map((row) => ({ id: row.dataset.key ?? "", name: row.innerText })));
+  }
+
+  /** Wait for the next-page button at the end of the Review list. */
+  async moreAvailable(): Promise<void> {
+    await this.browser.$('section[aria-label="Reviews"]').$("button=More reviews").waitForExist({ timeoutMsg: "the list offers More reviews" });
+  }
+
+  /** Click More reviews; the case reads the appended results. */
+  async more(): Promise<void> {
+    await this.browser.$('section[aria-label="Reviews"]').$("button=More reviews").click();
   }
 
   /** What Review's list says in place of reviews (`No review matches the filter.`), or "". */
@@ -222,17 +248,30 @@ export class Review {
     return (await this.runLines()).at(-1) ?? "";
   }
 
-  /** Click the newest run line of the tool `name`, as a person does, to unfold its lines. */
-  async unfold(name: string): Promise<void> {
+  /** The newest run line of the tool `name`. */
+  private async runButton(name: string): Promise<WebdriverIO.Element> {
     const lines = await this.browser.$$(`${this.root} .run button.fold`).getElements();
-    let newest: WebdriverIO.Element | undefined;
-    for (const line of lines) if ((await line.$(".target").getText()) === name) newest = line;
-    if (!newest || (await newest.getAttribute("aria-expanded")) !== "false") return;
+    for (const line of [...lines].reverse()) if ((await line.$(".target").getText()) === name) return line;
+    throw new Error(`there is no run line for ${name}`);
+  }
+
+  /** Click the newest run line to unfold its lines if they are not already shown. */
+  async unfold(name: string): Promise<void> {
+    const newest = await this.runButton(name);
+    if ((await newest.getAttribute("aria-expanded")) === "true") return;
     await newest.click();
     await holds(this.browser, async () => (await newest.getAttribute("aria-expanded")) === "true", `${name}'s run unfolded`);
   }
 
-  /** Click the tool `name`: its run's line joins the conversation, unfolded into its lines. */
+  /** Click the expanded run line: its output goes away, and its summary stays. */
+  async fold(name: string): Promise<void> {
+    const newest = await this.runButton(name);
+    await newest.click();
+    await holds(this.browser, async () => (await newest.getAttribute("aria-expanded")) === "false"
+      && (await newest.isDisplayed()) && (await this.run(name)).length === 0, `${name}'s run folded to its summary`);
+  }
+
+  /** Click the tool `name`: its run's line joins the conversation. */
   async runTool(name: string): Promise<void> {
     const button = this.browser.$(this.root).$('[role="group"][aria-label="Tools"]').$(`button=${name}`);
     await button.waitForEnabled({ timeout: 15000, timeoutMsg: `the tool ${name} is usable` });
@@ -241,7 +280,6 @@ export class Review {
     const before = await count();
     await button.click();
     await until(this.browser, count, (now) => now > before, `${name}'s run joined the conversation`);
-    await this.unfold(name);
   }
 
   /** Click Cancel beside the running work: it stops. */
@@ -254,6 +292,7 @@ export class Review {
    * an error line (stderr, a failed end) as the log marks it. */
   log(): Promise<string[]> {
     return this.browser.execute((root) => [...document.querySelectorAll(`${root} [role="log"][aria-label="Tool log"] p:not(.muted)`)]
+      .filter((row) => row.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
       .map((row) => `${(row.textContent ?? "").replace(/^▶ \d\d:\d\d:\d\d /, "▶ HH:MM:SS ")}${row.querySelector(".red") || row.matches(".stderr, .end.failed") ? " [red]" : ""}`), this.root);
   }
 
@@ -275,12 +314,15 @@ export class Review {
   // -------------------------------------------------------------------------------
   // The issues
 
-  /** Type `text` into the issue field and add it with Enter: it stands as the newest issue. */
+  /** Type `text` and click Add issue: the field empties and the issue is listed. */
   async addIssue(text: string): Promise<void> {
     const before = (await this.read())?.issues.length ?? 0;
-    await fill(this.browser, `${this.root} [data-issues]`, text);
-    await this.browser.$(`${this.root} [data-issues]`).click();
-    await press(this.browser, ["Enter"], async () => ((await this.read())?.issues.length ?? 0) > before, `${text} added as an issue`);
+    await fill(this.browser, this.field, text);
+    const add = this.browser.$(this.root).$("button=Add issue");
+    await add.waitForEnabled({ timeoutMsg: "Add issue is available after typing" });
+    await add.click();
+    await this.until((shown) => shown.issues.length === before + 1 && shown.issues.at(-1) === text, `${text} added as the newest issue`);
+    await holds(this.browser, async () => (await this.value()) === "" && !(await add.isEnabled()), "Add issue emptied the field and is unavailable again");
   }
 
   /** Press Enter in the issue field: what it holds is added as the newest issue. */
@@ -347,15 +389,21 @@ export class Review {
     return this.until((shown) => !shown.running && (shown.completed !== "" || shown.refusal !== ""), "the submission completed or refused");
   }
 
-  /** Compose `text` into the issue field through the engine's own input method (the test-only
-   * input device), as a person's does: the field first shows `composing`, the text still being
-   * composed, which differs from `text`, and then `text` in its place once it is committed. */
+  /** Confirm a native composition with Enter: the text changes from preedit to committed,
+   * without adding an issue. */
   async compose(composing: string, text: string): Promise<void> {
-    await this.browser.$(this.field).click();
+    const field = this.browser.$(this.field);
+    const issues = (await this.read())?.issues.length ?? 0;
+    await field.click();
     const before = await this.value();
     await nativeInput(this.browser, { type: "set", text: composing });
-    await holds(this.browser, async () => (await this.value()) === before + composing, `${composing} being composed in the issue field`);
+    await holds(this.browser, async () => (await this.value()) === before + composing && (await field.isFocused())
+      && (await this.browser.$(this.root).$("button=Add issue").isEnabled()), `${composing} being composed in the issue field`);
+    // The helper supplies the composing keydown that WebDriver omits. The engine's text-input
+    // device supplies its default action: committing the text through the native input method.
+    await dispatchInput(this.browser, { kind: "key", key: "Enter", composing: true });
     await nativeInput(this.browser, { type: "commit", text });
-    await holds(this.browser, async () => (await this.value()) === before + text, `${text} committed into the issue field in place of ${composing}`);
+    await holds(this.browser, async () => (await this.value()) === before + text
+      && (await this.read())?.issues.length === issues, `${text} committed in place of ${composing} without adding an issue`);
   }
 }

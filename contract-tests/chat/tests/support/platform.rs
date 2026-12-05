@@ -524,6 +524,8 @@ pub fn poison_relay_environment(command: &mut tokio::process::Command, root: &Pa
     for name in ["XDG_STATE_HOME", "HOME", "LOCALAPPDATA", "USERPROFILE"] {
         command.env(name, root);
     }
+    #[cfg(windows)]
+    command.env("CHAT_CONTRACT_EXPECTED_NATIVE_HOME", windows_token_home());
 }
 
 #[cfg(unix)]
@@ -704,12 +706,55 @@ pub fn ssh_account_state(home: &Path) -> PathBuf {
     home.join(".local/state/artifactize.chat")
 }
 
+/// Independent native oracle for the account profile before replacing login environment
+/// variables in the SSH subprocess. Only reads the current token and its home name.
 #[cfg(windows)]
-pub fn install_remote_account(_root: &Path, _daemon: &Path) {
-    // No login profile can be provisioned without modifying the runner's OS accounts.
+fn windows_token_home() -> std::path::PathBuf {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+    };
+    use windows_sys::Win32::{
+        Security::TOKEN_QUERY,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        UI::Shell::GetUserProfileDirectoryW,
+    };
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle is our process's and token is live writable storage.
+    assert_ne!(
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+        0
+    );
+    // SAFETY: a successful OpenProcessToken transfers ownership of the returned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // Also accommodates a long Windows profile path; the native API updates this capacity.
+    let mut size = u16::MAX.into();
+    let mut home = vec![0; size as usize];
+    // SAFETY: token is live, and the initialized UTF-16 buffer has the specified capacity.
+    assert_ne!(
+        unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), home.as_mut_ptr(), &mut size) },
+        0
+    );
+    let end = home
+        .iter()
+        .position(|&ch| ch == 0)
+        .expect("NUL-terminated profile name");
+    OsString::from_wide(&home[..end]).into()
+}
+
+#[cfg(windows)]
+pub fn install_remote_account(root: &Path, daemon: &Path) {
+    std::fs::copy(
+        daemon,
+        root.join(executable_name("artifactize-chat-daemon")),
+    )
+    .unwrap();
 }
 
 #[cfg(windows)]
 pub fn ssh_account_state(home: &Path) -> PathBuf {
-    home.join("Chat")
+    home.join("AppData/Local/artifactize.chat")
 }

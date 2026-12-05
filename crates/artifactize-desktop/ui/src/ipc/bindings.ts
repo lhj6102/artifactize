@@ -8,7 +8,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	launch: () => typedError<LaunchView, Failure>(__TAURI_INVOKE("launch")),
-	/**  Create an empty Chat session for the chosen worktree; `null` leaves its target unset. */
+	/**  Create an empty Chat session. Without an explicit selection, the daemon uses its cached default. */
 	chatCreate: (worktree: PathKey, branch: 
 /**  A Git repository's branch, by the repository's common directory. */
 { kind: "branch"; common: PathKey; 
@@ -78,6 +78,8 @@ branch: string } |
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
 	 */
 	chatSend: (id: string, text: string, attachments: ChatAttachment[], selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, attachments, selection })),
+	/**  Prepare an unused ACP session in the background, only if Workspace Trust already allows it. */
+	chatPrespawn: (id: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_prespawn", { id })),
 	/**  Submit a user choice for a pending ACP permission request (`PENDING -> SELECTED`). */
 	chatPermissionRespond: (id: string, permissionId: string, optionId: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_permission_respond", { id, permissionId, optionId })),
 	/**  Answer or dismiss an agent question in the active Chat turn. */
@@ -338,6 +340,8 @@ branch: string } |
 	agentUpdate: (agent: string) => typedError<string, Failure>(__TAURI_INVOKE("agent_update", { agent })),
 	/**  List all built-in ACP presets, Registry-installed, and custom ACP Chat agents. */
 	chatAgentsList: () => typedError<ChatAgentCatalogEntry[], Failure>(__TAURI_INVOKE("chat_agents_list")),
+	/**  Read the last model and option listings without starting any agent. */
+	chatAgentCatalogues: () => typedError<{ [key in string]: ChatAgentAvailability }, Failure>(__TAURI_INVOKE("chat_agent_catalogues")),
 	/**  Probe one ACP Chat agent strictly inside an empty private tempdir. */
 	chatAgentProbe: (agent: string, refresh: boolean) => typedError<ChatAgentAvailability, Failure>(__TAURI_INVOKE("chat_agent_probe", { agent, refresh })),
 	/**  Save or update a machine-local custom ACP Chat agent and its write-only secrets. */

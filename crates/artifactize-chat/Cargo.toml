@@ -17,6 +17,9 @@ name = "daemon_probe"
 # The test executable also runs as the native ACP fixture when invoked with ACP arguments.
 harness = false
 
+[features]
+windows-contract-ssh-profile = ["artifactize-chat-client/windows-contract-ssh-profile"]
+
 [dependencies]
 artifactize-acp.workspace = true
 artifactize-chat-client.workspace = true

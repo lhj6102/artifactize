@@ -25,15 +25,14 @@ export class Chat {
 
   constructor(browser: WebdriverIO.Browser) { this.browser = browser; }
 
-  /** Click New chat, then Create once the model lookup settles. Return the dialog's model
-   * status: a listed default or the explanation for creating without one. */
-  async create(): Promise<string> {
+  /** Click New chat, then Create. When specified, observe a particular model status first. */
+  async create(startingWith?: string): Promise<string> {
     await this.browser.$('[aria-label="Chats"]').$("button=New chat").click();
-    return this.createFromDialog();
+    return this.createFromDialog(undefined, startingWith);
   }
 
   /** Finish a New chat dialog already open, for example from a branch reference or launch. */
-  async createFromDialog(branch?: string): Promise<string> {
+  async createFromDialog(branch?: string, startingWith?: string): Promise<string> {
     if (branch !== undefined) {
       await holds(this.browser, async () => await this.browser.execute(newChatBranch) === branch, `New chat is open on ${branch}`);
     }
@@ -42,8 +41,12 @@ export class Chat {
     const sessionCount = () => this.browser.execute(() => document.querySelectorAll('[aria-label="Chats"] button.session').length);
     const before = await sessionCount();
     const create = dialog.$("button=Create");
-    await create.waitForEnabled({ timeoutMsg: "timed out: the model lookup has settled and Create is enabled" });
-    const starting = (await dialog.$('[role="status"][aria-labelledby="new-chat-model"]').getText()).trim();
+    await create.waitForEnabled({ timeoutMsg: "timed out: Create is enabled for the selected branch" });
+    const summary = dialog.$('[role="status"][aria-labelledby="new-chat-model"]');
+    if (startingWith !== undefined) {
+      await holds(this.browser, async () => (await summary.getText()).includes(startingWith), `New chat shows ${startingWith}`);
+    }
+    const starting = (await summary.getText()).trim();
     await create.click();
     await dialog.waitForDisplayed({ reverse: true });
     await holds(this.browser, async () => await sessionCount() === before + 1, "Create added another session to the Chat Pane");
@@ -197,8 +200,9 @@ export class Chat {
   }
 
   /** Read the Trust workspace modal's agent, scope, executable and SHA-256 facts, run `meanwhile`
-   * while it still stands unanswered, then confirm it. */
-  async trustWorkspace(meanwhile: () => Promise<void> = async () => {}): Promise<{ agent: string; scope: string; executable: string; sha256: string; text: string }> {
+   * while it still stands unanswered, then answer it. */
+  async trustWorkspace(meanwhile: () => Promise<void> = async () => {}, answer: "Trust and continue" | "Cancel" = "Trust and continue"):
+    Promise<{ agent: string; scope: string; executable: string; sha256: string; text: string }> {
     const selector = '[role="dialog"].trust-workspace';
     const dialog = this.browser.$(selector);
     await dialog.waitForDisplayed({ timeoutMsg: "Trust workspace dialog opened" });
@@ -217,9 +221,9 @@ export class Chat {
       };
     }, selector);
     await meanwhile();
-    const confirm = dialog.$("button=Trust and continue");
-    await confirm.waitForEnabled({ timeoutMsg: "Trust and continue is enabled" });
-    await confirm.click();
+    const button = dialog.$(`button=${answer}`);
+    await button.waitForEnabled({ timeoutMsg: `${answer} is enabled` });
+    await button.click();
     await dialog.waitForDisplayed({ reverse: true, timeoutMsg: "Trust workspace dialog closed" });
     return facts;
   }
@@ -304,6 +308,25 @@ export class Chat {
     return this.findCount();
   }
 
+  /** Read the WebView's painted text ranges, not the Find counter: all marks in the conversation,
+   * which one is current, and which are inside the reading viewport. */
+  async findMarks(expected: { text: string; current: boolean; inView: boolean }[]): Promise<void> {
+    await until(this.browser, () => this.browser.execute((selector) => {
+      const log = document.querySelector(selector);
+      if (!log) return null;
+      const frame = log.getBoundingClientRect();
+      const marks = CSS.highlights.get("chat-find");
+      const current = CSS.highlights.get("chat-find-current");
+      return [...(marks ?? [])].filter((range) => log.contains(range.startContainer)).map((range) => ({
+        text: range.startContainer.textContent?.slice(range.startOffset, range.endOffset) ?? "",
+        current: current?.has(range) ?? false,
+        inView: range instanceof Range && [...range.getClientRects()].some((rect) =>
+          rect.width > 0 && rect.height > 0 && rect.top >= frame.top && rect.bottom <= frame.bottom && rect.left >= frame.left && rect.right <= frame.right),
+      }));
+    }, `${MAIN} ${LOG}`), (shown) => shown?.length === expected.length && shown.every((mark, at) =>
+      mark.text === expected[at].text && mark.current === expected[at].current && mark.inView === expected[at].inView), `conversation marks read ${JSON.stringify(expected)}`);
+  }
+
   /** Esc in the find field: Find's icon is back. */
   async closeFind(): Promise<void> {
     await press(this.browser, ["Escape"], async () => !(await this.browser.$(`${MAIN} > header input[aria-label="Find in the conversation"]`).isExisting()), "the find field closed");
@@ -314,9 +337,14 @@ export class Chat {
   reply(): Promise<{ said: string; open: boolean; text: string } | null> {
     return this.browser.execute((main) => {
       const card = document.querySelector<HTMLElement>(`${main} [role="group"][aria-label="Chat"] section[aria-label="Reply"]`);
-      if (!card) return null;
+      if (!card?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return null;
       const head = card.querySelector<HTMLElement>(".reply-head");
-      return { said: head?.querySelector(".said")?.textContent?.trim() ?? "", open: head?.getAttribute("aria-expanded") === "true", text: card.querySelector<HTMLElement>(".reply-body")?.innerText.trim() ?? "" };
+      const body = card.querySelector<HTMLElement>(".reply-body");
+      return {
+        said: head?.querySelector(".said")?.textContent?.trim() ?? "",
+        open: head?.getAttribute("aria-expanded") === "true",
+        text: body?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ? body.innerText.trim() : "",
+      };
     }, MAIN);
   }
 
@@ -353,11 +381,23 @@ export class Chat {
     await holds(this.browser, async () => (await saved.getAttribute("aria-current")) === "true", `the saved session ${title} is selected`);
   }
 
-  async send(text: string, conversation = true): Promise<void> {
+  /** Type in the focused composer without sending. */
+  async enter(text: string): Promise<void> {
     await fill(this.browser, `${MAIN} textarea[aria-label="Message"]`, text);
-    const send = this.browser.$(`${MAIN} button[aria-label="Send (Enter)"]`);
-    await send.waitForEnabled({ timeoutMsg: "Send is enabled for the typed message" });
-    await send.click();
+  }
+
+  /** What the composer holds, whether it offers commands, and whether Trust was requested. */
+  composeState(): Promise<{ draft: string; commands: boolean; trust: boolean }> {
+    return this.browser.execute((main) => ({
+      draft: document.querySelector<HTMLTextAreaElement>(`${main} textarea[aria-label="Message"]`)?.value ?? "",
+      commands: !!document.querySelector(`${main} [role="listbox"][aria-label="Commands"]`),
+      trust: !!document.querySelector('[role="dialog"].trust-workspace'),
+    }), MAIN);
+  }
+
+  async send(text: string, conversation = true): Promise<void> {
+    await this.enter(text);
+    await this.sendTyped();
     if (conversation) await this.says(text);
   }
 
@@ -413,12 +453,11 @@ export class Chat {
     await send.click();
   }
 
-  /** The composer's context gauge, as it reads aloud, once `holds` it. */
-  async usageUntil(ok: (text: string) => boolean, what: string): Promise<string> {
+  /** The composer's context gauge, its visible percentage and its spoken token count. */
+  async usage(share: string, tokens: string): Promise<void> {
     const meter = this.browser.$(`${MAIN} [role="meter"][aria-label="Context used"]`);
-    let text = "";
-    await holds(this.browser, async () => (await meter.isExisting()) && ok((text = (await meter.getAttribute("aria-valuetext")) ?? "")), what);
-    return text;
+    await holds(this.browser, async () => (await meter.isDisplayed()) && (await meter.getText()).split(/\s+/).includes(share)
+      && (await meter.getAttribute("aria-valuetext")) === tokens, `the context gauge shows ${share} and reads ${tokens}`);
   }
 
   /** Click the composer's context gauge, opening its usage popover if it is not open, and

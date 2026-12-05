@@ -244,6 +244,19 @@ impl VerifiedAcpLaunch {
         inventory.stream_with(self.spec.known_secrets())
     }
 
+    /// Scrub a complete user-authored value, where a managed credential may have been
+    /// pasted with JSON or URL escapes. The streaming redactor alone matches literal pieces.
+    pub fn scrub_text(&self, inventory: &Inventory, text: &str) -> String {
+        let secrets = self.spec.known_secrets();
+        let mut all = inventory.clone();
+        for secret in &secrets {
+            all.include(secret.clone());
+        }
+        // The launch redactor also covers the agent's short explicitly granted values,
+        // which the general-purpose inventory does not replace in ordinary prose.
+        all.stream_with(secrets).redact_all(&all.scrub(text))
+    }
+
     /// Check consent again and bind warm reuse to the originally admitted live image, directory,
     /// and launch. `false` means retire the child rather than send another ACP prompt to it.
     pub fn recheck_reuse(

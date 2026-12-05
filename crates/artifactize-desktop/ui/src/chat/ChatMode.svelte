@@ -90,7 +90,7 @@
   })).filter((folder) => !c.query.trim() || folder.members.length > 0 || folder.agents.some((agent) => agent.visible.length > 0)));
   const view = $derived(c.view);
   const session = $derived(view?.session ?? null);
-  const turns = $derived((view?.turns ?? []).map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
+  const turns = $derived(c.turns.map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
   type Shown = (typeof turns)[number];
   const graph = $derived(session?.view === "graph");
   const mainMin = $derived(graph ? mainSplitMinimum(app.windowWidth) : 30);
@@ -449,7 +449,7 @@
    * view when it changes. Re-marks as the conversation streams. */
   const marking: Attachment<HTMLElement> = (log) => {
     const find = c.find;
-    void view?.turns;
+    void c.turns;
     const highlights = typeof CSS !== "undefined" && "highlights" in CSS ? CSS.highlights : null;
     const text = find && find.text.trim() !== "" ? find.text.toLowerCase() : "";
     if (!find || text === "") {
@@ -798,6 +798,7 @@
         bind:this={c.panes.composer}
         value={typed}
         onpointerdown={() => (c.composerPointer = true)}
+        onfocus={() => c.prespawn()}
         onblur={() => (c.composerPointer = false)}
         oninput={(event) => write(event.currentTarget.value, event.currentTarget.selectionStart)}
         onkeydown={composerKey}
@@ -1129,7 +1130,7 @@
               {:else if starting}
                 {targetSummary(starting, c.agents.map((item) => item.entry))}
               {:else if reading}
-                Reading the models…
+                Looking for an agent or model…
               {:else}
                 No target is available. The session starts without one; set up an agent or an API provider in Settings to send.
               {/if}
@@ -1138,7 +1139,7 @@
         </div>
         <div class="dialog-actions">
           <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
-          <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={!c.worktree || reading}>Create</button>
+          <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={!c.worktree || c.creatingSession}>Create</button>
         </div>
       </form>
     </Dialog.Content>

@@ -530,7 +530,7 @@ async fn watch(
 ) -> Result<(), String> {
     let mut ready = Some(ready);
     let endpoint = Endpoint::new(&state).ok();
-    let mut hub = None;
+    let mut hub: Option<tokio::task::JoinHandle<()>> = None;
     let mut probe = probe::Probe::new(state);
     // Establish the cheap persistent baseline before the caller reads its snapshot.
     let _ = probe.changed().await;
@@ -539,11 +539,8 @@ async fn watch(
             break;
         }
         if let Some(endpoint) = &endpoint {
-            if hub
-                .as_ref()
-                .is_some_and(|task: &tokio::task::JoinHandle<()>| task.is_finished())
-            {
-                hub = None;
+            if let Some(task) = hub.take_if(|task| task.is_finished()) {
+                let _ = crate::task::joined(task.await);
             }
             if hub.is_none()
                 && let Ok(Some(owner)) = endpoint.elect()
