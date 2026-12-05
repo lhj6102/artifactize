@@ -11,11 +11,13 @@ const answer = process.env.DESKTOP_TEST_AGY_ANSWER;
 const saved = process.env.DESKTOP_TEST_AGY_SAVED === "1";
 const longHistory = process.env.DESKTOP_TEST_AGY_LONG_HISTORY === "1";
 const prompts = process.env.DESKTOP_TEST_AGY_PROMPTS;
+const starts = process.env.DESKTOP_TEST_AGY_STARTS;
+const consent = process.env.DESKTOP_TEST_AGY_CONSENT;
 /** The command of the CLI's own Artifactize MCP server, as a JSON array, when it has one. */
 const ownServer = process.env.DESKTOP_TEST_AGY_MCP;
 /** A Run the saved terminal session verified, when it did. */
 const savedRun = process.env.DESKTOP_TEST_AGY_SAVED_RUN;
-if (!signedIn || !version || !answer || !prompts) throw new Error("agy must run in its fixture environment");
+if (!signedIn || !version || !answer || !prompts || !starts || !consent) throw new Error("agy must run in its fixture environment");
 const args = process.argv.slice(2).join(" ");
 const lines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -60,6 +62,7 @@ if (args === "--version") {
   let model = AGY_MODELS[0].value;
   let sessionId = "agy-fixture";
   let cwd = process.cwd();
+  appendFileSync(starts, `${JSON.stringify({ cwd, consent: existsSync(consent) })}\n`);
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
   const said = (prompt: unknown, text: string) => Array.isArray(prompt) && prompt.some((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string" && part.text.includes(text));

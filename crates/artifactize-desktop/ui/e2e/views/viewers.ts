@@ -221,11 +221,15 @@ export class Windows {
     return until(this.browser, read, (shown) => shown.head !== "", `${name}'s panel opened from its reference`);
   }
 
-  /** A plugin's page: its frame's sandbox and where it loads from. */
-  frame(): Promise<{ sandbox: string; src: string; title: string } | null> {
+  /** A plugin's page: what the frame loads, how it is sandboxed, and whether a reader can reach it. */
+  frame(): Promise<{ sandbox: string; src: string; title: string; shown: boolean } | null> {
     return this.browser.execute(() => {
       const frame = document.querySelector("iframe");
-      return frame ? { sandbox: frame.getAttribute("sandbox") ?? "", src: frame.src, title: frame.title } : null;
+      if (!frame) return null;
+      const box = frame.getBoundingClientRect();
+      const shown = box.width > 0 && box.height > 0 && frame.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+        && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === frame;
+      return { sandbox: frame.getAttribute("sandbox") ?? "", src: frame.src, title: frame.title, shown };
     });
   }
 
@@ -249,6 +253,16 @@ export class Windows {
   async pet(): Promise<Pet> {
     await this.reach((label) => label === PET, "the pet overlay is open");
     return this.petUntil((pet) => pet.head !== "", "the pet overlay shows its review");
+  }
+
+  /** Click the pet's heading: the main window shows its review's evaluation space. */
+  async petOpenReview(evalId: string): Promise<void> {
+    await this.browser.$(`.card button[aria-label=${JSON.stringify(`Show ${evalId} in Review`)}]`).click();
+    await this.main();
+    await holds(this.browser, () => this.browser.execute((name, review) =>
+      document.querySelector('main[aria-label="Review"]')?.hasAttribute("hidden") === false
+      && (document.querySelector('[aria-label="Human reviews"] [aria-selected="true"]')?.textContent?.includes(name) ?? false)
+      && !!document.querySelector(review), evalId, REVIEW), `${evalId}'s evaluation space is shown in Review`);
   }
 
   /** The native title of the window reached last, as Tauri's window API says it. */
@@ -291,6 +305,11 @@ export class Windows {
 
   petUntil(ok: (pet: Pet) => boolean, what: string): Promise<Pet> {
     return until(this.browser, () => this.readPet(), ok, what);
+  }
+
+  /** Click Point in the pet. Each viewer's strip shows that it took effect. */
+  async petPoint(): Promise<void> {
+    await this.browser.$(".card").$("button=Point").click();
   }
 
   /** Click GREEN or RED in the pet: it is the chosen verdict. */

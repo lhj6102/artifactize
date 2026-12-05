@@ -63,14 +63,22 @@ export async function installChatProvider(owned: Owned, fixture: Fixture, modelG
       const resumed = !askedMove && body.includes(CONTINUE_PROMPT);
       const askedGraph = body.includes(GRAPH_PROMPT);
       if (askedGraph) {
+        // Put the matching words in the prompt and reply more than a viewport apart, so Find
+        // must bring each hit into view, and hold completion until the card shows the streamed text.
+        const answer = `${"Reading the graph.\n\n".repeat(60)}${GRAPH_ANSWER}`;
+        const early = [
+          { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "graph_answer", role: "assistant", status: "in_progress", content: [] } },
+          { type: "response.output_text.delta", item_id: "graph_answer", output_index: 0, content_index: 0, delta: answer },
+        ];
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(early.map((event, sequence_number) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(""));
         const gate = nativePath(fixture.root, GRAPH_GATE);
         const release = setInterval(() => {
           if (!exists(gate)) return;
           clearInterval(release);
-          const complete = { type: "response.completed", sequence_number: 0, response: { id: "resp_graph", object: "response", created_at: 1, model: CHAT_MODEL, status: "completed",
-            output: [{ type: "message", id: "graph_answer", role: "assistant", status: "completed", content: [{ type: "output_text", text: GRAPH_ANSWER, annotations: [] }] }],
+          const complete = { type: "response.completed", sequence_number: early.length, response: { id: "resp_graph", object: "response", created_at: 1, model: CHAT_MODEL, status: "completed",
+            output: [{ type: "message", id: "graph_answer", role: "assistant", status: "completed", content: [{ type: "output_text", text: answer, annotations: [] }] }],
             usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } };
-          response.writeHead(200, { "Content-Type": "text/event-stream" });
           response.end(`event: ${complete.type}\ndata: ${JSON.stringify(complete)}\n\n`);
         }, 25);
         response.once("close", () => clearInterval(release));

@@ -10,8 +10,8 @@ import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { check } from "../fixtures/declarations.ts";
 import { artifactizeAsync, createEmpty, createProject, createRelease, declareRelease, environment, newFixture, signoffGrace, type Fixture } from "../fixtures/repo.ts";
-import { portablePath, registryPlatform } from "../platform.ts";
-import { appendText, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
+import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
+import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
 const KEY = "sk-environment-0123456789";
@@ -73,14 +73,15 @@ export const scenarios: Scenario[] = [
       await app.settings.entry("OpenAI");
       await app.settings.factUntil("key-openai", (text) => text === "set from the environment (OPENAI_API_KEY)", "the OpenAI key is set from its variable");
       assert.equal(await app.settings.fact("provider-state"), "Key set");
-      assert.ok(!(await app.text()).includes(KEY), "never its value");
+      assert.equal(await app.settings.value("provider-key"), "", "the environment key is not prefilled");
+      assert.equal(await app.settings.exposes(KEY), false, "the environment key is absent from Settings' text and field values");
       await app.settings.entry("Gemini API");
       await app.settings.factUntil("key-gemini", (text) => text === "not set", "no Gemini key");
       await app.settings.enter("provider-key", SAVED);
       await app.settings.button("Save key");
       await app.settings.factUntil("key-gemini", (text) => text === "saved here", "the Gemini key saved");
       assert.equal(await app.settings.value("provider-key"), "", "the key left the field");
-      assert.ok(!(await app.text()).includes(SAVED), "and shows nowhere");
+      assert.equal(await app.settings.exposes(SAVED), false, "the saved key is absent from Settings' text and field values");
       assert.ok((await providers(fixture)).keys.some((key) => key.provider === "gemini" && key.source === "saved"), "the CLI uses the saved key");
       await app.settings.until((each) => each.entries.find((entry) => entry.name === "Gemini API")?.connection === "Connected", "Gemini API connected by its saved key");
       await app.settings.button("Remove saved key");
@@ -243,7 +244,15 @@ export const scenarios: Scenario[] = [
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
     },
-    run: async (app, { fixture, data: { staged, installed, version, answer, prompts } }) => {
+    run: async (app, { fixture, data: { staged, installed, version, answer, prompts, starts, consent } }) => {
+      const launches = () => (readTextIfExists(starts) ?? "").trim().split("\n").filter(Boolean)
+        .map((line) => JSON.parse(line) as { cwd: string; consent: boolean });
+      const workspaceLaunches = () => launches().filter(({ cwd }) => samePath(asNativePath(cwd), fixture.repo));
+      const notLaunched = () => assert.deepEqual(workspaceLaunches(), [], "the ACP agent did not start in the untrusted checkout");
+      const pendingTrust = async () => {
+        notLaunched();
+        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+      };
       const status = (ok: (text: string) => boolean, what: string) => app.settings.factUntil("agent-state", ok, what);
       await app.settings.open();
       await app.settings.entry("Antigravity");
@@ -279,16 +288,25 @@ export const scenarios: Scenario[] = [
       await app.settings.button("List models");
       const models = await app.settings.modelsUntil((list) => list.length === AGY_MODELS.length, "the CLI's account models");
       assert.deepEqual(models, AGY_MODELS.map(({ name, value }) => `${name} · ${value}`));
+      assert.ok(launches().length > 0, "List models exercised the ACP launch recorder in an isolated directory");
+      notLaunched();
       await app.settings.close("Close");
       await app.mode("Chat");
       await app.chat.create();
       await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.enter("/");
+      assert.deepEqual(await app.chat.composeState(), { draft: "/", commands: false, trust: false }, "focusing and typing in the untrusted composer offers neither commands nor a Trust prompt");
+      notLaunched();
       // A link goes with the message; it waits in the composer through the Trust dialog.
       await app.chat.attachLink(AGY_LINK);
       await app.chat.send(AGY_PROMPT, false);
-      // Until the reviewer trusts the workspace, the agent receives no prompt.
+      await app.chat.trustWorkspace(pendingTrust, "Cancel");
+      assert.deepEqual(await app.chat.composeState(), { draft: AGY_PROMPT, commands: false, trust: false }, "declining keeps the draft without starting the agent");
+      notLaunched();
+      await app.chat.sendTyped();
       const trust = await app.chat.trustWorkspace(async () => {
-        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+        await pendingTrust();
+        writeText(consent, "about to click Trust and continue");
       });
       assert.match(trust.agent, /Antigravity.*antigravity/, `trust dialog names the agent: ${trust.agent}`);
       assert.ok(trust.scope.includes(portablePath(realNativePath(fixture.repo))), `trust dialog names the repository scope: ${trust.scope}`);
@@ -299,6 +317,9 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PROMPT);
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
+      const working = workspaceLaunches();
+      assert.ok(working.length > 0, "Trust and continue started the ACP agent in this checkout");
+      assert.ok(working.every((start) => start.consent), "no ACP startup in the checkout preceded consent");
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
       const linkedPrompt = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]";
       assert.ok((JSON.parse(linkedPrompt) as { type?: string; uri?: string }[]).some((part) => part.type === "resource_link" && part.uri === AGY_LINK), `the agent got the attached link: ${linkedPrompt}`);
@@ -337,7 +358,7 @@ export const scenarios: Scenario[] = [
         { type: "text", text: `/${AGY_COMMAND.name} ` },
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
-      assert.equal(await app.chat.usageUntil((text) => text.startsWith("50k of 200k"), "the gauge shows the context the agent reported"), "50k of 200k tokens");
+      await app.chat.usage("25%", "50k of 200k tokens");
       await app.chat.send(AGY_STOP_PROMPT, false);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
       await app.chat.stop(AGY_STOP_FINAL);
@@ -398,6 +419,53 @@ export const scenarios: Scenario[] = [
       const installed = await app.settings.until((shown) => shown.entries.some((entry) => entry.name === "Fixture Agent" && entry.group === "Agents" && entry.chosen), "the installed agent is listed under Agents and shown");
       assert.ok(installed.text.includes(`Pinned version ${REGISTRY_VERSION} (binary)`), `the agent's setup names its pinned version: ${installed.text}`);
       assert.match((await app.settings.setupFact("Review")) ?? "", /^Chat only\. /, "a Registry agent has no reviewer harness");
+    },
+  }),
+
+  scenario({
+    id: "settings-custom-agent",
+    title: "Custom agent saves a machine-local ACP command for Chat, keeps its secret write-only, and removes it from Settings",
+    journeys: ["J-SET-REGISTRY"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: { entry: native.env.DESKTOP_TEST_AGY_PROGRAM } };
+    },
+    run: async (app, { data: { entry } }) => {
+      const name = "Local ACP Fixture";
+      const secret = "fixture-only-custom-env-secret";
+      const args = `${entry}\nacp`;
+      await app.settings.open();
+      await app.settings.entry("Custom agent");
+      await app.settings.enter("agent-id", "local-acp-fixture");
+      await app.settings.enter("agent-name", name);
+      await app.settings.enter("agent-command", nodeProgram);
+      await app.settings.enter("agent-args", args);
+      await app.settings.enter("agent-env", "FIXTURE_SETTING=local");
+      await app.settings.enter("agent-secret-key", "FIXTURE_PRIVATE");
+      await app.settings.enter("agent-secret-val", secret);
+      await app.settings.button("Save");
+      await app.settings.until((shown) => shown.entries.some((row) => row.name === name && row.chosen && row.group === "Agents"), "the custom agent's saved setup is selected");
+      assert.match((await app.settings.setupFact("Review")) ?? "", /^Chat only\. /);
+      await app.settings.button("Edit");
+      assert.equal(await app.settings.value("agent-args"), args, "the saved argument vector can be edited");
+      assert.equal(await app.settings.value("agent-env"), "FIXTURE_SETTING=local");
+      await app.settings.until((shown) => shown.text.includes("Remove FIXTURE_PRIVATE"), "the form lists the saved secret by name alone");
+      assert.equal(await app.settings.exposes(secret), false);
+      await app.settings.close("Close");
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.send(`/${AGY_COMMAND.name}`, false);
+      const trust = await app.chat.trustWorkspace();
+      assert.ok(trust.agent.includes(name), "the chosen Chat target is the saved custom agent");
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      await app.settings.open();
+      await app.settings.entry(name);
+      await app.settings.button("Remove agent");
+      await app.settings.until((shown) => !shown.entries.some((row) => row.name === name), "the custom agent was removed");
     },
   }),
 
