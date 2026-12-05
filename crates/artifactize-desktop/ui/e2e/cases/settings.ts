@@ -55,6 +55,7 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(shown.tabs, [
         { name: "Agents", selected: true },
         { name: "Limits", selected: false },
+        { name: "Notifications", selected: false },
         { name: "Remote store", selected: false },
       ]);
       const group = (name: string) => shown.entries.filter((entry) => entry.group === name).map((entry) => entry.name);

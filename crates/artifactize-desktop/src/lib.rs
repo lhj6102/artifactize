@@ -59,6 +59,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_open_agent_session,
             chat::chat_branches,
             chat::chat_mark_seen,
+            chat::chat_look,
             chat::chat_open,
             chat::chat_send,
             chat::chat_permission_respond,
@@ -153,12 +154,14 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::remote_push,
             settings::signoff_grace,
             settings::signoff_grace_set,
+            chat::notice::notify,
         ])
         .events(collect_events![
             watch::StateChanged,
             watch::RunFinished,
             viewer::ActiveReviewChanged,
             watch::SessionChanged,
+            chat::ChatAttention,
             human::log::HumanToolLog,
             human::draft::HumanDraftChanged,
             graph::current::CurrentChanged
@@ -196,6 +199,7 @@ pub struct App {
     generation: generation::Generation,
     viewers: viewer::Sessions,
     windows: windows::Windows,
+    notices: chat::notice::Notices,
 }
 
 impl App {
@@ -215,6 +219,7 @@ impl App {
             generation: generation::Generation::default(),
             viewers: viewer::Sessions::default(),
             windows: windows::Windows::default(),
+            notices: chat::notice::Notices::default(),
         }
     }
 
@@ -284,6 +289,7 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
     let commands = specta.invoke_handler();
     builder
         .manage(App::new(launch))
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(move |invoke| {
             #[cfg(feature = "e2e")]
             if invoke.message.command() == "e2e_input" {
@@ -299,6 +305,11 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
             app.state::<App>().chat.on_change(move |session| {
                 let _ = tauri_specta::Event::emit(&watch::SessionChanged { session }, &changed);
             });
+            let told = app.handle().clone();
+            app.state::<App>().chat.on_attention(move |attention| {
+                let _ = tauri_specta::Event::emit(&attention, &told);
+            });
+            app.state::<App>().notices.attach(app.handle().clone());
             let command_state = state.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) =

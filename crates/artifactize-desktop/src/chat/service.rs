@@ -1,7 +1,10 @@
 //! The Chat daemon as this app reaches it: through the Chat client seam only
 //! (DS-CHAT-BY-CLIENT). The client starts the bundled daemon when none runs; the app reads no
 //! Chat state of its own and keeps nothing a restart would need.
-use super::{RunOrigin, plugin, run_link, session_key};
+use super::{
+    RunOrigin, plugin, run_link, session_key,
+    signals::{Board, ChatAttention},
+};
 use crate::ids::SessionKey;
 use artifactize_chat_client::{self as client, Follow, Reply, Request, SessionId};
 use artifactize_core::types::RunId;
@@ -19,6 +22,7 @@ use std::{
 const REATTACH: Duration = Duration::from_secs(1);
 
 type Notify = Arc<dyn Fn(SessionKey) + Send + Sync>;
+type Tell = Arc<dyn Fn(ChatAttention) + Send + Sync>;
 
 /// What a session row shows; a change to it is a change the Pane must read.
 type Listed = BTreeMap<SessionId, String>;
@@ -32,7 +36,8 @@ pub(crate) struct Chat {
     /// Whether this app has used Chat: until it has, nothing here starts the daemon.
     used: AtomicBool,
     notify: OnceLock<Notify>,
-    followed: Mutex<Option<(SessionId, tauri::async_runtime::JoinHandle<()>)>>,
+    /// The sessions followed and what the bar's Chat count says of them.
+    watch: Arc<Watch>,
     listed: tokio::sync::Mutex<Option<Listed>>,
     /// Which session a Run was started from, by the conversations as they were read.
     origins: Mutex<BTreeMap<RunId, (String, Option<RunOrigin>)>>,
@@ -61,7 +66,7 @@ impl Chat {
             plugin: tokio::sync::OnceCell::new(),
             used: AtomicBool::new(false),
             notify: OnceLock::new(),
-            followed: Mutex::default(),
+            watch: Arc::default(),
             listed: tokio::sync::Mutex::default(),
             origins: Mutex::default(),
         }
@@ -141,49 +146,101 @@ impl Chat {
         Ok(())
     }
 
+    /// Where the bar's Chat count and the turns that end or wait are told: once, when the
+    /// app's window is set up (J-CHAT-ATTENTION).
+    pub fn on_attention(&self, tell: impl Fn(ChatAttention) + Send + Sync + 'static) {
+        let _ = self.watch.tell.set(Arc::new(tell));
+    }
+
     /// Read the shown session and follow it. The attachment's replay also invalidates this
     /// read: a turn may have changed since the snapshot was taken (CC-ATTACH).
     pub async fn open(&self, id: SessionId) -> Result<client::View, String> {
         let Reply::View(view) = self.call(Request::Read { id: id.clone() }).await? else {
             return Err(unexpected());
         };
-        self.follow(&id);
+        self.observe(std::slice::from_ref(&view.session), false);
+        self.follow(&id, true);
         Ok(*view)
     }
 
-    fn follow(&self, id: &SessionId) {
+    /// Take in sessions as the daemon listed them (`whole` when unfiltered), tell what changed,
+    /// and follow each session whose turn runs or waits, so that its end or its wait is known
+    /// as it happens wherever the person is (J-CHAT-ATTENTION).
+    pub fn observe(&self, sessions: &[client::Session], whole: bool) {
+        let busy = self.watch.observe(sessions, whole);
+        for id in busy {
+            self.follow(&id, false);
+        }
+    }
+
+    /// The session the person looks at: Chat shown with it open, or `None`. The count is told
+    /// again, and returned, so a window that asks has it even before it listens.
+    pub fn look(&self, looking: Option<SessionId>) -> ChatAttention {
+        let told = {
+            let mut board = self.watch.board.lock().expect("Chat board lock");
+            board.look(looking);
+            board
+                .tell(Vec::new(), true)
+                .expect("a count asked for again is told")
+        };
+        self.watch.tell(Some(told.clone()));
+        told
+    }
+
+    /// The session was shown and its ended turn acknowledged.
+    pub fn seen(&self, id: &SessionId) {
+        let told = {
+            let mut board = self.watch.board.lock().expect("Chat board lock");
+            board.seen(id);
+            board.tell(Vec::new(), false)
+        };
+        self.watch.tell(told);
+    }
+
+    /// Follow a session's changes through its attachment: the shown one (`shown`) for as long
+    /// as it is shown, every change of it read again; another while its turn runs or waits,
+    /// only its state. Showing another session keeps following one whose turn still runs.
+    fn follow(&self, id: &SessionId, shown: bool) {
         let (Ok(client), Some(notify)) = (&self.client, self.notify.get()) else {
             return;
         };
-        let mut followed = self.followed.lock().expect("Chat follow lock");
-        if followed.as_ref().is_some_and(|(shown, _)| shown == id) {
+        let mut follows = self.watch.follows.lock().expect("Chat follow lock");
+        let previous = if shown && follows.shown.as_ref() != Some(id) {
+            follows.shown.replace(id.clone())
+        } else {
+            None
+        };
+        let idle = |previous: &SessionId| {
+            !self
+                .watch
+                .board
+                .lock()
+                .expect("Chat board lock")
+                .busy(previous)
+        };
+        if let Some(previous) = previous
+            && idle(&previous)
+            && let Some(task) = follows.tasks.remove(&previous)
+        {
+            task.abort();
+        }
+        if follows.tasks.contains_key(id) {
             return;
         }
-        if let Some((_, previous)) = followed.take() {
-            previous.abort();
-        }
-        let (client, notify, shown) = (client.clone(), notify.clone(), id.clone());
-        let task = tauri::async_runtime::spawn(async move {
-            let id = shown;
-            let key = session_key(&id);
-            loop {
-                if let Ok(mut attached) = client.attach(id.clone()).await {
-                    while let Ok(change) = attached.next().await {
-                        notify(key.clone());
-                        if matches!(change, Follow::Removed) {
-                            return;
-                        }
-                    }
-                }
-                tokio::time::sleep(REATTACH).await;
-            }
-        });
-        *followed = Some((id.clone(), task));
+        let task = tauri::async_runtime::spawn(followed(
+            self.watch.clone(),
+            client.clone(),
+            notify.clone(),
+            id.clone(),
+        ));
+        follows.tasks.insert(id.clone(), task);
     }
 
     /// Stop following: the window is closing.
     pub fn close(&self) {
-        if let Some((_, task)) = self.followed.lock().expect("Chat follow lock").take() {
+        let mut follows = self.watch.follows.lock().expect("Chat follow lock");
+        follows.shown = None;
+        for (_, task) in std::mem::take(&mut follows.tasks) {
             task.abort();
         }
     }
@@ -210,6 +267,7 @@ impl Chat {
                 (session.id.clone(), row)
             })
             .collect();
+        self.observe(&sessions, true);
         let mut listed = self.listed.lock().await;
         let Some(before) = listed.replace(now.clone()) else {
             return Vec::new();
@@ -299,6 +357,104 @@ impl Chat {
             .expect("Run origins")
             .get(run)
             .and_then(|(_, origin)| origin.clone())
+    }
+}
+
+/// The sessions followed and the board of their rows, shared with the tasks that follow them.
+#[derive(Default)]
+struct Watch {
+    board: Mutex<Board>,
+    follows: Mutex<Follows>,
+    tell: OnceLock<Tell>,
+}
+
+/// The session shown and a task for each session followed.
+#[derive(Default)]
+struct Follows {
+    shown: Option<SessionId>,
+    tasks: BTreeMap<SessionId, tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl Watch {
+    /// Take in sessions, tell what changed and return the sessions whose turn runs or waits.
+    fn observe<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a client::Session>,
+        whole: bool,
+    ) -> Vec<SessionId> {
+        let (told, busy) = {
+            let mut board = self.board.lock().expect("Chat board lock");
+            let signals = board.observe(sessions, whole);
+            (board.tell(signals, false), board.busy_sessions())
+        };
+        self.tell(told);
+        busy
+    }
+
+    fn tell(&self, told: Option<ChatAttention>) {
+        if let (Some(told), Some(tell)) = (told, self.tell.get()) {
+            tell(told);
+        }
+    }
+
+    /// Whether `id` is still to be followed; a session that is not stops being followed here,
+    /// under the same lock that starts following, so a session is never left unfollowed.
+    fn release(&self, id: &SessionId) -> bool {
+        let mut follows = self.follows.lock().expect("Chat follow lock");
+        let wanted = follows.shown.as_ref() == Some(id)
+            || self.board.lock().expect("Chat board lock").busy(id);
+        if !wanted {
+            follows.tasks.remove(id);
+        }
+        !wanted
+    }
+
+    fn shown(&self, id: &SessionId) -> bool {
+        self.follows
+            .lock()
+            .expect("Chat follow lock")
+            .shown
+            .as_ref()
+            == Some(id)
+    }
+}
+
+/// Follow one session until it is neither shown nor busy, or removed. Its state goes to the
+/// board; a change is announced for the shown session, and for another when its state changed.
+async fn followed(watch: Arc<Watch>, client: client::Client, notify: Notify, id: SessionId) {
+    let key = session_key(&id);
+    loop {
+        if let Ok(mut attached) = client.attach(id.clone()).await {
+            while let Ok(change) = attached.next().await {
+                let state = match &change {
+                    Follow::Replay { view, .. } => Some(&view.session),
+                    Follow::State { session, .. } => Some(session.as_ref()),
+                    Follow::Change { .. } | Follow::Removed => None,
+                };
+                if let Some(session) = state {
+                    watch.observe([session], false);
+                }
+                if state.is_some() || watch.shown(&id) {
+                    notify(key.clone());
+                }
+                if matches!(change, Follow::Removed) {
+                    watch
+                        .follows
+                        .lock()
+                        .expect("Chat follow lock")
+                        .tasks
+                        .remove(&id);
+                    return;
+                }
+                if watch.release(&id) {
+                    return;
+                }
+            }
+        }
+        if watch.release(&id) {
+            return;
+        }
+        tokio::time::sleep(REATTACH).await;
     }
 }
 

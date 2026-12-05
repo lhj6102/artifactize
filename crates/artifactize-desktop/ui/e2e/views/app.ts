@@ -71,6 +71,12 @@ export class App {
     await holds(this.browser, async () => (await button.getAttribute("aria-label")) === (count ? `Review, ${count} waiting` : "Review"), `${count} Human reviews waiting`);
   }
 
+  /** The bar's Chat count: the sessions that need a look (J-CHAT-ATTENTION). */
+  async chatBadge(count: number): Promise<void> {
+    const button = this.browser.$('[aria-label="Modes"] button[aria-label^="Chat"]');
+    await holds(this.browser, async () => (await button.getAttribute("aria-label")) === (count ? `Chat, ${count} waiting` : "Chat"), `the bar's Chat count reads ${count}`);
+  }
+
   /** The shared bar's top, once it spans the bottom edge of the visible viewport. */
   async bottomBar(): Promise<number> {
     return (await until(this.browser, () => this.browser.execute(() => {

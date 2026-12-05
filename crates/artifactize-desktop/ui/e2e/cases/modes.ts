@@ -4,7 +4,7 @@ import { renameSync } from "node:fs";
 import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
+import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
 import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
 import { exists, nativePath, readText, writeText } from "../portable.ts";
@@ -231,6 +231,67 @@ export const scenarios: Scenario[] = [
       await app.chat.question(question, "Waiting for your answer");
       await app.chat.stop(question);
       await app.chat.question(question, "Cancelled");
+    },
+  }),
+  scenario({
+    id: "chat-signals",
+    title: "A turn that ends while Review is shown is counted on the bar's Chat and shows ended the moment Chat is shown again; a question waiting in a session not looked at is counted until it is opened; the notification choice starts off and is kept in the next launch",
+    journeys: ["J-CHAT-ATTENTION", "J-MODES", "J-BAR", "J-SET-NOTIFY"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      await installChatProvider(owned, fixture);
+      const env = claudeCode(fixture, environment(fixture));
+      writeText(nativePath(fixture.root, "claude-signed-in"), "signed in");
+      return { fixture, args: ["--repo", fixture.repo], data: null, env: { ...env, DESKTOP_TEST_CLAUDE_QUESTIONS: "1" } };
+    },
+    run: async (app, { fixture }) => {
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(CHAT_MODEL);
+      // The provider answers once the gate opens: the turn runs while the person is in Review.
+      await app.chat.send(GRAPH_PROMPT);
+      await app.chat.working();
+      await app.chatBadge(0);
+      await app.mode("Review");
+      writeText(nativePath(fixture.root, GRAPH_GATE), "answer");
+      await app.chatBadge(1);
+      // Chat kept up behind Review: its first look already holds the ended turn, nothing stale.
+      await app.mode("Chat");
+      const first = await app.chat.now();
+      assert.equal(first.running, false, "Chat shows Send, not Stop, as soon as it is shown again");
+      assert.ok(first.text.includes(GRAPH_ANSWER), "Chat shows the answer that arrived while Review was shown");
+      await app.chatBadge(0);
+      // A question waits in a second session: counted only while that session is not looked at.
+      const question = "Which checkout should I use?";
+      await app.chat.create();
+      await app.chat.model("Fixture Sonnet");
+      await app.chat.send("Ask which checkout to use", false);
+      await app.chat.trustWorkspace();
+      await app.chat.question(question, "Waiting for your answer");
+      await app.chatBadge(0);
+      await app.mode("Verify");
+      await app.chatBadge(1);
+      await app.mode("Chat");
+      await app.chatBadge(0);
+      await app.chat.answerQuestion("This checkout");
+      await app.chat.finished();
+      await app.chatBadge(0);
+      // Notifications start off; turned on, the choice holds after Settings closes.
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), false, "notifications start off");
+      assert.equal(await app.settings.toggleNotify(), true);
+      await app.settings.close("Close");
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), true, "the choice holds while the app runs");
+      await app.settings.close("Close");
+    },
+    restarted: async (app) => {
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), true, "the choice is kept in the next launch");
+      await app.settings.close("Close");
     },
   }),
   scenario({

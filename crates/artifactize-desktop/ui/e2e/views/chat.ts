@@ -491,6 +491,18 @@ export class Chat {
   }
 
   /** Wait until the shown session's turn runs: Send reads Stop. */
+  /** What the shown conversation holds and whether its turn still runs, as the window shows them
+   * now, without waiting for either to change. */
+  now(): Promise<{ text: string; running: boolean }> {
+    return this.browser.execute((main, log) => {
+      const shown = document.querySelector<HTMLElement>(main);
+      return {
+        text: shown?.querySelector<HTMLElement>(log)?.innerText ?? "",
+        running: !!shown?.querySelector('button[aria-label="Stop (Esc)"]'),
+      };
+    }, MAIN, LOG);
+  }
+
   async working(): Promise<void> {
     await this.browser.$(`${MAIN} button[aria-label="Stop (Esc)"]`).waitForDisplayed({ timeoutMsg: "timed out: the turn runs and Send reads Stop" });
   }

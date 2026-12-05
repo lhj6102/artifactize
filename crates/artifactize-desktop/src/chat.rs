@@ -13,12 +13,15 @@ use crate::{
 };
 
 pub(crate) mod mention;
+pub(crate) mod notice;
 pub(crate) mod plugin;
 mod run_link;
 mod service;
+mod signals;
 
 pub(crate) use crate::browse::RunOrigin;
 pub(crate) use service::{Chat, unexpected};
+pub use signals::ChatAttention;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -1359,6 +1362,7 @@ pub async fn chat_list(
     worktree: Option<PathKey>,
     query: Option<String>,
 ) -> Result<Vec<ChatSession>, Failure> {
+    let whole = worktree.is_none() && query.is_none();
     let Reply::Sessions(sessions) = app
         .chat
         .call(Request::Sessions {
@@ -1371,6 +1375,7 @@ pub async fn chat_list(
         return Err(Failure::Read(service::unexpected()));
     };
     app.chat_worktrees.watch(&sessions);
+    app.chat.observe(&sessions, whole);
     Ok(sessions.into_iter().map(Into::into).collect())
 }
 
@@ -1509,11 +1514,21 @@ pub async fn chat_set_view(
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
+    let id = session_id(id);
     app.chat
-        .call(Request::MarkSeen { id: session_id(id) })
+        .call(Request::MarkSeen { id: id.clone() })
         .await
-        .map(|_| ())
-        .map_err(Failure::Action)
+        .map_err(Failure::Action)?;
+    app.chat.seen(&id);
+    Ok(())
+}
+
+/// The session the person looks at: Chat shown with it open, or `null` while Chat is not
+/// shown. It leaves the bar's Chat count, which is told again and returned (J-CHAT-ATTENTION).
+#[tauri::command]
+#[specta::specta]
+pub fn chat_look(app: tauri::State<'_, App>, id: Option<SessionKey>) -> ChatAttention {
+    app.chat.look(id.map(session_id))
 }
 
 /// Read a session, its conversation with its Run references, and live ACP configOptions,

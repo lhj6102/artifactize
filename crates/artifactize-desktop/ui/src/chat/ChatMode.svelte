@@ -535,16 +535,19 @@
   };
 
   /** The shown session and the list read again as the library changes them, one read of each at
-   * a time and only while Chat is on screen; what changed meanwhile is read when it is shown. */
-  const rereading = new Coalesced(() => c.read(), () => app.mode === "chat");
-  const listing = new Coalesced(() => c.list(), () => app.mode === "chat");
+   * a time, also while another mode is shown: Chat's state stays current behind it, so showing
+   * Chat again never shows what has already changed (J-MODES). Only drawing waits: the hidden
+   * workspace is not laid out until it is shown. */
+  const rereading = new Coalesced(() => c.read());
+  const listing = new Coalesced(() => c.list());
   const following: Attachment = () => {
     if (app.mode !== "chat") return;
-    untrack(() => {
-      rereading.showing();
-      listing.showing();
-      c.acknowledge();
-    });
+    untrack(() => c.acknowledge());
+  };
+  /** The session the person looks at, for the bar's Chat count (J-CHAT-ATTENTION). */
+  const looking: Attachment = () => {
+    const id = app.mode === "chat" ? c.selected : null;
+    untrack(() => c.look(id));
   };
 
   onMount(() => {
@@ -892,7 +895,7 @@
   {#if session}<ScanState branch={session.branchKey} />{/if}
 {/snippet}
 
-<div class="mode" {@attach following}>
+<div class="mode" {@attach following} {@attach looking}>
   <PaneGroup direction="horizontal" autoSaveId="chat-layout" class="columns">
     {#if app.paneShown}
       <Split id="chat-pane" order={1} defaultSize={20} minSize={PANE_MIN}>

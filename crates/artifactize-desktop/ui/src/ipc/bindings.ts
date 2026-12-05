@@ -69,6 +69,11 @@ branch: string } |
 	/**  Acknowledge the latest settled outcome for this machine user. */
 	chatMarkSeen: (id: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_mark_seen", { id })),
 	/**
+	 *  The session the person looks at: Chat shown with it open, or `null` while Chat is not
+	 *  shown. It leaves the bar's Chat count, which is told again and returned (J-CHAT-ATTENTION).
+	 */
+	chatLook: (id: string | null) => __TAURI_INVOKE<ChatAttention>("chat_look", { id }),
+	/**
 	 *  Read a session, its conversation with its Run references, and live ACP configOptions,
 	 *  then follow it while it is shown.
 	 */
@@ -368,11 +373,14 @@ branch: string } |
 	signoffGrace: () => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace")),
 	/**  `limits --signoff-idle-grace SECONDS`: the Runs started afterwards take it. */
 	signoffGraceSet: (seconds: number) => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace_set", { seconds })),
+	/**  Show one notification: `title` says what happened, `body` where. */
+	notify: (title: string, body: string) => typedError<null, Failure>(__TAURI_INVOKE("notify", { title, body })),
 };
 
 /** Events */
 export const events = {
 	activeReviewChanged: makeEvent<ActiveReviewChanged>("active-review-changed"),
+	chatAttention: makeEvent<ChatAttention>("chat-attention"),
 	currentChanged: makeEvent<CurrentChanged>("current-changed"),
 	humanDraftChanged: makeEvent<HumanDraftChanged>("human-draft-changed"),
 	humanToolLog: makeEvent<HumanToolLog>("human-tool-log"),
@@ -631,6 +639,18 @@ export type ChatAttachment =
  */
 { kind: "mention"; mention: ChatMention };
 
+/**
+ *  The bar's Chat count changed, or turns ended or began to wait: the count of sessions that
+ *  need a look, and what just happened in which session (J-CHAT-ATTENTION). Told as an event,
+ *  and as the answer to `chat_look`.
+ */
+export type ChatAttention = {
+	count: number,
+	signals: ChatSignal[],
+	/**  Counts up with each telling: an older one that arrives late changes nothing. */
+	sequence: number,
+};
+
 /**  A way a Registry or custom agent signs itself in, as it advertised it. */
 export type ChatAuthMethod = {
 	id: string,
@@ -847,6 +867,18 @@ export type ChatSession = {
 };
 
 export type ChatSessionView = "conversation" | "graph";
+
+/**  A turn that just ended, or just began to wait on a person, in one session. */
+export type ChatSignal = {
+	session: string,
+	title: string,
+	project: string,
+	branch: string,
+	kind: ChatSignalKind,
+};
+
+/**  What happened to the turn: how it ended, or that it waits on a permission or a question. */
+export type ChatSignalKind = "waiting" | "completed" | "failed" | "stopped" | "interrupted";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 
