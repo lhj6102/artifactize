@@ -138,6 +138,13 @@ impl ChatTarget {
         }
     }
 
+    pub(crate) fn agent_id(&self) -> Option<&AgentId> {
+        match self {
+            Self::Acp { agent, .. } => Some(agent),
+            _ => None,
+        }
+    }
+
     pub fn direct(selection: DirectSelection) -> Self {
         Self::Direct {
             backend: selection.backend,
@@ -1471,12 +1478,27 @@ impl Chat {
                 _ = warming.changed() => {}
             }
         }
+        // Waiting for an updater is not a running turn. Obtain access before the SQLite
+        // owner becomes visible, then check a saved choice again in the claiming transaction.
+        let target = match selection.clone() {
+            Some(selection) => Some(selection.current()),
+            None => self.receipts.chat_target(id).await?,
+        };
+        let agent = target.as_ref().and_then(ChatTarget::agent_id);
+        let agent_access = match agent {
+            Some(agent) => tokio::select! {
+                _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
+                access = self.agent_read(agent) => access,
+            },
+            None => None,
+        };
+        let saved_agent = selection.is_none().then(|| agent.cloned());
         let owner = store::chat::Owner::current()?;
         let receipts = self.receipts.clone();
         let prepared = async {
             // Claim and read the checkout in one transaction. If a move won the race, this
             // turn starts on the newly saved workspace, never the stale path read above.
-            let session = receipts.claim_chat(id, &owner).await?;
+            let session = receipts.claim_chat(id, &owner, saved_agent).await?;
             if self.record_owner(id, owner.token.clone()) {
                 receipts
                     .stop_chat_by_token(id, &owner.token)
@@ -1503,16 +1525,6 @@ impl Chat {
                     .clone()
                     .or(previous_target.clone())
                     .ok_or(SendError::NoModel)?;
-
-                // Hold the CLI stable from trust verification through turn settlement. A Stop
-                // can cancel preparation while an updater has the CLI or is waiting for it.
-                let agent_access = match &effective_target {
-                    ChatTarget::Acp { agent, .. } => tokio::select! {
-                        _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
-                        access = self.agent_read(agent) => access,
-                    },
-                    _ => None,
-                };
 
                 // Validate target and enforce Workspace Trust BEFORE recording Kind::Send into JSONL.
                 let conversation = Conversation::load(self.owner(), id)?;

@@ -616,12 +616,22 @@ impl Receipts {
         .await
     }
 
+    /// The saved target, without a checkout, liveness, or journal read.
+    pub(crate) async fn chat_target(&self, id: &SessionId) -> Result<Option<ChatTarget>, String> {
+        let id = id.clone();
+        self.call(move |db| Ok::<_, Error>(saved_chat(db, &id)?.target))
+            .await
+    }
+
     /// Claim active turn ownership, cleaning up any stale open permissions from a dead owner
     /// in the same `IMMEDIATE` transaction.
     pub(crate) async fn claim_chat(
         &self,
         id: &SessionId,
         claimant: &Owner,
+        // None means the Send supplied its own target. Otherwise require the saved target to
+        // run on the agent for which the caller holds the updater exclusion guard.
+        saved_agent: Option<Option<AgentId>>,
     ) -> Result<Session, String> {
         let state = self.owner.clone();
         let id = id.clone();
@@ -636,8 +646,13 @@ impl Receipts {
                         "This Chat session already has an active turn.".into(),
                     ));
                 }
-                cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
                 let mut session = load_session(&transaction, &state, &id)?;
+                if let Some(expected) = &saved_agent
+                    && expected.as_ref() != session.target.as_ref().and_then(ChatTarget::agent_id)
+                {
+                    return Err(Error::Invalid("The Chat agent changed while Send was waiting. Send the message again.".into()));
+                }
+                cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
                 if let Some(workspace) = session.next_workspace.take() {
                     session.use_workspace(workspace);
                     save(&transaction, &session)?;
