@@ -111,7 +111,7 @@ async fn sessions_while_probe_waits(
         biased;
         _ = &mut lookup => return Err("default target returned while the ACP probe was held".into()),
         _ = gate.read_u8() => return Err("the ACP probe left the gate without being released".into()),
-        result = other.call_if_running(Request::Sessions { worktree: None, query: None }) => result?,
+        result = other.call_if_running(Request::Sessions { worktree: None, query: None, with_archived: false }) => result?,
     };
     if !matches!(sessions, Some(Reply::Sessions(sessions)) if sessions.is_empty()) {
         return Err("expected the other client to receive the empty session list".into());

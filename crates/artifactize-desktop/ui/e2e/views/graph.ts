@@ -63,6 +63,11 @@ export class Graph {
     await origin.click();
   }
 
+  /** Wait until the shown Run has no `Chat · …` link at the stage header's left. */
+  async noOrigin(): Promise<void> {
+    await holds(this.browser, async () => !(await this.browser.$(`${MAIN} > header`).$("button*=Chat · ").isExisting()), "the Run names no Chat session");
+  }
+
   /** Open in Chat from a Run's header or an empty branch. */
   async openInChat(): Promise<void> {
     const link = this.browser.$(VERIFY_MAIN).$("button=Open in Chat");

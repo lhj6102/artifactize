@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{ActiveTurns, Chat, ChatTarget};
+use super::{ActiveTurns, Chat, ChatTarget, Shelf};
 use crate::{
     acp::{
         AcpBinding, WarmOwner,
@@ -115,6 +115,11 @@ impl Chat {
         cancel: &CancellationToken,
     ) -> Result<(), String> {
         let session = self.available(id).await?;
+        // An archived session's agent stays closed; `save_prespawn` refuses it again in its
+        // transaction, so an archive committed meanwhile wins.
+        if session.shelf == Shelf::Archived {
+            return Ok(());
+        }
         let (Some(ChatTarget::Acp { agent, .. }), Some(checkout)) =
             (&session.target, &session.repository)
         else {

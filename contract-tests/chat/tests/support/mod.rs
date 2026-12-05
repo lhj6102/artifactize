@@ -333,6 +333,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: None,
+                with_archived: false,
             })
             .await
             .unwrap();
@@ -446,7 +447,7 @@ impl Fixture {
             "CD-OWN-STORE: the daemon completed the CLI turn"
         );
         assert!(
-            matches!(self.client.call(Request::Sessions { worktree: None, query: None }).await.unwrap(),
+            matches!(self.client.call(Request::Sessions { worktree: None, query: None, with_archived: false }).await.unwrap(),
                 Reply::Sessions(sessions)
                     if sessions.iter().any(|session| session.id == created.id)
                     && sessions.iter().any(|session| &session.id == id && session.worktree.canonicalize().unwrap() == workspace.canonicalize().unwrap())
@@ -544,6 +545,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: Some(query.into()),
+                with_archived: false,
             })
             .await
             .unwrap()

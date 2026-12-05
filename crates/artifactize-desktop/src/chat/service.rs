@@ -255,6 +255,7 @@ impl Chat {
             .call(Request::Sessions {
                 worktree: None,
                 query: None,
+                with_archived: true,
             })
             .await
         else {
@@ -302,12 +303,14 @@ impl Chat {
     }
 
     /// The session whose conversation refers to `run`, even if the session has since moved
-    /// to another checkout (J-RUN-ORIGIN). Chat is asked only when it runs.
+    /// to another checkout or been archived (J-RUN-ORIGIN), under the name it has now; none
+    /// once that session is removed. Chat is asked only when it runs.
     pub async fn run_origin(&self, run: &RunId) -> Option<RunOrigin> {
         let Some(Reply::Sessions(mut sessions)) = self
             .look_up(Request::Sessions {
                 worktree: None,
                 query: None,
+                with_archived: true,
             })
             .await
         else {
@@ -319,10 +322,29 @@ impl Chat {
             .map(|session| format!("{}@{}", session.id, session.updated_at))
             .collect::<Vec<_>>()
             .join(",");
-        if let Some((seen, origin)) = self.origins.lock().expect("Run origins").get(run)
-            && (seen == &stamp || origin.is_some())
-        {
-            return origin.clone();
+        let known = self.origins.lock().expect("Run origins").get(run).cloned();
+        match known {
+            Some((_, Some(RunOrigin::Chat { session_id, .. }))) => {
+                // A renamed session keeps its Runs under its new name; a removed one is looked
+                // for again, and is not found.
+                if let Some(origin) = sessions
+                    .iter()
+                    .find(|session| session_key(&session.id) == session_id)
+                    .map(|session| RunOrigin::Chat {
+                        session_id,
+                        title: session.title.clone(),
+                    })
+                {
+                    self.origins
+                        .lock()
+                        .expect("Run origins")
+                        .insert(run.clone(), (stamp, Some(origin.clone())));
+                    return Some(origin);
+                }
+            }
+            Some((_, Some(origin))) => return Some(origin),
+            Some((seen, None)) if seen == stamp => return None,
+            _ => {}
         }
         let mut origin = None;
         for session in sessions {

@@ -146,6 +146,13 @@ impl Board {
         let mut listed = Vec::new();
         let mut signals = Vec::new();
         for session in sessions {
+            // An archived session is out of the list and its agent closed: it never needs a look
+            // (J-CHAT-ATTENTION), and once unarchived its next read is a first read again.
+            if session.shelf == client::Shelf::Archived {
+                self.rows.remove(&session.id);
+                self.told.remove(&session.id);
+                continue;
+            }
             let row = Row::of(session);
             if let Some(before) = self.rows.get(&session.id) {
                 signals.extend(self.signal(&session.id, before.turn, &row));
@@ -354,6 +361,53 @@ mod tests {
             "the ended turn was seen; the wait still counts once Chat is left"
         );
         assert_eq!(board.busy_sessions(), [id("chat-b")]);
+    }
+
+    #[test]
+    fn an_archived_session_never_counts_nor_tells() {
+        let mut board = Board::default();
+        let archived = |session: client::Session| client::Session {
+            shelf: client::Shelf::Archived,
+            ..session
+        };
+        board.observe(
+            &[
+                ended("chat-a", "1", client::Outcome::Completed, true),
+                running("chat-b", "1"),
+            ],
+            true,
+        );
+        assert_eq!(board.count(), 1);
+        // Archived with its end unseen: it leaves the count, read alone or with every session.
+        board.observe(
+            &[archived(ended(
+                "chat-a",
+                "1",
+                client::Outcome::Completed,
+                true,
+            ))],
+            false,
+        );
+        assert_eq!(board.count(), 0);
+        let signals = board.observe(
+            &[archived(ended(
+                "chat-b",
+                "2",
+                client::Outcome::Failed,
+                true,
+            ))],
+            true,
+        );
+        assert!(signals.is_empty(), "an archived session's end is not told");
+        assert_eq!(board.count(), 0);
+        assert!(board.busy_sessions().is_empty());
+        // Unarchived, it is read afresh: its unseen end counts, without being told as new.
+        let signals = board.observe(
+            &[ended("chat-a", "1", client::Outcome::Completed, true)],
+            true,
+        );
+        assert!(signals.is_empty());
+        assert_eq!(board.count(), 1);
     }
 
     #[test]
