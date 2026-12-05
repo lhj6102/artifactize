@@ -52,7 +52,7 @@ artf cli = rust-crate!(
 
 - **주석**은 `//`로 시작해 그 줄 끝까지입니다. 레이아웃과 주석은 의미에 영향을 주지 않습니다.
 - **문자열**은 한 줄에 쓰는 `"…"`이고 JSON과 같은 이스케이프(`\"`, `\\`, `\n`, `\t`, `\uXXXX` 등)를 씁니다. 여러 줄에 걸친 문자열은 `"""…"""`로 씁니다. 여는 따옴표 바로 뒤의 줄바꿈, 닫는 따옴표의 들여쓰기만 있는 마지막 줄, 모든 줄에 공통인 들여쓰기는 빠집니다. 줄 끝의 백슬래시는 다음 줄과 이어 붙입니다. 문자열 안의 `@{…}`는 [slot](#slots)이고, `@{`를 글자 그대로 쓰려면 `@@{`로 씁니다. 그 밖의 중괄호(`{#id}`, `{"json": true}`, `${HOME}`)는 일반 텍스트입니다. `'''…'''`는 이스케이프도 slot도 없는 raw 문자열입니다.
-- **값**은 문자열, 정수, `true`/`false`, 목록 `[a, b]`, 블록 `{ key = value }`(항목은 줄바꿈이나 쉼표로 나눔), 이름(Artifact, toolset, profile, 매개변수), 호출 `name(key = value, …)`, 매크로 호출 `name!(key = value, …)`입니다. 선택 필드는 빈 값을 주지 말고 아예 쓰지 않습니다.
+- **값**은 문자열, 정수, `true`/`false`, 목록 `[a, b]`, 블록 `{ key = value }`(항목은 줄바꿈, 쉼표, 공백으로 나눔), 이름(Artifact, toolset, profile, 매개변수), 호출 `name(key = value, …)`, 매크로 호출 `name!(key = value, …)`입니다. 선택 필드는 빈 값을 주지 말고 아예 쓰지 않습니다.
 - **이름**은 영문자로 시작합니다. 이후에는 영문자, 숫자, `-`, `_`를 쓸 수 있습니다. toolset은 `plugin.checks`처럼 이름의 각 부분을 점으로 이을 수 있습니다. Artifact, toolset, 매크로, profile은 프로젝트 전체에서 이름 공간 하나를 공유하므로 같은 이름을 두 번 선언할 수 없습니다. Artifact끼리는 대소문자만 다른 이름도 쓸 수 없습니다. 이름을 참조할 때는 선언에 적힌 대소문자를 그대로 쓰세요. Artifact에 `con`, `nul` 같은 Windows 장치 이름은 피하세요. eval ID는 같은 Artifact 안에서만 겹치지 않으면 됩니다.
 
 ## 선언 {#declarations}
@@ -155,7 +155,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 - **필드**: 설정에는 `backend`와 `model`이 들어가고, `reasoning`, `timeout_ms`, `max_tool_calls`, `max_tokens`는 선택입니다. 각 필드는 [Agent eval](../concepts/evals.md#agent-evals)을 보세요. 분기마다 완결된 설정을 쓰고, `default`에서 물려받는 값은 없습니다.
 - **환경에 따라 고르기**: `match VARIABLE { default => { … }, LABEL => { … } }`는 환경 변수 값이 가리키는 분기를 실행합니다. `default` 분기는 필수입니다. 환경 변수가 없거나 비어 있으면 이 분기를 선택합니다. 같은 변수를 쓰는 다른 profile에는 해당 분기가 있지만 이 profile에 없을 때도 `default`를 선택합니다. 그 변수를 쓰는 어느 profile에도 해당 분기가 없으면 오류입니다. 선택하지 않은 분기도 모두 검증합니다. Run은 읽은 변수 값을 저장된 그래프에 남깁니다.
 - **쓰는 법**: Agent eval은 profile 이름을 씁니다(`eval review : reviewer = { … }`).
-- **재사용과 fingerprint**: profile은 eval을 어떻게 실행할지 정할 뿐 무엇을 판단할지는 바꾸지 않습니다. 그래서 어떤 profile이나 분기도 Eval 정의 해시, 재사용 키, 정의 fingerprint에 영향을 주지 않습니다.
+- **재사용과 fingerprint**: profile은 eval을 어떻게 실행할지 정할 뿐 무엇을 판단할지는 바꾸지 않습니다. 그래서 어떤 profile이나 분기도 Eval 정의 해시, 재사용 키, 정의 fingerprint에 영향을 주지 않습니다. 따라서 Run은 다른 profile로 만든 결과도 재사용할 수 있습니다. 다만 둘을 구분해서 기록합니다. 결과마다 Run이 요청한 profile과 결과를 만든 profile이 함께 남고, `verify` 요약에는 다른 profile로 만든 재사용 결과의 수가 나옵니다(`2 produced by another profile`). 환경 변수가 분기를 어떻게 골랐는지는 차이로 기록하지 않습니다.
 
 ## 매크로 {#macros}
 

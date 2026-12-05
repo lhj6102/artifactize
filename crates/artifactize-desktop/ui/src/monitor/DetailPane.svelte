@@ -209,8 +209,8 @@
     {#if tabbed && row && branch}<ArtifactStar branch={branch.key} artifact={row.name} />{/if}
   {/snippet}
   {#snippet actions()}
-    <!-- The one window-level control, on every tab: on a Human review's it first cancels the
-         review's running work, then leaves its form, as Esc does. -->
+    <!-- The one window-level control, on every tab: on a Human review's it cancels the
+         review's running work first, then closes the Detail, as Esc does. -->
     <button class="button small" aria-label="Close (Esc)" aria-keyshortcuts="Escape" onclick={onback}>Close</button>
   {/snippet}
   <div class="detail" class:tabbed={tabbed && tab !== null}>

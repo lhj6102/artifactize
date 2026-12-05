@@ -4,7 +4,7 @@ import { renameSync } from "node:fs";
 import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
+import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
 import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
 import { exists, nativePath, readText, writeText } from "../portable.ts";
@@ -12,6 +12,9 @@ import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 import type { App } from "../views/app.ts";
 import { windows } from "../views/viewers.ts";
+
+/** The name a person gives the session that started a Run (J-CHAT-SESSIONS). */
+const RENAMED = "Release notes check";
 
 /** The new verification of docs opens its actual scope, not just its selected timeline row. */
 async function docsRun(app: App, id: string): Promise<void> {
@@ -127,8 +130,8 @@ export const scenarios: Scenario[] = [
   }),
   scenario({
     id: "chat-verify-stop",
-    title: "New Chat uses a listed fixture model, reads and verifies, opens the Run and returns by the origin chip, then stops an in-flight turn",
-    journeys: ["J-BAR", "J-MODES", "J-CHAT", "J-CHAT-NEW", "J-CHAT-MODEL", "J-CHAT-SEND", "J-CHAT-RUN", "J-CHAT-STOP", "J-RUN-ORIGIN", "J-CHAT-READ", "J-CHAT-GRAPH", "J-PANE-ROWS"],
+    title: "New Chat uses a listed fixture model, reads and verifies, opens the Run and returns by the origin chip, then stops an in-flight turn; after a restart the session is renamed, another pinned, it is archived and still reached from its Run, unarchived, then removed and its Run names it no more",
+    journeys: ["J-BAR", "J-MODES", "J-CHAT", "J-CHAT-NEW", "J-CHAT-MODEL", "J-CHAT-SEND", "J-CHAT-RUN", "J-CHAT-STOP", "J-RUN-ORIGIN", "J-CHAT-READ", "J-CHAT-GRAPH", "J-PANE-ROWS", "J-CHAT-SESSIONS", "J-CHAT-ARCHIVE"],
     prepare: async (owned) => {
       const fixture = await createRelease(owned);
       await installChatProvider(owned, fixture);
@@ -216,6 +219,31 @@ export const scenarios: Scenario[] = [
       await app.chat.viewShown("Graph");
       await app.chat.show("Conversation");
       await app.chat.says(CONTINUE_ANSWER);
+      const run = await app.chat.runCard();
+      await app.chat.closeFilter();
+      // A name a person gives wins over the session's own title; a pinned session leads its project.
+      await app.chat.rename(WORK_PROMPT, RENAMED);
+      await app.chat.pin("New chat");
+      await app.until(async () => (await app.chat.order()).join() === ["New chat", RENAMED].join(), "the pinned session is listed first");
+      // Archived: out of the list, shown read-only, and still the Run's origin under its new name.
+      await app.chat.archive();
+      await app.chat.sessionsUntil(["New chat"]);
+      await app.chat.openRun(run);
+      await app.graph.titled(run);
+      await app.graph.openOrigin(RENAMED);
+      await app.until(async () => (await app.chat.reading(run)).reference && await app.chat.archivedShown(), "the origin opens the archived session at the Run reference, read-only");
+      await app.chat.filter("is:archived");
+      await app.chat.sessionsUntil([RENAMED]);
+      await app.chat.unarchive();
+      await app.chat.closeFilter();
+      await app.chat.sessionsUntil(["New chat", RENAMED]);
+      // Removed: gone from Artifactize, the agent's own record named in one sentence, and the
+      // Run no longer leads to it.
+      assert.match(await app.chat.remove(RENAMED), /the agent keeps its own record, which ACP cannot delete/);
+      await app.chat.sessionsUntil(["New chat"]);
+      await app.mode("Verify");
+      await app.graph.titled(run);
+      await app.graph.noOrigin();
     },
   }),
   scenario({
@@ -239,6 +267,7 @@ export const scenarios: Scenario[] = [
       await app.chat.question(question, "Waiting for your answer");
       await app.chat.answerQuestion("This checkout");
       await app.chat.question(question, "Answered");
+      await app.chat.choosePermission("Ask a question", "Send answers");
       await app.chat.says("I received the checkout choice.");
       await app.chat.finished();
 
@@ -253,6 +282,67 @@ export const scenarios: Scenario[] = [
       await app.chat.question(question, "Waiting for your answer");
       await app.chat.stop(question);
       await app.chat.question(question, "Cancelled");
+    },
+  }),
+  scenario({
+    id: "chat-signals",
+    title: "A turn that ends while Review is shown is counted on the bar's Chat and shows ended the moment Chat is shown again; a question waiting in a session not looked at is counted until it is opened; the notification choice starts off and is kept in the next launch",
+    journeys: ["J-CHAT-ATTENTION", "J-MODES", "J-BAR", "J-SET-NOTIFY"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      await installChatProvider(owned, fixture);
+      const env = claudeCode(fixture, environment(fixture));
+      writeText(nativePath(fixture.root, "claude-signed-in"), "signed in");
+      return { fixture, args: ["--repo", fixture.repo], data: null, env: { ...env, DESKTOP_TEST_CLAUDE_QUESTIONS: "1" } };
+    },
+    run: async (app, { fixture }) => {
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(CHAT_MODEL);
+      // The provider answers once the gate opens: the turn runs while the person is in Review.
+      await app.chat.send(GRAPH_PROMPT);
+      await app.chat.working();
+      await app.chatBadge(0);
+      await app.mode("Review");
+      writeText(nativePath(fixture.root, GRAPH_GATE), "answer");
+      await app.chatBadge(1);
+      // Chat kept up behind Review: its first look already holds the ended turn, nothing stale.
+      await app.mode("Chat");
+      const first = await app.chat.now();
+      assert.equal(first.running, false, "Chat shows Send, not Stop, as soon as it is shown again");
+      assert.ok(first.text.includes(GRAPH_ANSWER), "Chat shows the answer that arrived while Review was shown");
+      await app.chatBadge(0);
+      // A question waits in a second session: counted only while that session is not looked at.
+      const question = "Which checkout should I use?";
+      await app.chat.create();
+      await app.chat.model("Fixture Sonnet");
+      await app.chat.send("Ask which checkout to use", false);
+      await app.chat.trustWorkspace();
+      await app.chat.question(question, "Waiting for your answer");
+      await app.chatBadge(0);
+      await app.mode("Verify");
+      await app.chatBadge(1);
+      await app.mode("Chat");
+      await app.chatBadge(0);
+      await app.chat.answerQuestion("This checkout");
+      await app.chat.finished();
+      await app.chatBadge(0);
+      // Notifications start off; turned on, the choice holds after Settings closes.
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), false, "notifications start off");
+      assert.equal(await app.settings.toggleNotify(), true);
+      await app.settings.close("Close");
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), true, "the choice holds while the app runs");
+      await app.settings.close("Close");
+    },
+    restarted: async (app) => {
+      await app.settings.open();
+      await app.settings.tab("Notifications");
+      assert.equal(await app.settings.notifies(), true, "the choice is kept in the next launch");
+      await app.settings.close("Close");
     },
   }),
   scenario({

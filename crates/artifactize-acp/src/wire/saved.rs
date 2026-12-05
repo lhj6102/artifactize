@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct ListedSession {
     pub id: String,
+    /// The agent's reported directory, retained only when it equals the admitted directory.
+    pub cwd: PathBuf,
     pub title: Option<String>,
     pub updated_at: Option<time::OffsetDateTime>,
 }
@@ -93,6 +95,7 @@ impl Connection {
                     });
                     Some(ListedSession {
                         id: entry.session_id,
+                        cwd: entry.cwd,
                         title: entry.title.map(|title| safe_label(&self.redactor, &title)),
                         updated_at,
                     })

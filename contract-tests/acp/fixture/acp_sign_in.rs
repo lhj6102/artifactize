@@ -19,7 +19,7 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let reply = match method {
             "initialize" => json!({"result":{"protocolVersion":1,"authMethods":[
                 {"id":"browser","name":"Browser","description":"Opens the sign-in page"},
-                {"id":"shell","name":"In a terminal","type":"terminal","args":["login"]},
+                {"id":"shell","name":"In a terminal","type":"terminal","args":["--terminal-auth-canary"]},
                 {"id":"key","name":"API key","type":"env_var","vars":[{"name":"FIXTURE_KEY"}]}
             ]}}),
             "authenticate" => {

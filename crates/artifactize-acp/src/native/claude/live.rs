@@ -10,9 +10,12 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::sessions::config_dir;
-use crate::platform::{
-    self,
-    files::{self, EntryName},
+use crate::{
+    launcher::Sources,
+    platform::{
+        self,
+        files::{self, EntryName},
+    },
 };
 
 /// One live record is normally a few hundred bytes, even with endpoints and workspace metadata.
@@ -22,11 +25,18 @@ pub(in crate::native) fn fork_live(cwd: &Path, id: &str) -> bool {
     let Ok(id) = Uuid::try_parse(id) else {
         return false;
     };
-    config_dir(cwd).is_some_and(|root| fork_live_in(&root, cwd, id, platform::process_start_token))
+    let sessions = || {
+        let root = config_dir(cwd)?;
+        let sources = Sources::discover(Some(cwd)).ok()?;
+        let root = sources.resolve(&root).ok()?;
+        sources.resolve(&root.join("sessions")).ok()
+    };
+    sessions()
+        .is_some_and(|directory| fork_live_in(&directory, cwd, id, platform::process_start_token))
 }
 
 fn fork_live_in(
-    root: &Path,
+    sessions: &Path,
     cwd: &Path,
     id: Uuid,
     process_start: impl Fn(u32) -> Option<String>,
@@ -34,7 +44,7 @@ fn fork_live_in(
     let Ok(workspace) = platform::open_verified_worktree(cwd) else {
         return false;
     };
-    let Ok(directory) = platform::open_directory(&root.join("sessions")) else {
+    let Ok(directory) = platform::launch_source::open_absolute(sessions) else {
         return false;
     };
     let Ok(entries) = platform::read_dir(&directory) else {

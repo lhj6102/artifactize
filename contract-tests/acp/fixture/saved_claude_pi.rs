@@ -3,6 +3,7 @@
 use std::{
     io::{BufRead, Write},
     path::PathBuf,
+    process::Command,
 };
 
 use serde_json::{Value, json};
@@ -61,6 +62,69 @@ fn claude(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Unix mode bits are checked while the CLI has the file. Windows uses DACLs, not mode bits.
+#[cfg(unix)]
+fn assert_private_extension(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for path in [path, path.parent().ok_or("the extension has no directory")?] {
+        if path.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err("Pi's extension is accessible to other OS users".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn assert_private_extension(path: &std::path::Path) -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing system path")?);
+    let executable = root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        $entry = Get-Item -LiteralPath $env:CONTRACT_CHECK_ACL
+        foreach ($path in @($entry.FullName, $entry.DirectoryName)) {
+            $acl = Get-Acl -LiteralPath $path
+            $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            $allowed = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' })
+            if ($allowed.Count -eq 0 -or ($allowed | Where-Object { $_.IdentityReference.Value -ne $owner })) {
+                throw 'The file or directory is accessible to an account other than its owner'
+            }
+        }
+    "#;
+    let output = Command::new(executable)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("CONTRACT_CHECK_ACL", path)
+        .output()?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+    }
+    Ok(())
+}
+
+/// Execute the staged extension against the native registration interface, instead of
+/// inferring a registration from string fragments in the file.
+fn load_pi_extension(path: &std::path::Path) -> Result<Value> {
+    let node = std::env::var_os("CONTRACT_FIXTURE_NODE").ok_or("missing Node fixture runtime")?;
+    let fixture = r#"
+        import {pathToFileURL} from 'node:url';
+        const registrations = [];
+        const {default: extension} = await import(pathToFileURL(process.argv[1]));
+        extension({registerMcpServer(...fields) { registrations.push(fields); }, on() {}});
+        console.log(JSON.stringify(registrations));
+    "#;
+    let output = Command::new(node)
+        .args(["--input-type=module", "-e", fixture, "--"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not load Pi's extension: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 fn pi(args: &[String]) -> Result<()> {
     if let [flag, path] = args {
         if flag != "--extension" {
@@ -70,12 +134,35 @@ fn pi(args: &[String]) -> Result<()> {
         if path.starts_with(std::env::current_dir()?.canonicalize()?) {
             return Err("Pi got executable extension code from the workspace".into());
         }
-        let source = std::fs::read_to_string(&path)?;
-        if !source.contains("pi.registerMcpServer") || !source.contains("fixture-relay-argument") {
-            return Err("Pi got no native MCP registration for the admitted server".into());
+        assert_private_extension(&path)?;
+        let registrations = load_pi_extension(&path)?;
+        let [registration] = registrations
+            .as_array()
+            .ok_or("invalid server list")?
+            .as_slice()
+        else {
+            return Err("expected exactly one MCP registration".into());
+        };
+        let expected = std::env::current_dir()?
+            .parent()
+            .ok_or("workspace has no parent")?
+            .join("tools")
+            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX))
+            .canonicalize()?;
+        let command = registration[1]["command"]
+            .as_str()
+            .ok_or("missing MCP command")?;
+        let args = &registration[1]["args"];
+        let name = registration[0].as_str().ok_or("missing MCP server name")?;
+        if !name.starts_with("workspace_tools_")
+            || PathBuf::from(command).canonicalize()? != expected
+            || args[0] != "fixture-relay-argument"
+            || registration[1]["env"]["FIXTURE_RELAY_MARKER"] != "registered"
+        {
+            return Err("Pi got the wrong registration for the admitted MCP server".into());
         }
         observe("pi-mcp-extension", json!(path))?;
-        if !source.contains("fixture-relay-without-builtin-mcp") {
+        if args[1] != "fixture-relay-without-builtin-mcp" {
             send(
                 json!({"type":"extension_ui_request", "id":"pi-mcp-fixture", "method":"notify",
                 "message":"Artifactize Chat MCP relays registered"}),

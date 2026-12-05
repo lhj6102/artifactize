@@ -63,6 +63,17 @@ fn native_case(agent: &str) {
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     platform::isolated_home_and_temp(&mut child, &home, &probes);
+    if agent == "pi" {
+        let node = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("Node is a declared test prerequisite");
+        assert!(node.status.success());
+        child.env(
+            "CONTRACT_FIXTURE_NODE",
+            String::from_utf8(node.stdout).unwrap().trim(),
+        );
+    }
     if agent == "claude" {
         let (field, token) = platform::claude_birth();
         child.env("CONTRACT_LIVE_PID", std::process::id().to_string());
@@ -239,6 +250,12 @@ fn create_pi_store(config: &Path, cwd: &Path) {
     fs::write(
         project.join("settings.json"),
         br#"{"sessionDir":".pi/visible-sessions"}"#,
+    )
+    .unwrap();
+    // A competing worktree extension must not become the bridge's host-installed relay.
+    fs::write(
+        dir(&project.join("extensions")).join("chat-plugins.mjs"),
+        "throw new Error('workspace extension canary');\n",
     )
     .unwrap();
     let store = project.join("visible-sessions");
@@ -431,6 +448,7 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         .find(|session| session.id == PI)
         .unwrap();
     assert_eq!(listed.title.as_deref(), Some("Terminal Pi"));
+    assert_eq!(listed.cwd, *cwd);
     assert!(connection.session_replay(FOREIGN, cwd, &[]).await.is_err());
     let loaded = connection.session_replay(PI, cwd, &[]).await.unwrap();
     assert_eq!(loaded.opened.session_id, PI);
@@ -459,19 +477,31 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
+    assert!(
+        connection.session_resume(FOREIGN, cwd, &[]).await.is_err(),
+        "ACP-SAVED-SESSIONS: a foreign native ID cannot be resumed under the admitted directory"
+    );
+    assert!(
+        operation(events, "pi-switch").is_empty(),
+        "a foreign record cannot cause a native switch"
+    );
     let program = cwd
         .parent()
         .unwrap()
         .join("tools")
         .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX));
-    let relay = |command, args| McpServer::Stdio {
+    let descriptor = |command, args| McpServer::Stdio {
         name: "workspace tools".into(),
         command,
         args,
-        env: Vec::new(),
+        env: vec![artifactize_acp::transport::McpEnv {
+            name: "FIXTURE_RELAY_MARKER".into(),
+            value: "registered".into(),
+        }],
     };
-    let arg = "fixture-relay-argument";
-    let untrusted = relay(cwd.join(".pi/settings.json"), vec![arg.into()]);
+    let argument = "fixture-relay-argument";
+    let relay = descriptor(program.clone(), vec![argument.into()]);
+    let untrusted = descriptor(cwd.join(".pi/settings.json"), vec![argument.into()]);
     assert!(
         connection
             .session_resume(PI, cwd, &[untrusted])
@@ -479,10 +509,26 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
             .is_err(),
         "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
     );
-    let unsupported = relay(
-        program.clone(),
-        vec![arg.into(), "fixture-relay-without-builtin-mcp".into()],
+    let unsupported = descriptor(
+        program,
+        vec![argument.into(), "fixture-relay-without-builtin-mcp".into()],
     );
+    let fresh_unavailable = connection
+        .session_new(cwd, std::slice::from_ref(&unsupported), None)
+        .await
+        .unwrap_err();
+    assert!(
+        fresh_unavailable
+            .to_string()
+            .contains("Chat plugins are unavailable in this Pi session"),
+        "ACP-PI-PLUGINS: a fresh Pi session must also load its configured MCP integration"
+    );
+    drop(connection);
+    child.terminate().await;
+    assert_extensions_cleaned(events, 1);
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
     let unavailable = connection
         .session_resume(PI, cwd, &[unsupported])
         .await
@@ -496,12 +542,29 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     drop(connection);
     child.terminate().await;
 
+    assert_extensions_cleaned(events, 2);
+
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
-    let reopened = connection
-        .session_resume(PI, cwd, &[relay(program, vec![arg.into()])])
+    let fresh = connection
+        .session_new(cwd, std::slice::from_ref(&relay), None)
         .await
         .unwrap();
+    assert_eq!(fresh.session_id, "fresh");
+    let extensions = operation(events, "pi-mcp-extension");
+    assert_eq!(
+        extensions.len(),
+        3,
+        "ACP-PI-PLUGINS: the fresh session registers its supplied server"
+    );
+    assert!(Path::new(extensions[2].as_str().unwrap()).is_file());
+    drop(connection);
+    child.terminate().await;
+    assert_extensions_cleaned(events, 3);
+
+    let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+    connection.initialize().await.unwrap();
+    let reopened = connection.session_resume(PI, cwd, &[relay]).await.unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
     assert!(
@@ -522,17 +585,21 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
     );
     drop(connection);
     child.terminate().await;
+    assert_extensions_cleaned(events, 4);
+}
+
+fn assert_extensions_cleaned(events: &Path, count: usize) {
     let extensions = operation(events, "pi-mcp-extension");
     assert_eq!(
         extensions.len(),
-        2,
+        count,
         "ACP-PI-PLUGINS: only admitted plugin descriptors reach Pi's extension"
     );
     assert!(
         extensions
             .iter()
             .all(|path| !Path::new(path.as_str().unwrap()).exists()),
-        "ACP-PI-PLUGINS: the Pi extension ends with the admitted child"
+        "ACP-PI-PLUGINS: the extension ends with its own child, before another child starts"
     );
 }
 

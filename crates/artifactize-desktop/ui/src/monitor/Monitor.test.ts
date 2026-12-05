@@ -60,7 +60,7 @@ const current = (revision: number, checking = 0): CurrentView => ({
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
 const saved = {
-  id: "chat-main", title: "Work on main", worktree: "/work/main", project: "app", branch: "main",
+  id: "chat-main", title: "Work on main", name: null, shelf: "listed", worktree: "/work/main", project: "app", branch: "main",
   branchKey: branchKey("main"), view: "conversation", unavailable: null,
   target: { engine: "direct", backend: { kind: "custom", name: "fixture" }, model: "small", effort: null },
   createdAt: "2026-11-21T00:00:00Z", updatedAt: "2026-11-21T00:00:00Z",
@@ -688,6 +688,9 @@ it("offers the graph's commands in the palette only while Verify is on screen", 
   render(App);
   await fireEvent.click(await within(await screen.findByRole("group", { name: "Pane entries" })).findByRole("button", { name: /^app \/ main/ }));
   await waitFor(() => expect(shownRun()).toBe("run-0"));
+  // The graph's commands need the Run read, as Run details does, not only its entry chosen.
+  const details = await within(workspace("Verify")).findByRole("button", { name: "Run details" });
+  await waitFor(() => expect((details as HTMLButtonElement).disabled).toBe(false));
   const offered = async () => {
     await fireEvent.keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
     const palette = await screen.findByRole("dialog", { name: "Command palette" });

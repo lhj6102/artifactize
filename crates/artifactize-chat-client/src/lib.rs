@@ -271,6 +271,9 @@ impl Client {
                 Request::Send { .. } => {
                     "The Chat daemon running on the host is older than this client and cannot take images, files or links. Update or restart it, then send them again."
                 }
+                Request::Rename { .. } | Request::Shelve { .. } => {
+                    "Update the Chat daemon on the host to rename, pin or archive chats."
+                }
                 request if request.required_revision() == wire::MCP_REVISION => {
                     "Update or restart the Chat daemon on the host to manage MCP servers."
                 }

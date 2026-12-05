@@ -7,6 +7,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Settings from "./Settings.svelte";
+import { AppState } from "../shell/app.svelte";
 import type {
   AgentInfo,
   AgentStatus,
@@ -313,7 +314,7 @@ describe("Settings", () => {
     backend();
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Limits", "Remote store"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Limits", "Notifications", "Remote store"]);
     // Codex already signed in: Chat and Review are both ready.
     await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
@@ -597,6 +598,20 @@ describe("Settings", () => {
     await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
     await fireEvent.click(save);
     await waitFor(() => expect(calls.filter((call) => call.cmd === "signoff_grace_set").at(-1)?.args).toEqual({ seconds: 0 }));
+  });
+
+  it("keeps Chat's notifications off until turned on, and on for the next launch", async () => {
+    backend();
+    localStorage.clear();
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(screen.getByRole("tab", { name: "Notifications" }));
+    const notify = screen.getByRole<HTMLInputElement>("checkbox", { name: /^Notify when an agent finishes or waits for you/ });
+    expect(notify.checked).toBe(false);
+    await fireEvent.click(notify);
+    expect(notify.checked).toBe(true);
+    expect(new AppState().notices.on).toBe(true);
+    await fireEvent.click(notify);
+    expect(new AppState().notices.on).toBe(false);
   });
 
   it("masks the store token and drops it from the screen once submitted, refused or not", async () => {

@@ -1,4 +1,5 @@
 //! Native agent and tool fixture. Inputs and observations use only the subprocess seam.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
@@ -15,6 +16,11 @@ use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     observe("entry", json!("chosen fixture"))?;
+    if std::env::args()
+        .any(|arg| matches!(arg.as_str(), "--from-project" | "--terminal-auth-canary"))
+    {
+        observe("disallowed-client-command", json!(true))?;
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|argument| argument == "--native-tool") {
         println!("{}", std::env::current_dir()?.display());
@@ -95,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return saved_codex::serve();
     }
     if args.first().is_some_and(|arg| arg == "app-server") {
-        return saved_codex::probe();
+        return saved_codex::app_server(&args[1..]);
     }
     if let Some(result) = saved_claude_pi::dispatch(&args) {
         return result;
@@ -131,8 +137,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
+                let rich = !args.iter().any(|arg| arg == "--text-only");
                 let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}},
-                    "promptCapabilities":{"image":true,"audio":args.iter().any(|arg| arg == "--audio"),"embeddedContext":true}});
+                    "promptCapabilities":{"image":rich,"audio":args.iter().any(|arg| arg == "--audio"),"embeddedContext":rich}});
                 if saved_case {
                     capabilities["sessionCapabilities"] =
                         json!({"list":{}, "resume":{}, "close":{}});
@@ -172,8 +179,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     json!({"sessions":sessions,"nextCursor":"recent-next"})
                 }
             }
-            "session/close" if saved_case => {
-                observe("session/close", request["params"]["sessionId"].clone())?;
+            "session/close" => {
+                let id = &request["params"]["sessionId"];
+                observe("session/close", id.clone())?;
+                if !saved_case || id == "never-acknowledges" {
+                    // Keep the pipe open but deliberately do not reply to this request.
+                    continue;
+                }
                 json!({})
             }
             "session/load" | "session/resume" if saved_case => {
@@ -205,11 +217,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // exit, and an edit's two diffs.
                     for update in [
                         json!({"sessionUpdate":"tool_call","toolCallId":"old-command","title":"cargo build","kind":"execute",
-                            "status":"in_progress","content":[{"type":"terminal","terminalId":"old-command"}]}),
+                            "status":"in_progress","content":[{"type":"terminal","terminalId":"old-terminal"}]}),
                         json!({"sessionUpdate":"tool_call_update","toolCallId":"old-command",
-                            "_meta":{"terminal_output_delta":{"terminal_id":"old-command","data":format!("built with {secret}\n")}}}),
+                            "_meta":{"terminal_output_delta":{"terminal_id":"old-terminal","data":format!("built with {secret}\n")}}}),
                         json!({"sessionUpdate":"tool_call_update","toolCallId":"old-command","status":"completed",
-                            "_meta":{"terminal_exit":{"terminal_id":"old-command","exit_code":0,"signal":null}}}),
+                            "_meta":{"terminal_exit":{"terminal_id":"old-terminal","exit_code":0,"signal":null}}}),
                         json!({"sessionUpdate":"tool_call","toolCallId":"old-edit","title":"Edit two files","kind":"edit",
                         "status":"completed","content":[
                             {"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
@@ -218,6 +230,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {"type":"content","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2"}},
                             {"type":"content","content":{"type":"resource","resource":{"uri":"edit.txt","text":"Saved edit notes"}}},
                         ]}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"old-edit","content":[]}),
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"old-unannounced","content":[{"type":"content","content":{"type":"text","text":"Saved late result"}}]}),
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2"}}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource","resource":{"uri":"saved.txt","text":"Saved attachment"}}}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource_link","uri":"fixture:notes","name":"Saved link"}}),
+                        json!({"sessionUpdate":"user_message_chunk","content":{"type":"image","mimeType":"image/png","data":STANDARD.encode(format!("Image with {secret}"))}}),
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2".repeat(512 * 1024)}}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource","resource":{"uri":"saved-big.bin","blob":"Ymxv".repeat(512 * 1024)}}}),
                     ] {
                         println!(
                             "{}",
@@ -257,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{
                             "code": -32001, "message": format!("fixture RPC error: {secret} {}", "x".repeat(count)),
-                            "data": {"additionalDetails": format!("Agent diagnostic: {secret}"), "opaque-rpc-data": {"nested": secret}},
+                            "data": {"additionalDetails": format!("Agent diagnostic: {secret} {}", "d".repeat(count)), "opaque-rpc-data": {"nested": secret}},
                         }})
                     );
                     std::io::stdout().flush()?;
@@ -306,7 +326,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if let Some(count) = prompt.strip_prefix("wide ") {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "tool content" {
-                    tool_content_events(&update, &prose, &secret);
+                    tool_content_events(&update, &prose, &secret)?;
+                } else if prompt == "oversized message content" {
+                    let data = "aW1n".repeat(512 * 1024);
+                    for content in [
+                        json!({"type":"image", "mimeType":"image/png", "data":data}),
+                        json!({"type":"audio", "mimeType":"audio/wav", "data":data}),
+                        json!({"type":"resource", "resource":{"uri":"oversized.bin", "blob":data}}),
+                    ] {
+                        update(json!({"sessionUpdate":"agent_message_chunk", "content":content}));
+                    }
                 } else if let Some(origin) = prompt.strip_prefix("message content ") {
                     message_content_events(&update, &secret, origin);
                 } else if prompt == "nothing in the repository configures ACP" {
@@ -477,23 +506,38 @@ fn wide_events(update: &impl Fn(Value), secret: &str, count: usize) {
 /// What agents report about tool calls beyond text: a command's live output (split across a
 /// secret, in both adapters' conventions) and exit code, several diffs and media, a permission
 /// request about a call, a cleared result and an update for a call never announced.
-fn tool_content_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {
+fn tool_content_events(
+    update: &impl Fn(Value),
+    prose: &impl Fn(&str),
+    secret: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (left, right) = secret.split_at(secret.len() / 2);
     update(
         json!({"sessionUpdate":"tool_call","toolCallId":"cmd","title":"cargo test","kind":"execute",
-        "status":"in_progress","content":[{"type":"terminal","terminalId":"cmd"}]}),
+        "status":"in_progress","content":[{"type":"terminal","terminalId":"terminal-cmd"}]}),
     );
     update(
         json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd",
-        "_meta":{"terminal_output_delta":{"terminal_id":"cmd","data":format!("running {left}")}}}),
+        "_meta":{"terminal_output_delta":{"terminal_id":"terminal-cmd","data":format!("running {left}")}}}),
     );
     update(
         json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd",
-        "_meta":{"terminal_output":{"terminal_id":"cmd","data":format!("{right} done\n")}}}),
+        "_meta":{"terminal_output":{"terminal_id":"terminal-cmd","data":format!("{right} done\n")}}}),
     );
+    // The command cannot finish before the caller has seen its live output.
+    std::io::stdout().flush()?;
+    let marker = PathBuf::from(std::env::var_os("OBSERVATIONS").ok_or("missing fixture log")?)
+        .with_extension("terminal-seen");
+    let due = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !marker.is_file() {
+        if std::time::Instant::now() >= due {
+            return Err("live command output was not observed before completion".into());
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(10));
+    }
     update(
         json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"failed",
-        "_meta":{"terminal_exit":{"terminal_id":"cmd","exit_code":2,"signal":null}}}),
+        "_meta":{"terminal_exit":{"terminal_id":"terminal-cmd","exit_code":2,"signal":null}}}),
     );
     update(
         json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit two files","kind":"edit",
@@ -517,6 +561,13 @@ fn tool_content_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &
         }})
     );
     update(
+        json!({"sessionUpdate":"tool_call_update", "toolCallId":"edit", "status":"in_progress", "content":[
+            {"type":"content", "content":{"type":"image", "mimeType":"image/png", "data":STANDARD.encode(format!("Tool image containing {secret}"))}},
+            {"type":"content", "content":{"type":"resource", "resource":{"uri":"tool-big.bin", "blob":"Ymxv".repeat(512 * 1024)}}},
+            {"type":"content", "content":{"type":"audio", "mimeType":"audio/wav", "data":"d2F2"}},
+        ]}),
+    );
+    update(
         json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","content":[]}),
     );
     update(
@@ -524,6 +575,7 @@ fn tool_content_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &
         "content":[{"type":"content","content":{"type":"text","text":"late"}}]}),
     );
     prose("done");
+    Ok(())
 }
 
 fn ordered_events(update: &impl Fn(Value), prose: &impl Fn(&str), secret: &str) {
@@ -658,7 +710,10 @@ fn claude_stream(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             "{}",
                             json!({"type":"system", "subtype":"local_command_output", "content":"Output from local command"})
                         );
-                        println!("{}", result("Output from local command"));
+                        println!(
+                            "{}",
+                            json!({"type":"result", "subtype":"success", "session_id":id, "is_error":false})
+                        );
                     }
                     "stop-drain fixture" => {
                         println!(

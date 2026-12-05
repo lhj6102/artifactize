@@ -333,6 +333,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: None,
+                with_archived: false,
             })
             .await
             .unwrap();
@@ -446,7 +447,7 @@ impl Fixture {
             "CD-OWN-STORE: the daemon completed the CLI turn"
         );
         assert!(
-            matches!(self.client.call(Request::Sessions { worktree: None, query: None }).await.unwrap(),
+            matches!(self.client.call(Request::Sessions { worktree: None, query: None, with_archived: false }).await.unwrap(),
                 Reply::Sessions(sessions)
                     if sessions.iter().any(|session| session.id == created.id)
                     && sessions.iter().any(|session| &session.id == id && session.worktree.canonicalize().unwrap() == workspace.canonicalize().unwrap())
@@ -544,6 +545,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: Some(query.into()),
+                with_archived: false,
             })
             .await
             .unwrap()
@@ -732,11 +734,17 @@ pub async fn configure_agent_for(
     observations: &Path,
     worktree: &Path,
 ) -> Target {
+    use sha2::{Digest, Sha256};
+    let executable = native_fixture();
+    let digest: String = Sha256::digest(std::fs::read(&executable).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let id: AgentId = "fixture-agent".parse().unwrap();
     let agent = CustomAgent {
         id: id.clone(),
         name: "Fixture agent".into(),
-        command: native_fixture().to_str().unwrap().into(),
+        command: executable.to_str().unwrap().into(),
         args: vec!["agent".into()],
         env: [
             (
@@ -754,7 +762,7 @@ pub async fn configure_agent_for(
         ]
         .into(),
         registry: None,
-        entrypoint_sha256: None,
+        entrypoint_sha256: Some(digest),
         secret_env_keys: Vec::new(),
     };
     let saved = client

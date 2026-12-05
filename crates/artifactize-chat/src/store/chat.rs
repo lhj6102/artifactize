@@ -18,7 +18,7 @@ use crate::{
         transport::{MAX_PENDING_PERMISSIONS, SessionState},
     },
     branches::Place,
-    chat::{ChatTarget, NextWorkspace, Session, SessionView, ToolKind},
+    chat::{ChatTarget, NextWorkspace, Session, SessionView, Shelf, ToolKind},
     process::{self, ChildIdentity},
     repository,
     types::{SessionId, Timestamp},
@@ -484,6 +484,8 @@ impl Receipts {
                 };
             session.target = Some(target.clone());
             session.view = current.view;
+            session.name = current.name;
+            session.shelf = current.shelf;
             session.next_workspace = current.next_workspace;
             session.acp_binding = acp_binding.clone();
             session.moved_from = None;
@@ -600,6 +602,52 @@ impl Receipts {
         .await
     }
 
+    /// Name a session, or with `None` give it back its own title. Its place in the list stays.
+    pub(crate) async fn rename_chat(
+        &self,
+        id: &SessionId,
+        name: Option<String>,
+    ) -> Result<Session, String> {
+        let state = self.owner.clone();
+        let id = id.clone();
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            if session.name != name {
+                session.name = name;
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(session)
+        })
+        .await
+    }
+
+    /// Put a session on `shelf`. Archiving is refused while a live turn owns the session, in
+    /// the transaction that would admit one, so no turn starts on an archived session.
+    pub(crate) async fn shelve_chat(
+        &self,
+        id: &SessionId,
+        shelf: Shelf,
+    ) -> Result<Session, String> {
+        let state = self.owner.clone();
+        let id = id.clone();
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            if shelf == Shelf::Archived && session.running {
+                return Err(Error::Invalid(crate::chat::ARCHIVE_DURING_TURN.into()));
+            }
+            if session.shelf != shelf {
+                session.shelf = shelf;
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(session)
+        })
+        .await
+    }
+
     pub(crate) async fn mark_chat_seen(&self, id: &SessionId) -> Result<bool, String> {
         let state = self.owner.clone();
         let id = id.clone();
@@ -647,6 +695,9 @@ impl Receipts {
                     ));
                 }
                 let mut session = load_session(&transaction, &state, &id)?;
+                if session.shelf == Shelf::Archived {
+                    return Err(Error::Invalid(crate::chat::ARCHIVED.into()));
+                }
                 if let Some(expected) = &saved_agent
                     && expected.as_ref() != session.target.as_ref().and_then(ChatTarget::agent_id)
                 {
@@ -1198,7 +1249,9 @@ impl Receipts {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut session = saved_chat(&tx, &id)?;
-            if session.outcome().is_some()
+            // An archived session's agent stays closed until a turn after unarchiving.
+            if session.shelf == Shelf::Archived
+                || session.outcome().is_some()
                 || owner(&tx, &id)?.is_some()
                 || session.acp_binding.as_ref().map(|b| b.generation) != expected_generation
                 || session.worktree != binding.worktree

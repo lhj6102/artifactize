@@ -59,7 +59,7 @@ async fn a_large_project_evicts_neither_another_checkouts_newest_results_nor_its
         &mut db,
         Caps {
             entries: 2,
-            bytes: i64::MAX,
+            bytes: u64::MAX,
         },
     )
     .unwrap();
@@ -121,4 +121,63 @@ async fn local_push_page_refuses_missing_or_mismatched_payload_keys() {
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_saved_size_that_is_no_size_leaves_the_history_instead_of_overflowing() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    drop(OwnedReceipts::open(&state, &checkout).await.unwrap());
+    let mut db = rusqlite::Connection::open(state.join(DATABASE)).unwrap();
+    record(&db, 0, &checkout, "app/check", false, 30);
+    record(&db, 1, &checkout, "app/check", false, 20);
+    record(&db, 2, &checkout, "app/check", false, 10);
+    // A corrupt row: a negative count would pass an upper bound and wrap the running total.
+    db.execute(
+        "UPDATE executions SET bytes=? WHERE id='execution-1'",
+        [i64::MIN],
+    )
+    .unwrap();
+    collect_within(
+        &mut db,
+        Caps {
+            entries: 10,
+            bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    let ids: std::collections::BTreeSet<_> = list(&state, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.execution_id.to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        ["execution-0", "execution-2"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn the_history_lists_the_checkout_a_record_saved_not_its_spelling() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    // A name that is not Unicode is saved in a reversible spelling, which is not the name.
+    #[cfg(unix)]
+    let checkout = root
+        .path()
+        .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"check\xffout"));
+    #[cfg(not(unix))]
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    drop(OwnedReceipts::open(&state, &checkout).await.unwrap());
+    let db = rusqlite::Connection::open(state.join(DATABASE)).unwrap();
+    record(&db, 0, &checkout, "app/check", false, 30);
+    let entries = list(&state, false).await.unwrap();
+    assert_eq!(entries[0].repo_path, checkout);
 }
