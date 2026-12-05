@@ -76,6 +76,14 @@ pub(crate) fn program_alias(
     name: &str,
 ) -> std::path::PathBuf {
     let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    if std::fs::hard_link(exe, &alias).is_err() {
+        // Another test can fork while this process copies. Have a separate child own the
+        // writable descriptor so no unrelated fork can keep the new executable busy.
+        let copied = Command::new("cp").arg(exe).arg(&alias).status().unwrap();
+        assert!(copied.success(), "copy the executable fixture");
+    }
+    #[cfg(windows)]
     std::fs::copy(exe, &alias).unwrap();
     alias
 }

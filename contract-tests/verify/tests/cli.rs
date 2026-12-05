@@ -479,6 +479,14 @@ fn cli_reports_only_its_own_stack() {
             "CLI-OWN-STACK: {name} fails at command dispatch, not within an undocumented command: {error}"
         );
     }
+    // Program locations are values from the host, not diagnostic vocabulary. Exercise the
+    // scanner against a legitimate Desktop path with a Chat-named parent directory.
+    let location = project
+        .repo
+        .with_file_name("chat")
+        .join("artifactize-desktop");
+    let location = artifactize_core::platform::path_text(&location);
+    assert_only_verify_diagnostics(&json!({"path": location}), &project, "doctor --json");
     let diagnostics = |args: &[&str], exit_code| {
         let output = project.run(args);
         let command = args.join(" ");
@@ -491,11 +499,49 @@ fn cli_reports_only_its_own_stack() {
             !output.stdout.is_empty(),
             "CLI-OWN-STACK: {command} reports diagnostics"
         );
-        let report = if args.contains(&"--json") {
+        let mut report = if args.contains(&"--json") {
             json_output(&output)
         } else {
             json!(String::from_utf8_lossy(&output.stdout))
         };
+        if args.first() == Some(&"doctor") && args.contains(&"--json") {
+            // The installed Desktop's path can be in a scratch/build directory named for Chat.
+            // Normalize just that host value in the corresponding prose; the binary name still
+            // passes the scanner and the check names are independently asserted below.
+            if let Some(check) = report["checks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|check| check["name"] == "desktop")
+                && let Some(path) = check["details"]["path"].as_str()
+                && let native = std::path::Path::new(path)
+                && let Some(name) = native.file_name().and_then(std::ffi::OsStr::to_str)
+                && let Some(line) = check["message"].as_str()
+            {
+                check["message"] = json!(line.replace(path, name));
+            }
+        } else if args.first() == Some(&"doctor")
+            && let Some(text) = report.as_str()
+        {
+            report = json!(
+                text.lines()
+                    .map(|line| {
+                        let Some((prefix, path)) =
+                            line.split_once("The desktop app is installed: ")
+                        else {
+                            return line.to_owned();
+                        };
+                        let path = path.trim_end_matches('.');
+                        let name = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .unwrap_or(path);
+                        format!("{prefix}The desktop app is installed: {name}.")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         assert_only_verify_diagnostics(&report, &project, &command);
         assert_only_verify_diagnostics(
             &json!(String::from_utf8_lossy(&output.stderr)),
@@ -590,6 +636,14 @@ fn assert_only_verify_diagnostics(report: &Value, project: &Project, command: &s
                 .replace(&artifactize_core::platform::path_text(root), "")
                 .to_ascii_lowercase()
                 .replace("chatgpt", "");
+            let path = std::path::Path::new(text.trim_end_matches('.'));
+            let text = if path.is_absolute() {
+                path.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or(&text)
+            } else {
+                text.as_str()
+            };
             let words: Vec<_> = text
                 .split(|ch: char| !ch.is_ascii_alphanumeric())
                 .filter(|word| !word.is_empty())
