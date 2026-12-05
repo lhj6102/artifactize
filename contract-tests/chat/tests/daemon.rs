@@ -655,6 +655,17 @@ async fn cc_archive_closes_the_agent_takes_no_turn_and_unarchived_loads_it_again
         "CC-ARCHIVE: the next turn loads the agent's session again"
     );
     assert_ne!(continued[2].1 as u32, agent, "in a new agent process");
+    let named: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "lifecycle" && row["method"] != "session/new")
+        .map(|row| row["sessionId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        named,
+        [Some("fixture".to_owned()), Some("fixture".to_owned())],
+        "CC-ARCHIVE: unarchived, the turn loads the agent session that archiving closed"
+    );
 
     // Removing asks nothing of the agent: ACP cannot delete its record.
     let before = fixture.observations().len();

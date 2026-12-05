@@ -232,13 +232,11 @@
     if (m.opened && m.opened.tab !== tab) m.opened = { source: m.opened.source, node: m.opened.node, tab };
   }
 
-  /** Close the Detail; focus that was in it goes back to the Main area. Leaving one step at a
-   * time: a Human review shown in it first cancels its running work, then leaves its form, and
-   * only then the Detail closes. */
+  /** Close the Detail; focus that was in it goes back to the Main area. A Human review shown in
+   * it first cancels its running work, its draft kept, and the Detail closes (J-HUMAN-ESC). */
   function closeDetail() {
     if (m.opened === null) return;
-    const held = m.opened.request === undefined ? undefined : app.reviews[m.opened.request];
-    if (held && !held.escape()) return;
+    if (m.opened.request !== undefined) app.reviews[m.opened.request]?.leave();
     const inside = panes.detail?.contains(document.activeElement) ?? false;
     m.opened = null;
     if (inside) void focus("main");

@@ -117,9 +117,10 @@
     h.root?.focus({ preventScroll: true });
   }
 
-  /** Esc: cancel the running work, then leave. */
+  /** Esc: leave, the running work cancelled first (J-HUMAN-ESC). */
   function back() {
-    if (review.escape()) onback();
+    review.leave();
+    onback();
   }
 
   function keydown(event: KeyboardEvent) {

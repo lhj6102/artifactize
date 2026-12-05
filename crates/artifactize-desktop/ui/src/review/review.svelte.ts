@@ -395,12 +395,15 @@ export class Review {
     if (this.busy) void this.ipc.humanCancel(this.busy.job);
   }
 
-  /** Esc closes one thing at a time: the running work first; `true` means leave the review. */
-  escape(): boolean {
-    if (this.busy) {
-      this.cancel();
-      return false;
-    }
-    return true;
+  /** The job leaving already cancelled, so the Detail's Close and the review's own Esc
+   * cancel it once between them. */
+  #left: number | null = null;
+
+  /** Leaving the review (Close, a click on the graph's background, Esc): its running work is
+   * cancelled first, its draft kept (J-HUMAN-ESC). */
+  leave(): void {
+    if (!this.busy || this.busy.job === this.#left) return;
+    this.#left = this.busy.job;
+    this.cancel();
   }
 }

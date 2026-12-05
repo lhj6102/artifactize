@@ -65,8 +65,7 @@
 
   async function close() {
     if (!opened) return;
-    const held = opened.request === undefined ? undefined : app.reviews[opened.request];
-    if (held && !held.escape()) return;
+    if (opened.request !== undefined) app.reviews[opened.request]?.leave();
     const inside = workspace.panes.detail?.contains(document.activeElement);
     workspace.opened = null;
     if (inside) {

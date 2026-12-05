@@ -283,6 +283,23 @@ export class Review {
     await press(this.browser, ["Enter"], async () => ((await this.read())?.issues.length ?? 0) > before, `${text} added as an issue`);
   }
 
+  /** Whether Add issue, at the issue field's right, can be clicked. */
+  addAvailable(): Promise<boolean> {
+    return this.browser.$(`${this.root} [data-issues] ~ button[aria-keyshortcuts="Enter"]`).isEnabled();
+  }
+
+  /** Type `text` into the issue field and click Add issue at its right: it stands as the newest
+   * issue and the field is empty again. */
+  async clickAdd(text: string): Promise<void> {
+    const before = (await this.read())?.issues ?? [];
+    const add = this.browser.$(`${this.root} [data-issues] ~ button[aria-keyshortcuts="Enter"]`);
+    await fill(this.browser, `${this.root} [data-issues]`, text);
+    await add.waitForEnabled({ timeoutMsg: "Add issue available once the field holds text" });
+    await add.click();
+    await this.until((shown) => shown.issues.join("\n") === [...before, text].join("\n"), `${text} added by Add issue as the newest issue`);
+    await until(this.browser, () => this.value(), (value) => value === "", "the issue field emptied");
+  }
+
   /** Press Enter in the issue field: what it holds is added as the newest issue. */
   async addTyped(): Promise<void> {
     const before = (await this.read())?.issues.length ?? 0;

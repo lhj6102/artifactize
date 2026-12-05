@@ -109,7 +109,8 @@ export const scenarios: Scenario[] = [
       await review.choose("GREEN");
       await review.until((shown) => shown.submittable && shown.why === "", "GREEN with no issue can be submitted");
       // An issue listed, GREEN waits: approval lists none.
-      await review.addIssue("the date is wrong");
+      assert.equal(await review.addAvailable(), false, "Add issue is unavailable while the field is empty");
+      await review.clickAdd("the date is wrong");
       const waits = await review.until((shown) => !shown.submittable && shown.why !== "", "Submit says why GREEN waits");
       assert.match(waits.why, /GREEN takes no issues/);
       await review.removeIssue(0);
@@ -153,7 +154,8 @@ export const scenarios: Scenario[] = [
       assert.equal(request(fixture).claim?.reviewer, "alice", "u in a field released nothing");
       await review.until((shown) => shown.why === "Add the typed issue first" && !shown.submittable, "Submit waits for the typed issue");
       await review.addTyped();
-      await review.addIssue("open the notes");
+      assert.equal(await review.addAvailable(), false, "Add issue is unavailable while the field is empty");
+      await review.clickAdd("open the notes");
       await review.addIssue("a typo");
       await review.editIssue(1, "open the notes first");
       await review.removeIssue(2);
@@ -175,7 +177,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "human-esc",
-    title: "Cancel beside running work cancels it; in the Detail, Close first cancels the review's running work, then closes the Detail with the issues kept",
+    title: "Cancel beside running work cancels it; in the Detail, one Close cancels the review's running work, then closes the Detail with the issues kept",
     journeys: ["J-HUMAN-ESC"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -193,19 +195,17 @@ export const scenarios: Scenario[] = [
       await review.cancel();
       await review.runUntil("release-tools.slow", (rows) => rows.at(-1)?.startsWith("■ cancelled") === true, "Cancel ended the run as cancelled");
       await app.until(async () => !processRunning(first), "Cancel stopped the tool's process");
-      // Close steps back one thing at a time.
+      // One Close cancels the running work, then closes the Detail.
       await review.runTool("release-tools.slow");
       await review.until((each) => each.running !== "", "the tool runs again");
       const second = await slowProcess(app, pids, 2);
       await app.detail.close();
-      await review.runUntil("release-tools.slow", (rows) => rows.at(-1)?.startsWith("■ cancelled") === true, "Close first cancelled the running tool");
-      await app.until(async () => !processRunning(second), "Close stopped the tool's process");
-      assert.ok(await app.detail.read(), "the Detail still open");
-      await app.detail.close();
       await app.detail.closed();
+      await app.until(async () => !processRunning(second), "Close stopped the tool's process");
       await app.graph.open("a:release", "Artifact release");
       await app.detail.openEval("release/signoff");
-      await review.until((each) => each.issues.join() === "kept while stepping back", "the issues kept");
+      await review.until((each) => each.issues.join() === "kept while stepping back" && each.running === "", "the issues kept, nothing running");
+      await review.runUntil("release-tools.slow", (rows) => rows.at(-1)?.startsWith("■ cancelled") === true, "Close cancelled the running tool");
     },
   }),
 ];

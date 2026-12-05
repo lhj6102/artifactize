@@ -287,7 +287,8 @@ fn agent() -> Result<()> {
                 if lifecycle {
                     record(
                         &mut observations,
-                        json!({"role":"lifecycle", "method":method, "pid":std::process::id()}),
+                        json!({"role":"lifecycle", "method":method, "pid":std::process::id(),
+                            "sessionId":request["params"]["sessionId"]}),
                     )?;
                 }
                 servers = request["params"]["mcpServers"]
@@ -384,7 +385,8 @@ fn agent() -> Result<()> {
                 assert_eq!(request["params"]["sessionId"], "fixture");
                 record(
                     &mut observations,
-                    json!({"role":"lifecycle", "method":"session/close", "pid":std::process::id()}),
+                    json!({"role":"lifecycle", "method":"session/close", "pid":std::process::id(),
+                        "sessionId":request["params"]["sessionId"]}),
                 )?;
                 answer(&mut output, &request, json!({}))?;
             }
