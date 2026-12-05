@@ -19,6 +19,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INITIAL: Duration = Duration::from_millis(15);
 /// Maximum retry backoff while connecting to the local Verify engine.
 const RETRY_CAP: Duration = Duration::from_millis(100);
+/// Minimum elapsed time before re-spawning the Verify engine if an earlier launch raced
+/// with a draining engine's final lock release and exited without binding.
+const RESPAWN_AFTER: Duration = Duration::from_secs(1);
 /// Bound one handshake or cancel RPC so a stalled endpoint fails promptly.
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -74,17 +77,17 @@ async fn connect_or_start(context: &Context) -> Result<Connected, String> {
     let endpoint = EngineEndpoint::new(&context.state).map_err(|error| error.to_string())?;
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     let mut backoff = RETRY_INITIAL;
-    let mut spawned = false;
+    let mut last_spawn: Option<tokio::time::Instant> = None;
     loop {
         match tokio::time::timeout(RPC_TIMEOUT, connect_once(&endpoint)).await {
             Ok(Ok(Handshake::Ready(connected))) => return Ok(connected),
             Ok(Ok(Handshake::ShuttingDown)) => {
                 // Engine is draining to idle; retry until it releases its lock and restart.
-                spawned = false;
+                last_spawn = None;
             }
             Ok(Ok(Handshake::Incompatible(server_version))) => {
                 if try_shutdown_idle(&endpoint).await {
-                    spawned = false;
+                    last_spawn = None;
                 } else {
                     return Err(format!(
                         "Verify engine protocol mismatch: client expects version {VERSION}, running engine serves version {server_version} and has active Runs."
@@ -92,10 +95,10 @@ async fn connect_or_start(context: &Context) -> Result<Connected, String> {
                 }
             }
             Ok(Err(_)) => {
-                if !spawned {
+                if last_spawn.is_none_or(|at| at.elapsed() >= RESPAWN_AFTER) {
                     process::launch_engine(&context.executable, &context.state, &context.repo)
                         .map_err(|error| format!("Verify engine handoff failed: {error}"))?;
-                    spawned = true;
+                    last_spawn = Some(tokio::time::Instant::now());
                 }
             }
             Err(_) => {

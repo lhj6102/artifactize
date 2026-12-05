@@ -52,6 +52,12 @@ pub type BeforeRunHook = Arc<
         + Sync,
 >;
 
+/// How long a newly spawned Verify engine retries taking `engine.lock` when a previous
+/// engine is mid-shutdown (unlinked its socket but still flushing its final WAL checkpoint).
+const TAKEOVER_WAIT: Duration = Duration::from_secs(2);
+/// Retry interval while waiting for a draining Verify engine to release `engine.lock`.
+const TAKEOVER_POLL: Duration = Duration::from_millis(20);
+
 #[doc(hidden)]
 pub async fn serve_with_hook(
     state: &Path,
@@ -61,9 +67,17 @@ pub async fn serve_with_hook(
         .map_err(|error| error.to_string())?;
     platform::create_private_dir_all(&state).map_err(|error| error.to_string())?;
     let endpoint = EngineEndpoint::new(&state).map_err(|error| error.to_string())?;
-    let Some(_owner_lock) = endpoint.take_owner().map_err(|error| error.to_string())? else {
-        // Another Verify engine already owns this state directory.
-        return Ok(());
+    let takeover_deadline = tokio::time::Instant::now() + TAKEOVER_WAIT;
+    let _owner_lock = loop {
+        if let Some(lock) = endpoint.take_owner().map_err(|error| error.to_string())? {
+            break lock;
+        }
+        // If another Verify engine is already actively accepting connections, exit cleanly;
+        // otherwise it may be mid-shutdown flushing its final checkpoint, so retry briefly.
+        if endpoint.connect().await.is_ok() || tokio::time::Instant::now() >= takeover_deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(TAKEOVER_POLL).await;
     };
     let owner = process::child_identity(std::process::id()).map_err(|error| error.to_string())?;
 
