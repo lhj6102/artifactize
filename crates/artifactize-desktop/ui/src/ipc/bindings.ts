@@ -97,6 +97,12 @@ branch: string } |
 	chatStop: (id: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_stop", { id })),
 	/**  Open an HTTP(S) link from a conversation in the system browser. */
 	chatOpenLink: (url: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_open_link", { url })),
+	/**
+	 *  List what `@` followed by `query` names in `worktree`: its files and folders, its Current's
+	 *  Artifacts and its recent Runs, best first. Files and Artifacts come from an index read in the
+	 *  background; the Runs are listed now.
+	 */
+	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
 	/**  Navigate, read the state and return what to show. */
 	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
@@ -622,7 +628,12 @@ export type ChatAttachment =
 /**  A text file, by its name, with its text. */
 { kind: "file"; name: string; mimeType: string | null; text: string } | 
 /**  A link, sent as it was written and never opened by the app. */
-{ kind: "link"; uri: string };
+{ kind: "link"; uri: string } | 
+/**
+ *  A file, folder, Artifact or Run of the session's checkout, named with `@`; read in the
+ *  checkout when the message is sent (J-CHAT-MENTION).
+ */
+{ kind: "mention"; mention: ChatMention };
 
 /**  A way a Registry or custom agent signs itself in, as it advertised it. */
 export type ChatAuthMethod = {
@@ -706,6 +717,44 @@ export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
 	argsHash: string,
+};
+
+/**  One thing a person named with `@`, as the composer holds it and the conversation shows it. */
+export type ChatMention = 
+/**  A file or folder, by its path from the checkout's root. */
+{ kind: "file"; path: PathKey; folder: boolean } | 
+/**  An Artifact of the checkout's Current. */
+{ kind: "artifact"; name: string } | 
+/**  A Run of the checkout. */
+{ kind: "run"; id: string };
+
+export type ChatMentionArtifact = {
+	name: string,
+	/**  The file that binds it, from the project's root with `/`, and the binding's line. */
+	definition: PathKey,
+	line: number,
+};
+
+export type ChatMentionFile = {
+	/**  Its path from the checkout's root, with `/`. */
+	path: PathKey,
+	folder: boolean,
+};
+
+export type ChatMentionRun = {
+	id: string,
+	/**  Its state as its reference shows it; none when the Run cannot be read. */
+	state: ChatRunState | null,
+	createdAt: number | null,
+	/**  What its requester said it works on. */
+	comment: string | null,
+};
+
+/**  What `@` finds for the text after it, in the list's three groups, best first. */
+export type ChatMentions = {
+	files: ChatMentionFile[],
+	artifacts: ChatMentionArtifact[],
+	runs: ChatMentionRun[],
 };
 
 export type ChatOutcome = "running" | "completed" | "failed" | "stopped" | "interrupted";
@@ -811,7 +860,9 @@ export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: 
  */
 export type ChatToolContent = { kind: "text"; text: string; truncated: boolean } | { kind: "image"; mimeType: string; data: string | null } | { kind: "audio"; mimeType: string } | { kind: "resource"; uri: string; mimeType: string | null; text: string | null; truncated: boolean } | { kind: "link"; uri: string; label: string | null } | { kind: "diff"; diff: ChatToolDiff } | 
 /**  A command's output so far; `truncated` when earlier output was left out. */
-{ kind: "terminal"; output: string; truncated: boolean };
+{ kind: "terminal"; output: string; truncated: boolean } | 
+/**  A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION). */
+{ kind: "mention"; mention: ChatMention };
 
 export type ChatToolDiff = {
 	path: string,

@@ -17,7 +17,8 @@ export type Attached = { attachment: ChatAttachment; name: string };
 /** Display an attachment already in the composer until the library returns the saved turn. */
 export function preview({ attachment }: Attached): ChatToolContent {
   switch (attachment.kind) {
-    case "image": return attachment;
+    case "image":
+    case "mention": return attachment;
     case "file": return { kind: "resource", uri: attachment.name, mimeType: attachment.mimeType, text: attachment.text, truncated: false };
     case "link": return { ...attachment, label: null };
   }

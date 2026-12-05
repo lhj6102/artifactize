@@ -12,6 +12,7 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod mention;
 pub(crate) mod plugin;
 mod run_link;
 mod service;
@@ -577,6 +578,10 @@ pub enum ChatToolContent {
         output: String,
         truncated: bool,
     },
+    /// A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION).
+    Mention {
+        mention: mention::ChatMention,
+    },
 }
 
 /// Images the conversation shows inline; any other type is named, never rendered.
@@ -631,11 +636,17 @@ pub enum ChatAttachment {
     },
     /// A link, sent as it was written and never opened by the app.
     Link { uri: String },
+    /// A file, folder, Artifact or Run of the session's checkout, named with `@`; read in the
+    /// checkout when the message is sent (J-CHAT-MENTION).
+    Mention { mention: mention::ChatMention },
 }
 
-impl From<ChatAttachment> for client::ContentBlock {
-    fn from(attachment: ChatAttachment) -> Self {
-        match attachment {
+/// What the composer read goes as it is; a mention is read in the session's checkout first.
+impl TryFrom<ChatAttachment> for client::ContentBlock {
+    type Error = mention::ChatMention;
+
+    fn try_from(attachment: ChatAttachment) -> Result<Self, Self::Error> {
+        Ok(match attachment {
             ChatAttachment::Image { mime_type, data } => Self::Image {
                 mime_type,
                 data: Some(data),
@@ -654,7 +665,8 @@ impl From<ChatAttachment> for client::ContentBlock {
                 truncated: false,
             },
             ChatAttachment::Link { uri } => Self::ResourceLink(client::Link { uri, label: None }),
-        }
+            ChatAttachment::Mention { mention } => return Err(mention),
+        })
     }
 }
 
@@ -1569,7 +1581,14 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
         }
         shown.push(ChatTurn {
             user: turn.user,
-            attachments: turn.attachments.into_iter().map(Into::into).collect(),
+            attachments: turn
+                .attachments
+                .into_iter()
+                .map(|content| match mention::sent(&content) {
+                    Some(mention) => ChatToolContent::Mention { mention },
+                    None => content.into(),
+                })
+                .collect(),
             blocks,
             state: turn.state.into(),
         });
@@ -1588,11 +1607,13 @@ pub async fn chat_send(
     attachments: Vec<ChatAttachment>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSendResult, Failure> {
+    let id = session_id(id);
+    let attachments = mention::contents(&app, &id, attachments).await?;
     let request = Request::Send {
-        id: session_id(id),
+        id,
         text,
         target: selection.map(TryInto::try_into).transpose()?,
-        attachments: attachments.into_iter().map(Into::into).collect(),
+        attachments,
     };
     match app.chat.call(request).await.map_err(Failure::Action)? {
         Reply::Accepted => Ok(ChatSendResult::Accepted),

@@ -5,11 +5,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { AGY_LINK, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
+import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, declareRelease, environment, newFixture, request, signoffGrace, type Fixture } from "../fixtures/repo.ts";
+import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
 import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
 import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
@@ -238,8 +238,8 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, stops a turn, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE"],
+    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, names a file, an Artifact and a Run with @, stops a turn, revokes trust, and signs out",
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-MENTION"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
@@ -359,6 +359,32 @@ export const scenarios: Scenario[] = [
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
       await app.chat.usage("25%", "50k of 200k tokens");
+      // `@` names a file of the checkout, an Artifact of its Current and its Run: each waits as
+      // a chip, goes to the agent as standard ACP content, and shows under the sent message.
+      const [{ id: run }] = savedRuns(fixture);
+      await app.chat.write(`${AGY_MENTION_PROMPT} `);
+      await app.chat.mention("@notes", "Files", "release/notes.md");
+      await app.chat.mention("@sh", "Artifacts", "ship");
+      assert.equal(await app.chat.mention("@", "Runs", run), `${AGY_MENTION_PROMPT} @release/notes.md @ship @${run} `);
+      assert.deepEqual(await app.chat.attached(), ["release/notes.md", "ship", run], "each named thing waits as a chip");
+      await app.chat.sendTyped();
+      await app.chat.says(AGY_MENTION_ANSWER);
+      await app.chat.finished();
+      await app.until(async () => JSON.stringify(await app.chat.sentAttachments()) === JSON.stringify(["release/notes.md", "ship", run]), "the sent message shows what it named");
+      const mentionPrompt = JSON.parse((readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]") as { type: string; text?: string; uri?: string; name?: string; resource?: { uri: string; text?: string } }[];
+      assert.deepEqual(mentionPrompt.map((part) => part.type), ["text", "resource_link", "resource", "resource"], `the agent got the text and what it named: ${JSON.stringify(mentionPrompt)}`);
+      // The message is the prompt's text as typed (after any handoff Chat puts before it).
+      assert.ok((mentionPrompt[0].text ?? "").endsWith(`${AGY_MENTION_PROMPT} @release/notes.md @ship @${run} `), `the message reached the agent as typed: ${mentionPrompt[0].text}`);
+      assert.equal(mentionPrompt[1].name, "release/notes.md");
+      assert.match(mentionPrompt[1].uri ?? "", /^file:\/\/.*\/release\/notes\.md$/, "a file goes as a link to its file URI");
+      const [artifact, named] = [mentionPrompt[2].resource, mentionPrompt[3].resource];
+      assert.equal(artifact?.uri, "artifactize:artifact/ship");
+      assert.match(artifact?.text ?? "", /^Artifactize Artifact ship of this checkout's Current\.\nDefined at \S+\.artf:\d+/, "an Artifact says where it is defined");
+      assert.match(artifact?.text ?? "", /\nStatus now: /, "an Artifact says its status now");
+      assert.ok((artifact?.text ?? "").includes(`artifactize:run/${run} (WAITING_HUMAN)`), `an Artifact names the checkout's newest Run by its link: ${artifact?.text}`);
+      assert.equal(named?.uri, `artifactize:run/${run}`, "a Run goes by the link Artifactize's tools read");
+      assert.ok((named?.text ?? "").startsWith(`Artifactize Run ${run}: WAITING_HUMAN.`), `a Run says its verdict: ${named?.text}`);
+      assert.match(named?.text ?? "", /Waiting for a person:\n- release\/signoff \(defined at \S+\.artf:\d+\)/, "a Run names the evals that wait for a person, with where they are defined");
       await app.chat.send(AGY_STOP_PROMPT, false);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
       await app.chat.stop(AGY_STOP_FINAL);

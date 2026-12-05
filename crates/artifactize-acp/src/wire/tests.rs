@@ -827,3 +827,59 @@ async fn a_running_commands_output_streams_redacted_before_its_calls_next_update
     );
     assert_eq!(order.first(), Some(&"call"));
 }
+
+/// A text resource reaches an agent without embedded context as the same text under its URI,
+/// redacted alike; data it cannot read is still refused, and an agent that reads embedded
+/// context gets the resource itself.
+#[test]
+fn a_text_resource_goes_as_text_to_an_agent_without_embedded_context() {
+    let redactor = StreamRedactor::new(["sk-mention-secret-value-123".to_owned()]);
+    let text = |text: &str| ContentBlock::Resource {
+        uri: "artifactize:run/run-7".into(),
+        mime_type: Some("text/plain".into()),
+        text: Some(text.into()),
+        blob: None,
+        truncated: false,
+    };
+    let plain = PromptCapabilities {
+        image: false,
+        audio: false,
+        embedded_context: false,
+    };
+    let blocks = prompt_attachments(
+        &[text("Run run-7: RED, key sk-mention-secret-value-123")],
+        plain,
+        "Agent",
+        &redactor,
+    )
+    .unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    let said = blocks[0]["text"].as_str().unwrap();
+    assert!(said.starts_with("<context ref=\"artifactize:run/run-7\">\nRun run-7: RED"));
+    assert!(said.ends_with("\n</context>"));
+    assert!(!said.contains("sk-mention-secret-value-123"));
+    let data = ContentBlock::Resource {
+        uri: "report.pdf".into(),
+        mime_type: Some("application/pdf".into()),
+        text: None,
+        blob: Some("cGRm".into()),
+        truncated: false,
+    };
+    assert_eq!(
+        prompt_attachments(&[data], plain, "Agent", &redactor),
+        Err("Agent does not accept attached files in a message.".into())
+    );
+    let embedded = PromptCapabilities {
+        embedded_context: true,
+        ..plain
+    };
+    let blocks =
+        prompt_attachments(&[text("Run run-7: RED")], embedded, "Agent", &redactor).unwrap();
+    assert_eq!(
+        blocks,
+        [json!({"type": "resource", "resource": {
+            "uri": "artifactize:run/run-7", "mimeType": "text/plain", "text": "Run run-7: RED"
+        }})]
+    );
+}
