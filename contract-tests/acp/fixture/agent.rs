@@ -1,4 +1,5 @@
 //! Native agent and tool fixture. Inputs and observations use only the subprocess seam.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
@@ -226,6 +227,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2"}}),
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource","resource":{"uri":"saved.txt","text":"Saved attachment"}}}),
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource_link","uri":"fixture:notes","name":"Saved link"}}),
+                        json!({"sessionUpdate":"user_message_chunk","content":{"type":"image","mimeType":"image/png","data":STANDARD.encode(format!("Image with {secret}"))}}),
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"d2F2".repeat(512 * 1024)}}),
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"resource","resource":{"uri":"saved-big.bin","blob":"Ymxv".repeat(512 * 1024)}}}),
                     ] {
                         println!(
                             "{}",

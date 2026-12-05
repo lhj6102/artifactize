@@ -100,6 +100,11 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         ["dismiss-question", "stop-question"],
         "ACP-AGENT-QUESTIONS: both actions cancel the specific native request without answers"
     );
+    assert_eq!(
+        details("codex-native-mcp-decision").collect::<Vec<_>>(),
+        ["approved by guardian"],
+        "ACP-CODEX-MCP: Codex can decide an eligible tool call without the ACP client"
+    );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
         std::fs::read_to_string(home.join("config.toml")).unwrap(),
@@ -208,7 +213,7 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         "ACP-PROMPT-CONTENT: Codex receives the image and embedded file as native input"
     );
     let turn_modes: Vec<_> = records("codex-turn-settings")
-        .filter(|params| !matches!(params["input"][0]["text"].as_str(), Some("dismiss-question" | "stop-question")))
+        .filter(|params| !matches!(params["input"][0]["text"].as_str(), Some("dismiss-question" | "stop-question" | "native-mcp-auto-review")))
         .map(|params| json!({
             "threadId": params["threadId"], "approvalPolicy": params["approvalPolicy"],
             "approvalsReviewer": params["approvalsReviewer"], "sandboxPolicy": params["sandboxPolicy"],
@@ -536,6 +541,16 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         opened.config_options = applied.live_options;
         mcp_turn(&mut connection, &opened.session_id, selected, root).await;
     }
+    assert_eq!(
+        agent_answer(
+            &mut connection,
+            &opened.session_id,
+            "native-mcp-auto-review"
+        )
+        .await,
+        CONTINUATION,
+        "ACP-CODEX-MCP: a tool approval decided by Codex does not pause Chat for approval"
+    );
     for (label, stop) in [("dismiss-question", false), ("stop-question", true)] {
         let turn = connection
             .start_prompt(&opened.session_id, label)

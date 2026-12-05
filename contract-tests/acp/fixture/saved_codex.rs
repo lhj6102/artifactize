@@ -146,9 +146,20 @@ fn respond(
             "thread/start" => {
                 thread = json!("new-thread");
                 observe("codex-start-settings", params.clone())?;
-                mcp_registered = params["config"]["mcp_servers"]["chat_fixture"]["command"]
-                    .as_str()
-                    .is_some_and(|command| Path::new(command).is_file());
+                let registration = &params["config"]["mcp_servers"]["chat_fixture"];
+                mcp_registered = if let Some(command) = registration["command"].as_str() {
+                    let expected = home
+                        .join("tools")
+                        .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+                    if Path::new(command).canonicalize()? != expected.canonicalize()?
+                        || registration != &json!({"command":command, "args":[], "env":{}})
+                    {
+                        return Err("The supplied MCP config changed Codex's approval policy or lost the server descriptor".into());
+                    }
+                    true
+                } else {
+                    false
+                };
                 json!({"thread":{"id":thread, "cwd":cwd}, "model":"fixture-codex",
                     "activePermissionProfile":{"id":params["permissions"].as_str().unwrap_or(":workspace")}})
             }
@@ -171,6 +182,18 @@ fn respond(
                         .into(),
                 ))?;
                 let label = params["input"][0]["text"].as_str().unwrap_or_default();
+                if label == "native-mcp-auto-review" {
+                    // Simulate an eligible call that the guardian handles without a client request.
+                    if !mcp_registered
+                        || params["approvalPolicy"] != "on-request"
+                        || params["approvalsReviewer"] != "auto_review"
+                    {
+                        return Err(
+                            "Codex did not retain its native MCP reviewer and policy".into()
+                        );
+                    }
+                    observe("codex-native-mcp-decision", json!("approved by guardian"))?;
+                }
                 if matches!(
                     label,
                     "read-only"

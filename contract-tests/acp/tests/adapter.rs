@@ -7,9 +7,7 @@ use artifactize_acp::{
     AgentCommand, AgentId, ConfigCategory, ConfigKind, ConfigSelection, ContentBlock, ContextUsage,
     Inventory, LaunchError, MessageRole, PlanStepStatus, Problem, PromptCapabilities, State,
     ToolContent, ToolKind, ToolLink, ToolStatus, UsageCost,
-    catalog::{
-        self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
-    },
+    catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
     sign_in,
     transport::{
         Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
@@ -1950,6 +1948,9 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Thought, content: ContentBlock::Audio { data: Some(data), .. } } if data == "d2F2")), "ACP-MESSAGE-CONTENT: saved audio in a thought");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { text: Some(text), .. } } if text == "Saved attachment")), "ACP-MESSAGE-CONTENT: a saved resource");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::ResourceLink(link) } if link.uri == "fixture:notes")), "ACP-MESSAGE-CONTENT: a saved link");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::User, content: ContentBlock::Image { data: None, .. } })), "ACP-MESSAGE-CONTENT: replay withholds media that contains a declared secret");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Thought, content: ContentBlock::Audio { data: None, .. } })), "ACP-MESSAGE-CONTENT: replay withholds oversized audio");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { uri, blob: None, .. } } if uri == "saved-big.bin")), "ACP-MESSAGE-CONTENT: replay withholds an oversized embedded blob");
         connection.session_close(&loaded.opened.session_id).await.unwrap();
         let timed_out = tokio::time::timeout(DEADLINE, connection.session_close("never-acknowledges"))
             .await.expect("ACP-SAVED-SESSIONS: the client itself bounds an unanswered close");
