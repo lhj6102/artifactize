@@ -141,7 +141,7 @@ fn maps_text_thinking_and_tool_lifecycle_in_wire_order() {
     );
     assert_eq!(updates[0]["content"]["text"], "considering");
     assert_eq!(updates[1]["kind"], "execute");
-    assert_eq!(updates[1]["title"], "printf hello");
+    assert_eq!(updates[1]["title"], "Run command: printf hello");
     assert_eq!(updates[1]["status"], "pending");
     assert_eq!(updates[2]["status"], "in_progress");
     assert_eq!(updates[3]["content"][0]["content"]["text"], "hell");
@@ -159,20 +159,53 @@ fn maps_text_thinking_and_tool_lifecycle_in_wire_order() {
 }
 
 #[test]
+fn pi_names_qualified_tools_even_when_only_their_result_arrives() {
+    let cwd = crate::test_os::tempdir();
+    let mut conversation = Conversation::default();
+    for (frame, title, kind, status) in [
+        (
+            json!({"type":"tool_execution_start", "toolCallId":"search", "toolName":"tool_search", "args":{}}),
+            "Find tools",
+            "search",
+            "in_progress",
+        ),
+        (
+            json!({"type":"tool_execution_start", "toolCallId":"verify", "toolName":"mcp__artifactize__verify", "args":{}}),
+            "Artifactize · verify",
+            "other",
+            "in_progress",
+        ),
+        (
+            json!({"type":"tool_execution_end", "toolCallId":"read-doc", "toolName":"mcp__team_docs__read", "isError":false, "result":{"content":[]}}),
+            "Team Docs · read",
+            "other",
+            "completed",
+        ),
+    ] {
+        let start = conversation
+            .event(serde_json::from_value(frame).unwrap(), cwd.path())
+            .unwrap();
+        assert_eq!(start["sessionUpdate"], "tool_call");
+        assert_eq!(start["title"], title);
+        assert_eq!(start["kind"], kind);
+        assert_eq!(start["status"], status);
+    }
+}
+
+#[test]
 fn session_discovery_checks_the_native_header_and_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let foreign = tempfile::tempdir().unwrap();
     let path = dir.path().join("record_foo.jsonl");
-    let current = dir.path().join("record_new.jsonl");
-    let current = current.to_str().unwrap();
+    let roots = [dir.path().to_owned()];
     write_header(&path, "foo", foreign.path());
-    assert!(store::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::resume_from(&roots, workspace.path(), "foo").is_err());
     write_header(&path, "bar", workspace.path());
-    assert!(store::find_session(current, "foo", workspace.path()).is_err());
+    assert!(store::resume_from(&roots, workspace.path(), "foo").is_err());
     write_header(&path, "foo", workspace.path());
     assert_eq!(
-        store::find_session(current, "foo", workspace.path()).unwrap(),
+        store::resume_from(&roots, workspace.path(), "foo").unwrap(),
         path
     );
 }
@@ -384,7 +417,7 @@ async fn advertises_and_handles_bridge_commands_over_acp() {
     assert_eq!(
         acp.text("/export").await,
         [answer(
-            "Nothing to export yet (empty session file). Send a prompt first."
+            "Nothing to export yet (no session messages). Send a prompt first."
         )]
     );
     write_header(&session_file, SESSION_ID, acp.cwd.path());
@@ -498,13 +531,13 @@ impl FakePi {
             .spawn()
             .unwrap();
         let mut io = Some(CliIo {
-            stdin: child.stdin.take().unwrap(),
+            stdin: crate::process::AdmittedStdin::fixture(child.stdin.take().unwrap()),
             stdout: child.stdout.take().unwrap(),
         });
         let (reader, requests, bridge) = start(
             Kind::Pi,
             cwd.path().to_owned(),
-            move |_| std::future::ready(Ok(Link::Cli(io.take().unwrap()))),
+            move |_| std::future::ready(Ok(Link::Stdio(io.take().unwrap()))),
             None,
         );
         let mut acp = Self {
@@ -590,7 +623,14 @@ fn pi_rpc_fixture() {
             json!({"type":"response", "id":req["id"], "command":command, "success":true});
         let data = match command {
             "get_state" => {
-                json!({"model":model, "thinkingLevel":"off", "sessionId":SESSION_ID, "sessionName":title, "sessionFile":SESSION_FILE, "messageCount":3, "autoCompactionEnabled":auto})
+                let message_count = if std::fs::read_to_string(SESSION_FILE)
+                    .is_ok_and(|text| !text.trim().is_empty())
+                {
+                    3
+                } else {
+                    0
+                };
+                json!({"model":model, "thinkingLevel":"off", "sessionId":SESSION_ID, "sessionName":title, "sessionFile":SESSION_FILE, "messageCount":message_count, "autoCompactionEnabled":auto})
             }
             "get_available_models" => json!({"models":[model]}),
             "get_available_thinking_levels" => json!({"levels":["off"]}),

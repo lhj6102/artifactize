@@ -17,6 +17,9 @@ pub(super) fn verify(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) use windows::verify_runtime;
+
 fn unprotected() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,

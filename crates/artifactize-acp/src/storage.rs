@@ -9,7 +9,7 @@ use artifactize_foundation::platform::private::{PinnedDir, PinnedFile};
 use artifactize_provider::auth::Location;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Inventory, LaunchError, launcher::Sources, platform, workspace::Identity};
+use crate::{Inventory, LaunchError, launcher::Sources, platform};
 
 /// A host-supplied root for ACP records and an independent credential source for redaction.
 #[derive(Clone)]
@@ -49,9 +49,14 @@ impl State {
         }
     }
 
-    pub(crate) fn inventory(&self) -> Inventory {
-        let location = self.credentials.as_ref();
-        Inventory::read_keys(location)
+    pub(crate) fn launch_inventory(&self, sources: &Sources) -> Result<Inventory, LaunchError> {
+        if let Some(location) = &self.credentials {
+            let path = location.path();
+            sources.check(path)?;
+            sources.check(&platform::paths::canonical_target(path)?)?;
+            platform::launch_source::check_aliases(path, |alias| sources.check(alias))?;
+        }
+        Ok(Inventory::read_keys(self.credentials.as_ref()))
     }
 }
 
@@ -353,8 +358,7 @@ impl Storage {
 fn resolve_path(path: &Path, workspace: Option<&Path>) -> Result<PathBuf, String> {
     // A repository link is itself a source, even if the state it selects lives outside.
     let declared = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let sources =
-        Sources::new(workspace, &Identity::default()).map_err(|error| error.to_string())?;
+    let sources = Sources::discover(workspace).map_err(|error| error.to_string())?;
     sources
         .check(&declared)
         .map_err(|error| error.to_string())?;

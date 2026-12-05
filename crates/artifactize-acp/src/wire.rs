@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::mpsc,
     task::JoinHandle,
 };
@@ -499,6 +499,9 @@ struct ReaderSignals {
     thought_pending: AtomicBool,
     /// Active `session/prompt` request ID (0 when no prompt is active).
     active_prompt_id: AtomicU64,
+    /// The reader sees IDs before frames enter the queue; an ambiguous ID closes approval
+    /// for the whole prompt even if the client has not dequeued the duplicate yet.
+    server_ids: Mutex<std::collections::BTreeSet<RpcId>>,
     /// Set to true as soon as the stdout reader observes the active prompt's `Response`/`Error`,
     /// or `Eof`/`SignedOut`/`ProtocolError`, so permission delivery never overtakes prompt end.
     prompt_end_queued: AtomicBool,
@@ -523,7 +526,6 @@ pub struct Connection {
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
     last_prompt_id: Option<u64>,
-    permission_ids: std::collections::BTreeSet<RpcId>,
     capabilities: Option<AgentCapabilities>,
     /// Option and mode changes the agent reported while a configuration request waited for its
     /// answer, for [`Self::apply_config_options`] to take into account.
@@ -534,7 +536,7 @@ impl Connection {
     pub(crate) fn with_workspace_authority(
         spec: &AgentSpec,
         stdout: ChildStdout,
-        stdin: ChildStdin,
+        stdin: crate::process::AdmittedStdin,
         redactor: StreamRedactor,
         authority: Arc<WorkspaceAuthority>,
     ) -> Self {
@@ -582,7 +584,6 @@ impl Connection {
             parked_rx_lines: None,
             next_request_id: 0,
             last_prompt_id: None,
-            permission_ids: std::collections::BTreeSet::new(),
             capabilities: None,
             config_updates: Vec::new(),
         }
@@ -1485,14 +1486,6 @@ impl Connection {
                         && self.signals.active_prompt_id.load(Ordering::SeqCst)
                             == prompt_request_id =>
                 {
-                    if self.permission_ids.len() >= TURN_DISPLAY_EVENTS
-                        || !self.permission_ids.insert(req.rpc_id.wire.clone())
-                    {
-                        return Err(Problem::Failed(
-                            "ACP agent reused or exceeded its permission request identifiers."
-                                .into(),
-                        ));
-                    }
                     req.rpc_id.grant = Some(Arc::new(PermissionGrant {
                         connection: self.id,
                         prompt: prompt_request_id,
@@ -1821,7 +1814,12 @@ impl Connection {
                     self.signals.engaged.store(true, Ordering::SeqCst);
                     *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
                     if matches!(request, Request::Prompt) {
-                        self.permission_ids.clear();
+                        let mut server_ids = self
+                            .signals
+                            .server_ids
+                            .lock()
+                            .expect("ACP permission ID lock");
+                        server_ids.clear();
                         self.last_prompt_id = Some(id);
                         self.signals
                             .prompt_end_queued
@@ -1912,27 +1910,24 @@ impl IsolatedConnection {
     pub(crate) fn new(
         spec: &AgentSpec,
         stdout: ChildStdout,
-        stdin: ChildStdin,
+        stdin: crate::process::AdmittedStdin,
         redactor: StreamRedactor,
         authority: IsolatedAuthority,
         bundled: Option<(crate::native::Kind, crate::native::Invocation)>,
     ) -> Self {
         if let Some((kind, invocation)) = bundled {
             let mut io = Some(crate::native::CliIo { stdout, stdin });
-            let (stdout, stdin, task) = crate::native::start(
-                kind,
-                authority.cwd().to_owned(),
-                move |request| {
-                    std::future::ready(if request.shared_codex {
-                        Err("An isolated probe cannot attach to the user's Codex daemon.".into())
-                    } else {
-                        io.take().map(crate::native::Link::Cli).ok_or_else(|| {
-                            "The isolated CLI has already opened its session.".into()
-                        })
-                    })
-                },
-                invocation.session_id,
-            );
+            let (stdout, stdin, task) =
+                crate::native::start(
+                    kind,
+                    authority.cwd().to_owned(),
+                    move |_| {
+                        std::future::ready(io.take().map(crate::native::Link::Stdio).ok_or_else(
+                            || "The isolated CLI has already opened its session.".into(),
+                        ))
+                    },
+                    invocation.session_id,
+                );
             let mut connection = Connection::new(
                 spec,
                 stdout,
@@ -2514,6 +2509,21 @@ fn parse_line(
         }
     };
     if let Some(method) = incoming.method {
+        let prompt = {
+            let mut ids = signals
+                .server_ids
+                .lock()
+                .expect("ACP server request ID lock");
+            let prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+            if let Some(id) = incoming.id.as_ref()
+                && prompt != 0
+                && (ids.len() >= TURN_DISPLAY_EVENTS || !ids.insert(id.clone()))
+            {
+                signals.prompt_end_queued.store(true, Ordering::SeqCst);
+                return Err("ACP agent reused or exceeded its server request identifiers.".into());
+            }
+            prompt
+        };
         return match (incoming.id, method.as_str()) {
             (Some(RpcId::Number(number)), question::ASK) if signals.bundled => {
                 let request: question::Request = incoming
@@ -2532,7 +2542,7 @@ fn parse_line(
                 signals.question_live.store(number, Ordering::SeqCst);
                 let id = QuestionId {
                     number,
-                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    prompt,
                     connection: 0,
                 };
                 Ok(Some(Parsed::Frame(WireFrame::QuestionRequest {
@@ -2557,7 +2567,7 @@ fn parse_line(
                 );
                 let id = QuestionId {
                     number: request.request_id,
-                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    prompt,
                     connection: 0,
                 };
                 Ok(Some(Parsed::Frame(WireFrame::QuestionWithdrawn {
@@ -2571,7 +2581,7 @@ fn parse_line(
                     .and_then(|raw| serde_json::from_str(raw.get()).ok())
                     .ok_or("ACP agent sent malformed session/request_permission parameters.")?;
                 let mut request = normalize_permission(id, params, redactor);
-                request.rpc_id.observed_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+                request.rpc_id.observed_prompt = prompt;
                 Ok(Some(Parsed::Frame(WireFrame::PermissionRequest(request))))
             }
             (Some(id), _) => Ok(Some(Parsed::Frame(WireFrame::UnknownServerRequest {
@@ -4240,9 +4250,17 @@ fn normalize_permission(
         title.clone()
     };
     let detail = tool.tool.input(redactor);
+    let mut identifiers = std::collections::BTreeSet::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
+    for option in &raw.options {
+        if !identifiers.insert(&option.option_id) {
+            ambiguous.insert(option.option_id.clone());
+        }
+    }
     let options = raw
         .options
         .into_iter()
+        .filter(|opt| !ambiguous.contains(&opt.option_id))
         .filter_map(|opt| {
             let kind = match opt.kind.as_str() {
                 "allow_once" => PermissionOptionKind::AllowOnce,

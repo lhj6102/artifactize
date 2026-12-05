@@ -17,7 +17,6 @@ pub(super) const THINKING: &str = "thought_level";
 #[serde(rename_all = "camelCase")]
 pub(super) struct State {
     pub session_id: String,
-    pub session_file: Option<String>,
     pub session_name: Option<String>,
     model: Option<Model>,
     thinking_level: String,

@@ -53,25 +53,13 @@ impl Header {
     }
 }
 
-pub(super) fn resume_session(current_file: Option<&str>, cwd: &Path, id: &str) -> Result<PathBuf> {
-    match find_in(&directories(cwd), cwd, id) {
-        Ok((path, _, _)) => Ok(path),
-        Err(_) => find_session(
-            current_file.ok_or("Pi did not report its session directory.")?,
-            id,
-            cwd,
-        ),
-    }
+pub(super) fn resume_session(cwd: &Path, id: &str) -> Result<PathBuf> {
+    find_in(&directories(cwd), cwd, id).map(|(path, _, _)| path)
 }
 
-pub(super) fn find_session(current_file: &str, id: &str, cwd: &Path) -> Result<PathBuf> {
-    let session_file =
-        platform::external_path(current_file).map_err(|_| "Invalid Pi session path.")?;
-    let session_file = resolve(&session_file, cwd, platform::home_directory().as_deref());
-    let dir = session_file
-        .parent()
-        .ok_or("Invalid Pi session directory.")?;
-    find_in(&[dir.to_owned()], cwd, id).map(|(path, _, _)| path)
+#[cfg(test)]
+pub(super) fn resume_from(paths: &[PathBuf], cwd: &Path, id: &str) -> Result<PathBuf> {
+    find_in(paths, cwd, id).map(|(path, _, _)| path)
 }
 
 fn find_in(paths: &[PathBuf], cwd: &Path, id: &str) -> Result<(PathBuf, File, Header)> {
