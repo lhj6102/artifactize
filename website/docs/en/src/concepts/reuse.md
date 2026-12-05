@@ -31,7 +31,7 @@ An eval's **reuse key** is a 64-character hex hash combining:
 
 Execution options and presentation metadata are excluded from the Eval definition hash so you can tune execution without changing the evaluation criteria:
 
-- The Agent profile: `backend`, `model`, `reasoning`, `timeout_ms`, `max_tokens`, `max_tool_calls`, the profile's name, and the branch the environment chose for the Run.
+- The Agent profile: `backend`, `model`, `reasoning`, `timeout_ms`, `max_tokens`, `max_tool_calls`, the profile's name, and the branch the environment chose for the Run. A result another profile produced is reused, but it stays told apart: it names the profile that produced it beside the one the Run asked for, and `verify`'s summary counts such results (`2 produced by another profile`).
 - Eval `title`, comments, `mutex` tags, Artifact `tags`, physical repository paths, and toolsets. (An Artifact whose target holds definitions follows their meaning through its definitions fingerprint: changing an eval's criteria there changes it.)
 
 Because physical paths are not part of the key, separate worktrees, clones, teammates' machines (via the [team review store](../guides/team-and-ci.md)), and CI jobs reuse each other's verdicts whenever Artifact names, kinds, fingerprints, and eval criteria match.
