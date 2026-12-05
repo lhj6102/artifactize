@@ -325,6 +325,8 @@ export const scenarios: Scenario[] = [
       await app.mode("Chat");
       await app.chatBadge(0);
       await app.chat.answerQuestion("This checkout");
+      // Claude relays the answers only once they are allowed (J-CHAT-QUESTION).
+      await app.chat.choosePermission("Ask a question", "Send answers");
       await app.chat.finished();
       await app.chatBadge(0);
       // Notifications start off; turned on, the choice holds after Settings closes.
