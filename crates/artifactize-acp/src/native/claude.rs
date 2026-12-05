@@ -464,19 +464,27 @@ impl Claude {
             };
             return self.send(&wire::reply(&request_id, response)).await;
         }
-        let selection =
-            if turn.is_cancelled() {
-                None
+        let selection = if turn.is_cancelled() {
+            None
+        } else {
+            let call =
+                updates.permission(&self.cwd, &tool_use_id, &tool_name, &input, |update| {
+                    turn.update(update)
+                })?;
+            let (allow, reject) = if tool_name == updates::EXIT_PLAN_MODE {
+                ("Approve plan", "Reject plan")
             } else {
-                let call =
-                    updates.permission(&self.cwd, &tool_use_id, &tool_name, &input, |update| {
-                        turn.update(update)
-                    })?;
-                turn.permission(call, vec![
-                json!({"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"}),
-                json!({"optionId": "reject_once", "kind": "reject_once", "name": "Deny"}),
-            ]).await?
+                ("Allow once", "Deny")
             };
+            turn.permission(
+                call,
+                vec![
+                    json!({"optionId": "allow_once", "kind": "allow_once", "name": allow}),
+                    json!({"optionId": "reject_once", "kind": "reject_once", "name": reject}),
+                ],
+            )
+            .await?
+        };
         // The selected ACP option is the only grant. CLI descriptions, paths,
         // and suggestions have no effect on the grant or its scope.
         let response = if selection.as_deref() == Some("allow_once") && !turn.is_cancelled() {

@@ -554,7 +554,7 @@ async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: 
         match connection.next_prompt_frame(turn, session).await.unwrap() {
             PromptFrame::Permission(request) => {
                 permissions += 1;
-                assert_eq!(request.title, "Run MCP tool on chat_fixture");
+                assert_eq!(request.title, "Chat Fixture · inspect_workspace");
                 let option = match mode {
                     "read-only" => "allow_once",
                     "workspace-write" => "reject_once",

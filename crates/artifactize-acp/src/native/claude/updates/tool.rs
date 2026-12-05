@@ -4,10 +4,13 @@ use artifactize_provider::claude_stream::{ClaudeToolUseId, ResultBlock, ResultCo
 use serde_json::{Map, Value, json};
 
 use super::plan::TaskChange;
+use crate::native::tool_title;
 use crate::wire::{
     DIFF_BYTES, LINK_BYTES, MEDIA_BYTES, PERMISSION_DETAIL_BYTES, TOOL_CONTENT_ITEMS, TOOL_LINKS,
     TOOL_OUTPUT_BYTES,
 };
+
+pub(in crate::native::claude) const EXIT_PLAN_MODE: &str = "ExitPlanMode";
 
 pub(super) struct Call {
     pub(super) sequence: usize,
@@ -56,6 +59,7 @@ pub(super) struct Tool {
     line: Option<u64>,
     fields: Map<String, Value>,
     diff: Option<Diff>,
+    plan: Option<String>,
 }
 
 struct Diff {
@@ -65,15 +69,7 @@ struct Diff {
 
 impl Tool {
     pub(super) fn new(cwd: &Path, name: &str, input: &Value) -> Self {
-        let kind = match name {
-            "Read" | "NotebookRead" => "read",
-            "Glob" | "Grep" | "WebSearch" => "search",
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
-            "Bash" | "PowerShell" => "execute",
-            "WebFetch" => "fetch",
-            "EnterPlanMode" | "ExitPlanMode" | "TodoWrite" => "think",
-            _ => "other",
-        };
+        let (label, kind) = label_and_kind(name);
         let path = ["file_path", "notebook_path", "path"]
             .into_iter()
             .find_map(|key| {
@@ -95,7 +91,7 @@ impl Tool {
                 field(input, "description").or_else(|| field(input, "command"))
             }
             "Grep" | "Glob" => field(input, "pattern"),
-            "WebSearch" => field(input, "query"),
+            "WebSearch" | "ToolSearch" => field(input, "query"),
             "WebFetch" => field(input, "url"),
             "Agent" | "Task" => field(input, "description"),
             _ => path.as_deref().map(crate::platform::path_text),
@@ -108,7 +104,11 @@ impl Tool {
         ) {
             ("Read", Some(offset), Some(limit)) if limit > 0 => (
                 Some(offset.max(1)),
-                format!(" (lines {}-{})", offset.max(1), offset.max(1) + limit - 1),
+                format!(
+                    " (lines {}-{})",
+                    offset.max(1),
+                    offset.max(1).saturating_add(limit - 1)
+                ),
             ),
             ("Read", Some(offset), _) => (
                 Some(offset.max(1)),
@@ -117,8 +117,20 @@ impl Tool {
             _ => (None, String::new()),
         };
         let name = name[..name.floor_char_boundary(PERMISSION_DETAIL_BYTES)].to_owned();
-        let title =
-            detail.map_or_else(|| name.clone(), |detail| format!("{name}: {detail}{range}"));
+        let label =
+            tool_title::qualified_mcp(&name).unwrap_or_else(|| field_text(label).to_owned());
+        let title = match detail {
+            Some(detail) => format!("{label}: {detail}{range}"),
+            None => label,
+        };
+        let plan = match input.get("plan").and_then(Value::as_str) {
+            Some(text) if name == EXIT_PLAN_MODE && !text.trim().is_empty() => {
+                // Leave one character past the client's output bound to signal truncation.
+                let limit = TOOL_OUTPUT_BYTES + char::MAX.len_utf8();
+                Some(text[..text.floor_char_boundary(limit)].to_owned())
+            }
+            _ => None,
+        };
         let diff = match name.as_str() {
             "Edit" => input
                 .get("new_string")
@@ -147,10 +159,11 @@ impl Tool {
             line,
             fields,
             diff,
+            plan,
         }
     }
 
-    pub(super) fn description(&self, id: &ClaudeToolUseId) -> Value {
+    pub(super) fn description(&self, id: &ClaudeToolUseId, status: &str) -> Value {
         let locations: Vec<_> = self
             .path
             .iter()
@@ -162,7 +175,15 @@ impl Tool {
                 location
             })
             .collect();
-        json!({"toolCallId": id, "title": self.title, "name": self.name, "kind": self.kind, "locations": locations, "rawInput": self.fields})
+        let mut call = json!({
+            "toolCallId": id, "title": self.title, "name": self.name, "kind": self.kind,
+            "status": status, "locations": locations, "rawInput": self.fields,
+        });
+        if let Some(plan) = &self.plan {
+            call["content"] =
+                json!([{"type": "content", "content": {"type": "text", "text": plan}}]);
+        }
+        call
     }
 
     pub(super) fn started(&self, id: &ClaudeToolUseId, status: &str) -> Value {
@@ -174,13 +195,43 @@ impl Tool {
     }
 
     fn update(&self, id: &ClaudeToolUseId, session_update: &str, status: &str) -> Value {
-        let mut update = self.description(id);
+        let mut update = self.description(id, status);
         update["sessionUpdate"] = json!(session_update);
-        update["status"] = json!(status);
         if let Some((path, diff)) = self.path.as_deref().zip(self.diff.as_ref()) {
             update["content"] = json!([{"type": "diff", "path": crate::platform::path_text(path), "oldText": diff.old, "newText": diff.new}]);
         }
         update
+    }
+}
+
+fn label_and_kind(name: &str) -> (&str, &'static str) {
+    match name {
+        "Read" => ("Read", "read"),
+        "NotebookRead" => ("Read notebook", "read"),
+        "Glob" => ("Find files", "search"),
+        "Grep" => ("Search files", "search"),
+        "ToolSearch" => ("Find tools", "search"),
+        "WebSearch" => ("Search the web", "search"),
+        "WebFetch" => ("Fetch page", "fetch"),
+        "Edit" | "MultiEdit" => ("Edit file", "edit"),
+        "Write" => ("Write file", "edit"),
+        "NotebookEdit" => ("Edit notebook", "edit"),
+        "Bash" => ("Run command", "execute"),
+        "PowerShell" => ("Run PowerShell command", "execute"),
+        "EnterPlanMode" => ("Enter plan mode", "think"),
+        EXIT_PLAN_MODE => ("Leave plan mode", "switch_mode"),
+        "TodoWrite" => ("Update tasks", "think"),
+        "Agent" | "Task" => ("Run subagent", "other"),
+        "TaskOutput" => ("Read task output", "read"),
+        "TaskStop" => ("Stop task", "other"),
+        "EnterWorktree" => ("Enter worktree", "other"),
+        "ExitWorktree" => ("Leave worktree", "other"),
+        "LSP" => ("Inspect code", "search"),
+        "AskUserQuestion" => ("Ask a question", "other"),
+        "Skill" => ("Load skill", "other"),
+        "ListMcpResourcesTool" => ("List MCP resources", "read"),
+        "ReadMcpResourceTool" => ("Read MCP resource", "fetch"),
+        _ => (name, "other"),
     }
 }
 

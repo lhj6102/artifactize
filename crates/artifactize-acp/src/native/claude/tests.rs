@@ -228,6 +228,9 @@ fn an_mcp_results_resource_links_reach_acp_beside_its_text() {
             )
             .unwrap();
     }
+    assert_eq!(sent[0]["title"], "Artifactize · verify");
+    assert_eq!(sent[0]["name"], "mcp__artifactize__verify");
+    assert_eq!(sent[0]["kind"], "other");
     assert_eq!(
         sent[1]["content"],
         json!([
@@ -235,6 +238,26 @@ fn an_mcp_results_resource_links_reach_acp_beside_its_text() {
             {"type": "content", "content": {"type": "resource_link", "uri": run, "name": "run-live", "title": "Run run-live"}},
         ])
     );
+}
+
+#[test]
+fn tool_search_and_plan_entry_have_distinct_labels_and_kinds() {
+    let cwd = test_os::tempdir();
+    let sent = bridged(
+        vec![json!({"type":"assistant", "message":{"content":[
+            {"type":"tool_use", "id":"search", "name":"ToolSearch", "input":{"query":"workspace tools"}},
+            {"type":"tool_use", "id":"plan", "name":"EnterPlanMode", "input":{}},
+            {"type":"tool_use", "id":"todo", "name":"TodoWrite", "input":{"todos":[{"content":"Write a test", "status":"in_progress"}]}},
+        ]}})],
+        cwd.path(),
+    );
+    assert_eq!(sent[0]["title"], "Find tools: workspace tools");
+    assert_eq!(sent[0]["name"], "ToolSearch");
+    assert_eq!(sent[0]["kind"], "search");
+    assert_eq!(sent[1]["title"], "Enter plan mode");
+    assert_eq!(sent[1]["kind"], "think");
+    assert_eq!(sent[2]["sessionUpdate"], "plan");
+    assert_eq!(sent[2]["entries"][0]["content"], "Write a test");
 }
 
 /// Every update the CLI's `lines` give, in order.
@@ -313,6 +336,100 @@ fn a_tools_image_result_reaches_acp_as_an_image() {
         sent[1]["content"],
         json!([{"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}}])
     );
+}
+
+#[tokio::test]
+async fn exit_plan_mode_asks_the_acp_client_and_returns_its_decision_to_claude() {
+    let plan = "# Proposed changes\n\n- Edit guide.txt.\n";
+    let content = json!([{"type":"content", "content":{"type":"text", "text":plan}}]);
+    let input = json!({"plan":plan});
+    let request = json!({"type":"control_request", "request_id":"plan-request", "request":{
+        "subtype":"can_use_tool", "tool_name":"ExitPlanMode", "tool_use_id":"leave-plan", "input":input,
+        "permission_suggestions":[{"type":"setMode", "mode":"acceptEdits"}],
+    }});
+    for (choice, settled, response) in [
+        (
+            "allow_once",
+            "completed",
+            json!({
+                "behavior":"allow", "toolUseID":"leave-plan", "updatedInput":input, "decisionClassification":"user_temporary"
+            }),
+        ),
+        (
+            "reject_once",
+            "failed",
+            json!({
+                "behavior":"deny", "toolUseID":"leave-plan", "message":"Permission denied by the ACP client.", "decisionClassification":"user_reject"
+            }),
+        ),
+    ] {
+        let reply = json!({"type":"control_response", "response":{
+            "subtype":"success", "request_id":"plan-request", "response":response,
+        }});
+        let mut client = FakeCli::open(
+            json!([]),
+            &[(
+                &["Propose a plan"],
+                &[
+                    request.clone(),
+                    json!({"expect_reply":reply}),
+                    json!({"type":"assistant", "message":{"content":[
+                        {"type":"tool_use", "id":"leave-plan", "name":"ExitPlanMode", "input":input},
+                    ]}}),
+                    json!({"type":"user", "message":{"content":[
+                        {"type":"tool_result", "tool_use_id":"leave-plan", "content":"Plan decision", "is_error":settled == "failed"},
+                    ]}}),
+                    json!({"type":"result", "subtype":"success"}),
+                ],
+            )],
+            json!([]),
+        ).await;
+        client
+            .send(
+                "session/prompt",
+                json!({"sessionId":client.session, "prompt":[
+                    {"type":"text", "text":"Propose a plan"},
+                ]}),
+            )
+            .await;
+        let started_frame = client.recv().await;
+        let started = client.update(started_frame);
+        assert_eq!(started["sessionUpdate"], "tool_call");
+        assert_eq!(started["toolCallId"], "leave-plan");
+        assert_eq!(started["kind"], "switch_mode");
+        assert_eq!(started["status"], "pending");
+        let permission = client.recv().await;
+        assert_eq!(permission["method"], "session/request_permission");
+        assert_eq!(permission["params"]["sessionId"], client.session);
+        let call = &permission["params"]["toolCall"];
+        assert_eq!(call["toolCallId"], "leave-plan");
+        assert_eq!(call["title"], "Leave plan mode");
+        assert_eq!(call["kind"], "switch_mode");
+        assert_eq!(call["status"], "pending");
+        assert_eq!(call["content"], content);
+        assert_eq!(call["rawInput"], json!({}));
+        assert_eq!(
+            permission["params"]["options"],
+            json!([
+                {"optionId":"allow_once", "name":"Approve plan", "kind":"allow_once"},
+                {"optionId":"reject_once", "name":"Reject plan", "kind":"reject_once"},
+            ])
+        );
+        client
+            .write(json!({"jsonrpc":"2.0", "id":permission["id"], "result":{
+                "outcome":{"outcome":"selected", "optionId":choice},
+            }}))
+            .await;
+        let progress = client.recv().await;
+        assert_eq!(client.update(progress)["status"], "in_progress");
+        let completion = client.recv().await;
+        assert_eq!(client.update(completion)["status"], settled);
+        assert_eq!(
+            client.recv().await["result"],
+            json!({"stopReason":"end_turn"})
+        );
+        client.close().await;
+    }
 }
 
 #[tokio::test]
@@ -530,7 +647,11 @@ impl FakeCli {
     }
 
     async fn send(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        self.write(json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
+            .await;
+    }
+
+    async fn write(&mut self, frame: Value) {
         self.tx
             .write_all(format!("{frame}\n").as_bytes())
             .await
@@ -605,7 +726,11 @@ fn fake_cli_process() {
             .collect();
         assert_eq!(request["message"]["content"], json!(expected));
         for frame in exchange[1].as_array().unwrap() {
-            emit(frame);
+            if let Some(reply) = frame.get("expect_reply") {
+                assert_eq!(&next(), reply);
+            } else {
+                emit(frame);
+            }
         }
     }
     assert!(input.next().is_none(), "unexpected extra CLI request");

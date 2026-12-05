@@ -141,7 +141,7 @@ fn maps_text_thinking_and_tool_lifecycle_in_wire_order() {
     );
     assert_eq!(updates[0]["content"]["text"], "considering");
     assert_eq!(updates[1]["kind"], "execute");
-    assert_eq!(updates[1]["title"], "printf hello");
+    assert_eq!(updates[1]["title"], "Run command: printf hello");
     assert_eq!(updates[1]["status"], "pending");
     assert_eq!(updates[2]["status"], "in_progress");
     assert_eq!(updates[3]["content"][0]["content"]["text"], "hell");
@@ -156,6 +156,40 @@ fn maps_text_thinking_and_tool_lifecycle_in_wire_order() {
         "the exit code is the command's, not text"
     );
     assert_eq!(updates[5]["content"]["text"], "done");
+}
+
+#[test]
+fn pi_names_qualified_tools_even_when_only_their_result_arrives() {
+    let cwd = crate::test_os::tempdir();
+    let mut conversation = Conversation::default();
+    for (frame, title, kind, status) in [
+        (
+            json!({"type":"tool_execution_start", "toolCallId":"search", "toolName":"tool_search", "args":{}}),
+            "Find tools",
+            "search",
+            "in_progress",
+        ),
+        (
+            json!({"type":"tool_execution_start", "toolCallId":"verify", "toolName":"mcp__artifactize__verify", "args":{}}),
+            "Artifactize · verify",
+            "other",
+            "in_progress",
+        ),
+        (
+            json!({"type":"tool_execution_end", "toolCallId":"read-doc", "toolName":"mcp__team_docs__read", "isError":false, "result":{"content":[]}}),
+            "Team Docs · read",
+            "other",
+            "completed",
+        ),
+    ] {
+        let start = conversation
+            .event(serde_json::from_value(frame).unwrap(), cwd.path())
+            .unwrap();
+        assert_eq!(start["sessionUpdate"], "tool_call");
+        assert_eq!(start["title"], title);
+        assert_eq!(start["kind"], kind);
+        assert_eq!(start["status"], status);
+    }
 }
 
 #[test]

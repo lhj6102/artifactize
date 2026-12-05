@@ -8,6 +8,7 @@ pub(crate) use codex::mode::is_profile as is_codex_profile;
 mod error;
 mod pi;
 mod replay;
+mod tool_title;
 
 pub(crate) use self::error::Error;
 

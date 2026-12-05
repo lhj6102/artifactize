@@ -179,7 +179,13 @@ impl Request {
             .as_str()
             .filter(|name| !name.is_empty())?;
         let message = params["message"].as_str()?;
-        let title = format!("Run MCP tool on {server}");
+        let title = params["_meta"]["tool_name"]
+            .as_str()
+            .filter(|tool| !tool.is_empty())
+            .map_or_else(
+                || format!("Run MCP tool on {server}"),
+                |tool| crate::native::tool_title::mcp(server, tool),
+            );
         Some(Self {
             tool_call: call(
                 &format!("codex-mcp-approval:{rpc_id:?}"),
@@ -290,8 +296,8 @@ impl Request {
         Self {
             tool_call: call(
                 &request.item_id,
-                "Edit files",
-                "edit",
+                previous.map_or("Edit files", |tool| tool.title.as_str()),
+                previous.map_or("edit", |tool| tool.kind),
                 previous,
                 description,
             ),
