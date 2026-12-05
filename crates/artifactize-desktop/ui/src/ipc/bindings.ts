@@ -130,6 +130,11 @@ branch: string } |
 	 *  background; the Runs are listed now.
 	 */
 	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
+	/**
+	 *  Estimate which Artifacts of `worktree`'s Current the plan `text` touches, best known first;
+	 *  nothing when the Current cannot be read or the plan names nothing of it.
+	 */
+	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
 	/**  Navigate, read the state and return what to show. */
 	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
@@ -937,7 +942,9 @@ export type ChatToolDiff = {
 
 export type ChatToolKind = "read" | "edit" | "command" | 
 /**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
-"verify" | "other";
+"verify" | 
+/**  The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`). */
+"switchMode" | "other";
 
 export type ChatToolLocation = {
 	path: string,

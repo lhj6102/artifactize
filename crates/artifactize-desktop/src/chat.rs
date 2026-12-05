@@ -14,6 +14,7 @@ use crate::{
 
 pub(crate) mod mention;
 pub(crate) mod notice;
+pub(crate) mod plan;
 pub(crate) mod plugin;
 mod run_link;
 mod service;
@@ -507,6 +508,8 @@ pub enum ChatToolKind {
     Command,
     /// A tool of the Artifactize plugin: it starts, reads or cancels a Run.
     Verify,
+    /// The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`).
+    SwitchMode,
     Other,
 }
 
@@ -516,6 +519,7 @@ impl From<client::ToolKind> for ChatToolKind {
             client::ToolKind::Read => Self::Read,
             client::ToolKind::Edit => Self::Edit,
             client::ToolKind::Command => Self::Command,
+            client::ToolKind::SwitchMode => Self::SwitchMode,
             client::ToolKind::Other => Self::Other,
         }
     }

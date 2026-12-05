@@ -42,6 +42,9 @@
   import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
   import ChatQuestion from "./ChatQuestion.svelte";
+  import PermissionCard from "./PermissionCard.svelte";
+  import PlanSteps from "./PlanSteps.svelte";
+  import { plansBefore } from "./plan-card";
   import ModelPicker from "./ModelPicker.svelte";
   import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
@@ -92,6 +95,8 @@
   const session = $derived(view?.session ?? null);
   const turns = $derived(c.turns.map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
   type Shown = (typeof turns)[number];
+  /** The session's latest plan steps as each plan card was asked (J-CHAT-PLAN). */
+  const plans = $derived(plansBefore(c.turns));
   const graph = $derived(session?.view === "graph");
   const mainMin = $derived(graph ? mainSplitMinimum(app.windowWidth) : 30);
   const live = $derived(graph && session?.unavailable === null);
@@ -237,33 +242,6 @@
     if (item.activity === "waitingPermission") return "waiting";
     if (item.outcome === "running" || item.activity === "running") return "running";
     return item.unseen ? (item.outcome === "completed" ? "finished" : item.outcome) : null;
-  }
-
-  function planStepIcon(status: "pending" | "in_progress" | "completed" | "failed") {
-    switch (status) {
-      case "completed":
-        return "green";
-      case "in_progress":
-        return "running";
-      case "failed":
-        return "red";
-      default:
-        return "queued";
-    }
-  }
-
-  function permissionSettledLabel(
-    status: "pending" | "selected" | "delivering" | "delivered" | "cancelled" | "expired",
-    selectedOptionId: string | null,
-    options: { optionId: string; name: string }[],
-  ): string {
-    if (status === "delivered" || status === "delivering" || status === "selected") {
-      const picked = options.find((opt) => opt.optionId === selectedOptionId)?.name;
-      return picked ? `Chosen: ${picked}` : "Submitted";
-    }
-    if (status === "cancelled") return "Cancelled";
-    if (status === "expired") return "Expired";
-    return "Waiting";
   }
 
   /** A Run card's status word and its icon's status. */
@@ -600,16 +578,7 @@
     {:else if part.block.kind === "plan"}
       <div class="plan" role="region" aria-label="Agent plan">
         <p class="plan-label">Plan</p>
-        <ol>
-          {#each part.block.steps as step, stepIndex (stepIndex)}
-            <li class:done={step.status === "completed"} class:failed={step.status === "failed"}>
-              <span class="step-icon" class:tone-running={step.status === "in_progress"}>
-                <Icon name={planStepIcon(step.status)} />
-              </span>
-              <span>{step.content}</span>
-            </li>
-          {/each}
-        </ol>
+        <PlanSteps steps={part.block.steps} />
       </div>
     {:else if part.block.kind === "question"}
       {@const question = part.block}
@@ -620,40 +589,7 @@
         {/key}
       {/if}
     {:else if part.block.kind === "permission"}
-      {@const perm = part.block}
-      <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">
-        <div class="perm-head">
-          <span class="perm-title">{perm.title}</span>
-          <span class="perm-status" class:waiting={perm.status === "pending"}>
-            {permissionSettledLabel(perm.status, perm.selectedOptionId, perm.options)}
-          </span>
-        </div>
-        {#if perm.summary}<p class="perm-summary mono">{perm.summary}</p>{/if}
-        {#if perm.detail}<pre class="perm-detail">{perm.detail}</pre>{/if}
-        {#if perm.content.length > 0}
-          <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->
-          <div class="perm-content"><ToolContent items={perm.content} /></div>
-        {/if}
-        {#if perm.status === "pending" && session}
-          {@const sid = session.id}
-          {@const busy = c.respondingPermission.has(perm.permissionId)}
-          <div class="perm-actions">
-            {#each perm.options as option (option.optionId)}
-              <button
-                type="button"
-                class="button small"
-                disabled={busy}
-                onclick={() => void c.respondPermission(sid, perm.permissionId, option.optionId)}
-              >
-                <span>{option.name}</span>
-                {#if option.persistsInAgentSettings}
-                  <span class="perm-persist">May be saved in agent settings</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+      <PermissionCard permission={part.block} sessionId={session?.id ?? null} steps={plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
     {:else if part.block.kind === "handoff"}
@@ -2014,48 +1950,6 @@
     text-transform: uppercase;
     color: var(--ink-2);
   }
-  .plan ol {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .plan li { display: flex; align-items: center; gap: 6px; }
-  .plan li.done { color: var(--ink-2); }
-  .plan li.failed { color: var(--red); }
-  .step-icon { display: inline-flex; flex: none; color: var(--ink-3); }
-  .permission {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
-    border: 1px solid var(--line-panel);
-    border-radius: var(--radius-control);
-    background: var(--surface-panel);
-    font-size: var(--text-small);
-  }
-  .perm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .perm-title { font-weight: 600; color: var(--ink); }
-  .perm-status { color: var(--ink-2); }
-  .perm-status.waiting { color: var(--yellow); }
-  .perm-summary { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
-  .perm-detail {
-    margin: 0;
-    padding: 6px 8px;
-    max-height: 240px;
-    overflow: auto;
-    background: var(--surface-input);
-    border-radius: var(--radius-control);
-    font-family: var(--mono);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .perm-content { max-height: 320px; overflow: auto; color: var(--ink-2); }
-  .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .perm-actions .button { display: inline-flex; flex-direction: column; align-items: flex-start; height: auto; padding: 4px 10px; }
-  .perm-persist { font-size: var(--text-label); color: var(--ink-2); font-weight: 400; }
   .notice-block { margin: 0; color: var(--ink-2); font-size: var(--text-small); }
   .legacy-banner {
     padding: 6px 10px;

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -69,6 +69,8 @@ if (args === "--version") {
   const embeds = (prompt: unknown) => Array.isArray(prompt) && prompt.some((part: { type?: unknown }) => part.type === "resource");
   const update = (change: object) => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: change } }));
   const chunk = (text: string, sessionUpdate = "agent_message_chunk") => update({ sessionUpdate, content: { type: "text", text } });
+  /** How many times the stand-in asked to leave plan mode: each ask has its own call and ID. */
+  let planAsks = 0;
   for (;;) {
     const next = await input.next();
     if (next.done) break;
@@ -112,6 +114,33 @@ if (args === "--version") {
       // Only the message that names things with `@` embeds a resource; the handoff of earlier
       // turns each new session's prompt carries repeats their text, never their resources.
       chunk(AGY_MENTION_ANSWER);
+      result = { stopReason: "end_turn" };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
+      && (said(params.prompt, AGY_PLAN_PROMPT) || said(params.prompt, AGY_PLAN_REVISE))) {
+      // The plan's steps and the pending call, then a request to leave plan mode that shows the
+      // plan; it answers with the option chosen.
+      planAsks += 1;
+      const call = `leave-plan-${planAsks}`;
+      update({ sessionUpdate: "plan", entries: [{ content: AGY_PLAN_STEP, priority: "high", status: "pending" }] });
+      update({ sessionUpdate: "tool_call", toolCallId: call, title: AGY_PLAN_TITLE, kind: "switch_mode", status: "pending" });
+      const ask = 9100 + planAsks;
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
+        sessionId,
+        toolCall: { toolCallId: call, title: AGY_PLAN_TITLE, kind: "switch_mode", status: "pending",
+          content: [{ type: "content", content: { type: "text", text: AGY_PLAN } }] },
+        options: AGY_PLAN_OPTIONS,
+      } }));
+      let chosen: string | undefined;
+      while (chosen === undefined) {
+        const reply = await input.next();
+        if (reply.done) throw new Error("the client closed the session before answering the plan");
+        const message = JSON.parse(reply.value) as { id?: number; result?: { outcome?: { outcome?: string; optionId?: string } } };
+        if (message.id !== ask) continue;
+        const outcome = message.result?.outcome;
+        chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed" });
+      chunk(agyChose(chosen));
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
       && (said(params.prompt, AGY_PERMISSION_PROMPT) || said(params.prompt, AGY_STOP_PROMPT))) {

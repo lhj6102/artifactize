@@ -323,6 +323,55 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
     };
     assert_eq!(req_unknown.detail, None);
 
+    // Leaving plan mode keeps its standard kind and the plan the agent shows with it.
+    let leave_plan = json!({
+        "jsonrpc": "2.0",
+        "id": "rpc-3",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "leave-plan",
+                "title": "Leave plan mode",
+                "kind": "switch_mode",
+                "status": "pending",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "1. Edit `src/a.rs`" } }]
+            },
+            "options": [
+                { "optionId": "approve", "name": "Approve plan", "kind": "allow_once" },
+                { "optionId": "reject", "name": "Reject plan", "kind": "reject_once" }
+            ]
+        }
+    });
+    let WireFrame::PermissionRequest(leave) =
+        parse_wire_frame(leave_plan.to_string().as_bytes(), &no_secrets)
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected permission request");
+    };
+    assert_eq!(leave.tool_kind, ToolKind::SwitchMode);
+    assert_eq!(leave.call_id.as_deref(), Some("leave-plan"));
+    assert!(matches!(
+        leave.content.as_slice(),
+        [ToolContent::Content { content: ContentBlock::Text { text, .. } }] if text == "1. Edit `src/a.rs`"
+    ));
+    assert_eq!(
+        leave
+            .options
+            .iter()
+            .map(|option| (option.option_id.as_str(), option.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("approve", PermissionOptionKind::AllowOnce),
+            ("reject", PermissionOptionKind::RejectOnce)
+        ]
+    );
+    assert_eq!(
+        ToolKind::from_db(ToolKind::SwitchMode.as_str()),
+        ToolKind::SwitchMode
+    );
+
     // Secret straddling TOOL_OUTPUT_BYTES is redacted BEFORE truncation.
     let secret = "sk-boundary-secret-token-xyz";
     let boundary_redactor = StreamRedactor::new([secret.to_owned()]);

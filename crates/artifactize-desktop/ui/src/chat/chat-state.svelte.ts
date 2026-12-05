@@ -2,6 +2,7 @@
 // the target (ACP agent + configOptions, or direct HTTP model + effort) chosen for its next turn,
 // Workspace Trust prompts, interactive permission responses, the Run reference to bring into view,
 // the picker's agents/providers, and what is typed in each composer. One owner, kept in AppState.
+import { tick } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { GraphWorkspace } from "../monitor/graph-workspace.svelte";
 import {
@@ -27,6 +28,7 @@ import {
 import { keyOf } from "../monitor/monitor-state.svelte";
 import { providerEntries, readAgent, readAgentCatalogues, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
 import { overBound, preview, type Attached } from "./attachments";
+import { estimateText, isPlan, plansBefore, REVISE_PROMPT } from "./plan-card";
 
 class Composer {
   shown = $state("");
@@ -143,6 +145,10 @@ export class ChatModeState {
   readonly accepts = new SvelteMap<string, ChatAgentAccepts>();
   readonly #learning = new SvelteSet<string>();
   readonly respondingPermission = new SvelteSet<string>();
+  /** The Artifacts each plan card's plan may touch, as the library estimated them, by
+   * permission (J-CHAT-PLAN); asked once per card while the session is shown. */
+  readonly planTouches = new SvelteMap<string, string[]>();
+  readonly #estimating = new SvelteSet<string>();
   /** What `@` last found in a checkout for the text after it (J-CHAT-MENTION). */
   mentions = $state.raw<{ worktree: string; query: string; found: ChatMentions } | null>(null);
   #mentionAsks = 0;
@@ -536,6 +542,7 @@ export class ChatModeState {
         void this.#learnAccepts(view.session.target.agent);
         this.#warmMentions(view.session.worktree);
       }
+      this.#estimatePlans(view);
       if (acknowledge) this.acknowledge();
     } catch (failure) {
       if (mine === this.#reads && this.selected === id) this.error = message(failure);
@@ -734,18 +741,54 @@ export class ChatModeState {
     }
   }
 
-  /** Submit a user's choice for a pending ACP permission card (`PENDING -> SELECTED`). */
-  async respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<void> {
-    if (this.respondingPermission.has(permissionId)) return;
+  /** Submit a user's choice for a pending ACP permission card (`PENDING -> SELECTED`); whether
+   * the library took it. */
+  async respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<boolean> {
+    if (this.respondingPermission.has(permissionId)) return false;
     this.respondingPermission.add(permissionId);
     try {
       await call(this.ipc.chatPermissionRespond(sessionId, permissionId, optionId));
       if (this.selected === sessionId) await this.read();
       void this.list();
+      return true;
     } catch (failure) {
       if (this.selected === sessionId) this.error = message(failure);
+      return false;
     } finally {
       this.respondingPermission.delete(permissionId);
+    }
+  }
+
+  /** Revise… on a plan card (J-CHAT-PLAN): answer with the agent's own reject option, then put
+   * a follow-up in the composer, unless it holds a draft already, for the person to say what to
+   * change and send. Nothing is sent for them. */
+  async revisePlan(sessionId: string, permissionId: string, rejectOptionId: string): Promise<void> {
+    if (!(await this.respondPermission(sessionId, permissionId, rejectOptionId))) return;
+    const composer = this.composer(sessionId);
+    if (!composer || this.selected !== sessionId) return;
+    if (composer.empty) composer.type(REVISE_PROMPT);
+    // The field shows the follow-up once it is drawn; the caret then waits at its end.
+    await tick();
+    const field = this.panes.composer;
+    field?.focus();
+    field?.setSelectionRange(composer.shown.length, composer.shown.length);
+  }
+
+  /** Ask the library, once per plan card, which Artifacts its plan may touch. */
+  #estimatePlans(view: ChatView): void {
+    const plans = plansBefore(view.turns);
+    for (const block of view.turns.flatMap((turn) => turn.blocks)) {
+      if (block.kind !== "permission" || !isPlan(block)) continue;
+      const id = block.permissionId;
+      if (this.planTouches.has(id) || this.#estimating.has(id)) continue;
+      const text = estimateText(block, plans.get(id) ?? []);
+      if (text === "") continue;
+      this.#estimating.add(id);
+      void call(this.ipc.chatPlanArtifacts(view.session.worktree, text))
+        .then((touched) => this.planTouches.set(id, touched))
+        // An estimate that cannot be made shows nothing.
+        .catch(() => this.planTouches.set(id, []))
+        .finally(() => this.#estimating.delete(id));
     }
   }
 

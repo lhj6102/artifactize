@@ -9,6 +9,9 @@ const LOG = '[role="log"][aria-label="Conversation"]';
 /** What waits above the composer's text, apart from what sent messages show in the log. */
 const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 type PermissionCard = { status: string; options: string[]; diffs: string[] };
+/** A plan card (J-CHAT-PLAN): its status, the plan's list items and inline code as read, its
+ * steps, the Artifacts it may touch and its actions. */
+type PlanCard = { status: string; plan: string[]; code: string[]; steps: string[]; touches: string[]; actions: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
 export function newChatBranch(): string | null {
@@ -267,6 +270,45 @@ export class Chat {
     const option = card.$(".perm-actions").$(`button*=${name}`);
     await option.waitForEnabled({ timeoutMsg: `${name} on ${title} is enabled` });
     await option.click();
+  }
+
+  /** The newest plan card titled `title` in the conversation, if there is one. */
+  async plan(title: string): Promise<PlanCard | null> {
+    return this.browser.execute((name) => {
+      const card = [...document.querySelectorAll<HTMLElement>('main[aria-label="Chat"] .plan-card')]
+        .filter((each) => each.getAttribute("aria-label") === `Plan: ${name}`).at(-1);
+      if (!card) return null;
+      const texts = (selector: string) => [...card.querySelectorAll(selector)].map((each) => each.textContent?.trim() ?? "");
+      return {
+        status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
+        plan: texts(".plan-text li"),
+        code: texts(".plan-text code"),
+        steps: texts('[role="group"][aria-label="Plan steps"] li'),
+        touches: texts(".plan-touches .touched"),
+        actions: texts(".perm-actions button > span:first-child"),
+      };
+    }, title);
+  }
+
+  /** Wait until the newest plan card titled `title` satisfies `holds`. */
+  async planUntil(title: string, holds: (card: PlanCard) => boolean, what: string): Promise<PlanCard> {
+    return until(this.browser, () => this.plan(title), (card): card is PlanCard => card !== null && holds(card), what) as Promise<PlanCard>;
+  }
+
+  /** Click `action` (Accept, Revise… or Reject) on the newest plan card titled `title`. */
+  async choosePlan(title: string, action: "Accept" | "Revise…" | "Reject"): Promise<void> {
+    const card = `(//main[@aria-label="Chat"]//*[contains(concat(" ", normalize-space(@class), " "), " plan-card ") and @aria-label=${JSON.stringify(`Plan: ${title}`)}])[last()]`;
+    const button = this.browser.$(`${card}//button[normalize-space(.)=${JSON.stringify(action)}]`);
+    await button.waitForEnabled({ timeoutMsg: `${action} on the plan card ${title} is enabled` });
+    await button.click();
+  }
+
+  /** Type `text` after what the composer holds, at its end. */
+  async append(text: string): Promise<void> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    const before = await composer.getValue();
+    await composer.addValue(text);
+    await holds(this.browser, async () => (await composer.getValue()) === before + text, `the composer shows ${text} typed after ${before}`);
   }
 
   /** Read the Trust workspace modal's agent, scope, executable and SHA-256 facts, run `meanwhile`

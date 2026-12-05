@@ -2348,6 +2348,90 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
     );
 }
 
+/// CC-TYPED: a permission that leaves plan mode keeps its standard `switch_mode` kind, the plan
+/// the agent shows with it and the agent's own options, live and when read again, with the plan
+/// steps before it; the option a client chooses is the agent's.
+#[tokio::test]
+async fn cc_plan_approval_keeps_its_kind_plan_and_options() {
+    use artifactize_chat_client::{ContentBlock, PermissionOptionKind, ToolContent, ToolKind};
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    fixture.post(&session.id, "plan approval fixture").await;
+    let plan = vec![ToolContent::Content {
+        content: ContentBlock::Text {
+            text: "1. Edit `src/a.rs`".into(),
+            truncated: false,
+        },
+    }];
+    let permission = loop {
+        if let Some(Block::Permission {
+            permission_id,
+            tool_kind,
+            content,
+            options,
+            call_id,
+            ..
+        }) = changed_block(&next(&mut attached).await)
+        {
+            assert_eq!(
+                *tool_kind,
+                ToolKind::SwitchMode,
+                "CC-TYPED: the kind is kept"
+            );
+            assert_eq!(content, &plan, "CC-TYPED: the plan the agent shows");
+            assert_eq!(call_id.as_deref(), Some("leave-plan"));
+            assert_eq!(
+                options
+                    .iter()
+                    .map(|option| (option.option_id.as_str(), option.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    ("approve", PermissionOptionKind::AllowOnce),
+                    ("reject", PermissionOptionKind::RejectOnce)
+                ],
+                "CC-TYPED: the agent's own options"
+            );
+            break permission_id.clone();
+        }
+    };
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Permission {
+                id: session.id.clone(),
+                request: permission,
+                choice: "approve".into(),
+            })
+            .await,
+        Ok(Reply::Flag(true))
+    ));
+    let view = fixture.settled(&session.id, 1).await;
+    let blocks = &view.turns[0].blocks;
+    let plan_at = blocks
+        .iter()
+        .position(
+            |block| matches!(block, Block::Plan { steps } if steps[0].content == "Edit src/a.rs"),
+        )
+        .expect("CC-TYPED: the plan steps are kept");
+    let asked_at = blocks
+        .iter()
+        .position(|block| {
+            matches!(block, Block::Permission { tool_kind: ToolKind::SwitchMode, content, selected_option_id, .. }
+                if content == &plan && selected_option_id.as_deref() == Some("approve"))
+        })
+        .expect("CC-TYPED: the saved request keeps its kind, plan and choice");
+    assert!(
+        plan_at < asked_at,
+        "CC-TYPED: the plan comes before the request"
+    );
+    assert!(blocks.iter().any(|block| matches!(block, Block::Tool {
+        call_id: Some(id), tool_kind: ToolKind::SwitchMode, ..
+    } if id == "leave-plan")));
+}
+
 #[tokio::test]
 async fn cd_permission_once_the_first_answer_wins_and_only_it_reaches_the_agent() {
     let fixture = Fixture::start().await;
