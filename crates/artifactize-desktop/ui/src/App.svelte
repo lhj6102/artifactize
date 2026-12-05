@@ -8,7 +8,7 @@
   import { Coalesced } from "./ipc/coalesced";
   import { listen } from "@tauri-apps/api/event";
   import type { Attachment } from "svelte/attachments";
-  import { call, message, subscribe, onActiveReviewChanged, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSessionChanged, onStateChanged } from "./ipc/client";
+  import { call, message, subscribe, onActiveReviewChanged, onChatAttention, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSessionChanged, onStateChanged } from "./ipc/client";
   import { PET_OPEN } from "./pet/pet";
   import Monitor from "./monitor/Monitor.svelte";
   import ReviewMode from "./review/ReviewMode.svelte";
@@ -57,6 +57,8 @@
       browsing.request();
       counting.request();
     });
+    // The bar's Chat count, and the turns that ended or began to wait (J-CHAT-ATTENTION).
+    const unattended = onChatAttention((told) => app.chatAttention(told));
     // The shown Run's "Chat · {session}" follows its session: renamed, archived, or removed and
     // gone (J-RUN-ORIGIN).
     const unsession = onSessionChanged((session) => {
@@ -89,6 +91,7 @@
       clearInterval(clock);
       unwatched();
       unchanged();
+      unattended();
       unsession();
       unlogged();
       unscanned();

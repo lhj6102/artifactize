@@ -1134,6 +1134,30 @@ it("shows Stopping until the turn settles, including after the stop request has 
   expect(screen.queryByText("Stopping…")).toBeNull();
 });
 
+it("keeps reading the shown session while another mode is shown, so Chat is current the moment it shows again", async () => {
+  const { calls, state } = backend();
+  state.running = true;
+  state.turns = [{ attachments: [], user: "Go", blocks: [{ kind: "text", text: "Working on it." }], state: { kind: "running" } }];
+  const { app } = show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  await screen.findByRole("button", { name: "Stop (Esc)" });
+  // The person looks at the session; elsewhere, no session is looked at.
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_look").at(-1)?.args).toEqual({ id: session.id }));
+  app.mode = "review";
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_look").at(-1)?.args).toEqual({ id: null }));
+  const reads = calls.filter(({ cmd }) => cmd === "chat_open").length;
+  state.running = false;
+  state.turns = [{ ...state.turns[0], blocks: [{ kind: "text", text: "Done while you reviewed." }], state: { kind: "completed" } }];
+  await emit("session-changed", { session: session.id });
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_open").length).toBeGreaterThan(reads));
+  await screen.findByText("Done while you reviewed.");
+  // Shown again, the first frame already holds the ended turn: nothing stale to replace.
+  app.mode = "chat";
+  await tick();
+  expect(screen.getByText("Done while you reviewed.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Stop (Esc)" })).toBeNull();
+});
+
 it("shows a stop failure and an interrupted turn without resending it", async () => {
   const { state, calls } = backend();
   state.running = true;

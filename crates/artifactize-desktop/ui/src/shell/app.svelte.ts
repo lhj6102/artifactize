@@ -3,7 +3,7 @@
 // Shared with createContext.
 import { createContext } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
-import { call, commands as bindings, message, type BranchKey, type KeyedLog, type LaunchView } from "../ipc/client";
+import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView } from "../ipc/client";
 import { ArtifactStarState } from "../monitor/artifact-star-state.svelte";
 import { Activity, observeCommands } from "../ipc/activity.svelte";
 import { Browse } from "../monitor/browse.svelte";
@@ -18,6 +18,7 @@ import { Review } from "../review/review.svelte";
 import { ReviewModeState } from "../review/review-mode-state.svelte";
 import { ChatModeState } from "../chat/chat-state.svelte";
 import { Leaving } from "./leaving.svelte";
+import { Notices } from "./notices.svelte";
 import { Release } from "./release.svelte";
 import { Sections } from "./sections.svelte";
 
@@ -53,7 +54,7 @@ export class AppState {
   /** Review's chosen review and what its main area shows. */
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
-  readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat");
+  readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat", (told) => this.chatAttention(told));
   settingsTab = $state<SettingsTab>("agents");
 
   openSettings(tab?: SettingsTab) {
@@ -101,6 +102,12 @@ export class AppState {
   help = $state(false);
   /** The Human reviews waiting for a person, whatever Review's filter shows: the bar's count. */
   waiting = $state(0);
+  /** The Chat sessions that need a look, as the library counts them: the bar's Chat count. */
+  chatCount = $state(0);
+  /** The newest telling of the Chat count taken in. */
+  #told = 0;
+  /** Whether Chat's signals reach the system's notifications while the window is behind. */
+  readonly notices = new Notices();
   /** The Open by ID dialog. */
   asking = $state(false);
   wanted = $state("");
@@ -182,6 +189,25 @@ export class AppState {
   forgetReviews(): void {
     for (const id of Object.keys(this.reviews)) delete this.reviews[id];
     this.#registered = null;
+  }
+
+  /** The library told the Chat count, and what just ended or began to wait: the bar shows the
+   * count, and each signal becomes a notification while the setting is on and the window is
+   * not in front (J-CHAT-ATTENTION, J-SET-NOTIFY). A signal about the session Chat holds is
+   * read into Chat first, shown or not, so the bar never tells of a turn Chat does not show
+   * yet (J-MODES). */
+  chatAttention(told: ChatAttention): void {
+    // A telling that arrives after a newer one changes nothing.
+    if (told.sequence <= this.#told) return;
+    this.#told = told.sequence;
+    const held = told.signals.some((signal) => signal.session === this.chat.selected);
+    void (held ? this.chat.read() : Promise.resolve()).then(() => {
+      if (this.#told === told.sequence) this.chatCount = told.count;
+    });
+    for (const { title, body } of this.notices.due(told.signals, this.focused)) {
+      // A system that cannot show it leaves nothing to say in the window.
+      void call(this.ipc.notify(title, body)).catch(() => {});
+    }
   }
 
   /** Read the count of Human reviews waiting for a person again. */
@@ -314,4 +340,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "limits" | "remote";
+export type SettingsTab = "agents" | "limits" | "notifications" | "remote";

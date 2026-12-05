@@ -9,6 +9,7 @@ import {
   message,
   type BranchKey,
   type ChatAgentAccepts,
+  type ChatAttention,
   type ChatBranch,
   type ChatMentions,
   type ChatAgentSession,
@@ -240,6 +241,8 @@ export class ChatModeState {
   constructor(
     readonly ipc: Commands,
     readonly shown: () => boolean,
+    /** Where what the library tells of the bar's Chat count goes. */
+    readonly told: (attention: ChatAttention) => void = () => {},
   ) {}
 
   search(query: string): void {
@@ -581,6 +584,16 @@ export class ChatModeState {
     } finally {
       this.#learning.delete(agent);
     }
+  }
+
+  /** Tell the library which session the person looks at: Chat shown with it open, else none.
+   * That one leaves the bar's Chat count (J-CHAT-ATTENTION). */
+  look(id: string | null): void {
+    // Outside Tauri (component tests) nothing answers and nothing counts.
+    this.ipc.chatLook(id).then(
+      (told: ChatAttention | null) => told && this.told(told),
+      () => {},
+    );
   }
 
   acknowledge(): void {
