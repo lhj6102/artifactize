@@ -6,6 +6,7 @@ use tokio::sync::OnceCell;
 
 pub(crate) mod chat;
 mod sqlite;
+pub(crate) mod usage;
 pub use receipts::Error;
 mod receipts {
     #[derive(Debug, thiserror::Error)]
@@ -94,6 +95,8 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
             )));
         }
     }
+    // Added beside schema 1, which a daemon of an older version still reads.
+    tx.execute_batch(usage::SCHEMA)?;
     tx.commit()?;
     Ok(())
 }

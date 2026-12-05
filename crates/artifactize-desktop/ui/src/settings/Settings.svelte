@@ -1,15 +1,16 @@
 <script lang="ts">
   // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
-  // custom agents and providers and the models each lists; Limits holds the sign-off idle grace;
-  // Remote store holds the shared review store. Secrets are never shown; a typed key or token
+  // custom agents and providers and the models each lists; Usage what Chat and Agent evals cost;
+  // Review holds the sign-off idle grace; Remote store holds the shared review store. Secrets are never shown; a typed key or token
   // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { useIpc } from "../ipc/client";
   import { useCommands } from "../shell/commands.svelte";
   import AgentsTab from "./AgentsTab.svelte";
-  import LimitsTab from "./LimitsTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
+  import ReviewTab from "./ReviewTab.svelte";
+  import UsageTab from "./UsageTab.svelte";
   import { SettingsState, setSettingsState } from "./settings-state.svelte";
   import { getAppState } from "../shell/app.svelte";
 
@@ -22,7 +23,8 @@
 
   const TABS = [
     { id: "agents", label: "Agents" },
-    { id: "limits", label: "Limits" },
+    { id: "usage", label: "Usage" },
+    { id: "review", label: "Review" },
     { id: "remote", label: "Remote store" },
   ] as const;
 
@@ -74,13 +76,17 @@
     <div class="dialog-body" id="settings-panel-agents" role="tabpanel" aria-labelledby="settings-tab-agents">
       <AgentsTab />
     </div>
+  {:else if app.settingsTab === "usage"}
+    <div class="dialog-body" id="settings-panel-usage" role="tabpanel" aria-labelledby="settings-tab-usage">
+      <UsageTab />
+    </div>
   {:else if app.settingsTab === "remote"}
     <div class="dialog-body" id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote">
       <RemoteStore />
     </div>
   {:else}
-    <div class="dialog-body" id="settings-panel-limits" role="tabpanel" aria-labelledby="settings-tab-limits">
-      <LimitsTab />
+    <div class="dialog-body" id="settings-panel-review" role="tabpanel" aria-labelledby="settings-tab-review">
+      <ReviewTab />
     </div>
   {/if}
 </div>

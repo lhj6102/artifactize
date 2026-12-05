@@ -726,6 +726,36 @@ impl Chat {
         &self.acp_state
     }
 
+    /// What Chat's agents reported they cost (CC-USAGE); `name` gives an agent's display name.
+    pub(crate) async fn usage(
+        &self,
+        name: impl Fn(&str) -> String,
+    ) -> Result<artifactize_chat_client::UsageReport, String> {
+        let rows = self.receipts.usage_rows().await?;
+        Ok(crate::store::usage::report(
+            &rows,
+            crate::store::usage::Day::today(),
+            name,
+        ))
+    }
+
+    /// What session `id`, today and the session's project cost, as its popover sums them.
+    pub(crate) async fn session_usage(
+        &self,
+        id: &SessionId,
+    ) -> Result<artifactize_chat_client::SessionUsage, String> {
+        let session = crate::store::chat::load(&self.receipts, id).await?;
+        let project =
+            crate::store::usage::Project::of(&session).map_err(|error| error.to_string())?;
+        let rows = self.receipts.usage_rows().await?;
+        Ok(crate::store::usage::session_usage(
+            &rows,
+            id,
+            &project,
+            crate::store::usage::Day::today(),
+        ))
+    }
+
     pub(crate) fn authorize(&self, caller: &Caller) -> std::io::Result<()> {
         self.owner().authorize(caller)
     }

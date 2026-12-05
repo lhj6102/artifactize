@@ -362,6 +362,13 @@ branch: string } |
 	signoffGrace: () => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace")),
 	/**  `limits --signoff-idle-grace SECONDS`: the Runs started afterwards take it. */
 	signoffGraceSet: (seconds: number) => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace_set", { seconds })),
+	/**
+	 *  What Settings › Usage shows: Chat's sums from the daemon, which this starts if it is not
+	 *  running, and Agent evals' from the Runs' summaries, read together.
+	 */
+	usageReport: () => typedError<UsageReport, Failure>(__TAURI_INVOKE("usage_report")),
+	/**  What the session `id`, today and the session's project cost, as its popover shows it. */
+	chatSessionUsage: (id: string) => typedError<ChatSessionUsage, Failure>(__TAURI_INVOKE("chat_session_usage", { id })),
 };
 
 /** Events */
@@ -797,7 +804,20 @@ export type ChatSession = {
 	unseen: boolean,
 };
 
+/**  What a session's usage popover sums besides its context: the session, today and its project. */
+export type ChatSessionUsage = {
+	session: ChatSpent,
+	today: ChatSpent,
+	project: string,
+	projectSpent: ChatSpent,
+};
+
 export type ChatSessionView = "conversation" | "graph";
+
+/**  What Chat's agents reported they cost: one sum per currency, none when no agent named one. */
+export type ChatSpent = {
+	cost: UsageCost[],
+};
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 
@@ -858,9 +878,43 @@ export type ChatTurn = {
 
 export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
 
+/**  What Chat cost, as the daemon sums it. */
+export type ChatUsage = {
+	/**  `YYYY-MM-DD`. */
+	today: string,
+	agents: ChatUsageTotal[],
+	projects: ChatUsageTotal[],
+	/**  Newest first, over the last [`USAGE_DAYS`] days. */
+	days: ChatUsageDay[],
+};
+
 export type ChatUsageCost = {
 	amount: number | null,
 	currency: string,
+};
+
+/**  One day of Chat's usage. */
+export type ChatUsageDay = {
+	/**  `YYYY-MM-DD`. */
+	day: string,
+	spent: ChatSpent,
+	entries: ChatUsageEntry[],
+};
+
+/**  What one agent cost in one project on one day. */
+export type ChatUsageEntry = {
+	agent: string,
+	project: string,
+	spent: ChatSpent,
+};
+
+/**  Chat's usage, or why it could not be read. */
+export type ChatUsageState = { kind: "read"; usage: ChatUsage } | { kind: "failed"; message: string };
+
+/**  A sum for one agent or one project, by its name. */
+export type ChatUsageTotal = {
+	name: string,
+	spent: ChatSpent,
 };
 
 export type ChatView = {
@@ -1096,6 +1150,36 @@ export type DraftReadiness = {
 
 /**  The API a custom endpoint speaks. */
 export type EndpointApi = "openaiResponses" | "openaiChat" | "anthropic" | "gemini";
+
+/**  One day's Runs. */
+export type EvalDayView = {
+	/**  `YYYY-MM-DD`. */
+	day: string,
+	spent: EvalSpentView,
+	projects: EvalProjectView[],
+};
+
+/**  One project's Runs. */
+export type EvalProjectView = {
+	project: string,
+	spent: EvalSpentView,
+};
+
+/**  What some Runs' Agent evals spent, in tokens: Agent evals record no cost. */
+export type EvalSpentView = {
+	runs: number,
+	/**
+	 *  `None` when none of the Runs reported tokens. A count of tokens stays below 2^53, the
+	 *  integers a number carries exactly.
+	 */
+	tokens: number | null,
+};
+
+/**  What Agent evals spent over the last [`USAGE_DAYS`] days. */
+export type EvalUsageView = {
+	days: EvalDayView[],
+	projects: EvalProjectView[],
+};
 
 export type Evidence = {
 	title: string,
@@ -1849,6 +1933,22 @@ export type UpstreamMark = {
 	/**  The Artifact row's tree id. */
 	node: string,
 	complete: boolean,
+};
+
+/**  An amount in the currency an agent named. */
+export type UsageCost = {
+	amount: number | null,
+	currency: string,
+};
+
+/**  Settings › Usage: Chat apart from Agent evals. */
+export type UsageReport = {
+	/**  How many days the report covers, today included. */
+	days: number,
+	/**  Today on this machine's calendar, `YYYY-MM-DD`. */
+	today: string,
+	chat: ChatUsageState,
+	evals: EvalUsageView,
 };
 
 export type Verdict = "GREEN" | "RED";

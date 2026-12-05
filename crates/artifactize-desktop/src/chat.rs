@@ -1755,7 +1755,7 @@ async fn open_web_link<O: Future<Output = std::io::Result<()>>>(
         .map_err(|error| Failure::Action(format!("Cannot open link: {error}")))
 }
 
-fn session_id(key: SessionKey) -> SessionId {
+pub(crate) fn session_id(key: SessionKey) -> SessionId {
     key.into_inner()
         .as_str()
         .parse()

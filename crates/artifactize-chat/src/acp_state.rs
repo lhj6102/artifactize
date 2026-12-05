@@ -112,6 +112,10 @@ pub struct AgentState {
     pub commands: Vec<artifactize_acp::AgentCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<artifactize_acp::ContextUsage>,
+    /// The session's running cost as last counted into the usage sums, kept while a report
+    /// without a cost comes between two that name one, so each rise is counted once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<artifactize_acp::UsageCost>,
 }
 
 impl AgentState {

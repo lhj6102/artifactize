@@ -17,6 +17,7 @@ import { Jobs } from "../ipc/jobs.svelte";
 import { Review } from "../review/review.svelte";
 import { ReviewModeState } from "../review/review-mode-state.svelte";
 import { ChatModeState } from "../chat/chat-state.svelte";
+import { ChatUsage } from "../chat/usage.svelte";
 import { Leaving } from "./leaving.svelte";
 import { Release } from "./release.svelte";
 import { Sections } from "./sections.svelte";
@@ -54,6 +55,8 @@ export class AppState {
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
   readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat");
+  /** What each Chat session, today and the session's project cost, for the usage popover. */
+  readonly chatUsage = new ChatUsage(this.ipc);
   settingsTab = $state<SettingsTab>("agents");
 
   openSettings(tab?: SettingsTab) {
@@ -314,4 +317,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "limits" | "remote";
+export type SettingsTab = "agents" | "usage" | "review" | "remote";

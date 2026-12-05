@@ -164,6 +164,80 @@ impl AgentState {
     }
 }
 
+/// What Chat's agents reported they cost, summed from the context usage reports the daemon
+/// received. A report's cost is the agent's own running total for its session, so each report
+/// adds only what that total rose by since the session's previous report; a total that falls
+/// counts again from the new value, as an agent that started counting over. Cost is never
+/// estimated: `cost` is empty when no report summed here named one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spent {
+    /// One sum per currency the agents named, in the currencies' order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cost: Vec<UsageCost>,
+}
+
+/// What one agent's reports in one project summed to on one day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageEntry {
+    /// The agent's display name, or its ID once it is no longer installed.
+    pub agent: String,
+    /// The project's name, as a session's label names it.
+    pub project: String,
+    pub spent: Spent,
+}
+
+/// One day's sums, on the daemon's calendar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDay {
+    /// The day, `YYYY-MM-DD`.
+    pub day: String,
+    pub spent: Spent,
+    /// Each agent and project that reported usage that day.
+    pub entries: Vec<UsageEntry>,
+}
+
+/// A sum for one agent, or for one project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotal {
+    /// The agent's or the project's name.
+    pub name: String,
+    pub spent: Spent,
+}
+
+/// What Chat's agents reported they cost over the most recent [`UsageReport::DAYS`] days: per
+/// agent, per project and per day.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReport {
+    /// Today on the daemon's calendar, `YYYY-MM-DD`.
+    pub today: String,
+    pub agents: Vec<UsageTotal>,
+    pub projects: Vec<UsageTotal>,
+    /// The days with usage, newest first.
+    pub days: Vec<UsageDay>,
+}
+
+impl UsageReport {
+    /// How many days a report covers, today included: a month of work at a glance.
+    pub const DAYS: u16 = 30;
+}
+
+/// What a session's usage popover sums: everything received for the session itself and for
+/// the session's project, and everything received today.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsage {
+    pub session: Spent,
+    pub today: Spent,
+    /// The session's project's name.
+    pub project: String,
+    pub project_spent: Spent,
+}
+
 /// One user-selected `configOption` pair stored on `ChatTarget::Acp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

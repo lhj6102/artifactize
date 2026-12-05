@@ -152,6 +152,8 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::remote_push,
             settings::signoff_grace,
             settings::signoff_grace_set,
+            settings::usage_report,
+            settings::chat_session_usage,
         ])
         .events(collect_events![
             watch::StateChanged,

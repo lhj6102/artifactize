@@ -518,6 +518,25 @@ impl Daemon {
             }
             Request::PluginPipe { .. } => unreachable!("MCP plugin pipe owns its stream"),
             Request::Plugins => Reply::Plugins(crate::plugins::load(chat.owner())?),
+            Request::Usage => {
+                let names: std::collections::BTreeMap<String, String> =
+                    catalog::list_catalog(state, None)?
+                        .into_iter()
+                        .map(|entry| (entry.id.as_str().to_owned(), entry.name))
+                        .collect();
+                Reply::Usage(Box::new(
+                    chat.usage(|agent| {
+                        names
+                            .get(agent)
+                            .cloned()
+                            .unwrap_or_else(|| agent.to_owned())
+                    })
+                    .await?,
+                ))
+            }
+            Request::SessionUsage { id } => {
+                Reply::SessionUsage(Box::new(chat.session_usage(&parse_id(&id)?).await?))
+            }
             Request::ConfigurePlugins { plugins } => {
                 crate::plugins::save(chat.owner(), &plugins)?;
                 Reply::Accepted

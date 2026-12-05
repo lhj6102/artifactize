@@ -1,7 +1,8 @@
 // Settings against a mocked command boundary: the Agents tab (the agents' CLI sign-ins, their
 // Chat readiness, Registry consent and models, the API providers' key sources without values, saved keys and
 // custom providers), the Remote store tab (the store's masked token, which leaves the screen's
-// state when submitted) and the Limits tab (the sign-off idle grace the next Runs take).
+// state when submitted), the Review tab (the sign-off idle grace the next Runs take) and the
+// Usage tab (what Chat and Agent evals cost, as the library sums them).
 import { renderHosted } from "../test-host";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
@@ -18,6 +19,7 @@ import type {
   AgentPrompt,
   Provider,
   RemoteStatus,
+  UsageReport,
 } from "../ipc/client";
 
 const STORE = "http://127.0.0.1:8417/";
@@ -114,6 +116,48 @@ const CLI = (program: string) => ({ path: `/fixture/bin/${program}`, version: "2
 
 type Calls = { cmd: string; args: Record<string, unknown> }[];
 
+const usd = (amount: number) => ({ cost: [{ amount, currency: "USD" }] });
+/** What the library sums for the Usage tab: Claude named a cost, pi none. */
+const USAGE: UsageReport = {
+  days: 30,
+  today: "2026-11-14",
+  chat: {
+    kind: "read",
+    usage: {
+      today: "2026-11-14",
+      agents: [{ name: "Claude", spent: usd(0.75) }, { name: "pi", spent: { cost: [] } }],
+      projects: [{ name: "shop", spent: usd(0.75) }, { name: "docs", spent: { cost: [] } }],
+      days: [
+        {
+          day: "2026-11-14",
+          spent: usd(0.25),
+          entries: [
+            { agent: "Claude", project: "shop", spent: usd(0.25) },
+            { agent: "pi", project: "docs", spent: { cost: [] } },
+          ],
+        },
+        { day: "2026-11-13", spent: usd(0.5), entries: [{ agent: "Claude", project: "shop", spent: usd(0.5) }] },
+      ],
+    },
+  },
+  evals: {
+    projects: [
+      { project: "shop", spent: { runs: 2, tokens: 1234567 } },
+      { project: "docs", spent: { runs: 1, tokens: null } },
+    ],
+    days: [
+      {
+        day: "2026-11-14",
+        spent: { runs: 3, tokens: 1234567 },
+        projects: [
+          { project: "shop", spent: { runs: 2, tokens: 1234567 } },
+          { project: "docs", spent: { runs: 1, tokens: null } },
+        ],
+      },
+    ],
+  },
+};
+
 function backend(
   options: {
     statuses?: Record<string, AgentStatus>;
@@ -122,6 +166,7 @@ function backend(
     login?: (token: string) => RemoteStatus | Error;
     /** The Registry agent signs itself in over ACP, and is not signed in until it does. */
     acpSignIn?: boolean;
+    usage?: UsageReport;
   } = {},
 ) {
   const calls: Calls = [];
@@ -252,6 +297,8 @@ function backend(
       case "remote_logout":
         remote = none;
         return none;
+      case "usage_report":
+        return options.usage ?? USAGE;
       case "signoff_grace":
         return { seconds: grace, maxSeconds: 86400 };
       case "signoff_grace_set": {
@@ -313,7 +360,7 @@ describe("Settings", () => {
     backend();
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Limits", "Remote store"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Usage", "Review", "Remote store"]);
     // Codex already signed in: Chat and Review are both ready.
     await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
@@ -575,7 +622,7 @@ describe("Settings", () => {
   it("shows the sign-off idle grace in force in its seconds field and saves a new one for later Runs", async () => {
     const calls = backend();
     renderHosted(Settings, { active: true });
-    await fireEvent.click(screen.getByRole("tab", { name: "Limits" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Review" }));
     const seconds = await screen.findByLabelText<HTMLInputElement>("Seconds");
     await waitFor(() => expect(seconds.value).toBe("120"));
     const save = screen.getByRole("button", { name: "Save" });
@@ -588,8 +635,8 @@ describe("Settings", () => {
     await fireEvent.click(save);
     await waitFor(() => expect(calls.filter((call) => call.cmd === "signoff_grace_set").at(-1)?.args).toEqual({ seconds: 300 }));
     // Saved: the field holds the new grace, and nothing is said about it.
-    const limits = screen.getByRole("region", { name: "Sign-off idle grace" });
-    await waitFor(() => expect(limits.getAttribute("aria-busy")).toBe("false"));
+    const graceSection = screen.getByRole("region", { name: "Sign-off idle grace" });
+    await waitFor(() => expect(graceSection.getAttribute("aria-busy")).toBe("false"));
     expect(save.hasAttribute("disabled")).toBe(true);
     expect(seconds.value).toBe("300");
     expect(screen.queryByRole("status")).toBeNull();
@@ -597,6 +644,38 @@ describe("Settings", () => {
     await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
     await fireEvent.click(save);
     await waitFor(() => expect(calls.filter((call) => call.cmd === "signoff_grace_set").at(-1)?.args).toEqual({ seconds: 0 }));
+  });
+
+  it("shows what Chat cost per agent, project and day apart from the tokens Agent evals spent, — where no cost was reported", async () => {
+    const calls = backend();
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(screen.getByRole("tab", { name: "Usage" }));
+    const rows = async (name: string) =>
+      [...(await screen.findByRole("table", { name })).querySelectorAll("tbody tr")].map((row) =>
+        [...row.querySelectorAll("td")].map((cell) => cell.textContent),
+      );
+    expect(await rows("Chat cost by agent")).toEqual([["Claude", "$0.75"], ["pi", "—"]]);
+    expect(await rows("Chat cost by project")).toEqual([["shop", "$0.75"], ["docs", "—"]]);
+    expect(await rows("Chat cost by day")).toEqual([
+      ["Today", "Claude", "shop", "$0.25"],
+      ["", "pi", "docs", "—"],
+      ["Fri, Nov 13", "Claude", "shop", "$0.50"],
+    ]);
+    expect(await rows("Agent eval tokens by project")).toEqual([["shop", "2", "1,234,567"], ["docs", "1", "—"]]);
+    expect(await rows("Agent eval tokens by day")).toEqual([
+      ["Today", "shop", "2", "1,234,567"],
+      ["", "docs", "1", "—"],
+    ]);
+    expect(calls.filter((call) => call.cmd === "usage_report")).toHaveLength(1);
+  });
+
+  it("says why Chat's usage could not be read and still shows the Agent evals'", async () => {
+    backend({ usage: { ...USAGE, chat: { kind: "failed", message: "Update the Chat daemon on the host to show what Chat cost." } } });
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(screen.getByRole("tab", { name: "Usage" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Update the Chat daemon on the host to show what Chat cost.");
+    expect(screen.queryByRole("table", { name: "Chat cost by agent" })).toBeNull();
+    await screen.findByRole("table", { name: "Agent eval tokens by project" });
   });
 
   it("masks the store token and drops it from the screen once submitted, refused or not", async () => {

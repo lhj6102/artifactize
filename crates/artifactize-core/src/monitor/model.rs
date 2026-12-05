@@ -252,12 +252,7 @@ pub fn progress(view: &RunView, requests: &[RequestView], now: OffsetDateTime) -
     let usage = counter_pairs(&summary.usage.usage);
     let saved = counter_pairs(&saved_usage);
     let spent = &summary.usage.usage;
-    let tokens = spent.get("totalTokens").copied().or_else(|| {
-        let input = spent.get("inputTokens").copied();
-        let output = spent.get("outputTokens").copied();
-        (input.is_some() || output.is_some())
-            .then(|| input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
-    });
+    let tokens = query::usage::spent_tokens(spent);
     let validation = run.validation.snapshot();
     let unmet = validation
         .and_then(|v| v.obligations.value())

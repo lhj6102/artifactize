@@ -196,6 +196,158 @@ async fn cc_agent_state_and_slash_commands_reach_the_session() {
 }
 
 #[tokio::test]
+async fn cc_usage_sums_what_agents_reported_they_cost() {
+    use artifactize_chat_client::{SessionUsage, Spent, Target, UsageCost};
+
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    // This agent names its running cost in this checkout: 0.25 USD after one turn, 0.5 after two.
+    std::fs::write(fixture.worktree.join("session-cost"), "0").unwrap();
+    let target = fixture.configure_agent().await;
+    let Target::Acp { agent, .. } = target.clone() else {
+        unreachable!()
+    };
+    let costed = fixture.session(Some(target.clone())).await;
+    for (turn, text) in [(1, "First turn"), (2, "Second turn")] {
+        fixture.post(&costed.id, text).await;
+        fixture.settled(&costed.id, turn).await;
+    }
+    let cost = |view: &artifactize_chat_client::View| {
+        view.agent
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.cost.as_ref())
+            .map(|cost| cost.amount)
+    };
+    support::wait_for_view(&fixture.client, &costed.id, |view| cost(view) == Some(0.5)).await;
+    // In another checkout the same agent reports its context but names no cost.
+    let other = fixture.root.path().join("uncosted-checkout");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("session-state"), "").unwrap();
+    fixture.allow(&agent, &other).await;
+    let Reply::Session(uncosted) = fixture
+        .client
+        .call(Request::Create {
+            workspace: other,
+            branch: None,
+            target: Some(target),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a session in the other checkout")
+    };
+    fixture.post(&uncosted.id, "Report your usage").await;
+    support::wait_for_view(&fixture.client, &uncosted.id, |view| {
+        support::turn_settled(view, 1) && view.agent.usage.is_some()
+    })
+    .await;
+
+    let usd = |amount: f64| Spent {
+        cost: vec![UsageCost {
+            amount,
+            currency: "USD".into(),
+        }],
+    };
+    let Reply::SessionUsage(popover) = fixture
+        .client
+        .call(Request::SessionUsage {
+            id: costed.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a session's usage")
+    };
+    assert_eq!(
+        *popover,
+        SessionUsage {
+            session: usd(0.5),
+            today: usd(0.5),
+            project: costed.label.project.clone(),
+            project_spent: usd(0.5),
+        },
+        "CC-USAGE: a running cost of 0.25 then 0.5 adds up to 0.5, for the session, today and its project"
+    );
+    let report = async || {
+        let Reply::Usage(report) = fixture.client.call(Request::Usage).await.unwrap() else {
+            panic!("the usage report")
+        };
+        *report
+    };
+    let before = report().await;
+    let named = |totals: &[artifactize_chat_client::UsageTotal]| {
+        let mut named: Vec<_> = totals
+            .iter()
+            .map(|total| (total.name.clone(), total.spent.clone()))
+            .collect();
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        named
+    };
+    assert_eq!(
+        named(&before.agents),
+        [("Fixture agent".to_owned(), usd(0.5))],
+        "CC-USAGE: per agent, by its name"
+    );
+    let mut projects = vec![
+        (costed.label.project.clone(), usd(0.5)),
+        (uncosted.label.project.clone(), Spent::default()),
+    ];
+    projects.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        named(&before.projects),
+        projects,
+        "CC-USAGE: per project, a project whose agent named no cost listed without one"
+    );
+    // The turns may straddle midnight: the days, together, hold what the totals hold.
+    assert!(
+        !before.days.is_empty() && before.days.iter().all(|day| day.day <= before.today),
+        "CC-USAGE: per day, up to today: {:?}",
+        before.days
+    );
+    let daily: f64 = before
+        .days
+        .iter()
+        .flat_map(|day| &day.spent.cost)
+        .map(|cost| cost.amount)
+        .sum();
+    let mut entries: Vec<_> = before
+        .days
+        .iter()
+        .flat_map(|day| &day.entries)
+        .map(|entry| (entry.agent.clone(), entry.project.clone()))
+        .collect();
+    entries.sort();
+    entries.dedup();
+    assert_eq!(
+        (daily, entries),
+        (0.5, {
+            let mut both = vec![
+                ("Fixture agent".to_owned(), costed.label.project.clone()),
+                ("Fixture agent".to_owned(), uncosted.label.project.clone()),
+            ];
+            both.sort();
+            both
+        }),
+        "CC-USAGE: per day, each agent and project apart"
+    );
+
+    let removed = fixture
+        .client
+        .call(Request::Remove {
+            id: costed.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(removed, Reply::Flag(true)));
+    assert_eq!(
+        report().await,
+        before,
+        "CC-USAGE: what a removed session cost stays counted"
+    );
+}
+
+#[tokio::test]
 async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twice() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();
@@ -2465,10 +2617,10 @@ async fn cd_versions_work_or_name_the_side_to_update() {
         .await
         .unwrap();
     fixture.settled(&session.id, 2).await;
-    let old_cli = &clients[0].0;
+    let old_cli = support::versions::attachment_free_client(versions.path());
     let output = tokio::time::timeout(
         LIMIT,
-        tokio::process::Command::new(old_cli)
+        tokio::process::Command::new(&old_cli)
             .arg("--state-dir")
             .arg(&fixture.state)
             .args(["logs", id])

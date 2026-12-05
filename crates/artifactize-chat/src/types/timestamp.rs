@@ -19,6 +19,16 @@ impl Timestamp {
         Self(OffsetDateTime::now_utc())
     }
 
+    /// The calendar day on this machine at this time, using its offset at that time (daylight
+    /// saving included); the UTC day when the system cannot describe it.
+    pub fn local_day(self) -> time::Date {
+        let offset = chrono::DateTime::from_timestamp(self.0.unix_timestamp(), self.0.nanosecond())
+            .map(|utc| utc.with_timezone(&chrono::Local).offset().local_minus_utc())
+            .and_then(|seconds| UtcOffset::from_whole_seconds(seconds).ok())
+            .unwrap_or(UtcOffset::UTC);
+        self.0.checked_to_offset(offset).unwrap_or(self.0).date()
+    }
+
     /// Any time, in UTC; `None` outside the sortable years.
     pub fn new(time: OffsetDateTime) -> Option<Self> {
         // An otherwise valid offset can normalize beyond time's representable UTC range.

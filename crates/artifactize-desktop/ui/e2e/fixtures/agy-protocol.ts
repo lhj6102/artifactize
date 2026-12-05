@@ -30,7 +30,8 @@ export const AGY_STOP_FINAL = "The agent finished cleaning up after Stop.";
 /** The command the stand-in offers, what it answers it with, and the context it then uses. */
 export const AGY_COMMAND = { name: "release-notes", description: "Draft the release notes" };
 export const AGY_COMMAND_ANSWER = "Drafted the release notes.";
-export const AGY_USAGE = { used: 50000, size: 200000 };
+/** The context the agent reports using, and its session's running cost. */
+export const AGY_USAGE = { used: 50000, size: 200000, cost: { amount: 0.42, currency: "USD" } };
 /** A session the fixture's terminal started and the desktop can load through ACP. */
 export const AGY_SAVED_TITLE = "Terminal release planning";
 export const AGY_SAVED_PROMPT = "What should the next release include?";

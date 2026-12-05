@@ -6,13 +6,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 3;
+pub const REVISION: u16 = 4;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
 pub const QUESTIONS_REVISION: u16 = 2;
 /// The first revision whose `Send` carries attachments: both 1 and 2 would drop them.
 pub const ATTACHMENTS_REVISION: u16 = 3;
+/// The first revision that sums what agents reported they cost: 1 to 3 cannot read the request.
+pub const USAGE_REVISION: u16 = 4;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
@@ -210,6 +212,12 @@ pub enum Request {
     ConfigurePlugins {
         plugins: Vec<Plugin>,
     },
+    /// What Chat's agents reported they cost, per agent, per project and per recent day.
+    Usage,
+    /// What a session, today and the session's project cost, as its popover shows it.
+    SessionUsage {
+        id: SessionId,
+    },
 }
 
 impl Request {
@@ -219,6 +227,7 @@ impl Request {
         match self {
             Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
             Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
+            Self::Usage | Self::SessionUsage { .. } => USAGE_REVISION,
             _ => 1,
         }
     }
@@ -279,6 +288,8 @@ pub enum Reply {
     SignIn(SignInStatus),
     Login(LoginState),
     Plugins(Vec<Plugin>),
+    Usage(Box<UsageReport>),
+    SessionUsage(Box<SessionUsage>),
 }
 
 pub async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
