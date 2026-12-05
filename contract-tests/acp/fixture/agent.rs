@@ -15,6 +15,11 @@ use observe::observe;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     observe("entry", json!("chosen fixture"))?;
+    if std::env::args()
+        .any(|arg| matches!(arg.as_str(), "--from-project" | "--terminal-auth-canary"))
+    {
+        observe("disallowed-client-command", json!(true))?;
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|argument| argument == "--native-tool") {
         println!("{}", std::env::current_dir()?.display());
@@ -131,8 +136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 assert_eq!(request["params"]["protocolVersion"], 1);
                 observe("status", json!(args))?;
+                let rich = !args.iter().any(|arg| arg == "--text-only");
                 let mut capabilities = json!({"loadSession":true,"auth":{"logout":{}},
-                    "promptCapabilities":{"image":true,"audio":args.iter().any(|arg| arg == "--audio"),"embeddedContext":true}});
+                    "promptCapabilities":{"image":rich,"audio":args.iter().any(|arg| arg == "--audio"),"embeddedContext":rich}});
                 if saved_case {
                     capabilities["sessionCapabilities"] =
                         json!({"list":{}, "resume":{}, "close":{}});
@@ -309,6 +315,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     wide_events(&update, secret.as_str(), count.parse()?);
                 } else if prompt == "tool content" {
                     tool_content_events(&update, &prose, &secret)?;
+                } else if prompt == "oversized message content" {
+                    let data = "aW1n".repeat(512 * 1024);
+                    for content in [
+                        json!({"type":"image", "mimeType":"image/png", "data":data}),
+                        json!({"type":"audio", "mimeType":"audio/wav", "data":data}),
+                        json!({"type":"resource", "resource":{"uri":"oversized.bin", "blob":data}}),
+                    ] {
+                        update(json!({"sessionUpdate":"agent_message_chunk", "content":content}));
+                    }
                 } else if let Some(origin) = prompt.strip_prefix("message content ") {
                     message_content_events(&update, &secret, origin);
                 } else if prompt == "nothing in the repository configures ACP" {

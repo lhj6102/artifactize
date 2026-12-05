@@ -63,6 +63,17 @@ fn native_case(agent: &str) {
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     platform::isolated_home_and_temp(&mut child, &home, &probes);
+    if agent == "pi" {
+        let node = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("Node is a declared test prerequisite");
+        assert!(node.status.success());
+        child.env(
+            "CONTRACT_FIXTURE_NODE",
+            String::from_utf8(node.stdout).unwrap().trim(),
+        );
+    }
     if agent == "claude" {
         let (field, token) = platform::claude_birth();
         child.env("CONTRACT_LIVE_PID", std::process::id().to_string());

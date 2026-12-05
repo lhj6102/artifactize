@@ -156,6 +156,14 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     );
     assert!(active.get("sandbox").is_none());
     assert_eq!(active["runtimeWorkspaceRoots"], json!([active["cwd"]]));
+    let probe = entries
+        .iter()
+        .find(|entry| entry["operation"] == "codex-probe-start")
+        .unwrap();
+    assert!(
+        super::in_allocated_probe(probe, workspace),
+        "ACP-PROBES-ISOLATED: Codex discovers models from its allocated probe directory"
+    );
     let start: Vec<_> = records("codex-start-settings").collect();
     let [start, selected] = start.as_slice() else {
         panic!("one default start and one start with an allowed active profile")
