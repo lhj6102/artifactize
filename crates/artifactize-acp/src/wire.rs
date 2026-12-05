@@ -1750,22 +1750,37 @@ impl Connection {
         mut update: impl FnMut(SessionEvent),
     ) {
         self.clear_active_prompt();
-        let _ = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
-            loop {
-                match self.next_prompt_frame(prompt_request_id, session_id).await {
-                    Ok(PromptFrame::Update(event)) => update(event),
-                    Ok(PromptFrame::QuestionWithdrawn(_)) => {}
-                    Ok(PromptFrame::Permission(req)) => {
-                        self.send_permission_cancelled(req.rpc_id).await?;
+        // Bound how long we wait for another frame, not an answer to a frame we
+        // already received. A slow authority recheck must not drop that answer.
+        let deadline = tokio::time::Instant::now() + PROMPT_CANCEL_GRACE;
+        loop {
+            match self
+                .next_prompt_frame_until(
+                    prompt_request_id,
+                    session_id,
+                    tokio::time::sleep_until(deadline),
+                )
+                .await
+            {
+                Ok(Continue(PromptFrame::Update(event))) => update(event),
+                Ok(Continue(PromptFrame::QuestionWithdrawn(_))) => {}
+                Ok(Continue(PromptFrame::Permission(req))) => {
+                    if self.send_permission_cancelled(req.rpc_id).await.is_err() {
+                        break;
                     }
-                    Ok(PromptFrame::Question(question)) => {
-                        self.send_question_response(question.id, None).await?;
-                    }
-                    Ok(PromptFrame::Finished(_)) | Err(_) => break Ok::<(), Problem>(()),
                 }
+                Ok(Continue(PromptFrame::Question(question))) => {
+                    if self
+                        .send_question_response(question.id, None)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Break(()) | Continue(PromptFrame::Finished(_))) | Err(_) => break,
             }
-        })
-        .await;
+        }
     }
 
     async fn send_method_not_found(&mut self, id: RpcId) -> Result<(), Problem> {

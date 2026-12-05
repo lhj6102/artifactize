@@ -158,17 +158,10 @@ impl Connection {
         {
             return Ok(());
         }
-        tokio::time::timeout(
-            PROMPT_CANCEL_GRACE,
-            self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE),
-        )
-        .await
-        .map_err(|_| {
-            Problem::Failed(format!(
-                "{} timed out closing the ACP session.",
-                self.agent_name
-            ))
-        })??;
+        // As with open, the reply window starts only once the checked request was sent.
+        // In particular, rechecking workspace trust can involve rehashing the executable.
+        self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE)
+            .await?;
         Ok(())
     }
 
