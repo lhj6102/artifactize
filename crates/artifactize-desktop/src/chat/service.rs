@@ -96,12 +96,12 @@ impl Chat {
         &self.verify_state
     }
 
-    /// One request to the daemon. A new turn needs the default plugin; existing sessions
+    /// One request to the daemon. Preparing or sending a turn needs the default plugin; existing sessions
     /// can still be read and their turns stopped if setup fails.
     pub async fn call(&self, request: Request) -> Result<Reply, String> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         self.used.store(true, Ordering::Release);
-        if matches!(&request, Request::Send { .. }) {
+        if matches!(&request, Request::Send { .. } | Request::Prespawn { .. }) {
             self.plugin
                 .get_or_try_init(|| self.configure(client))
                 .await

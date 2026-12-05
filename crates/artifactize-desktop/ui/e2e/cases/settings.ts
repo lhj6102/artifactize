@@ -4,14 +4,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { check } from "../fixtures/declarations.ts";
-import { artifactizeAsync, createEmpty, createProject, createRelease, declareRelease, environment, newFixture, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
-import { portablePath, registryPlatform } from "../platform.ts";
-import { appendText, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
+import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
+import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
+import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
 const KEY = "sk-environment-0123456789";
@@ -74,14 +74,15 @@ export const scenarios: Scenario[] = [
       await app.settings.entry("OpenAI");
       await app.settings.factUntil("key-openai", (text) => text === "set from the environment (OPENAI_API_KEY)", "the OpenAI key is set from its variable");
       assert.equal(await app.settings.fact("provider-state"), "Key set");
-      assert.ok(!(await app.text()).includes(KEY), "never its value");
+      assert.equal(await app.settings.value("provider-key"), "", "the environment key is not prefilled");
+      assert.equal(await app.settings.exposes(KEY), false, "the environment key is absent from Settings' text and field values");
       await app.settings.entry("Gemini API");
       await app.settings.factUntil("key-gemini", (text) => text === "not set", "no Gemini key");
       await app.settings.enter("provider-key", SAVED);
       await app.settings.button("Save key");
       await app.settings.factUntil("key-gemini", (text) => text === "saved here", "the Gemini key saved");
       assert.equal(await app.settings.value("provider-key"), "", "the key left the field");
-      assert.ok(!(await app.text()).includes(SAVED), "and shows nowhere");
+      assert.equal(await app.settings.exposes(SAVED), false, "the saved key is absent from Settings' text and field values");
       assert.ok((await providers(fixture)).keys.some((key) => key.provider === "gemini" && key.source === "saved"), "the CLI uses the saved key");
       await app.settings.until((each) => each.entries.find((entry) => entry.name === "Gemini API")?.connection === "Connected", "Gemini API connected by its saved key");
       await app.settings.button("Remove saved key");
@@ -244,7 +245,15 @@ export const scenarios: Scenario[] = [
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
     },
-    run: async (app, { fixture, data: { staged, installed, version, answer, prompts } }) => {
+    run: async (app, { fixture, data: { staged, installed, version, answer, prompts, starts, consent } }) => {
+      const launches = () => (readTextIfExists(starts) ?? "").trim().split("\n").filter(Boolean)
+        .map((line) => JSON.parse(line) as { cwd: string; consent: boolean });
+      const workspaceLaunches = () => launches().filter(({ cwd }) => samePath(asNativePath(cwd), fixture.repo));
+      const notLaunched = () => assert.deepEqual(workspaceLaunches(), [], "the ACP agent did not start in the untrusted checkout");
+      const pendingTrust = async () => {
+        notLaunched();
+        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+      };
       const status = (ok: (text: string) => boolean, what: string) => app.settings.factUntil("agent-state", ok, what);
       await app.settings.open();
       await app.settings.entry("Antigravity");
@@ -280,16 +289,25 @@ export const scenarios: Scenario[] = [
       await app.settings.button("List models");
       const models = await app.settings.modelsUntil((list) => list.length === AGY_MODELS.length, "the CLI's account models");
       assert.deepEqual(models, AGY_MODELS.map(({ name, value }) => `${name} · ${value}`));
+      assert.ok(launches().length > 0, "List models exercised the ACP launch recorder in an isolated directory");
+      notLaunched();
       await app.settings.close("Close");
       await app.mode("Chat");
       await app.chat.create();
       await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.enter("/");
+      assert.deepEqual(await app.chat.composeState(), { draft: "/", commands: false, trust: false }, "focusing and typing in the untrusted composer offers neither commands nor a Trust prompt");
+      notLaunched();
       // A link goes with the message; it waits in the composer through the Trust dialog.
       await app.chat.attachLink(AGY_LINK);
       await app.chat.send(AGY_PROMPT, false);
-      // Until the reviewer trusts the workspace, the agent receives no prompt.
+      await app.chat.trustWorkspace(pendingTrust, "Cancel");
+      assert.deepEqual(await app.chat.composeState(), { draft: AGY_PROMPT, commands: false, trust: false }, "declining keeps the draft without starting the agent");
+      notLaunched();
+      await app.chat.sendTyped();
       const trust = await app.chat.trustWorkspace(async () => {
-        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+        await pendingTrust();
+        writeText(consent, "about to click Trust and continue");
       });
       assert.match(trust.agent, /Antigravity.*antigravity/, `trust dialog names the agent: ${trust.agent}`);
       assert.ok(trust.scope.includes(portablePath(realNativePath(fixture.repo))), `trust dialog names the repository scope: ${trust.scope}`);
@@ -300,6 +318,9 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PROMPT);
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
+      const working = workspaceLaunches();
+      assert.ok(working.length > 0, "Trust and continue started the ACP agent in this checkout");
+      assert.ok(working.every((start) => start.consent), "no ACP startup in the checkout preceded consent");
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
       const linkedPrompt = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]";
       assert.ok((JSON.parse(linkedPrompt) as { type?: string; uri?: string }[]).some((part) => part.type === "resource_link" && part.uri === AGY_LINK), `the agent got the attached link: ${linkedPrompt}`);
@@ -324,8 +345,11 @@ export const scenarios: Scenario[] = [
       await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
       await app.chat.finished();
       assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
-      // The agent's own command, chosen from the composer, reaches it as typed.
+      // A new session in the now-trusted workspace offers its agent's commands before Send.
+      const beforeCommand = readTextIfExists(prompts);
+      await app.chat.create(AGY_MODELS[1].value);
       assert.equal(await app.chat.command("/rel", AGY_COMMAND.name), `/${AGY_COMMAND.name} `);
+      assert.equal(readTextIfExists(prompts), beforeCommand, "the first command was offered without prompting");
       await app.chat.attachLink(AGY_LINK);
       await app.chat.sendTyped();
       await app.chat.says(AGY_COMMAND_ANSWER);
@@ -335,7 +359,7 @@ export const scenarios: Scenario[] = [
         { type: "text", text: `/${AGY_COMMAND.name} ` },
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
-      assert.equal(await app.chat.usageUntil((text) => text.startsWith("50k of 200k"), "the gauge shows the context the agent reported"), "50k of 200k tokens");
+      await app.chat.usage("25%", "50k of 200k tokens");
       // `@` names a file of the checkout, an Artifact of its Current and its Run: each waits as
       // a chip, goes to the agent as standard ACP content, and shows under the sent message.
       const [{ id: run }] = savedRuns(fixture);
@@ -426,32 +450,100 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
+    id: "settings-custom-agent",
+    title: "Custom agent saves a machine-local ACP command for Chat, keeps its secret write-only, and removes it from Settings",
+    journeys: ["J-SET-REGISTRY"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: { entry: native.env.DESKTOP_TEST_AGY_PROGRAM } };
+    },
+    run: async (app, { data: { entry } }) => {
+      const name = "Local ACP Fixture";
+      const secret = "fixture-only-custom-env-secret";
+      const args = `${entry}\nacp`;
+      await app.settings.open();
+      await app.settings.entry("Custom agent");
+      await app.settings.enter("agent-id", "local-acp-fixture");
+      await app.settings.enter("agent-name", name);
+      await app.settings.enter("agent-command", nodeProgram);
+      await app.settings.enter("agent-args", args);
+      await app.settings.enter("agent-env", "FIXTURE_SETTING=local");
+      await app.settings.enter("agent-secret-key", "FIXTURE_PRIVATE");
+      await app.settings.enter("agent-secret-val", secret);
+      await app.settings.button("Save");
+      await app.settings.until((shown) => shown.entries.some((row) => row.name === name && row.chosen && row.group === "Agents"), "the custom agent's saved setup is selected");
+      assert.match((await app.settings.setupFact("Review")) ?? "", /^Chat only\. /);
+      await app.settings.button("Edit");
+      assert.equal(await app.settings.value("agent-args"), args, "the saved argument vector can be edited");
+      assert.equal(await app.settings.value("agent-env"), "FIXTURE_SETTING=local");
+      await app.settings.until((shown) => shown.text.includes("Remove FIXTURE_PRIVATE"), "the form lists the saved secret by name alone");
+      assert.equal(await app.settings.exposes(secret), false);
+      await app.settings.close("Close");
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.send(`/${AGY_COMMAND.name}`, false);
+      const trust = await app.chat.trustWorkspace();
+      assert.ok(trust.agent.includes(name), "the chosen Chat target is the saved custom agent");
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      await app.settings.open();
+      await app.settings.entry(name);
+      await app.settings.button("Remove agent");
+      await app.settings.until((shown) => !shown.entries.some((row) => row.name === name), "the custom agent was removed");
+    },
+  }),
+
+  scenario({
     id: "settings-remote",
     title: "the Remote store tab signs in to a shared review store, shows its URL and share level as facts and its status in one line, Check status reads it again, a push says what it pushed, and Sign out signs out",
     journeys: ["J-SET-REMOTE", "J-SET-REMOTE-STATUS"],
     prepare: async (own) => {
-      const fixture = createProject(own, [[["app"], "app", check("check", "app")]]);
+      const fixture = createEvals(own, ["publish"]);
+      const { id, runId, evalId } = request(fixture, "app/publish");
+      const saved = cliJson<{ key: string; executionId: string; result: unknown; execution: unknown }>(fixture, ["request", "show", id]);
+      assert.match(saved.key, /^[0-9a-f]{64}$/);
+      assert.ok(saved.executionId && saved.execution && saved.result, "the fixture has a local reusable result before signing in");
+      const route = `/v1/entries/${saved.key}`;
+      const expected = { key: saved.key, evalId, runId, requestId: id, executionId: saved.executionId, verdict: "GREEN", result: saved.result, execution: saved.execution };
       const principal = nativePath(own.root, "remote-principal");
       const received = nativePath(own.root, "remote-received");
       writeText(principal, "alice-laptop");
       writeText(received, "");
       const store = await serveLoopbackHttp((request, response) => {
-        request.resume();
         const answer = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+        if (request.headers.authorization === `Bearer ${TOKEN}` && request.method === "PUT" && request.url === route) {
+          let body = "";
+          request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+          request.once("end", () => {
+            let record: Record<string, unknown>;
+            try {
+              record = JSON.parse(body) as Record<string, unknown>;
+            } catch {
+              return answer(400, { error: "Expected a JSON result." });
+            }
+            if (!record || !Object.entries(expected).every(([key, value]) => isDeepStrictEqual(record[key], value))) {
+              return answer(400, { error: "The entry does not match the fixture's saved full result." });
+            }
+            if (readText(received)) return answer(200, { created: false });
+            appendText(received, `${JSON.stringify({ route, record })}\n`);
+            return answer(200, { created: true });
+          });
+          return;
+        }
+        request.resume();
         if (request.headers.authorization !== `Bearer ${TOKEN}`) return answer(401, { error: "Invalid or revoked token." });
         if (request.method === "GET" && request.url === "/v1/whoami") return answer(200, { principal: readText(principal), scopes: ["read", "publish"] });
         if (request.method === "POST" && request.url === "/v1/lookup") return answer(200, { entries: [] });
-        if (request.method === "PUT" && request.url?.startsWith("/v1/entries/")) {
-          appendText(received, `${request.url}\n`);
-          return answer(200, { created: true });
-        }
         return answer(404, { error: "Not found." });
       });
       own.defer(() => store.close());
       const env = { ...environment(fixture), ARTIFACTIZE_REMOTE: undefined, ARTIFACTIZE_E2E_DATE: String(Date.UTC(2026, 0, 12, 12) / 1000) };
-      return { fixture, env, data: { url: `${store.url}/`, principal, received } };
+      return { fixture, env, data: { url: `${store.url}/`, principal, received, route, expected } };
     },
-    run: async (app, { data: { url, principal, received } }) => {
+    run: async (app, { data: { url, principal, received, route, expected } }) => {
       await app.settings.open();
       await app.settings.tab("Remote store");
       await app.settings.enter("remote-url", url);
@@ -467,7 +559,9 @@ export const scenarios: Scenario[] = [
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 0 pushed today", "Check status read the status again");
       await app.settings.button("Push results");
       await app.settings.remoteUntil((shown) => /^Pushed 1, already in the store 0, skipped 0\./.test(shown.Status ?? ""), "the push's result takes the status line");
-      assert.equal(readText(received).split("\n").filter(Boolean).length, 1, "the store received the result");
+      const { route: path, record } = JSON.parse(readText(received)) as { route: string; record: Record<string, unknown> };
+      assert.equal(path, route, "the store persisted the result at its reuse key");
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, record[key]])), expected, "the store persisted the exact saved result and its full execution");
       await app.settings.button("Check status");
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 1 pushed today", "what was pushed today counted");
       await app.settings.button("Sign out of the store");

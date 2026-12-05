@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeSet,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::File,
     io,
     path::{Component, Path, PathBuf},
@@ -227,20 +227,46 @@ fn case_key(name: &OsStr) -> String {
     name.to_string_lossy().to_uppercase()
 }
 
-/// Reject a name already held by the destination even on case-sensitive volumes.
-pub(crate) fn conflicting_entry<'a>(
+/// Compare portable relative paths component by component, ignoring case on every volume.
+pub(crate) fn portable_path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| case_key(part.as_os_str()))
+        .collect()
+}
+
+/// Reject a name already held by the destination even on case-sensitive volumes. Only an
+/// explicitly permitted exact entry (a rename source or a file being converted) is skipped.
+pub(crate) fn conflicting_entry(
     directory: &Path,
-    wanted: impl Iterator<Item = &'a OsStr>,
-) -> io::Result<Option<OsString>> {
-    let wanted: BTreeSet<_> = wanted.map(case_key).collect();
+    wanted: &OsStr,
+    permitted: Option<&OsStr>,
+) -> io::Result<bool> {
+    let wanted = case_key(wanted);
     let opened = super::open_directory(directory)?;
     for entry in super::read_dir(&opened)? {
         let name = entry?.file_name();
-        if wanted.contains(&case_key(&name)) {
-            return Ok(Some(name));
+        if permitted != Some(&name) && wanted == case_key(&name) {
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
+}
+
+/// Whether a name denotes a regular entry spelled exactly as requested, never an alias.
+/// Only genuine absence is a negative answer; a failed lookup must reach the caller.
+pub(crate) fn exact_regular_file(directory: &Path, name: &OsStr) -> io::Result<bool> {
+    let opened = match super::open_directory(directory) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in super::read_dir(&opened)? {
+        let entry = entry?;
+        if entry.file_name() == name {
+            return Ok(entry.file_type()? == super::FileKind::File);
+        }
+    }
+    Ok(false)
 }
 
 /// The checkout must be usable even on a volume with Windows filename restrictions.

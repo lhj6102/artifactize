@@ -90,7 +90,7 @@ macro_rules! identity {
     };
 }
 /// A provider-safe tool name: a tool's FQN and its Artifact's name joined by `_`.
-const MAX_TOOL_NAME_BYTES: usize = MAX_TOOL_FQN_BYTES + 1 + 64;
+const MAX_TOOL_NAME_BYTES: usize = MAX_TOOL_FQN_BYTES + 1 + crate::types::MAX_NAME_BYTES;
 /// A tool's dotted name: a few namespace segments and the tool's own identifier.
 const MAX_TOOL_FQN_BYTES: usize = 128;
 /// Endpoint namespaces retain a complete SHA-256 digest in lowercase hexadecimal.
@@ -192,7 +192,7 @@ impl ToolFqn {
 
     /// The name a provider sees: `{fqn with . as _}_{artifact}`. Registries reject two tools
     /// whose names meet here.
-    pub fn published(&self, artifact: &str) -> ToolName {
+    pub fn published(&self, artifact: &crate::types::ArtifactName) -> ToolName {
         format!("{}_{artifact}", self.0.replace('.', "_"))
             .parse()
             .expect("a validated FQN and Artifact name form a provider-safe tool name")

@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -38,13 +39,17 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
     let definitions = root.join(discovery::DEFINITION_DIR);
     let (catalog, plugin_writes) = super::plugins::migrate(&root)?;
     let mut removed = Vec::new();
-    let profiles = settings(&definitions, &mut removed)?;
     let mut current = BTreeMap::new();
     let mut olds = Vec::new();
     let mut warnings = Vec::new();
     let has_definitions =
         crate::platform::paths::reusable_directory(&root, discovery::DEFINITION_DIR)
             .map_err(|error| ConfigError::new(&definitions, error))?;
+    let profiles = if has_definitions {
+        settings(&definitions, &mut removed)?
+    } else {
+        BTreeMap::new()
+    };
     if has_definitions {
         for (path, text) in discovery::sources(&root)? {
             let profiles_file = path
@@ -57,7 +62,7 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
             let relative = path.strip_prefix(&definitions).unwrap_or(&path).to_owned();
             let name = path
                 .file_stem()
-                .and_then(|stem| stem.to_str())
+                .and_then(crate::platform::os_text)
                 .ok_or_else(|| {
                     ConfigError::new(&path, "A definition file is named after its Artifact.")
                 })?
@@ -100,26 +105,23 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
     );
     let mut sources = current.clone();
     let mut written = Vec::new();
+    let mut planned = BTreeSet::new();
     for (file, text) in converted.files {
         let path = definitions.join(&file);
         for component in file.components() {
             crate::platform::paths::portable_component(component.as_os_str())
                 .map_err(|error| ConfigError::new(&path, error))?;
         }
-        // An existing file may be taken over only by its own exact name, as an old definition
-        // being converted in place; one differing only in case is the same file on some volumes.
-        let taken = match (path.parent(), path.file_name()) {
-            (Some(directory), Some(name))
-                if crate::platform::paths::target_exists(directory).unwrap_or(false) =>
-            {
-                crate::platform::paths::conflicting_entry(directory, std::iter::once(name))
-                    .map_err(|error| ConfigError::new(directory, error))?
-                    .map(|found| directory.join(found))
-                    .filter(|found| found != &path || !removed.contains(found))
-            }
-            _ => None,
-        };
-        if current.contains_key(&path) || taken.is_some() {
+        // A new in-tree project has no destination directory yet. An existing one may
+        // take over only the exact file being converted in place, never a case variant.
+        let mut taken = !planned.insert(crate::platform::paths::portable_path_key(&file));
+        if has_definitions && let (Some(directory), Some(name)) = (path.parent(), path.file_name())
+        {
+            let permitted = removed.contains(&path).then_some(name);
+            taken |= crate::platform::paths::conflicting_entry(directory, name, permitted)
+                .map_err(|error| ConfigError::new(directory, error))?;
+        }
+        if taken {
             return Err(ConfigError::new(
                 &path,
                 "A file of this name is already in .artifactize/; rename it so the converted definitions can take its name.",
@@ -170,7 +172,8 @@ fn settings(
     removed: &mut Vec<PathBuf>,
 ) -> Result<BTreeMap<String, Value>, ConfigError> {
     let path = definitions.join(SETTINGS);
-    if !crate::platform::path_kind(&path).is_ok_and(|kind| kind == crate::platform::FileKind::File)
+    if !crate::platform::paths::exact_regular_file(definitions, OsStr::new(SETTINGS))
+        .map_err(|error| ConfigError::new(&path, error))?
     {
         return Ok(BTreeMap::new());
     }
@@ -307,10 +310,13 @@ fn in_tree(
             }
             if kind == crate::platform::FileKind::Directory {
                 // Another project's folder is its own to migrate.
+                if SKIPPED.contains(&text_name) {
+                    continue;
+                }
                 let separate =
                     crate::platform::paths::reusable_directory(&path, discovery::DEFINITION_DIR)
-                        .unwrap_or(false);
-                if !SKIPPED.contains(&text_name) && !separate {
+                        .map_err(|error| ConfigError::new(&path, error))?;
+                if !separate {
                     pending.push((path, logical));
                 }
                 continue;
@@ -453,7 +459,9 @@ fn ignore(root: &Path) -> Result<ignore::gitignore::Gitignore, ConfigError> {
     builder
         .case_insensitive(false)
         .expect("case-sensitive discovery");
-    if crate::platform::path_kind(&file).is_ok_and(|kind| kind == crate::platform::FileKind::File) {
+    if crate::platform::paths::exact_regular_file(root, OsStr::new(IGNORE_FILE))
+        .map_err(|error| ConfigError::new(&file, error))?
+    {
         let source =
             discovery::read_regular_text(&file).map_err(|error| ConfigError::new(&file, error))?;
         for line in source.lines() {

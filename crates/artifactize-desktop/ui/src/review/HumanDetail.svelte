@@ -118,8 +118,11 @@
   }
 
   /** Esc: cancel the running work, then leave. */
-  function back() {
-    if (review.escape()) onback();
+  async function back() {
+    const leaving = review;
+    const stopped = leaving.cancelWork();
+    if (stopped) await stopped;
+    if (review === leaving && h.root?.isConnected) onback();
   }
 
   function keydown(event: KeyboardEvent) {
@@ -134,7 +137,7 @@
       return handled();
     }
     if (event.key === "Escape") {
-      back();
+      void back();
       return handled();
     }
     // `q` quits only outside a field or work, as in the terminal.

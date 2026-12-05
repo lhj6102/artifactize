@@ -47,6 +47,12 @@ struct Parser {
 
 impl Parser {
     fn new(file: FileId, source: &str) -> Result<Self, ParseError> {
+        if source.len() > super::MAX_SOURCE_BYTES {
+            return Err(ParseError {
+                span: Span::new(file, 0..0),
+                message: super::SOURCE_TOO_LARGE.into(),
+            });
+        }
         let lexed = lexer::lex(source).map_err(|error| ParseError {
             span: Span::new(file, error.offset..error.offset),
             message: error.message,

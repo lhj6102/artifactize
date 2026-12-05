@@ -68,7 +68,11 @@ export class App {
 
   async waitingBadge(count: number): Promise<void> {
     const button = this.browser.$('[aria-label="Modes"] button[aria-label^="Review"]');
-    await holds(this.browser, async () => (await button.getAttribute("aria-label")) === (count ? `Review, ${count} waiting` : "Review"), `${count} Human reviews waiting`);
+    const badge = button.$(".count");
+    await holds(this.browser, async () => {
+      if ((await button.getAttribute("aria-label")) !== (count ? `Review, ${count} waiting` : "Review")) return false;
+      return count ? (await badge.isDisplayed()) && (await badge.getText()) === (count > 99 ? "99+" : String(count)) : !(await badge.isDisplayed());
+    }, `the Review button shows ${count} Human reviews waiting`);
   }
 
   /** The bar's Chat count: the sessions that need a look (J-CHAT-ATTENTION). */

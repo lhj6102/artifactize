@@ -1302,7 +1302,7 @@ pub async fn chat_default_target(
     }
 }
 
-/// Create an empty Chat session for the chosen worktree; `null` leaves its target unset.
+/// Create an empty Chat session. Without an explicit selection, the daemon uses its cached default.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_create(
@@ -1311,10 +1311,15 @@ pub async fn chat_create(
     branch: Option<BranchKey>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSession, Failure> {
-    let request = Request::Create {
-        workspace: worktree.to_path(),
-        branch: branch.as_ref().map(chat_place),
-        target: selection.map(TryInto::try_into).transpose()?,
+    let workspace = worktree.to_path();
+    let branch = branch.as_ref().map(chat_place);
+    let request = match selection {
+        Some(selection) => Request::Create {
+            workspace,
+            branch,
+            target: Some(selection.try_into()?),
+        },
+        None => Request::CreateDefault { workspace, branch },
     };
     session_reply(&app, request, Failure::Action).await
 }
@@ -1630,6 +1635,21 @@ pub async fn chat_send(
         Reply::TrustRequired(requirement) => Ok(ChatSendResult::TrustRequired {
             requirement: Box::new((*requirement).into()),
         }),
+        _ => Err(Failure::Action(service::unexpected())),
+    }
+}
+
+/// Prepare an unused ACP session in the background, only if Workspace Trust already allows it.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_prespawn(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
+    match app
+        .chat
+        .call(Request::Prespawn { id: session_id(id) })
+        .await
+        .map_err(Failure::Action)?
+    {
+        Reply::Accepted => Ok(()),
         _ => Err(Failure::Action(service::unexpected())),
     }
 }

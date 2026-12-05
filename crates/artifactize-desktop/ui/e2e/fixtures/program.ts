@@ -67,7 +67,7 @@ switch (operation) {
   case "fingerprint": {
     // A fingerprint script that records each run, then answers once its gate opens; it fails
     // when the gate says so.
-    appendFileSync(resolve(record), "run\n");
+    appendFileSync(resolve(record), `${process.pid}\n`);
     const gate = resolve(argument);
     await opened(gate);
     if (existsSync(gate) && readFileSync(gate, "utf8") === "fail") process.exitCode = 1;
