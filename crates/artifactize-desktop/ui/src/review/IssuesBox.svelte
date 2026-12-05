@@ -63,7 +63,7 @@
     <input
       class="bare-field"
       aria-label="Issue"
-      placeholder="Enter adds the issue"
+      placeholder="One thing to change"
       data-issues
       bind:value={typed}
       onkeydown={keydown}
@@ -74,7 +74,7 @@
       class="bare-field"
       rows="1"
       aria-label="Issue"
-      placeholder="Enter adds the issue"
+      placeholder="One thing to change"
       data-issues
       bind:value={typed}
       onkeydown={keydown}
