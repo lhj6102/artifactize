@@ -4721,6 +4721,41 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                     "CD-QUESTION-ONCE: two clients racing valid answers get exactly one winner"
                 ),
             };
+            // The client settles the question before the bridge asks permission to
+            // forward its answer. Observe both transitions without discarding either.
+            assert_question_settlement(&mut stream, question_id, expected).await;
+            let consent = observed(&mut stream, |event| {
+                matches!(
+                    changed_block(event),
+                    Some(Block::Permission {
+                        status: artifactize_chat_client::PermissionStatus::Pending,
+                        ..
+                    })
+                )
+            })
+            .await;
+            let Some(Block::Permission {
+                permission_id,
+                options,
+                ..
+            }) = changed_block(&consent)
+            else {
+                unreachable!()
+            };
+            let send = options
+                .iter()
+                .find(|option| option.name == "Send answers")
+                .expect("the native agent needs consent before forwarding the answer");
+            assert!(accepted(
+                other_client
+                    .call(Request::Permission {
+                        id: session.id.clone(),
+                        request: permission_id.clone(),
+                        choice: send.option_id.clone(),
+                    })
+                    .await
+                    .unwrap()
+            ));
             let decision = peer_action("race").await;
             assert_eq!(
                 decision["behavior"], "allow",
@@ -4735,7 +4770,6 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 },
                 "only the winning client's valid answer reaches the native agent"
             );
-            assert_question_settlement(&mut stream, question_id, expected).await;
             assert!(read(&fixture, &session.id).await.session.running);
             let other = if first_won {
                 &other_client

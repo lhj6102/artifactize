@@ -267,6 +267,7 @@ export const scenarios: Scenario[] = [
       await app.chat.question(question, "Waiting for your answer");
       await app.chat.answerQuestion("This checkout");
       await app.chat.question(question, "Answered");
+      await app.chat.choosePermission("Ask a question", "Send answers");
       await app.chat.says("I received the checkout choice.");
       await app.chat.finished();
 

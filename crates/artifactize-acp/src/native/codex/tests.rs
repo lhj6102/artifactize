@@ -222,6 +222,8 @@ async fn mcp_completion_carries_resource_links_beside_text_on_the_acp_stream() {
         let started = &acp(&mut updates).await["params"]["update"];
         assert_eq!(started["sessionUpdate"], "tool_call");
         assert_eq!(started["toolCallId"], "lookup");
+        assert_eq!(started["title"], "Handbook · find");
+        assert_eq!(started["kind"], "other");
         assert_eq!(started["content"], json!([]));
         let completed = &acp(&mut updates).await["params"]["update"];
         assert_eq!(completed["sessionUpdate"], "tool_call_update");
@@ -429,6 +431,52 @@ fn maps_native_prompt_content_and_file_edit_hunks() {
         update["content"][0],
         json!({"type":"diff", "path":"guide.txt", "oldText":"same\nold\n", "newText":"same\nnew\n"})
     );
+}
+
+#[test]
+fn codex_file_change_labels_distinguish_deletions_moves_and_mixed_changes() {
+    let deletion = json!({"path":"draft.txt", "kind":{"type":"delete"}, "diff":"draft\n"});
+    let movement =
+        json!({"path":"old.txt", "kind":{"type":"update", "move_path":"new.txt"}, "diff":""});
+    for (changes, title, kind, target) in [
+        (json!([deletion]), "Delete files", "delete", "draft.txt"),
+        (json!([movement]), "Move files", "move", "new.txt"),
+        (
+            json!([deletion, movement]),
+            "Edit files",
+            "edit",
+            "draft.txt",
+        ),
+    ] {
+        let item =
+            json!({"type":"fileChange", "id":"file", "status":"inProgress", "changes":changes});
+        let mut events = Events::default();
+        let start = events
+            .notification(
+                "item/started",
+                json!({"threadId":"thread", "turnId":"live", "item":item}),
+                "thread",
+                "live",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(start["title"], title);
+        assert_eq!(start["kind"], kind);
+        assert_eq!(start["locations"][0]["path"], target);
+        let approval = approval::Request::parse(
+            "item/fileChange/requestApproval",
+            json!({"threadId":"thread", "turnId":"live", "itemId":"file"}),
+            "thread",
+            "live",
+            &events,
+        )
+        .unwrap()
+        .offer()
+        .0;
+        assert_eq!(approval["title"], title);
+        assert_eq!(approval["kind"], kind);
+        assert_eq!(approval["locations"], start["locations"]);
+    }
 }
 
 #[tokio::test]
@@ -710,7 +758,7 @@ async fn legacy_replay_reads_a_single_snapshot_without_resuming() {
         history.events,
         vec![
             json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":"First turn"}}),
-            json!({"sessionUpdate":"tool_call", "toolCallId":"saved-lookup", "title":"handbook: find",
+            json!({"sessionUpdate":"tool_call", "toolCallId":"saved-lookup", "title":"Handbook · find",
             "kind":"other", "status":"completed", "locations":[], "content":[
                 {"type":"content", "content":{"type":"resource_link", "uri":"notes:legacy", "name":"Legacy notes"}},
             ]}),
@@ -915,7 +963,7 @@ async fn user_review_can_allow_or_deny_mcp_tools_but_cannot_approve_a_form() {
             assert_eq!(prompt["method"], "session/request_permission");
             assert_eq!(
                 prompt["params"]["toolCall"]["title"],
-                "Run MCP tool on workspace_tools"
+                "Workspace Tools · inspect_file"
             );
             turn.receive_permission(
                 &prompt["id"],

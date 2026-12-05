@@ -78,13 +78,10 @@ impl Driver for Pi {
             return Err(plugins::UNAVAILABLE.into());
         }
         if let Some(id) = resume {
-            let file = state.session_file.take();
             let (wanted, workspace) = (id.to_owned(), cwd.clone());
-            let path = crate::task::blocking(move || {
-                store::resume_session(file.as_deref(), &workspace, &wanted)
-            })
-            .await
-            .map_err(|_| "Pi session discovery stopped unexpectedly.")??;
+            let path = crate::task::blocking(move || store::resume_session(&workspace, &wanted))
+                .await
+                .map_err(|_| "Pi session discovery stopped unexpectedly.")??;
             let path = crate::platform::os_unicode(path.as_os_str())
                 .ok_or("Pi RPC session paths must be Unicode.")?;
             let switched: SessionSwitch = rpc

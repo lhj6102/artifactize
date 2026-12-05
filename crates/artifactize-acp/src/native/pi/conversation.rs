@@ -467,13 +467,14 @@ impl Conversation {
         status: Status,
         cwd: &Path,
     ) -> Option<Value> {
-        let title = if name == "bash" {
-            args.command
-                .as_deref()
-                .filter(|command| !command.is_empty())
-                .unwrap_or(name)
-        } else {
-            name
+        let (label, kind) = label_and_kind(name);
+        let title = match args
+            .command
+            .as_deref()
+            .filter(|command| !command.trim().is_empty())
+        {
+            Some(command) if name == "bash" => format!("{label}: {command}"),
+            _ => label,
         };
         let path = args
             .path
@@ -498,7 +499,7 @@ impl Conversation {
             }
             *tool = Tool {
                 status,
-                title: title.to_owned(),
+                title,
                 locations,
                 path,
             };
@@ -506,13 +507,13 @@ impl Conversation {
         } else {
             let tool = Tool {
                 status,
-                title: title.to_owned(),
+                title,
                 locations,
                 path,
             };
             let mut first = tool_update(id, &tool);
             first["sessionUpdate"] = json!("tool_call");
-            first["kind"] = json!(tool_kind(name));
+            first["kind"] = json!(kind);
             self.tools.insert(id.to_owned(), tool);
             first
         };
@@ -536,19 +537,18 @@ impl Conversation {
                 tool.path.clone(),
             )
         } else {
-            self.tools.insert(
-                id.to_owned(),
-                Tool {
-                    status,
-                    title: name.to_owned(),
-                    locations: Vec::new(),
-                    path: None,
-                },
-            );
-            (
-                json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":name, "kind":tool_kind(name), "status":status.wire()}),
-                None,
-            )
+            let (title, kind) = label_and_kind(name);
+            let tool = Tool {
+                status,
+                title,
+                locations: Vec::new(),
+                path: None,
+            };
+            let mut first = tool_update(id, &tool);
+            first["sessionUpdate"] = json!("tool_call");
+            first["kind"] = json!(kind);
+            self.tools.insert(id.to_owned(), tool);
+            (first, None)
         };
         let text = |text: String| json!({"type":"content", "content":{"type":"text", "text":text}});
         // An edit's diff shows as a diff, then what pi said about it.
@@ -646,14 +646,25 @@ fn tool_update(id: &str, tool: &Tool) -> Value {
     json!({"sessionUpdate":"tool_call_update", "toolCallId":id, "title":tool.title, "status":tool.status.wire(), "locations":tool.locations})
 }
 
-fn tool_kind(name: &str) -> &'static str {
-    match name {
-        "read" => "read",
-        "find" | "grep" | "ls" => "search",
-        "edit" | "write" => "edit",
-        "bash" => "execute",
-        _ => "other",
-    }
+fn label_and_kind(name: &str) -> (String, &'static str) {
+    let (label, kind) = match name {
+        "read" => ("Read file", "read"),
+        "find" => ("Find files", "search"),
+        "grep" => ("Search files", "search"),
+        "ls" => ("List files", "read"),
+        "edit" => ("Edit file", "edit"),
+        "write" => ("Write file", "edit"),
+        "bash" => ("Run command", "execute"),
+        "tool_search" => ("Find tools", "search"),
+        "list_mcp_resources" => ("List MCP resources", "read"),
+        "list_mcp_resource_templates" => ("List MCP resource templates", "read"),
+        "read_mcp_resource" => ("Read MCP resource", "fetch"),
+        _ => (name, "other"),
+    };
+    (
+        crate::native::tool_title::qualified_mcp(name).unwrap_or_else(|| label.to_owned()),
+        kind,
+    )
 }
 
 fn compaction_started() -> Value {
