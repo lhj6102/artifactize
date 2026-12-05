@@ -660,6 +660,15 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                         );
                         order.push("exit");
                     }
+                    "edit" if status == Some(ToolStatus::Running) => {
+                        assert!(matches!(content.unwrap().as_slice(), [
+                            ToolContent::Content { content: ContentBlock::Image { data: None, .. } },
+                            ToolContent::Content { content: ContentBlock::Resource { blob: None, uri, .. } },
+                            ToolContent::Content { content: ContentBlock::Audio { data: Some(audio), .. } },
+                        ] if uri == "tool-big.bin" && audio == "d2F2"),
+                            "ACP-TOOL-CONTENT / ACP-REDACTED: rich replacement content keeps order without secret-bearing or oversized data");
+                        order.push("media update");
+                    }
                     "edit" => {
                         assert_eq!(
                             content,
@@ -745,6 +754,7 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                 "exit",
                 "edit",
                 "permission",
+                "media update",
                 "cleared",
                 "unannounced",
                 "done"
@@ -1934,7 +1944,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
             _ => None,
         }).collect();
         assert!(output.starts_with("built with ") && !output.contains(SECRET), "ACP-TOOL-CONTENT: a replayed command's output, redacted: {output:?}");
-        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, exit: Some(exit), .. } if call_id == "old-command" && exit.exit_code == Some(0))), "ACP-TOOL-CONTENT: a replayed command's exit code");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, exit: Some(exit), content: None, .. } if call_id == "old-command" && exit.exit_code == Some(0))), "ACP-TOOL-CONTENT: a replayed command's exit code");
         let edit = loaded.history.iter().find_map(|event| match event {
             SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-edit" => Some(content.clone()),
             _ => None,
@@ -2544,6 +2554,16 @@ fn claude_signs_in_and_out_with_its_own_commands() {
         ran("status") >= 4,
         "ACP-OWNS: each status read ran Claude Code's own `auth status`"
     );
+    let workspace = root.path().join("workspace").canonicalize().unwrap();
+    let statuses = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "auth" && entry["detail"][1] == "status");
+    for status in statuses {
+        assert!(
+            in_allocated_probe(status, &workspace),
+            "ACP-PROBES-ISOLATED: Claude's native status uses an allocated probe directory"
+        );
+    }
     assert_eq!(ran("logout"), 1, "ACP-OWNS: Claude Code's own logout ran");
     assert!(!root.path().join("claude-signed-in").exists());
 }

@@ -1703,6 +1703,7 @@ async fn install_pinned_npm(
         tool: process::Installer::Npm,
         args,
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };
@@ -1755,6 +1756,7 @@ async fn install_pinned_uv(
             venv_dir.as_os_str().to_owned(),
         ],
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: VENV_CREATE_TIMEOUT,
     };
@@ -1783,6 +1785,7 @@ async fn install_pinned_uv(
         tool: process::Installer::Uv,
         args,
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };

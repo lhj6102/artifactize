@@ -553,6 +553,13 @@ fn tool_content_events(
         }})
     );
     update(
+        json!({"sessionUpdate":"tool_call_update", "toolCallId":"edit", "status":"in_progress", "content":[
+            {"type":"content", "content":{"type":"image", "mimeType":"image/png", "data":STANDARD.encode(format!("Tool image containing {secret}"))}},
+            {"type":"content", "content":{"type":"resource", "resource":{"uri":"tool-big.bin", "blob":"Ymxv".repeat(512 * 1024)}}},
+            {"type":"content", "content":{"type":"audio", "mimeType":"audio/wav", "data":"d2F2"}},
+        ]}),
+    );
+    update(
         json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","content":[]}),
     );
     update(

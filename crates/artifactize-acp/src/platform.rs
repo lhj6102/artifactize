@@ -12,6 +12,7 @@ pub mod path_serde;
 pub mod paths;
 mod process_start;
 pub mod program;
+pub(crate) mod runtime_inputs;
 mod script_parent;
 pub(crate) mod script_stage;
 

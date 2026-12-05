@@ -114,6 +114,19 @@ fn codex_reopens_saved_sessions_without_reusing_an_unproven_daemon() {
         ["Appended after replay began"],
         "ACP-SAVED-SESSIONS: the native conversation advances while replay still reads its frozen cursor"
     );
+    let recorded = |op| {
+        entries
+            .iter()
+            .filter(move |record| record["operation"] == op)
+            .map(|record| &record["detail"])
+    };
+    let resumed = recorded("codex-attach-process")
+        .find(|record| record["id"] == THREAD)
+        .unwrap();
+    assert!(
+        recorded("codex-history-process").all(|process| *process == resumed["pid"]),
+        "ACP-SAVED-SESSIONS: replay and the later attach share the same live, adapter-owned app server"
+    );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
         std::fs::read_to_string(home.join("config.toml")).unwrap(),
@@ -187,6 +200,11 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         "ACP-CODEX-MODES: start the workspace in the allowed active profile"
     );
     assert!(selected.get("sandbox").is_none());
+    assert_eq!(selected["approvalPolicy"], "on-request");
+    assert_eq!(
+        selected["approvalsReviewer"], "user",
+        "ACP-CODEX-MODES: active profile startup uses the configured approval reviewer before any turn"
+    );
     assert_eq!(start["sandbox"], "workspace-write");
     assert_eq!(start["approvalPolicy"], "on-request");
     assert_eq!(start["approvalsReviewer"], "auto_review");
@@ -467,12 +485,8 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "ACP-MESSAGE-CONTENT / ACP-REDACTED: replay keeps the user's image, separate replies, and the safe link without the secret-bearing URI: {:?}",
         loaded.history,
     );
-    drop(connection);
-    process.terminate().await;
-
-    // Use a fresh ACP connection to make a wire resume observable (not a cached attachment).
-    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
-    connection.initialize().await.unwrap();
+    // The first private app server already established a fixed view; continue through it,
+    // rather than connecting to the externally started terminal daemon or launching again.
     let resumed = connection
         .session_resume(THREAD, workspace, &[])
         .await

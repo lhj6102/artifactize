@@ -43,6 +43,7 @@ pub(crate) struct Install {
     pub tool: Installer,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    pub workspace: Option<PathBuf>,
     pub env: BTreeMap<OsString, OsString>,
     pub timeout: Duration,
 }
@@ -57,7 +58,17 @@ pub(crate) struct Output {
 const PROBE_OUTPUT_BYTES: u64 = 128 * 1024;
 
 fn installer_command(command: &Install) -> io::Result<process::ResolvedCommand> {
-    let env = platform::environment::for_child(&command.env);
+    let mut env = platform::environment::for_child(&command.env).into_owned();
+    let sources = Sources::discover(command.workspace.as_deref())?;
+    platform::environment::retain_path_entries(&mut env, |entry| {
+        platform::canonicalize(entry).is_ok_and(|target| {
+            [entry, target.as_path()].into_iter().all(|directory| {
+                sources.check(directory).is_ok()
+                    && platform::launch_source::checkout_root(directory)
+                        .is_ok_and(|root| root.is_none())
+            })
+        })
+    });
     let name = match command.tool {
         Installer::Npm => "npm",
         Installer::Uv => "uv",
@@ -450,6 +461,11 @@ pub(crate) async fn run_update(
         false,
     )
     .map_err(io::Error::other)?;
+    if verified.fingerprint.executable_sha256 != verified.executable.sha256() {
+        return Err(io::Error::other(
+            "Cannot verify this script-based agent updater in place. Use the installed package manager to update it.",
+        ));
+    }
     if verified.fingerprint.resolved_executable != program.canonical_path() {
         return Err(io::Error::other(
             "The installed ACP updater changed during admission.",

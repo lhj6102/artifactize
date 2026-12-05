@@ -44,6 +44,7 @@ fn respond(
         Wire::Socket(_) => "codex-shared-connect",
         Wire::Pipes { .. } => "codex-private-connect",
     };
+    let process = std::process::id();
     observe(kind, saved.clone())?;
     while let Some(message) = socket.read()? {
         let Message::Text(text) = message else {
@@ -84,6 +85,10 @@ fn respond(
                 if method == "thread/resume" {
                     reopened = true;
                     observe("codex-attach", params["threadId"].clone())?;
+                    observe(
+                        "codex-attach-process",
+                        json!({"id": params["threadId"], "pid": process}),
+                    )?;
                     observe("codex-resume-settings", params.clone())?;
                 } else if thread == *saved || thread == "another-saved-thread" {
                     reopened = true;
@@ -102,6 +107,7 @@ fn respond(
             }
             "thread/items/list" => {
                 observe("codex-history", params["threadId"].clone())?;
+                observe("codex-history-process", json!(process))?;
                 if params["cursor"].is_null() {
                     if appended_after_boundary {
                         // The continuing native conversation gained a new item after the

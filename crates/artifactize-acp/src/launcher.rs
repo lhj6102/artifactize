@@ -88,16 +88,20 @@ impl Sources {
         let workspace = workspace
             .map(platform::paths::canonical_target)
             .transpose()?;
-        let toplevel = match (&identity.worktree_path, &workspace) {
-            (Some(path), _) => Some(path.clone()),
-            (None, Some(path)) if platform::launch_source::checkout_root(path)?.is_some() => {
-                return Err(io::Error::other(
-                    "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
-                ));
-            }
-            _ => None,
-        };
-        let mut repository: Vec<_> = toplevel.into_iter().collect();
+        let enclosing = workspace
+            .as_deref()
+            .map(platform::launch_source::checkout_root)
+            .transpose()?
+            .flatten();
+        if identity.worktree_path.is_none() && enclosing.is_some() {
+            return Err(io::Error::other(
+                "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
+            ));
+        }
+        let mut repository: Vec<_> = enclosing
+            .into_iter()
+            .chain(identity.worktree_path.clone())
+            .collect();
         if let Some(common) = &identity.common_dir {
             repository.push(common.clone());
             for checkout in workspace::launch_worktrees(common)? {
@@ -420,6 +424,7 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
+            platform::runtime_inputs::native(&command)?;
             let executable =
                 Executable::from_file(&command, image).map_err(|error| error.to_string())?;
             // Catalog presets name the provider's direct CLI; other native entries must
@@ -540,7 +545,9 @@ impl Script<'_> {
                 })?
             }
         };
+        platform::runtime_inputs::native(&runtime_path)?;
         if matches!(self.runtime, Runtime::Python) {
+            platform::runtime_inputs::python(&runtime_path)?;
             platform::image::reject_python_path_override(&runtime_path)
                 .map_err(|error| error.to_string())?;
         }
