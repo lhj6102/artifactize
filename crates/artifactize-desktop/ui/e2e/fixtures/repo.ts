@@ -176,16 +176,16 @@ export function verify(fixture: Fixture, repo = fixture.repo, status = 0, ...arg
   return cliJson<{ id: string }>(fixture, ["verify", "--all", "--wait", ...args], repo, [status]).id;
 }
 
-/** Start verifying every Artifact of `repo` and wait until its Run waits for a person on at
- * least `signoffs` sign-offs: the sign-off grace is set so long that it stays open until the
- * scenario signs off. */
-export async function verifyWaiting(fixture: Fixture, repo = fixture.repo, signoffs = 1): Promise<string> {
+/** Start verifying every Artifact of `repo` and wait until its Run waits for a person, with at
+ * least `waiting` of its requests waiting: the sign-off grace is set so long that it stays open
+ * until the scenario signs off. */
+export async function verifyWaiting(fixture: Fixture, repo = fixture.repo, waiting = 1): Promise<string> {
   runProgramOk(cli(), ["--state-dir", fixture.state, "limits", "--signoff-idle-grace", "86400"], { env: environment(fixture) });
   const { run } = cliJson<{ run: string }>(fixture, ["verify", "--all"], repo);
   const deadline = Date.now() + 60000;
   for (;;) {
     const shown = cliJson<{ status: string; requests: Saved[] }>(fixture, ["run", "show", run], repo);
-    if (shown.status === "WAITING_HUMAN" && shown.requests.filter((saved) => saved.status === "DEFERRED").length >= signoffs) return run;
+    if (shown.status === "WAITING_HUMAN" && shown.requests.filter((saved) => saved.status === "DEFERRED").length >= waiting) return run;
     if (shown.status !== "RUNNING" && shown.status !== "WAITING_HUMAN") throw new Error(`Run ${run} ended ${shown.status} before it waited for a person`);
     if (Date.now() > deadline) throw new Error(`Run ${run} did not wait for a person`);
     await new Promise((done) => setTimeout(done, 50));

@@ -56,6 +56,7 @@ export const scenarios: Scenario[] = [
         { name: "Agents", selected: true },
         { name: "Usage", selected: false },
         { name: "Review", selected: false },
+        { name: "Notifications", selected: false },
         { name: "Remote store", selected: false },
       ]);
       const group = (name: string) => shown.entries.filter((entry) => entry.group === name).map((entry) => entry.name);

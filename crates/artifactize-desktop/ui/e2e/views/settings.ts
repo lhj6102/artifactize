@@ -100,7 +100,7 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Agents" | "Usage" | "Review" | "Remote store"): Promise<Shown> {
+  async tab(name: "Agents" | "Usage" | "Review" | "Notifications" | "Remote store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
   }
@@ -113,6 +113,19 @@ export class Settings {
       return shown ? [...shown.querySelectorAll("tbody tr")].map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent?.trim() ?? "")) : null;
     }, SETTINGS, name);
     return (await until(this.browser, read, (rows) => !!rows && ok(rows), what))!;
+  }
+
+  /** Whether the Notifications tab's one choice is on (J-SET-NOTIFY). */
+  async notifies(): Promise<boolean> {
+    return this.browser.$(SETTINGS).$('#settings-panel-notifications input[type="checkbox"]').isSelected();
+  }
+
+  /** Click the Notifications tab's one choice: it turns over. */
+  async toggleNotify(): Promise<boolean> {
+    const before = await this.notifies();
+    await this.browser.$(SETTINGS).$('#settings-panel-notifications input[type="checkbox"]').click();
+    await holds(this.browser, async () => (await this.notifies()) !== before, "the notification choice turned over");
+    return !before;
   }
 
   /** Click the row `name` of the Agents tab's list (an agent, an API provider, or Add from

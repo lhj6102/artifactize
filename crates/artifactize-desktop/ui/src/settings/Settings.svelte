@@ -1,13 +1,15 @@
 <script lang="ts">
   // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
   // custom agents and providers and the models each lists; Usage what Chat and Agent evals cost;
-  // Review holds the sign-off idle grace; Remote store holds the shared review store. Secrets are never shown; a typed key or token
+  // Review holds the sign-off idle grace; Notifications holds whether Chat's turns reach the
+  // system's notifications (J-SET-NOTIFY); Remote store holds the shared review store. Secrets are never shown; a typed key or token
   // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { useIpc } from "../ipc/client";
   import { useCommands } from "../shell/commands.svelte";
   import AgentsTab from "./AgentsTab.svelte";
+  import NotificationsTab from "./NotificationsTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
   import ReviewTab from "./ReviewTab.svelte";
   import UsageTab from "./UsageTab.svelte";
@@ -25,6 +27,7 @@
     { id: "agents", label: "Agents" },
     { id: "usage", label: "Usage" },
     { id: "review", label: "Review" },
+    { id: "notifications", label: "Notifications" },
     { id: "remote", label: "Remote store" },
   ] as const;
 
@@ -79,6 +82,10 @@
   {:else if app.settingsTab === "usage"}
     <div class="dialog-body" id="settings-panel-usage" role="tabpanel" aria-labelledby="settings-tab-usage">
       <UsageTab />
+    </div>
+  {:else if app.settingsTab === "notifications"}
+    <div class="dialog-body" id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications">
+      <NotificationsTab />
     </div>
   {:else if app.settingsTab === "remote"}
     <div class="dialog-body" id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote">
