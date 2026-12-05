@@ -126,7 +126,7 @@
 </figure>
 
 <figure class="figure">
-<div class="stage" style="--w: 1280; --h: 460">
+<div class="stage" style="--w: 1280; --h: 700">
 <div class="stage-inner">
 <div class="m-window">
   <header class="m-bar">
@@ -143,6 +143,8 @@
       <h2>Keyboard shortcuts</h2>
       <p class="m-section-label" style="margin: 0 0 6px">Pane</p>
       <dl class="m-kv m-scrolls" style="grid-template-columns: max-content 1fr"><dt style="text-align: left"><span class="m-kbd">↑</span> <span class="m-kbd">↓</span></dt><dd>Move through the branches and the timelines of expanded branches</dd><dt style="text-align: left"><span class="m-kbd">j</span> <span class="m-kbd">k</span></dt><dd>The same as ↓ and ↑</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+B</span></dt><dd>Show or hide the Pane</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+K</span></dt><dd>Open the command palette</dd><dt style="text-align: left"><span class="m-kbd">→</span></dt><dd>Expand the selected branch, or enter its timeline</dd><dt style="text-align: left"><span class="m-kbd">←</span></dt><dd>Step back out of the timeline, or fold the branch</dd><dt style="text-align: left"><span class="m-kbd">↓</span></dt><dd>Past a timeline's oldest entry, bring older Runs</dd><dt style="text-align: left"><span class="m-kbd">Enter</span></dt><dd>Move into the Main area</dd><dt style="text-align: left"><span class="m-kbd">/</span> <span class="m-kbd">Ctrl+F</span></dt><dd>Focus the Search</dd><dt style="text-align: left"><span class="m-kbd">↑</span> <span class="m-kbd">↓</span></dt><dd>In the Search: choose a suggestion</dd><dt style="text-align: left"><span class="m-kbd">Tab</span> <span class="m-kbd">Enter</span></dt><dd>In the Search: take the chosen suggestion, or the first</dd><dt style="text-align: left"><span class="m-kbd">Esc</span></dt><dd>In the Search: close the suggestions, then put back <code>sort:recent</code>, then return to the list</dd></dl>
+      <p class="m-section-label" style="margin: 8px 0 6px">Window</p>
+      <dl class="m-kv" style="grid-template-columns: max-content 1fr"><dt style="text-align: left"><span class="m-kbd">Ctrl+K</span> <span class="m-kbd">F1</span></dt><dd>Command palette</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+1 / 2 / 3</span></dt><dd>Show Chat, Verify or Review</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+B</span></dt><dd>Show or hide the Pane</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+,</span></dt><dd>Settings, and back</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+O</span></dt><dd>Open a request by ID</dd><dt style="text-align: left"><span class="m-kbd">/</span></dt><dd>Search the branches</dd><dt style="text-align: left"><span class="m-kbd">Ctrl+R</span> <span class="m-kbd">F5</span></dt><dd>Refresh</dd><dt style="text-align: left"><span class="m-kbd">?</span></dt><dd>These shortcuts</dd><dt style="text-align: left"><span class="m-kbd">q</span></dt><dd>Quit</dd></dl>
       <div class="m-dialog-actions"><span class="m-button">Close</span></div>
     </div>
     <div class="m-dialog" style="top: 32px; left: 74%; width: 320px">
@@ -155,7 +157,7 @@
 </div>
 <span class="callout" style="left: 130px; top: 34px">17</span>
 </div>
-<figcaption>Stage 1280 × 460. Help with the Pane focused (left) and with Settings focused (right), shown side by side here; the app opens one, for what has focus.</figcaption>
+<figcaption>Stage 1280 × 700. Help with the Pane focused (left) and with Settings focused (right), shown side by side here; the app opens one, for what has focus.</figcaption>
 </figure>
 
 <figure class="figure">
@@ -187,7 +189,7 @@
         <div class="m-find drop" style="--field-left: 648px">
           <ul class="m-found">
             <li><span class="m-icon i-green tone-green"></span><span>desktop</span></li>
-            <li class="active"><span class="m-icon i-green tone-green"></span><span>desktop-design</span></li>
+            <li><span class="m-icon i-green tone-green"></span><span>desktop-design</span></li>
             <li><span class="m-icon i-green tone-green"></span><span>desktop-ui</span></li>
             <li><span class="m-icon i-green tone-green"></span><span>desktop-ui / follows-design</span></li>
             <li><span class="m-icon i-green tone-green"></span><span>docs / describes-cli</span></li>
@@ -205,7 +207,7 @@
 
 <ol class="notes">
   <li><span class="n">5</span><div><b>Find field</b><span>A click on the find icon among the stage header's tools turns it into the field in the same place, focused, the tools left of it moving left: a monospace input with the editing outline. Esc, or a click outside it, gives the icon back.</span></div></li>
-  <li><span class="n">11</span><div><b>Text typed</b><span>Under the field, on its left edge, raised over the canvas: the Artifacts and evals whose names contain the text, ignoring case (here <i>DES</i> finds what <i>des</i> would), in the graph's order, an eval as <i>{Artifact} / {eval}</i>, matched by its own name; here desktop-design is the chosen row, on the selection background; past the first 50, one line under the rows says how many more match.</span></div></li>
+  <li><span class="n">11</span><div><b>Text typed</b><span>Under the field, on its left edge, raised over the canvas: the Artifacts and evals whose names contain the text, ignoring case (here <i>DES</i> finds what <i>des</i> would), in the graph's order, an eval as <i>{Artifact} / {eval}</i>, matched by its own name; no row is chosen yet, as when the list appears (↑ and ↓ choose one, drawn on the selection background); past the first 50, one line under the rows says how many more match.</span></div></li>
 </ol>
 
 <figure class="figure">
