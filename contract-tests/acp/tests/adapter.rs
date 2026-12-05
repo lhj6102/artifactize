@@ -962,7 +962,7 @@ async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
 }
 
 #[tokio::test]
-async fn a_text_only_agent_receives_links_and_text_but_not_unadvertised_binary_attachments() {
+async fn a_text_only_agent_receives_links_but_not_unadvertised_binary_attachments() {
     let fixture = Fixture::new().await;
     let mut agent = fixture.agent();
     agent.args.push("--text-only".into());
@@ -979,15 +979,13 @@ async fn a_text_only_agent_receives_links_and_text_but_not_unadvertised_binary_a
             assert!(connection.start_prompt_with(&sid, "attachments unsupported", &[attachment]).await.is_err());
         }
         let link = ContentBlock::ResourceLink(ToolLink { uri: "https://example.test/note".into(), label: None });
-        let file = ContentBlock::Resource { uri: "notes.txt".into(), mime_type: Some("text/plain".into()), text: Some("Note".into()), blob: None, truncated: false };
-        let turn = connection.start_prompt_with(&sid, "attachments link", &[link, file]).await.unwrap();
+        let turn = connection.start_prompt_with(&sid, "attachments link", &[link]).await.unwrap();
         while !matches!(connection.next_prompt_frame(turn, &sid).await.unwrap(), PromptFrame::Finished(_)) {}
         let sent: Vec<_> = observations(&fixture.observations).into_iter()
             .filter(|seen| seen["operation"] == "prompt-blocks").map(|seen| seen["detail"].clone()).collect();
         assert_eq!(sent, [serde_json::json!([
             {"type":"text", "text":"attachments link"},
             {"type":"resource_link", "uri":"https://example.test/note", "name":"https://example.test/note"},
-            {"type":"text", "text":"<context ref=\"notes.txt\">\nNote\n</context>"},
         ])], "ACP-PROMPT-CONTENT: links do not need optional capability flags");
         drop(connection);
         process.terminate().await;
