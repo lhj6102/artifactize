@@ -26,14 +26,14 @@
     readonly jobs = new Jobs();
     readonly viewers = new SvelteMap<number, Presence>();
     review: Review;
+    /** What the overlay's issues field holds and has not added: its own until Add. */
+    typed = $state("");
     constructor(id: string) { this.review = $state(new Review(id, this.jobs)); }
   }
   const [getPetState, setPetState] = createContext<PetState>();
   setPetState(new PetState(untrack(() => request)));
   const pet = getPetState();
   const caret = new IssuesCaret();
-  /** What the overlay's issues field holds and has not added: its own until Add. */
-  let typed = $state("");
   const review = $derived(pet.review);
   const view = $derived(review.view);
   const { viewers } = pet;
@@ -46,13 +46,13 @@
   async function show(id: string) {
     if (pet.review.id !== id) {
       pet.review = new Review(id, pet.jobs);
-      typed = "";
+      pet.typed = "";
     }
     await pet.review.load();
   }
 
   async function submit() {
-    await review.submit(typed);
+    await review.submit(pet.typed);
   }
 
   function open() {
@@ -96,7 +96,7 @@
         <ReviewPoints {review} compact ready={caret.ready} insert={(text) => caret.insert(text)} />
       {/if}
       <Issues {review} compact />
-      <IssuesBox {review} {caret} compact bind:typed>
+      <IssuesBox {review} {caret} compact bind:typed={pet.typed}>
         {#snippet after()}
           <button class="button small point" class:off={pointer === null} aria-pressed={pointer?.pointing ?? false} disabled={pointer === null} onclick={() => pointer && void emit(ARM, { session: pointer.session })}><Icon name="point" />Point</button>
         {/snippet}
@@ -104,7 +104,7 @@
       {#if pointer === null}<p class="why">Open {view.artifact} in a viewer to point.</p>{/if}
       {#if review.notice?.error}<p class="error" role="status">{review.notice.text}</p>{/if}
       <div class="decision">
-        <DecisionBar {review} {typed} compact onsubmit={() => void submit()} />
+        <DecisionBar {review} typed={pet.typed} compact onsubmit={() => void submit()} />
       </div>
     {:else if view}
       <p class="why">{review.settled ? "Submitted." : "This review is no longer claimed here."}</p>
