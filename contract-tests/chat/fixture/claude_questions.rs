@@ -1,10 +1,18 @@
-use std::io::{BufRead, Write};
+use std::{
+    io::{BufRead, Write},
+    path::Path,
+};
 
 use serde_json::{Value, json};
 
-use super::{Result, receive, send};
+use super::{Result, receive, send, wait_for_file};
 
-pub(super) fn ask(turn: &Value, input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
+pub(super) fn ask(
+    turn: &Value,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    root: &Path,
+) -> Result<()> {
     let session = &turn["session_id"];
     send(
         output,
@@ -27,17 +35,27 @@ pub(super) fn ask(turn: &Value, input: &mut impl BufRead, output: &mut impl Writ
     let response = receive(input)?.ok_or("the agent did not get a question response")?;
     assert_eq!(response["response"]["request_id"], "question");
     let decision = &response["response"]["response"];
-    let text = match decision["behavior"].as_str() {
-        Some("allow") => {
-            assert_eq!(
-                decision["updatedInput"]["answers"]["Choose the inputs"],
-                "First, Second, \"private, reply\""
-            );
-            "The question was answered."
-        }
-        Some("deny") => "The question was cancelled.",
+    let behavior = decision["behavior"]
+        .as_str()
+        .ok_or("missing native question action")?;
+    let text = match behavior {
+        "allow" => "The question was answered.",
+        "deny" => "The question was cancelled.",
         _ => return Err("expected an answer or cancellation".into()),
     };
+    let prompt = turn["message"]["content"].to_string();
+    if let Some(case) = ["race", "dismiss"]
+        .into_iter()
+        .find(|case| prompt.contains(&format!("question case: {case}")))
+    {
+        std::fs::write(
+            root.join(format!("question-{case}-decision")),
+            serde_json::to_vec(&json!({
+                "behavior": behavior, "answer": decision["updatedInput"]["answers"]["Choose the inputs"],
+            }))?,
+        )?;
+        wait_for_file(&root.join(format!("question-{case}-finish")));
+    }
     send(
         output,
         json!({"type":"stream_event", "session_id":session, "event":{

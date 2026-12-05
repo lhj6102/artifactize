@@ -120,9 +120,36 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
     use artifactize_chat_client::{Target, settings::AgentAvailability};
 
     let mut fixture = Fixture::start().await;
-    for marker in ["session-state", "prepared-session"] {
+    for marker in ["session-state", "prepared-session", "try-prepare-tool"] {
         std::fs::write(fixture.worktree.join(marker), "").unwrap();
     }
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::ConfigurePlugins {
+                plugins: vec![Plugin {
+                    name: "prepare_peer".into(),
+                    command: support::native_fixture(),
+                    args: vec![
+                        "mcp".into(),
+                        fixture
+                            .root
+                            .path()
+                            .join("unused-mcp-gate")
+                            .to_str()
+                            .unwrap()
+                            .into(),
+                        fixture.observations.to_str().unwrap().into(),
+                        "ordinary".into()
+                    ],
+                    env: Default::default(),
+                    skills: Vec::new(),
+                }],
+            })
+            .await
+            .unwrap(),
+        Reply::Accepted
+    ));
     let target = fixture.configure_agent().await;
     let Target::Acp { agent, .. } = &target else {
         unreachable!()
@@ -178,6 +205,72 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
         fixture.client.call(prepare()).await.unwrap(),
         Reply::Accepted
     ));
+    let opening = support::wait_for_view(&fixture.client, &session.id, |view| {
+        view.agent
+            .commands
+            .iter()
+            .any(|command| command.name == "compact")
+            && view
+                .live_config_options
+                .iter()
+                .any(|option| option.id == "model" && option.current_value == "small")
+    })
+    .await;
+    assert!(opening.turns.is_empty());
+    let cache = || async {
+        let Reply::AgentCatalogues(catalogues) = fixture
+            .client
+            .call(Request::CachedAgentCatalogues)
+            .await
+            .unwrap()
+        else {
+            panic!("cached ACP catalogue")
+        };
+        let AgentAvailability::Ready {
+            models,
+            config_options,
+            ..
+        } = &catalogues[agent]
+        else {
+            panic!("ready agent catalogue")
+        };
+        (
+            models
+                .iter()
+                .map(|model| model.slug.to_string())
+                .collect::<Vec<_>>(),
+            config_options
+                .iter()
+                .find(|option| option.id == "model")
+                .unwrap()
+                .current_value
+                .clone(),
+        )
+    };
+    assert_eq!(
+        cache().await,
+        (vec!["small".to_owned(), "large".to_owned()], "small".into()),
+        "CC-CATALOGUE: the session open populates the cache before any later update"
+    );
+    let tool_admission = support::wait_for(|| {
+        fixture
+            .observations()
+            .into_iter()
+            .find(|row| row["role"] == "agent-prepare-tool-result")
+    })
+    .await;
+    assert_eq!(
+        tool_admission["denied"], true,
+        "CD-PREPARED-CHAT: the prepared agent's MCP tool call was refused"
+    );
+    assert!(
+        !fixture
+            .observations()
+            .iter()
+            .any(|row| row["method"] == "session/prompt" || row["role"] == "plugin-call"),
+        "neither a prompt nor the tool call reached its peer in preparation"
+    );
+    std::fs::write(fixture.worktree.join("release-prepared-catalogue"), "").unwrap();
     let ready = |view: &artifactize_chat_client::View| {
         view.agent
             .commands
@@ -193,8 +286,19 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
         view.turns.is_empty(),
         "commands and updated config arrive without any prompt"
     );
-    fixture.post(&session.id, "/compact keep the plan").await;
-    fixture.settled(&session.id, 1).await;
+    assert_eq!(
+        cache().await,
+        (
+            vec!["large".to_owned(), "review".to_owned()],
+            "large".into()
+        ),
+        "CC-CATALOGUE: a distinct later update replaces the opening model choices"
+    );
+    fixture
+        .post(&session.id, "/compact keep the plan plugin fixture")
+        .await;
+    let first = fixture.settled(&session.id, 1).await;
+    assert_eq!(first.turns[0].state, TurnState::Completed);
     let observations = fixture.observations();
     assert_eq!(
         observations
@@ -204,10 +308,26 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
         1,
         "the first prompt reuses the opened session"
     );
-    assert!(
-        !observations
+    assert!(!observations.iter().any(|row| matches!(
+        row["method"].as_str(),
+        Some("session/load" | "session/resume")
+    )));
+    assert_eq!(
+        observations
             .iter()
-            .any(|row| row["method"] == "session/load")
+            .filter(|row| row["role"] == "prompt")
+            .map(|row| row["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["/compact keep the plan plugin fixture"],
+        "CD-PREPARED-CHAT: the sole agent prompt is the real first Send"
+    );
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|row| row["role"] == "plugin-call")
+            .count(),
+        1,
+        "positive control: the same plugin is callable during the agent's first prompt"
     );
 
     // Revoking trust releases an unused prepared session without sending it anything.
@@ -264,7 +384,7 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
             .iter()
             .map(|model| model.slug.as_str())
             .collect::<Vec<_>>(),
-        ["small", "large"]
+        ["large", "review"]
     );
     assert_eq!(
         config_options
@@ -294,6 +414,332 @@ async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
             .count(),
         2,
         "cache and Create are read without launching agents, even after restart"
+    );
+}
+
+async fn queue_preparation(fixture: &Fixture, id: &artifactize_chat_client::SessionId) {
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Prespawn { id: id.clone() })
+            .await
+            .unwrap(),
+        Reply::Accepted
+    ));
+}
+
+fn agent_pid(row: &Value) -> Option<u32> {
+    row["pid"].as_u64()?.try_into().ok()
+}
+
+#[tokio::test]
+async fn cd_prepared_chat_closes_ready_and_pending_agents() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    for pending in [false, true] {
+        let before = fixture.observations().len();
+        if pending {
+            std::fs::write(fixture.worktree.join("hold-agent-open"), "").unwrap();
+        }
+        let session = fixture.session(Some(target.clone())).await;
+        queue_preparation(&fixture, &session.id).await;
+        let signal = if pending {
+            "agent-open-waiting"
+        } else {
+            "agent"
+        };
+        let pid = support::wait_for(|| {
+            fixture
+                .observations()
+                .iter()
+                .skip(before)
+                .find(|row| row["role"] == signal)
+                .and_then(agent_pid)
+        })
+        .await;
+        if !pending {
+            support::wait_for_view(&fixture.client, &session.id, |view| {
+                view.agent
+                    .commands
+                    .iter()
+                    .any(|command| command.name == "compact")
+                    && view.turns.is_empty()
+            })
+            .await;
+        }
+        assert!(support::running(pid));
+        let removed = tokio::time::timeout(
+            LIMIT,
+            fixture.client.call(Request::Remove {
+                id: session.id.clone(),
+            }),
+        )
+        .await
+        .expect("closing Chat does not leave the agent hung on an unanswered open")
+        .unwrap();
+        assert!(
+            matches!(removed, Reply::Flag(true)),
+            "the public close succeeds with an agent preparing or ready"
+        );
+        if pending {
+            std::fs::write(fixture.worktree.join("release-agent-open"), "").unwrap();
+        }
+        support::wait_for(|| (!support::running(pid)).then_some(())).await;
+        assert!(
+            fixture
+                .client
+                .call(Request::Read {
+                    id: session.id.clone()
+                })
+                .await
+                .is_err(),
+            "CD-PREPARED-CHAT: neither the ready nor the late open can republish the closed session"
+        );
+        assert!(
+            !fixture
+                .observations()
+                .iter()
+                .skip(before)
+                .any(|row| row["method"] == "session/prompt")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cd_prepared_chat_retires_the_unused_agent_after_idle_expiry() {
+    use std::time::Duration;
+    // External watchdog: the real daemon retires unused prepared agents after a minute.
+    // Give its ordinary timer and process teardown time; no client request drives expiry.
+    const EXPIRY_WATCHDOG: Duration = Duration::from_secs(85);
+    const PROCESS_CHECK: Duration = Duration::from_millis(100);
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    queue_preparation(&fixture, &session.id).await;
+    support::wait_for_view(&fixture.client, &session.id, |view| {
+        view.agent
+            .commands
+            .iter()
+            .any(|command| command.name == "compact")
+            && view.turns.is_empty()
+    })
+    .await;
+    let pid = fixture
+        .observations()
+        .iter()
+        .find(|row| row["role"] == "agent")
+        .and_then(agent_pid)
+        .unwrap();
+    assert!(
+        support::running(pid),
+        "CD-PREPARED-CHAT: the real prepared agent started before idle expiry"
+    );
+    tokio::time::timeout(EXPIRY_WATCHDOG, async {
+        while support::running(pid) {
+            tokio::time::sleep(PROCESS_CHECK).await;
+        }
+    })
+    .await
+    .expect("CD-PREPARED-CHAT: the unused prepared process must exit while the user is idle");
+    assert!(
+        !fixture
+            .observations()
+            .iter()
+            .any(|row| row["method"] == "session/prompt")
+    );
+    assert!(
+        read(&fixture, &session.id).await.turns.is_empty(),
+        "expiry does not add or remove a Chat turn"
+    );
+    fixture
+        .post(&session.id, "First real prompt after expiry")
+        .await;
+    assert_eq!(
+        fixture.settled(&session.id, 1).await.turns[0].state,
+        TurnState::Completed
+    );
+}
+
+#[tokio::test]
+async fn cc_catalogue_create_uses_the_latest_target_of_the_exact_branch() {
+    use artifactize_chat_client::{ConfigCategory, ConfigSelection, Head, Place, Target};
+    let fixture = Fixture::start().await;
+    let workspace = &fixture.worktree;
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Git fixture setup: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "topic-a"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "core.hooksPath=",
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-m",
+        "Fixture initial branch",
+    ]);
+    git(&["branch", "topic-b"]);
+    git(&["branch", "unused"]);
+    let branch = |name: &str| Place::Git {
+        common: workspace.join(".git").canonicalize().unwrap(),
+        head: Head::Branch(name.into()),
+    };
+    let create_default = |name: &str| {
+        fixture.client.call(Request::CreateDefault {
+            workspace: workspace.clone(),
+            branch: Some(branch(name)),
+        })
+    };
+    let Target::Acp { agent, .. } = fixture.configure_agent().await else {
+        unreachable!()
+    };
+    let target = |model: &str| Target::Acp {
+        agent: agent.clone(),
+        config: vec![ConfigSelection {
+            id: "model".into(),
+            value: model.into(),
+            category: Some(ConfigCategory::Model),
+        }],
+    };
+    let save = |name: &str, model: &str| {
+        fixture.client.call(Request::Create {
+            workspace: workspace.clone(),
+            branch: Some(branch(name)),
+            target: Some(target(model)),
+        })
+    };
+    assert!(matches!(
+        save("topic-a", "a-older").await.unwrap(),
+        Reply::Session(_)
+    ));
+    git(&["switch", "topic-b"]);
+    assert!(matches!(
+        save("topic-b", "b-only").await.unwrap(),
+        Reply::Session(_)
+    ));
+    git(&["switch", "topic-a"]);
+    assert!(matches!(
+        save("topic-a", "a-newer").await.unwrap(),
+        Reply::Session(_)
+    ));
+    // Same directory, different branches. The newest target in the other branch must not
+    // leak into this one, and the old target in topic-a must not win either.
+    for (name, expected) in [
+        ("topic-b", Some(target("b-only"))),
+        ("topic-a", Some(target("a-newer"))),
+        ("unused", None),
+    ] {
+        git(&["switch", name]);
+        let Reply::Session(created) = create_default(name).await.unwrap() else {
+            panic!("create on {name}")
+        };
+        assert_eq!(
+            as_value!(created.target),
+            as_value!(expected),
+            "CC-CATALOGUE: exact branch default for {name}"
+        );
+    }
+    assert!(
+        fixture.observations().is_empty(),
+        "choosing a saved branch target does not start the agent"
+    );
+}
+
+#[tokio::test]
+async fn cc_catalogue_create_uses_none_then_a_known_default_without_discovery() {
+    let provider = support::provider::Discovery::hold_models().await;
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "held-catalogue",
+        |command, root, _| {
+            let empty_path = root.join("no-agent-commands");
+            std::fs::create_dir(&empty_path).unwrap();
+            command
+                .env("PATH", std::env::join_paths([empty_path]).unwrap())
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("ANTHROPIC_API_KEY")
+                .env("ARTIFACTIZE_GEMINI_BASE_URL", &provider.endpoint);
+        },
+    )
+    .await;
+    let discover = tokio::spawn({
+        let client = fixture.client.clone();
+        let workspace = fixture.worktree.clone();
+        async move {
+            client
+                .call(Request::DefaultTarget {
+                    workspace,
+                    branch: None,
+                })
+                .await
+        }
+    });
+    support::wait_for(|| (provider.requests() != 0).then_some(())).await;
+    let create = || {
+        fixture.client.call(Request::CreateDefault {
+            workspace: fixture.worktree.clone(),
+            branch: None,
+        })
+    };
+    let Reply::Session(cold) = tokio::time::timeout(LIMIT, create())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("create while the model discovery request is gated")
+    };
+    assert!(
+        cold.target.is_none(),
+        "CC-CATALOGUE: a cold session can be created with no known target"
+    );
+    assert!(
+        !discover.is_finished(),
+        "CreateDefault finishes while the independent discovery remains held"
+    );
+    assert_eq!(
+        provider.requests(),
+        1,
+        "only the explicitly requested model discovery reached the provider"
+    );
+    provider.release();
+    let Reply::DefaultTarget(Some(discovered)) = tokio::time::timeout(LIMIT, discover)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("positive control: the provider discovery returns its model")
+    };
+    let expected = as_value!(direct_target());
+    assert_eq!(as_value!(discovered), expected);
+    let Reply::Session(warm) = create().await.unwrap() else {
+        panic!("create with known default")
+    };
+    assert_eq!(
+        as_value!(warm.target),
+        as_value!(Some(direct_target())),
+        "CC-CATALOGUE: the previous discovery's default is used without any saved branch target"
+    );
+    assert_eq!(
+        provider.requests(),
+        1,
+        "using the known default does not discover it again"
     );
 }
 
@@ -1694,11 +2140,14 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
         "CC-MANY-CLIENTS: running state matches an attachment's running replay"
     );
     let replay = view_order(&view.turns[1]);
+    // The burst can land on either side of the replay cursor. This separate change is
+    // sent only after the late client read its replay, so it must arrive live.
+    std::fs::write(gate.with_extension("late-live"), "send a live change").unwrap();
     let mut live_second = Vec::new();
     loop {
         let event = next(&mut second).await;
         record_change(&mut live_second, &event);
-        if marker(&event) == Some("order-31") {
+        if marker(&event) == Some("order-32") {
             break;
         }
     }
@@ -1746,7 +2195,7 @@ async fn cc_attach_joins_replay_and_live_items_in_the_daemons_order_for_each_cli
                 _ => None,
             })
             .collect::<Vec<_>>(),
-        (0..=32).map(|i| format!("order-{i}")).collect::<Vec<_>>(),
+        (0..=33).map(|i| format!("order-{i}")).collect::<Vec<_>>(),
         "the fixture's full ordered burst reached the daemon"
     );
     assert_eq!(
@@ -3683,7 +4132,7 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 .env("PATH", std::env::join_paths([bin]).unwrap())
                 .env("CHAT_FIXTURE_CLAUDE_LOGIN", sign_in)
                 .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
-                .env("CHAT_FIXTURE_CLAUDE_QUESTIONS", "1");
+                .env("CHAT_FIXTURE_CLAUDE_QUESTIONS", root);
         },
     )
     .await;
@@ -3700,11 +4149,15 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
     assert!(matches!(next(&mut stream).await, Follow::Replay { .. }));
 
     for (turn, expected, prompt) in [
-        (1, QuestionStatus::Answered, "Ask me to choose the inputs"),
+        (
+            1,
+            QuestionStatus::Answered,
+            "Ask me to choose the inputs; question case: race",
+        ),
         (
             2,
             QuestionStatus::Cancelled,
-            "Ask again so I can cancel the question",
+            "Ask again so I can dismiss; question case: dismiss",
         ),
         (
             3,
@@ -3739,37 +4192,64 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             request: question_id.clone(),
             answers,
         };
+        let answers = |choices, text: &str| {
+            Some(vec![QuestionAnswer {
+                choices,
+                text: text.into(),
+            }])
+        };
+        let peer_action = |case: &str| {
+            let path = fixture
+                .root
+                .path()
+                .join(format!("question-{case}-decision"));
+            async move {
+                support::wait_for(|| {
+                    serde_json::from_slice::<Value>(&std::fs::read(&path).ok()?).ok()
+                })
+                .await
+            }
+        };
+        let finish = |case: &str| {
+            std::fs::write(
+                fixture.root.path().join(format!("question-{case}-finish")),
+                "",
+            )
+            .unwrap()
+        };
         if turn == 1 {
-            let wrong = other_client
-                .call(request(
+            let (a, b) = tokio::join!(
+                fixture.client.call(request(
                     session.id.clone(),
-                    Some(vec![QuestionAnswer {
-                        choices: vec![8],
-                        text: "".into(),
-                    }]),
-                ))
-                .await;
-            assert!(!matches!(wrong, Ok(Reply::Flag(true))));
-            let answers = vec![QuestionAnswer {
-                choices: vec![0, 1],
-                text: "private, reply".into(),
-            }];
-            assert!(accepted(
-                other_client
-                    .call(request(session.id.clone(), Some(answers)))
-                    .await
-                    .unwrap()
-            ));
-            assert!(
-                !accepted(
-                    fixture
-                        .client
-                        .call(request(session.id.clone(), None))
-                        .await
-                        .unwrap()
-                ),
-                "CD-QUESTION-ONCE: a second client cannot dismiss the accepted answer"
+                    answers(vec![0, 1], "private, reply")
+                )),
+                other_client.call(request(
+                    session.id.clone(),
+                    answers(vec![1], "other, reply")
+                )),
             );
+            let first_won = match (a.unwrap(), b.unwrap()) {
+                (Reply::Flag(true), Reply::Flag(false)) => true,
+                (Reply::Flag(false), Reply::Flag(true)) => false,
+                _ => panic!(
+                    "CD-QUESTION-ONCE: two clients racing valid answers get exactly one winner"
+                ),
+            };
+            let decision = peer_action("race").await;
+            assert_eq!(
+                decision["behavior"], "allow",
+                "the agent receives an answer, not dismissal"
+            );
+            assert_eq!(
+                decision["answer"],
+                if first_won {
+                    "First, Second, \"private, reply\""
+                } else {
+                    "Second, \"other, reply\""
+                },
+                "only the winning client's valid answer reaches the native agent"
+            );
+            finish("race");
         } else if turn == 2 {
             assert!(accepted(
                 other_client
@@ -3777,6 +4257,27 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                     .await
                     .unwrap()
             ));
+            let decision = peer_action("dismiss").await;
+            assert_eq!(
+                decision["behavior"], "deny",
+                "a dismissal reaches the question's native request"
+            );
+            assert!(decision["answer"].is_null());
+            observed(&mut stream, |event| matches!(event, Follow::Change {
+                item: Item::QuestionSettled { question_id: settled, status: QuestionStatus::Cancelled }, ..
+            } if settled == question_id)).await;
+            assert!(read(&fixture, &session.id).await.session.running);
+            assert!(
+                !accepted(
+                    fixture
+                        .client
+                        .call(request(session.id.clone(), answers(vec![0], "late reply")))
+                        .await
+                        .unwrap()
+                ),
+                "a second client cannot answer a dismissed question while the turn is still live"
+            );
+            finish("dismiss");
         } else {
             assert!(accepted(
                 other_client
@@ -3795,7 +4296,9 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
         ));
         assert!(ended.blocks.iter().any(|block| matches!(block, Block::Question { question_id: id, status, .. } if id == question_id && *status == expected)));
         assert!(
-            !as_value!(saved).to_string().contains("private, reply"),
+            ["private, reply", "other, reply", "late reply"]
+                .iter()
+                .all(|answer| !as_value!(&saved).to_string().contains(answer)),
             "CD-QUESTION-ONCE: Chat persists the status without the submitted answer"
         );
         assert!(

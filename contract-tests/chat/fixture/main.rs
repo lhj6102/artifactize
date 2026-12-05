@@ -122,10 +122,15 @@ fn claude_models() -> Result<()> {
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").is_some();
+    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").map(PathBuf::from);
+    if let Some(root) = &questions {
+        exit_with_fixture(&root.join("question-observations"));
+    }
     while let Some(request) = receive(&mut input)? {
-        if questions && request["type"] == "user" {
-            claude_questions::ask(&request, &mut input, &mut output)?;
+        if let Some(root) = &questions
+            && request["type"] == "user"
+        {
+            claude_questions::ask(&request, &mut input, &mut output, root)?;
             continue;
         }
         if request["type"] == "user"
@@ -224,6 +229,8 @@ fn agent() -> Result<()> {
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
     let reports_idle_config = cwd.join("prepared-session").is_file();
+    let hold_open = cwd.join("hold-agent-open").is_file();
+    let try_prepare_tool = cwd.join("try-prepare-tool").is_file();
     let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     // More saved history than a replay may show.
     let long_history = cwd.join("native-long-history").is_file();
@@ -305,6 +312,13 @@ fn agent() -> Result<()> {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
+                if hold_open {
+                    record(
+                        &mut observations,
+                        json!({"role":"agent-open-waiting", "pid":std::process::id()}),
+                    )?;
+                    wait_for_file(&cwd.join("release-agent-open"));
+                }
                 if saved && method != "session/new" {
                     assert_eq!(request["params"]["sessionId"], "fixture");
                     record(
@@ -385,25 +399,42 @@ fn agent() -> Result<()> {
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
                 }
-                if reports_idle_config {
-                    send(
-                        &mut output,
-                        state(
-                            json!({"sessionUpdate":"config_option_update","configOptions":[
-                                {"type":"select","id":"model","name":"Model","category":"model","currentValue":"large","options":[
-                                    {"value":"small","name":"Small"},{"value":"large","name":"Large"}
-                                ]}
-                            ]}),
-                        ),
-                    )?;
-                }
-                // Like an adapter that reports its session once the open reply is out.
+                // Commands can be observed independently of the separately gated configuration update.
                 if reports_state {
                     send(
                         &mut output,
                         state(
                             json!({"sessionUpdate":"available_commands_update","availableCommands":[
                                 {"name":"compact","description":"Compact the conversation","input":{"hint":"[instructions]"}}
+                            ]}),
+                        ),
+                    )?;
+                }
+                if try_prepare_tool {
+                    let server = servers
+                        .first()
+                        .ok_or("prepared agent did not receive its fixture relay")?;
+                    let (mut peer, tools) = PluginPeer::discover(server)?;
+                    let tool = tools
+                        .iter()
+                        .find(|tool| tool["description"] == "Fixture Task")
+                        .ok_or("fixture tool was not advertised to the prepared agent")?;
+                    let reply = peer.call_reply(&tool["name"], json!({}))?;
+                    record(
+                        &mut observations,
+                        json!({"role":"agent-prepare-tool-result", "denied":
+                        reply.get("error").is_some() || reply["result"]["isError"] == true}),
+                    )?;
+                }
+                if reports_idle_config {
+                    wait_for_file(&cwd.join("release-prepared-catalogue"));
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"config_option_update","configOptions":[
+                                {"type":"select","id":"model","name":"Model","category":"model","currentValue":"large","options":[
+                                    {"value":"large","name":"Large"},{"value":"review","name":"Review"}
+                                ]}
                             ]}),
                         ),
                     )?;
@@ -704,8 +735,10 @@ fn agent() -> Result<()> {
                     for index in 1..32 {
                         tool_block(&mut output, "order", index, "")?;
                     }
-                    wait_for_file(&gate.with_extension("finish"));
+                    wait_for_file(&gate.with_extension("late-live"));
                     tool_block(&mut output, "order", 32, "")?;
+                    wait_for_file(&gate.with_extension("finish"));
+                    tool_block(&mut output, "order", 33, "")?;
                 }
                 if let Some(secret) = std::env::var_os("FIXTURE_EXPLICIT") {
                     // Exercise both streaming disclosure and the agent stderr path.
@@ -984,7 +1017,7 @@ impl PluginPeer {
         ))
     }
 
-    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+    fn call_reply(&mut self, tool: &Value, arguments: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         send(
@@ -992,6 +1025,12 @@ impl PluginPeer {
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
         )?;
         let reply = receive(&mut self.input)?.ok_or("MCP call EOF")?;
+        assert_eq!(reply["id"], id);
+        Ok(reply)
+    }
+
+    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+        let reply = self.call_reply(tool, arguments)?;
         Ok(reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("missing tool result")
