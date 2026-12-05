@@ -2,8 +2,10 @@
 // omits, delivered to the actual UI target as the engine would (an option click as WebDriver
 // specifies it, Tab's focus move, pointer events at a point), and the test-only native
 // text-input device. It never calls app handlers or commands or reads app state.
-// The provider's special keys carry no modifier: Shift+Enter arrives as a plain Enter.
-type Input = { kind: "key"; key: "PageUp" | "PageDown" } | { kind: "key"; key: "Enter"; shift: true } | { kind: "click"; x: number; y: number }
+// The provider sends Enter without its modifier or composition flag.
+type Input = { kind: "key"; key: "PageUp" | "PageDown" }
+  | { kind: "key"; key: "Enter" } & ({ shift: true } | { composing: true })
+  | { kind: "click"; x: number; y: number }
   | { kind: "pointer"; phase: "down" | "move" | "up"; x: number; y: number; target?: string };
 
 /** WebDriver Element Click's option path targets its containing select. The
@@ -89,7 +91,7 @@ export async function dispatchInput(browser: WebdriverIO.Browser, input: Input):
       const keyCode = input.key === "PageUp" ? 33 : input.key === "PageDown" ? 34 : 13;
       const shiftKey = "shift" in input && input.shift;
       const send = (type: string, key: string, code: string, keyCode: number, shift: boolean) => target.dispatchEvent(new KeyboardEvent(type, {
-        key, code, keyCode, which: keyCode, shiftKey: shift, bubbles: true, cancelable: true,
+        key, code, keyCode, which: keyCode, shiftKey: shift, isComposing: "composing" in input, bubbles: true, cancelable: true,
       }));
       // A chord as WebDriver's key actions deliver it: the modifier goes down first and up last.
       if (shiftKey) send("keydown", "Shift", "ShiftLeft", 16, true);

@@ -42,6 +42,9 @@ pub(crate) struct SourceFile {
 
 /// The extension of a file of profiles.
 pub(crate) const PROFILES_EXTENSION: &str = "artfprofiles";
+/// Bound tokenizer memory and keep every source offset representable in a `Span`.
+pub(super) const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const SOURCE_TOO_LARGE: &str = "Definition source exceeds 16 MiB.";
 
 impl SourceFile {
     /// Whether it holds profiles rather than declarations.

@@ -467,7 +467,7 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
         if status == "YELLOW" {
             assert_eq!(
                 outcome["waiting_signoff_count"], 1,
-                "MCP-SIGNOFFS: YELLOW reports pending sign-off, not input_required"
+                "MCP-SIGNOFFS: YELLOW reports pending sign-off, not input_required; Task: {outcome}; Run: {audit}"
             );
             assert_eq!(
                 outcome["waiting_signoffs"][0]["eval"], "yellow/sign",
@@ -1428,7 +1428,7 @@ async fn an_inline_action_wait_returns_a_failure_before_other_machine_work_finis
         .await;
     assert_eq!(detail["evalId"], "bad/check");
     project.release();
-    settled(&host, run).await;
+    let saved = settled(&host, run).await;
     let final_summary = host
         .read(
             "LIB-RUN-SUMMARY",
@@ -1438,7 +1438,10 @@ async fn an_inline_action_wait_returns_a_failure_before_other_machine_work_finis
         .await;
     assert_eq!(final_summary["state"], "red");
     assert_eq!(final_summary["action"], "settled");
-    assert_eq!(final_summary["counts"]["BLOCKED"], 1);
+    assert_eq!(
+        final_summary["counts"]["BLOCKED"], 1,
+        "MCP-WAIT-FOR-ACTION: the downstream request is blocked in the settled summary; summary: {final_summary}; Run: {saved}"
+    );
     let blocked = final_summary["requests_needing_action"]
         .as_array()
         .unwrap()

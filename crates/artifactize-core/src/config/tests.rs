@@ -216,32 +216,6 @@ fn toml_definitions_ask_for_migration() {
 }
 
 #[test]
-fn a_chain_of_tool_aliases_deeper_than_macros_may_nest_is_refused_with_a_message() {
-    let chain = |links: usize| {
-        let mut text = String::from(
-            "tool t0 = {\n  agent ping = command(protocol = \"json\", command = \"curl\", args = [], description = \"Ping.\", input_schema = { type = \"object\" })\n}\n",
-        );
-        for link in 1..=links {
-            text.push_str(&format!("tool t{link} = t{}\n", link - 1));
-        }
-        text.push_str(&format!("artf app : t{links} = {{ path = \"docs/\" }}\n"));
-        text
-    };
-    let project = Project::new(&[("app.artf", &chain(4))]);
-    assert_eq!(
-        project.read().artifacts[&name("app")]
-            .views
-            .agent_tools
-            .len(),
-        1
-    );
-    // Deep enough to exhaust the stack without the bound; refused as input instead.
-    let project = Project::new(&[("app.artf", &chain(50_000))]);
-    let error = project.error();
-    assert!(error.contains("named definitions"), "{error}");
-}
-
-#[test]
 fn identical_tools_merge_and_different_ones_with_one_name_conflict() {
     let ping = |port: &str| {
         format!(
@@ -583,4 +557,39 @@ fn an_aspect_selects_any_number_of_unique_paths() {
         let error = project.error();
         assert!(error.contains("select must contain"), "{error}");
     }
+}
+
+#[test]
+fn deep_toolset_aliases_fail_at_the_declaration_edge() {
+    use std::fmt::Write;
+
+    let mut source = String::new();
+    // All aliases resolve and none refer to themselves. A normal worker stack must never
+    // be asked to unwind the entire chain just to report an invalid declaration.
+    for i in 0..1024 {
+        writeln!(source, "tool t{i} = t{}", i + 1).unwrap();
+    }
+    source.push_str("tool t1024 = files\nartf app : t0 = { path = \"docs/\" }\n");
+    let project = Project::new(&[("deep.artf", &source)]);
+    let error = project.error();
+    assert!(error.contains("Toolset aliases nest more than"), "{error}");
+    assert!(error.contains("deep.artf"), "{error}");
+}
+
+#[test]
+fn oversized_definition_reports_the_source_file() {
+    let project = Project::new(&[("large.artf", "")]);
+    let path = project.0.path().join(".artifactize/large.artf");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let error = project.error();
+    assert!(error.contains("large.artf"), "{error}");
+    assert!(
+        error.contains("Definition source exceeds 16 MiB"),
+        "{error}"
+    );
 }

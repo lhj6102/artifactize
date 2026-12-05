@@ -19,7 +19,7 @@ mod receipts {
     }
 }
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -86,17 +86,20 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        0 => {
-            tx.execute_batch(include_str!("store/schema.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        SCHEMA_VERSION => {}
-        _ => {
-            return Err(Error::Invalid(format!(
-                "Chat state uses unsupported schema {version}. Update the daemon."
-            )));
-        }
+    if version > SCHEMA_VERSION {
+        return Err(Error::Invalid(format!(
+            "Chat state uses unsupported schema {version}. Update the daemon."
+        )));
+    }
+    if version == 0 {
+        tx.execute_batch(include_str!("store/schema.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "CREATE TABLE chat_agent_catalogues(agent TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE chat_direct_defaults(backend TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())

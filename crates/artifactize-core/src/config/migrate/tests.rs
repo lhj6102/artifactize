@@ -162,28 +162,6 @@ fn old_plugins_name_their_namespace_and_declare_a_toolset() {
 }
 
 #[test]
-fn an_old_plugin_never_overwrites_a_file_whose_name_differs_only_in_case() {
-    let directory = project();
-    let plugin = directory.path().join(".artifactize/plugins/html");
-    fs::create_dir_all(&plugin).unwrap();
-    let manifest =
-        "type = \"html\"\ntitle = \"HTML\"\n[views.agent_tools.read]\nbuiltin = \"read\"\n";
-    fs::write(plugin.join("plugin.toml"), manifest).unwrap();
-    fs::write(plugin.join("HTML.artf"), "// kept\n").unwrap();
-
-    let error = migrate(directory.path()).unwrap_err().to_string();
-    assert!(error.contains("html.artf"), "{error}");
-    assert_eq!(
-        fs::read_to_string(plugin.join("HTML.artf")).unwrap(),
-        "// kept\n"
-    );
-    assert_eq!(
-        fs::read_to_string(plugin.join("plugin.toml")).unwrap(),
-        manifest
-    );
-}
-
-#[test]
 fn a_legacy_artifact_cannot_become_a_reserved_definition_filename() {
     let directory = project();
     let root = directory.path();
@@ -198,4 +176,65 @@ fn a_legacy_artifact_cannot_become_a_reserved_definition_filename() {
     );
     assert_eq!(fs::read_to_string(old).unwrap(), declaration);
     assert!(!root.join(".artifactize").exists());
+}
+
+#[test]
+fn a_legacy_plugin_cannot_overwrite_a_case_equivalent_toolset() {
+    let directory = project();
+    let plugin = directory.path().join(".artifactize/plugins/html");
+    fs::create_dir_all(&plugin).unwrap();
+    let manifest = "type = \"html\"\ntitle = \"HTML\"\n";
+    let authored = "tool html = { agent read = builtin(op = \"read\") }\n";
+    fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    fs::write(plugin.join("Html.artf"), authored).unwrap();
+
+    let error = migrate(directory.path()).unwrap_err().to_string();
+    assert!(
+        error.contains("A plugin file of this name already exists"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(plugin.join("Html.artf")).unwrap(),
+        authored
+    );
+    assert_eq!(
+        fs::read_to_string(plugin.join("plugin.toml")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn generated_shared_tools_do_not_reuse_a_case_equivalent_planned_filename() {
+    let directory = project();
+    let root = directory.path();
+    let first = root.join("docs/index.artf");
+    let second = root.join("docs/guide.md.artf");
+    for (name, path) in [("Tools", &first), ("guide", &second)] {
+        fs::write(
+            path,
+            format!("name = \"{name}\"\n[views.agent_tools.read]\nbuiltin = \"read\"\n"),
+        )
+        .unwrap();
+    }
+
+    let migration = migrate(root).unwrap();
+    assert_eq!(
+        migration.removed,
+        [
+            PathBuf::from("docs/guide.md.artf"),
+            PathBuf::from("docs/index.artf")
+        ]
+    );
+    let definitions = root.join(".artifactize");
+    assert!(
+        fs::read_to_string(definitions.join("Tools.artf"))
+            .unwrap()
+            .contains("artf Tools")
+    );
+    assert!(
+        fs::read_to_string(definitions.join("tools-2.artf"))
+            .unwrap()
+            .contains("Tools several Artifacts compose")
+    );
+    assert!(crate::config::read_workspace_config(root).is_ok());
 }

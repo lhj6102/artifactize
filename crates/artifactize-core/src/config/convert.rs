@@ -66,16 +66,14 @@ pub fn convert(
         bodies.push((old, body));
     }
     let mut converted = Converted::default();
-    // Names compare as a case-insensitive volume compares them, so a shared file never takes
-    // a name that differs from another written file's only in case.
-    let mut taken: BTreeSet<Vec<String>> = declarations
+    let taken: BTreeSet<_> = declarations
         .iter()
-        .map(|old| crate::platform::paths::case_path_key(&old.file))
+        .map(|old| crate::platform::paths::portable_path_key(&old.file))
         .collect();
-    let mut shared_file = |stem: &str, extension: &str| {
+    let shared_file = |stem: &str, extension: &str| {
         let mut file = PathBuf::from(format!("{stem}.{extension}"));
         let mut index = 2;
-        while !taken.insert(crate::platform::paths::case_path_key(&file)) {
+        while taken.contains(&crate::platform::paths::portable_path_key(&file)) {
             file = PathBuf::from(format!("{stem}-{index}.{extension}"));
             index += 1;
         }
@@ -959,7 +957,13 @@ fn ordered_arguments(fields: &Map<String, Value>, depth: usize, strings: Strings
                 "description" => Strings::Described,
                 _ => Strings::Plain,
             };
-            format!("{key} = {}", expression(value, depth + 1, mode))
+            let value = match (key.as_str(), value.as_str()) {
+                ("command", Some(command)) => {
+                    render::quote(&crate::platform::program_text(command))
+                }
+                _ => expression(value, depth + 1, mode),
+            };
+            format!("{key} = {value}")
         })
         .collect()
 }

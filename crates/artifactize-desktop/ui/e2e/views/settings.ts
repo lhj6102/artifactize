@@ -54,6 +54,17 @@ export class Settings {
     }, SETTINGS, LIST);
   }
 
+  /** Whether this value is exposed in Settings' text or a field, including a password field. */
+  exposes(value: string): Promise<boolean> {
+    return this.browser.execute((selector, secret) => {
+      const dialog = document.querySelector<HTMLElement>(selector);
+      if (!dialog) throw new Error("Settings is not open");
+      return dialog.innerText.includes(secret)
+        || [...dialog.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea")]
+          .some((field) => field.value.includes(secret) || field.placeholder.includes(secret));
+    }, SETTINGS, value);
+  }
+
   /** Settings once `ok` holds for it. */
   async until(ok: (shown: Shown) => boolean, what: string, timeout = 15000): Promise<Shown> {
     return (await until(this.browser, () => this.read(), (shown) => !!shown && ok(shown), what, timeout))!;

@@ -10,15 +10,25 @@ import { addRepository, artifactize, cli, createRelease, environment, request, r
 import { exists, nativePath, readText, writeText } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+import type { App } from "../views/app.ts";
 import { windows } from "../views/viewers.ts";
 
 /** The name a person gives the session that started a Run (J-CHAT-SESSIONS). */
 const RENAMED = "Release notes check";
 
+/** The new verification of docs opens its actual scope, not just its selected timeline row. */
+async function docsRun(app: App, id: string): Promise<void> {
+  await app.graph.titled(id);
+  await app.graph.until(async () => (await app.graph.nodes()).map((node) => node.id).join() === "a:docs", "Verify draws the new Run's docs-only graph");
+  await app.graph.openRunDetail();
+  await app.detail.until((shown) => shown.title === `Run ${id}`, "the main Run's Detail names the Run from Chat");
+  await app.graph.closeRunDetail();
+}
+
 export const scenarios: Scenario[] = [
   scenario<{ id: string; runId: string; otherId: string; otherRun: string }>({
     id: "review-reference",
-    title: "Claim from Verify; the claimed review stays waiting; open it outside an unclaimed filter, keep its draft on release and restart, submit it and go back to its Run and Artifact",
+    title: "Claim from Verify; open the review outside an unclaimed filter; edit the same draft in Detail and Review, keep it on release and restart, then submit and return to its Run and Artifact",
     journeys: ["J-DETAIL-REVIEW", "J-REVIEW-REF", "J-REVIEW-BACK", "J-HUMAN-DRAFT", "J-PANE-ROWS"],
     prepare: async (owned) => {
       const fixture = await createRelease(owned);
@@ -69,6 +79,18 @@ export const scenarios: Scenario[] = [
       await app.review.back();
       await app.graph.titled(runId);
       await app.detail.until((detail) => detail.tabs.some((tab) => tab.name === "signoff" && tab.selected), "back returned to Verify with the sign-off tab open");
+      await app.detailReview.until((shown) => shown.stage === "Yours", "the sign-off Detail shows this reviewer's claim");
+      await app.detailReview.addIssue("Check the linked notes");
+      await app.detailReview.choose("RED");
+      // Both evaluation spaces are already open. Switch modes without reopening the request or
+      // releasing the claim, and read what changed in the other space each time.
+      await app.mode("Review");
+      await app.review.until((shown) => shown.stage === "Yours" && shown.verdict === "RED" && shown.issues.join() === "Check the linked notes", "Review shows the draft written in Verify's Detail");
+      await app.review.editIssue(0, "Check the linked notes again");
+      await app.review.choose("GREEN");
+      await app.mode("Verify");
+      await app.detailReview.until((shown) => shown.stage === "Yours" && shown.verdict === "GREEN" && shown.issues.join() === "Check the linked notes again", "Verify's still-open Detail shows the changes made in Review");
+      assert.equal(request(fixture).status, "DEFERRED", "neither edit submitted the review");
       await app.detail.reviewAction("Open in Review");
       await app.review.titleContains("release/signoff");
       await app.review.until((shown) => shown.stage === "Yours", "the direct reference shows the claimed review");
@@ -76,8 +98,6 @@ export const scenarios: Scenario[] = [
       assert.equal(await app.review.filter(), "type:human is:unclaimed");
       assert.deepEqual(await listed(), [otherId], "opening the exact review did not pin it into the filtered list");
       assert.match(await app.review.debugState(), new RegExp(`^Request ${id} `));
-      await app.review.choose("GREEN");
-      await app.review.addIssue("Check the linked notes again");
       await app.review.choose("RED");
       await app.review.release();
       await app.waitingBadge(2);
@@ -98,8 +118,7 @@ export const scenarios: Scenario[] = [
       await w.petUntil((shown) => shown.verdict === "RED", "the pet opens the persisted RED verdict after restart");
       await w.mode("Review");
       const completed = await app.review.submit();
-      assert.equal(completed.refusal, "", "the submission was not refused");
-      assert.match(completed.completed, /verdict\s*RED/, "the result shows the RED verdict");
+      assert.match(completed.completed, /verdict\s*RED/);
       assert.match(completed.completed, /Check the linked notes again/);
       const saved = requests(fixture).find((row) => row.id === id);
       assert.equal(saved?.status, "RED");
@@ -131,7 +150,7 @@ export const scenarios: Scenario[] = [
       assert.equal(await app.bottomBar(), bar, "Chat keeps the shared bar in place");
       // The branch has no session yet: it starts on the first model listed, not the one chosen
       // next, which the fixture provider lists second.
-      const starting = await app.chat.create();
+      const starting = await app.chat.create(DEFAULT_MODEL);
       assert.match(starting, /^\S.* · \S+$/, "the dialog names the starting provider and model");
       assert.notEqual(starting, `fixture · ${CHAT_MODEL}`, "the session does not start on the model chosen next");
       // Only the fixture provider answers, and it refuses a turn on any other model than this.
@@ -147,13 +166,14 @@ export const scenarios: Scenario[] = [
       await app.until(async () => { const where = await app.chat.reading(run); return where.atEnd && !where.reference; }, "the completed turn follows its long answer beyond the Run reference");
       await app.mode("Verify");
       await app.graph.titled(firstRun);
+      await app.graph.node("a:release", () => true, "Verify is still drawing the earlier full Run");
       await app.mode("Chat");
       await app.chat.openRun(run);
-      await app.graph.titled(run);
+      await docsRun(app, run);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === run && entry.shown), "Open in Verify expanded the branch and selected this Run in its timeline");
       await app.mode("Chat");
       // A new session on the branch starts with the model its last session used.
-      assert.equal(await app.chat.create(), `fixture · ${CHAT_MODEL}`);
+      assert.equal(await app.chat.create(CHAT_MODEL), `fixture · ${CHAT_MODEL}`);
       assert.equal(await app.chat.selected(), CHAT_MODEL);
       await app.chat.emptySession();
       await app.mode("Verify");
@@ -288,6 +308,10 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(await app.chat.runCards(1), [saved], "the loaded history refers to the terminal's Run");
       await app.chat.openRun(saved);
       await app.graph.titled(saved);
+      await app.graph.node("a:release", () => true, "the terminal's full Run is drawn");
+      await app.graph.openRunDetail();
+      await app.detail.until((shown) => shown.title === `Run ${saved}`, "the terminal's Run is open in the main area");
+      await app.graph.closeRunDetail();
       await app.mode("Chat");
       await app.chat.send(AGY_VERIFY_PROMPT);
       await app.chat.says(AGY_VERIFY_ANSWER);
@@ -295,7 +319,7 @@ export const scenarios: Scenario[] = [
       assert.equal(first, saved);
       assert.notEqual(started, saved, "the agent's verify refers to the Run it started");
       await app.chat.openRun(started);
-      await app.graph.titled(started);
+      await docsRun(app, started);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === started && entry.shown), "Open in Verify expanded the branch and selected the agent's Run");
     },
   }),

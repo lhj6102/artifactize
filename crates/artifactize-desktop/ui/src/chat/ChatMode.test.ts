@@ -420,6 +420,30 @@ it("filters the upward target menu and saves a model and effort immediately, eve
   expect(screen.queryByRole("menu")).toBeNull();
 });
 
+it("lists cached ACP models while the live agent and HTTP provider are unanswered", async () => {
+  let live!: (availability: ChatAgentAvailability) => void;
+  const blockAgent = new Promise<ChatAgentAvailability>((resolve) => { live = resolve; });
+  const cache: ChatAgentAvailability = {
+    kind: "ready", executable: "/usr/bin/agy", version: null,
+    models: [], accepts: { images: false, files: false },
+    configOptions: [{ id: "model", name: "Model", category: "model", kind: "select", description: null,
+      currentValue: "saved", choices: [{ value: "saved", name: "Cached model", description: null, group: null, bypassWarning: false }] }],
+  };
+  const { state } = backendWith((cmd) => {
+    if (cmd === "chat_agent_catalogues") return { antigravity: cache };
+    if (cmd === "chat_agent_probe") return blockAgent;
+    if (cmd === "providers_list") return new Promise(() => {});
+  });
+  state.session = { ...session, target: null };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  await fireEvent.click(await screen.findByRole("button", { name: "Choose a model" }));
+  const menu = screen.getByRole("menu", { name: "Targets" });
+  await within(menu).findByRole("menuitemradio", { name: "Cached model" });
+  live({ ...cache, configOptions: [{ ...cache.configOptions[0], choices: [{ ...cache.configOptions[0].choices[0], name: "Refreshed model" }] }] });
+  await within(menu).findByRole("menuitemradio", { name: "Refreshed model" });
+});
+
 it("lists a signed-in agent as its own group: models, thought levels as efforts and its mode", async () => {
   const { calls, state } = backend();
   show();
@@ -448,7 +472,6 @@ it("lists a signed-in agent as its own group: models, thought levels as efforts 
       engine: "acp",
       agent: "antigravity",
       config: [
-        { id: "mode", value: "default", category: "mode" },
         { id: "model", value: "gemini-demo", category: "model" },
         { id: "thinking", value: "high", category: "thought_level" },
       ],
@@ -555,15 +578,15 @@ it("names files, Artifacts and Runs with @ from the library's list, as chips tha
     runs: [{ id: "run-7", state: "red", createdAt: 0, comment: "ship it" }],
   };
   const sent: ChatTurn = {
-    user: "Look at @release/notes.md and @run-7",
+    user: "Look at @release/notes.md and @run-7 @release/notes.md ",
     attachments: [
       { kind: "mention", mention: { kind: "file", path: "release/notes.md", folder: false } },
-      { kind: "mention", mention: { kind: "run", id: "run-7" } },
     ],
-    blocks: [],
+    blocks: [{ kind: "text", text: "Mentions resolved" }],
     state: { kind: "completed" },
   };
   let turns: ChatTurn[] = [];
+  let finishSend!: () => void;
   const { calls, state } = backendWith((cmd, args) => {
     switch (cmd) {
       case "chat_open":
@@ -574,8 +597,12 @@ it("names files, Artifacts and Runs with @ from the library's list, as chips tha
         // The library lists what matches the typed text; nothing matches `zz`.
         return (args as { query: string }).query === "zz" ? { files: [], artifacts: [], runs: [] } : found;
       case "chat_send":
-        turns = [sent];
-        return { kind: "accepted" } satisfies ChatSendResult;
+        return new Promise<ChatSendResult>((resolve) => {
+          finishSend = () => {
+            turns = [sent];
+            resolve({ kind: "accepted" });
+          };
+        });
       default:
         return undefined;
     }
@@ -643,14 +670,16 @@ it("names files, Artifacts and Runs with @ from the library's list, as chips tha
     { kind: "mention", mention: { kind: "file", path: "release/notes.md", folder: false } },
   ]));
 
-  // The conversation shows the message with what it named, each by its name and icon.
-  const message = await screen.findByText(/Look at @release\/notes\.md and @run-7/);
-  const named = within(message).getByRole("list", { name: "Attachments" });
-  expect(within(named).getAllByRole("listitem").map((item) => item.textContent?.trim())).toEqual(["release/notes.md", "run-7"]);
+  // A mention appears before the library answers, just like the typed message.
+  const log = screen.getByRole("log", { name: "Conversation" });
+  const named = within(log).getByRole("list", { name: "Attachments" });
+  expect(within(named).getAllByRole("listitem").map((item) => item.textContent?.trim())).toEqual(["release/notes.md"]);
+  finishSend();
+  await within(log).findByText("Mentions resolved");
+  expect(within(log).getAllByText("release/notes.md")).toHaveLength(1);
 });
 
-/** A library with no session yet whose providers answer once `answer` is called, the custom
- * provider `lab` listing `models`. */
+/** A library with no session yet with a cached (or unset) default. Hold discovery until `answer`. */
 function unlisted(models: { slug: string; displayName: string }[]) {
   const calls: { cmd: string; args: Record<string, unknown> }[] = [];
   let answer: () => void = () => {};
@@ -671,8 +700,8 @@ function unlisted(models: { slug: string; displayName: string }[]) {
           await answered;
           return starting;
         case "chat_create": {
-          const { worktree, selection } = args as { worktree: string; selection: ChatTarget | null };
-          created = { ...session, id: "chat-2", title: "New chat", worktree, target: selection };
+          const { worktree } = args as { worktree: string };
+          created = { ...session, id: "chat-2", title: "New chat", worktree, target: starting };
           return created;
         }
         case "chat_open":
@@ -686,29 +715,24 @@ function unlisted(models: { slug: string; displayName: string }[]) {
   return { calls, answer };
 }
 
-it("waits for the target check and creates with the target displayed in New chat", async () => {
+it("creates with the daemon's saved target while model discovery is still pending", async () => {
   const { calls, answer } = unlisted([{ slug: "lab-large", displayName: "Lab large" }]);
   show();
   await fireEvent.click(await screen.findByRole("button", { name: "New chat" }));
   const dialog = await screen.findByRole("dialog", { name: "New chat" });
-  const create = within(dialog).getByRole("button", { name: "Create" });
-  await waitFor(() => expect(within(dialog).getByRole("status").textContent?.trim()).toBe("Reading the models…"));
-  expect(create.hasAttribute("disabled")).toBe(true);
-  answer();
-  await waitFor(() => expect(within(dialog).getByRole("status").textContent?.trim()).toBe("lab · lab-large · medium"));
-  expect(create.hasAttribute("disabled")).toBe(false);
+  await within(dialog).findByText("Looking for an agent or model…");
+  const create = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Create" });
+  expect(create.disabled).toBe(false);
   await fireEvent.click(create);
-  await waitFor(() =>
-    expect(calls.find((call) => call.cmd === "chat_create")?.args).toEqual({
-      worktree: session.worktree,
-      branch: session.branchKey,
-      selection: { engine: "direct", backend: { kind: "custom", name: "lab" }, model: "lab-large", effort: "medium" },
-    }),
-  );
   const composer = await screen.findByRole("textbox", { name: "Message" });
   await waitFor(() => expect(document.activeElement).toBe(composer));
+  expect(calls.find((call) => call.cmd === "chat_create")?.args).toEqual({
+    worktree: session.worktree, branch: session.branchKey, selection: null,
+  });
   expect(screen.queryByRole("dialog", { name: "New chat" })).toBeNull();
+  expect(screen.getByRole("button", { name: /lab-large · medium/ })).toBeTruthy();
   expect(screen.getByRole("log", { name: "Conversation" }).textContent?.trim()).toBe("");
+  answer();
 });
 
 it("creates a usable empty Chat after every agent and provider answers with none ready", async () => {
@@ -1007,6 +1031,35 @@ it("renders only the supported Markdown, opens its link through IPC and copies c
   }
 });
 
+it("echoes once before Send resolves and replaces the preview with the saved turn", async () => {
+  const { state } = backend();
+  let accept!: (result: ChatSendResult) => void;
+  state.send = () => new Promise((resolve) => { accept = resolve; });
+  state.turns = [];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByLabelText("Message");
+  const log = screen.getByRole("log", { name: "Conversation" });
+  await fireEvent.input(composer, { target: { value: "Echo this now." } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  expect(within(log).getAllByText("Echo this now.")).toHaveLength(1);
+  state.turns = [{ user: "Echo this now.", attachments: [], blocks: [{ kind: "text", text: "Saved reply" }], state: { kind: "completed" } }];
+  accept({ kind: "accepted" });
+  await within(log).findByText("Saved reply");
+  expect(within(log).getAllByText("Echo this now.")).toHaveLength(1);
+});
+
+it("asks the daemon to prepare an unsent ACP session on composer focus", async () => {
+  const { calls, state } = backend();
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity" } };
+  state.turns = [];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  await fireEvent.focus(await screen.findByLabelText("Message"));
+  expect(calls.find(({ cmd }) => cmd === "chat_prespawn")?.args).toEqual({ id: session.id });
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+});
+
 it("keeps a rejected send out of the log, copies it and restores only into an empty composer", async () => {
   const clip = clipboard();
   try {
@@ -1028,6 +1081,8 @@ it("keeps a rejected send out of the log, copies it and restores only into an em
     await attach(original);
     await fireEvent.input(composer, { target: { value: draft } });
     await fireEvent.keyDown(composer, { key: "Enter" });
+    expect(within(screen.getByRole("log")).getByText(/Try again/)).toBeTruthy();
+    expect(within(screen.getByRole("log")).getByText(original)).toBeTruthy();
     await fireEvent.input(composer, { target: { value: "New draft" } });
     await attach(newer);
     await fireEvent.keyDown(composer, { key: "Enter" });

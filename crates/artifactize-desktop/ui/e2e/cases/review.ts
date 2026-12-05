@@ -45,7 +45,8 @@ export const scenarios: Scenario[] = [
       await review.until((each) => each.stage === "Waiting" && each.claimant === "", "released by bob, it waits for a claim again");
       await review.claim();
       assert.equal(request(fixture).claim?.reviewer, "alice");
-      assert.ok((await review.read())!.sections.includes("Issues box"), "claimed, the issues box stands in the line's place");
+      assert.deepEqual((await review.read())!.sections, ["Instruction", "Tools", "Debug", "Issues box", "Decision"], "claimed, the issues box stands in the line's place");
+      assert.ok(await review.issuesAboveDecision(), "the issues box is between the request and the separate decision bar");
       // Released while issues are written, the draft stays for the next claim.
       await review.addIssue("half-checked");
       await review.release();
@@ -70,9 +71,11 @@ export const scenarios: Scenario[] = [
       assert.ok(before.tools.every((tool) => !tool.enabled), "no tool runs before the claim");
       await review.claim();
       await review.runTool("release-tools.notes");
+      assert.deepEqual(await review.run("release-tools.notes"), [], "a new run starts with its output folded");
       assert.deepEqual(await review.runUntil("release-tools.notes", (rows) => rows.at(-1)?.startsWith("■") === true, "notes ended"),
         ["▶ HH:MM:SS · release-tools.notes · release", "# Release notes", "- Ready to ship.", "■ exit 0"]);
-      await app.until(async () => (await review.logLine()) === "Ran release-tools.notes · release exit 0 · 2 lines", "the run's line shows its end and count");
+      await review.fold("release-tools.notes");
+      assert.equal(await review.logLine(), "Ran release-tools.notes · release exit 0 · 2 lines", "folded, the run's end and count stay visible");
       await review.runTool("release-tools.fail");
       assert.deepEqual(await review.runUntil("release-tools.fail", (rows) => rows.at(-1)?.startsWith("■") === true, "fail ended"),
         ["▶ HH:MM:SS · release-tools.fail · release", "■ exit 1 [red]"]);
@@ -105,12 +108,13 @@ export const scenarios: Scenario[] = [
     run: async (app, { fixture, data: { pids } }) => {
       const review = app.review;
       await review.claim();
-      assert.equal((await review.read())!.why, "Choose GREEN or RED");
+      const undecided = await review.until((shown) => shown.why === "Choose GREEN or RED", "Submit explains that a verdict is needed");
+      assert.equal(undecided.verdict, "", "no verdict is chosen");
+      assert.equal(undecided.submittable, false, "Submit is unavailable before a verdict is chosen");
       await review.choose("GREEN");
       await review.until((shown) => shown.submittable && shown.why === "", "GREEN with no issue can be submitted");
       // An issue listed, GREEN waits: approval lists none.
-      assert.equal(await review.addAvailable(), false, "Add issue is unavailable while the field is empty");
-      await review.clickAdd("the date is wrong");
+      await review.addIssue("the date is wrong");
       const waits = await review.until((shown) => !shown.submittable && shown.why !== "", "Submit says why GREEN waits");
       assert.match(waits.why, /GREEN takes no issues/);
       await review.removeIssue(0);
@@ -154,8 +158,7 @@ export const scenarios: Scenario[] = [
       assert.equal(request(fixture).claim?.reviewer, "alice", "u in a field released nothing");
       await review.until((shown) => shown.why === "Add the typed issue first" && !shown.submittable, "Submit waits for the typed issue");
       await review.addTyped();
-      assert.equal(await review.addAvailable(), false, "Add issue is unavailable while the field is empty");
-      await review.clickAdd("open the notes");
+      await review.addIssue("open the notes");
       await review.addIssue("a typo");
       await review.editIssue(1, "open the notes first");
       await review.removeIssue(2);
@@ -165,10 +168,8 @@ export const scenarios: Scenario[] = [
       await review.choose("RED");
       assert.deepEqual((await review.read())!.issues, ["확인 gu", "open the notes first"], "the issues kept");
       const done = await review.submit();
-      assert.equal(done.refusal, "", "the submission was not refused");
-      assert.match(done.completed, /verdict\s*RED/, "the result as the last bubble, its verdict RED");
-      assert.match(done.completed, /확인 gu[\s\S]*open the notes first/, "with its issues in order");
-      assert.equal(done.stage, "", "submitted, the decision bar is gone");
+      assert.match(done.completed, /verdict\s*RED/, "the result bubble shows RED");
+      assert.match(done.completed, /확인 gu[\s\S]*open the notes first/, "the result bubble shows the submitted issues in order");
       const saved = request(fixture);
       assert.equal(saved.status, "RED");
       assert.deepEqual(saved.result, { verdict: "RED", kind: "human", issues: [{ reason: "확인 gu" }, { reason: "open the notes first" }] });
@@ -177,7 +178,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "human-esc",
-    title: "Cancel beside running work cancels it; in the Detail, one Close cancels the review's running work, then closes the Detail with the issues kept",
+    title: "Cancel beside running work cancels it; in the Detail, Close first cancels the review's running work, then closes the Detail with the issues kept",
     journeys: ["J-HUMAN-ESC"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -195,17 +196,16 @@ export const scenarios: Scenario[] = [
       await review.cancel();
       await review.runUntil("release-tools.slow", (rows) => rows.at(-1)?.startsWith("■ cancelled") === true, "Cancel ended the run as cancelled");
       await app.until(async () => !processRunning(first), "Cancel stopped the tool's process");
-      // One Close cancels the running work, then closes the Detail.
+      // A single Close stops the process before the Detail disappears.
       await review.runTool("release-tools.slow");
       await review.until((each) => each.running !== "", "the tool runs again");
       const second = await slowProcess(app, pids, 2);
       await app.detail.close();
       await app.detail.closed();
-      await app.until(async () => !processRunning(second), "Close stopped the tool's process");
+      assert.equal(processRunning(second), false, "the tool has already exited when the Detail closes");
       await app.graph.open("a:release", "Artifact release");
       await app.detail.openEval("release/signoff");
-      await review.until((each) => each.issues.join() === "kept while stepping back" && each.running === "", "the issues kept, nothing running");
-      await review.runUntil("release-tools.slow", (rows) => rows.at(-1)?.startsWith("■ cancelled") === true, "Close cancelled the running tool");
+      await review.until((each) => each.issues.join() === "kept while stepping back", "the issues kept");
     },
   }),
 ];

@@ -34,7 +34,6 @@ pub use crate::types::{ArtifactName, EvalId};
 pub use artifactize_tools::scope::{ArtifactKind, Target, Uri};
 pub use backend::{Backend, CustomBackendName, DirectBackend, HttpProvider, Provider};
 pub use declaration::{Fingerprint, Views};
-use discovery::logical_join;
 pub use discovery::read_workspace_config;
 pub(crate) use discovery::{read_workspace_declarations, read_workspace_declarations_with};
 pub use eval::{
@@ -110,7 +109,7 @@ pub fn parse_declaration(text: &str) -> Result<ParsedDeclaration, String> {
 #[doc(hidden)]
 pub fn parse_declaration_files(files: &[(PathBuf, String)]) -> Result<ParsedDeclaration, String> {
     // Nothing is read from this root: the files are in memory, and only built-in plugins.
-    let root = std::env::temp_dir().join("artifactize-unread-project");
+    let root = PathBuf::from("artifactize-unread-project");
     let sources = files
         .iter()
         .map(|(file, text)| {

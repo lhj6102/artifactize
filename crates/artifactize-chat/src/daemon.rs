@@ -338,6 +338,14 @@ impl Daemon {
                 )
                 .await?,
             )?)),
+            Request::CreateDefault { workspace, branch } => Reply::Session(Box::new(session(
+                chat.create_default(&workspace, optional_place(branch)?.as_ref())
+                    .await?,
+            )?)),
+            Request::Prespawn { id } => {
+                chat.prespawn(&parse_id(&id)?);
+                Reply::Accepted
+            }
             Request::Move { id, workspace } => Reply::Session(Box::new(session(
                 chat.set_worktree(&parse_id(&id)?, &workspace, Some(workspace.as_path()))
                     .await
@@ -421,13 +429,12 @@ impl Daemon {
                 answers,
             } => Reply::Flag(chat.answer_question(&parse_id(&id)?, &request, answers)?),
             Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
-            Request::Probe { agent, refresh } => {
-                let agent = cast(agent)?;
-                let _access = chat.agent_read(&agent).await;
-                Reply::AgentAvailability(cast(
-                    catalog::probe_agent(&agent, state, None, refresh).await,
-                )?)
+            Request::CachedAgentCatalogues => {
+                Reply::AgentCatalogues(cast(chat.agent_catalogues().await?)?)
             }
+            Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
+                chat.probe_agent(&cast(agent)?, None, refresh).await,
+            )?),
             Request::AgentSave {
                 agent,
                 secrets,

@@ -232,11 +232,13 @@
     if (m.opened && m.opened.tab !== tab) m.opened = { source: m.opened.source, node: m.opened.node, tab };
   }
 
-  /** Close the Detail; focus that was in it goes back to the Main area. A Human review shown in
-   * it first cancels its running work, its draft kept, and the Detail closes (J-HUMAN-ESC). */
-  function closeDetail() {
-    if (m.opened === null) return;
-    if (m.opened.request !== undefined) app.reviews[m.opened.request]?.leave();
+  /** Stop any work of the Detail's review, then close it and return its focus to the Main area. */
+  async function closeDetail() {
+    const closing = m.opened;
+    if (closing === null) return;
+    const stopped = closing.request === undefined ? undefined : app.reviews[closing.request]?.cancelWork();
+    if (stopped) await stopped;
+    if (m.opened !== closing) return;
     const inside = panes.detail?.contains(document.activeElement) ?? false;
     m.opened = null;
     if (inside) void focus("main");

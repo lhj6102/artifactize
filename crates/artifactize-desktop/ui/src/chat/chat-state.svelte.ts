@@ -19,12 +19,13 @@ import {
   type ChatShelf,
   type ChatTarget,
   type ChatTrustRequirement,
+  type ChatTurn,
   type ChatView,
   type Commands,
 } from "../ipc/client";
 import { keyOf } from "../monitor/monitor-state.svelte";
-import { providerEntries, readAgent, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
-import { overBound, type Attached } from "./attachments";
+import { providerEntries, readAgent, readAgentCatalogues, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
+import { overBound, preview, type Attached } from "./attachments";
 
 class Composer {
   shown = $state("");
@@ -108,6 +109,19 @@ export class ChatModeState {
   selected = $state<string | null>(null);
   /** The shown session as the library last read it. */
   view = $state.raw<ChatView | null>(null);
+  /** Only the selected transcript can be overridden. A library turn at that position always
+   * wins, including when its invalidation arrives before the Send acknowledgement. */
+  #echo = $derived<{ id: string; pending: { at: number; turn: ChatTurn } | null } | null>(
+    this.selected === null ? null : { id: this.selected, pending: null },
+  );
+  readonly turns = $derived.by(() => {
+    const view = this.view;
+    const echo = this.#echo;
+    const saved = view?.turns ?? [];
+    return echo?.pending && echo.id === view?.session.id && echo.pending.at === saved.length
+      ? [...saved, echo.pending.turn]
+      : saved;
+  });
   /** A session's inspection controls and where its conversation is read, kept independently. */
   readonly #graphs = new SvelteMap<string, GraphWorkspace>();
   readonly graph = $derived(this.selected === null ? null : (this.#graphs.get(this.selected) ?? null));
@@ -180,6 +194,7 @@ export class ChatModeState {
   creating = $state(false);
   branches = $state.raw<ChatBranch[] | null>(null);
   branchError = $state<string | null>(null);
+  creatingSession = $state(false);
   worktree = $state<string | null>(null);
   /** Move chat: the session it moves, the checkout chosen, the live checkouts once read, what
    * the library refused, and whether the move is under way; null while closed. */
@@ -506,6 +521,8 @@ export class ChatModeState {
       const view = await call(this.ipc.chatOpen(id));
       if (mine !== this.#reads || this.selected !== id) return;
       this.view = view;
+      const echo = this.#echo?.pending;
+      if (this.#echo?.id === id && echo && view.turns.length > echo.at) this.#echo = { id, pending: null };
       for (const questionId of this.#questionDrafts.keys()) {
         const pending = view.turns.some(({ blocks }) => blocks.some((block) =>
           block.kind === "question" && block.status === "pending" && block.questionId === questionId));
@@ -558,7 +575,8 @@ export class ChatModeState {
     if (this.accepts.has(agent) || this.#learning.has(agent)) return;
     this.#learning.add(agent);
     try {
-      const availability = await readAgent(this.ipc, agent);
+      const cached = (await readAgentCatalogues(this.ipc))[agent];
+      const availability = cached?.kind === "ready" ? cached : await readAgent(this.ipc, agent);
       if (availability.kind === "ready") this.accepts.set(agent, availability.accepts);
     } finally {
       this.#learning.delete(agent);
@@ -583,9 +601,18 @@ export class ChatModeState {
     }
   }
 
-  /** A pending message is neither in the transcript nor eligible to send twice.
-   * If an untrusted ACP workspace triggers `trustRequired`, the typed prompt stays intact and
-   * the Workspace Trust dialog opens before anything is written to JSONL. */
+  /** Focus speculatively prepares an ACP session. The daemon checks trust and owns its lifetime;
+   * an archived session's agent stays closed (J-CHAT-ARCHIVE). */
+  prespawn(): void {
+    const view = this.view;
+    if (view?.session.target?.engine === "acp" && view.session.unavailable === null && view.session.shelf !== "archived" && view.turns.length === 0) {
+      // Preparation is best-effort. A later Send reports any launch or trust problem normally.
+      void call(this.ipc.chatPrespawn(view.session.id)).catch(() => {});
+    }
+  }
+
+  /** Echo the message immediately. A refusal rolls back the echo, leaving the draft and
+   * Workspace Trust / Restore behavior intact. */
   async send(): Promise<void> {
     const view = this.view;
     if (
@@ -613,6 +640,20 @@ export class ChatModeState {
     this.sending.set(id, true);
     this.rejected.delete(id);
     const finish = composer.begin();
+    const at = view?.turns.length;
+    const priorReply = this.replies.get(id);
+    if (at !== undefined) {
+      this.#echo = { id, pending: { at, turn: { user: text, attachments: attached.map(preview), blocks: [], state: { kind: "running" } } } };
+      if (view?.session.view === "graph") this.replies.set(id, { at, folded: false });
+    }
+    const rollback = () => {
+      finish(false);
+      if (this.#echo?.id === id) this.#echo = { id, pending: null };
+      if (this.replies.get(id)?.at === at) {
+        if (priorReply) this.replies.set(id, priorReply);
+        else this.replies.delete(id);
+      }
+    };
     try {
       const outcome = await call(
         this.ipc.chatSend(
@@ -623,7 +664,7 @@ export class ChatModeState {
         ),
       );
       if (outcome.kind === "trustRequired") {
-        finish(false);
+        rollback();
         this.trustPrompt = {
           action: { kind: "send", id },
           worktree,
@@ -634,14 +675,13 @@ export class ChatModeState {
         return;
       }
       finish(true);
-      if (view?.session.view === "graph") this.replies.set(id, { at: view.turns.length, folded: false });
       if (this.selected === id) {
         this.error = null;
         await this.read();
       }
       void this.list();
     } catch (failure) {
-      finish(false);
+      rollback();
       this.rejected.set(id, { text, attached, reason: message(failure) });
     } finally {
       this.sending.delete(id);
@@ -774,45 +814,50 @@ export class ChatModeState {
     }
   }
 
-  /** Read The agents and API providers for the picker menu. */
+  /** Open immediately with the last known groups; a slow group never holds back another. */
   async openPicker(): Promise<void> {
     this.picking = true;
     this.modelQuery = "";
     const mine = ++this.#providerReads;
     this.providerError = null;
-    try {
-      const [listedAgents, listedProviders] = await Promise.all([
-        call(this.ipc.chatAgentsList()),
-        call(this.ipc.providersList()),
-      ]);
-      if (mine !== this.#providerReads) return;
-      this.agents = listedAgents.map((entry) => ({ entry, availability: { kind: "loading" } }));
-      const entries = providerEntries(listedProviders);
-      this.providers = entries.map(({ provider, directBackend }) => ({
-        provider,
-        directBackend,
-        listing: { kind: "loading" },
-      }));
-      await Promise.all([
-        ...listedAgents.map(async (entry) => {
-          const availability = await readAgent(this.ipc, entry.id);
-          if (availability.kind === "ready") this.accepts.set(entry.id, availability.accepts);
-          if (mine === this.#providerReads) {
-            this.agents = this.agents.map((item) => (item.entry.id === entry.id ? { entry, availability } : item));
-          }
-        }),
-        ...entries.map(async ({ provider, directBackend }) => {
-          const listing = await readProvider(this.ipc, provider);
-          if (mine === this.#providerReads) {
-            this.providers = this.providers.map((item) =>
-              item.provider === provider ? { provider, directBackend, listing } : item,
-            );
-          }
-        }),
-      ]);
-    } catch (failure) {
+    const failed = (failure: unknown) => {
       if (mine === this.#providerReads) this.providerError = message(failure);
-    }
+    };
+    await Promise.all([
+      this.#listAgents(mine).catch(failed),
+      this.#listProviders(mine).catch(failed),
+    ]);
+  }
+
+  async #listAgents(mine: number): Promise<void> {
+    const [listed, cached] = await Promise.all([call(this.ipc.chatAgentsList()), readAgentCatalogues(this.ipc)]);
+    if (mine !== this.#providerReads) return;
+    this.agents = listed.map((entry) => ({
+      entry,
+      availability: cached[entry.id] ?? this.agents.find((item) => item.entry.id === entry.id)?.availability ?? { kind: "loading" },
+    }));
+    await Promise.all(listed.map(async (entry) => {
+      const availability = await readAgent(this.ipc, entry.id);
+      if (mine !== this.#providerReads) return;
+      if (availability.kind === "ready") this.accepts.set(entry.id, availability.accepts);
+      this.agents = this.agents.map((item) => item.entry.id === entry.id ? { entry, availability } : item);
+    }));
+  }
+
+  async #listProviders(mine: number): Promise<void> {
+    const listed = await call(this.ipc.providersList());
+    if (mine !== this.#providerReads) return;
+    const entries = providerEntries(listed);
+    this.providers = entries.map(({ provider, directBackend }) => ({
+      provider,
+      directBackend,
+      listing: this.providers.find((item) => item.provider === provider)?.listing ?? { kind: "loading" },
+    }));
+    await Promise.all(entries.map(async ({ provider, directBackend }) => {
+      const listing = await readProvider(this.ipc, provider);
+      if (mine !== this.#providerReads) return;
+      this.providers = this.providers.map((item) => item.provider === provider ? { provider, directBackend, listing } : item);
+    }));
   }
 
   /** Ask the library which target a new session on `worktree` starts with. */
@@ -823,24 +868,27 @@ export class ChatModeState {
       const target = await call(this.ipc.chatDefaultTarget(worktree, branch));
       if (mine === this.#defaults) this.starting = { worktree, branch, known: true, target };
     } catch (failure) {
-      if (mine !== this.#defaults) return;
+      if (mine !== this.#defaults || !this.creating) return;
       this.starting = { worktree, branch, known: true, target: null };
       this.error = message(failure);
     }
   }
 
-  /** Start a session with the displayed default, or without a target when none was ready. */
+  /** The daemon applies the cached default at Create, even while discovery is pending. */
   async create(worktree: string): Promise<boolean> {
-    const starting = this.starting;
-    if (starting?.worktree !== worktree || !starting.known) return false;
+    const branch = this.branches?.find((item) => item.workspace === worktree);
+    if (!branch || this.creatingSession) return false;
+    this.creatingSession = true;
     try {
-      const session = await call(this.ipc.chatCreate(worktree, starting.branch, starting.target));
+      const session = await call(this.ipc.chatCreate(worktree, branch.key, null));
       await this.list();
       await this.open(session.id);
       return true;
     } catch (failure) {
       this.error = message(failure);
       return false;
+    } finally {
+      this.creatingSession = false;
     }
   }
 }

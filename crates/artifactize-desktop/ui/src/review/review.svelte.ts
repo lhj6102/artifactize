@@ -322,11 +322,7 @@ export class Review {
   async submit(typed = ""): Promise<Settled | null> {
     if (!this.submittable(typed)) return null;
     // A running tool ends first: submitting settles the review its run belongs to.
-    if (this.busy?.tool) {
-      const idle = this.#state.idle;
-      this.cancel();
-      await idle;
-    }
+    if (this.busy?.tool) await this.cancelWork();
     const verdict = this.verdict;
     const state = this.#state;
     if (this.busy || this.settled || !verdict) return null;
@@ -395,15 +391,11 @@ export class Review {
     if (this.busy) void this.ipc.humanCancel(this.busy.job);
   }
 
-  /** The job leaving already cancelled, so the Detail's Close and the review's own Esc
-   * cancel it once between them. */
-  #left: number | null = null;
-
-  /** Leaving the review (Close, a click on the graph's background, Esc): its running work is
-   * cancelled first, its draft kept (J-HUMAN-ESC). */
-  leave(): void {
-    if (!this.busy || this.busy.job === this.#left) return;
-    this.#left = this.busy.job;
+  /** Stop the running work before leaving or submitting the review. */
+  cancelWork(): Promise<void> | undefined {
+    if (!this.busy) return;
+    const idle = this.#state.idle;
     this.cancel();
+    return idle;
   }
 }

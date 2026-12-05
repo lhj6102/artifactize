@@ -32,6 +32,112 @@ fn a_saved_target_runs_on_the_agent_catalogs_names() {
     assert_eq!(openai.clone().current(), openai);
 }
 
+#[tokio::test]
+async fn removing_chat_joins_preparation_before_deleting_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = StateOwner::take(&root.path().join("chat"), None).unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let chat = Chat::at(owner);
+    let session = chat
+        .create_for_branch(&workspace, None, None)
+        .await
+        .unwrap();
+    let (completion, done) = tokio::sync::watch::channel(());
+    let cancel = CancellationToken::new();
+    chat.active.state.lock().unwrap().warming.insert(
+        session.id.clone(),
+        prespawn::Warming {
+            done,
+            cancel: cancel.clone(),
+        },
+    );
+
+    let remove = chat.remove(&session.id);
+    tokio::pin!(remove);
+    assert!(futures_util::poll!(&mut remove).is_pending());
+    assert!(
+        cancel.is_cancelled(),
+        "the pending startup was asked to stop"
+    );
+    assert!(
+        chat.open_snapshot(&session.id).await.is_ok(),
+        "the row cannot close before startup has stopped"
+    );
+    assert!(
+        chat.claim(&session.id).is_err(),
+        "a turn cannot start while closure owns the session"
+    );
+    {
+        // Let the fixture's preparation finish its cleanup and notify its joiners.
+        chat.active
+            .state
+            .lock()
+            .unwrap()
+            .warming
+            .remove(&session.id);
+        drop(completion);
+    }
+    assert!(remove.await.unwrap());
+    assert!(chat.open_snapshot(&session.id).await.is_err());
+    chat.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archiving_chat_joins_preparation_before_the_archive_is_committed() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = StateOwner::take(&root.path().join("chat"), None).unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let chat = Chat::at(owner);
+    let session = chat
+        .create_for_branch(&workspace, None, None)
+        .await
+        .unwrap();
+    let (completion, done) = tokio::sync::watch::channel(());
+    let cancel = CancellationToken::new();
+    chat.active.state.lock().unwrap().warming.insert(
+        session.id.clone(),
+        prespawn::Warming {
+            done,
+            cancel: cancel.clone(),
+        },
+    );
+
+    let archive = chat.shelve(&session.id, Shelf::Archived);
+    tokio::pin!(archive);
+    assert!(futures_util::poll!(&mut archive).is_pending());
+    assert!(
+        cancel.is_cancelled(),
+        "the pending startup was asked to stop"
+    );
+    assert_eq!(
+        chat.open_snapshot(&session.id)
+            .await
+            .unwrap()
+            .0
+            .session
+            .shelf,
+        Shelf::Listed,
+        "the archive is not committed before startup has stopped"
+    );
+    assert!(
+        chat.claim(&session.id).is_err(),
+        "a turn cannot start while closure owns the session"
+    );
+    {
+        chat.active
+            .state
+            .lock()
+            .unwrap()
+            .warming
+            .remove(&session.id);
+        drop(completion);
+    }
+    assert_eq!(archive.await.unwrap().shelf, Shelf::Archived);
+    chat.close().await.unwrap();
+}
+
 /// An ACP agent's own tool call returns the links its tool gave, once each, whether the turn
 /// runs live or its history is replayed from the agent; a link the plugin relay also reported
 /// shows once.
@@ -562,7 +668,7 @@ async fn an_archived_session_leaves_the_list_takes_no_turn_and_comes_back_unarch
     );
     assert_eq!(
         chat.receipts
-            .claim_chat(archived, &store::chat::Owner::current().unwrap())
+            .claim_chat(archived, &store::chat::Owner::current().unwrap(), None)
             .await
             .unwrap_err(),
         ARCHIVED
@@ -575,7 +681,7 @@ async fn an_archived_session_leaves_the_list_takes_no_turn_and_comes_back_unarch
     assert_eq!(listed, ["archived", "pinned", "plain"]);
     assert!(
         chat.receipts
-            .claim_chat(archived, &store::chat::Owner::current().unwrap())
+            .claim_chat(archived, &store::chat::Owner::current().unwrap(), None)
             .await
             .is_ok(),
         "an unarchived session takes a turn again"
