@@ -510,7 +510,9 @@ function releases(): string[] {
 }
 
 /** TOML for one 0.7–0.8 `artifactize.json`: its name and evals. A mount's alias in an
- * instruction becomes a reference to the Artifact it mounted. */
+ * instruction becomes a reference to the Artifact it mounted, written as `{name}`, the
+ * reference of the pre-0.27 declarations this tree is still in: `config migrate` at the end
+ * of checkout() turns each into an `@{artf name}` slot, so the relation is kept. */
 function convertJson(text: string): string {
   const old = JSON.parse(text) as {
     name: string; mounts?: Record<string, string>;
@@ -562,14 +564,16 @@ function checkout(ref: string, tree: string, state: string, cli: string, env: No
   }
   for (const file of files(tree, (name) => name.endsWith(".artf"))) {
     const text = readFileSync(file, "utf8");
-    // A dependency eval only named what it waits for; a reference keeps that relation.
+    // A dependency eval only named what it waits for; a reference keeps that relation, as a
+    // pre-0.27 `{name}` that `config migrate` below turns into `@{artf name}`.
     const converted = text.replace(/profile = \{ kind = "dependency", depends_on = \[([^\]]*)\] \}/g, (_, names: string) => {
       const references = [...names.matchAll(/"([^"]+)"/g)].map(([, name]) => `{${name}}`).join(", ");
       return `profile = { kind = "runtime", command = "true", args = [] }\npayload.instruction = "Ready when ${references} are."`;
     });
     if (converted !== text) writeFileSync(file, converted);
   }
-  // 0.17–0.18 allowed `space::name`; a name is one identifier now, `space-name`.
+  // 0.17–0.18 allowed `space::name`; a name is one identifier now, `space-name`. References
+  // keep the pre-0.27 `{name}` form here, for `config migrate` below.
   for (const file of files(tree, (name) => name.endsWith(".artf"))) {
     const text = readFileSync(file, "utf8");
     const spaced = /^(name = ")([^"]*)"/gm;
