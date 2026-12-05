@@ -54,7 +54,9 @@ pub fn different_clients(root: &Path) -> [(PathBuf, &'static str); 2] {
     built
 }
 
-/// The daemon at the last revision before attachments: inline questions, but text-only sends.
+/// This daemon announcing the last revision before attachments. Only its announced revision
+/// differs: a message that reached it, attachments or not, would be recorded and sent to its
+/// agent like any other, so whatever it received shows in its conversation and its agent.
 pub fn attachment_free_daemon(root: &Path) -> PathBuf {
     let source = source();
     let build = prepare(root, &source, "daemon-r2", 2, "artifactize-chat", "daemon");

@@ -18,7 +18,7 @@ def record(kind, data):
     pending.replace(log / (kind + '-' + session.name))
 if mode == 'child':
     held = hold_session_file(session_directory() / ('held-' + sys.argv[3]))
-    (log / ('child-' + sys.argv[3])).write_text(str(session_pid()))
+    (log / ('child-' + sys.argv[3])).write_text(json.dumps({'pid':session_pid(), 'birth':session_birth()}))
     wait(log / 'release')
     exit_session(0)
 request = json.load(sys.stdin) if mode not in ['plain'] else None
@@ -30,7 +30,7 @@ if mode in ['start', 'unready', 'exit']:
     child = launch_session_child(log, session.name)
     wait(log / ('child-' + session.name))
     (session / 'evidence').write_text('started first')
-    record('start', {'directory':path_text(session), 'pid':session_pid(), 'child':child.pid, 'home':session_home()})
+    record('start', {'directory':path_text(session), 'pid':session_pid(), 'birth':session_birth(), 'child':child.pid, 'home':session_home()})
     if mode == 'exit': exit_session(1)
     if mode == 'start': print('ready', flush=True)
     wait(session / 'exit')
@@ -39,7 +39,7 @@ elif mode in ['stop', 'hang-stop', 'fail-stop', 'readonly-stop']:
     if mode == 'hang-stop':
         child = launch_session_child(log, 'stop-' + session.name)
         wait(log / ('child-stop-' + session.name))
-    record('stop', {'directory':path_text(session), 'home':session_home(), 'pid':session_pid(), 'child':child.pid if child else None})
+    record('stop', {'directory':path_text(session), 'home':session_home(), 'pid':session_pid(), 'birth':session_birth(), 'child':child.pid if child else None})
     if mode == 'hang-stop' or (log / 'hold-stop').exists(): wait(log / 'release')
     if mode == 'fail-stop': exit_session(1)
     if mode == 'readonly-stop': deny_session_directory_writes(session)
@@ -51,7 +51,7 @@ elif mode in ['act', 'plain', 'hold', 'hold-tree', 'ignore-term', 'crash']:
         child = launch_session_child(log, 'call-' + session.name)
         wait(log / ('child-call-' + session.name))
     if mode == 'ignore-term': observe_session_interrupt(log)
-    record('call', {'directory':path_text(session), 'home':session_home(), 'pid':session_pid(), 'child':child.pid if child else None})
+    record('call', {'directory':path_text(session), 'home':session_home(), 'pid':session_pid(), 'birth':session_birth(), 'child':child.pid if child else None})
     if mode in ['hold', 'hold-tree', 'ignore-term']: wait(log / 'release')
     if mode == 'crash':
         (session / 'exit').write_text('')
@@ -66,8 +66,9 @@ elif mode in ['act', 'plain', 'hold', 'hold-tree', 'ignore-term', 'crash']:
 
 pub fn script() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         super::os::session_process_probe(),
+        super::os::session_birth_probe(),
         super::os::session_file_holder(),
         super::os::session_interrupt_observer(),
         super::os::session_directory_write_denial(),

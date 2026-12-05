@@ -3,8 +3,8 @@
 use artifactize_chat_client::{
     AgentId, Client, Reply, Request, Target, TurnState,
     settings::{
-        AgentAvailability, AgentTier, DistributionKind, LoginState, RegistryInstallSpec,
-        SignInState,
+        AgentAvailability, AgentTier, CustomAgent, DistributionKind, LoginState,
+        RegistryInstallSpec, SignInState,
     },
 };
 use std::{path::Path, time::Duration};
@@ -300,6 +300,104 @@ async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
         matches!(client.call(Request::SignOut { agent: agent.clone(), repo: None }).await.unwrap(), Reply::SignIn(status)
         if status.state == SignInState::SignedOut),
         "CC-OPERATIONS: the CLI signs out through the client"
+    );
+}
+
+#[tokio::test]
+async fn cc_operations_signs_a_custom_agent_in_with_the_acp_sign_in_it_offers() {
+    let fixture = Fixture::start().await;
+    let client = &fixture.client;
+    let agent: AgentId = "sign-in-agent".parse().unwrap();
+    // The agent keeps its own login, here a file only it writes.
+    let login = fixture.root.path().join("agent-login");
+    let saved = client
+        .call(Request::AgentSave {
+            agent: Box::new(CustomAgent {
+                id: agent.clone(),
+                name: "Sign-in agent".into(),
+                command: native_fixture().to_str().unwrap().into(),
+                args: vec!["agent-sign-in".into()],
+                env: [("MOCK_SIGN_IN".into(), login.to_str().unwrap().into())].into(),
+                registry: None,
+                entrypoint_sha256: None,
+                secret_env_keys: Vec::new(),
+            }),
+            secrets: Default::default(),
+            remove_secrets: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(saved, Reply::CustomAgent(_)));
+    let probe = || async {
+        let Reply::AgentAvailability(probe) = client
+            .call(Request::Probe {
+                agent: agent.clone(),
+                refresh: true,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("CC-OPERATIONS: the agent's availability comes through the client");
+        };
+        *probe
+    };
+    let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
+        panic!("CC-OPERATIONS: a signed-out agent is not set up");
+    };
+    assert_eq!(
+        auth_methods
+            .iter()
+            .map(|method| method.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fixture-browser"],
+        "CC-OPERATIONS: the client lists the ACP sign-in the agent offers"
+    );
+    let agent = &agent;
+    let sign_in = |method: &'static str| async move {
+        let Reply::String(id) = client
+            .call(Request::SignInStart {
+                agent: agent.clone(),
+                repo: None,
+                method: Some(method.into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("CC-OPERATIONS: an ACP sign-in starts through the client");
+        };
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                match client
+                    .call(Request::SignInState { id: id.clone() })
+                    .await
+                    .unwrap()
+                {
+                    Reply::Login(LoginState::Waiting) => tokio::time::sleep(LOGIN_CHECK).await,
+                    Reply::Login(settled) => break settled,
+                    _ => panic!("CC-OPERATIONS: the sign-in's state comes through the client"),
+                }
+            }
+        })
+        .await
+        .expect("CC-OPERATIONS: an ACP sign-in settles")
+    };
+    assert!(
+        matches!(sign_in("not-offered").await, LoginState::Failed { .. }),
+        "CC-OPERATIONS: a way the agent did not offer signs nothing in"
+    );
+    assert!(!login.exists());
+    assert!(
+        matches!(sign_in("fixture-browser").await, LoginState::Completed),
+        "CC-OPERATIONS: the agent signs itself in with the ACP sign-in chosen in the client"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&login).unwrap(),
+        "fixture-browser",
+        "the agent was asked to sign in with the chosen method"
+    );
+    assert!(
+        matches!(probe().await, AgentAvailability::Ready { .. }),
+        "CC-OPERATIONS: once signed in, the agent is ready"
     );
 }
 

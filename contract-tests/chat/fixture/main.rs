@@ -11,6 +11,18 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("agent-sign-in") => acp_sign_in::serve(),
+        Some("app-server") if std::env::var_os("CHAT_FIXTURE_CODEX").is_some() => {
+            codex_questions::serve(Path::new(&std::env::var_os("CHAT_FIXTURE_CODEX").unwrap()))
+        }
+        Some("--version") if std::env::var_os("CHAT_FIXTURE_CODEX").is_some() => {
+            println!("codex-cli 0.169.0");
+            Ok(())
+        }
+        Some("login") if std::env::var_os("CHAT_FIXTURE_CODEX").is_some() => {
+            println!("Logged in using ChatGPT");
+            Ok(())
+        }
         Some("--mode") if std::env::var_os("CHAT_FIXTURE_PI").is_some() => {
             pi::rpc(&arguments, std::env::var_os("CHAT_FIXTURE_PI").unwrap())
         }
@@ -174,8 +186,10 @@ fn claude_models() -> Result<()> {
     Ok(())
 }
 
+mod acp_sign_in;
 mod announcement;
 mod claude_questions;
+mod codex_questions;
 mod pi;
 mod platform;
 mod secrets;
@@ -254,10 +268,17 @@ fn agent() -> Result<()> {
         }
         match request["method"].as_str() {
             Some("initialize") => {
-                let mut capabilities = json!({"loadSession":true,
+                // A marker withholds list or load; the agent still answers both.
+                let loads = !cwd.join("native-sessions-without-load").is_file();
+                let lists = !cwd.join("native-sessions-without-list").is_file();
+                let mut capabilities = json!({"loadSession":loads,
                     "promptCapabilities":{"image":true,"embeddedContext":true}});
                 if saved {
-                    capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
+                    capabilities["sessionCapabilities"] = if lists {
+                        json!({"list":{},"resume":{}})
+                    } else {
+                        json!({"resume":{}})
+                    };
                 }
                 answer(
                     &mut output,

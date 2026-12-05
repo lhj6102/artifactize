@@ -348,6 +348,103 @@ async fn cc_usage_sums_what_agents_reported_they_cost() {
 }
 
 #[tokio::test]
+async fn cd_agent_sessions_need_workspace_trust_and_an_agent_that_lists_and_loads() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();
+    let artifactize_chat_client::Target::Acp { agent, .. } = fixture.configure_agent().await else {
+        unreachable!()
+    };
+    let list = |workspace: &std::path::Path| {
+        fixture.client.call(Request::AgentSessions {
+            workspace: workspace.to_owned(),
+        })
+    };
+    let open = |workspace: &std::path::Path, id| {
+        fixture.client.call(Request::OpenAgentSession {
+            workspace: workspace.to_owned(),
+            agent: agent.clone(),
+            id,
+        })
+    };
+    let Reply::AgentSessions(recent) = list(&fixture.worktree).await.unwrap() else {
+        panic!("agent session listing")
+    };
+    assert_eq!(
+        recent.sessions.len(),
+        1,
+        "the trusted agent lists and loads"
+    );
+    let listed = recent.sessions[0].id.clone();
+
+    for (marker, withheld) in [
+        ("native-sessions-without-list", "list"),
+        ("native-sessions-without-load", "load"),
+    ] {
+        let marker = fixture.worktree.join(marker);
+        std::fs::write(&marker, "").unwrap();
+        let Reply::AgentSessions(recent) = list(&fixture.worktree).await.unwrap() else {
+            panic!("agent session listing")
+        };
+        assert!(
+            recent.sessions.is_empty(),
+            "CD-AGENT-SESSIONS: an agent that does not advertise {withheld} lists nothing"
+        );
+        assert!(
+            !matches!(
+                open(&fixture.worktree, listed.clone()).await,
+                Ok(Reply::Session(_))
+            ),
+            "CD-AGENT-SESSIONS: an agent that does not advertise {withheld} opens nothing"
+        );
+        std::fs::remove_file(marker).unwrap();
+    }
+    assert!(
+        fixture
+            .observations()
+            .iter()
+            .all(|row| row["role"] != "native-session"),
+        "CD-AGENT-SESSIONS: no saved conversation was loaded or resumed"
+    );
+
+    // A workspace without explicit Workspace Trust: the agent is never started there.
+    let untrusted = fixture.root.path().join("untrusted");
+    std::fs::create_dir(&untrusted).unwrap();
+    std::fs::write(untrusted.join("native-sessions"), "").unwrap();
+    let Reply::AgentSessions(recent) = list(&untrusted).await.unwrap() else {
+        panic!("agent session listing")
+    };
+    assert!(
+        recent.sessions.is_empty(),
+        "CD-AGENT-SESSIONS: an untrusted workspace lists nothing"
+    );
+    assert!(
+        recent
+            .trust_required
+            .iter()
+            .any(|required| required.agent_id.as_str() == agent.as_str()),
+        "CD-AGENT-SESSIONS: the listing says which agent needs Workspace Trust"
+    );
+    assert!(
+        matches!(
+            open(&untrusted, listed.clone()).await,
+            Ok(Reply::TrustRequired(_))
+        ),
+        "CD-AGENT-SESSIONS: an untrusted workspace opens nothing"
+    );
+    let untrusted = untrusted.canonicalize().unwrap();
+    assert!(
+        fixture
+            .observations()
+            .iter()
+            .all(|row| row["role"] != "agent"
+                || std::path::Path::new(row["cwd"].as_str().unwrap())
+                    .canonicalize()
+                    .is_ok_and(|cwd| cwd != untrusted)),
+        "CD-AGENT-SESSIONS: the agent never started in the untrusted workspace"
+    );
+}
+
+#[tokio::test]
 async fn cd_agent_sessions_loads_paged_history_and_resumes_without_replaying_twice() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.worktree.join("native-sessions"), "").unwrap();
@@ -989,18 +1086,34 @@ async fn cd_attachments_never_reach_a_direct_model_or_an_older_daemon() {
         reason.contains("daemon") && reason.contains("Update"),
         "the refusal names the daemon to update: {reason}"
     );
-    assert!(read(&fixture, &session.id).await.turns.is_empty());
+    // The older daemon records and prompts whatever message reaches it (the text below
+    // shows it does), so an empty conversation and a silent agent mean the message never
+    // reached it: the client refused before sending.
     assert!(
+        read(&fixture, &session.id).await.turns.is_empty(),
+        "the older daemon recorded no message"
+    );
+    let prompts = || {
         fixture
             .observations()
-            .iter()
-            .all(|row| row["role"] != "prompt"),
-        "the older daemon received nothing"
+            .into_iter()
+            .filter(|row| row["role"] == "prompt")
+            .count()
+    };
+    assert_eq!(
+        prompts(),
+        0,
+        "the older daemon prompted its agent with nothing"
     );
     fixture.post(&session.id, "text still goes").await;
     assert_eq!(
         fixture.settled(&session.id, 1).await.turns[0].user,
         "text still goes"
+    );
+    assert_eq!(
+        prompts(),
+        1,
+        "a message that reaches the older daemon is recorded and prompts its agent"
     );
 }
 
@@ -3424,4 +3537,96 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             .unwrap(),
         Reply::Flag(false)
     ));
+}
+
+#[tokio::test]
+async fn cd_question_once_closes_a_question_the_agent_withdrew() {
+    use artifactize_chat_client::{AgentId, QuestionStatus, Target};
+
+    let fixture = Fixture::start_prepared(
+        tempfile::tempdir().unwrap(),
+        "agent-withdraws",
+        |command, root, _| {
+            let bin = root.join("commands");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(
+                support::native_fixture(),
+                bin.join(support::executable_name("codex")),
+            )
+            .unwrap();
+            let codex = root.join("codex");
+            std::fs::create_dir(&codex).unwrap();
+            command
+                .env("PATH", std::env::join_paths([bin]).unwrap())
+                .env("CODEX_HOME", &codex)
+                .env("CHAT_FIXTURE_CODEX", &codex);
+        },
+    )
+    .await;
+    let codex: AgentId = "codex".parse().unwrap();
+    let home = fixture.root.path().join("codex");
+    fixture.allow(&codex, &fixture.worktree).await;
+    let session = fixture
+        .session(Some(Target::Acp {
+            agent: codex,
+            config: Vec::new(),
+        }))
+        .await;
+    let mut stream = fixture.client.attach(session.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut stream).await, Follow::Replay { .. }));
+    fixture.post(&session.id, "Ask, then withdraw it").await;
+    let opened = observed(&mut stream, |event| {
+        matches!(
+            changed_block(event),
+            Some(Block::Question {
+                status: QuestionStatus::Pending,
+                ..
+            })
+        )
+    })
+    .await;
+    let Some(Block::Question { question_id, .. }) = changed_block(&opened) else {
+        unreachable!()
+    };
+    // The agent withdraws its question only once a client has it pending, and keeps its turn
+    // running until the client has seen the question closed.
+    std::fs::write(home.join("question-shown"), "").unwrap();
+    observed(&mut stream, |event| {
+        matches!(event, Follow::Change { item: Item::QuestionSettled { question_id: id, status: QuestionStatus::Cancelled }, .. }
+            if id == question_id)
+    })
+    .await;
+    let live = read(&fixture, &session.id).await;
+    assert_eq!(
+        live.turns[0].state,
+        TurnState::Running,
+        "CD-QUESTION-ONCE: the withdrawal, not the turn's end, closed the question"
+    );
+    assert!(
+        matches!(
+            fixture
+                .client
+                .call(Request::AnswerQuestion {
+                    id: session.id.clone(),
+                    request: question_id.clone(),
+                    answers: None,
+                })
+                .await
+                .unwrap(),
+            Reply::Flag(false)
+        ),
+        "CD-QUESTION-ONCE: a withdrawn question cannot be answered"
+    );
+    std::fs::write(home.join("question-closed"), "").unwrap();
+    let saved = fixture.settled(&session.id, 1).await;
+    assert_eq!(saved.turns[0].state, TurnState::Completed);
+    assert!(
+        saved.turns[0].blocks.iter().any(|block| matches!(block,
+            Block::Question { question_id: id, status: QuestionStatus::Cancelled, .. } if id == question_id)),
+        "CD-QUESTION-ONCE: Chat keeps the withdrawn question as closed"
+    );
+    assert!(
+        !home.join("answered").exists(),
+        "CD-QUESTION-ONCE: no response reached the agent for its withdrawn question"
+    );
 }
