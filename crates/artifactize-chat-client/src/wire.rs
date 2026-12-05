@@ -6,13 +6,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 3;
+pub const REVISION: u16 = 4;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
 pub const QUESTIONS_REVISION: u16 = 2;
 /// The first revision whose `Send` carries attachments: both 1 and 2 would drop them.
 pub const ATTACHMENTS_REVISION: u16 = 3;
+/// The first revision that renames, pins and archives a session: an older daemon has no such
+/// requests.
+pub const SHELF_REVISION: u16 = 4;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
@@ -48,7 +51,12 @@ pub enum Request {
     Sessions {
         #[serde(with = "crate::platform::path_serde::option")]
         worktree: Option<PathBuf>,
+        /// Words a session's name, project or branch holds, and `is:pinned` or `is:archived`.
+        /// Without `is:archived`, archived sessions are left out.
         query: Option<String>,
+        /// List archived sessions too, as a lookup across every session needs.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_archived: bool,
     },
     AgentSessions {
         #[serde(with = "crate::platform::path_serde")]
@@ -73,6 +81,16 @@ pub enum Request {
     },
     Remove {
         id: SessionId,
+    },
+    /// Name a session; `None` or a blank name gives it back the title its agent gave it.
+    Rename {
+        id: SessionId,
+        name: Option<String>,
+    },
+    /// Pin, unpin, archive or unarchive a session. Archiving closes its agent's session.
+    Shelve {
+        id: SessionId,
+        shelf: Shelf,
     },
     Choose {
         id: SessionId,
@@ -219,6 +237,7 @@ impl Request {
         match self {
             Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
             Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
+            Self::Rename { .. } | Self::Shelve { .. } => SHELF_REVISION,
             _ => 1,
         }
     }

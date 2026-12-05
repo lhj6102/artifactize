@@ -68,7 +68,11 @@ impl Receipts {
             .await?
             .call(f)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| match err {
+                // A refusal the operation made reads as it wrote it.
+                tokio_rusqlite::Error::Error(refusal) => refusal.to_string(),
+                other => other.to_string(),
+            })
     }
 }
 

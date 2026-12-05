@@ -506,6 +506,17 @@ pub enum SessionView {
     Graph,
 }
 
+/// Where a session stands among the others: listed, pinned first in its project, or archived
+/// out of the list with its agent's session closed until it is unarchived.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shelf {
+    #[default]
+    Listed,
+    Pinned,
+    Archived,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -714,7 +725,14 @@ pub struct AgentSessions {
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: SessionId,
+    /// The name it is shown by: the one a person gave it, else the title its agent or its
+    /// first message gave it.
     pub title: String,
+    /// The name a person gave it, which wins over the agent's title until it is cleared.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     pub worktree: PathBuf,
     pub repository: Option<Identity>,

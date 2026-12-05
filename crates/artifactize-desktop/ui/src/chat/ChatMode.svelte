@@ -40,6 +40,7 @@
   import ChatMarkdown from "./ChatMarkdown.svelte";
   import ChatQuestion from "./ChatQuestion.svelte";
   import ModelPicker from "./ModelPicker.svelte";
+  import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
   import ScanState from "./ScanState.svelte";
 
@@ -598,10 +599,19 @@
 {#snippet composer(current: ChatSession)}
   {@const canSendTarget = current.target !== null && current.target.engine !== "legacyClaudeAgent"}
   {@const switchedFrom = c.view?.session.id === current.id ? c.view.handoffFrom : null}
+  {@const archived = current.shelf === "archived"}
+  <!-- An archived session, or one whose branch cannot be worked on now, sends nothing. -->
+  {@const off = current.unavailable !== null || archived}
   <div class="composer">
     {#if !graph && current.unavailable}
       <!-- The session's branch cannot be worked on now: it says why, and sends nothing. -->
       <p class="unavailable" role="status">{current.unavailable}</p>
+    {:else if archived && current.unavailable === null}
+      <!-- An archived session is read until it is unarchived (J-CHAT-ARCHIVE). -->
+      <p class="unavailable" role="status">
+        <span>This chat is archived.</span>
+        <button class="button small quiet" disabled={c.shelving.has(current.id)} onclick={() => void c.shelve(current.id, "listed")}>Unarchive</button>
+      </p>
     {/if}
     {#if current.legacyMigrationNotice}
       <div class="legacy-banner" role="status">
@@ -647,7 +657,7 @@
     {:else if suggestion.kind === "hint"}
       <p class="command-line"><span class="command-name">/{suggestion.command.name}</span> <span class="command-hint">{suggestion.command.hint}</span></p>
     {/if}
-    <div class="box" class:off={current.unavailable !== null} class:pointer-edit={c.composerPointer}>
+    <div class="box" class:off class:pointer-edit={c.composerPointer}>
       {#if drafting && (drafting.attached.length > 0 || (drafting.linking && current.target?.engine === "acp"))}
         <div class="attached">
           {#if drafting.attached.length > 0}
@@ -679,7 +689,7 @@
         class="bare-field"
         rows="2"
         aria-label="Message"
-        disabled={current.unavailable !== null}
+        disabled={off}
         placeholder="Ask the agent to work on this branch…"
         bind:this={c.panes.composer}
         value={typed}
@@ -697,7 +707,7 @@
           {@const reads = c.accepts.get(current.target.agent)}
           {#if reads && pickable(reads) !== null}
             {@const label = attachLabel(reads.images, reads.files)}
-            <button class="button icon-button quiet" title={label} aria-label={label} disabled={current.unavailable !== null} onclick={() => picker?.click()}><Icon name="attach" /></button>
+            <button class="button icon-button quiet" title={label} aria-label={label} disabled={off} onclick={() => picker?.click()}><Icon name="attach" /></button>
             <input
               class="picker"
               type="file"
@@ -713,7 +723,7 @@
               }}
             />
           {/if}
-          <button class="button icon-button quiet" title="Attach a link" aria-label="Attach a link" aria-expanded={drafting?.linking ?? false} disabled={current.unavailable !== null} onclick={() => { if (drafting) drafting.linking = !drafting.linking; }}><Icon name="link" /></button>
+          <button class="button icon-button quiet" title="Attach a link" aria-label="Attach a link" aria-expanded={drafting?.linking ?? false} disabled={off} onclick={() => { if (drafting) drafting.linking = !drafting.linking; }}><Icon name="link" /></button>
         {/if}
         <span class="spacer"></span>
         {#if agent.usage && current.target?.engine === "acp"}
@@ -745,7 +755,7 @@
           <button class="button icon-button" disabled={current.unavailable !== null} title="Stop (Esc)" aria-label="Stop (Esc)" aria-keyshortcuts="Escape" onclick={() => void c.stop()}><Icon name="stop" /></button>
         {:else}
           {#if !canSendTarget}<span class="need-model" id="chat-need-model">{current.legacyMigrationNotice ? "Switch target to send" : "Choose a model to send"}</span>{/if}
-          <button class="button icon-button primary" title="Send (Enter)" aria-label="Send (Enter)" aria-describedby={canSendTarget ? undefined : "chat-need-model"} aria-keyshortcuts="Enter" disabled={!canSendTarget || typed.trim() === "" || current.unavailable !== null || submitting} onclick={() => void c.send()}><Icon name="send" /></button>
+          <button class="button icon-button primary" title="Send (Enter)" aria-label="Send (Enter)" aria-describedby={canSendTarget ? undefined : "chat-need-model"} aria-keyshortcuts="Enter" disabled={!canSendTarget || typed.trim() === "" || off || submitting} onclick={() => void c.send()}><Icon name="send" /></button>
         {/if}
       </div>
     </div>
@@ -792,7 +802,7 @@
                   value={c.query}
                   bind:this={c.panes.search}
                   aria-label="Search chats"
-                  placeholder="Search chats"
+                  placeholder="Search: text, is:pinned, is:archived"
                   autofocus
                   oninput={(event) => c.search(event.currentTarget.value)}
                   onblur={(event) => { if (event.currentTarget.value === "") c.searching = false; }}
@@ -810,7 +820,8 @@
             {/if}
           </div>
           <div class="sessions">
-            {#if c.listed && c.query.trim() && folders.length === 0}<p class="empty">No chat matches.</p>{/if}
+            {#if c.listProblem && c.query.trim()}<p class="empty refused" role="status">{c.listProblem}</p>
+            {:else if c.listed && c.query.trim() && folders.length === 0}<p class="empty">No chat matches.</p>{/if}
             {#if folders.length > 0}<p class="group">Projects</p>{/if}
             {#each folders as { project, members, agents, branch } (project)}
               {@const open = c.query.trim() !== "" || !c.folded.has(project)}
@@ -824,13 +835,15 @@
                 <ul aria-label="Sessions of {project}">
                   {#each members as item (item.id)}
                     {@const state = sessionState(item)}
-                    <li>
+                    <li class="session-row">
                       <button class="row-button session" class:selected={c.selected === item.id} aria-current={c.selected === item.id ? "true" : undefined} onclick={() => void c.open(item.id)}>
                         <span class="title">{item.title || "New chat"}</span>
                         {#if item.branch}<span class="branch">{item.branch}</span>{/if}
                         <span class="spacer"></span>
+                        {#if item.shelf === "pinned"}<span class="pinned"><Icon name="pin" label="Pinned" /></span>{/if}
                         <span class="age" class:state class:running={state === "running"} class:waiting={state === "waiting"} class:failed={state === "failed"} class:finished={state === "finished"}>{state ?? ages.get(item.id)}</span>
                       </button>
+                      <SessionMenu session={item} place="row" />
                     </li>
                   {/each}
                   {#each agents as { worktree, branch, listing, visible } (worktree)}
@@ -912,6 +925,7 @@
           {#if session}
             {@const label = running ? "Stop the running turn to move the chat" : "Move to another checkout"}
             <span class="tool-sep"></span>
+            <SessionMenu session={session} place="stage" />
             <button class="tool" aria-label="Move to another checkout" title={label} aria-expanded={c.moving !== null} disabled={running} onclick={() => void c.openMove()}><Icon name="move" /></button>
           {/if}
         {/snippet}
@@ -995,6 +1009,65 @@
           <div class="dialog-actions">
             <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
             <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={moving.busy || moving.worktree === own || moving.branches === null}>Move</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Rename chat: the name a session is shown by (J-CHAT-SESSIONS). -->
+<Dialog.Root open={c.renaming !== null} onOpenChange={(open) => { if (!open && !c.renaming?.busy) c.renaming = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog rename-chat">
+      <Dialog.Title class="dialog-title">Rename chat</Dialog.Title>
+      {#if c.renaming}
+        {@const renaming = c.renaming}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.rename(); }}>
+          <div class="dialog-body">
+            <label class="field">
+              <span class="field-name">Name</span>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="field-input text"
+                aria-label="Name"
+                placeholder="The chat's own title"
+                autofocus
+                value={renaming.typed}
+                oninput={(event) => (c.renaming = { ...renaming, typed: event.currentTarget.value, error: null })}
+                onfocus={(event) => event.currentTarget.select()}
+              />
+            </label>
+            {#if renaming.error}<p class="refused" role="alert">{renaming.error}</p>{/if}
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={renaming.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={renaming.busy}>Rename</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Remove chat: a decision that cannot be undone, said once (J-CHAT-SESSIONS). -->
+<Dialog.Root open={c.removing !== null} onOpenChange={(open) => { if (!open && !c.removing?.busy) c.removing = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog remove-chat">
+      <Dialog.Title class="dialog-title">Remove chat</Dialog.Title>
+      {#if c.removing}
+        {@const removing = c.removing}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.remove(); }}>
+          <div class="dialog-body">
+            <p class="removed-name">{removing.title || "New chat"}</p>
+            <p class="starting quiet">Its conversation is removed from Artifactize for good; the agent keeps its own record, which ACP cannot delete.</p>
+            {#if removing.error}<p class="refused" role="alert">{removing.error}</p>{/if}
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={removing.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={removing.busy}>Remove</button>
           </div>
         </form>
       {/if}
@@ -1301,6 +1374,25 @@
   .age.running { color: var(--running); }
   .age.failed { color: var(--red); }
   .age.finished { color: var(--ink); }
+  /* A session's row (D-CHAT-18): lit whole under the pointer, its actions' more icon in the
+   * age's place while the pointer or the keyboard is on it or its menu is open; a pinned
+   * session's pin before its age. */
+  .session-row {
+    position: relative;
+  }
+  .session-row:hover .session:not(.selected) {
+    background: var(--surface-group);
+  }
+  .session-row:hover .age,
+  .session-row:focus-within .age,
+  .session-row:has(:global(.more.open)) .age {
+    visibility: hidden;
+  }
+  .pinned {
+    display: inline-flex;
+    flex: none;
+    color: var(--ink-2);
+  }
   /* The view tabs (D-CHAT-10): two words, the shown one bright over the current mark. */
   .views {
     display: flex;
@@ -1373,6 +1465,11 @@
     margin: 0;
     padding: 6px var(--pad);
     color: var(--ink-2);
+  }
+  /* A search the library refuses says why in the list's place, in red (D-CHAT-1). */
+  .empty.refused {
+    color: var(--red);
+    font-size: var(--text-small);
   }
   /* The conversation on the working surface, a column of the reading measure (D-CHAT-2). */
   .chat {
@@ -1550,6 +1647,9 @@
     opacity: 0.6;
   }
   .unavailable {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 0 0 6px;
     color: var(--ink-2);
     font-size: var(--text-small);
@@ -1714,8 +1814,15 @@
     padding-top: 8px;
   }
   :global(.dialog.new-chat),
-  :global(.dialog.move-chat) {
+  :global(.dialog.move-chat),
+  :global(.dialog.rename-chat),
+  :global(.dialog.remove-chat) {
     width: min(420px, 92vw);
+  }
+  /* Remove chat names the session it removes, as it is shown in the Pane. */
+  .removed-name {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
   }
   .field {
     display: grid;

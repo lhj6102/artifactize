@@ -15,6 +15,7 @@ import {
   type ChatQuestionAnswer,
   type ChatSession,
   type ChatSessionView,
+  type ChatShelf,
   type ChatTarget,
   type ChatTrustRequirement,
   type ChatView,
@@ -100,6 +101,8 @@ export class ChatModeState {
   query = $state("");
   /** The library has answered the current list query. */
   listed = $state(false);
+  /** Why the library refused the Pane's search (an unknown `is:` term), in place of its rows. */
+  listProblem = $state<string | null>(null);
   /** The session shown, by its ID. */
   selected = $state<string | null>(null);
   /** The shown session as the library last read it. */
@@ -174,6 +177,13 @@ export class ChatModeState {
   /** Move chat: the session it moves, the checkout chosen, the live checkouts once read, what
    * the library refused, and whether the move is under way; null while closed. */
   moving = $state.raw<{ id: string; worktree: string; branches: ChatBranch[] | null; error: string | null; busy: boolean } | null>(null);
+  /** Rename chat: the session it names, what is typed, what the library refused and whether
+   * the rename is under way; null while closed. */
+  renaming = $state.raw<{ id: string; typed: string; error: string | null; busy: boolean } | null>(null);
+  /** Remove chat: the session it removes, by the name it is shown by; null while closed. */
+  removing = $state.raw<{ id: string; title: string; error: string | null; busy: boolean } | null>(null);
+  /** The sessions a pin, an archive or an unarchive is under way for. */
+  readonly shelving = new SvelteSet<string>();
   /** The target/model menu is open. */
   picking = $state(false);
   /** The Pane's top row is the search field (J-CHAT). */
@@ -225,8 +235,16 @@ export class ChatModeState {
       if (mine !== this.#lists) return;
       this.sessions = sessions;
       this.listed = true;
+      this.listProblem = null;
     } catch (failure) {
-      if (mine === this.#lists) this.error = message(failure);
+      if (mine !== this.#lists) return;
+      // A search the library refuses says why in the Pane; anything else is the main notice's.
+      if (this.query.trim() === "") this.error = message(failure);
+      else {
+        this.sessions = [];
+        this.listed = true;
+        this.listProblem = message(failure);
+      }
     }
   }
 
@@ -391,6 +409,83 @@ export class ChatModeState {
       return true;
     } catch (failure) {
       if (this.moving?.id === moving.id) this.moving = { ...this.moving, busy: false, error: message(failure) };
+      return false;
+    }
+  }
+
+  /** The library's answer about session `session` replaces the shown one's, if it is shown. */
+  #saved(session: ChatSession): void {
+    if (this.view?.session.id === session.id) this.view = { ...this.view, session };
+  }
+
+  /** Open Rename chat for `session`, its field holding the name it is shown by. */
+  openRename(session: ChatSession): void {
+    this.renaming = { id: session.id, typed: session.name ?? session.title, error: null, busy: false };
+  }
+
+  /** Name the session as typed; with the field emptied it gets back the title its agent or its
+   * first message gave it. A refusal stays in the dialog. */
+  async rename(): Promise<boolean> {
+    const renaming = this.renaming;
+    if (!renaming || renaming.busy) return false;
+    this.renaming = { ...renaming, busy: true, error: null };
+    try {
+      const typed = renaming.typed.trim();
+      const session = await call(this.ipc.chatRename(renaming.id, typed === "" ? null : typed));
+      if (this.renaming?.id === renaming.id) this.renaming = null;
+      this.#saved(session);
+      void this.list();
+      return true;
+    } catch (failure) {
+      if (this.renaming?.id === renaming.id) this.renaming = { ...this.renaming, busy: false, error: message(failure) };
+      return false;
+    }
+  }
+
+  /** Pin, unpin, archive or unarchive session `id`. An archived session leaves the list and,
+   * if shown, stays shown read-only until it is unarchived. */
+  async shelve(id: string, shelf: ChatShelf): Promise<void> {
+    if (this.shelving.has(id)) return;
+    this.shelving.add(id);
+    try {
+      this.#saved(await call(this.ipc.chatShelve(id, shelf)));
+      await this.list();
+    } catch (failure) {
+      this.error = message(failure);
+    } finally {
+      this.shelving.delete(id);
+    }
+  }
+
+  /** Ask whether to remove `session`, naming it. */
+  openRemove(session: ChatSession): void {
+    this.removing = { id: session.id, title: session.title, error: null, busy: false };
+  }
+
+  /** Remove the session the dialog names from Artifactize; shown, the main area empties. */
+  async remove(): Promise<boolean> {
+    const removing = this.removing;
+    if (!removing || removing.busy) return false;
+    this.removing = { ...removing, busy: true, error: null };
+    try {
+      await call(this.ipc.chatRemove(removing.id));
+      if (this.removing?.id === removing.id) this.removing = null;
+      if (this.selected === removing.id) {
+        ++this.#opening;
+        ++this.#reads;
+        this.selected = null;
+        this.view = null;
+        this.find = null;
+      }
+      this.#graphs.delete(removing.id);
+      this.replies.delete(removing.id);
+      this.rejected.delete(removing.id);
+      delete this.#composers[removing.id];
+      delete this.scroll[removing.id];
+      await this.list();
+      return true;
+    } catch (failure) {
+      if (this.removing?.id === removing.id) this.removing = { ...this.removing, busy: false, error: message(failure) };
       return false;
     }
   }

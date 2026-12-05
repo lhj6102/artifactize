@@ -434,3 +434,150 @@ fn an_opened_conversation_keeps_images_and_tells_messages_apart() {
         ]
     );
 }
+
+/// A Chat over its own state, and an empty folder to work in.
+fn chat_in(root: &Path) -> (Chat, PathBuf) {
+    let owner = Chat::take_owner(&root.join("chat"), Some(&root.join("verify-profile"))).unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    (Chat::at(owner), workspace)
+}
+
+async fn shown_titles(chat: &Chat, query: Option<&str>, with_archived: bool) -> Vec<String> {
+    chat.list(None, query, with_archived)
+        .await
+        .unwrap()
+        .iter()
+        .map(|session| session.shown_title().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_persons_name_wins_over_the_agents_title_until_it_is_cleared() {
+    let root = tempfile::tempdir().unwrap();
+    let (chat, workspace) = chat_in(root.path());
+    let session = chat
+        .create_for_branch(&workspace, None, None)
+        .await
+        .unwrap();
+    let id = session.id.clone();
+    chat.receipts
+        .set_chat_target(&id, acp("claude"))
+        .await
+        .unwrap();
+    let binding = AcpBinding {
+        agent_id: "claude".parse().unwrap(),
+        worktree: session.worktree.clone(),
+        checkout: repository::Identity::default(),
+        remote_session_id: Some("remote-1".into()),
+        pending_fork: None,
+        generation: 1,
+        settled_send: 0,
+        runtime_fingerprint: String::new(),
+        warm_owner: None,
+        handoff_owed: false,
+    };
+    assert!(
+        chat.receipts
+            .save_acp_binding_cas(&id, None, binding)
+            .await
+            .unwrap()
+    );
+    let titled = |title: &str| artifactize_acp::transport::SessionState {
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    chat.receipts
+        .record_agent_state(&id, "remote-1", titled("Agent's title"), false)
+        .await
+        .unwrap();
+    assert_eq!(shown_titles(&chat, None, false).await, ["Agent's title"]);
+
+    let named = chat
+        .rename(&id, Some("  Checkout rounding \nsecond line"))
+        .await
+        .unwrap();
+    assert_eq!(named.shown_title(), "Checkout rounding");
+    chat.receipts
+        .record_agent_state(&id, "remote-1", titled("Agent's new title"), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        shown_titles(&chat, None, false).await,
+        ["Checkout rounding"]
+    );
+    assert_eq!(
+        shown_titles(&chat, Some("rounding"), false).await,
+        ["Checkout rounding"]
+    );
+
+    let cleared = chat.rename(&id, Some("   ")).await.unwrap();
+    assert_eq!(cleared.name, None);
+    assert_eq!(
+        shown_titles(&chat, None, false).await,
+        ["Agent's new title"]
+    );
+}
+
+#[tokio::test]
+async fn an_archived_session_leaves_the_list_takes_no_turn_and_comes_back_unarchived() {
+    let root = tempfile::tempdir().unwrap();
+    let (chat, workspace) = chat_in(root.path());
+    let mut ids = Vec::new();
+    for name in ["pinned", "archived", "plain"] {
+        let session = chat
+            .create_for_branch(&workspace, None, None)
+            .await
+            .unwrap();
+        chat.rename(&session.id, Some(name)).await.unwrap();
+        ids.push(session.id);
+    }
+    let [pinned, archived, _plain] = &ids[..] else {
+        unreachable!()
+    };
+    chat.shelve(pinned, Shelf::Pinned).await.unwrap();
+    assert_eq!(
+        shown_titles(&chat, None, false).await[0],
+        "pinned",
+        "a pinned session leads its project"
+    );
+
+    let shelved = chat.shelve(archived, Shelf::Archived).await.unwrap();
+    assert_eq!(shelved.shelf, Shelf::Archived);
+    let mut listed = shown_titles(&chat, None, false).await;
+    listed.sort();
+    assert_eq!(listed, ["pinned", "plain"]);
+    assert_eq!(
+        shown_titles(&chat, Some("is:archived"), false).await,
+        ["archived"]
+    );
+    assert_eq!(
+        shown_titles(&chat, Some("is:pinned"), false).await,
+        ["pinned"]
+    );
+    assert_eq!(
+        shown_titles(&chat, None, true).await.len(),
+        3,
+        "a lookup across every session finds it"
+    );
+    assert_eq!(
+        chat.receipts
+            .claim_chat(archived, &store::chat::Owner::current().unwrap())
+            .await
+            .unwrap_err(),
+        ARCHIVED
+    );
+
+    chat.shelve(archived, Shelf::Listed).await.unwrap();
+    let mut listed = shown_titles(&chat, None, false).await;
+    assert_eq!(listed[0], "pinned");
+    listed.sort();
+    assert_eq!(listed, ["archived", "pinned", "plain"]);
+    assert!(
+        chat.receipts
+            .claim_chat(archived, &store::chat::Owner::current().unwrap())
+            .await
+            .is_ok(),
+        "an unarchived session takes a turn again"
+    );
+}

@@ -8,6 +8,7 @@
 mod details;
 pub(crate) mod questions;
 mod saved;
+mod shelf;
 pub(crate) mod tools;
 mod transcript;
 mod updating;
@@ -34,7 +35,7 @@ use crate::{
         WarmOwner,
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
-        pool::{IDLE_TTL, Pool},
+        pool::{IDLE_TTL, Pool, WarmChild},
         transport::{VerifiedAcpLaunch, verify_launch},
         trust::{TrustRecord, TrustRequirement, TrustScope},
     },
@@ -50,6 +51,7 @@ use crate::{
 };
 
 pub use details::ToolKind;
+pub use shelf::Shelf;
 pub use transcript::{Block, Turn};
 #[cfg(test)]
 pub(crate) use transcript::{ToolResult, TurnState};
@@ -70,6 +72,10 @@ pub struct BranchListing {
 
 /// A description comes from the first nonempty prompt line, not another provider call.
 pub(crate) const TITLE_CHARS: usize = 72;
+/// Why a session cannot be archived now: its agent's session would close under a running turn.
+pub(crate) const ARCHIVE_DURING_TURN: &str = "Stop the running turn to archive the chat.";
+/// Why an archived session takes no message, until it is unarchived.
+pub(crate) const ARCHIVED: &str = "This chat is archived. Unarchive it to continue.";
 /// Limit one prompt so a caller cannot overwhelm the transcript and model request at once.
 const PROMPT_BYTES: usize = 256 * 1024;
 /// A turn checks for a durable stop from another app even when the provider sends no data.
@@ -275,6 +281,10 @@ pub(crate) struct NextWorkspace {
 struct SessionWire {
     id: SessionId,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Shelf::is_listed")]
+    shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     worktree: PathBuf,
     #[serde(default)]
@@ -376,7 +386,11 @@ impl LegacyModelWire {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: SessionId,
+    /// The title its agent or its first message gave it.
     pub title: String,
+    /// The name a person gave it, shown instead of `title` until it is cleared.
+    pub name: Option<String>,
+    pub shelf: Shelf,
     pub worktree: PathBuf,
     pub repository: Option<repository::Identity>,
     pub target: Option<ChatTarget>,
@@ -428,6 +442,8 @@ impl From<SessionWire> for Session {
         Self {
             id: wire.id,
             title: wire.title,
+            name: wire.name,
+            shelf: wire.shelf,
             worktree: wire.worktree,
             repository: wire.repository,
             target,
@@ -455,6 +471,8 @@ impl From<Session> for SessionWire {
         Self {
             id: session.id,
             title: session.title,
+            name: session.name,
+            shelf: session.shelf,
             worktree: session.worktree,
             repository: session.repository,
             target: session.target,
@@ -502,6 +520,11 @@ impl Session {
             &self.worktree,
             &self.repository.clone().unwrap_or_default(),
         )
+    }
+
+    /// The name it is shown by: a person's, else the title its agent or first message gave it.
+    pub fn shown_title(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.title)
     }
 
     pub fn outcome(&self) -> Option<Outcome> {
@@ -568,19 +591,13 @@ impl Session {
             .is_some_and(|activity| std::mem::take(&mut activity.unseen))
     }
 
-    fn matches(&self, words: &[String]) -> bool {
-        if words.is_empty() {
-            return true;
-        }
+    fn listed_by(&self, query: &shelf::Query, with_archived: bool) -> bool {
         let label = self.label();
-        let fields = [
-            self.title.to_lowercase(),
-            label.project.to_lowercase(),
-            label.branch.to_lowercase(),
-        ];
-        words
-            .iter()
-            .all(|word| fields.iter().any(|field| field.contains(word)))
+        query.admits(
+            self.shelf,
+            &[self.shown_title(), &label.project, &label.branch],
+            with_archived,
+        )
     }
 
     fn check_checkout(&self) -> Result<(), String> {
@@ -778,26 +795,8 @@ impl Chat {
         self.permission_notify.notify_waiters();
         self.work.wait().await;
         // Terminate all warm ACP children and clear their warm_owner references.
-        let drained = self.pool.drain_all();
-        let current_owner = WarmOwner::current().ok();
-        for child in drained {
-            let session_id = child.session_id.clone();
-            let generation = child.generation;
-            let stayed_quiescent = child.connection.is_quiescent();
-            let _ = child.terminate().await;
-            if let Some(warm_owner) = current_owner {
-                if stayed_quiescent {
-                    let _ = self
-                        .receipts
-                        .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                        .await;
-                } else {
-                    let _ = self
-                        .receipts
-                        .invalidate_acp_generation(&session_id, generation, warm_owner)
-                        .await;
-                }
-            }
+        for child in self.pool.drain_all() {
+            self.retire(child).await;
         }
         self.receipts.close().await
     }
@@ -941,6 +940,8 @@ impl Chat {
         let session = Session {
             id: format!("chat-{}", agent::uuid()?).parse()?,
             title: "New chat".into(),
+            name: None,
+            shelf: Shelf::Listed,
             worktree: worktree.into(),
             repository: Some(repository),
             target,
@@ -970,7 +971,8 @@ impl Chat {
 
     /// Discover the live choices used by the Chat branch picker, from saved sessions and the launch workspace.
     pub async fn branches(&self, launch: Option<&Path>) -> Result<BranchListing, String> {
-        let sessions = self.list(None, None).await?;
+        // An archived session's checkout is still one of Chat's branches.
+        let sessions = self.list(None, None, true).await?;
         let launch = launch.map(Path::to_owned);
         crate::task::blocking(move || {
             let mut branches = Vec::new();
@@ -1052,24 +1054,23 @@ impl Chat {
             .map_err(MoveError::Failed)
     }
 
-    /// Keep the catalog's activity order while matching every word across its displayed labels.
+    /// Keep the catalog's activity order, each project's pinned sessions first, while matching
+    /// every word across its displayed labels. Archived sessions are listed only for
+    /// `is:archived`, or with the others for `with_archived`.
     pub async fn list(
         &self,
         worktree: Option<&Path>,
         query: Option<&str>,
+        with_archived: bool,
     ) -> Result<Vec<Session>, String> {
-        let words = query
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>();
+        let query: shelf::Query = query.unwrap_or_default().parse()?;
         let sessions = store::chat::list(&self.receipts, worktree).await?;
         let waiting = self.questions.waiting_sessions();
         crate::task::blocking(move || {
             let mut identities = BTreeMap::new();
-            sessions
+            let listed = sessions
                 .into_iter()
-                .filter(|session| session.matches(&words))
+                .filter(|session| session.listed_by(&query, with_archived))
                 .map(|mut session| {
                     session.waiting_permission |= session.running && waiting.contains(&session.id);
                     let checkout =
@@ -1090,9 +1091,67 @@ impl Chat {
                             .is_some_and(ChatTarget::is_legacy_claude_agent);
                     session
                 })
-                .collect()
+                .collect();
+            shelf::pinned_first(listed, |session| {
+                (session.label().project, session.shelf == Shelf::Pinned)
+            })
         })
         .await
+    }
+
+    /// Give a session the name a person typed, or with nothing typed its own title back. A
+    /// name never reorders the list.
+    pub async fn rename(&self, id: &SessionId, typed: Option<&str>) -> Result<Session, String> {
+        let saved = self.receipts.rename_chat(id, shelf::name(typed)).await?;
+        self.changed.notify_waiters();
+        crate::task::blocking(move || saved.with_checkout()).await
+    }
+
+    /// Pin, unpin, archive or unarchive a session. Archiving waits for no turn: it is refused
+    /// while one runs, and it closes the agent's session and ends its process, so the next turn
+    /// after unarchiving loads the agent's session again (`session/load`).
+    pub async fn shelve(&self, id: &SessionId, shelf: Shelf) -> Result<Session, String> {
+        if shelf == Shelf::Archived && self.turn_running(id) {
+            return Err(ARCHIVE_DURING_TURN.into());
+        }
+        let saved = self.receipts.shelve_chat(id, shelf).await?;
+        if shelf == Shelf::Archived
+            && let Some(child) = self.pool.take_any(id)
+        {
+            self.retire(child).await;
+        }
+        self.changed.notify_waiters();
+        crate::task::blocking(move || saved.with_checkout()).await
+    }
+
+    fn turn_running(&self, id: &SessionId) -> bool {
+        self.active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .turns
+            .contains_key(id)
+    }
+
+    /// End a warm agent process this daemon holds, closing its ACP session first, and release
+    /// the session's claim on it, as `close` does for every one.
+    async fn retire(&self, child: WarmChild) {
+        let session_id = child.session_id.clone();
+        let generation = child.generation;
+        let stayed_quiescent = child.connection.is_quiescent();
+        let _ = child.terminate().await;
+        let Ok(warm_owner) = WarmOwner::current() else {
+            return;
+        };
+        let _ = if stayed_quiescent {
+            self.receipts
+                .clear_acp_warm_owner(&session_id, generation, warm_owner)
+                .await
+        } else {
+            self.receipts
+                .invalidate_acp_generation(&session_id, generation, warm_owner)
+                .await
+        };
     }
 
     /// Find a conversation by its former checkout, including a workspace within the worktree.
@@ -1119,6 +1178,7 @@ impl Chat {
         crate::task::blocking(move || {
             sessions
                 .into_iter()
+                .filter(|session| session.shelf != Shelf::Archived)
                 .filter(|session| {
                     let recorded = session
                         .repository
@@ -1140,7 +1200,10 @@ impl Chat {
         let sessions = store::chat::for_branch(&self.receipts, branch).await?;
         crate::task::blocking(move || {
             let mut fallback = None;
-            for session in sessions {
+            for session in sessions
+                .into_iter()
+                .filter(|session| session.shelf != Shelf::Archived)
+            {
                 let session = session.with_checkout();
                 if session.unavailable.is_none() {
                     return Some(session);
@@ -1187,14 +1250,7 @@ impl Chat {
     }
 
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
-        if self
-            .active
-            .state
-            .lock()
-            .expect("Chat active turns lock")
-            .turns
-            .contains_key(id)
-        {
+        if self.turn_running(id) {
             return Err("Cannot remove a Chat session during its turn.".into());
         }
         if !self.receipts.remove_chat(id).await? {
