@@ -42,6 +42,7 @@ pub(super) async fn execute(
     stops: &Stops,
     cancellation: CancellationToken,
     deferred_human: bool,
+    lease: Option<crate::runs::engine::ExecutionLease>,
 ) -> Result<Request, String> {
     if matches!(prepared, Ok(Prepared::Human)) && !cancellation.is_cancelled() {
         request.state = if deferred_human {
@@ -55,6 +56,7 @@ pub(super) async fn execute(
         request.blocked_reason = Some("Waiting for a Human claim and submission.".into());
         execution.state = request.state.clone().try_into()?;
         receipts.wait_for_human(&execution, &request).await?;
+        drop(lease);
         return Ok(request);
     }
     let outcome = match prepared {
@@ -224,6 +226,18 @@ pub(super) async fn execute(
     // Admission sees a backend stop before completing frees this review's slot.
     stops.record(&request);
     receipts.complete_execution(&execution, &request).await?;
+    if let Some(lease) = lease {
+        let outcome = if execution.verdict().is_some()
+            || !matches!(
+                execution.error_code(),
+                Some(crate::types::FailureCode::Cancelled | crate::types::FailureCode::OwnerDied)
+            ) {
+            crate::runs::engine::InFlightOutcome::Completed
+        } else {
+            crate::runs::engine::InFlightOutcome::Released
+        };
+        lease.complete(outcome);
+    }
     Ok(request)
 }
 
@@ -264,6 +278,7 @@ pub(super) fn prepare(
     state: &Path,
     saving: Option<&agent::session::Saving>,
     request: &mut Request,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Prepared, String> {
     cache::validate_file_inputs(config, eval)?;
     if matches!(eval.declaration.profile(), Profile::Human {}) {
@@ -297,12 +312,13 @@ pub(super) fn prepare(
     let cwd = scope::scoped_path(&config.root, config.artifacts[&eval.target].folder())
         .map_err(|e| e.to_string())?;
     let program = scope::executable(&config.root, &scope, &eval.target, command)?;
-    let mut prepared = runtime::Command::prepare(
+    let mut prepared = runtime::Command::prepare_with_env(
         program,
         args.iter().map(|arg| arg.native().into()).collect(),
         &config.root,
         run_dir,
         *timeout_ms,
+        caller_env,
     )
     .map_err(|e| e.to_string())?;
     prepared.cwd = cwd;

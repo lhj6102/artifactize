@@ -644,10 +644,9 @@ pub(crate) fn run_worker_diagnostics(state: &std::path::Path, id: &crate::types:
     platform::output_lines(&bytes)
 }
 
-/// The internal supervisor and executor have no inherited requester stdio/lifetime.
+/// The internal executor has no inherited requester stdio/lifetime.
 #[derive(Clone, Copy)]
 pub(crate) enum RunEntry {
-    Supervisor,
     Executor,
 }
 pub(crate) fn spawn_run(
@@ -660,9 +659,6 @@ pub(crate) fn spawn_run(
     let mut options = platform::private_options();
     options.write(true);
     match entry {
-        RunEntry::Supervisor => {
-            options.create_new(true);
-        }
         RunEntry::Executor => {
             options.append(true);
         }
@@ -678,7 +674,6 @@ pub(crate) fn spawn_run(
         std::ffi::OsStr::new("--state-dir"),
         state.as_os_str(),
         std::ffi::OsStr::new(match entry {
-            RunEntry::Supervisor => "__verify",
             RunEntry::Executor => "__execute",
         }),
         std::ffi::OsStr::new(id.as_str()),
@@ -698,13 +693,65 @@ pub(crate) fn spawn_run(
     let identity = child_identity(child.pid()).map_err(Error::Registration)?;
     Ok((identity, child))
 }
-pub(crate) fn launch_run(
-    program: &std::path::Path,
-    id: &crate::types::RunId,
-    repo: &std::path::Path,
+
+/// Ensure a Run's private diagnostics file exists (0600 on Unix, owner-only on Windows) when
+/// the Verify engine admits a Run without spawning a per-Run worker process.
+pub(crate) fn ensure_worker_stderr(
     state: &std::path::Path,
+    id: &crate::types::RunId,
+) -> io::Result<()> {
+    let directory = state.join("runs").join(id.as_str());
+    let mut options = platform::private_options();
+    options.write(true).create(true).append(true);
+    let _ = options.open(worker_stderr(&directory))?;
+    Ok(())
+}
+
+/// Append one operational diagnostic line to a Run's private `worker.stderr` file.
+pub(crate) fn append_worker_diagnostic(
+    state: &std::path::Path,
+    id: &crate::types::RunId,
+    line: &str,
+) {
+    use std::io::Write;
+    let directory = state.join("runs").join(id.as_str());
+    let mut options = platform::private_options();
+    options.write(true).create(true).append(true);
+    if let Ok(mut file) = options.open(worker_stderr(&directory)) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Spawn the single-owner Verify engine daemon for `state`, detached from the caller's stdio
+/// and lifetime. Its cwd is `state` so it never pins any repository directory.
+pub(crate) fn launch_engine(
+    program: &std::path::Path,
+    state: &std::path::Path,
+    repo: &std::path::Path,
 ) -> Result<ChildIdentity, Error> {
-    let (identity, child) = spawn_run(program, id, repo, state, RunEntry::Supervisor)?;
+    platform::create_private_dir_all(state).map_err(Error::Spawn)?;
+    let mut options = platform::private_options();
+    options.write(true).create(true).append(true);
+    let stderr = options
+        .open(state.join("engine.stderr"))
+        .map_err(Error::Spawn)?;
+    let program = resolve_with(program, repo, platform::environment::var).map_err(Error::Spawn)?;
+    let args = [
+        std::ffi::OsStr::new("--state-dir"),
+        state.as_os_str(),
+        std::ffi::OsStr::new("__engine"),
+    ];
+    let mut command = program.command(args).map_err(Error::Spawn)?;
+    command
+        .current_dir(state)
+        .env_clear()
+        .envs(platform::environment::snapshot())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(false);
+    let child = platform::spawn_run(command).map_err(Error::Spawn)?;
+    let identity = child_identity(child.pid()).map_err(Error::Registration)?;
     child.reap();
     Ok(identity)
 }

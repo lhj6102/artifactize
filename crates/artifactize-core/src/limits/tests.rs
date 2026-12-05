@@ -147,3 +147,67 @@ fn signoff_idle_grace_defaults_validates_and_saves_beside_other_limits() {
         assert_eq!(fs::read_to_string(state.join(FILE)).unwrap(), invalid);
     }
 }
+
+#[test]
+fn state_retention_defaults_validates_and_preserves_beside_other_limits() {
+    assert_eq!(
+        read("{}").unwrap().state_retention(),
+        StateRetention::new(true, 500, 90).unwrap()
+    );
+    assert_eq!(
+        read(r#"{"stateRetention":{"enabled":false}}"#)
+            .unwrap()
+            .state_retention(),
+        StateRetention::new(false, 500, 90).unwrap()
+    );
+    assert_eq!(
+        read(r#"{"stateRetention":{"maxRuns":25,"maxAgeDays":14}}"#)
+            .unwrap()
+            .state_retention(),
+        StateRetention::new(true, 25, 14).unwrap()
+    );
+    for (text, error) in [
+        (
+            r#"{"stateRetention":{"maxRuns":0}}"#,
+            "stateRetention.maxRuns must be between 1 and",
+        ),
+        (
+            r#"{"stateRetention":{"maxAgeDays":0}}"#,
+            "stateRetention.maxAgeDays must be between 1 and",
+        ),
+        (
+            r#"{"stateRetention":{"maxRuns":1000001}}"#,
+            "stateRetention.maxRuns must be between 1 and",
+        ),
+        (
+            r#"{"stateRetention":{"maxAgeDays":36501}}"#,
+            "stateRetention.maxAgeDays must be between 1 and",
+        ),
+        (r#"{"stateRetention":{"unknown":1}}"#, "unknown field"),
+        (r#"{"stateRetention":true}"#, "invalid type"),
+    ] {
+        let message = read(text).unwrap_err();
+        assert!(message.contains(error), "{text}: {message}");
+        assert!(message.contains(FILE), "{message}");
+    }
+
+    let directory = crate::test_os::tempdir();
+    let state = directory.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join(FILE),
+        r#"{"stateRetention":{"enabled":true,"maxRuns":42,"maxAgeDays":7}}"#,
+    )
+    .unwrap();
+    let saved = Limits::set_signoff_idle_grace(&state, Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        saved.state_retention(),
+        StateRetention::new(true, 42, 7).unwrap()
+    );
+    let declared: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join(FILE)).unwrap()).unwrap();
+    assert_eq!(
+        declared["stateRetention"],
+        serde_json::json!({"enabled": true, "maxRuns": 42, "maxAgeDays": 7})
+    );
+}

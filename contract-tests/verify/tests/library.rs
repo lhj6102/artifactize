@@ -445,12 +445,24 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
 }
 
 #[tokio::test]
-async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() {
+async fn independent_cli_mcp_and_library_writers_share_one_verify_engine() {
     let project = Project::new();
     project.declare(
         &["cli", "mcp", "library"]
             .map(|surface| artifact(surface, &runtime("check", &format!("gate-{surface}"))))
             .join("\n"),
+    );
+    let fixture_tag = project
+        .state
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        platform::fixture_processes(fixture_tag).is_empty(),
+        "VE-STATE-SHARED: no Verify engine process runs before a submission demands it"
     );
     let host = Host::start(project.command(), false, None).await;
     let context = project.context();
@@ -515,29 +527,26 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
         );
         assert_eq!(
             audit["status"], "RUNNING",
-            "VE-STATE-SHARED: all writers made progress without an observation daemon"
+            "VE-STATE-SHARED: all writers made progress under the Verify engine"
         );
     }
-    let fixture_tag = project
-        .state
-        .parent()
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let mut run_workers = std::collections::BTreeSet::new();
+    let mut engine_owners = std::collections::BTreeSet::new();
     for id in &ids {
         let view = runs::view(&context, id).await.unwrap();
         if let Some(control) = view.run.control {
             if let runs::Worker::Admitted { owner } = control.worker {
-                run_workers.insert(owner.pid.get());
+                engine_owners.insert(owner.pid.get());
             }
-            run_workers.extend(control.supervisor.map(|owner| owner.pid.get()));
+            engine_owners.extend(control.supervisor.map(|owner| owner.pid.get()));
         }
     }
+    assert_eq!(
+        engine_owners.len(),
+        1,
+        "VE-STATE-SHARED: one Verify engine process owns all concurrent Runs on a state directory; owners {engine_owners:?}"
+    );
     let permitted: std::collections::BTreeSet<_> =
-        run_workers.iter().copied().chain([host.pid]).collect();
+        engine_owners.iter().copied().chain([host.pid]).collect();
     let live_processes = platform::fixture_processes(fixture_tag);
     assert!(
         live_processes.contains(&host.pid),
@@ -545,12 +554,12 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
     );
     assert!(
         live_processes.is_subset(&permitted),
-        "VE-STATE-SHARED: only the stdio host and processes owned by an individual Run may access fixture state; live {live_processes:?}, allowed {permitted:?}"
+        "VE-STATE-SHARED: only the stdio host and the single Verify engine process may access fixture state; live {live_processes:?}, allowed {permitted:?}"
     );
     host.close().await;
     assert!(
-        platform::fixture_processes(fixture_tag).is_subset(&run_workers),
-        "VE-STATE-SHARED: the Runs stay active without either an observation host or a daemon"
+        platform::fixture_processes(fixture_tag).is_subset(&engine_owners),
+        "VE-STATE-SHARED: the Verify engine keeps Runs active after its submitter exits"
     );
     project.release();
     for id in &ids {
@@ -568,6 +577,195 @@ async fn independent_cli_mcp_and_library_writers_share_state_without_a_daemon() 
             "LIB-ONE-RESULT: CLI reads the same settled result"
         );
     }
+    until(|| async {
+        platform::fixture_processes(fixture_tag)
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_overlapping_verifies_deduplicate_shared_evals_without_lock_errors() {
+    let project = Project::new();
+    let mut declarations = String::new();
+    declarations.push_str(&artifact("shared", &runtime("check", "gate-count")));
+    const CONCURRENT: usize = 6;
+    for index in 0..CONCURRENT {
+        let name = format!("leaf-{index}");
+        let eval = runtime("check", "pass")
+            .replace("title = \"check\"", "title = \"check\"\n  deps = [shared]");
+        declarations.push('\n');
+        declarations.push_str(&artifact(&name, &eval));
+    }
+    project.declare(&declarations);
+    let fixture_tag = project
+        .state
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let context = project.context();
+    let options = VerifyOptions {
+        modes: runs::RunModes {
+            speculate: true,
+            ignore_gates: false,
+        },
+        recursive: true,
+        ..Default::default()
+    };
+
+    // Launch CONCURRENT overlapping verify requests simultaneously across CLI and library.
+    let mut submissions = Vec::with_capacity(CONCURRENT);
+    for index in 0..CONCURRENT {
+        let target = format!("leaf-{index}");
+        if index % 2 == 0 {
+            let mut cli = tokio::process::Command::from(project.command());
+            cli.args(["verify", &target, "--recursive", "--speculate", "--json"])
+                .kill_on_drop(true);
+            submissions.push(tokio::spawn(async move {
+                let output = cli.output().await.unwrap();
+                assert!(
+                    output.status.success(),
+                    "VE-STATE-SHARED: concurrent CLI verify {target} must succeed without store contention: {output:?}"
+                );
+                json_output(&output)["run"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<RunId>()
+                    .unwrap()
+            }));
+        } else {
+            let ctx = context.clone();
+            let opts = options.clone();
+            submissions.push(tokio::spawn(async move {
+                let scope = Selection::Artifact {
+                    artifact_id: target.parse().unwrap(),
+                };
+                runs::start(&ctx, &scope, &opts, None)
+                    .await
+                    .expect("VE-STATE-SHARED: concurrent library verify must succeed without store contention")
+                    .run
+            }));
+        }
+    }
+    let mut run_ids = Vec::with_capacity(CONCURRENT);
+    for task in submissions {
+        run_ids.push(
+            tokio::time::timeout(WATCHDOG, task)
+                .await
+                .expect("VE-STATE-SHARED: concurrent submission finished")
+                .unwrap(),
+        );
+    }
+
+    // Wait until the shared eval is actively running while all CONCURRENT Runs overlap.
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready-count"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
+    let mut engine_owners = std::collections::BTreeSet::new();
+    for id in &run_ids {
+        let view = runs::view(&context, id).await.unwrap();
+        if let Some(control) = view.run.control
+            && let runs::Worker::Admitted { owner } = control.worker
+        {
+            engine_owners.insert(owner.pid.get());
+        }
+    }
+    assert_eq!(
+        engine_owners.len(),
+        1,
+        "VE-STATE-SHARED: all {CONCURRENT} concurrent verifies share one Verify engine owner"
+    );
+
+    project.release();
+    for id in &run_ids {
+        let settled = runs::wait(&context, id, Some(WATCHDOG), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            settled.state,
+            runs::State::Green,
+            "VE-STATE-SHARED: concurrent Run {id} must settle GREEN with zero database lock errors"
+        );
+    }
+    let count_log = fs::read_to_string(project.repo.join("runtime-count")).unwrap();
+    let invocations: Vec<_> = count_log.lines().collect();
+    assert_eq!(
+        invocations.len(),
+        1,
+        "VE-STATE-SHARED: shared eval across {CONCURRENT} concurrent overlapping verifies must execute exactly once, saw {invocations:?}"
+    );
+    until(|| async {
+        platform::fixture_processes(fixture_tag)
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn verify_engine_crash_recovers_open_runs_and_restarts_cleanly() {
+    let project = Project::new();
+    project.declare(&artifact("app", &runtime("check", "gate")));
+    let context = project.context();
+    let submitted = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap();
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
+    let view = runs::view(&context, &submitted.run).await.unwrap();
+    let runs::Worker::Admitted { owner } = view.run.control.unwrap().worker else {
+        panic!("VE-STATE-SHARED: expected admitted engine owner");
+    };
+    platform::kill_process(owner.pid.get()).unwrap();
+    let fixture_tag = project
+        .state
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    until(|| async {
+        (!platform::fixture_processes(fixture_tag).contains(&owner.pid.get())).then_some(())
+    })
+    .await;
+
+    let recovered = runs::status(&context, &submitted.run).await.unwrap();
+    assert_eq!(
+        recovered.state,
+        runs::State::Error,
+        "VE-STATE-SHARED: open Run recovers cleanly to ERROR when its engine ends unexpectedly"
+    );
+
+    // A fresh verify starts a new Verify engine on demand and completes GREEN.
+    project.release();
+    let next = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap();
+    let settled = runs::wait(
+        &context,
+        &next.run,
+        Some(WATCHDOG),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        settled.state,
+        runs::State::Green,
+        "VE-STATE-SHARED: fresh Verify engine starts on demand after prior crash"
+    );
     until(|| async {
         platform::fixture_processes(fixture_tag)
             .is_empty()

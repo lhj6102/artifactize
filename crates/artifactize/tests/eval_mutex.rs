@@ -272,8 +272,6 @@ fn a_crashed_worker_releases_its_tags_for_another_run() {
     let second_repo = fixture.repo("second", vec![fixture.runtime("wait", &["use-computer"])]);
     let first = fixture.spawn(&first_repo, &[]);
     let _held = fixture.started("hold");
-    let second = fixture.spawn(&second_repo, &[]);
-    fixture.waiting(&second, "second/wait", "first/hold", &first);
     let control: String = fixture
         .observed()
         .query_row(
@@ -287,13 +285,17 @@ fn a_crashed_worker_releases_its_tags_for_another_run() {
         panic!("worker admitted before command starts")
     };
     support::os::kill_tree(owner.pid.get());
-    release(fixture.started("wait"));
-    finish(second);
+    support::os::wait_until(Duration::from_secs(30), || {
+        !support::os::same_process_running(owner.pid.get(), owner.start_time)
+    });
     let output = first.wait_with_output().unwrap();
     assert!(
         !output.status.success(),
         "crashed worker cannot report success"
     );
+    let second = fixture.spawn(&second_repo, &[]);
+    release(fixture.started("wait"));
+    finish(second);
 }
 
 #[test]

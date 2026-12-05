@@ -197,24 +197,6 @@ impl Receipts {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) async fn admit(
-        &self,
-        id: &RunId,
-        owner: crate::process::ChildIdentity,
-    ) -> Result<(), String> {
-        self.control(id, move |_, control| {
-            let control = control.as_mut().ok_or("Run has no admission record.")?;
-            if !matches!(control.worker, Worker::Starting { .. }) {
-                return Err("Run was already admitted.".into());
-            }
-            control.worker = Worker::Admitted { owner };
-            control.supervisor = Some(owner);
-            Ok(())
-        })
-        .await
-        .map(|_| ())
-    }
-
     /// Ask the Run to stop; the saved status and control after the request.
     pub(crate) async fn request_cancel(
         &self,
@@ -229,9 +211,10 @@ impl Receipts {
         })
         .await
     }
-    /// Retire only this worker's executions; joined work belongs to its original Run. A
-    /// sign-off still waiting on a retired execution, deferred or joined from another Run,
-    /// could never be claimed again, so it ends with the execution.
+    /// Retire only this Run's own active executions; other Runs sharing the same Verify engine
+    /// process and joined executions belonging to another Run stay untouched. A sign-off still
+    /// waiting on a retired execution, deferred or joined from another Run, could never be
+    /// claimed again, so it ends with the execution.
     pub(crate) async fn retire_worker(
         &self,
         id: &RunId,
@@ -243,8 +226,10 @@ impl Receipts {
             let (_, control) = saved_control(&transaction, &id)?;
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let executions = {
-                    let mut statement = transaction.prepare("SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN')")?;
-                    statement.query_map(params![owner.pid.get(), owner.start_time as i64], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
+                    let mut statement = transaction.prepare(
+                        "SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN') AND json_extract(data,'$.provenance.runId')=?3",
+                    )?;
+                    statement.query_map(params![owner.pid.get(), owner.start_time as i64, id], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
                 };
                 for id in executions {
                     retire_execution(&transaction, &id, code, "Run worker stopped.")?;
@@ -375,4 +360,56 @@ pub async fn read_run_repo(
 ) -> Result<std::path::PathBuf, String> {
     let state = crate::workspace::canonical_target(state).map_err(|e| e.to_string())?;
     Ok(observe(&state, id).await?.repo)
+}
+
+/// Read-only fast-path check for an existing Run registered under `(repo, request_key)`.
+/// Returns `Ok(None)` when the state database does not yet exist or has no matching key.
+pub(crate) async fn read_keyed_run(
+    state: &std::path::Path,
+    repo: &std::path::Path,
+    key: &RequestKey,
+    expected_args_hash: Option<&str>,
+) -> Result<Option<RunId>, String> {
+    let state = state.to_path_buf();
+    let repo = crate::platform::path_text(repo);
+    let key = key.clone();
+    let expected_args_hash = expected_args_hash.map(str::to_owned);
+    crate::task::joined(
+        tokio::task::spawn_blocking(move || -> Result<Option<RunId>, String> {
+            let path = state.join(super::DATABASE);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            super::receipts::check_files(&state)?;
+            let mut db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|error| error.to_string())?;
+            super::wait_when_busy(&db).map_err(|error| error.to_string())?;
+            let transaction = db.transaction().map_err(|error| error.to_string())?;
+            if !super::receipts::schema_initialized(&transaction)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(None);
+            }
+            let row: Option<(RunId, Option<String>)> = transaction
+                .query_row(
+                    "SELECT id, json_extract(data,'$.requestArgsHash') FROM runs WHERE repo=? AND request_key=?",
+                    params![repo, key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some((id, saved_hash)) = row {
+                if expected_args_hash.is_some() && saved_hash != expected_args_hash {
+                    return Err("Conflicting verify arguments for the same request_key.".into());
+                }
+                return Ok(Some(id));
+            }
+            Ok(None)
+        })
+        .await,
+    )
+    .map_err(|error| error.to_string())?
 }

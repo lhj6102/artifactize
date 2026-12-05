@@ -142,6 +142,8 @@ pub enum Command {
     VerifyWorker { run_id: RunId },
     #[command(name = "__execute", hide = true)]
     VerifyExecution { run_id: RunId },
+    #[command(name = "__engine", hide = true)]
+    VerifyEngine,
     /// List, add or remove the custom providers an Agent profile's backend may name.
     Provider {
         #[command(subcommand)]

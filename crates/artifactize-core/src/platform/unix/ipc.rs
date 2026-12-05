@@ -72,6 +72,9 @@ pub(crate) fn directory(identity: &crate::config::EndpointId, user: &str) -> io:
 pub(crate) fn address(directory: &Path, _identity: &str) -> PathBuf {
     directory.join("hub.sock")
 }
+pub(crate) fn engine_address(directory: &Path, _identity: &str) -> PathBuf {
+    directory.join("engine.sock")
+}
 fn validate_socket(address: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(address)?;
     if !metadata.file_type().is_socket() || metadata.uid().to_string() != user()? {

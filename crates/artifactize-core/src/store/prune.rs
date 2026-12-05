@@ -100,13 +100,6 @@ pub fn prune(
     )
     .map_err(|e| e.to_string())?;
     super::wait_when_busy(&db).map_err(|e| e.to_string())?;
-    let transaction = db.transaction().map_err(|e| e.to_string())?;
-    let version: u32 = transaction
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version != STATE_SCHEMA_VERSION {
-        return Err(super::schema_error(version));
-    }
     let cutoff = older_than
         .map(|age| {
             time::Duration::try_from(age)
@@ -115,79 +108,190 @@ pub fn prune(
                 .ok_or_else(|| "Prune duration is too large.".to_owned())
         })
         .transpose()?;
-    let runs = {
-        let mut statement = transaction
-            .prepare("SELECT id,repo,data,status FROM runs ORDER BY id")
+    // Keep the read snapshot strictly bounded to indexed SQL queries — never run OS
+    // process-liveness checks or full-table JSON scans over `executions` per Run while
+    // pinning a WAL read snapshot.
+    struct RunCandidate {
+        id: crate::types::RunId,
+        status: crate::types::RunStatus,
+        finished: Option<OffsetDateTime>,
+        requests_terminal: bool,
+        has_active_execution: bool,
+        owners: Vec<process::ChildIdentity>,
+    }
+    let candidates = {
+        let transaction = db.transaction().map_err(|e| e.to_string())?;
+        let version: u32 = transaction
+            .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| e.to_string())?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, crate::types::RunId>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, crate::types::RunStatus>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
-    };
-    let mut eligible = Vec::new();
-    for (id, repo, data, status) in runs {
-        let repo = artifactize_tools::files::path_from_text(&repo).map_err(|e| e.to_string())?;
-        let repo = workspace::canonical_target(&repo).map_err(|e| e.to_string())?;
-        workspace::outside_workspace(&repo, &state).map_err(|e| e.to_string())?;
-        repositories.push(repo);
-        let Some(run) = super::unreadable::evidence::<super::Run>("run", &data) else {
-            report.skipped_runs.push(id);
-            continue;
-        };
-        let finished = run.completed_at().map(crate::types::Timestamp::time);
-        let requests_terminal: bool = transaction
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM requests WHERE run_id=? AND status NOT IN ('GREEN','RED','ERROR','INCOMPLETE','BLOCKED','BUDGET_EXHAUSTED'))",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let owners = {
+        if version != STATE_SCHEMA_VERSION {
+            return Err(super::schema_error(version));
+        }
+        // One indexed scan of currently active executions (RUNNING / WAITING_HUMAN) replaces
+        // the per-Run full-table scan over `executions.data`.
+        let mut active_runs = std::collections::BTreeSet::<crate::types::RunId>::new();
+        {
             let mut statement = transaction
                 .prepare(
-                    "SELECT owner_pid,owner_start_time,status FROM executions WHERE json_extract(data,'$.provenance.runId')=?1 OR id IN (SELECT execution_id FROM requests WHERE run_id=?1)",
+                    "SELECT json_extract(data,'$.provenance.runId') FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND json_valid(data)",
                 )
                 .map_err(|e| e.to_string())?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                if let Some(id) = row
+                    .map_err(|e| e.to_string())?
+                    .and_then(|text| text.parse().ok())
+                {
+                    active_runs.insert(id);
+                }
+            }
+        }
+        let runs = {
+            let mut statement = transaction
+                .prepare("SELECT id,repo,data,status FROM runs ORDER BY id")
+                .map_err(|e| e.to_string())?;
             statement
-                .query_map([&id], |row| {
-                    // A mirrored remote result has no local owner: a saved pid of 0.
-                    let pid: u32 = row.get(0)?;
-                    let start_time = row.get::<_, i64>(1)? as u64;
-                    let owner = std::num::NonZeroU32::new(pid).map(|pid| process::ChildIdentity {
-                        pid: process::ProcessId::from(pid),
-                        start_time,
-                    });
-                    Ok((owner, row.get::<_, crate::types::ExecutionStatus>(2)?))
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, crate::types::RunId>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, crate::types::RunStatus>(3)?,
+                    ))
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
-        let mut owned = false;
-        for (owner, status) in owners {
-            owned |= !matches!(
+        let mut terminal_check = transaction
+            .prepare(
+                "SELECT NOT EXISTS(SELECT 1 FROM requests WHERE run_id=? AND status NOT IN ('GREEN','RED','ERROR','INCOMPLETE','BLOCKED','BUDGET_EXHAUSTED'))",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut execution_owners = transaction
+            .prepare(
+                "SELECT DISTINCT e.owner_pid,e.owner_start_time,e.status
+                 FROM requests q JOIN executions e ON e.id=q.execution_id
+                 WHERE q.run_id=? AND q.execution_id IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut candidates = Vec::with_capacity(runs.len());
+        for (id, repo, data, status) in runs {
+            let repo =
+                artifactize_tools::files::path_from_text(&repo).map_err(|e| e.to_string())?;
+            let repo = workspace::canonical_target(&repo).map_err(|e| e.to_string())?;
+            workspace::outside_workspace(&repo, &state).map_err(|e| e.to_string())?;
+            repositories.push(repo);
+            let Some(run) = super::unreadable::evidence::<super::Run>("run", &data) else {
+                report.skipped_runs.push(id);
+                continue;
+            };
+            let finished = run.completed_at().map(crate::types::Timestamp::time);
+            let mut has_active_execution = active_runs.contains(&id);
+            let mut owners = Vec::new();
+            if let Some(control) = &run.control {
+                match control.worker {
+                    crate::runs::Worker::Starting { launcher } => owners.push(launcher),
+                    crate::runs::Worker::Admitted { owner } => owners.push(owner),
+                    crate::runs::Worker::Legacy => {}
+                }
+                owners.extend(control.supervisor);
+            }
+            let status_eligible = matches!(
                 status,
-                crate::types::ExecutionStatus::Green
-                    | crate::types::ExecutionStatus::Red
-                    | crate::types::ExecutionStatus::Error
-            ) || process::is_alive(owner).map_err(|e| e.to_string())?;
+                crate::types::RunStatus::Green
+                    | crate::types::RunStatus::Red
+                    | crate::types::RunStatus::Error
+                    | crate::types::RunStatus::Incomplete
+            ) && finished
+                .is_some_and(|date| cutoff.is_none_or(|cutoff| date <= cutoff));
+            let requests_terminal = if status_eligible {
+                terminal_check
+                    .query_row([&id], |row| row.get(0))
+                    .map_err(|e| e.to_string())?
+            } else {
+                false
+            };
+            if status_eligible && requests_terminal && !has_active_execution {
+                let rows = execution_owners
+                    .query_map([&id], |row| {
+                        let pid: u32 = row.get(0)?;
+                        let start_time = row.get::<_, i64>(1)? as u64;
+                        let owner =
+                            std::num::NonZeroU32::new(pid).map(|pid| process::ChildIdentity {
+                                pid: process::ProcessId::from(pid),
+                                start_time,
+                            });
+                        Ok((owner, row.get::<_, crate::types::ExecutionStatus>(2)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (owner, execution_status) = row.map_err(|e| e.to_string())?;
+                    if !matches!(
+                        execution_status,
+                        crate::types::ExecutionStatus::Green
+                            | crate::types::ExecutionStatus::Red
+                            | crate::types::ExecutionStatus::Error
+                    ) {
+                        has_active_execution = true;
+                    }
+                    if let Some(owner) = owner {
+                        owners.push(owner);
+                    }
+                }
+            }
+            candidates.push(RunCandidate {
+                id,
+                status,
+                finished,
+                requests_terminal,
+                has_active_execution,
+                owners,
+            });
         }
-        if !eligible_to_prune(status, finished, cutoff, requests_terminal, owned) {
-            report.skipped_runs.push(id);
+        drop(terminal_check);
+        drop(execution_owners);
+        transaction.commit().map_err(|e| e.to_string())?;
+        candidates
+    };
+    drop(db);
+
+    let mut eligible = Vec::new();
+    // Deduplicate OS process-liveness probes across Runs that shared an owner process.
+    let mut alive_cache = std::collections::BTreeMap::<(u32, u64), bool>::new();
+    for candidate in candidates {
+        let mut owned = candidate.has_active_execution;
+        if !owned && candidate.requests_terminal {
+            for owner in candidate.owners {
+                let key = (owner.pid.get(), owner.start_time);
+                let alive = match alive_cache.get(&key) {
+                    Some(&alive) => alive,
+                    None => {
+                        let alive = process::is_alive(Some(owner)).map_err(|e| e.to_string())?;
+                        alive_cache.insert(key, alive);
+                        alive
+                    }
+                };
+                if alive {
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if !eligible_to_prune(
+            candidate.status,
+            candidate.finished,
+            cutoff,
+            candidate.requests_terminal,
+            owned,
+        ) {
+            report.skipped_runs.push(candidate.id);
         } else {
-            eligible.push(id);
+            eligible.push(candidate.id);
         }
     }
-    transaction.commit().map_err(|e| e.to_string())?;
-    drop(db);
 
     let runs = state.join("runs");
     if !directory(&runs)? {

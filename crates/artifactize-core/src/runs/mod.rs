@@ -1,4 +1,5 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
+pub(crate) mod engine;
 mod follow;
 #[cfg(test)]
 #[path = "tests/lifetime.rs"]
@@ -16,6 +17,8 @@ use crate::{
     store::{self, Receipts},
     types::{FailureCode, RequestKey, RunId},
 };
+#[doc(hidden)]
+pub use engine::{BeforeRunHook, serve as serve_engine, serve_with_hook as serve_engine_with_hook};
 pub use follow::{Follow, FollowUpdate, RunFinished, reconcile_open, workspaces};
 pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
@@ -165,6 +168,15 @@ impl Control {
             only_signoffs: false,
         })
     }
+    pub(crate) fn admitted(owner: process::ChildIdentity) -> Self {
+        Self {
+            worker: Worker::Admitted { owner },
+            supervisor: Some(owner),
+            activity: Activity::Preparing,
+            failure_code: None,
+            only_signoffs: false,
+        }
+    }
     pub(crate) fn legacy() -> Self {
         Self {
             worker: Worker::Legacy,
@@ -309,64 +321,36 @@ async fn start_observing_launch_with_hash(
     request_args_hash: Option<String>,
     launched: impl FnOnce(&RunId, process::ChildIdentity),
 ) -> Result<RunObservation, String> {
-    // Keys are attempt identity, not checkout identity. Retry before discovering declarations.
-    if let Some(key) = &request_key
-        && crate::platform::paths::target_is_file(&context.state.join(store::DATABASE))
-    {
-        let receipts = Receipts::open(&context.state, &context.repo).await?;
-        let result = receipts
-            .keyed_run(&context.repo, key, request_args_hash.as_deref())
-            .await;
-        let closed = receipts.close().await;
-        if let Some(id) = result.and_then(|id| closed.map(|()| id))? {
-            return status(context, &id).await;
-        }
-    }
-    let (id, accepted) = crate::project::verify::reserve(
-        &context.repo,
-        Some(&context.state),
+    let mut launched = Some(launched);
+    let observation = engine::submit_run(
+        context,
         selection,
         options,
-        request_key.as_ref(),
-        request_args_hash.as_deref(),
-        &context.origin,
+        request_key,
+        request_args_hash,
+        |id, owner| {
+            if let Some(callback) = launched.take() {
+                callback(id, owner);
+            }
+        },
     )
     .await?;
-    if accepted {
-        let receipts = Receipts::open(&context.state, &context.repo).await?;
-        let result = async {
-            let launch =
-                process::launch_run(&context.executable, &id, &context.repo, &context.state);
-            let admitted = match launch {
-                Ok(identity) => {
-                    launched(&id, identity);
-                    receipts.admit(&id, identity).await
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            if let Err(error) = admitted {
-                worker::fail(&receipts, &id, FailureCode::SpawnFailed, error.clone()).await?;
-                return Err(format!("Run {id} handoff failed: {error}"));
-            }
-            Ok(())
-        }
-        .await;
-        let closed = receipts.close().await;
-        result.and(closed)?;
-    }
-    // Preparing the Run read the whole workspace and built its definitions, all freed by now;
-    // a caller that goes on to wait for the Run should not keep that memory while it waits.
     crate::platform::release_free_memory();
-    status(context, &id).await
+    Ok(observation)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelAcknowledgement {
     pub run: RunId,
     pub state: State,
     pub cancellation_requested: bool,
 }
 pub async fn cancel(context: &Context, id: &RunId) -> Result<CancelAcknowledgement, String> {
+    // Route active cancellation through the Verify engine first for immediate in-memory
+    // cancellation; fall back to direct DB updates when no engine is running.
+    if let Some(ack) = engine::cancel_run(context, id).await? {
+        return Ok(ack);
+    }
     // The compact observation checks the repository and settles a Run whose worker died.
     let current = status(context, id).await?;
     let receipts = Receipts::open(&context.state, &context.repo).await?;

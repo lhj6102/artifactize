@@ -541,24 +541,16 @@ async fn a4_dead_worker_errors_without_replay_and_cleans_owned_children() {
         panic!("admitted worker");
     };
     let child = active.requests[1].child.as_ref().unwrap().pid.get();
-    owned_run::subscribed(&fixture.state, async |changes| {
-        support::os::kill(owner.pid.get());
-        // Only stored reads: no runs::status/view observer performs recovery on this path.
-        // The independent supervisor must settle the dead executor itself.
-        tokio::time::timeout(support::os::patience(Duration::from_secs(30)), async {
-            loop {
-                let saved = store::read_run(&fixture.state, &id).await.unwrap();
-                if !saved.run.status().is_open() {
-                    assert_eq!(saved.run.status(), RunStatus::Error);
-                    break;
-                }
-                changes.next_reconciled().await;
-            }
-        })
-        .await
-        .unwrap();
-    })
-    .await;
+    support::os::kill(owner.pid.get());
+    support::os::wait_until(Duration::from_secs(30), || {
+        !support::os::same_process_running(owner.pid.get(), owner.start_time)
+    });
+    // Under the single-owner Verify engine, the next Run observation reconciles the dead
+    // engine, settles its open Run as OwnerDied, and cleans up owned child process groups.
+    let context =
+        runs::Context::new(&fixture.repo, Some(&fixture.state), &support::os::cli()).unwrap();
+    let observed = runs::status(&context, &id).await.unwrap();
+    assert_eq!(observed.state, runs::State::Error);
     let settled = store::read_run(&fixture.state, &id).await.unwrap();
     assert_eq!(
         settled.run.control.unwrap().failure_code,

@@ -168,6 +168,16 @@ pub async fn read_latest_cached(
 }
 
 impl Receipts {
+    /// The key's latest record without writing `last_used` yet (used when the caller will
+    /// record reuse in [`Self::reuse_execution`]).
+    pub async fn lookup_cached(&self, key: &ReuseKey) -> Result<Option<Execution>, String> {
+        let key = key.clone();
+        self.connection
+            .call(move |db| -> Result<_, Error> { lookup(db, &key) })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The key's latest record; a hit updates its last use.
     pub async fn cached_execution(&self, key: &ReuseKey) -> Result<Option<Execution>, String> {
         let key = key.clone();
@@ -214,7 +224,8 @@ impl Receipts {
         let request = request.clone();
         self.connection
             .call(move |db| -> Result<(), Error> {
-                let transaction = db.transaction()?;
+                let transaction =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 update_request(&transaction, &request)?;
                 if let (Some(execution), Some(at)) = (&request.execution_id, request.completed_at())
                 {

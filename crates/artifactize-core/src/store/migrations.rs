@@ -18,6 +18,22 @@ pub(super) const WORKSPACES: &str = "CREATE TABLE review_drafts(
 pub(super) const REQUEST_LIST_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS request_attempt_repo ON request_attempts(repo)";
 
+/// Additive partial indexes that eliminate full-table scans on active executions, reuse
+/// history collection, and open-Run lookups without changing the state schema version.
+pub(super) const PERFORMANCE_INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS active_execution_owner ON executions(owner_pid, owner_start_time) WHERE status IN ('RUNNING','WAITING_HUMAN');
+    CREATE INDEX IF NOT EXISTS reuse_history ON executions(completed_at DESC, key) WHERE completed_at IS NOT NULL AND status IN ('GREEN','RED') AND key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS open_runs ON runs(id) WHERE status IN ('RUNNING','WAITING_HUMAN');";
+
+/// Names of the additive indexes ensured on every writable open so already-initialized
+/// databases can take a read-only fast path without acquiring a write lock.
+pub(super) const ADDITIVE_INDEX_NAMES: [&str; 4] = [
+    "request_attempt_repo",
+    "active_execution_owner",
+    "reuse_history",
+    "open_runs",
+];
+
 /// Install the index on first repository-scoped listing of state written by an older build.
 /// The read connection has not started its snapshot, and is not used for this write.
 pub(super) fn ensure_request_list_index(read: &Connection, state: &Path) -> Result<(), Error> {

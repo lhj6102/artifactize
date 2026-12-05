@@ -313,7 +313,8 @@ impl<'a> Scheduler<'a, '_> {
                     .and_then(|name| Some((name.clone(), self.limits.limit(backend)?))),
                 _ => None,
             };
-            let mut claim = claim(
+            let (mut claim, mut lease) = claim(
+                self.coordinator.as_ref(),
                 self.receipts,
                 self.remote.as_deref(),
                 self.run.force,
@@ -326,10 +327,11 @@ impl<'a> Scheduler<'a, '_> {
             if let (Claim::BudgetExhausted, Some((backend, limit)), true) =
                 (&claim, &limited, allow_start)
             {
-                claim = if full.contains(backend) {
-                    Claim::Full
+                let (next_claim, next_lease) = if full.contains(backend) {
+                    (Claim::Full, None)
                 } else {
-                    let claim = self::claim(
+                    let result = self::claim(
+                        self.coordinator.as_ref(),
                         self.receipts,
                         self.remote.as_deref(),
                         self.run.force,
@@ -344,8 +346,10 @@ impl<'a> Scheduler<'a, '_> {
                     .await?;
                     // The backend may have stopped while this review waited for a slot.
                     backend_stopped = stops.of(request);
-                    claim
+                    result
                 };
+                claim = next_claim;
+                lease = next_lease;
             }
             match claim {
                 Claim::Mutex { eval_id, run_id } => {
@@ -509,6 +513,7 @@ impl<'a> Scheduler<'a, '_> {
                 &self.run.state_dir,
                 saving,
                 request,
+                self.caller_env.as_deref(),
             );
             if prepared.is_ok() && !human && !self.cancellation.is_cancelled() {
                 self.run.executions_started += 1;
@@ -577,6 +582,7 @@ impl<'a> Scheduler<'a, '_> {
                     &stops,
                     cancellation,
                     deferred_human,
+                    lease,
                 )
                 .await?;
                 Ok((index, request))

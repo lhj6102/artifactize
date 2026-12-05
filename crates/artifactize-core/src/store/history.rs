@@ -20,6 +20,9 @@ pub const MAX_ENTRIES: i64 = 10_000;
 pub const MAX_BYTES: i64 = 1024 * 1024 * 1024;
 /// Refuse one oversized reusable record rather than letting it monopolize cache storage.
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Bound each eviction write batch so cache collection never holds the SQLite write lock
+/// for long stretches while other operations are active.
+const EVICT_BATCH: usize = 256;
 
 /// A record of the key history, of executions `e`.
 pub(super) const RECORD: &str =
@@ -74,8 +77,11 @@ async fn open(state: &Path, writable: bool) -> Result<Option<NotifyingConnection
     .map_err(|e| e.to_string())?;
     let connection = NotifyingConnection::new(connection, &state);
     let initialized = connection
-        .call(|db| -> Result<bool, Error> {
+        .call(move |db| -> Result<bool, Error> {
             super::wait_when_busy(db)?;
+            if writable {
+                super::receipts::connection::configure_wal_writer(db)?;
+            }
             let transaction = db.transaction()?;
             schema_initialized(&transaction)
         })
@@ -280,15 +286,14 @@ const CAPS: Caps = Caps {
 /// other records stay within [`MAX_ENTRIES`] and [`MAX_BYTES`], the least recently used
 /// leaving first and Human sign-offs last. Records of a key with an active execution, and
 /// records an in-flight request waits for, stay as well.
-pub(crate) async fn collect(state: &Path) -> Result<(), String> {
-    let Some(connection) = open(state, true).await? else {
-        return Ok(());
-    };
-    let result = connection
-        .call(|db| collect_within(db, CAPS))
-        .await
-        .map_err(|e| e.to_string());
-    connection.finish(result).await
+impl super::Receipts {
+    /// Collect key history on this writer connection without opening a second connection.
+    pub(crate) async fn collect_history(&self) -> Result<(), String> {
+        self.connection
+            .call(|db| collect_within(db, CAPS))
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// A record as collection weighs it.
@@ -304,30 +309,37 @@ struct Record {
 }
 
 fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error> {
-    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // Latest first: the first record seen of an eval in a checkout is the one it reuses.
-    let records = transaction
-        .prepare(&format!(
-            "SELECT e.id,json_extract(e.data,'$.provenance.repoPath'),json_extract(e.data,'$.provenance.evalId'),
-             coalesce(json_extract(e.data,'$.profile.kind')='human',0),e.bytes,e.last_used,
-             EXISTS(SELECT 1 FROM executions a WHERE a.key=e.key AND a.status IN ('RUNNING','WAITING_HUMAN'))
-             OR EXISTS(SELECT 1 FROM requests q WHERE q.execution_id=e.id AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN'))
-             FROM executions e WHERE {RECORD} ORDER BY {LATEST}"
-        ))?
-        .query_map([], |row| {
-            Ok(Record {
-                id: row.get(0)?,
-                checkout: row.get::<_, Option<String>>(1)?.map(Into::into),
-                eval: row
-                    .get::<_, Option<String>>(2)?
-                    .and_then(|eval| eval.parse().ok()),
-                human: row.get(3)?,
-                bytes: row.get(4)?,
-                last_used: row.get(5)?,
-                held: row.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    // Phase 1: read history candidates in a short read-only snapshot, never holding a write
+    // lock across JSON extraction, sorting, or filesystem checks.
+    let records = {
+        let transaction = db.transaction()?;
+        // Latest first: the first record seen of an eval in a checkout is the one it reuses.
+        let records = transaction
+            .prepare(&format!(
+                "SELECT e.id,json_extract(e.data,'$.provenance.repoPath'),json_extract(e.data,'$.provenance.evalId'),
+                 coalesce(json_extract(e.data,'$.profile.kind')='human',0),e.bytes,e.last_used,
+                 EXISTS(SELECT 1 FROM executions a WHERE a.key=e.key AND a.status IN ('RUNNING','WAITING_HUMAN'))
+                 OR EXISTS(SELECT 1 FROM requests q WHERE q.execution_id=e.id AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN'))
+                 FROM executions e WHERE {RECORD} ORDER BY {LATEST}"
+            ))?
+            .query_map([], |row| {
+                Ok(Record {
+                    id: row.get(0)?,
+                    checkout: row.get::<_, Option<String>>(1)?.map(Into::into),
+                    eval: row
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|eval| eval.parse().ok()),
+                    human: row.get(3)?,
+                    bytes: row.get(4)?,
+                    last_used: row.get(5)?,
+                    held: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction.commit()?;
+        records
+    };
+    // Phase 2: filesystem presence checks and eviction ranking outside any DB transaction.
     let present: std::collections::BTreeSet<_> = records
         .iter()
         .filter_map(|record| record.checkout.as_deref())
@@ -335,16 +347,32 @@ fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error
         .into_iter()
         .filter(|checkout| checkout.is_dir())
         .collect();
-    {
-        // Execution and receipt rows stay; only their place in the history goes.
-        let mut evict = transaction.prepare(
-            "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL WHERE id=?",
-        )?;
-        for id in eviction_candidates(&records, &present, caps) {
-            evict.execute([id])?;
-        }
+    let evicted: Vec<crate::types::ExecutionId> = eviction_candidates(&records, &present, caps)
+        .into_iter()
+        .cloned()
+        .collect();
+    if evicted.is_empty() {
+        return Ok(());
     }
-    Ok(transaction.commit()?)
+    // Phase 3: evict in short IMMEDIATE batches, re-verifying that no concurrent claim or
+    // waiter attached between Phase 1 and this commit.
+    for batch in evicted.chunks(EVICT_BATCH) {
+        let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            // Execution and receipt rows stay; only their place in the history goes.
+            let mut evict = transaction.prepare_cached(
+                "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL
+                 WHERE id=?1 AND completed_at IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM executions a WHERE a.key=executions.key AND a.status IN ('RUNNING','WAITING_HUMAN'))
+                   AND NOT EXISTS(SELECT 1 FROM requests q WHERE q.execution_id=executions.id AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN'))",
+            )?;
+            for id in batch {
+                evict.execute([id])?;
+            }
+        }
+        transaction.commit()?;
+    }
+    Ok(())
 }
 
 fn eviction_candidates<'a>(

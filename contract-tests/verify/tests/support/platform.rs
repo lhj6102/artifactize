@@ -40,6 +40,25 @@ pub(crate) fn interrupt(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Terminate a fixture-owned process unexpectedly to verify crash recovery.
+pub(crate) fn kill_process(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: the caller passes the live fixture engine PID it observed from the state.
+    let killed = unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 };
+    #[cfg(windows)]
+    let killed = {
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status()?;
+        status.success()
+    };
+    if killed {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Observe processes associated with this fixture, including ones started implicitly
 /// by an entry point. Both commands query the local operating system read-only.
 pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {

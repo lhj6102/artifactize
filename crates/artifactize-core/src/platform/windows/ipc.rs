@@ -58,6 +58,9 @@ pub(crate) fn directory(identity: &crate::config::EndpointId, _user: &str) -> io
 pub(crate) fn address(_directory: &Path, identity: &str) -> PathBuf {
     PathBuf::from(format!(r"\\.\pipe\artifactize-changes-{identity}"))
 }
+pub(crate) fn engine_address(_directory: &Path, identity: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\artifactize-verify-engine-{identity}"))
+}
 fn instance(address: &Path, first: bool) -> io::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
     options

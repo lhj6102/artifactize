@@ -32,13 +32,45 @@ const OWN_PREFIX: &str = "ARTIFACTIZE_";
 /// the author's terminal, without artifactize's own variables. A caller adds the few that
 /// the command is meant to see.
 pub(crate) fn for_command() -> BTreeMap<OsString, OsString> {
-    let mut environment = snapshot();
+    for_command_from(&snapshot())
+}
+
+/// Filter a captured caller environment for an authored command, stripping artifactize's own
+/// `ARTIFACTIZE_*` variables just as [`for_command`] does for the current process.
+pub(crate) fn for_command_from(
+    base: &BTreeMap<OsString, OsString>,
+) -> BTreeMap<OsString, OsString> {
+    let mut environment = base.clone();
     environment.retain(|name, _| {
         !name
             .to_str()
             .is_some_and(|name| name.to_ascii_uppercase().starts_with(OWN_PREFIX))
     });
     environment
+}
+
+/// Capture the Unicode subset of [`snapshot`] for IPC transfer from a submitter to the Verify
+/// engine daemon, preserving the caller's environment without leaking across concurrent Runs.
+pub(crate) fn snapshot_text() -> BTreeMap<String, String> {
+    snapshot()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// Convert a wire text environment map back into an OS-string environment map.
+pub(crate) fn from_text(map: &BTreeMap<String, String>) -> BTreeMap<OsString, OsString> {
+    map.iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect()
+}
+
+/// Look up a Unicode variable in a captured environment using the platform's name comparison.
+pub(crate) fn lookup_text(
+    environment: &BTreeMap<OsString, OsString>,
+    name: &str,
+) -> Option<String> {
+    lookup(environment, name).and_then(|value| value.to_str().map(str::to_owned))
 }
 
 /// Use the same environment for program lookup and launch. When a caller supplies aliases,
