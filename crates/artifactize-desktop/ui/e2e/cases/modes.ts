@@ -15,7 +15,7 @@ import { windows } from "../views/viewers.ts";
 export const scenarios: Scenario[] = [
   scenario<{ id: string; runId: string; otherId: string; otherRun: string }>({
     id: "review-reference",
-    title: "Claim from Verify; the claimed review stays waiting; open it outside an unclaimed filter, keep its draft on release and restart, submit it and go back to its Run and Artifact",
+    title: "Claim from Verify; open the review outside an unclaimed filter; edit the same draft in Detail and Review, keep it on release and restart, then submit and return to its Run and Artifact",
     journeys: ["J-DETAIL-REVIEW", "J-REVIEW-REF", "J-REVIEW-BACK", "J-HUMAN-DRAFT", "J-PANE-ROWS"],
     prepare: async (owned) => {
       const fixture = await createRelease(owned);
@@ -66,6 +66,18 @@ export const scenarios: Scenario[] = [
       await app.review.back();
       await app.graph.titled(runId);
       await app.detail.until((detail) => detail.tabs.some((tab) => tab.name === "signoff" && tab.selected), "back returned to Verify with the sign-off tab open");
+      await app.detailReview.until((shown) => shown.stage === "Yours", "the sign-off Detail shows this reviewer's claim");
+      await app.detailReview.addIssue("Check the linked notes");
+      await app.detailReview.choose("RED");
+      // Both evaluation spaces are already open. Switch modes without reopening the request or
+      // releasing the claim, and read what changed in the other space each time.
+      await app.mode("Review");
+      await app.review.until((shown) => shown.stage === "Yours" && shown.verdict === "RED" && shown.issues.join() === "Check the linked notes", "Review shows the draft written in Verify's Detail");
+      await app.review.editIssue(0, "Check the linked notes again");
+      await app.review.choose("GREEN");
+      await app.mode("Verify");
+      await app.detailReview.until((shown) => shown.stage === "Yours" && shown.verdict === "GREEN" && shown.issues.join() === "Check the linked notes again", "Verify's still-open Detail shows the changes made in Review");
+      assert.equal(request(fixture).status, "DEFERRED", "neither edit submitted the review");
       await app.detail.reviewAction("Open in Review");
       await app.review.titleContains("release/signoff");
       await app.review.until((shown) => shown.stage === "Yours", "the direct reference shows the claimed review");
@@ -73,8 +85,6 @@ export const scenarios: Scenario[] = [
       assert.equal(await app.review.filter(), "type:human is:unclaimed");
       assert.deepEqual(await listed(), [otherId], "opening the exact review did not pin it into the filtered list");
       assert.match(await app.review.debugState(), new RegExp(`^Request ${id} `));
-      await app.review.choose("GREEN");
-      await app.review.addIssue("Check the linked notes again");
       await app.review.choose("RED");
       await app.review.release();
       await app.waitingBadge(2);

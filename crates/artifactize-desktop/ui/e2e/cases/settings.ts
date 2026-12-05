@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { AGY_LINK, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { check } from "../fixtures/declarations.ts";
-import { artifactizeAsync, createEmpty, createProject, createRelease, declareRelease, environment, newFixture, signoffGrace, type Fixture } from "../fixtures/repo.ts";
+import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, declareRelease, environment, newFixture, request, signoffGrace, type Fixture } from "../fixtures/repo.ts";
 import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
 import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
@@ -474,28 +474,49 @@ export const scenarios: Scenario[] = [
     title: "the Remote store tab signs in to a shared review store, shows its URL and share level as facts and its status in one line, Check status reads it again, a push says what it pushed, and Sign out signs out",
     journeys: ["J-SET-REMOTE", "J-SET-REMOTE-STATUS"],
     prepare: async (own) => {
-      const fixture = createProject(own, [[["app"], "app", check("check", "app")]]);
+      const fixture = createEvals(own, ["publish"]);
+      const { id, runId, evalId } = request(fixture, "app/publish");
+      const saved = cliJson<{ key: string; executionId: string; result: unknown; execution: unknown }>(fixture, ["request", "show", id]);
+      assert.match(saved.key, /^[0-9a-f]{64}$/);
+      assert.ok(saved.executionId && saved.execution && saved.result, "the fixture has a local reusable result before signing in");
+      const route = `/v1/entries/${saved.key}`;
+      const expected = { key: saved.key, evalId, runId, requestId: id, executionId: saved.executionId, verdict: "GREEN", result: saved.result, execution: saved.execution };
       const principal = nativePath(own.root, "remote-principal");
       const received = nativePath(own.root, "remote-received");
       writeText(principal, "alice-laptop");
       writeText(received, "");
       const store = await serveLoopbackHttp((request, response) => {
-        request.resume();
         const answer = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+        if (request.headers.authorization === `Bearer ${TOKEN}` && request.method === "PUT" && request.url === route) {
+          let body = "";
+          request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+          request.once("end", () => {
+            let record: Record<string, unknown>;
+            try {
+              record = JSON.parse(body) as Record<string, unknown>;
+            } catch {
+              return answer(400, { error: "Expected a JSON result." });
+            }
+            if (!record || !Object.entries(expected).every(([key, value]) => isDeepStrictEqual(record[key], value))) {
+              return answer(400, { error: "The entry does not match the fixture's saved full result." });
+            }
+            if (readText(received)) return answer(200, { created: false });
+            appendText(received, `${JSON.stringify({ route, record })}\n`);
+            return answer(200, { created: true });
+          });
+          return;
+        }
+        request.resume();
         if (request.headers.authorization !== `Bearer ${TOKEN}`) return answer(401, { error: "Invalid or revoked token." });
         if (request.method === "GET" && request.url === "/v1/whoami") return answer(200, { principal: readText(principal), scopes: ["read", "publish"] });
         if (request.method === "POST" && request.url === "/v1/lookup") return answer(200, { entries: [] });
-        if (request.method === "PUT" && request.url?.startsWith("/v1/entries/")) {
-          appendText(received, `${request.url}\n`);
-          return answer(200, { created: true });
-        }
         return answer(404, { error: "Not found." });
       });
       own.defer(() => store.close());
       const env = { ...environment(fixture), ARTIFACTIZE_REMOTE: undefined, ARTIFACTIZE_E2E_DATE: String(Date.UTC(2026, 0, 12, 12) / 1000) };
-      return { fixture, env, data: { url: `${store.url}/`, principal, received } };
+      return { fixture, env, data: { url: `${store.url}/`, principal, received, route, expected } };
     },
-    run: async (app, { data: { url, principal, received } }) => {
+    run: async (app, { data: { url, principal, received, route, expected } }) => {
       await app.settings.open();
       await app.settings.tab("Remote store");
       await app.settings.enter("remote-url", url);
@@ -511,7 +532,9 @@ export const scenarios: Scenario[] = [
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 0 pushed today", "Check status read the status again");
       await app.settings.button("Push results");
       await app.settings.remoteUntil((shown) => /^Pushed 1, already in the store 0, skipped 0\./.test(shown.Status ?? ""), "the push's result takes the status line");
-      assert.equal(readText(received).split("\n").filter(Boolean).length, 1, "the store received the result");
+      const { route: path, record } = JSON.parse(readText(received)) as { route: string; record: Record<string, unknown> };
+      assert.equal(path, route, "the store persisted the result at its reuse key");
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, record[key]])), expected, "the store persisted the exact saved result and its full execution");
       await app.settings.button("Check status");
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 1 pushed today", "what was pushed today counted");
       await app.settings.button("Sign out of the store");
