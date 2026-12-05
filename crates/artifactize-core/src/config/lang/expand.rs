@@ -128,6 +128,9 @@ pub(super) struct Expanded {
 
 /// A name `self` never takes, used to check declarations no Artifact composes.
 const UNBOUND_SELF: &str = "self";
+/// Alias expansion recurses through the definitions it visits. Leave room on the stack
+/// for the containing Artifact, its macros, and the body of the concrete toolset.
+const MAX_TOOL_ALIAS_DEPTH: usize = 32;
 
 pub(super) struct Expander<'a> {
     pub globals: Globals<'a>,
@@ -260,7 +263,8 @@ impl<'a> Expander<'a> {
     /// Resolve a concrete name once at a time: `tool a = b` and `tool b = a` is a cycle.
     fn visit(&self, kind: ItemKind, name: &str, span: Span) -> Result<Frame<'_, 'a>, LangError> {
         let key = (kind, name.to_owned());
-        if self.visiting.borrow().contains(&key) {
+        let mut visiting = self.visiting.borrow_mut();
+        if visiting.contains(&key) {
             return Err(self.error(
                 span,
                 format!(
@@ -269,7 +273,13 @@ impl<'a> Expander<'a> {
                 ),
             ));
         }
-        self.visiting.borrow_mut().push(key);
+        if visiting.len() >= MAX_TOOL_ALIAS_DEPTH {
+            return Err(self.error(
+                span,
+                format!("Toolset aliases nest more than {MAX_TOOL_ALIAS_DEPTH} definitions deep."),
+            ));
+        }
+        visiting.push(key);
         Ok(Frame {
             expander: self,
             visiting: true,

@@ -88,6 +88,7 @@ pub use artifactize_tools::launch::{ProcessEnd, ProcessOutcome};
 pub(crate) const FILE_LOCK_RETRY_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(25);
 
+pub(crate) use artifactize_tools::files::path_from_text;
 pub(crate) use artifactize_tools::files::{
     EntryName, FileKind, canonicalize, entry_kind, link_target, open_directory, open_entry,
     open_no_follow, read_dir,

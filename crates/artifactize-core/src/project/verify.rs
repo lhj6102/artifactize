@@ -762,7 +762,7 @@ fn definitions_digest(definitions: &store::definitions::Definitions) -> Result<[
         &graph.selection,
         &graph.artifacts,
         &graph.evals,
-        &graph.relations,
+        graph.relation_field(),
         &graph.extra,
     );
     let bytes =

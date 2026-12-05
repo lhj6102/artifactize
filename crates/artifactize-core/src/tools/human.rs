@@ -211,7 +211,7 @@ impl<'a> Registry<'a> {
         let mut tools = BTreeMap::new();
         for (id, artifact) in &scope.artifacts {
             for (operation, declaration) in &artifact.views.human_tools {
-                let name = operation.published(id.as_str());
+                let name = operation.published(id);
                 let entry = RegisteredTool {
                     definition: ToolDefinition {
                         name: name.clone(),

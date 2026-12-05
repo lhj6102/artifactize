@@ -15,7 +15,7 @@ pub(crate) const MAX_ID_BYTES: usize = 200;
 /// Bounds a tool name a model called, which the model controls.
 const MAX_CALLED_TOOL_BYTES: usize = 256;
 /// The longest Artifact name or tool name (`config::identifier`).
-const MAX_NAME_BYTES: usize = 64;
+pub(crate) const MAX_NAME_BYTES: usize = 64;
 /// 128 bits of randomness, lowercase hex-encoded: the length of a Codex OAuth `state`.
 /// Mirrors retain the remote wire identity verbatim under this local-only namespace.
 const REMOTE_EXECUTION_PREFIX: &str = "remote-";

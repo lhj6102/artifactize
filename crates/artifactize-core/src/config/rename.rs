@@ -105,13 +105,12 @@ pub fn rename(
         let destination = root.join(to);
         let taken = match (destination.parent(), destination.file_name()) {
             (Some(directory), Some(name)) => {
-                crate::platform::paths::conflicting_entry(directory, std::iter::once(name))
+                crate::platform::paths::conflicting_entry(directory, name, from.file_name())
                     .map_err(|error| ConfigError::new(directory, error))?
-                    .filter(|found| Some(found.as_os_str()) != from.file_name())
             }
-            _ => None,
+            _ => false,
         };
-        if next.contains_key(&destination) || taken.is_some() {
+        if next.contains_key(&destination) || taken {
             return Err(ConfigError::new(
                 destination,
                 "A definition file of that name exists.",
