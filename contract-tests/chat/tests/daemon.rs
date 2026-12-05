@@ -4497,10 +4497,32 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
             .unwrap(),
         Reply::Flag(false)
     ));
+
+    // A restart and Read alone cannot detect answers that were kept but hidden by the view.
+    // Inspect only the stopped fixture's owned bytes, without relying on a DB or journal shape.
+    support::shutdown(&mut fixture.daemon).await;
+    let persisted = support::snapshot(&fixture.state);
+    let kept = |marker: &str| {
+        persisted.values().any(|bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        })
+    };
+    assert!(
+        kept("Ask before the daemon exits"),
+        "the fixture retains its ordinary user messages"
+    );
+    for marker in ["private, reply", "other, reply", "late reply"] {
+        assert!(
+            !kept(marker),
+            "CD-QUESTION-ONCE: submitted or rejected response text is absent from owned persisted state"
+        );
+    }
 }
 
-/// Only public Chat data is observed here. The question card keeps the exact original
-/// fields, while selected choices and free text are not written back by settlement.
+/// The public question card keeps the original fields; selected choices and free text
+/// do not enter its settlement event or the surrounding conversation.
 fn assert_no_question_response(value: &Value) {
     match value {
         Value::Object(fields) => {
