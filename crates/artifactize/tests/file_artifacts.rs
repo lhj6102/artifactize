@@ -1299,35 +1299,24 @@ fn removed_file_target_cannot_reuse_green_evidence_after_preparation() {
     let fixture = Fixture::new();
     fixture.write("files/input.txt", "input");
     let mut declaration = runtime("file", &["-c", "pass"]);
-    declaration["evals"][0]["payload"]["instruction"] = json!("Check with {dep}.");
-    // Reading the file for its fingerprint leaves a marker, so the dependency below deletes
-    // the file only once its fingerprint was taken.
-    declaration["fingerprint"] = json!({"script":{"command":support::os::python_program(),"args":["-c",
-        "import pathlib; text = pathlib.Path('input.txt').read_text(); pathlib.Path('../fingerprinted').write_text(''); print(text, end='')"]}});
+    declaration["evals"][0]["payload"]["instruction"] = json!("Check with {removal}.");
     fixture.declare("files/input.txt.artf", declaration);
-    let dep = |script: &str| {
+    let removal = |script: &str| {
         json!({
-            "name":"dep",
+            "name":"removal",
             "basis":true,
             "fingerprint":{"script":{"command":support::os::python_program(),"args":["-c",script]}},
         })
     };
-    fixture.declare("dep/index.artf", dep("print('constant', end='')"));
+    fixture.declare("removal/index.artf", removal("print('constant', end='')"));
     let first = fixture.json(&["verify", "--wait", "--all"], 0);
-    fs::remove_file(fixture.repo.join("fingerprinted")).unwrap();
-    // Waiting for the marker bounds only a broken fixture; it orders the deletion after the
-    // file's fingerprint whatever the scheduling.
     fixture.declare(
-        "dep/index.artf",
-        dep("import pathlib, time\n\
-            marker = pathlib.Path('../fingerprinted')\n\
-            deadline = time.monotonic() + 60\n\
-            while not marker.exists() and time.monotonic() < deadline: time.sleep(0.01)\n\
-            pathlib.Path('../files/input.txt').unlink()\n\
-            print('constant', end='')"),
+        "removal/index.artf",
+        removal("import pathlib; pathlib.Path('../files/input.txt').unlink(); print('constant', end='')"),
     );
-    // Two fingerprints at once, so the dependency can wait for the file's.
-    let run = fixture.json(&["verify", "--wait", "--all", "--fingerprint-jobs", "2"], 2);
+    // With one fingerprint at a time, preparation fingerprints its Artifacts in order, each to
+    // its end: `file` before `removal`, whose fingerprint then removes the file.
+    let run = fixture.json(&["verify", "--wait", "--all", "--fingerprint-jobs", "1"], 2);
     assert_eq!(first["requests"][0]["key"], run["requests"][0]["key"]);
     assert_eq!(run["requests"][0]["errorCode"], "PREPARATION_FAILED");
     assert!(run["requests"][0]["executionId"].is_null());
