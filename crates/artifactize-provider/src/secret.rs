@@ -117,7 +117,13 @@ impl Inventory {
             }
             return;
         }
-        if self.values.contains(&value) {
+        self.include_declared(value);
+    }
+
+    /// A value the owner explicitly marked secret. Unlike discovered keys, even a short
+    /// declared secret is kept out of ordinary output and the child's inherited environment.
+    pub fn include_declared(&mut self, value: String) {
+        if value.is_empty() || self.values.contains(&value) {
             return;
         }
         // The same credential may reach an error via Rust Debug or a structured JSON

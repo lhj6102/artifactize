@@ -14,6 +14,7 @@ use tokio::{
     time::{self, Instant},
 };
 
+pub mod mcp;
 mod model;
 #[cfg(test)]
 mod tests;
@@ -269,6 +270,9 @@ impl Client {
                 // An older daemon would read the message and drop what was attached to it.
                 Request::Send { .. } => {
                     "The Chat daemon running on the host is older than this client and cannot take images, files or links. Update or restart it, then send them again."
+                }
+                request if request.required_revision() == wire::MCP_REVISION => {
+                    "Update or restart the Chat daemon on the host to manage MCP servers."
                 }
                 _ => "Update the Chat daemon on the host to answer agent questions.",
             };

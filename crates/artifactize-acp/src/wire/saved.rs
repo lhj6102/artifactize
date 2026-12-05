@@ -117,8 +117,9 @@ impl Connection {
         &mut self,
         id: &str,
         cwd: &Path,
+        servers: &[McpServer],
     ) -> Result<ReplayedSession, Problem> {
-        self.reopen(Open::Replay, id, cwd, &[]).await
+        self.reopen(Open::Replay, id, cwd, servers).await
     }
 
     /// Continue a session on agents that can avoid replaying the history.

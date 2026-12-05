@@ -40,7 +40,7 @@ pub(crate) async fn start(
     created: model::CreateTaskResult,
     host: Arc<Host>,
 ) -> Result<CallToolResult, String> {
-    let inventory = crate::inventory(&turn.state);
+    let inventory = turn.inventory();
     if inventory.contains(&created.task.task_id) {
         return Err("Plugin returned an unsafe Task identifier.".into());
     }
@@ -108,6 +108,7 @@ pub(crate) fn recover(chat: &crate::chat::Chat) -> io::Result<()> {
             change: chat.changed.clone(),
             active: chat.work.clone(),
             shutdown: chat.shutdown.clone(),
+            mcp_secrets: Default::default(),
         };
         // Persist first, then replay the last durable observation. The conversation folds
         // by task id, so a crash between the two commits does not lose a Task status.
@@ -207,8 +208,8 @@ async fn drive(
         if reply.task.task.task_id != saved.native.task_id {
             break Err("MCP returned another task's status.".into());
         }
-        saved.native = sanitize(&crate::inventory(&turn.state), reply.task.task)?;
-        let next = crate::inventory(&turn.state);
+        saved.native = sanitize(&turn.inventory(), reply.task.task)?;
+        let next = turn.inventory();
         let mut shown = saved.shown.clone();
         shown.status = status(saved.native.status);
         shown.message = saved.native.status_message.clone();
@@ -292,12 +293,12 @@ async fn drive(
         saved.native.status = model::TaskStatus::Failed;
         saved.shown.status = TaskStatus::Failed;
         saved.shown.message = result.as_ref().err().cloned();
-        saved.shown = sanitize(&crate::inventory(&turn.state), saved.shown)?;
+        saved.shown = sanitize(&turn.inventory(), saved.shown)?;
         save_file(&directory, &name, &saved).map_err(string)?;
         turn.append(Kind::Task(saved.shown.clone()))?;
     }
     directory.remove(&name).map_err(string)?;
-    let inventory = crate::inventory(&turn.state);
+    let inventory = turn.inventory();
     if let Err(error) = &mut result {
         *error = inventory.scrub(error);
     }

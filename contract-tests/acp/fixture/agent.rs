@@ -137,6 +137,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     capabilities["sessionCapabilities"] =
                         json!({"list":{}, "resume":{}, "close":{}});
                 }
+                if args.iter().any(|arg| arg == "--mcp-capabilities") {
+                    capabilities["mcpCapabilities"] = json!({"http":true, "sse":true});
+                }
                 json!({"protocolVersion":1,"agentCapabilities":capabilities})
             }
             "session/new" => {
@@ -147,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let location = std::fs::canonicalize(&declared).unwrap_or(declared);
                 observe("session/new", json!(location))?;
+                observe("mcp-new", request["params"]["mcpServers"].clone())?;
                 json!({"sessionId":"fixture", "models": {"currentModelId":"fixture-model", "availableModels":[{"modelId":"fixture-model", "name":"Fixture"}]}})
             }
             "session/list" if saved_case => {
@@ -178,6 +182,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 observe(
                     method,
                     json!({"session":"fixture","cwd":request["params"]["cwd"]}),
+                )?;
+                observe(
+                    if resumed { "mcp-resume" } else { "mcp-load" },
+                    request["params"]["mcpServers"].clone(),
                 )?;
                 if !resumed {
                     for (session, kind, text) in [

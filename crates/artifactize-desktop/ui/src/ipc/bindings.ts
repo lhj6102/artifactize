@@ -17,16 +17,16 @@ branch: string } |
 /**  A detached Git worktree, by its folder. */
 { kind: "detached"; common: PathKey; path: PathKey } | 
 /**  A folder outside Git. */
-{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
+{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
 	/**
 	 *  Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
 	 *  next turn without sending a message.
 	 */
-	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
+	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
 	/**  Keep the chosen view for this session without sending a message or reordering Chat. */
-	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
+	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
 	/**  Move a saved Chat to one of the live choices without adding a message. */
-	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
+	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
 	/**  Navigate to the newest usable Chat of a branch, or its newest saved Chat if none can work. */
 	chatLatestForBranch: (branch: BranchKey) => typedError<{
 	id: string,
@@ -44,6 +44,7 @@ branch: string } |
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
 } | null, Failure>(__TAURI_INVOKE("chat_latest_for_branch", { branch })),
 	/**
 	 *  Read the starting target for a new session. `null` means no agent or provider is ready and
@@ -59,7 +60,7 @@ branch: string } |
 /**  A folder outside Git. */
 { kind: "folder"; path: PathKey } | null) => typedError<{ engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null, Failure>(__TAURI_INVOKE("chat_default_target", { worktree, branch })),
 	/**  List saved sessions newest first. `null` applies no worktree or query filter. */
-	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
+	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession_Serialize[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
 	/**  List agent-owned sessions for one folder, subject to Workspace Trust. */
 	chatAgentSessions: (workspace: PathKey) => typedError<ChatAgentSessions, Failure>(__TAURI_INVOKE("chat_agent_sessions", { workspace })),
 	/**  Open and save one agent-owned session before the common conversation view attaches. */
@@ -72,7 +73,7 @@ branch: string } |
 	 *  Read a session, its conversation with its Run references, and live ACP configOptions,
 	 *  then follow it while it is shown.
 	 */
-	chatOpen: (id: string) => typedError<ChatView, Failure>(__TAURI_INVOKE("chat_open", { id })),
+	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
 	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
@@ -103,6 +104,22 @@ branch: string } |
 	 *  background; the Runs are listed now.
 	 */
 	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
+	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
+	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
+	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
+	chatMcpRemove: (name: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_mcp_remove", { name })),
+	chatMcpSetEnabled: (name: string, enabled: boolean) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_set_enabled", { name, enabled })),
+	/**  Pass null as `enabled` to clear an override and inherit the default for this project. */
+	chatMcpSetBuiltinEnabled: (project: string | null, enabled: boolean | null) => typedError<null, Failure>(__TAURI_INVOKE("chat_mcp_set_builtin_enabled", { project, enabled })),
+	/**
+	 *  No cached initialize answer is distinct from stdio-only. Refresh uses the agent's
+	 *  existing isolated probe path; it never launches the agent in a project.
+	 */
+	chatMcpCapabilities: (agent: string, refresh: boolean) => typedError<{
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+} | null, Failure>(__TAURI_INVOKE("chat_mcp_capabilities", { agent, refresh })),
 	/**  Navigate, read the state and return what to show. */
 	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
@@ -719,6 +736,63 @@ export type ChatLauncherFingerprint = {
 	argsHash: string,
 };
 
+export type ChatMcpBuiltIn = {
+	name: string,
+	/**  Effective for the project passed to `chat_mcp_list`, or the default when omitted. */
+	enabled: boolean,
+	enabledByDefault: boolean,
+	projectOverrides: ChatMcpProjectOverride[],
+	/**  When false, a new Chat there won't emit Artifactize Run references. */
+	runReferencesAvailable: boolean,
+};
+
+export type ChatMcpCapabilities = {
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+};
+
+export type ChatMcpEdit = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	/**  Omit a key to keep it, or send null to clear it. A transport change clears old values. */
+	secrets?: { [key in string]: string | null },
+};
+
+export type ChatMcpProjectOverride = {
+	root: PathKey,
+	enabled: boolean,
+};
+
+export type ChatMcpScope = { kind: "allProjects" } | { kind: "projects"; roots: PathKey[] };
+
+export type ChatMcpServer = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	secretKeys: string[],
+};
+
+export type ChatMcpSettings = {
+	builtIn: ChatMcpBuiltIn,
+	servers: ChatMcpServer[],
+};
+
+export type ChatMcpSkipReason = "unsupportedTransport" | "configuredPluginName";
+
+export type ChatMcpSkippedServer = {
+	name: string,
+	transport: ChatMcpTransportKind,
+	reason: ChatMcpSkipReason,
+};
+
+export type ChatMcpTransport = { kind: "stdio"; command: PathKey; args: string[] } | { kind: "http"; url: string } | { kind: "sse"; url: string };
+
+export type ChatMcpTransportKind = "stdio" | "http" | "sse";
+
 /**  One thing a person named with `@`, as the composer holds it and the conversation shows it. */
 export type ChatMention = 
 /**  A file or folder, by its path from the checkout's root. */
@@ -832,7 +906,16 @@ export type ChatRunState = "preparing" | "running" | "waiting" | "waiting_human"
 
 export type ChatSendResult = { kind: "accepted" } | { kind: "trustRequired"; requirement: ChatTrustRequirement };
 
-export type ChatSession = {
+export type ChatSession = ChatSession_Serialize | ChatSession_Deserialize;
+
+export type ChatSessionMcp = {
+	runReferencesAvailable: boolean,
+	skipped: ChatMcpSkippedServer[],
+};
+
+export type ChatSessionView = "conversation" | "graph";
+
+export type ChatSession_Deserialize = {
 	id: string,
 	title: string,
 	worktree: PathKey,
@@ -848,9 +931,27 @@ export type ChatSession = {
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp: ChatSessionMcp | null,
 };
 
-export type ChatSessionView = "conversation" | "graph";
+export type ChatSession_Serialize = {
+	id: string,
+	title: string,
+	worktree: PathKey,
+	project: string,
+	branch: string,
+	branchKey: BranchKey,
+	view: ChatSessionView,
+	unavailable: string | null,
+	target: ChatTarget | null,
+	createdAt: string,
+	updatedAt: string,
+	activity: ChatActivity,
+	legacyMigrationNotice: boolean,
+	outcome: ChatOutcome | null,
+	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
+};
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 
@@ -918,8 +1019,24 @@ export type ChatUsageCost = {
 	currency: string,
 };
 
-export type ChatView = {
-	session: ChatSession,
+export type ChatView = ChatView_Serialize | ChatView_Deserialize;
+
+export type ChatView_Deserialize = {
+	session: ChatSession_Deserialize,
+	activity: ChatActivity,
+	turns: ChatTurn[],
+	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
+	/**
+	 *  The engine or agent the conversation last ran on, when the session's target is another:
+	 *  the next message continues there with a Handoff.
+	 */
+	handoffFrom: string | null,
+};
+
+export type ChatView_Serialize = {
+	session: ChatSession_Serialize,
 	activity: ChatActivity,
 	turns: ChatTurn[],
 	liveConfigOptions: ChatConfigOption[],

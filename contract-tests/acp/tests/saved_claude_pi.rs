@@ -351,7 +351,7 @@ async fn claude(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path) {
         BTreeMap::from([(LIVE, Some("Terminal Claude")), (COLD, Some("Cold Claude"))]),
         "ACP-SAVED-SESSIONS: list native Claude sessions by their recorded working directory"
     );
-    let loaded = connection.session_replay(LIVE, cwd).await.unwrap();
+    let loaded = connection.session_replay(LIVE, cwd, &[]).await.unwrap();
     assert_replayed(&loaded.history);
     assert!(!loaded.truncated);
     assert!(
@@ -431,13 +431,13 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         .find(|session| session.id == PI)
         .unwrap();
     assert_eq!(listed.title.as_deref(), Some("Terminal Pi"));
-    assert!(connection.session_replay(FOREIGN, cwd).await.is_err());
-    let loaded = connection.session_replay(PI, cwd).await.unwrap();
+    assert!(connection.session_replay(FOREIGN, cwd, &[]).await.is_err());
+    let loaded = connection.session_replay(PI, cwd, &[]).await.unwrap();
     assert_eq!(loaded.opened.session_id, PI);
     assert_replayed(&loaded.history);
     assert!(!loaded.truncated);
     connection.session_close(PI).await.unwrap();
-    let long = connection.session_replay(LONG_PI, cwd).await.unwrap();
+    let long = connection.session_replay(LONG_PI, cwd, &[]).await.unwrap();
     assert!(
         matches!(long.history.as_slice(),
             [SessionEvent::UserMessageChunk { text: user }, SessionEvent::AgentMessageChunk { text: answer }]
@@ -459,20 +459,19 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
-    let relay = McpServer {
+    let program = cwd
+        .parent()
+        .unwrap()
+        .join("tools")
+        .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX));
+    let relay = |command, args| McpServer::Stdio {
         name: "workspace tools".into(),
-        command: cwd
-            .parent()
-            .unwrap()
-            .join("tools")
-            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX)),
-        args: vec!["fixture-relay-argument".into()],
+        command,
+        args,
         env: Vec::new(),
     };
-    let untrusted = McpServer {
-        command: cwd.join(".pi/settings.json"),
-        ..relay.clone()
-    };
+    let arg = "fixture-relay-argument";
+    let untrusted = relay(cwd.join(".pi/settings.json"), vec![arg.into()]);
     assert!(
         connection
             .session_resume(PI, cwd, &[untrusted])
@@ -480,13 +479,10 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
             .is_err(),
         "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
     );
-    let unsupported = McpServer {
-        args: vec![
-            "fixture-relay-argument".into(),
-            "fixture-relay-without-builtin-mcp".into(),
-        ],
-        ..relay.clone()
-    };
+    let unsupported = relay(
+        program.clone(),
+        vec![arg.into(), "fixture-relay-without-builtin-mcp".into()],
+    );
     let unavailable = connection
         .session_resume(PI, cwd, &[unsupported])
         .await
@@ -502,7 +498,10 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
 
     let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
     connection.initialize().await.unwrap();
-    let reopened = connection.session_resume(PI, cwd, &[relay]).await.unwrap();
+    let reopened = connection
+        .session_resume(PI, cwd, &[relay(program, vec![arg.into()])])
+        .await
+        .unwrap();
     assert_eq!(reopened.session_id, PI);
     assert_eq!(answer(&mut connection, PI).await, "Answer from saved Pi");
     assert!(

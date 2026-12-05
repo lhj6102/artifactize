@@ -348,7 +348,8 @@ impl SecretEnvValue {
         Ok(Self(raw.to_owned()))
     }
 
-    pub(crate) fn expose(&self) -> &str {
+    /// Access only for launch configuration and redaction, never for display.
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -584,6 +585,8 @@ pub enum AgentAvailability {
         /// What the agent accepts in a prompt besides text and links.
         #[serde(default)]
         prompt: crate::PromptCapabilities,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<crate::wire::McpCapabilities>,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -1019,6 +1022,7 @@ fn scrub_availability(
             models,
             config_options,
             prompt,
+            mcp,
         } => {
             let Some(executable) = path(executable) else {
                 return AgentAvailability::Failed {
@@ -1042,6 +1046,7 @@ fn scrub_availability(
                     .collect(),
                 config_options: super::transport::redact_options(&config_options, redactor),
                 prompt,
+                mcp,
             }
         }
         AgentAvailability::NotSetUp {
@@ -1341,6 +1346,7 @@ async fn run_live_probe(
     } else {
         conn.auth_methods()
     };
+    let mcp = conn.mcp_capabilities();
     drop(conn);
     let _ = process::terminate(&mut child).await;
     let _ = child.cleanup().await;
@@ -1356,6 +1362,7 @@ async fn run_live_probe(
             models,
             config_options,
             prompt,
+            mcp,
         },
         Err(problem) => {
             let classified = if stderr_text.contains(super::wire::AUTH_LINK_MARKER) {
