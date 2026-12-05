@@ -2,8 +2,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use super::{protected_path, read_image, refused};
@@ -126,16 +127,60 @@ fn manifest(executable: &Path, expected: &str) -> io::Result<Option<Manifest>> {
     Ok(result)
 }
 
-fn system_cache() -> io::Result<BTreeMap<String, Vec<PathBuf>>> {
-    // The chosen cache and the platform's loader are managed by the OS administrator.
-    // No declared agent or its search PATH gets to select the cache-reading program.
+type Libraries = BTreeMap<String, Vec<PathBuf>>;
+
+#[derive(PartialEq, Eq)]
+struct Generation {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl Generation {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = super::protected(path)?.metadata()?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+fn system_cache() -> io::Result<Arc<Libraries>> {
+    // Check protected loader inputs on every use, but decode the same system cache just
+    // once. Per-library checks still open the selected paths below on every admission.
     const CACHE: &str = "/etc/ld.so.cache";
+    let path = protected_path(Path::new(CACHE))?;
+    check_preload()?;
+    let mut slot = SYSTEM_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("Linux loader cache lock");
+    let generation = Generation::read(&path)?;
+    if let Some((previous, libraries)) = slot.as_ref()
+        && *previous == generation
+    {
+        return Ok(libraries.clone());
+    }
+    let libraries = Arc::new(read_system_cache()?);
+    if Generation::read(&path)? != generation {
+        return Err(refused());
+    }
+    *slot = Some((generation, libraries.clone()));
+    Ok(libraries)
+}
+
+type Cache = Mutex<Option<(Generation, Arc<Libraries>)>>;
+static SYSTEM_CACHE: OnceLock<Cache> = OnceLock::new();
+
+fn read_system_cache() -> io::Result<Libraries> {
+    // No declared agent or PATH override gets to select the cache-reading program.
     let ldconfig = ["/usr/sbin/ldconfig", "/sbin/ldconfig"]
         .into_iter()
         .map(Path::new)
         .find_map(|path| protected_path(path).ok())
         .ok_or_else(refused)?;
-    protected_path(Path::new(CACHE))?;
     let output = std::process::Command::new(ldconfig)
         .arg("-p")
         .env_clear()
@@ -166,6 +211,10 @@ fn system_cache() -> io::Result<BTreeMap<String, Vec<PathBuf>>> {
         }
         catalog.entry(library.into()).or_default().push(path);
     }
+    Ok(catalog)
+}
+
+fn check_preload() -> io::Result<()> {
     let preload = Path::new("/etc/ld.so.preload");
     if super::super::entry_exists(preload)? {
         protected_path(preload)?;
@@ -184,5 +233,5 @@ fn system_cache() -> io::Result<BTreeMap<String, Vec<PathBuf>>> {
             }
         }
     }
-    Ok(catalog)
+    Ok(())
 }
