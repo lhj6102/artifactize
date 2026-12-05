@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 3;
+pub const REVISION: u16 = 4;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
@@ -19,6 +19,9 @@ pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
     let newest = maximum.min(REVISION);
     (newest >= minimum.max(MINIMUM_REVISION)).then_some(newest)
 }
+/// The first revision supporting cached catalogues and Chat preparation.
+const CHAT_PREPARATION_REVISION: u16 = 4;
+
 /// Bound allocation on each frame. A full replay is sent in separately paged frames.
 const FRAME_LIMIT: u32 = 64 * 1024 * 1024;
 
@@ -66,6 +69,15 @@ pub enum Request {
         branch: Option<Place>,
         target: Option<Target>,
     },
+    CreateDefault {
+        #[serde(with = "crate::platform::path_serde")]
+        workspace: PathBuf,
+        branch: Option<Place>,
+    },
+    Prespawn {
+        id: SessionId,
+    },
+    CachedAgentCatalogues,
     Move {
         id: SessionId,
         #[serde(with = "crate::platform::path_serde")]
@@ -219,6 +231,9 @@ impl Request {
         match self {
             Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
             Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
+            Self::CreateDefault { .. } | Self::Prespawn { .. } | Self::CachedAgentCatalogues => {
+                CHAT_PREPARATION_REVISION
+            }
             _ => 1,
         }
     }
@@ -230,6 +245,7 @@ impl Request {
             Self::Sessions { worktree, .. } => worktree.as_mut(),
             Self::UpdateAgent { repo, .. } => repo.as_mut(),
             Self::Create { workspace, .. }
+            | Self::CreateDefault { workspace, .. }
             | Self::AgentSessions { workspace }
             | Self::OpenAgentSession { workspace, .. }
             | Self::Move { workspace, .. }
@@ -272,6 +288,7 @@ pub enum Reply {
     Trusted(Box<TrustRecord>),
     TrustList(Vec<TrustRecord>),
     AgentCatalog(Vec<CatalogEntry>),
+    AgentCatalogues(std::collections::BTreeMap<AgentId, AgentAvailability>),
     AgentAvailability(Box<AgentAvailability>),
     AgentVersion(String),
     CustomAgent(Box<CustomAgent>),

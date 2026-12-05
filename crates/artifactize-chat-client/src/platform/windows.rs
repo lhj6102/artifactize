@@ -115,7 +115,34 @@ pub fn account_profile() -> io::Result<PathBuf> {
         .position(|&unit| unit == 0)
         .ok_or(io::ErrorKind::InvalidData)?;
     // Use the profile belonging to the SID, not inherited USERPROFILE or LOCALAPPDATA.
-    Ok(PathBuf::from(OsString::from_wide(&home[..end])).join("AppData/Local/artifactize"))
+    let home = PathBuf::from(OsString::from_wide(&home[..end]));
+    #[cfg(all(debug_assertions, feature = "windows-contract-ssh-profile"))]
+    let home = contract_ssh_home(home)?;
+    Ok(home.join("AppData/Local/artifactize"))
+}
+
+/// Contract binaries exercise the native query above and the real relay below it, without
+/// opening the runner's installed state or making test OS accounts. Validate the native answer
+/// against the caller's independent token query before redirecting to an owned fixture home.
+/// The fixture binary must never fall back to the real account's files.
+#[cfg(all(debug_assertions, feature = "windows-contract-ssh-profile"))]
+fn contract_ssh_home(native: PathBuf) -> io::Result<PathBuf> {
+    let expected = std::env::var_os("CHAT_CONTRACT_EXPECTED_NATIVE_HOME").map(PathBuf::from);
+    if expected.as_deref() != Some(native.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The relay did not resolve the authenticated Windows profile.",
+        ));
+    }
+    std::env::var_os("CHAT_CONTRACT_REMOTE_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home != &native)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "No isolated Windows SSH fixture home.",
+            )
+        })
 }
 
 pub const DEFAULT_CASE_SENSITIVE: bool = false;

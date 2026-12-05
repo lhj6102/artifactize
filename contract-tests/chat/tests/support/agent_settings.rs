@@ -73,6 +73,13 @@ async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
         "{refusal}"
     );
     assert_eq!(version().await, "2.1.335");
+    std::fs::copy(
+        native_fixture(),
+        fixture.worktree.join(executable_name("claude")),
+    )
+    .unwrap();
+    let shadow = fixture.root.path().join("workspace-shadow-ran");
+    assert!(!shadow.exists());
     assert_eq!(
         client
             .update_agent(agent.clone(), Some(fixture.worktree.clone()))
@@ -80,6 +87,10 @@ async fn cc_operations_updates_the_installed_cli_and_rechecks_its_version() {
             .unwrap(),
         "2.1.336",
         "the reported version comes from the installed CLI, not the updater's stdout",
+    );
+    assert!(
+        !shadow.exists(),
+        "CC-OPERATIONS: the updater must not execute the workspace shadow, even just to read its version"
     );
     assert_eq!(version().await, "2.1.336");
     std::fs::write(fixture.root.path().join("fail-update"), "").unwrap();
@@ -168,39 +179,40 @@ async fn cd_agent_update_waits_for_its_turns_and_leaves_other_agents_independent
             TurnState::Completed
         );
         observe("update-started").await;
-        let queued = tokio::spawn({
-            let client = fixture.client.clone();
-            let id = later.id.clone();
-            async move {
-                client
-                    .call(Request::Send {
-                        id,
-                        text: "Later update contract turn".into(),
-                        target: None,
-                        attachments: Vec::new(),
-                    })
-                    .await
+        // Observe the opaque Send bytes after they have been written to the daemon's
+        // connection. A scheduled-but-never-polled client cannot pass the exclusion check.
+        const HELD_SEND: &str = "Later update contract turn";
+        let ingress = root.join("update-test-relay");
+        crate::support::trace_relay(&ingress, &fixture.state, async |wire| {
+            let queued = tokio::spawn({
+                let client = Client::local(ingress.clone());
+                let id = later.id.clone();
+                async move {
+                    client.call(Request::Send {
+                        id, text: HELD_SEND.into(), target: None, attachments: Vec::new(),
+                    }).await
+                }
+            });
+            crate::support::wait_for(|| wire.forwarded(HELD_SEND).then_some(())).await;
+            fixture.post(&other.id, "Another agent runs while the CLI is updating.").await;
+            assert_eq!(fixture.settled(&other.id, 2).await.turns[1].state, TurnState::Completed);
+            let Reply::View(held) = fixture.client.call(Request::Read { id: later.id.clone() }).await.unwrap()
+            else { panic!("read the same-agent session while its updater is still gated") };
+            assert!(!held.session.running && held.turns.is_empty(),
+                "CD-AGENT-UPDATE: a submitted Send cannot start or record a turn while the updater owns its agent");
+            assert!(!root.join("later-turn-started").exists(), "no same-agent prompt during the updater");
+            std::fs::write(root.join("release-update"), "").unwrap();
+            assert_eq!(update.await.unwrap().unwrap(), "2.1.336");
+            match queued.await.unwrap() {
+                Ok(Reply::Accepted) => {},
+                Err(artifactize_chat_client::Error::Refused(_)) => {
+                    // Exclusion is the contract, not how the daemon schedules a pending Send.
+                    fixture.post(&later.id, HELD_SEND).await;
+                }
+                _ => panic!("CD-AGENT-UPDATE: the later Send was neither accepted nor refused"),
             }
-        });
-        fixture
-            .post(&other.id, "Another agent runs while the CLI is updating.")
-            .await;
-        assert_eq!(
-            fixture.settled(&other.id, 2).await.turns[1].state,
-            TurnState::Completed
-        );
-        assert!(
-            !root.join("later-turn-started").exists(),
-            "CD-AGENT-UPDATE: no new same-agent turn during the updater"
-        );
-        assert!(!queued.is_finished());
-        std::fs::write(root.join("release-update"), "").unwrap();
-        assert_eq!(update.await.unwrap().unwrap(), "2.1.336");
-        assert!(matches!(queued.await.unwrap().unwrap(), Reply::Accepted));
-        assert_eq!(
-            fixture.settled(&later.id, 1).await.turns[0].state,
-            TurnState::Completed
-        );
+            assert_eq!(fixture.settled(&later.id, 1).await.turns[0].state, TurnState::Completed);
+        }).await;
     })
     .await
     .expect("CD-AGENT-UPDATE: turn and updater gates settle");
@@ -301,6 +313,11 @@ async fn cc_operations_lists_agent_capabilities_and_uses_the_cli_login() {
         if status.state == SignInState::SignedOut),
         "CC-OPERATIONS: the CLI signs out through the client"
     );
+    assert!(
+        !fixture.root.path().join("cli-login").exists(),
+        "the CLI actually logged out"
+    );
+    assert_eq!(sign_in_state(client, &agent).await, SignInState::SignedOut);
 }
 
 struct Registry {
@@ -343,7 +360,7 @@ impl Drop for Registry {
 
 #[tokio::test]
 async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version() {
-    let registry = Registry::start().await;
+    let mut registry = Registry::start().await;
     let fixture = Fixture::start_prepared(
         tempfile::tempdir().unwrap(),
         "registry-install",
@@ -353,6 +370,7 @@ async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version(
     )
     .await;
     let client = &fixture.client;
+    let login = fixture.root.path().join("registry-agent-login");
     let spec = RegistryInstallSpec {
         registry_id: "fixture-registry".parse().unwrap(),
         display_name: "Fixture Registry".into(),
@@ -360,8 +378,15 @@ async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version(
         platform: "fixture".into(),
         distribution_kind: DistributionKind::Binary,
         package_or_url: registry.url.clone(),
-        args: vec![],
-        env_pairs: Default::default(),
+        args: vec!["agent".into()],
+        env_pairs: [
+            ("FIXTURE_ACP_LOGIN".into(), login.to_str().unwrap().into()),
+            (
+                "MOCK_OBSERVATIONS".into(),
+                fixture.observations.to_str().unwrap().into(),
+            ),
+        ]
+        .into(),
         build_scripts_allowed: false,
         artifact_sha256: None,
         allow_unsigned_digest: true,
@@ -394,7 +419,7 @@ async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version(
         path.ends_with(
             Path::new("fixture-registry")
                 .join("1.2.3")
-                .join("fixture-registry")
+                .join(executable_name("fixture-registry"))
         ),
         "CC-OPERATIONS: the public entrypoint identifies the pinned version"
     );
@@ -402,5 +427,65 @@ async fn cc_operations_installs_a_registry_agent_at_the_requested_exact_version(
         matches!(client.call(Request::Catalog).await.unwrap(), Reply::AgentCatalog(entries)
         if entries.iter().any(|row| row.id == spec.registry_id && row.tier == AgentTier::Registry && row.registry.as_ref() == Some(&spec))),
         "CC-OPERATIONS: catalog exposes the installed entry and its exact consented specification"
+    );
+    tokio::time::timeout(LIMIT, &mut registry.download)
+        .await
+        .unwrap()
+        .unwrap();
+    let agent = spec.registry_id;
+    fixture.allow(&agent, &fixture.worktree).await;
+    let probe = || {
+        client.call(Request::Probe {
+            agent: agent.clone(),
+            refresh: true,
+        })
+    };
+    let Reply::AgentAvailability(before) = probe().await.unwrap() else {
+        panic!("CC-OPERATIONS: installed agent availability");
+    };
+    let AgentAvailability::NotSetUp { auth_methods, .. } = &*before else {
+        panic!("CC-OPERATIONS: the downloaded agent should ask for sign-in: {before:?}");
+    };
+    assert_eq!(
+        auth_methods
+            .iter()
+            .map(|method| method.id.as_str())
+            .collect::<Vec<_>>(),
+        ["browser", "device"]
+    );
+    let Reply::String(id) = client
+        .call(Request::SignInStart {
+            agent: agent.clone(),
+            repo: Some(fixture.worktree.clone()),
+            method: Some(auth_methods[1].id.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("CC-OPERATIONS: select the Registry agent's offered sign-in method");
+    };
+    crate::support::wait_for_async(async || {
+        match client
+            .call(Request::SignInState { id: id.clone() })
+            .await
+            .unwrap()
+        {
+            Reply::Login(LoginState::Completed) => Some(()),
+            Reply::Login(LoginState::Waiting) => None,
+            Reply::Login(state) => {
+                panic!("CC-OPERATIONS: Registry ACP sign-in did not finish: {state:?}")
+            }
+            _ => panic!("CC-OPERATIONS: expected Registry ACP login state"),
+        }
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(login).unwrap(),
+        "device",
+        "the installed executable received the selected ACP method"
+    );
+    assert!(
+        matches!(probe().await.unwrap(), Reply::AgentAvailability(availability)
+        if matches!(&*availability, AgentAvailability::Ready { .. }))
     );
 }

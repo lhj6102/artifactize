@@ -1,0 +1,9 @@
+This archive is the published v0.31.0 source (commit 7712c7df625e0cd3282755721d9a3b549775aedd).
+It carries the original Chat client, daemon, CLI and their transitive workspace dependencies.
+The release is part of the fixture so a shallow checkout, a missing previous build, or an
+unavailable release server cannot silently turn the cross-release check into a same-source test.
+Only the Cargo workspace membership, workspace version (stamped to the release) and output
+binary names are adapted when building it.
+
+Reproduce from a clone containing the tag at the commit above:
+  git archive --format=tar 7712c7df625e0cd3282755721d9a3b549775aedd Cargo.toml Cargo.lock LICENSE crates/artifactize-chat crates/artifactize-chat-cli crates/artifactize-chat-client crates/artifactize-acp crates/artifactize-foundation crates/artifactize-provider | gzip -n -9 > chat-v0.31.0.tar.gz

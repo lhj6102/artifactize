@@ -17,6 +17,95 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn library_wait_for_action_returns_failure_early_and_never_owns_the_run() {
+    let project = Project::new();
+    // Let the 40-second observer deadline expire before either gated runtime can time out.
+    fn gated(action: &str) -> String {
+        const RUNTIME_WATCHDOG_MS: u64 = 90_000;
+        runtime("check", action).replace(") =", &format!(", timeout_ms = {RUNTIME_WATCHDOG_MS}) ="))
+    }
+    let failing = artifact("bad", &gated("gate-first-red"));
+    let slower = artifact("slow", &gated("gate"));
+    project.declare(&format!("{failing}{slower}"));
+    let context = project.context();
+    let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    project.ready().await;
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready-first"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
+
+    let cancel = CancellationToken::new();
+    let observing =
+        runs::wait_for_action(&context, &run, runs::ActionWaitBound::Task, cancel.clone());
+    tokio::pin!(observing);
+    tokio::select! {
+        biased;
+        result = &mut observing => panic!("both workers are held: {result:?}"),
+        () = tokio::task::yield_now() => cancel.cancel(),
+    }
+    assert!(
+        tokio::time::timeout(WATCHDOG, observing)
+            .await
+            .unwrap()
+            .is_err()
+    );
+
+    // The public inline bound expires while both real workers are gated by this fixture.
+    let latest = tokio::time::timeout(
+        WATCHDOG,
+        runs::wait_for_action(
+            &context,
+            &run,
+            runs::ActionWaitBound::Inline,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(latest.action, None);
+    assert_eq!(latest.state, runs::State::Running);
+    assert_eq!(latest.counts.get(&RequestStatus::Running), Some(&2));
+
+    let observe = || {
+        tokio::time::timeout(
+            WATCHDOG,
+            runs::wait_for_action(
+                &context,
+                &run,
+                runs::ActionWaitBound::Task,
+                CancellationToken::new(),
+            ),
+        )
+    };
+    fs::write(project.repo.join("release-first"), "release").unwrap();
+    let failed = observe().await.unwrap().unwrap();
+    assert_eq!(failed.action, Some(runs::Action::RequestFailed));
+    assert_eq!(failed.state, runs::State::Running);
+    let [request] = failed.requests_needing_action.as_slice() else {
+        panic!("one failing request")
+    };
+    assert_eq!(request.eval, "bad/check");
+    assert!(matches!(request.status, runs::ActionStatus::Red));
+    assert_eq!(failed.counts.get(&RequestStatus::Running), Some(&1));
+
+    project.release();
+    let ended = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(ended.state, runs::State::Red);
+    let settled = observe().await.unwrap().unwrap();
+    assert_eq!(settled.action, Some(runs::Action::Settled));
+    assert_eq!(settled.state, runs::State::Red);
+}
+
+#[tokio::test]
 async fn library_graph_prediction_fingerprints_and_reuse_are_one_flow() {
     let project = Project::new();
     project.declare(&format!(
@@ -645,6 +734,24 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         .then_some(view)
     })
     .await;
+    let action = tokio::time::timeout(
+        WATCHDOG,
+        runs::wait_for_action(
+            &context,
+            &run,
+            runs::ActionWaitBound::Task,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(action.action, Some(runs::Action::NoMachineWork));
+    assert_eq!(action.state, runs::State::WaitingHuman);
+    let [signoff] = action.waiting_signoffs.as_slice() else {
+        panic!("one outstanding Human sign-off")
+    };
+    assert_eq!(signoff.request, waiting.requests[0].id);
     let id = waiting.requests[0].id.clone();
     let detail = inspect::request_context(&project.state, &id).await.unwrap();
     assert_eq!(

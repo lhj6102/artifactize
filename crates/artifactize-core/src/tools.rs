@@ -164,7 +164,7 @@ impl<'a> Registry<'a> {
                         return Err(format!("Artifact tool session names collide: {key}"));
                     }
                 }
-                let name = operation.published(id.as_str());
+                let name = operation.published(id);
                 let description = match declaration {
                     AgentTool::Command(tool) => tool.description.clone(),
                     AgentTool::Builtin(tool) => {

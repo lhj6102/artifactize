@@ -252,9 +252,9 @@ describe("HumanDetail", () => {
 
   it("Esc leaves the issues field first, then cancels running work, then leaves the review", async () => {
     let stop!: () => void;
-    backend("review", undefined, draftLibrary(), (cmd) => {
+    const calls = backend("review", undefined, draftLibrary(), (cmd) => {
       if (cmd === "human_run") return new Promise((resolve) => (stop = () => resolve({ text: "■ error: cancelled", error: true })));
-      if (cmd === "human_cancel") { stop(); return null; }
+      if (cmd === "human_cancel") return null;
       return undefined;
     });
     let left = 0;
@@ -267,12 +267,14 @@ describe("HumanDetail", () => {
     await user.click(field());
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(screen.getByLabelText("Human review"));
+    expect(calls.filter(({ cmd }) => cmd === "human_cancel")).toHaveLength(0);
     expect(left).toBe(0);
     await user.keyboard("{Escape}");
-    await waitFor(() => expect((within(bar()).getByRole("button", { name: "Release claim (u)" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "human_cancel")).toHaveLength(1));
     expect(left).toBe(0);
-    await user.keyboard("{Escape}");
-    expect(left).toBe(1);
+    stop();
+    await waitFor(() => expect(left).toBe(1));
+    expect((within(bar()).getByRole("button", { name: "Release claim (u)" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("submits while a tool runs, cancelling that tool first", async () => {

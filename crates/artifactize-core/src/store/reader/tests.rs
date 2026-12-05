@@ -66,6 +66,44 @@ fn read(
         .unwrap()
 }
 #[tokio::test]
+async fn opening_a_saved_run_with_a_part_cycle_reports_it_unreadable() {
+    let (_root, _repo, state, receipts) = fixture(1, 0).await;
+    drop(receipts);
+    let definitions = json!({"relations": [
+        {"source":"part", "target":"whole", "kind":"part"},
+        {"source":"whole", "target":"part", "kind":"part"},
+    ]});
+    {
+        // Install a corrupt saved snapshot without using the typed writer.
+        let db = Connection::open(state.join(DATABASE)).unwrap();
+        db.execute(
+            "UPDATE run_definitions SET data=?, body=NULL WHERE run_id='run-0'",
+            [definitions.to_string()],
+        )
+        .unwrap();
+    }
+
+    let mut reader = Reader::default();
+    let id = "run-0".parse().unwrap();
+    let error = reader
+        .snapshot(&state, |db, cache, state| {
+            Ok(cache.selected(db, state, &id, false))
+        })
+        .unwrap()
+        .unwrap_err();
+    match error {
+        Error::Unreadable(record) => {
+            assert_eq!(record.id, "run-0");
+            assert!(
+                record.reason.contains("part relations contain a cycle"),
+                "{record:?}"
+            );
+        }
+        other => panic!("expected an unreadable Run, got {other}"),
+    }
+}
+
+#[tokio::test]
 async fn read_run_releases_database_before_return_on_success_and_errors() {
     for id in ["run-0", "run-absent", ""] {
         let (root, _repo, state, receipts) = fixture(1, 1).await;

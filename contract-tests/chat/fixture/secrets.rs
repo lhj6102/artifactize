@@ -17,10 +17,9 @@ pub fn spellings(secret: &str) -> [String; 3] {
     ]
 }
 
-pub fn contains_managed(text: &str, granted: Option<&str>) -> bool {
+pub fn contains_managed(text: &str) -> bool {
     [AMBIENT_SECRET, AGENT_SECRET, PLUGIN_SECRET, GEMINI_SECRET]
         .into_iter()
-        .filter(|secret| Some(*secret) != granted)
         .flat_map(spellings)
         .any(|spelling| text.contains(&spelling))
 }
