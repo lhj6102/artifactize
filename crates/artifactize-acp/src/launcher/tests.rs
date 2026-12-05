@@ -226,15 +226,17 @@ fn the_workspace_git_common_directory_cannot_supply_an_executable() {
             linked.to_str().unwrap(),
         ],
     );
-    let command = test_os::executable_named(&main.join(".git"), "agent");
-    fs::write(&command, "not an executable image").unwrap();
-    test_os::make_executable(&command);
-    assert_refused(
-        &custom(&command, vec![]),
-        &linked,
-        &Environment::new(),
-        &command,
-    );
+    for dir in [main.join(".git"), main] {
+        let command = test_os::executable_named(&dir, "agent");
+        fs::write(&command, "not an executable image").unwrap();
+        test_os::make_executable(&command);
+        assert_refused(
+            &custom(&command, vec![]),
+            &linked,
+            &Environment::new(),
+            &command,
+        );
+    }
 }
 
 #[test]
@@ -284,13 +286,15 @@ fn a_file_url_operand_is_checked_as_the_path_it_names() {
     fs::write(&script, "repository controlled").unwrap();
     let sources = Sources::discover(Some(&workspace)).unwrap();
     let url = url::Url::from_file_path(&script).unwrap();
-    let refused = sources
-        .check_operands(&workspace, &format!("--import={url}"))
-        .unwrap_err();
-    assert!(
-        matches!(refused, LaunchError::RepositorySource(_)),
-        "{refused}"
-    );
+    for url in [url.as_str().to_owned(), format!("file:{}", url.path())] {
+        let refused = sources
+            .check_operands(&workspace, &format!("--import={url}"))
+            .unwrap_err();
+        assert!(
+            matches!(refused, LaunchError::RepositorySource(_)),
+            "{refused}"
+        );
+    }
     sources
         .check_operands(&workspace, "--endpoint=https://example.invalid/mcp")
         .unwrap();

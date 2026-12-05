@@ -736,6 +736,33 @@ fn a_permission_request_names_its_tool_call_and_shows_its_content() {
     );
 }
 
+#[tokio::test]
+async fn a_duplicate_permission_invalidates_selection_before_the_client_dequeues_it() {
+    let line = json!({
+        "jsonrpc":"2.0", "id":4, "method":"session/request_permission",
+        "params":{"sessionId":"s1", "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]},
+    });
+    let (tx, mut rx) = mpsc::channel(4);
+    let signals = Arc::new(ReaderSignals::default());
+    signals.active_prompt_id.store(1, Ordering::SeqCst);
+    let lines = format!("{line}\n{line}\n").into_bytes();
+    stdout_reader_loop(
+        std::io::Cursor::new(lines),
+        tx,
+        StreamRedactor::new([]),
+        signals.clone(),
+    )
+    .await;
+    assert!(signals.prompt_end_queued.load(Ordering::SeqCst));
+    assert!(matches!(
+        rx.recv().await,
+        Some(WireFrame::PermissionRequest(_))
+    ));
+    assert!(
+        matches!(rx.recv().await, Some(WireFrame::ProtocolError(message)) if message.contains("reused"))
+    );
+}
+
 /// Frames the reader loop sends for `lines`, with `secret` declared.
 async fn read_frames(lines: &[Value], secret: &str) -> Vec<WireFrame> {
     let stdout: Vec<u8> = lines

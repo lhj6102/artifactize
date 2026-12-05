@@ -499,6 +499,9 @@ struct ReaderSignals {
     thought_pending: AtomicBool,
     /// Active `session/prompt` request ID (0 when no prompt is active).
     active_prompt_id: AtomicU64,
+    /// The reader sees IDs before frames enter the queue; an ambiguous ID closes approval
+    /// for the whole prompt even if the client has not dequeued the duplicate yet.
+    permission_ids: Mutex<std::collections::BTreeSet<RpcId>>,
     /// Set to true as soon as the stdout reader observes the active prompt's `Response`/`Error`,
     /// or `Eof`/`SignedOut`/`ProtocolError`, so permission delivery never overtakes prompt end.
     prompt_end_queued: AtomicBool,
@@ -523,7 +526,6 @@ pub struct Connection {
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
     last_prompt_id: Option<u64>,
-    permission_ids: std::collections::BTreeSet<RpcId>,
     capabilities: Option<AgentCapabilities>,
     /// Option and mode changes the agent reported while a configuration request waited for its
     /// answer, for [`Self::apply_config_options`] to take into account.
@@ -582,7 +584,6 @@ impl Connection {
             parked_rx_lines: None,
             next_request_id: 0,
             last_prompt_id: None,
-            permission_ids: std::collections::BTreeSet::new(),
             capabilities: None,
             config_updates: Vec::new(),
         }
@@ -1488,14 +1489,6 @@ impl Connection {
                         && self.signals.active_prompt_id.load(Ordering::SeqCst)
                             == prompt_request_id =>
                 {
-                    if self.permission_ids.len() >= TURN_DISPLAY_EVENTS
-                        || !self.permission_ids.insert(req.rpc_id.wire.clone())
-                    {
-                        return Err(Problem::Failed(
-                            "ACP agent reused or exceeded its permission request identifiers."
-                                .into(),
-                        ));
-                    }
                     req.rpc_id.grant = Some(Arc::new(PermissionGrant {
                         connection: self.id,
                         prompt: prompt_request_id,
@@ -1824,7 +1817,12 @@ impl Connection {
                     self.signals.engaged.store(true, Ordering::SeqCst);
                     *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
                     if matches!(request, Request::Prompt) {
-                        self.permission_ids.clear();
+                        let mut permission_ids = self
+                            .signals
+                            .permission_ids
+                            .lock()
+                            .expect("ACP permission ID lock");
+                        permission_ids.clear();
                         self.last_prompt_id = Some(id);
                         self.signals
                             .prompt_end_queued
@@ -2572,8 +2570,20 @@ fn parse_line(
                     .params
                     .and_then(|raw| serde_json::from_str(raw.get()).ok())
                     .ok_or("ACP agent sent malformed session/request_permission parameters.")?;
+                let mut ids = signals
+                    .permission_ids
+                    .lock()
+                    .expect("ACP permission ID lock");
+                let prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+                if prompt != 0 && (ids.len() >= TURN_DISPLAY_EVENTS || !ids.insert(id.clone())) {
+                    signals.prompt_end_queued.store(true, Ordering::SeqCst);
+                    return Err(
+                        "ACP agent reused or exceeded its permission request identifiers.".into(),
+                    );
+                }
+                drop(ids);
                 let mut request = normalize_permission(id, params, redactor);
-                request.rpc_id.observed_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+                request.rpc_id.observed_prompt = prompt;
                 Ok(Some(Parsed::Frame(WireFrame::PermissionRequest(request))))
             }
             (Some(id), _) => Ok(Some(Parsed::Frame(WireFrame::UnknownServerRequest {

@@ -93,10 +93,16 @@ impl Sources {
             (None, Some(path)) => platform::launch_source::checkout_root(path)?,
             _ => None,
         };
-        let repository = toplevel
-            .into_iter()
-            .chain(identity.common_dir.clone())
-            .collect();
+        let mut repository: Vec<_> = toplevel.into_iter().collect();
+        if let Some(common) = &identity.common_dir {
+            repository.push(common.clone());
+            for checkout in workspace::launch_worktrees(common)? {
+                let root = platform::canonicalize(&checkout.path)?;
+                if !repository.contains(&root) {
+                    repository.push(root);
+                }
+            }
+        }
         Ok(Self {
             workspace,
             repository,
@@ -189,12 +195,20 @@ impl Sources {
     fn check_operand(&self, cwd: &Path, path: &Path) -> Result<(), LaunchError> {
         let absolute = cwd.join(path);
         let exists = platform::entry_exists(&absolute).map_err(|error| error.to_string())?;
-        if exists {
-            self.resolve(&absolute)?;
-        } else if path.is_absolute() || path.components().count() > 1 {
-            self.check(&absolute)?;
+        if !exists && !path.is_absolute() && path.components().count() <= 1 {
+            return Ok(());
         }
-        Ok(())
+        self.check(&absolute)?;
+        let resolved = platform::paths::resolve_target(&absolute)?;
+        self.check(&resolved)?;
+        // An MCP operand is handed to a separate client as text, not opened by us. Do not
+        // forward aliases that could resolve somewhere else when that client invokes it.
+        platform::launch_source::check_aliases(&absolute, |_| {
+            Err(LaunchError::Other(
+                "Refusing an aliased ACP MCP path operand. Configure its resolved path instead."
+                    .into(),
+            ))
+        })
     }
 
     /// Check both the declaration (a link can itself select code) and the actual target.
@@ -230,18 +244,20 @@ fn operands(value: &str) -> impl Iterator<Item = &str> {
 
 /// The local path a `file:` URL names. Other URLs, and text that is not a URL, are not paths.
 fn file_url(operand: &str) -> Result<Option<PathBuf>, LaunchError> {
-    if !operand.contains("://") {
-        return Ok(None);
-    }
-    let Ok(url) = url::Url::parse(operand) else {
+    let Some((scheme, _)) = operand.split_once(':') else {
         return Ok(None);
     };
-    if url.scheme() != "file" {
+    if !scheme.eq_ignore_ascii_case("file") {
         return Ok(None);
     }
-    url.to_file_path().map(Some).map_err(|()| {
-        format!("An ACP launch input names a file URL that is not a local path: {operand}.").into()
-    })
+    url::Url::parse(operand)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            format!("An ACP launch input names a file URL that is not a local path: {operand}.")
+                .into()
+        })
 }
 
 /// Version probes of an explicitly declared interpreter keep its script operand, but replace
