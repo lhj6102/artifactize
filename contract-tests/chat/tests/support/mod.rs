@@ -584,32 +584,45 @@ impl Fixture {
 }
 /// Relay whole native connections without decoding any Chat messages. A version test also
 /// watches the outgoing bytes for its own canary; it never speaks the private Chat wire.
-pub struct ByteTrace(Arc<std::sync::Mutex<Vec<u8>>>);
+#[derive(Clone, Default)]
+pub struct ByteTrace(Arc<std::sync::Mutex<RelayBytes>>);
+
+#[derive(Default)]
+struct RelayBytes {
+    from_client: Vec<u8>,
+    to_daemon: Vec<u8>,
+}
 
 impl ByteTrace {
     pub fn contains(&self, canary: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .windows(canary.len())
-            .any(|bytes| bytes == canary.as_bytes())
+        has_canary(&self.0.lock().unwrap().from_client, canary)
     }
+
+    pub fn forwarded(&self, canary: &str) -> bool {
+        has_canary(&self.0.lock().unwrap().to_daemon, canary)
+    }
+}
+
+fn has_canary(bytes: &[u8], canary: &str) -> bool {
+    bytes
+        .windows(canary.len())
+        .any(|bytes| bytes == canary.as_bytes())
 }
 
 pub async fn trace_relay(state: &Path, peer_state: &Path, test: impl AsyncFnOnce(ByteTrace)) {
     let listener = Owner::take(state, None).unwrap().listen().unwrap();
     let endpoint = Endpoint::for_state(peer_state).unwrap();
-    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let trace = ByteTrace::default();
     tokio::select! {
-        error = relay_endpoint(listener, endpoint, Some(trace.clone())) => panic!("version fixture proxy: {error:?}"),
-        () = test(ByteTrace(trace)) => {}
+        error = relay_endpoint(listener, endpoint, Some(trace.clone())) => panic!("Chat fixture proxy: {error:?}"),
+        () = test(trace) => {}
     }
 }
 
 async fn relay_endpoint(
     mut listener: Listener,
     endpoint: Endpoint,
-    trace: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+    trace: Option<ByteTrace>,
 ) -> io::Result<()> {
     let endpoint = Arc::new(endpoint);
     let mut peers = tokio::task::JoinSet::new();
@@ -644,8 +657,9 @@ async fn relay_endpoint(
                             loop {
                                 let read = client_read.read(&mut buffer).await?;
                                 if read == 0 { return daemon_write.shutdown().await; }
-                                trace.lock().unwrap().extend_from_slice(&buffer[..read]);
+                                trace.0.lock().unwrap().from_client.extend_from_slice(&buffer[..read]);
                                 daemon_write.write_all(&buffer[..read]).await?;
+                                trace.0.lock().unwrap().to_daemon.extend_from_slice(&buffer[..read]);
                             }
                         };
                         let downstream = async {
@@ -1048,21 +1062,28 @@ pub fn ssh_cli() -> Command {
     command
 }
 
-pub fn automatic_cli<'a>(root: &Path, lease: &'a Path) -> impl Fn() -> Command + use<'a> {
+pub fn automatic_cli<'a>(
+    root: &Path,
+    lease: &'a Path,
+) -> (impl Fn() -> Command + use<'a>, PathBuf) {
     let named = |name| root.join(executable_name(name));
     let cli = named("artifactize-chat");
     std::fs::copy(&binaries().cli, &cli).unwrap();
     std::fs::copy(native_fixture(), named("artifactize-chat-daemon")).unwrap();
     let profile = fixture_profile(lease);
-    move || {
-        let mut command = Command::new(&cli);
-        command
-            .env("ARTIFACTIZE_STATE_HOME", &profile)
-            .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
-            .env("CHAT_FIXTURE_LEASE", lease)
-            .kill_on_drop(true);
-        command
-    }
+    let state = artifactize_chat_client::platform::state_beside(&profile).unwrap();
+    (
+        move || {
+            let mut command = Command::new(&cli);
+            command
+                .env("ARTIFACTIZE_STATE_HOME", &profile)
+                .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
+                .env("CHAT_FIXTURE_LEASE", lease)
+                .kill_on_drop(true);
+            command
+        },
+        state,
+    )
 }
 
 /// A link points at an owned loopback listener, so dereferencing it has an observable effect.

@@ -1195,11 +1195,20 @@ async fn cd_survives_clients_and_stays_alive_until_a_detached_turn_finishes() {
     let fixture = Fixture::start().await;
     let target = fixture.configure_agent().await;
     let session = fixture.session(Some(target)).await;
+    let daemon = fixture.daemon.id().unwrap();
     detached_turn(
         &fixture.client,
         fixture.root.path(),
         &fixture.observations,
         &session.id,
+        async || {
+            // No fixture clock exists for the public daemon. Keep the peer at its gate
+            // through the normal three-minute daemon idle interval plus a polling margin.
+            // Do not reconnect to Chat to check liveness; only inspect the original PID.
+            const IDLE_DEADLINE_WITH_MARGIN: std::time::Duration = std::time::Duration::from_secs(190);
+            tokio::time::sleep(IDLE_DEADLINE_WITH_MARGIN).await;
+            assert!(support::running(daemon), "CD-LIFECYCLE: the original daemon is alive past its idle deadline with a detached active turn");
+        },
     )
     .await;
 }
@@ -1209,6 +1218,7 @@ async fn detached_turn(
     root: &std::path::Path,
     observations: &std::path::Path,
     id: &artifactize_chat_client::SessionId,
+    before_release: impl AsyncFnOnce(),
 ) {
     let mut attached = client.attach(id.clone()).await.unwrap();
     assert!(
@@ -1245,6 +1255,7 @@ async fn detached_turn(
     // The agent received a reply to a request sent after its live update on the
     // same ACP stream. The final gate stays closed, and no Chat client reconnects.
     support::wait_for(|| saw("detached-progress-reply")).await;
+    before_release().await;
     std::fs::write(gate, "allow the detached turn to end").unwrap();
     support::wait_for(|| saw("finished-detached")).await;
     let saved = support::settled(client, id, 1).await;
@@ -1718,7 +1729,14 @@ async fn cd_attachments_respect_acp_count_size_and_capabilities() {
         panic!("text-only ACP session")
     };
     let mut accepted = 0;
-    for unsupported in [image("aW1n".into()), file("fixture".into())] {
+    let binary = ContentBlock::Resource {
+        uri: "archive.bin".into(),
+        mime_type: Some("application/octet-stream".into()),
+        text: None,
+        blob: Some("Ymlu".into()),
+        truncated: false,
+    };
+    for unsupported in [image("aW1n".into()), binary] {
         match send(text_session.id.clone(), vec![unsupported]).await {
             Err(Error::Refused(reason)) if reason.contains("does not accept") => {}
             Ok(Reply::Accepted) => {
@@ -1743,6 +1761,18 @@ async fn cd_attachments_respect_acp_count_size_and_capabilities() {
         "an ACP agent need not advertise links"
     );
     fixture.settled(&text_session.id, accepted + 1).await;
+    let text_file = file("Independent fallback file body".into());
+    assert!(matches!(
+        send(text_session.id.clone(), vec![text_file.clone()]).await,
+        Ok(Reply::Accepted)
+    ));
+    let view = fixture.settled(&text_session.id, accepted + 2).await;
+    assert_eq!(view.turns.last().unwrap().state, TurnState::Completed);
+    assert_eq!(
+        view.turns.last().unwrap().attachments,
+        [text_file],
+        "CD-ATTACHMENTS: the typed file remains in Chat even when the peer only accepts text"
+    );
     let delivered = fixture
         .observations()
         .into_iter()
@@ -1750,8 +1780,8 @@ async fn cd_attachments_respect_acp_count_size_and_capabilities() {
         .collect::<Vec<_>>();
     assert_eq!(
         delivered.len(),
-        2,
-        "only the two legal prompts reach the peer"
+        3,
+        "only the three legal prompts reach the peer"
     );
     assert_eq!(
         delivered[0]["blocks"].as_array().unwrap().len(),
@@ -1762,6 +1792,18 @@ async fn cd_attachments_respect_acp_count_size_and_capabilities() {
         "https://example.com/count"
     );
     assert_eq!(delivered[1]["blocks"].as_array().unwrap().len(), 2);
+    let fallback = delivered[2]["blocks"].as_array().unwrap();
+    assert!(
+        fallback.iter().all(|block| block["type"] == "text"),
+        "CD-ATTACHMENTS: no embedded resource crosses to the text-only peer"
+    );
+    assert!(
+        fallback.iter().any(|block| block["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("notes.txt")
+                && text.contains("Independent fallback file body"))),
+        "CD-ATTACHMENTS: the plain-text fallback includes both the file source and its body"
+    );
 }
 
 async fn read(
@@ -3630,10 +3672,9 @@ async fn cd_versions_reads_the_committed_release_store_without_losing_sessions_o
 #[tokio::test]
 async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
     let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("private-chat");
     let lease = root.path().join("keep-daemon");
+    let (cli, state) = support::automatic_cli(root.path(), &lease);
     std::fs::write(&lease, "keep fixture alive").unwrap();
-    let cli = support::automatic_cli(root.path(), &lease);
     // Ask the CLI to describe only potential daemon management routes. Listing conversation
     // commands, including `stop SESSION`, is permitted and does not expose daemon controls.
     for operation in ["start", "stop", "configure"] {
@@ -3643,9 +3684,12 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
                 .await
                 .expect("CLI parser watchdog")
                 .unwrap();
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert!(
-                !output.status.success(),
-                "CD-LIFECYCLE: no management command {arguments:?}"
+                !output.status.success()
+                    && diagnostic.contains("unrecognized subcommand")
+                    && diagnostic.contains(arguments[0]),
+                "CD-LIFECYCLE: the CLI rejects {arguments:?} as an unknown command, not a failed daemon operation: {diagnostic}"
             );
         }
     }
@@ -3653,15 +3697,7 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
         !lease.with_extension("log").exists(),
         "CD-LIFECYCLE: no startup before a client requests a conversation operation"
     );
-    support::cli_stdout(
-        cli()
-            .arg("--state-dir")
-            .arg(&state)
-            .arg("ls")
-            .output()
-            .await
-            .unwrap(),
-    );
+    support::cli_stdout(cli().arg("ls").output().await.unwrap());
     let live = artifactize_chat_client::Client::local_with_daemon(
         state.clone(),
         root.path().join("cannot-start-another"),
@@ -3681,7 +3717,7 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
     else {
         panic!("CD-LIFECYCLE: the first client started a working daemon");
     };
-    detached_turn(&live, root.path(), &observations, &session.id).await;
+    detached_turn(&live, root.path(), &observations, &session.id, async || {}).await;
     std::fs::remove_file(&lease).unwrap();
     support::wait_for(|| lease.with_extension("retired").is_file().then_some(())).await;
     support::remove_fixture_directory(root.path()).expect("remove the retired lifecycle fixture");
@@ -4343,6 +4379,19 @@ async fn cc_agent_questions_are_typed_and_cd_question_once_is_shared_by_clients(
                 "only the winning client's valid answer reaches the native agent"
             );
             assert_question_settlement(&mut stream, question_id, expected).await;
+            assert!(read(&fixture, &session.id).await.session.running);
+            let other = if first_won {
+                &other_client
+            } else {
+                &fixture.client
+            };
+            assert!(
+                matches!(
+                    other.call(request(session.id.clone(), None)).await.unwrap(),
+                    Reply::Flag(false)
+                ),
+                "CD-QUESTION-ONCE: a second client cannot dismiss a question after the winning answer while the turn is still live"
+            );
             finish("race");
             assert_one_native_question_response(&fixture, "race").await;
         } else if turn == 2 {
