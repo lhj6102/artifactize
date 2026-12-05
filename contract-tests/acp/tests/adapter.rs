@@ -400,7 +400,10 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
 async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
     let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
-    tokio::time::timeout(DEADLINE, async {
+    // The fixture generates, transfers and scrubs dozens of MiB in a debug build.
+    // Bound a hung process, not how much CPU the parallel suites give this test.
+    const WIDE_FRAME_WATCHDOG: Duration = Duration::from_secs(90);
+    tokio::time::timeout(WIDE_FRAME_WATCHDOG, async {
         let (mut connection, process) = launch
             .spawn(&fixture.workspace, &Inventory::default())
             .await
