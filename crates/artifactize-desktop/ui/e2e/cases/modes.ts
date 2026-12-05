@@ -98,6 +98,8 @@ export const scenarios: Scenario[] = [
       await w.petUntil((shown) => shown.verdict === "RED", "the pet opens the persisted RED verdict after restart");
       await w.mode("Review");
       const completed = await app.review.submit();
+      assert.equal(completed.refusal, "", "the submission was not refused");
+      assert.match(completed.completed, /verdict\s*RED/, "the result shows the RED verdict");
       assert.match(completed.completed, /Check the linked notes again/);
       const saved = requests(fixture).find((row) => row.id === id);
       assert.equal(saved?.status, "RED");

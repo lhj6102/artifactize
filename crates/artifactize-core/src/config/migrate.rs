@@ -98,6 +98,22 @@ pub fn migrate(repo: &Path) -> Result<Migration, ConfigError> {
         "Saved results do not carry over: every eval, Agent, runtime and Human alike, runs once more under the new reuse keys."
             .into(),
     );
+    // Every planned write is a distinct file on a volume that ignores case, too.
+    let mut planned = BTreeSet::new();
+    for path in plugin_writes.iter().map(|(path, _)| path.clone()).chain(
+        converted
+            .files
+            .iter()
+            .map(|(file, _)| definitions.join(file)),
+    ) {
+        let key = crate::platform::paths::case_path_key(path.strip_prefix(&root).unwrap_or(&path));
+        if !planned.insert(key) {
+            return Err(ConfigError::new(
+                &path,
+                "Two converted files would differ only in case, which some volumes treat as one file; rename one of their sources.",
+            ));
+        }
+    }
     let mut sources = current.clone();
     let mut written = Vec::new();
     for (file, text) in converted.files {

@@ -227,6 +227,14 @@ fn case_key(name: &OsStr) -> String {
     name.to_string_lossy().to_uppercase()
 }
 
+/// A relative path as volumes that ignore case compare it: two paths with one key name the
+/// same file there.
+pub(crate) fn case_path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| case_key(component.as_os_str()))
+        .collect()
+}
+
 /// Reject a name already held by the destination even on case-sensitive volumes.
 pub(crate) fn conflicting_entry<'a>(
     directory: &Path,

@@ -528,6 +528,18 @@ pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), 
             })
             .transpose()?;
         let file = PathBuf::from(format!("{namespace}.artf"));
+        // One differing only in case is the same file on some volumes: never overwrite it.
+        if let Some(found) =
+            platform::paths::conflicting_entry(&path, std::iter::once(file.as_os_str()))
+                .map_err(|error| ConfigError::new(&path, error))?
+        {
+            return Err(ConfigError::new(
+                path.join(found),
+                format!(
+                    "A file of this name is already in the plugin; rename it so the converted tools can take the name {namespace}.artf."
+                ),
+            ));
+        }
         let plugin = Plugin {
             info: PluginInfo {
                 name: namespace.clone(),

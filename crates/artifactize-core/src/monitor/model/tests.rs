@@ -234,3 +234,41 @@ fn attempt_tokens_saturate_on_saved_counts() {
         Some(u64::MAX)
     );
 }
+
+#[test]
+fn a_saved_cycle_of_parts_reads_without_exhausting_the_stack() {
+    let relations: Vec<_> = [("a", "b"), ("b", "c"), ("c", "a")]
+        .iter()
+        .map(|(source, target)| json!({"source": source, "target": target, "kind": "part"}))
+        .collect();
+    let run: RunView = serde_json::from_value(json!({
+        "id":"run-1",
+        "repoPath":crate::test_os::temp_root().join("repo"),
+        "stateDir":crate::test_os::temp_root().join("state"),
+        "status":"GREEN",
+        "createdAt":"2026-01-01T00:00:00Z",
+        "completedAt":"2026-01-01T00:00:01Z",
+        "selection":{"kind":"all"},
+        "definitions":{
+            "artifacts":{"a":{"path":"a"},"b":{"path":"b"},"c":{"path":"c"}},
+            "evals":[],
+            "relations":relations,
+        },
+        "validation":null,
+        "requests":[]
+    }))
+    .unwrap();
+    let states = super::states::States::new(&super::Saved {
+        run: &run,
+        requests: &[],
+    });
+    for name in ["a", "b", "c"] {
+        assert_eq!(
+            states.completion(&name.parse().unwrap()),
+            super::states::Completion::Complete,
+            "{name}"
+        );
+    }
+    let now = run.run.created_at.time();
+    assert!(super::tree::tree(&run, &[], now).len() >= 3);
+}

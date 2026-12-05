@@ -217,6 +217,8 @@ fn agent() -> Result<()> {
     let saved = cwd.join("native-sessions").is_file();
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
+    // Advertises `session/close` and records each session's lifecycle (CC-ARCHIVE).
+    let lifecycle = cwd.join("session-lifecycle").is_file();
     let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     // More saved history than a replay may show.
     let long_history = cwd.join("native-long-history").is_file();
@@ -259,6 +261,9 @@ fn agent() -> Result<()> {
                 if saved {
                     capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
                 }
+                if lifecycle {
+                    capabilities["sessionCapabilities"]["close"] = json!({});
+                }
                 answer(
                     &mut output,
                     &request,
@@ -279,6 +284,12 @@ fn agent() -> Result<()> {
                 answer(&mut output, &request, page)?;
             }
             Some(method @ ("session/new" | "session/load" | "session/resume")) => {
+                if lifecycle {
+                    record(
+                        &mut observations,
+                        json!({"role":"lifecycle", "method":method, "pid":std::process::id()}),
+                    )?;
+                }
                 servers = request["params"]["mcpServers"]
                     .as_array()
                     .cloned()
@@ -368,6 +379,14 @@ fn agent() -> Result<()> {
                         ),
                     )?;
                 }
+            }
+            Some("session/close") if lifecycle => {
+                assert_eq!(request["params"]["sessionId"], "fixture");
+                record(
+                    &mut observations,
+                    json!({"role":"lifecycle", "method":"session/close", "pid":std::process::id()}),
+                )?;
+                answer(&mut output, &request, json!({}))?;
             }
             Some("session/set_config_option") if advertises_modes => {
                 assert_eq!(request["params"]["configId"], "mode");

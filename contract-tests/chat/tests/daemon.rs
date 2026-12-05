@@ -433,6 +433,258 @@ async fn cd_single_owner_and_cc_operations_with_private_state() {
     );
 }
 
+/// The sessions a client lists, by title in listed order, archived ones only when asked.
+async fn listed(
+    fixture: &Fixture,
+    with_archived: bool,
+) -> Vec<(String, artifactize_chat_client::Shelf)> {
+    let Reply::Sessions(sessions) = fixture
+        .client
+        .call(Request::Sessions {
+            worktree: None,
+            query: None,
+            with_archived,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("session catalog");
+    };
+    sessions
+        .into_iter()
+        .map(|session| (session.title, session.shelf))
+        .collect()
+}
+
+async fn shelve(
+    fixture: &Fixture,
+    id: &artifactize_chat_client::SessionId,
+    shelf: artifactize_chat_client::Shelf,
+) -> artifactize_chat_client::Session {
+    let Reply::Session(session) = fixture
+        .client
+        .call(Request::Shelve {
+            id: id.clone(),
+            shelf,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("shelve returns the saved session");
+    };
+    *session
+}
+
+async fn rename(
+    fixture: &Fixture,
+    id: &artifactize_chat_client::SessionId,
+    name: Option<&str>,
+) -> artifactize_chat_client::Session {
+    let Reply::Session(session) = fixture
+        .client
+        .call(Request::Rename {
+            id: id.clone(),
+            name: name.map(str::to_owned),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("rename returns the saved session");
+    };
+    *session
+}
+
+#[tokio::test]
+async fn cc_a_clients_name_wins_over_the_agents_title_until_it_is_cleared() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-state"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let named = rename(&fixture, &session.id, Some("Release notes check")).await;
+    assert_eq!(
+        (named.title.as_str(), named.name.as_deref()),
+        ("Release notes check", Some("Release notes check")),
+        "CC-OPERATIONS: a client renames a session"
+    );
+    // The agent names the session at the end of each turn, the second time after the name.
+    for turn in 1..=2 {
+        fixture.post(&session.id, "Check the notes.").await;
+        let view = fixture.settled(&session.id, turn).await;
+        assert_eq!(
+            view.session.title, "Release notes check",
+            "CC-AGENT-STATE: the agent's title does not replace a client's name (turn {turn})"
+        );
+    }
+    let cleared = rename(&fixture, &session.id, None).await;
+    assert_eq!(
+        (cleared.title.as_str(), cleared.name),
+        ("Agent named title", None),
+        "CC-AGENT-STATE: with its name cleared, the agent's title names the session again"
+    );
+    assert_eq!(
+        listed(&fixture, false).await,
+        [(
+            "Agent named title".to_owned(),
+            artifactize_chat_client::Shelf::Listed
+        )]
+    );
+}
+
+#[tokio::test]
+async fn cc_archive_closes_the_agent_takes_no_turn_and_unarchived_loads_it_again() {
+    use artifactize_chat_client::Shelf;
+
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.worktree.join("session-lifecycle"), "").unwrap();
+    let target = fixture.configure_agent().await;
+    let older = fixture.session(Some(target.clone())).await;
+    rename(&fixture, &older.id, Some("Older")).await;
+    let session = fixture.session(Some(target)).await;
+    rename(&fixture, &session.id, Some("Newer")).await;
+    let lifecycle = || -> Vec<(String, u64)> {
+        fixture
+            .observations()
+            .into_iter()
+            .filter(|row| row["role"] == "lifecycle")
+            .map(|row| {
+                (
+                    row["method"].as_str().unwrap().to_owned(),
+                    row["pid"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // Pinned first, ahead of a newer session; unpinned, the list goes by age again.
+    let pinned = shelve(&fixture, &older.id, Shelf::Pinned).await;
+    assert_eq!(
+        pinned.shelf,
+        Shelf::Pinned,
+        "CC-OPERATIONS: a client pins a session"
+    );
+    assert_eq!(
+        listed(&fixture, false).await,
+        [
+            ("Older".to_owned(), Shelf::Pinned),
+            ("Newer".to_owned(), Shelf::Listed)
+        ],
+        "CC-OPERATIONS: a pinned session is listed first"
+    );
+    shelve(&fixture, &older.id, Shelf::Listed).await;
+    assert_eq!(
+        listed(&fixture, false).await,
+        [
+            ("Newer".to_owned(), Shelf::Listed),
+            ("Older".to_owned(), Shelf::Listed)
+        ],
+        "CC-OPERATIONS: a client unpins a session"
+    );
+
+    fixture.post(&session.id, "Plan the release.").await;
+    fixture.settled(&session.id, 1).await;
+    let opened = lifecycle();
+    assert_eq!(
+        opened
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["session/new"]
+    );
+    let agent = opened[0].1 as u32;
+    assert!(support::running(agent), "the agent stays between turns");
+
+    let archived = shelve(&fixture, &session.id, Shelf::Archived).await;
+    assert_eq!(
+        archived.shelf,
+        Shelf::Archived,
+        "CC-OPERATIONS: a client archives a session"
+    );
+    support::wait_for(|| (!support::running(agent)).then_some(())).await;
+    assert_eq!(
+        lifecycle()
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["session/new", "session/close"],
+        "CC-ARCHIVE: archiving closes the agent's session before its process ends"
+    );
+    assert_eq!(
+        listed(&fixture, false).await,
+        [("Older".to_owned(), Shelf::Listed)],
+        "CC-OPERATIONS: an archived session is not listed unless a client asks"
+    );
+    assert_eq!(
+        listed(&fixture, true).await,
+        [
+            ("Newer".to_owned(), Shelf::Archived),
+            ("Older".to_owned(), Shelf::Listed)
+        ],
+        "CC-OPERATIONS: asked, the listing includes archived sessions"
+    );
+    let refused = fixture
+        .client
+        .call(Request::Send {
+            id: session.id.clone(),
+            text: "One more thing.".into(),
+            target: None,
+            attachments: Vec::new(),
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(artifactize_chat_client::Error::Refused(_))),
+        "CC-ARCHIVE: an archived session takes no turn"
+    );
+    assert_eq!(fixture.settled(&session.id, 1).await.turns.len(), 1);
+
+    let unarchived = shelve(&fixture, &session.id, Shelf::Listed).await;
+    assert_eq!(
+        unarchived.shelf,
+        Shelf::Listed,
+        "CC-OPERATIONS: a client unarchives a session"
+    );
+    fixture.post(&session.id, "Continue the plan.").await;
+    let view = fixture.settled(&session.id, 2).await;
+    assert_eq!(view.turns[1].user, "Continue the plan.");
+    let continued = lifecycle();
+    assert_eq!(
+        continued
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["session/new", "session/close", "session/load"],
+        "CC-ARCHIVE: the next turn loads the agent's session again"
+    );
+    assert_ne!(continued[2].1 as u32, agent, "in a new agent process");
+
+    // Removing asks nothing of the agent: ACP cannot delete its record.
+    let before = fixture.observations().len();
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Remove {
+                id: session.id.clone()
+            })
+            .await
+            .unwrap(),
+        Reply::Flag(true)
+    ));
+    let asked: Vec<_> = fixture
+        .observations()
+        .into_iter()
+        .skip(before)
+        .filter(|row| row["role"] == "peer-received" || row["role"] == "lifecycle")
+        .filter(|row| row["method"].as_str() != Some("session/close"))
+        .collect();
+    assert!(
+        asked.is_empty(),
+        "CC-ARCHIVE: removing a session sends the agent no request: {asked:?}"
+    );
+    assert_eq!(
+        listed(&fixture, true).await,
+        [("Older".to_owned(), Shelf::Listed)]
+    );
+}
+
 #[tokio::test]
 async fn cd_survives_clients_and_stays_alive_until_a_detached_turn_finishes() {
     let fixture = Fixture::start().await;
@@ -2117,7 +2369,8 @@ async fn cd_local_endpoint_is_owner_only_and_rejects_another_os_peer() {
                 .client
                 .call(Request::Sessions {
                     worktree: None,
-                    query: None
+                    query: None,
+                    with_archived: false,
                 })
                 .await
                 .unwrap(),
@@ -2321,6 +2574,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     let sessions = || Request::Sessions {
         worktree: None,
         query: Some("first remote CLI prompt".into()),
+        with_archived: false,
     };
     let local_sessions = local.call(sessions()).await.unwrap();
     let remote_sessions = remote.call(sessions()).await.unwrap();
@@ -2511,6 +2765,7 @@ async fn cd_versions_reads_the_committed_release_store_without_losing_sessions_o
         .call(Request::Sessions {
             worktree: None,
             query: None,
+            with_archived: false,
         })
         .await
         .unwrap()

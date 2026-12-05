@@ -162,7 +162,11 @@ export const scenarios: Scenario[] = [
       await review.until((shown) => !shown.submittable && /GREEN takes no issues/.test(shown.why), "GREEN waits while issues are listed");
       await review.choose("RED");
       assert.deepEqual((await review.read())!.issues, ["확인 gu", "open the notes first"], "the issues kept");
-      await review.submit();
+      const done = await review.submit();
+      assert.equal(done.refusal, "", "the submission was not refused");
+      assert.match(done.completed, /verdict\s*RED/, "the result as the last bubble, its verdict RED");
+      assert.match(done.completed, /확인 gu[\s\S]*open the notes first/, "with its issues in order");
+      assert.equal(done.stage, "", "submitted, the decision bar is gone");
       const saved = request(fixture);
       assert.equal(saved.status, "RED");
       assert.deepEqual(saved.result, { verdict: "RED", kind: "human", issues: [{ reason: "확인 gu" }, { reason: "open the notes first" }] });

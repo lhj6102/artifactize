@@ -66,11 +66,16 @@ pub fn convert(
         bodies.push((old, body));
     }
     let mut converted = Converted::default();
-    let taken: BTreeSet<PathBuf> = declarations.iter().map(|old| old.file.clone()).collect();
-    let shared_file = |stem: &str, extension: &str| {
+    // Names compare as a case-insensitive volume compares them, so a shared file never takes
+    // a name that differs from another written file's only in case.
+    let mut taken: BTreeSet<Vec<String>> = declarations
+        .iter()
+        .map(|old| crate::platform::paths::case_path_key(&old.file))
+        .collect();
+    let mut shared_file = |stem: &str, extension: &str| {
         let mut file = PathBuf::from(format!("{stem}.{extension}"));
         let mut index = 2;
-        while taken.contains(&file) {
+        while !taken.insert(crate::platform::paths::case_path_key(&file)) {
             file = PathBuf::from(format!("{stem}-{index}.{extension}"));
             index += 1;
         }

@@ -372,6 +372,34 @@ export class Chat {
     return this.findCount();
   }
 
+  /** What Find marks in the conversation: how many places, which of them is shown (from 0, -1
+   * for none), its text, and whether it is inside the conversation's visible area. */
+  findMarks(): Promise<{ marked: number; at: number; shown: string; inView: boolean }> {
+    return this.browser.execute((main) => {
+      const highlights = typeof CSS !== "undefined" && "highlights" in CSS ? CSS.highlights : null;
+      const all = highlights?.get("chat-find");
+      const current = highlights?.get("chat-find-current");
+      const range = current ? ([...current][0] as Range | undefined) : undefined;
+      const log = document.querySelector<HTMLElement>(`${main} [role="log"][aria-label="Conversation"]`);
+      const box = range?.getBoundingClientRect();
+      const area = log?.getBoundingClientRect();
+      const inView = !!box && !!area && box.height > 0 && box.top >= area.top && box.bottom <= area.bottom;
+      const at = range && all ? [...all].findIndex((each) => {
+        const place = each as Range;
+        return place.startContainer === range.startContainer && place.startOffset === range.startOffset;
+      }) : -1;
+      return { marked: all?.size ?? 0, at, shown: range?.toString() ?? "", inView };
+    }, MAIN);
+  }
+
+  /** Until Find marks `marked` places, the `at`th (from 0) shown in view reading `shown`,
+   * ignoring case; with `marked` 0, until nothing is marked. */
+  async findMarked(marked: number, at = 0, shown = ""): Promise<void> {
+    await until(this.browser, () => this.findMarks(),
+      (marks) => marks.marked === marked && (marked === 0 || (marks.at === at && marks.inView && marks.shown.toLowerCase() === shown.toLowerCase())),
+      marked === 0 ? "no place marked" : `${marked} places marked, place ${at + 1} shown in view`);
+  }
+
   /** Esc in the find field: Find's icon is back. */
   async closeFind(): Promise<void> {
     await press(this.browser, ["Escape"], async () => !(await this.browser.$(`${MAIN} > header input[aria-label="Find in the conversation"]`).isExisting()), "the find field closed");

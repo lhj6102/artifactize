@@ -216,6 +216,32 @@ fn toml_definitions_ask_for_migration() {
 }
 
 #[test]
+fn a_chain_of_tool_aliases_deeper_than_macros_may_nest_is_refused_with_a_message() {
+    let chain = |links: usize| {
+        let mut text = String::from(
+            "tool t0 = {\n  agent ping = command(protocol = \"json\", command = \"curl\", args = [], description = \"Ping.\", input_schema = { type = \"object\" })\n}\n",
+        );
+        for link in 1..=links {
+            text.push_str(&format!("tool t{link} = t{}\n", link - 1));
+        }
+        text.push_str(&format!("artf app : t{links} = {{ path = \"docs/\" }}\n"));
+        text
+    };
+    let project = Project::new(&[("app.artf", &chain(4))]);
+    assert_eq!(
+        project.read().artifacts[&name("app")]
+            .views
+            .agent_tools
+            .len(),
+        1
+    );
+    // Deep enough to exhaust the stack without the bound; refused as input instead.
+    let project = Project::new(&[("app.artf", &chain(50_000))]);
+    let error = project.error();
+    assert!(error.contains("named definitions"), "{error}");
+}
+
+#[test]
 fn identical_tools_merge_and_different_ones_with_one_name_conflict() {
     let ping = |port: &str| {
         format!(

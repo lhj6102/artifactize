@@ -79,7 +79,8 @@ export const scenarios: Scenario[] = [
       await w.petSubmit();
       await app.until(async () => !(await w.petShown()), "submission hid the pet while Verify is still shown");
       await w.mode("Review");
-      await app.review.until((shown) => shown.completed.includes(`Checked the totals: ${points[0]}`) && !shown.sections.includes("Points"), "the submitted review shows its result without Points");
+      const submitted = await app.review.until((each) => each.completed.includes(`Checked the totals: ${points[0]}`) && !each.sections.includes("Points"), "the submitted review shows its result without Points");
+      assert.match(submitted.completed, /verdict\s*RED/, "the result shows the RED verdict");
       const saved = request(fixture, `${NOTES}/signoff`);
       assert.equal(saved.status, "RED", "the review is settled");
       assert.deepEqual(saved.result?.issues, [{ reason: "Checking the notes." }, { reason: `Checked the totals: ${points[0]}` }], "its issues, one each");

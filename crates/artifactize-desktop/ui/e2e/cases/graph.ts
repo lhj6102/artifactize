@@ -410,10 +410,17 @@ export const scenarios: Scenario[] = [
       await app.chat.show("Conversation");
       await app.chat.says(GRAPH_ANSWER);
       assert.equal(await app.chat.find("SEE"), "1 of 2", "ignoring case: you see, I see");
+      await app.chat.findMarked(2, 0, "see");
       assert.equal(await app.chat.findStep(), "2 of 2");
+      await app.chat.findMarked(2, 1, "see");
       assert.equal(await app.chat.findStep(true), "1 of 2");
+      await app.chat.findMarked(2, 0, "see");
       assert.equal(await app.chat.find("no such words"), "No match");
+      await app.chat.findMarked(0);
+      assert.equal(await app.chat.find("SEE"), "1 of 2");
+      await app.chat.findMarked(2, 0, "see");
       await app.chat.closeFind();
+      await app.chat.findMarked(0);
       // The card was the Graph view's: gone once Conversation was shown.
       await app.chat.show("Graph");
       assert.equal(await app.chat.reply(), null);

@@ -643,28 +643,53 @@ impl<'a> States<'a> {
 
     /// The Artifact's completion from its eval rows; done rows whose own gates are unmet
     /// do not complete it. A part that is not complete keeps its parent from it too.
+    ///
+    /// Parts come from a saved record, which nothing keeps acyclic, so they are walked with
+    /// an explicit stack: a part already on the walked path is a cycle in that record and
+    /// adds nothing, and a long chain of parts never exhausts the call stack.
     pub fn completion(&self, artifact: &ArtifactName) -> Completion {
         if let Some(completion) = self.completions.borrow().get(artifact) {
             return *completion;
         }
-        let own = self.own_completion(artifact);
-        let completion = self
-            .index
-            .parts
-            .get(artifact)
-            .into_iter()
-            .flatten()
-            .map(|part| self.completion(part))
-            .chain([own])
-            .min_by_key(|completion| match completion {
-                Completion::Failed { verdict } => (completion.rank(), *verdict),
-                _ => (completion.rank(), true),
-            })
-            .expect("its own completion");
-        if let Some(id) = self.key(artifact) {
-            self.completions.borrow_mut().insert(id, completion);
+        let parts_of = |artifact: &ArtifactName| -> &[&'a ArtifactName] {
+            self.index.parts.get(artifact).map_or(&[], Vec::as_slice)
+        };
+        let mut found: HashMap<&ArtifactName, Completion> = HashMap::new();
+        let mut on_path: HashSet<&ArtifactName> = HashSet::from([artifact]);
+        let mut stack = vec![(artifact, parts_of(artifact), 0)];
+        while let Some((current, parts, next)) = stack.last_mut() {
+            if let Some(&part) = parts.get(*next) {
+                *next += 1;
+                let known =
+                    found.contains_key(part) || self.completions.borrow().contains_key(part);
+                if !known && on_path.insert(part) {
+                    stack.push((part, parts_of(part), 0));
+                }
+                continue;
+            }
+            let (current, parts) = (*current, *parts);
+            stack.pop();
+            on_path.remove(current);
+            let completion = parts
+                .iter()
+                .filter_map(|&part| {
+                    found
+                        .get(part)
+                        .copied()
+                        .or_else(|| self.completions.borrow().get(part).copied())
+                })
+                .chain([self.own_completion(current)])
+                .min_by_key(|completion| match completion {
+                    Completion::Failed { verdict } => (completion.rank(), *verdict),
+                    _ => (completion.rank(), true),
+                })
+                .expect("its own completion");
+            if let Some(id) = self.key(current) {
+                self.completions.borrow_mut().insert(id, completion);
+            }
+            found.insert(current, completion);
         }
-        completion
+        found[artifact]
     }
 
     fn own_completion(&self, artifact: &ArtifactName) -> Completion {

@@ -258,8 +258,19 @@ impl<'a> Expander<'a> {
     }
 
     /// Resolve a concrete name once at a time: `tool a = b` and `tool b = a` is a cycle.
+    /// A chain of names is as deep as a chain of macro calls may be, so an acyclic chain
+    /// of aliases ends in a [`LangError`] rather than an exhausted stack.
     fn visit(&self, kind: ItemKind, name: &str, span: Span) -> Result<Frame<'_, 'a>, LangError> {
         let key = (kind, name.to_owned());
+        if self.visiting.borrow().len() >= MAX_DEPTH {
+            return Err(self.error(
+                span,
+                format!(
+                    "`{} {name}` resolves through more than {MAX_DEPTH} named definitions.",
+                    kind.keyword()
+                ),
+            ));
+        }
         if self.visiting.borrow().contains(&key) {
             return Err(self.error(
                 span,
