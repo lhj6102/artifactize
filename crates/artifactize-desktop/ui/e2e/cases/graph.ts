@@ -340,15 +340,18 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "chat-without-target",
-    title: "started with graph --repo and no provider or Chat agent configured, New chat creates a targetless session whose Graph still draws the branch's Current",
+    title: "New chat creates while its provider is still discovering models, and a targetless session can draw the branch’s Current",
     journeys: ["J-LAUNCH", "J-CHAT-NEW", "J-CHAT-GRAPH", "J-CHAT-MODEL"],
     prepare: async (own) => {
       const fixture = createChecking(own);
-      return { fixture, args: ["graph", "--repo", fixture.repo], data: null };
+      const modelGate = nativePath(fixture.root, "release-model-list");
+      await installChatProvider(own, fixture, modelGate);
+      return { fixture, args: ["graph", "--repo", fixture.repo], data: { modelGate } };
     },
-    run: async (app) => {
-      const starting = await app.chat.createFromDialog("repo / master");
-      assert.match(starting, /No target is available/, `targetless New chat explains why no target is set: ${starting}`);
+    run: async (app, { data: { modelGate } }) => {
+      await app.chat.createFromDialog("repo / master", "Looking for an agent or model…");
+      // The only provider cannot have answered its catalogue request yet.
+      writeText(modelGate, "release discovery after Create");
       assert.equal(await app.chat.selected(), "Choose a model");
       await app.chat.show("Graph");
       await app.graph.node("a:other", (node) => node.label === "other: not checked", "a targetless session draws its declarations");

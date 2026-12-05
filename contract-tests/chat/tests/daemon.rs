@@ -116,6 +116,188 @@ async fn cc_agent_modes_are_live_and_apply_to_the_next_turn() {
 }
 
 #[tokio::test]
+async fn prepared_chat_uses_trust_opens_once_and_keeps_its_model_catalogue() {
+    use artifactize_chat_client::{Target, settings::AgentAvailability};
+
+    let mut fixture = Fixture::start().await;
+    for marker in ["session-state", "prepared-session"] {
+        std::fs::write(fixture.worktree.join(marker), "").unwrap();
+    }
+    let target = fixture.configure_agent().await;
+    let Target::Acp { agent, .. } = &target else {
+        unreachable!()
+    };
+    let scope = {
+        let Reply::TrustList(records) = fixture.client.call(Request::TrustList).await.unwrap()
+        else {
+            panic!("workspace trust list")
+        };
+        records
+            .into_iter()
+            .find(|record| record.agent_id == *agent)
+            .unwrap()
+            .scope
+    };
+    let revoke = || Request::TrustRevoke {
+        agent: agent.clone(),
+        scope: scope.clone(),
+    };
+    assert!(matches!(
+        fixture.client.call(revoke()).await.unwrap(),
+        Reply::Flag(true)
+    ));
+    let session = fixture.session(Some(target.clone())).await;
+    let prepare = || Request::Prespawn {
+        id: session.id.clone(),
+    };
+    assert!(matches!(
+        fixture.client.call(prepare()).await.unwrap(),
+        Reply::Accepted
+    ));
+    let refused = fixture
+        .client
+        .call(Request::Send {
+            id: session.id.clone(),
+            text: "Not trusted".into(),
+            target: None,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(refused, Reply::TrustRequired(_)));
+    assert!(
+        !fixture
+            .observations()
+            .iter()
+            .any(|row| row["role"] == "agent"),
+        "neither preparing nor sending starts an untrusted agent"
+    );
+
+    fixture.allow(agent, &fixture.worktree).await;
+    assert!(matches!(
+        fixture.client.call(prepare()).await.unwrap(),
+        Reply::Accepted
+    ));
+    let ready = |view: &artifactize_chat_client::View| {
+        view.agent
+            .commands
+            .iter()
+            .any(|command| command.name == "compact")
+            && view
+                .live_config_options
+                .iter()
+                .any(|option| option.id == "model" && option.current_value == "large")
+    };
+    let view = support::wait_for_view(&fixture.client, &session.id, ready).await;
+    assert!(
+        view.turns.is_empty(),
+        "commands and updated config arrive without any prompt"
+    );
+    fixture.post(&session.id, "/compact keep the plan").await;
+    fixture.settled(&session.id, 1).await;
+    let observations = fixture.observations();
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|row| row["method"] == "session/new")
+            .count(),
+        1,
+        "the first prompt reuses the opened session"
+    );
+    assert!(
+        !observations
+            .iter()
+            .any(|row| row["method"] == "session/load")
+    );
+
+    // Revoking trust releases an unused prepared session without sending it anything.
+    let unused = fixture.session(Some(target.clone())).await;
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Prespawn {
+                id: unused.id.clone()
+            })
+            .await
+            .unwrap(),
+        Reply::Accepted
+    ));
+    let view = support::wait_for_view(&fixture.client, &unused.id, ready).await;
+    assert!(view.turns.is_empty());
+    let unused_pid = fixture
+        .observations()
+        .into_iter()
+        .rev()
+        .find(|row| row["role"] == "agent")
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    assert!(
+        support::running(unused_pid),
+        "the unused session holds a process before revocation"
+    );
+    assert!(matches!(
+        fixture.client.call(revoke()).await.unwrap(),
+        Reply::Flag(true)
+    ));
+    support::wait_for(|| (!support::running(unused_pid)).then_some(())).await;
+
+    fixture.restart().await;
+    let Reply::AgentCatalogues(catalogues) = fixture
+        .client
+        .call(Request::CachedAgentCatalogues)
+        .await
+        .unwrap()
+    else {
+        panic!("persisted catalogue")
+    };
+    let Some(AgentAvailability::Ready {
+        models,
+        config_options,
+        ..
+    }) = catalogues.get(agent)
+    else {
+        panic!("ready agent")
+    };
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.slug.as_str())
+            .collect::<Vec<_>>(),
+        ["small", "large"]
+    );
+    assert_eq!(
+        config_options
+            .iter()
+            .find(|option| option.id == "model")
+            .unwrap()
+            .current_value,
+        "large"
+    );
+    let Reply::Session(created) = fixture
+        .client
+        .call(Request::CreateDefault {
+            workspace: fixture.worktree.clone(),
+            branch: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("created with saved target")
+    };
+    assert_eq!(as_value!(created.target), as_value!(Some(target)));
+    assert_eq!(
+        fixture
+            .observations()
+            .iter()
+            .filter(|row| row["role"] == "agent")
+            .count(),
+        2,
+        "cache and Create are read without launching agents, even after restart"
+    );
+}
+
+#[tokio::test]
 async fn cc_agent_state_and_slash_commands_reach_the_session() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.worktree.join("session-state"), "").unwrap();

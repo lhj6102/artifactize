@@ -126,7 +126,7 @@ export const scenarios: Scenario[] = [
       assert.equal(await app.bottomBar(), bar, "Chat keeps the shared bar in place");
       // The branch has no session yet: it starts on the first model listed, not the one chosen
       // next, which the fixture provider lists second.
-      const starting = await app.chat.create();
+      const starting = await app.chat.create(DEFAULT_MODEL);
       assert.match(starting, /^\S.* · \S+$/, "the dialog names the starting provider and model");
       assert.notEqual(starting, `fixture · ${CHAT_MODEL}`, "the session does not start on the model chosen next");
       // Only the fixture provider answers, and it refuses a turn on any other model than this.
@@ -148,7 +148,7 @@ export const scenarios: Scenario[] = [
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === run && entry.shown), "Open in Verify expanded the branch and selected this Run in its timeline");
       await app.mode("Chat");
       // A new session on the branch starts with the model its last session used.
-      assert.equal(await app.chat.create(), `fixture · ${CHAT_MODEL}`);
+      assert.equal(await app.chat.create(CHAT_MODEL), `fixture · ${CHAT_MODEL}`);
       assert.equal(await app.chat.selected(), CHAT_MODEL);
       await app.chat.emptySession();
       await app.mode("Verify");

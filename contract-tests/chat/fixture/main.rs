@@ -217,6 +217,7 @@ fn agent() -> Result<()> {
     let saved = cwd.join("native-sessions").is_file();
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
+    let reports_idle_config = cwd.join("prepared-session").is_file();
     let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     // More saved history than a replay may show.
     let long_history = cwd.join("native-long-history").is_file();
@@ -356,6 +357,18 @@ fn agent() -> Result<()> {
                     )?;
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
+                }
+                if reports_idle_config {
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"config_option_update","configOptions":[
+                                {"type":"select","id":"model","name":"Model","category":"model","currentValue":"large","options":[
+                                    {"value":"small","name":"Small"},{"value":"large","name":"Large"}
+                                ]}
+                            ]}),
+                        ),
+                    )?;
                 }
                 // Like an adapter that reports its session once the open reply is out.
                 if reports_state {

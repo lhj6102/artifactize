@@ -1,7 +1,10 @@
 //! The Chat catalog, single-writer turn ownership, v12 single-transaction permission CAS,
 //! atomic `AcpBinding` generation CAS, and SQLite multi-table watermark.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -9,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::{Error, Receipts};
 use crate::{
     acp::{
-        AcpBinding, ConfigOption, PermissionOption, PermissionRecord, PermissionStatus, WarmOwner,
+        AcpBinding, AgentId, ConfigOption, PermissionOption, PermissionRecord, PermissionStatus,
+        WarmOwner,
+        catalog::AgentAvailability,
         transport::{MAX_PENDING_PERMISSIONS, SessionState},
     },
     branches::Place,
@@ -18,6 +23,42 @@ use crate::{
     repository,
     types::{SessionId, Timestamp},
 };
+
+fn save_agent_catalogue(
+    db: &Connection,
+    agent: &AgentId,
+    availability: &AgentAvailability,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO chat_agent_catalogues(agent, data) VALUES(?1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET data=excluded.data",
+        params![agent.as_str(), serde_json::to_string(availability)?],
+    )?;
+    Ok(())
+}
+
+fn agent_catalogue(db: &Connection, agent: &AgentId) -> Result<Option<AgentAvailability>, Error> {
+    let data: Option<String> = db
+        .query_row(
+            "SELECT data FROM chat_agent_catalogues WHERE agent=?1",
+            [agent.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn update_agent_catalogue(
+    db: &Connection,
+    agent: &AgentId,
+    options: &[ConfigOption],
+) -> Result<(), Error> {
+    if let Some(mut availability @ AgentAvailability::Ready { .. }) = agent_catalogue(db, agent)? {
+        availability.update_config(options.to_vec());
+        save_agent_catalogue(db, agent, &availability)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Owner {
@@ -629,6 +670,9 @@ impl Receipts {
             if let Some(mut active) = owner(&transaction, &id)?
                 && active.token == owner_token
             {
+                if let Some(binding) = saved_chat(&transaction, &id)?.acp_binding {
+                    update_agent_catalogue(&transaction, &binding.agent_id, &live_config_options)?;
+                }
                 active.live_config_options = live_config_options;
                 transaction.execute(
                     "UPDATE chat_active_turns SET data=?1 WHERE session_id=?2",
@@ -636,6 +680,124 @@ impl Receipts {
                 )?;
             }
             transaction.commit()?;
+            Ok::<_, Error>(())
+        })
+        .await
+    }
+
+    /// A Create needs only the newest saved choice: no journals, liveness or permissions.
+    pub(crate) async fn last_target(&self, branch: Place) -> Result<Option<ChatTarget>, String> {
+        self.call(move |db| {
+            let mut statement =
+                db.prepare("SELECT data FROM chat_sessions ORDER BY updated_at DESC, id DESC")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let session = Session::from_storage_json(&row.get::<_, String>(0)?)?;
+                if session.branch() == branch
+                    && let Some(target) = session
+                        .target
+                        .filter(|target| !target.is_legacy_claude_agent())
+                {
+                    return Ok(Some(target));
+                }
+            }
+            Ok::<_, Error>(None)
+        })
+        .await
+    }
+
+    pub(crate) async fn agent_catalogues(
+        &self,
+    ) -> Result<BTreeMap<AgentId, AgentAvailability>, String> {
+        self.call(|db| {
+            let mut statement = db.prepare("SELECT agent, data FROM chat_agent_catalogues")?;
+            let mut rows = statement.query([])?;
+            let mut result = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                let data: String = row.get(1)?;
+                result.insert(
+                    agent.parse().map_err(Error::Invalid)?,
+                    serde_json::from_str(&data)?,
+                );
+            }
+            Ok::<_, Error>(result)
+        })
+        .await
+    }
+
+    pub(crate) async fn save_agent_catalogue(
+        &self,
+        agent: AgentId,
+        availability: AgentAvailability,
+    ) -> Result<(), String> {
+        self.call(move |db| save_agent_catalogue(db, &agent, &availability))
+            .await
+    }
+
+    /// A live `session/new` knows the current model and option choices. Reuse previously
+    /// probed effort detail for other choices when it came from the same launcher path.
+    pub(crate) async fn record_opened_catalogue(
+        &self,
+        agent: AgentId,
+        mut opened: AgentAvailability,
+        options: Vec<ConfigOption>,
+    ) -> Result<(), String> {
+        self.call(move |db| {
+            if let (
+                AgentAvailability::Ready {
+                    executable,
+                    models,
+                    version,
+                    ..
+                },
+                Some(AgentAvailability::Ready {
+                    executable: previous,
+                    models: previous_models,
+                    version: previous_version,
+                    ..
+                }),
+            ) = (&mut opened, agent_catalogue(db, &agent)?)
+                && *executable == previous
+            {
+                *models = previous_models;
+                *version = previous_version;
+            }
+            opened.update_config(options);
+            save_agent_catalogue(db, &agent, &opened)
+        })
+        .await
+    }
+
+    pub(crate) async fn direct_default(
+        &self,
+        backend: crate::config::DirectBackend,
+    ) -> Result<Option<ChatTarget>, String> {
+        let key = serde_json::to_string(&backend).map_err(|error| error.to_string())?;
+        self.call(move |db| {
+            let data: Option<String> = db
+                .query_row(
+                    "SELECT data FROM chat_direct_defaults WHERE backend=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok::<_, Error>(data.as_deref().map(serde_json::from_str).transpose()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn save_direct_default(&self, target: ChatTarget) -> Result<(), String> {
+        let ChatTarget::Direct { backend, .. } = &target else {
+            return Err("Only a direct target has a backend default.".into());
+        };
+        let key = serde_json::to_string(backend).map_err(|error| error.to_string())?;
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO chat_direct_defaults(backend, data) VALUES(?1, ?2)
+                        ON CONFLICT(backend) DO UPDATE SET data=excluded.data",
+                params![key, serde_json::to_string(&target)?],
+            )?;
             Ok::<_, Error>(())
         })
         .await
@@ -664,6 +826,9 @@ impl Receipts {
             });
             if !current {
                 return Ok::<_, Error>(false);
+            }
+            if let (Some(options), Some(binding)) = (&reported.options, &session.acp_binding) {
+                update_agent_catalogue(&transaction, &binding.agent_id, options)?;
             }
             let before = (session.agent_state.clone(), session.title.clone());
             if fresh {
@@ -1003,6 +1168,37 @@ impl Receipts {
             )
         })
         .await
+    }
+
+    /// An idle session can be prepared, but never claimed as a turn. Publish its binding only
+    /// if no turn, target switch, or move superseded the startup snapshot.
+    pub(crate) async fn save_prespawn(
+        &self,
+        id: &SessionId,
+        expected_generation: Option<u64>,
+        binding: AcpBinding,
+        options: Vec<ConfigOption>,
+    ) -> Result<bool, String> {
+        let id = id.clone();
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = saved_chat(&tx, &id)?;
+            if session.outcome().is_some()
+                || owner(&tx, &id)?.is_some()
+                || session.acp_binding.as_ref().map(|b| b.generation) != expected_generation
+                || session.worktree != binding.worktree
+                || session.repository.as_ref() != Some(&binding.checkout)
+                || !matches!(&session.target, Some(ChatTarget::Acp { agent, .. }) if *agent == binding.agent_id)
+            {
+                return Ok::<_, Error>(false);
+            }
+            session.acp_binding = Some(binding);
+            session.cached_config_options = options;
+            session.agent_state = Default::default();
+            save(&tx, &session)?;
+            tx.commit()?;
+            Ok(true)
+        }).await
     }
 
     /// Atomically update `acp_binding` with `generation` CAS (initializing if `expected_generation`

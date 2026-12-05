@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::{fs, process::Command};
 
 const VERSION_FILE: &str = "src/wire.rs";
+/// Revision 2 can read text and inline questions but cannot handle prompt attachments.
+const TEXT_ONLY_REVISION: u16 = 2;
 
 fn source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -39,7 +41,7 @@ pub fn different_clients(root: &Path) -> [(PathBuf, &'static str); 2] {
     let source = source();
     let (_, _, revision) = current_revision(&source);
     let releases = [
-        ("older", revision.checked_sub(1).unwrap(), "client"),
+        ("older", TEXT_ONLY_REVISION, "client"),
         ("newer", revision.checked_add(1).unwrap(), "daemon"),
     ]
     .map(|(name, version, side)| {
@@ -57,7 +59,14 @@ pub fn different_clients(root: &Path) -> [(PathBuf, &'static str); 2] {
 /// The daemon at the last revision before attachments: inline questions, but text-only sends.
 pub fn attachment_free_daemon(root: &Path) -> PathBuf {
     let source = source();
-    let build = prepare(root, &source, "daemon-r2", 2, "artifactize-chat", "daemon");
+    let build = prepare(
+        root,
+        &source,
+        "daemon-r2",
+        TEXT_ONLY_REVISION,
+        "artifactize-chat",
+        "daemon",
+    );
     // Its own name: the shared target directory keeps serving the current daemon to every
     // other test.
     let binary = "chat-daemon-r2-release";

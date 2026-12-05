@@ -148,15 +148,16 @@
     void c.setTarget(session.id, { engine: "direct", backend: directBackend, model, effort });
   }
 
-  /** The agent with these option values set over the session's (or the agent's current) ones. */
+  /** Keep explicit choices; defaults reported by another session are not permission choices. */
   function pickAgent(group: AgentGroup, set: { option: ChatConfigOption; value: string }[]) {
     trigger.focus({ preventScroll: true });
     const agentId = group.item.entry.id;
+    const localOptions = isAgent(group) && liveOptions.length > 0;
     const base: ChatConfigSelection[] =
       target?.engine === "acp" && target.agent === agentId && (target.config ?? []).length > 0
         ? [...(target.config ?? [])]
         : group.options
-            .filter((opt) => opt.currentValue !== "")
+            .filter((opt) => opt.currentValue !== "" && (localOptions || opt.category === "model" || opt.category === "thought_level"))
             .map((opt) => ({ id: opt.id, value: opt.currentValue, category: opt.category }));
     const changed = set.map(({ option }) => option.id);
     const config = [

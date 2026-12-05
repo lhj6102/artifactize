@@ -6,6 +6,7 @@
 //! `C-ONE-TURN-OWNERSHIP`, `C-ACP-EDGE-ISOLATION`).
 
 mod details;
+mod prespawn;
 pub(crate) mod questions;
 mod saved;
 pub(crate) mod tools;
@@ -34,7 +35,7 @@ use crate::{
         WarmOwner,
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
-        pool::{IDLE_TTL, Pool},
+        pool::{IDLE_TTL, Pool, WarmChild},
         transport::{VerifiedAcpLaunch, verify_launch},
         trust::{TrustRecord, TrustRequirement, TrustScope},
     },
@@ -675,6 +676,7 @@ struct ActiveTurns {
 struct Turns {
     closed: bool,
     turns: BTreeMap<SessionId, ActiveEntry>,
+    warming: BTreeMap<SessionId, prespawn::Warming>,
 }
 
 #[derive(Clone)]
@@ -777,27 +779,8 @@ impl Chat {
         }
         self.permission_notify.notify_waiters();
         self.work.wait().await;
-        // Terminate all warm ACP children and clear their warm_owner references.
-        let drained = self.pool.drain_all();
-        let current_owner = WarmOwner::current().ok();
-        for child in drained {
-            let session_id = child.session_id.clone();
-            let generation = child.generation;
-            let stayed_quiescent = child.connection.is_quiescent();
-            let _ = child.terminate().await;
-            if let Some(warm_owner) = current_owner {
-                if stayed_quiescent {
-                    let _ = self
-                        .receipts
-                        .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                        .await;
-                } else {
-                    let _ = self
-                        .receipts
-                        .invalidate_acp_generation(&session_id, generation, warm_owner)
-                        .await;
-                }
-            }
+        for child in self.pool.drain_all() {
+            self.retire_warm(child).await;
         }
         self.receipts.close().await
     }
@@ -836,67 +819,104 @@ impl Chat {
         self.starting_target(&worktree, &identity).await
     }
 
+    /// Read the cached target before doing any discovery. The reply is for the dialog only;
+    /// CreateDefault uses the same cache, without waiting for discovery to finish.
     async fn starting_target(
         &self,
         worktree: &Path,
         identity: &repository::Identity,
     ) -> Result<Option<ChatTarget>, String> {
-        if let Some(target) = self.last_target(worktree, identity).await?
-            && !target.is_legacy_claude_agent()
-            && let Ok(resolved) = self.resolve_target(worktree, target, None).await
-        {
-            return Ok(Some(resolved));
+        if let Some(target) = self.cached_target(worktree, identity).await? {
+            return Ok(Some(target));
         }
-
-        // Prefer ready ACP Chat agents in catalog order.
-        if let Ok(entries) = catalog::list_catalog(self.acp_state(), Some(worktree)) {
-            let probes = futures_util::future::join_all(entries.iter().map(|entry| async {
-                let _access = self.agent_read(&entry.id).await;
-                catalog::probe_agent(&entry.id, self.acp_state(), Some(worktree), false).await
-            }))
-            .await;
-            for (entry, availability) in entries.into_iter().zip(probes) {
-                if let AgentAvailability::Ready { config_options, .. } = availability {
-                    let config = default_config_selections(&config_options);
-                    return Ok(Some(ChatTarget::Acp {
-                        agent: entry.id,
-                        config,
-                    }));
-                }
-            }
-        }
-
-        // Fall back to the API providers (OpenAI, Anthropic, Gemini + HTTP custom); Codex runs
-        // Chat as an agent, above.
-        let providers = providers::list(&crate::credentials(&self.state)?)?;
-        let mut direct_backends: Vec<DirectBackend> = HttpProvider::ALL
-            .into_iter()
-            .filter(|provider| *provider != HttpProvider::Codex)
-            .map(|provider| DirectBackend::Builtin { provider })
-            .collect();
-        direct_backends.extend(
-            providers
-                .custom
-                .into_keys()
-                .map(|name| DirectBackend::Custom { name }),
-        );
-        let listings = futures_util::future::join_all(
-            direct_backends
-                .iter()
-                .map(|backend| llm::models(backend, &self.state)),
-        )
-        .await;
-        Ok(direct_backends
-            .into_iter()
-            .zip(listings)
-            .find_map(|(backend, listing)| {
-                let listing = listing.ok()?;
-                listing.into_iter().next().map(|model| ChatTarget::Direct {
+        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        let backends = self.direct_backends()?;
+        // Persist each group as it arrives. Create can use a ready group even while this first
+        // discovery is waiting for other agents/providers.
+        let (agents, direct) = tokio::join!(
+            futures_util::future::join_all(agents.into_iter().map(|entry| async move {
+                let availability = self.probe_agent(&entry.id, Some(worktree), false).await;
+                catalog_target(entry.id, &availability)
+            })),
+            futures_util::future::join_all(backends.into_iter().map(|backend| async move {
+                let model = llm::models(&backend, &self.state)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .next()?;
+                let target = ChatTarget::Direct {
                     backend,
                     model: model.slug,
                     effort: model.default_effort,
-                })
-            }))
+                };
+                let _ = self.receipts.save_direct_default(target.clone()).await;
+                Some(target)
+            })),
+        );
+        Ok(agents.into_iter().chain(direct).flatten().next())
+    }
+
+    async fn cached_target(
+        &self,
+        worktree: &Path,
+        identity: &repository::Identity,
+    ) -> Result<Option<ChatTarget>, String> {
+        if let Some(target) = self.last_target(worktree, identity).await? {
+            return Ok(Some(target));
+        }
+        let cached = self.agent_catalogues().await?;
+        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        if let Some(target) = agents
+            .into_iter()
+            .find_map(|entry| catalog_target(entry.id.clone(), cached.get(&entry.id)?))
+        {
+            return Ok(Some(target));
+        }
+        for backend in self.direct_backends()? {
+            if let Some(target) = self.receipts.direct_default(backend).await? {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    fn direct_backends(&self) -> Result<Vec<DirectBackend>, String> {
+        let listed = providers::list(&crate::credentials(&self.state)?)?;
+        Ok(listed
+            .keys
+            .into_iter()
+            .filter(|status| status.source() != providers::KeySource::Absent)
+            .map(|status| status.provider())
+            .filter(|provider| *provider != HttpProvider::Codex)
+            .map(|provider| DirectBackend::Builtin { provider })
+            .chain(
+                listed
+                    .custom
+                    .into_keys()
+                    .map(|name| DirectBackend::Custom { name }),
+            )
+            .collect())
+    }
+
+    pub(crate) async fn agent_catalogues(
+        &self,
+    ) -> Result<BTreeMap<AgentId, AgentAvailability>, String> {
+        self.receipts.agent_catalogues().await
+    }
+
+    pub(crate) async fn probe_agent(
+        &self,
+        agent: &AgentId,
+        worktree: Option<&Path>,
+        refresh: bool,
+    ) -> AgentAvailability {
+        let _access = self.agent_read(agent).await;
+        let availability = catalog::probe_agent(agent, self.acp_state(), worktree, refresh).await;
+        let _ = self
+            .receipts
+            .save_agent_catalogue(agent.clone(), availability.clone())
+            .await;
+        availability
     }
 
     async fn last_target(
@@ -905,14 +925,7 @@ impl Chat {
         checkout: &repository::Identity,
     ) -> Result<Option<ChatTarget>, String> {
         let branch = Place::for_checkout(workspace, checkout);
-        Ok(store::chat::for_branch(&self.receipts, &branch)
-            .await?
-            .into_iter()
-            .find_map(|session| {
-                session
-                    .target
-                    .filter(|target| !target.is_legacy_claude_agent())
-            }))
+        self.receipts.last_target(branch).await
     }
 
     /// Create only on the checkout the person selected, not a branch switched in meanwhile.
@@ -934,6 +947,28 @@ impl Chat {
         } else {
             None
         };
+        self.save_new_chat(workspace, repository, target).await
+    }
+
+    /// Create with the branch's previously chosen target or a cached default, with no probes or
+    /// network model validation on the Create path. Send still validates the launch each time.
+    pub(crate) async fn create_default(
+        &self,
+        workspace: &Path,
+        branch: Option<&Place>,
+    ) -> Result<Session, String> {
+        let (workspace, repository) = checkout_for(workspace, branch).await?;
+        crate::workspace::check_state(&self.state, &workspace)?;
+        let target = self.cached_target(&workspace, &repository).await?;
+        self.save_new_chat(workspace, repository, target).await
+    }
+
+    async fn save_new_chat(
+        &self,
+        workspace: PathBuf,
+        repository: repository::Identity,
+        target: Option<ChatTarget>,
+    ) -> Result<Session, String> {
         let now = crate::broker::now();
         let legacy_migration_notice = target
             .as_ref()
@@ -941,7 +976,7 @@ impl Chat {
         let session = Session {
             id: format!("chat-{}", agent::uuid()?).parse()?,
             title: "New chat".into(),
-            worktree: worktree.into(),
+            worktree: workspace,
             repository: Some(repository),
             target,
             view: SessionView::default(),
@@ -1353,30 +1388,19 @@ impl Chat {
     ) -> Result<bool, String> {
         let removed = acp::trust::revoke_trust(self.acp_state(), None, agent_id, scope).await?;
         if removed {
-            let drained = self.pool.drain_all();
-            let current_owner = WarmOwner::current().ok();
-            for child in drained {
-                if &child.agent_id == agent_id {
-                    let session_id = child.session_id.clone();
-                    let generation = child.generation;
-                    let stayed_quiescent = child.connection.is_quiescent();
-                    let _ = child.terminate().await;
-                    if let Some(warm_owner) = current_owner {
-                        if stayed_quiescent {
-                            let _ = self
-                                .receipts
-                                .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                                .await;
-                        } else {
-                            let _ = self
-                                .receipts
-                                .invalidate_acp_generation(&session_id, generation, warm_owner)
-                                .await;
-                        }
-                    }
-                } else {
-                    self.pool.park(child);
-                }
+            // A pending launch must also observe revocation, before or after it parks.
+            for warming in self
+                .active
+                .state
+                .lock()
+                .expect("Chat active turns lock")
+                .warming
+                .values()
+            {
+                warming.cancel.cancel();
+            }
+            for child in self.pool.take_agent(agent_id.as_str()) {
+                self.retire_warm(child).await;
             }
         }
         Ok(removed)
@@ -1442,6 +1466,22 @@ impl Chat {
         selection: Option<ChatTarget>,
         cancel: &CancellationToken,
     ) -> Result<Prepared, SendError> {
+        let warming = self
+            .active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .warming
+            .get(id)
+            .map(|warming| warming.done.clone());
+        if selection.is_none()
+            && let Some(mut warming) = warming
+        {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
+                _ = warming.changed() => {}
+            }
+        }
         let owner = store::chat::Owner::current()?;
         let receipts = self.receipts.clone();
         let prepared = async {
@@ -1698,16 +1738,7 @@ impl Chat {
             history,
             agent_access: _agent_access,
         } = prepared;
-        let plugin_turn = crate::plugins::Turn {
-            owner: self.owner().clone(),
-            state: self.state.clone(),
-            workspace: session.worktree.clone(),
-            session: session.id.clone(),
-            send,
-            change: self.changed.clone(),
-            active: self.work.clone(),
-            shutdown: self.shutdown.clone(),
-        };
+        let plugin_turn = self.plugin_turn(&session, send);
         let plugin_definitions =
             crate::plugins::load(&plugin_turn.owner).map_err(agent::error::Failure::from);
         let mut settled_acp: Option<(u64, Option<usize>, Option<WarmOwner>)> = None;
@@ -1849,41 +1880,54 @@ impl Chat {
             .finish_chat(&session.id, &owner, Some(&session), settled_acp)
             .await;
         if park_reaper {
-            self.schedule_idle_reaper();
+            self.schedule_idle_reaper(IDLE_TTL);
         }
         drop(active);
         recorder.notify();
     }
 
-    fn schedule_idle_reaper(&self) {
-        let pool = self.pool.clone();
-        let receipts = self.receipts.clone();
-        let shutdown = self.shutdown.clone();
+    fn plugin_turn(&self, session: &Session, send: usize) -> crate::plugins::Turn {
+        crate::plugins::Turn {
+            owner: self.owner().clone(),
+            state: self.state.clone(),
+            workspace: session.worktree.clone(),
+            session: session.id.clone(),
+            send,
+            change: self.changed.clone(),
+            active: self.work.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+
+    async fn retire_warm(&self, child: WarmChild) {
+        let session_id = child.session_id.clone();
+        let generation = child.generation;
+        let resumable = child.resumable();
+        let _ = child.terminate().await;
+        if let Ok(owner) = WarmOwner::current() {
+            if resumable {
+                let _ = self
+                    .receipts
+                    .clear_acp_warm_owner(&session_id, generation, owner)
+                    .await;
+            } else {
+                let _ = self
+                    .receipts
+                    .invalidate_acp_generation(&session_id, generation, owner)
+                    .await;
+            }
+        }
+    }
+
+    fn schedule_idle_reaper(&self, delay: Duration) {
+        let chat = self.clone();
         self.work.spawn(async move {
             tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(IDLE_TTL + IDLE_REAP_MARGIN) => {}
+                _ = chat.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(delay + IDLE_REAP_MARGIN) => {}
             }
-            let expired = pool.take_expired();
-            let current_owner = WarmOwner::current().ok();
-            for child in expired {
-                let session_id = child.session_id.clone();
-                let generation = child.generation;
-                let stayed_quiescent = child.connection.is_quiescent();
-                let _ = child.terminate().await;
-                if let Some(warm_owner) = current_owner {
-                    if stayed_quiescent {
-                        let _ = receipts
-                            .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                            .await;
-                    } else {
-                        // Unsolicited frames arrived while parked: invalidate `session/load`
-                        // eligibility only if our generation/owner still matches.
-                        let _ = receipts
-                            .invalidate_acp_generation(&session_id, generation, warm_owner)
-                            .await;
-                    }
-                }
+            for child in chat.pool.take_expired() {
+                chat.retire_warm(child).await;
             }
         });
     }
@@ -2172,7 +2216,14 @@ impl Chat {
 fn default_config_selections(options: &[ConfigOption]) -> Vec<ConfigSelection> {
     options
         .iter()
-        .filter(|opt| !opt.current_value.is_empty())
+        // A cached catalogue may come from a different session. Only an explicit choice
+        // or the previously chosen target can carry its approval mode into this Chat.
+        .filter(|opt| {
+            matches!(
+                opt.category,
+                ConfigCategory::Model | ConfigCategory::ThoughtLevel
+            ) && !opt.current_value.is_empty()
+        })
         .map(|opt| ConfigSelection {
             id: opt.id.clone(),
             value: opt.current_value.clone(),
@@ -2228,6 +2279,16 @@ fn handoff_from(
         Some(Some(last)) => (last != next).then_some(last),
         Some(None) | None => unrecorded(),
     }
+}
+
+fn catalog_target(agent: AgentId, availability: &AgentAvailability) -> Option<ChatTarget> {
+    let AgentAvailability::Ready { config_options, .. } = availability else {
+        return None;
+    };
+    Some(ChatTarget::Acp {
+        agent,
+        config: default_config_selections(config_options),
+    })
 }
 
 fn previous_engine_label(

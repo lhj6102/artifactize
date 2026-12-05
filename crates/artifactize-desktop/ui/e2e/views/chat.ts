@@ -23,15 +23,14 @@ export class Chat {
 
   constructor(browser: WebdriverIO.Browser) { this.browser = browser; }
 
-  /** Click New chat, then Create once the model lookup settles. Return the dialog's model
-   * status: a listed default or the explanation for creating without one. */
-  async create(): Promise<string> {
+  /** Click New chat, then Create. When specified, observe a particular model status first. */
+  async create(startingWith?: string): Promise<string> {
     await this.browser.$('[aria-label="Chats"]').$("button=New chat").click();
-    return this.createFromDialog();
+    return this.createFromDialog(undefined, startingWith);
   }
 
   /** Finish a New chat dialog already open, for example from a branch reference or launch. */
-  async createFromDialog(branch?: string): Promise<string> {
+  async createFromDialog(branch?: string, startingWith?: string): Promise<string> {
     if (branch !== undefined) {
       await holds(this.browser, async () => await this.browser.execute(newChatBranch) === branch, `New chat is open on ${branch}`);
     }
@@ -40,8 +39,12 @@ export class Chat {
     const sessionCount = () => this.browser.execute(() => document.querySelectorAll('[aria-label="Chats"] button.session').length);
     const before = await sessionCount();
     const create = dialog.$("button=Create");
-    await create.waitForEnabled({ timeoutMsg: "timed out: the model lookup has settled and Create is enabled" });
-    const starting = (await dialog.$('[role="status"][aria-labelledby="new-chat-model"]').getText()).trim();
+    await create.waitForEnabled({ timeoutMsg: "timed out: Create is enabled for the selected branch" });
+    const summary = dialog.$('[role="status"][aria-labelledby="new-chat-model"]');
+    if (startingWith !== undefined) {
+      await holds(this.browser, async () => (await summary.getText()).includes(startingWith), `New chat shows ${startingWith}`);
+    }
+    const starting = (await summary.getText()).trim();
     await create.click();
     await dialog.waitForDisplayed({ reverse: true });
     await holds(this.browser, async () => await sessionCount() === before + 1, "Create added another session to the Chat Pane");

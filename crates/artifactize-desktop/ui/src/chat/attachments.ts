@@ -1,7 +1,7 @@
 // What a person attaches to a message, read in the window: images and text files the agent said
 // it reads, and links. The library checks the same bounds again; reading here only says early
 // why something cannot go, and the window never learns where a file lies, only its name.
-import type { ChatAgentAccepts, ChatAttachment } from "../ipc/client";
+import type { ChatAgentAccepts, ChatAttachment, ChatToolContent } from "../ipc/client";
 
 /** Images the agents' CLIs read, which the conversation also shows inline. */
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -13,6 +13,15 @@ const LINK_BYTES = 8 * 1024;
 
 /** An attachment waiting in a composer, with what the composer calls it. */
 export type Attached = { attachment: ChatAttachment; name: string };
+
+/** Display an attachment already in the composer until the library returns the saved turn. */
+export function preview({ attachment }: Attached): ChatToolContent {
+  switch (attachment.kind) {
+    case "image": return attachment;
+    case "file": return { kind: "resource", uri: attachment.name, mimeType: attachment.mimeType, text: attachment.text, truncated: false };
+    case "link": return { ...attachment, label: null };
+  }
+}
 
 /** What the Attach picker offers for an agent, as an `accept` list; `null` offers nothing. */
 export function pickable(accepts: ChatAgentAccepts): string | null {

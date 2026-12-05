@@ -1,5 +1,5 @@
 // A provider speaking the real Responses API, owned by the scenario until the app exits.
-import { exists, nativePath, serveLoopbackHttp, writeText } from "../portable.ts";
+import { exists, nativePath, serveLoopbackHttp, writeText, type NativePath } from "../portable.ts";
 import type { Owned } from "./owned.ts";
 import { artifactize, type Fixture } from "./repo.ts";
 
@@ -27,11 +27,22 @@ function call(id: string, name: string, args: object) {
   return { type: "function_call", id: `fc_${id}`, call_id: id, name, arguments: JSON.stringify(args), status: "completed" };
 }
 
-export async function installChatProvider(owned: Owned, fixture: Fixture): Promise<void> {
+export async function installChatProvider(owned: Owned, fixture: Fixture, modelGate?: NativePath): Promise<void> {
   const endpoint = await serveLoopbackHttp((request, response) => {
     if (request.method === "GET" && request.url === "/v1/models") {
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ object: "list", data: [DEFAULT_MODEL, CHAT_MODEL].map((id) => ({ id, object: "model", created: 1, owned_by: "fixture" })) }));
+      const list = () => {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ object: "list", data: [DEFAULT_MODEL, CHAT_MODEL].map((id) => ({ id, object: "model", created: 1, owned_by: "fixture" })) }));
+      };
+      if (modelGate === undefined) list();
+      else {
+        const release = setInterval(() => {
+          if (!exists(modelGate)) return;
+          clearInterval(release);
+          list();
+        }, 25);
+        response.once("close", () => clearInterval(release));
+      }
       return;
     }
     if (request.method !== "POST" || request.url !== "/v1/responses") {

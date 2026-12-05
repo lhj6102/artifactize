@@ -323,8 +323,11 @@ export const scenarios: Scenario[] = [
       await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
       await app.chat.finished();
       assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
-      // The agent's own command, chosen from the composer, reaches it as typed.
+      // A new session in the now-trusted workspace offers its agent's commands before Send.
+      const beforeCommand = readTextIfExists(prompts);
+      await app.chat.create(AGY_MODELS[1].value);
       assert.equal(await app.chat.command("/rel", AGY_COMMAND.name), `/${AGY_COMMAND.name} `);
+      assert.equal(readTextIfExists(prompts), beforeCommand, "the first command was offered without prompting");
       await app.chat.attachLink(AGY_LINK);
       await app.chat.sendTyped();
       await app.chat.says(AGY_COMMAND_ANSWER);
