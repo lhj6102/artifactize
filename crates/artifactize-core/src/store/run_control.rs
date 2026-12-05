@@ -240,7 +240,10 @@ impl Receipts {
         let id = id.clone();
         self.connection.call(move |db| -> Result<(), Error> {
             let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (_, control) = saved_control(&transaction, &id)?;
+            let (status, control) = saved_control(&transaction, &id)?;
+            if !status.is_open() {
+                return Ok(());
+            }
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let executions = {
                     let mut statement = transaction.prepare("SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN')")?;
