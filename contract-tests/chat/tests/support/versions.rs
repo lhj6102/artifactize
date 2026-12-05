@@ -66,6 +66,16 @@ pub fn attachment_free_daemon(root: &Path) -> PathBuf {
     compile(&source, &build, binary)
 }
 
+/// The CLI at the last revision before attachments, which reads text-only conversations.
+pub fn attachment_free_client(root: &Path) -> PathBuf {
+    let source = source();
+    let build = prepare(root, &source, "cli-r2", 2, "artifactize-chat-cli", "cli");
+    let binary = "chat-cli-r2-release";
+    rename_target(&build.join("cli"), "artifactize-chat", binary);
+    let _lock = build_lock();
+    compile(&source, &build, binary)
+}
+
 /// A workspace of the client at `version` and one crate built on it.
 fn prepare(
     root: &Path,

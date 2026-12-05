@@ -2658,6 +2658,7 @@ async fn cd_versions_work_or_name_the_side_to_update() {
     // Build before starting the daemon: a cold or contended build can outlast its idle window.
     let versions = tempfile::tempdir().unwrap();
     let clients = support::versions::different_clients(versions.path());
+    let attachment_free = support::versions::attachment_free_client(versions.path());
     let fixture = Fixture::start().await;
     let session = fixture
         .completed_session("saved before protocol update")
@@ -2719,10 +2720,9 @@ async fn cd_versions_work_or_name_the_side_to_update() {
         .await
         .unwrap();
     fixture.settled(&session.id, 2).await;
-    let old_cli = &clients[0].0;
     let output = tokio::time::timeout(
         LIMIT,
-        tokio::process::Command::new(old_cli)
+        tokio::process::Command::new(&attachment_free)
             .arg("--state-dir")
             .arg(&fixture.state)
             .args(["logs", id])

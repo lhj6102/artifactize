@@ -517,6 +517,13 @@ pub enum Shelf {
     Archived,
 }
 
+impl Shelf {
+    /// Neither pinned nor archived: the default, left out of the wire.
+    pub fn is_listed(&self) -> bool {
+        *self == Self::Listed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -729,9 +736,11 @@ pub struct Session {
     /// first message gave it.
     pub title: String,
     /// The name a person gave it, which wins over the agent's title until it is cleared.
-    #[serde(default)]
+    /// Unset fields are left out, so a session nobody named or shelved reads as it did
+    /// before revision 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Shelf::is_listed")]
     pub shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     pub worktree: PathBuf,
