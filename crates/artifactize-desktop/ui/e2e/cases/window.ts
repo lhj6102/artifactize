@@ -244,6 +244,46 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
+    id: "refresh-saved-state",
+    title: "the palette's Refresh reloads branch stars from disk and rescans worktrees outside Chat's Current, without changing the selected Run",
+    journeys: ["J-REFRESH"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      return { fixture, args: ["--repo", fixture.repo], data: { run: request(fixture).runId } };
+    },
+    run: async (app, { fixture, data: { run } }) => {
+      const original = "repo  master";
+      const added = "repo  refreshed-worktree";
+      const stars = nativePath(fixture.state, "starred-branches.json");
+      await app.graph.titled(run);
+      await app.pane.star(original);
+      assert.equal((await app.pane.branch(original)).starred, true);
+      assert.ok(!(await app.pane.branches()).some((branch) => branch.name === added), "only the original worktree exists before Refresh");
+      // A disk-only update to the fixture's saved stars sends no Run or review event. The live
+      // branch watcher can notice the new worktree, but it does not reset the saved star state.
+      writeText(stars, "[]\n");
+      assert.equal((await app.pane.branch(original)).starred, true, "Verify still shows the old saved star");
+      addWorktree(fixture, "refreshed-worktree");
+      await app.command("Refresh");
+      let refreshed = await app.pane.branches();
+      await app.until(async () => {
+        refreshed = await app.pane.branches();
+        return refreshed.some((branch) => branch.name === original && !branch.starred);
+      }, "the manual Refresh reloads the persisted branch stars");
+      assert.ok(refreshed.some((branch) => branch.name === added), "the refreshed branch list shows the worktree added on disk");
+      assert.equal(await app.graph.title(), run, "Refresh keeps the Run selected");
+      // The same command while Review is in front still reloads the saved state.
+      await app.pane.star(original);
+      await app.mode("Review");
+      writeText(stars, "[]\n");
+      await app.command("Refresh");
+      assert.equal(await app.currentMode(), "Review", "Refresh leaves Review in front");
+      await app.mode("Verify");
+      await app.pane.branch(original, (branch) => !branch.starred, "Refresh from Review also reloaded the persisted star");
+    },
+  }),
+
+  scenario({
     id: "refresh",
     title: "the palette's Refresh reloads the shown Current's declarations without checking content",
     journeys: ["J-REFRESH"],

@@ -10,7 +10,17 @@ import { addRepository, artifactize, cli, createRelease, environment, request, r
 import { exists, nativePath, readText, writeText } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+import type { App } from "../views/app.ts";
 import { windows } from "../views/viewers.ts";
+
+/** The new verification of docs opens its actual scope, not just its selected timeline row. */
+async function docsRun(app: App, id: string): Promise<void> {
+  await app.graph.titled(id);
+  await app.graph.until(async () => (await app.graph.nodes()).map((node) => node.id).join() === "a:docs", "Verify draws the new Run's docs-only graph");
+  await app.graph.openRunDetail();
+  await app.detail.until((shown) => shown.title === `Run ${id}`, "the main Run's Detail names the Run from Chat");
+  await app.graph.closeRunDetail();
+}
 
 export const scenarios: Scenario[] = [
   scenario<{ id: string; runId: string; otherId: string; otherRun: string }>({
@@ -153,9 +163,10 @@ export const scenarios: Scenario[] = [
       await app.until(async () => { const where = await app.chat.reading(run); return where.atEnd && !where.reference; }, "the completed turn follows its long answer beyond the Run reference");
       await app.mode("Verify");
       await app.graph.titled(firstRun);
+      await app.graph.node("a:release", () => true, "Verify is still drawing the earlier full Run");
       await app.mode("Chat");
       await app.chat.openRun(run);
-      await app.graph.titled(run);
+      await docsRun(app, run);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === run && entry.shown), "Open in Verify expanded the branch and selected this Run in its timeline");
       await app.mode("Chat");
       // A new session on the branch starts with the model its last session used.
@@ -269,6 +280,10 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(await app.chat.runCards(1), [saved], "the loaded history refers to the terminal's Run");
       await app.chat.openRun(saved);
       await app.graph.titled(saved);
+      await app.graph.node("a:release", () => true, "the terminal's full Run is drawn");
+      await app.graph.openRunDetail();
+      await app.detail.until((shown) => shown.title === `Run ${saved}`, "the terminal's Run is open in the main area");
+      await app.graph.closeRunDetail();
       await app.mode("Chat");
       await app.chat.send(AGY_VERIFY_PROMPT);
       await app.chat.says(AGY_VERIFY_ANSWER);
@@ -276,7 +291,7 @@ export const scenarios: Scenario[] = [
       assert.equal(first, saved);
       assert.notEqual(started, saved, "the agent's verify refers to the Run it started");
       await app.chat.openRun(started);
-      await app.graph.titled(started);
+      await docsRun(app, started);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === started && entry.shown), "Open in Verify expanded the branch and selected the agent's Run");
     },
   }),
