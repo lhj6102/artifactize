@@ -148,19 +148,21 @@ export class Settings {
   }
 
   /** Click the built-in server's checkbox: it turns over. */
-  async toggleBuiltInMcp(): Promise<boolean> {
-    const before = (await this.mcp()).builtIn?.on;
-    await this.browser.$(`${SETTINGS} section[aria-labelledby="mcp-builtin-title"] input[type="checkbox"]`).click();
-    const after = await this.mcpUntil((shown) => shown.builtIn !== null && shown.builtIn.on !== before, "the built-in MCP server turned over");
-    return after.builtIn!.on;
+  toggleBuiltInMcp(): Promise<boolean> {
+    return this.toggleMcp(`${SETTINGS} section[aria-labelledby="mcp-builtin-title"] input[type="checkbox"]`, "the built-in MCP server");
   }
 
   /** Click the checkbox of the MCP server `name`: it turns over once the library saved it. */
-  async toggleMcpServer(name: string): Promise<boolean> {
-    const on = async () => (await this.mcp()).servers.find((server) => server.cells[0] === name)?.on;
-    const before = await on();
-    await this.browser.$(`${SETTINGS} li[data-server=${JSON.stringify(name)}] input[type="checkbox"]`).click();
-    await holds(this.browser, async () => (await on()) === !before, `${name} turned ${before ? "off" : "on"}`);
+  toggleMcpServer(name: string): Promise<boolean> {
+    return this.toggleMcp(`${SETTINGS} li[data-server=${JSON.stringify(name)}] input[type="checkbox"]`, name);
+  }
+
+  private async toggleMcp(selector: string, name: string): Promise<boolean> {
+    const checkbox = this.browser.$(selector);
+    await checkbox.waitForClickable({ timeoutMsg: `timed out: ${name} can be toggled` });
+    const before = await checkbox.isSelected();
+    await checkbox.click();
+    await holds(this.browser, async () => await checkbox.isEnabled() && await checkbox.isSelected() === !before, `${name} turned ${before ? "off" : "on"}`);
     return !before;
   }
 

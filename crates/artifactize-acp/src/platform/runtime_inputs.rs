@@ -39,8 +39,15 @@ pub(super) fn refused() -> io::Error {
     )
 }
 
+/// A named bootstrap input must be immutable, and each ancestor must keep its name bound.
+#[derive(Clone, Copy)]
+pub(super) enum RuntimePath {
+    VolumeAncestor,
+    Input,
+}
+
 #[cfg(unix)]
-fn protected(path: &Path) -> io::Result<File> {
+fn protected(path: &Path, _kind: RuntimePath) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let file = super::launch_source::open_absolute(path)?;
     let metadata = file.metadata()?;
@@ -53,16 +60,25 @@ fn protected(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn protected(path: &Path) -> io::Result<File> {
+fn protected(path: &Path, kind: RuntimePath) -> io::Result<File> {
     let file = super::launch_source::open_absolute(path)?;
-    super::script_parent::verify_runtime(&file)?;
+    super::script_parent::verify_runtime(&file, kind)?;
     Ok(file)
 }
 
 fn protected_path(path: &Path) -> io::Result<PathBuf> {
     let path = super::canonicalize(path)?;
-    for ancestor in path.ancestors() {
-        protected(ancestor)?;
+    for entry in path.ancestors() {
+        // On Windows the volume root may allow people to create their own directories.
+        // That is safe only when opening a deeper input: keep the immediate parent
+        // protected too, since a runtime can discover new bootstrap files there.
+        let kind =
+            if entry.parent().is_none() && path.parent().is_some_and(|parent| parent != entry) {
+                RuntimePath::VolumeAncestor
+            } else {
+                RuntimePath::Input
+            };
+        protected(entry, kind)?;
     }
     Ok(path)
 }
@@ -86,7 +102,7 @@ pub(crate) fn python(executable: &Path) -> io::Result<()> {
 
 fn check_tree(path: &Path, remaining: &mut usize, seen: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     *remaining = remaining.checked_sub(1).ok_or_else(refused)?;
-    let file = match protected(path) {
+    let file = match protected(path, RuntimePath::Input) {
         Ok(file) => file,
         Err(error) if super::files::is_link_refusal(&error) => {
             let target = protected_path(path)?;

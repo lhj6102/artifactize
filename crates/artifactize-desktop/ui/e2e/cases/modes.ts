@@ -604,16 +604,15 @@ export const scenarios: Scenario[] = [
         ["3. Verify for the first time", "New chat", false],
       ]);
       // Open folder… from the checklist: the checkout is a project, and New chat opens on it.
-      await app.chat.openFolder(portablePath(fixture.repo), "checklist");
-      await app.chat.createFromDialog("repo / master");
+      await app.chat.openFolder(portablePath(fixture.repo), "checklist", "repo / master");
+      await app.chat.createFromDialog();
       assert.ok((await app.chat.projects()).some((project) => project.name === "repo"), "the Pane lists the opened checkout");
       // Its empty session offers, for a checkout without declarations or Runs, to draft them and to verify.
       await app.until(async () => (await app.chat.starters()).map((card) => card.name).join() === "Draft Artifact declarations,Verify this branch", "the empty session offers to draft declarations and to verify");
       await app.chat.model(CHAT_MODEL, DEFAULT_MODEL);
       await app.chat.start("Draft Artifact declarations", DECLARE_ANSWER);
       // Open folder… after the Pane's projects: a folder outside Git is a project of its own.
-      await app.chat.openFolder(notes, "pane");
-      assert.equal(await app.chat.newChatBranch(), "notes");
+      await app.chat.openFolder(notes, "pane", "notes");
       await app.chat.cancelNewChat();
       await app.until(async () => (await app.chat.projects()).some((project) => project.name === "notes"), "the Pane lists the opened folder");
     },

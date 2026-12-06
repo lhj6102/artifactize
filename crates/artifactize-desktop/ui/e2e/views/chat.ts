@@ -55,9 +55,7 @@ export class Chat {
 
   /** Finish a New chat dialog already open, for example from a branch reference or launch. */
   async createFromDialog(branch?: string, startingWith?: string): Promise<string> {
-    if (branch !== undefined) {
-      await holds(this.browser, async () => await this.browser.execute(newChatBranch) === branch, `New chat is open on ${branch}`);
-    }
+    if (branch !== undefined) await this.newChatOn(branch);
     const dialog = this.browser.$(DIALOG);
     await dialog.waitForDisplayed();
     const sessionCount = () => this.browser.execute(() => document.querySelectorAll('[aria-label="Chats"] button.session').length);
@@ -242,6 +240,11 @@ export class Chat {
   /** The branch New chat's dialog shows chosen, if it is open. */
   newChatBranch(): Promise<string | null> {
     return this.browser.execute(newChatBranch);
+  }
+
+  /** New chat has opened and selected the named project or branch. */
+  private async newChatOn(branch: string): Promise<void> {
+    await until(this.browser, () => this.newChatBranch(), (shown) => shown === branch, `New chat is open on ${branch}`);
   }
 
   /** The branch the Pane's selected session row names after its title. */
@@ -462,7 +465,7 @@ export class Chat {
 
   /** Open `folder` as a project from Open folder…, in the first-run checklist or after the
    * Pane's projects, and wait until New chat opens on it (J-PROJECT-OPEN). */
-  async openFolder(folder: string, from: "checklist" | "pane"): Promise<void> {
+  async openFolder(folder: string, from: "checklist" | "pane", branch: string): Promise<void> {
     const opener = from === "checklist"
       ? this.browser.$(`${MAIN} section[aria-labelledby="first-run-title"]`).$("button=Open folder…")
       : this.browser.$('[aria-label="Chats"]').$("button=Open folder…");
@@ -473,7 +476,7 @@ export class Chat {
     await fill(this.browser, `${dialog} input[aria-label="Folder"]`, folder);
     await this.browser.$(dialog).$("button=Open").click();
     await this.browser.$(dialog).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: Open folder closed once the folder was opened" });
-    await this.browser.$(DIALOG).waitForDisplayed({ timeoutMsg: "timed out: New chat opened on the folder" });
+    await this.newChatOn(branch);
   }
 
   /** Close New chat without creating a session. */

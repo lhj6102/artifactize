@@ -97,34 +97,48 @@ async fn cli(
         inventory,
         CancellationToken::new(),
     )
-    .await
-    .ok()
-    .flatten();
+    .await;
     if let Some(minimum) = &preset.minimum_version {
-        match &version {
-            Some(found) if semver::Version::parse(found).is_ok_and(|parsed| parsed >= *minimum) => {
-            }
-            found => {
-                let error = match found {
-                    Some(found) => format!(
-                        "{} {found} is too old; update `{}` to {minimum} or newer.",
-                        spec.name, spec.program
-                    ),
-                    None => format!(
-                        "Cannot read the {} CLI version; it needs {minimum} or newer.",
+        let detected = version.as_ref().map(|version| {
+            version.as_deref().and_then(|found| {
+                semver::Version::parse(found)
+                    .ok()
+                    .map(|parsed| (found, parsed))
+            })
+        });
+        let state = match detected {
+            Ok(Some((_, parsed))) if parsed >= *minimum => None,
+            Ok(Some((found, _))) => Some(State::TooOld {
+                error: format!(
+                    "{} {found} is too old; update `{}` to {minimum} or newer.",
+                    spec.name, spec.program
+                ),
+            }),
+            Ok(None) => Some(State::Failed {
+                error: format!(
+                    "Cannot read the {} CLI version; it needs {minimum} or newer.",
+                    spec.name
+                ),
+            }),
+            Err(error) => Some(State::Failed {
+                error: inventory
+                    .stream_with(spec.known_secrets())
+                    .redact_all(&format!(
+                        "Cannot read the {} CLI version: {error}",
                         spec.name
-                    ),
-                };
-                return Err(Box::new(Status {
-                    path: Some(path),
-                    version: version.clone(),
-                    required_version: Some(minimum.clone()),
-                    state: State::TooOld { error },
-                }));
-            }
+                    )),
+            }),
+        };
+        if let Some(state) = state {
+            return Err(Box::new(Status {
+                path: Some(path),
+                version: version.ok().flatten(),
+                required_version: Some(minimum.clone()),
+                state,
+            }));
         }
     }
-    Ok((path, version))
+    Ok((path, version.ok().flatten()))
 }
 
 async fn read_version(

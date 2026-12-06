@@ -40,6 +40,8 @@ describe(item.title, () => {
     running = true;
     noteWaits(browser);
     try {
+      const first = nativePath(input.root, FIRST);
+      if (restarted && !exists(first)) throw new Error(`${item.id} did not pass before its app was started again`);
       await app.loaded();
       await takeSystemFocus(browser);
       await recordKeys(browser);
@@ -47,8 +49,6 @@ describe(item.title, () => {
       // stopped; a flow that ended its app leaves the window as it was just before (exitsBy).
       const leave = () => browser.saveScreenshot(nativePath(input.root, LAST_WINDOW)).then(() => undefined, () => undefined);
       if (restarted) {
-        const first = nativePath(input.root, FIRST);
-        if (!exists(first)) throw new Error(`${item.id} did not pass before its app was started again`);
         await item.restarted!(app, input, (readJson(first) as { carried: unknown }).carried);
         await leave();
       } else {

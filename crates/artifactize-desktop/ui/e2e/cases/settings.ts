@@ -279,7 +279,7 @@ export const scenarios: Scenario[] = [
       assert.match((await app.settings.setupFact("CLI")) ?? "", /1\.5\.0; needs 1\.5\.1$/, "its version and the version it needs");
       writeText(version, "not-a-version");
       await app.settings.button("Check again");
-      await app.until(async () => /Cannot read the Antigravity CLI version/.test((await app.settings.setupFact("CLI")) ?? ""), "the CLI's failed version probe");
+      await status((text) => text.startsWith("Cannot read the Antigravity CLI version"), "the CLI’s probe failure is not an old version");
       writeText(version, "1.5.1");
       await app.settings.button("Check again");
       await status((text) => text === "Not signed in", "Antigravity CLI signed out");
