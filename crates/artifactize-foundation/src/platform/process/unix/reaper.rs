@@ -159,8 +159,12 @@ fn reap(leader: libc::pid_t, report: RawFd) -> ! {
         libc::sigfillset(blocked.as_mut_ptr());
         libc::sigprocmask(libc::SIG_SETMASK, blocked.as_ptr(), std::ptr::null_mut());
     }
-    // SAFETY: the reaper does not execute the command and does not need its working directory.
-    unsafe { libc::chdir(c"/".as_ptr()) };
+    // SAFETY: these operations affect only this fork's cwd and comm. The latter
+    // distinguishes it from a second copy of the host binary in process tools.
+    unsafe {
+        libc::chdir(c"/".as_ptr());
+        libc::prctl(libc::PR_SET_NAME, c"afz-reaper".as_ptr(), 0, 0, 0);
+    }
     // Release std's exec-error pipe, the workload's stdio, and all unrelated descriptors.
     // The forked workload still owns its copies and reports exec errors normally.
     if super::descriptors::close_except(report).is_err() {
