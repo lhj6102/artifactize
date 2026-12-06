@@ -1,6 +1,6 @@
 //! Read the saved attempts used by a current-input status forecast.
 
-use super::{Error, Request, Run, schema_initialized};
+use super::{Error, Request, Run};
 use crate::{
     store,
     types::{EvalId, ExecutionId, Fingerprint, RequestId, RequestStatus, RunId},
@@ -205,22 +205,6 @@ async fn read<T: Default + Send + 'static>(
 ) -> Result<T, String> {
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     outside_workspace(repo, &state).map_err(|e| e.to_string())?;
-    let Some(connection) = store::requests::open_read(&state).await? else {
-        return Ok(T::default());
-    };
     let repo = crate::platform::path_text(repo);
-    let result = connection
-        .call(move |db| -> Result<_, Error> {
-            store::wait_when_busy(db)?;
-            let transaction = db.transaction()?;
-            if !schema_initialized(&transaction)? {
-                return Ok(T::default());
-            }
-            let value = query(&transaction, &repo)?;
-            transaction.commit()?;
-            Ok(value)
-        })
-        .await
-        .map_err(|e| e.to_string());
-    store::connection::finish(connection, result).await
+    store::connection::read_existing(&state, move |db| query(db, &repo)).await
 }
