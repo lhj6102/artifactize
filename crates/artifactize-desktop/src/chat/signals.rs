@@ -147,8 +147,9 @@ impl Board {
         let mut signals = Vec::new();
         for session in sessions {
             // An archived session is out of the list and its agent closed: it never needs a look
-            // (J-CHAT-ATTENTION), and once unarchived its next read is a first read again.
-            if session.shelf == client::Shelf::Archived {
+            // (J-CHAT-ATTENTION), and once unarchived its next read is a first read again. A
+            // side chat is not listed either: its panel shows how its turn stands (J-CHAT-SIDE).
+            if session.shelf == client::Shelf::Archived || session.side_of.is_some() {
                 self.rows.remove(&session.id);
                 self.told.remove(&session.id);
                 continue;

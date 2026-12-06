@@ -761,7 +761,25 @@ pub struct Session {
     pub unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<crate::mcp::Session>,
+    /// The session this one is a side chat of: a session of its own, left out of the session
+    /// list, whose first message carries a summary of that session's conversation. A daemon
+    /// before revision [`crate::wire::SIDE_REVISION`] has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SessionId>,
 }
+
+/// The URI of the embedded text resource that carries a summary of session `of`'s conversation
+/// in its side chat's first message.
+pub fn side_summary_uri(of: &SessionId) -> String {
+    format!("{SIDE_SUMMARY_SCHEME}{of}")
+}
+
+/// The session whose conversation a side chat's summary resource summarizes, from its URI.
+pub fn side_summary_of(uri: &str) -> Option<SessionId> {
+    uri.strip_prefix(SIDE_SUMMARY_SCHEME)?.parse().ok()
+}
+
+const SIDE_SUMMARY_SCHEME: &str = "chat-summary:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

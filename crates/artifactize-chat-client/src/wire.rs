@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = SWITCH_MODE_REVISION;
+pub const REVISION: u16 = SIDE_REVISION;
 /// The first revision supporting managed MCP servers.
 pub(crate) const MCP_REVISION: u16 = 6;
 /// The first revision that opens a folder as a project: an older daemon has no such request.
@@ -24,6 +24,10 @@ pub const SHELF_REVISION: u16 = 5;
 /// The first revision that reads a tool call's or a permission's `switchMode` kind; an older
 /// client could not decode it, so it reads such a kind as `other`.
 pub const SWITCH_MODE_REVISION: u16 = 10;
+/// The first revision with side chats: a session of its own linked to another, left out of the
+/// session list. An older daemon has no such requests. Revision 11 is taken by a change made
+/// beside this one.
+pub const SIDE_REVISION: u16 = 12;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
@@ -140,6 +144,15 @@ pub enum Request {
     Shelve {
         id: SessionId,
         shelf: Shelf,
+    },
+    /// Start a side chat of session `id`: a new session on its checkout with its target, whose
+    /// first message carries a summary of `id`'s conversation and whose turns stay its own.
+    CreateSide {
+        id: SessionId,
+    },
+    /// Session `id`'s side chats, newest first.
+    SideChats {
+        id: SessionId,
     },
     Choose {
         id: SessionId,
@@ -297,6 +310,7 @@ impl Request {
             | Self::McpSetEnabled { .. }
             | Self::McpSetPluginEnabled { .. } => MCP_REVISION,
             Self::OpenProject { .. } => PROJECTS_REVISION,
+            Self::CreateSide { .. } | Self::SideChats { .. } => SIDE_REVISION,
             _ => 1,
         }
     }

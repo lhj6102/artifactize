@@ -35,6 +35,10 @@ In the project's Chat Pane, use **Find {agent} chats** to find recent conversati
 
 When an agent's turn ends after it reported editing files, the turn ends with one line such as **Changed 2 files +3 −1**. Click it to open **Changes** beside the conversation. **This turn** and **This session** switch between that turn's edits and every edit in the session, each file with the lines added and removed. Changes shows only the edits the agent reported; a file a command changed is not listed. At the top, **Would run** checks the branch's Current, as **Check all** does, and lists the evals the next verify would run again, so a change a command made shows there too. **Check again** checks once more. Click a line of an edit to comment on it: **Add to message** puts your comment, with the file and the line, into the message box, and you send it as any message.
 
+### Ask in a side chat {#side-chat}
+
+To ask the agent something without adding it to the conversation, click **Side chat** (the speech-bubble icon) at the top right of the conversation, also while a turn is running. A side chat opens beside the conversation. It is a separate session with the same agent on the same checkout, and its first message carries a summary of the conversation so far, the same summary Chat hands over when you switch agents. The side chat's answers stay in the side chat. **Quote in chat** under an answer puts it, quoted, into the conversation's message box, and you send it as any message. On a Run reference, **Ask about this Run** opens a new side chat with that Run attached, ready for your question. Opening Side chat again shows the newest side chat; **New side chat** starts another, and an empty one lists the earlier ones. Side chats are not listed in the Pane, and removing a chat removes its side chats. A side chat needs an agent: it is not available for an API provider's model.
+
 ### Codex permission modes {#codex-permission-modes}
 
 Choose a mode under Codex in the selector below the message box. The choice applies to later turns.

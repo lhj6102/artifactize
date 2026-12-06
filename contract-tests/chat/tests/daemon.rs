@@ -1501,6 +1501,191 @@ async fn cc_a_clients_name_wins_over_the_agents_title_until_it_is_cleared() {
     );
 }
 
+/// The side chats of session `id`, as a client lists them.
+async fn side_chats(
+    fixture: &Fixture,
+    id: &artifactize_chat_client::SessionId,
+) -> Vec<artifactize_chat_client::Session> {
+    let Reply::Sessions(sides) = fixture
+        .client
+        .call(Request::SideChats { id: id.clone() })
+        .await
+        .unwrap()
+    else {
+        panic!("side chats are listed");
+    };
+    sides
+}
+
+#[tokio::test]
+async fn cc_side_chat_starts_from_a_summary_keeps_its_turns_and_goes_with_its_session() {
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let main = fixture.session(Some(target)).await;
+    fixture.post(&main.id, "Check the release notes.").await;
+    fixture.settled(&main.id, 1).await;
+
+    // The main session's next turn waits on a permission while its side chat starts and answers.
+    let mut attached = fixture.client.attach(main.id.clone()).await.unwrap();
+    assert!(matches!(next(&mut attached).await, Follow::Replay { .. }));
+    fixture.post(&main.id, "permission fixture").await;
+    let permission = loop {
+        if let Some(Block::Permission {
+            permission_id,
+            status: artifactize_chat_client::PermissionStatus::Pending,
+            ..
+        }) = changed_block(&next(&mut attached).await)
+        {
+            break permission_id.clone();
+        }
+    };
+    let Reply::Session(side) = fixture
+        .client
+        .call(Request::CreateSide {
+            id: main.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a side chat is created");
+    };
+    assert_eq!(
+        (side.side_of.as_ref(), &side.worktree, &side.target),
+        (Some(&main.id), &main.worktree, &main.target),
+        "CC-SIDE: a side chat is its session's, on its checkout with its agent"
+    );
+    fixture
+        .post(&side.id, "What did the notes say? side fixture")
+        .await;
+    let answered = fixture.settled(&side.id, 1).await;
+    assert_eq!(
+        answered.turns[0].state,
+        TurnState::Completed,
+        "CC-SIDE: a side chat answers while its session's turn waits"
+    );
+
+    // Its first message carries the session's summary as an embedded text resource.
+    let sent: Vec<Value> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt-blocks")
+        .collect();
+    let summary = &sent[0]["blocks"][1]["resource"];
+    assert_eq!(
+        summary["uri"],
+        artifactize_chat_client::side_summary_uri(&main.id),
+        "CC-SIDE: the summary names the session it summarizes"
+    );
+    let text = summary["text"].as_str().unwrap();
+    assert!(
+        text.contains("User: Check the release notes.") && text.contains("Assistant: begin."),
+        "CC-SIDE: the summary is the session's conversation as a handoff summarizes it: {text}"
+    );
+    assert!(
+        matches!(answered.turns[0].attachments.as_slice(),
+            [artifactize_chat_client::ContentBlock::Resource { uri, .. }] if uri == &artifactize_chat_client::side_summary_uri(&main.id)),
+        "CC-TYPED: the side chat's message keeps the summary it carried"
+    );
+    fixture.post(&side.id, "And the date? side fixture").await;
+    fixture.settled(&side.id, 2).await;
+    let later: Vec<Value> = fixture
+        .observations()
+        .into_iter()
+        .filter(|row| row["role"] == "prompt-blocks")
+        .collect();
+    assert_eq!(
+        later[1]["blocks"].as_array().map(Vec::len),
+        Some(1),
+        "CC-SIDE: only the first message carries the summary"
+    );
+
+    // Its turns stay its own, and it is listed only as its session's side chat.
+    assert!(
+        matches!(
+            fixture
+                .client
+                .call(Request::Permission {
+                    id: main.id.clone(),
+                    request: permission,
+                    choice: "yes".into(),
+                })
+                .await,
+            Ok(Reply::Flag(true))
+        ),
+        "the main session's permission is still open"
+    );
+    let main_view = fixture.settled(&main.id, 2).await;
+    assert!(
+        !serde_json::to_string(&main_view.turns)
+            .unwrap()
+            .contains("What did the notes say?"),
+        "CC-SIDE: a side chat's turns never enter its session's conversation"
+    );
+    assert_eq!(
+        listed(&fixture, false).await.len(),
+        1,
+        "CC-SIDE: a side chat is not listed as a session"
+    );
+    let Reply::Sessions(every) = fixture
+        .client
+        .call(Request::Sessions {
+            worktree: None,
+            query: None,
+            with_archived: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("every session");
+    };
+    assert!(
+        every
+            .iter()
+            .any(|session| session.id == side.id && session.side_of.as_ref() == Some(&main.id)),
+        "CC-SIDE: a lookup across every session finds the side chat with its session"
+    );
+    assert_eq!(
+        side_chats(&fixture, &main.id)
+            .await
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&side.id),
+        "CC-SIDE: a session lists its side chats"
+    );
+    assert!(
+        matches!(
+            fixture
+                .client
+                .call(Request::CreateSide {
+                    id: side.id.clone()
+                })
+                .await,
+            Err(artifactize_chat_client::Error::Refused(_))
+        ),
+        "CC-SIDE: a side chat has no side chat of its own"
+    );
+
+    // Removing the session removes its side chats.
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Remove {
+                id: main.id.clone()
+            })
+            .await
+            .unwrap(),
+        Reply::Flag(true)
+    ));
+    assert!(
+        matches!(
+            fixture.client.call(Request::Read { id: side.id }).await,
+            Err(artifactize_chat_client::Error::Refused(_))
+        ),
+        "CC-SIDE: removing a session removes its side chats"
+    );
+}
+
 #[tokio::test]
 async fn cc_archive_closes_the_agent_takes_no_turn_and_unarchived_loads_it_again() {
     use artifactize_chat_client::Shelf;

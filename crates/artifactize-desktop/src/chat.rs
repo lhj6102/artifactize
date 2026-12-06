@@ -22,6 +22,7 @@ pub(crate) mod plan;
 pub(crate) mod plugin;
 mod run_link;
 mod service;
+pub(crate) mod side;
 mod signals;
 
 pub(crate) use crate::browse::RunOrigin;
@@ -403,6 +404,9 @@ pub struct ChatSession {
     pub unseen: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<mcp::ChatSessionMcp>,
+    /// The session this one is a side chat of (J-CHAT-SIDE).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SessionKey>,
 }
 
 impl From<client::Session> for ChatSession {
@@ -438,6 +442,7 @@ impl From<client::Session> for ChatSession {
             outcome,
             unseen,
             mcp: session.mcp.map(Into::into),
+            side_of: session.side_of.as_ref().map(session_key),
         }
     }
 }
@@ -631,6 +636,11 @@ pub enum ChatToolContent {
     /// A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION).
     Mention {
         mention: mention::ChatMention,
+    },
+    /// The summary of session `session`'s conversation a side chat's first message carried
+    /// (J-CHAT-SIDE).
+    Summary {
+        session: SessionKey,
     },
 }
 
@@ -1712,24 +1722,30 @@ pub fn chat_look(app: tauri::State<'_, App>, id: Option<SessionKey>) -> ChatAtte
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<ChatView, Failure> {
+    let view = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
+    Ok(chat_view(&app, view).await)
+}
+
+/// A session as the library read it, as this app shows it.
+async fn chat_view(app: &App, view: client::View) -> ChatView {
     let client::View {
         session,
         turns,
         live_config_options,
         agent,
         handoff_from,
-    } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
+    } = view;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
     let activity = ChatActivity::new(session.running, session.waiting_permission);
     let root = artifactize_tools::files::path_text(&session.worktree);
-    Ok(ChatView {
+    ChatView {
         session: session.into(),
         activity,
         turns: conversation(app.chat.verify_state(), &root, turns).await,
         live_config_options: live_config_options.into_iter().map(Into::into).collect(),
         agent: agent.into(),
         handoff_from,
-    })
+    }
 }
 
 /// The turns as this app shows them. A Run a block refers to becomes one Run reference where
@@ -1777,7 +1793,7 @@ async fn conversation(
                 .into_iter()
                 .map(|content| match mention::sent(&content) {
                     Some(mention) => ChatToolContent::Mention { mention },
-                    None => content.into(),
+                    None => side::summary(&content).unwrap_or_else(|| content.into()),
                 })
                 .collect(),
             blocks,

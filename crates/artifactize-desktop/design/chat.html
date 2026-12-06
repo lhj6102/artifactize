@@ -400,6 +400,73 @@
 </ol>
 
 <figure class="figure">
+<div class="stage" style="--w: 1280; --h: 600">
+<div class="stage-inner">
+<div class="m-window" style="grid-template-rows: minmax(0, 1fr)">
+  <section class="m-main">
+    <div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"><span class="m-viewswitch"><span class="on">Conversation</span><span>Graph</span></span></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find in the conversation" title="Find in the conversation"><span class="m-icon i-find"></span></span><span class="m-tool on" aria-label="Side chat" title="Side chat"><span class="m-icon i-chat"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Chat actions" title="Chat actions"><span class="m-icon i-more"></span></span><span class="m-tool disabled" aria-label="Move to another checkout" title="Stop the running turn to move the chat"><span class="m-icon i-move"></span></span></span></div>
+    <div class="m-chat" style="position: relative; padding-right: 560px; background: var(--surface-app)">
+      <div class="m-convo">
+        <div class="m-msg">Round the total once, after the discount, and verify.</div>
+        <div class="m-turn">
+          <div class="m-runref" style="grid-template-columns: var(--icon) max-content max-content max-content minmax(0, 1fr) max-content max-content"><span class="m-icon i-red tone-red"></span><span class="m-mono">run-4FT2KQ</span><span class="tone-red">RED</span><span></span><span class="m-what">checkout/unit</span><span class="m-button small quiet">Ask about this Run</span><span class="m-go"><span class="m-icon i-open"></span>Open in Verify</span></div>
+          <p><code>checkout/unit</code> fails: the total is rounded before the discount. I'll move the rounding.</p>
+          <div class="m-perm">
+            <div class="m-perm-head"><span class="m-perm-title">Edit checkout/total.ts</span><span class="m-perm-status waiting">Waiting</span></div>
+            <div class="m-perm-actions"><span class="m-button small">Allow once</span><span class="m-button small">Reject</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="m-composer">
+        <div class="m-composer-box kfocus">
+          <div class="m-composer-text">From the side chat:<br />&gt; The test expects 9.99: the discount comes off first, then the total is rounded once.</div>
+          <div class="m-composer-row"><span class="m-picker">Claude <span class="m-picker-effort">· Opus 5.5 · high</span><span class="m-icon i-unfold"></span></span><span class="m-spacer"></span><span class="m-icon-button" aria-label="Stop"><span class="m-icon i-stop"></span></span></div>
+        </div>
+      </div>
+    </div>
+    <aside class="m-dock" style="top: 32px; width: 560px">
+      <div class="m-main-head"><div class="m-dock-title"><h2>Side chat</h2></div><span class="m-button small quiet">New side chat</span><span class="m-button small">Close</span></div>
+      <div class="m-body" style="display: flex; flex-direction: column; gap: 10px">
+        <div class="m-msg">What does checkout/unit expect here?<br /><span style="display: flex; align-items: center; gap: 6px; margin-top: 6px; font-family: var(--mono); color: var(--ink-2)"><span class="m-icon i-chat"></span>Summary of this chat</span><span style="display: flex; align-items: center; gap: 6px; margin-top: 4px; font-family: var(--mono); color: var(--ink-2)"><span class="m-icon i-red"></span>run-4FT2KQ</span></div>
+        <div class="m-turn">
+          <div class="m-call"><span class="m-icon i-file"></span>Read <span class="m-target">checkout/total.test.ts</span></div>
+          <p>The test expects 9.99: the discount comes off first, then the total is rounded once.</p>
+          <span class="m-button small quiet" style="align-self: flex-start">Quote in chat</span>
+        </div>
+        <div class="m-composer" style="margin-top: auto; padding: 0">
+          <div class="m-composer-box">
+            <div class="m-composer-text"><span style="color: var(--ink-2)">Ask about this chat…</span></div>
+            <div class="m-composer-row"><span class="m-spacer"></span><span class="m-icon-button primary disabled" aria-label="Send"><span class="m-icon i-send"></span></span></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </section>
+</div>
+<span class="callout" style="left: 1180px; top: 7px">70</span>
+<span class="callout" style="left: 760px; top: 40px">71</span>
+<span class="callout" style="left: 1236px; top: 40px">72</span>
+<span class="callout" style="left: 1000px; top: 112px">73</span>
+<span class="callout" style="left: 980px; top: 210px">74</span>
+<span class="callout" style="left: 760px; top: 520px">75</span>
+<span class="callout" style="left: 560px; top: 86px">76</span>
+<span class="callout" style="left: 540px; top: 512px">77</span>
+</div>
+<figcaption>Stage 1280 × 600. A turn waits on a permission while a side chat, opened from the Run reference's Ask about this Run, has answered beside it; its answer was quoted into the composer and waits there unsent.</figcaption>
+</figure>
+
+<ol class="notes">
+  <li><span class="n">70</span><div><b>Side chat</b><span>The chat icon alone among Conversation's tools, after Find; brighter while its panel shows; usable while a turn runs, unavailable with its tooltip saying why for a session with no message, on an API provider's model, archived or unworkable.</span></div></li>
+  <li><span class="n">71</span><div><b>Side chat</b><span>Docked at the conversation's right where Changes docks, its width the Detail's; opening one closes the other. Close at its header's right.</span></div></li>
+  <li><span class="n">72</span><div><b>New side chat</b><span>Starts another side chat; while one has no message yet, its place says its answers stay out of the conversation and lists the earlier ones.</span></div></li>
+  <li><span class="n">73</span><div><b>Summary of this chat</b><span>What the side chat's first message carried: the conversation so far, as a handoff summarizes it, named under the message as an attachment is, with the Run asked about.</span></div></li>
+  <li><span class="n">74</span><div><b>Quote in chat</b><span>Under each answer that has ended: puts it into the conversation's composer, quoted. Nothing is sent.</span></div></li>
+  <li><span class="n">75</span><div><b>Side composer</b><span>The conversation's composer at the panel's width, without a target: the side chat runs on the session's agent.</span></div></li>
+  <li><span class="n">76</span><div><b>Ask about this Run</b><span>On a Run reference, before Open in Verify: a new side chat with the Run attached, its composer focused.</span></div></li>
+  <li><span class="n">77</span><div><b>Quoted</b><span>The answer in the composer under <i>From the side chat:</i>, after what was typed, for the person to send.</span></div></li>
+</ol>
+
+<figure class="figure">
 <div class="stage" style="--w: 1280; --h: 300">
 <div class="stage-inner">
 <div class="m-window" style="grid-template-rows: minmax(0, 1fr)">
@@ -627,6 +694,12 @@
   <dd>What an ended turn changed (J-CHAT-CHANGES) is its last line, drawn as a tool's line (D-CHAT-4) but a button of its own: the edit icon in <code>--ink-3</code>, <i>Changed 2 files</i> and <i>+3 −2</i> in tabular figures, at <code>--text-small</code> in <code>--ink-2</code>, <code>--row-dense</code> high and as wide as its words; <code>--surface-group</code> under the pointer and while its panel shows. <b>Changes</b> docks over the conversation's right edge as the Detail docks over a graph (D-INS-1): a panel on <code>--surface-panel</code> from the stage header's bottom to the area's bottom, meeting the conversation at a 1px <code>--line-panel</code> line, its width the Detail's and dragged by its left edge; the conversation column and the composer centre in the room left of it. Its header row holds <i>Changes</i> and Close, as the Detail's (D-INS-2); under it the plain text choice <i>This turn</i> | <i>This session</i>, drawn as an eval's Summary and log are (D-INS-5, D-SYS-13), the count at the row's right in <code>--ink-2</code> at <code>--text-small</code>. Then sections under header rows that do not fold (J-DETAIL-SECTIONS' look): <i>Would run</i>, the check's state as the graph's status line says it (its time, <i>n left</i> with the checking icon, or why in <code>--red</code>) with <b>Check again</b> as a small quiet button at the row's right, then one row per eval, <code>--row-dense</code> high: the would-run icon in <code>--running</code>, <code>Artifact/eval</code> in <code>--mono</code>, its title in <code>--ink-2</code>, cut with an ellipsis; or one <code>--ink-2</code> line, <i>Nothing would run again.</i>. <i>Files</i> starts with one <code>--ink-2</code> sentence at <code>--text-small</code>, <i>Only the edits the agent reported are shown here; what a command changed shows only in what would run.</i>, then each file: its path in <code>--mono</code> in <code>--ink</code>, wrapping, and its <i>+a −b</i> in <code>--ink-2</code>; under it each stretch of its edits as a tool's diff is drawn (D-CHAT-13): <code>--surface-input</code>, <code>--radius-control</code>, a 2px <code>--line-group</code> edge, its lines in <code>--mono</code> at <code>--text-small</code>, each led by its mark, <i>+</i> in <code>--green</code>, <i>−</i> in <code>--red</code>, or a space; an added line in <code>--ink</code>, a removed or kept one in <code>--ink-2</code>. <span class="avoid">a summary card or a box around the Changed line; the line on a turn still running; Changes as a dialog, a new window or a third column that narrows the Pane; a whole file where only its edits were reported; colours on the line's counts; a diff's background in red or green; would-run evals listed without a check of the checkout; a missing sentence that the files are the agent's reports.</span></dd>
   <dt id="D-CHAT-32">D-CHAT-32</dt>
   <dd>A line of Changes is the whole row's button, <code>--surface-group</code> under the pointer and while a comment is written on it, the keyboard's 2px <code>--focus</code> ring inside it. A click opens under it, inside the stretch's box, a two-line text field on <code>--surface-panel</code> inside <code>--line-input</code> with the editing outline (D-SYS-13), its placeholder <i>Comment on this line</i> in <code>--ink-2</code>, then Cancel and the primary <b>Add to message</b>, small, at the right, Add to message disabled while the field is empty. Added, the field closes and the comment stands in the composer as text, after what was typed there, the composer focused (D-CHAT-6). <span class="avoid">a comment sent by itself; comments kept on the line after they are added; a comment thread; a field over the diff.</span></dd>
+  <dt id="D-CHAT-36">D-CHAT-36</dt>
+  <dd>A side chat (J-CHAT-SIDE) opens from <b>Side chat</b>, the chat icon alone among Conversation's stage tools after Find (D-MAIN-1), <i>Side chat</i> its accessible name and tooltip, which says why while it is unavailable; it is usable while a turn runs. The panel docks where Changes docks (D-CHAT-31), on <code>--surface-panel</code> with its width and its left edge, and takes that place from Changes; its header row holds <i>Side chat</i>, then <b>New side chat</b>, small and quiet, while a side chat is shown, and Close. Under it the side chat's messages and turns in the conversation's anatomy (D-CHAT-2 to D-CHAT-5, D-CHAT-13) at the panel's width, following its newest line, and at its bottom the composer's box (D-CHAT-6) without a target: the side chat runs on the session's agent. Its first message names what it carried under its text as an attachment is named (D-CHAT-18): <i>Summary of this chat</i> led by the chat icon, and a Run asked about by its icon and ID. With no message yet, its place says one <code>--ink-2</code> sentence at <code>--text-small</code>, <i>Ask about this chat here; the answers stay out of it until you quote one.</i>, then the session's earlier side chats, rows as the Pane's sessions are (D-CHAT-1): its title, then its age. <span class="avoid">a side chat as a row of the Pane or a session of its own in the main area; a second composer target; the panel over the conversation's text; a side chat's answer in the conversation.</span></dd>
+  <dt id="D-CHAT-37">D-CHAT-37</dt>
+  <dd>Under each answer of a side chat that has ended, <b>Quote in chat</b>, a small quiet button (D-SYS-7), puts the answer's words into the conversation's composer after what is typed there, under <i>From the side chat:</i>, each line led by <code>&gt; </code>, the composer focused with the caret at its end, as Add to message does (D-CHAT-32). <span class="avoid">a quote sent by itself; a quote of a turn still running; a quote that replaces what was typed.</span></dd>
+  <dt id="D-CHAT-38">D-CHAT-38</dt>
+  <dd>A Run reference in Conversation (D-CHAT-5) holds <b>Ask about this Run</b>, a small quiet button before Open in Verify, while a side chat can be opened: it opens the panel on a new side chat with the Run attached as a chip above its text (D-CHAT-15), the side composer focused; nothing is sent. The reply card over a graph and the side chat's own Run references hold none. <span class="avoid">a Run asked about in the conversation's composer; a question sent for the person.</span></dd>
 </dl>
 </main>
 </div>

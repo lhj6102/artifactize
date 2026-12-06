@@ -80,6 +80,7 @@ fn session(root: &Path, branch: &str) -> Session {
         unseen: false,
         unavailable: None,
         mcp: None,
+        side_of: None,
     }
 }
 

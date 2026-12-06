@@ -1,7 +1,7 @@
 // Mode references as a person follows them across Verify, Review and Chat.
 import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
-import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_MODELS, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_MODELS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, agyChose } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
@@ -385,6 +385,45 @@ export const scenarios: Scenario[] = [
       await app.chat.openRun(started);
       await docsRun(app, started);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === started && entry.shown), "Open in Verify expanded the branch and selected the agent's Run");
+    },
+  }),
+  scenario({
+    id: "chat-side",
+    title: "While a turn waits on a permission, a Run reference's Ask about this Run opens a side chat beside the conversation with the Run attached; its message carries the conversation's summary, its answer stays in the side chat, and Quote in chat puts it into the composer unsent",
+    journeys: ["J-CHAT-SIDE"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      const saved = request(fixture).runId;
+      return { fixture, args: ["--repo", fixture.repo], data: { saved },
+        env: { ...native.env, DESKTOP_TEST_AGY_SAVED: "1", DESKTOP_TEST_AGY_SAVED_RUN: saved } };
+    },
+    run: async (app, { data: { saved } }) => {
+      await app.mode("Chat");
+      await app.chat.discoverAgent("Antigravity");
+      await app.chat.trustWorkspace();
+      await app.chat.openAgentSession(AGY_SAVED_TITLE, "Antigravity");
+      await app.chat.says(AGY_SAVED_REPLY);
+      assert.deepEqual(await app.chat.runCards(1), [saved]);
+      // The conversation's turn waits on a permission while the side chat is opened and answers.
+      await app.chat.send(AGY_PERMISSION_PROMPT);
+      await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.options.length > 0, "the turn waits on its permission");
+      await app.chat.askAboutRun(saved);
+      await app.chat.sideSend(AGY_SIDE_PROMPT);
+      const answered = await app.chat.sideUntil((shown) => shown.log.includes(AGY_SIDE_ANSWER), "the side chat answers from the summary and the Run");
+      assert.match(answered.log, /Summary of this chat/, "its message names the summary it carried");
+      assert.ok(!(await app.chat.conversation()).includes(AGY_SIDE_ANSWER), "the answer stays out of the conversation");
+      await app.chat.quoteSide();
+      assert.equal((await app.chat.composeState()).draft, `From the side chat:\n> ${AGY_SIDE_ANSWER}`);
+      await app.chat.closeSide();
+      // The conversation's turn goes on as it was; the quote waits unsent.
+      await app.chat.choosePermission(AGY_PERMISSION_TITLE, "Allow once");
+      await app.chat.says(agyChose("allow-once"));
+      await app.chat.finished();
+      assert.equal((await app.chat.composeState()).draft, `From the side chat:\n> ${AGY_SIDE_ANSWER}`, "nothing was sent for the person");
     },
   }),
   scenario({
