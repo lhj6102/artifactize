@@ -132,6 +132,11 @@ branch: string } |
 	 */
 	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
 	/**
+	 *  Estimate which Artifacts of `worktree`'s Current the plan `text` touches, best known first;
+	 *  nothing when the Current cannot be read or the plan names nothing of it.
+	 */
+	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
+	/**
 	 *  Keep `folder`, a folder's full path, as a project of Chat's, and return the branch a new
 	 *  Chat in it works on: the checkout it is in, or the folder itself outside Git.
 	 */
@@ -1076,7 +1081,9 @@ export type ChatToolDiff = {
 
 export type ChatToolKind = "read" | "edit" | "command" | 
 /**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
-"verify" | "other";
+"verify" | 
+/**  The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`). */
+"switchMode" | "other";
 
 export type ChatToolLocation = {
 	path: string,

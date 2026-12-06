@@ -1664,6 +1664,80 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send (Enter)" }).disabled).toBe(true);
 });
 
+function planTurn(status: "pending" | "delivered", selectedOptionId: string | null = null): ChatTurn {
+  return {
+    attachments: [], user: "Plan the rounding fix",
+    state: { kind: status === "pending" ? "waitingPermission" : "completed" },
+    blocks: [
+      { kind: "plan", steps: [{ content: "Round in checkout/total.ts", status: "pending", priority: null }] },
+      {
+        kind: "permission", permissionId: "leave-plan", title: "Leave plan mode", toolKind: "switchMode",
+        summary: "Leave plan mode", detail: null, status, selectedOptionId, callId: "leave-plan",
+        content: [{ kind: "text", text: "1. Fix rounding in `checkout/total.ts`", truncated: false }],
+        options: [
+          { optionId: "approve-plan", name: "Approve plan", kind: "allow_once", persistsInAgentSettings: false },
+          { optionId: "reject-plan", name: "Reject plan", kind: "reject_once", persistsInAgentSettings: false },
+        ],
+      },
+    ],
+  };
+}
+
+it("shows leaving plan mode as a plan card: the plan, its steps, an estimate, and the agent's own options", async () => {
+  const { calls, state } = backendWith((cmd) => (cmd === "chat_plan_artifacts" ? ["checkout"] : undefined));
+  state.running = true;
+  state.session = { ...session, activity: "waitingPermission", target: { engine: "acp", agent: "antigravity", config: [] } };
+  state.turns = [planTurn("pending")];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding.*waiting/ }));
+  const card = within(await screen.findByRole("region", { name: "Plan: Leave plan mode" }));
+  expect(screen.queryByRole("region", { name: "Permission request: Leave plan mode" })).toBeNull();
+  // The plan reads as Markdown.
+  expect(card.getByText("checkout/total.ts").tagName).toBe("CODE");
+  expect(within(card.getByRole("group", { name: "Plan steps" })).getByText("Round in checkout/total.ts")).toBeTruthy();
+  await card.findByText("May touch, estimated from the plan:");
+  expect(card.getByText("checkout")).toBeTruthy();
+  expect(calls.find(({ cmd }) => cmd === "chat_plan_artifacts")?.args).toEqual({
+    worktree: session.worktree,
+    text: "1. Fix rounding in `checkout/total.ts`\nRound in checkout/total.ts",
+  });
+  expect(card.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual(["Accept", "Revise…", "Reject"]);
+  // Esc on the card does nothing; Enter accepts only while the card itself has the focus.
+  const region = screen.getByRole("region", { name: "Plan: Leave plan mode" });
+  await fireEvent.keyDown(card.getByRole("button", { name: "Reject" }), { key: "Enter" });
+  await fireEvent.keyDown(region, { key: "Escape" });
+  expect(calls.some(({ cmd }) => cmd === "chat_permission_respond")).toBe(false);
+  region.focus();
+  await fireEvent.keyDown(region, { key: "Enter" });
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
+    id: session.id, permissionId: "leave-plan", optionId: "approve-plan",
+  }));
+  state.running = false;
+  state.turns = [planTurn("delivered", "approve-plan")];
+  await emit("session-changed", { session: session.id });
+  await card.findByText("Accepted");
+  expect(card.queryAllByRole("button")).toEqual([]);
+});
+
+it("Revise… rejects the plan with the agent's option and leaves a follow-up in the composer, unsent", async () => {
+  const { calls, state } = backend();
+  state.running = true;
+  state.session = { ...session, activity: "waitingPermission", target: { engine: "acp", agent: "antigravity", config: [] } };
+  state.turns = [planTurn("pending")];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding.*waiting/ }));
+  const card = within(await screen.findByRole("region", { name: "Plan: Leave plan mode" }));
+  await fireEvent.click(card.getByRole("button", { name: "Revise…" }));
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
+    id: session.id, permissionId: "leave-plan", optionId: "reject-plan",
+  }));
+  const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await waitFor(() => expect(composer.value).toBe("Revise the plan: "));
+  expect(document.activeElement).toBe(composer);
+  expect(composer.selectionStart).toBe("Revise the plan: ".length);
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+});
+
 
 it("sends a question's options and private text as an answer, not as a Chat message", async () => {
   const { calls, state } = backend();

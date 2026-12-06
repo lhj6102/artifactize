@@ -47,7 +47,7 @@ is written, not a shortcut.
 
 The mode journeys live beside this overview:
 
-- [chat.md](chat.md): Chat mode, sessions, turns, and a session's Graph view (Current and editing).
+- [chat.md](chat.md): Chat mode, sessions, turns with their permission, question and plan cards, and a session's Graph view (Current and editing).
 - [verify.md](verify.md): Verify mode, live branches, Run graphs, and the shared Graphs and Detail journeys.
 - [review.md](review.md): Review mode, Human review, Artifact Viewers, Point, and the pet overlay.
 

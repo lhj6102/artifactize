@@ -3689,6 +3689,7 @@ fn map_tool_kind(kind: Option<&str>) -> ToolKind {
         Some("read" | "search") => ToolKind::Read,
         Some("edit" | "delete" | "move") => ToolKind::Edit,
         Some("execute") => ToolKind::Command,
+        Some("switch_mode") => ToolKind::SwitchMode,
         _ => ToolKind::Other,
     }
 }
