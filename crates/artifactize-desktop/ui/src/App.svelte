@@ -46,7 +46,10 @@
     );
     void browse.navigate({ full: true });
     // Ages and running times redraw from the snapshot; nothing is read.
-    const clock = setInterval(() => { app.now = Date.now(); void browse.redraw(); }, 1000);
+    const clock = setInterval(() => {
+      app.now = Date.now();
+      if (app.mode === "verify" && !app.monitor.settings) void browse.redraw();
+    }, 1000);
     const unwatched = release.watch();
     void app.countWaiting();
     // Each change reads again at most once at a time: the bar's count always, Verify's branches
