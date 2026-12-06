@@ -948,4 +948,67 @@ describe("Settings", () => {
     expect(screen.queryByTestId("remote-principal")).toBeNull();
     expect(screen.getByRole("button", { name: "Sign in to the store" })).toBeTruthy();
   });
+
+  it("keeps cached agent status and probe visible (SWR) when Settings reopens", async () => {
+    const deferred: { status?: (value: unknown) => void; probe?: (value: unknown) => void } = {};
+    let statusCalls = 0;
+    let probeCalls = 0;
+    const readyStatus = { ...CLI("claude"), state: "signedIn", account: "alice@example.com" };
+    const readyProbe = {
+      kind: "ready",
+      executable: "/fixture/bin/claude",
+      version: "1.0.0",
+      models: [{ slug: "opus", displayName: "Opus", efforts: [], defaultEffort: null }],
+      configOptions: [],
+    };
+    mockIPC((cmd, args) => {
+      const payload = (args ?? {}) as Record<string, unknown>;
+      switch (cmd) {
+        case "agents_catalog":
+          return [AGENTS[0]];
+        case "agent_status":
+          if (payload.agent === "claude") {
+            statusCalls += 1;
+            if (statusCalls >= 2) {
+              return new Promise((resolve) => {
+                deferred.status = resolve;
+              });
+            }
+          }
+          return readyStatus;
+        case "providers_list":
+          return { builtin: [], aliasTargets: [], keys: [], custom: [] };
+        case "chat_agents_list":
+          return [entry("claude", "Claude", "claude")];
+        case "chat_trust_list":
+          return [];
+        case "chat_agent_probe":
+          if (payload.agent === "claude") {
+            probeCalls += 1;
+            if (probeCalls >= 2) {
+              return new Promise((resolve) => {
+                deferred.probe = resolve;
+              });
+            }
+          }
+          return readyProbe;
+        default:
+          return null;
+      }
+    });
+    const view = renderHosted(Settings, { active: true });
+    await choose("Claude");
+    await waitFor(() => expect(screen.getByTestId("agent-state").textContent).toBe("Signed in"));
+    expect(fact("Account")).toBe("alice@example.com");
+
+    // Close and reopen Settings: cached status and probe stay visible while background refresh is in flight.
+    await view.rerender({ active: false });
+    await view.rerender({ active: true });
+    expect(screen.getByTestId("agent-state").textContent).toBe("Signed in");
+    expect(fact("Account")).toBe("alice@example.com");
+    expect(rowText("Claude")).toContain("Connected");
+    expect(rowText("Claude")).not.toContain("Checking");
+    deferred.status?.(readyStatus);
+    deferred.probe?.(readyProbe);
+  });
 });

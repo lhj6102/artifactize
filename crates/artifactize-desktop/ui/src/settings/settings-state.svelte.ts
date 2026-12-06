@@ -254,16 +254,25 @@ export class SettingsState {
     } catch (failure) {
       this.error = message(failure);
     }
+    const selectedId = this.choice.kind === "agent" ? this.choice.id : null;
+    const orderedInfos = selectedId
+      ? [
+          ...this.agentInfos.filter((agent) => agent.id === selectedId),
+          ...this.agentInfos.filter((agent) => agent.id !== selectedId),
+        ]
+      : this.agentInfos;
     await Promise.all([
-      ...this.agentInfos.map((agent) => this.readStatus(agent.id)),
+      ...orderedInfos.map((agent) => this.readStatus(agent.id)),
       ...this.otherAgents.map((agent) => this.probe(agent.id, false)),
     ]);
   }
 
-  /** Ask an agent's CLI again whether it is signed in. */
-  async readStatus(id: string) {
+  /** Ask an agent's CLI again whether it is signed in, keeping any previous status shown meanwhile. */
+  async readStatus(id: string, refresh = false) {
     if (this.signingIn?.agent === id) return;
-    this.agentStatuses.set(id, LOADING);
+    if (refresh || !this.agentStatuses.has(id)) {
+      this.agentStatuses.set(id, LOADING);
+    }
     try {
       this.agentStatuses.set(id, await call(this.#commands.agentStatus(id)));
     } catch (failure) {
@@ -272,7 +281,9 @@ export class SettingsState {
   }
 
   async probe(id: string, refresh: boolean) {
-    this.chatAgentProbes.set(id, LOADING);
+    if (refresh || !this.chatAgentProbes.has(id)) {
+      this.chatAgentProbes.set(id, LOADING);
+    }
     try {
       this.chatAgentProbes.set(id, await call(this.#commands.chatAgentProbe(id, refresh)));
     } catch (failure) {
@@ -331,7 +342,7 @@ export class SettingsState {
   async checkAgain(id: string) {
     this.error = null;
     this.notice = null;
-    await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id) : null, this.probe(id, true)]);
+    await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id, true) : null, this.probe(id, true)]);
   }
 
   /** The library queues the update until idle; show the fresh status when it settles. */
@@ -708,7 +719,7 @@ export class SettingsState {
       });
     }
     try {
-      const listing = await this.#readModels(choice);
+      const listing = await this.#readModels(choice, read);
       if (read === this.#modelReads) this.models = listing;
     } catch (failure) {
       if (read === this.#modelReads) this.models = { kind: "failed", error: message(failure) };
@@ -717,7 +728,7 @@ export class SettingsState {
     }
   }
 
-  async #readModels(choice: Choice): Promise<ModelsListing> {
+  async #readModels(choice: Choice, read: number): Promise<ModelsListing> {
     if (choice.kind === "provider" || choice.kind === "custom") {
       const name = choice.kind === "provider" ? choice.provider : choice.name;
       return fromEngine(await call(this.#commands.modelsList(name)), true);
@@ -728,12 +739,29 @@ export class SettingsState {
     if (info && status && "state" in status && status.state !== "signedIn") {
       return { kind: "note", text: `${info.name} is not signed in.` };
     }
-    const [probe, review] = await Promise.all([
-      call(this.#commands.chatAgentProbe(choice.id, true)),
-      info?.review.kind === "harness" ? call(this.#commands.modelsList(choice.id)) : Promise.resolve(null),
+    let probe: ChatAgentAvailability | null = null;
+    let review: ModelsResult | null = null;
+    const publish = () => {
+      if (read !== this.#modelReads || !probe) return;
+      const merged = this.#agentModels(probe, review);
+      if (merged.kind === "models" && merged.models.length > 0) this.models = merged;
+    };
+    const [resolvedProbe, resolvedReview] = await Promise.all([
+      call(this.#commands.chatAgentProbe(choice.id, false)).then((value) => {
+        probe = value;
+        this.chatAgentProbes.set(choice.id, value);
+        publish();
+        return value;
+      }),
+      info?.review.kind === "harness"
+        ? call(this.#commands.modelsList(choice.id)).then((value) => {
+            review = value;
+            publish();
+            return value;
+          })
+        : Promise.resolve(null),
     ]);
-    this.chatAgentProbes.set(choice.id, probe);
-    return this.#agentModels(probe, review);
+    return this.#agentModels(resolvedProbe, resolvedReview);
   }
 
   #agentModels(probe: ChatAgentAvailability, review: ModelsResult | null): ModelsListing {
