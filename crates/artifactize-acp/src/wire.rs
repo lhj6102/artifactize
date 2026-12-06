@@ -32,7 +32,7 @@ use crate::{
     process::IsolatedAuthority,
     transport::{
         WorkspaceAuthority,
-        outbound::{Authority, Outbound},
+        outbound::{Authority, Outbound, STDIN_WRITE_TIMEOUT},
     },
 };
 
@@ -78,6 +78,11 @@ impl std::fmt::Debug for RpcId {
     }
 }
 
+/// Proof that a connection revalidated its admitted authority for one frame. Only the adapter
+/// issues it, and the frame it was issued for consumes it.
+#[must_use]
+pub struct Rechecked(pub(crate) ());
+
 /// Opaque handle for the corresponding permission response. Only its already-scrubbed
 /// diagnostic label can be seen outside the protocol adapter.
 #[derive(Clone)]
@@ -114,15 +119,15 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for `session/set_config_option` and legacy model/mode setters.
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a stopped prompt may stay silent before Stop settles without its end; each final
-/// update the agent sends restarts it.
+/// How long a stopped prompt may stay silent before Stop settles without its end; it restarts
+/// after each frame the agent sends is handled.
 pub const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// A person may need to confirm the account in a browser while the agent signs in.
 pub const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// At most this many sign-in methods of one agent are kept.
 const MAX_AUTH_METHODS: usize = 16;
-/// At most this many final updates of a stopped prompt are kept before Stop settles.
-const CANCEL_DRAIN_UPDATES: usize = 256;
+/// At most this many frames of a stopped prompt are read before Stop settles.
+const CANCEL_DRAIN_FRAMES: usize = 256;
 /// Best-effort write timeout for the `session/cancel` notification itself.
 const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 /// Maximum size of one JSON-RPC line on ACP stdio.
@@ -1475,91 +1480,107 @@ impl Connection {
                 event = &mut interrupt => return Ok(Break(event)),
                 frame = self.next_raw_frame("session/prompt") => frame?,
             };
-            match frame {
-                WireFrame::Update {
-                    session_id: sid,
-                    event,
-                } if sid == session_id => return Ok(Continue(PromptFrame::Update(event))),
-                // The reader has already turned output chunks into redacted updates.
-                WireFrame::Update { .. } | WireFrame::TerminalOutput { .. } => {}
-                WireFrame::PermissionRequest(mut req)
-                    if req.session_id == session_id
-                        && safe_label(&self.redactor, &req.session_id) == req.session_id
-                        && req.rpc_id.observed_prompt == prompt_request_id
-                        && self.signals.active_prompt_id.load(Ordering::SeqCst)
-                            == prompt_request_id =>
-                {
-                    req.rpc_id.grant = Some(Arc::new(PermissionGrant {
-                        connection: self.id,
-                        prompt: prompt_request_id,
-                        options: req
-                            .options
-                            .iter()
-                            .map(|opt| opt.option_id.clone())
-                            .collect(),
-                        spent: AtomicBool::new(false),
-                    }));
-                    return Ok(Continue(PromptFrame::Permission(req)));
-                }
-                WireFrame::PermissionRequest(req) => {
-                    self.send_permission_cancelled(req.rpc_id).await?;
-                }
-                WireFrame::QuestionRequest {
-                    session_id: sid,
-                    mut question,
-                } if sid == session_id
-                    && question.id.prompt == prompt_request_id
-                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
-                        == prompt_request_id =>
-                {
-                    question.id.connection = self.id;
-                    return Ok(Continue(PromptFrame::Question(question)));
-                }
-                WireFrame::QuestionRequest { question, .. } => {
-                    self.send_json(&question::reply(question.id.number, None))
-                        .await?;
-                }
-                WireFrame::QuestionWithdrawn {
-                    session_id: sid,
-                    mut id,
-                } if sid == session_id && id.prompt == prompt_request_id => {
-                    id.connection = self.id;
-                    return Ok(Continue(PromptFrame::QuestionWithdrawn(id)));
-                }
-                WireFrame::QuestionWithdrawn { .. } => {}
-                WireFrame::UnknownServerRequest { id, .. } => {
-                    self.send_method_not_found(id).await?;
-                }
-                WireFrame::Response {
-                    id,
-                    reply: Reply::Prompt(reason),
-                } if id == prompt_request_id => {
-                    return Ok(Continue(PromptFrame::Finished(reason)));
-                }
-                WireFrame::Error { id, error } if id == prompt_request_id => {
-                    return Err(error.classify(
-                        &self.agent_name,
-                        &self.auth_hint,
-                        "session/prompt",
-                        &self.redactor,
-                    ));
-                }
-                WireFrame::SignedOut => {
-                    return Err(Problem::SignedOut {
-                        agent: self.agent_name.clone(),
-                        hint: self.auth_hint.clone(),
-                    });
-                }
-                WireFrame::Eof => {
-                    return Err(Problem::Failed(format!(
-                        "{} exited while handling ACP session/prompt.",
-                        self.agent_name
-                    )));
-                }
-                WireFrame::ProtocolError(msg) => return Err(Problem::Failed(msg)),
-                WireFrame::Response { .. } | WireFrame::Error { .. } => {}
+            if let Some(frame) = self
+                .prompt_frame(prompt_request_id, session_id, frame)
+                .await?
+            {
+                return Ok(Continue(frame));
             }
         }
+    }
+
+    /// Hand one frame of an active prompt to the caller, or answer it here and return `None`:
+    /// requests of another prompt or session, unknown requests, and updates of another session.
+    async fn prompt_frame(
+        &mut self,
+        prompt_request_id: u64,
+        session_id: &str,
+        frame: WireFrame,
+    ) -> Result<Option<PromptFrame>, Problem> {
+        Ok(match frame {
+            WireFrame::Update {
+                session_id: sid,
+                event,
+            } if sid == session_id => Some(PromptFrame::Update(event)),
+            // The reader has already turned output chunks into redacted updates.
+            WireFrame::Update { .. } | WireFrame::TerminalOutput { .. } => None,
+            WireFrame::PermissionRequest(mut req)
+                if req.session_id == session_id
+                    && safe_label(&self.redactor, &req.session_id) == req.session_id
+                    && req.rpc_id.observed_prompt == prompt_request_id
+                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
+                        == prompt_request_id =>
+            {
+                req.rpc_id.grant = Some(Arc::new(PermissionGrant {
+                    connection: self.id,
+                    prompt: prompt_request_id,
+                    options: req
+                        .options
+                        .iter()
+                        .map(|opt| opt.option_id.clone())
+                        .collect(),
+                    spent: AtomicBool::new(false),
+                }));
+                Some(PromptFrame::Permission(req))
+            }
+            WireFrame::PermissionRequest(req) => {
+                self.send_permission_cancelled(req.rpc_id).await?;
+                None
+            }
+            WireFrame::QuestionRequest {
+                session_id: sid,
+                mut question,
+            } if sid == session_id
+                && question.id.prompt == prompt_request_id
+                && self.signals.active_prompt_id.load(Ordering::SeqCst) == prompt_request_id =>
+            {
+                question.id.connection = self.id;
+                Some(PromptFrame::Question(question))
+            }
+            WireFrame::QuestionRequest { question, .. } => {
+                self.send_json(&question::reply(question.id.number, None))
+                    .await?;
+                None
+            }
+            WireFrame::QuestionWithdrawn {
+                session_id: sid,
+                mut id,
+            } if sid == session_id && id.prompt == prompt_request_id => {
+                id.connection = self.id;
+                Some(PromptFrame::QuestionWithdrawn(id))
+            }
+            WireFrame::QuestionWithdrawn { .. } => None,
+            WireFrame::UnknownServerRequest { id, .. } => {
+                self.send_method_not_found(id).await?;
+                None
+            }
+            WireFrame::Response {
+                id,
+                reply: Reply::Prompt(reason),
+            } if id == prompt_request_id => Some(PromptFrame::Finished(reason)),
+            WireFrame::Error { id, error } if id == prompt_request_id => {
+                return Err(error.classify(
+                    &self.agent_name,
+                    &self.auth_hint,
+                    "session/prompt",
+                    &self.redactor,
+                ));
+            }
+            WireFrame::SignedOut => {
+                return Err(Problem::SignedOut {
+                    agent: self.agent_name.clone(),
+                    hint: self.auth_hint.clone(),
+                });
+            }
+            WireFrame::Eof => {
+                return Err(Problem::Failed(format!(
+                    "{} exited while handling ACP session/prompt.",
+                    self.agent_name
+                )));
+            }
+            WireFrame::ProtocolError(msg) => return Err(Problem::Failed(msg)),
+            WireFrame::Response { .. } | WireFrame::Error { .. } => None,
+        })
     }
 
     /// Send ACP `session/request_permission` `selected` outcome on the wire.
@@ -1568,11 +1589,31 @@ impl Connection {
         rpc_id: PermissionId,
         option_id: &str,
     ) -> Result<(), Problem> {
+        let rechecked = self.recheck_permission_reply().await?;
+        self.send_rechecked_permission_selected(rechecked, rpc_id, option_id)
+            .await
+    }
+
+    /// Revalidate the admitted launch and workspace for a permission reply. This is the costly
+    /// part of a reply, so a caller that must write the reply under a lock pays it first.
+    pub async fn recheck_permission_reply(&mut self) -> Result<Rechecked, Problem> {
+        self.outbound.recheck(None, &self.redactor).await
+    }
+
+    /// Send `selected` for a permission after [`Self::recheck_permission_reply`]. The grant is
+    /// still checked here, against the prompt as it is when the reply is written.
+    pub async fn send_rechecked_permission_selected(
+        &mut self,
+        rechecked: Rechecked,
+        rpc_id: PermissionId,
+        option_id: &str,
+    ) -> Result<(), Problem> {
         self.outbound
-            .send(
+            .send_rechecked(
+                rechecked,
                 &permission_selected_reply(rpc_id.wire, option_id),
                 &self.agent_name,
-                &self.redactor,
+                STDIN_WRITE_TIMEOUT,
                 || {
                     // Trust revalidation may take time. Check prompt completion after it, not
                     // before it, so an already-queued completion still wins over approval.
@@ -1690,28 +1731,30 @@ impl Connection {
         mut update: impl FnMut(SessionEvent),
     ) {
         self.clear_active_prompt();
-        // The grace bounds how long the agent stays silent, not how long the caller takes to
-        // keep what it sent: each final update restarts it, so a busy daemon recording one
-        // update does not cut off the next one the agent has already written. A slow
-        // authority recheck must not drop an answer either. A count, not a clock, ends an
-        // agent that keeps streaming after Stop.
-        for _ in 0..CANCEL_DRAIN_UPDATES {
+        // The grace bounds how long the agent stays silent: it restarts before each frame is
+        // awaited, so the time this side takes over a frame (recording an update, revalidating
+        // its authority to answer a late request, writing that answer) never counts against
+        // the agent, and an answer the agent is owed is always written before Stop settles.
+        // A count, not a clock, ends an agent that keeps sending after Stop.
+        for _ in 0..CANCEL_DRAIN_FRAMES {
+            let frame = tokio::select! {
+                biased;
+                () = tokio::time::sleep(PROMPT_CANCEL_GRACE) => break,
+                frame = self.next_raw_frame("session/prompt") => frame,
+            };
+            let Ok(frame) = frame else { break };
             match self
-                .next_prompt_frame_until(
-                    prompt_request_id,
-                    session_id,
-                    tokio::time::sleep(PROMPT_CANCEL_GRACE),
-                )
+                .prompt_frame(prompt_request_id, session_id, frame)
                 .await
             {
-                Ok(Continue(PromptFrame::Update(event))) => update(event),
-                Ok(Continue(PromptFrame::QuestionWithdrawn(_))) => {}
-                Ok(Continue(PromptFrame::Permission(req))) => {
+                Ok(None | Some(PromptFrame::QuestionWithdrawn(_))) => {}
+                Ok(Some(PromptFrame::Update(event))) => update(event),
+                Ok(Some(PromptFrame::Permission(req))) => {
                     if self.send_permission_cancelled(req.rpc_id).await.is_err() {
                         break;
                     }
                 }
-                Ok(Continue(PromptFrame::Question(question))) => {
+                Ok(Some(PromptFrame::Question(question))) => {
                     if self
                         .send_question_response(question.id, None)
                         .await
@@ -1720,7 +1763,7 @@ impl Connection {
                         break;
                     }
                 }
-                Ok(Break(()) | Continue(PromptFrame::Finished(_))) | Err(_) => break,
+                Ok(Some(PromptFrame::Finished(_))) | Err(_) => break,
             }
         }
     }

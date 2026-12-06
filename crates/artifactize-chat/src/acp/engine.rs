@@ -1443,6 +1443,18 @@ async fn process_pending_permissions(
         else {
             continue;
         };
+        // Revalidating the agent for the reply re-verifies its launch and workspace, which
+        // takes longer the busier the host is. Pay it only once a choice exists, and before the
+        // delivery holds the store's write lock: that lock's bound is for writing the reply.
+        if input
+            .receipts
+            .chat_permission_waits(input.session_id, &input.owner.token, &perm_id)
+            .await
+            .map_err(Failure::from)?
+        {
+            continue;
+        }
+        let rechecked = conn.recheck_permission_reply().await;
         let mut problem = None;
         let delivery = input
             .receipts
@@ -1456,7 +1468,14 @@ async fn process_pending_permissions(
                         .into_iter()
                         .find(|(shown, _)| *shown == option_id)
                         .map_or(option_id, |(_, agent)| agent);
-                    match conn.send_permission_selected(rpc_id, &agent_id).await {
+                    let sent = match rechecked {
+                        Ok(rechecked) => {
+                            conn.send_rechecked_permission_selected(rechecked, rpc_id, &agent_id)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match sent {
                         Ok(()) => true,
                         Err(error) => {
                             problem = Some(error);

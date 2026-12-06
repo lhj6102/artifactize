@@ -1065,6 +1065,33 @@ impl Receipts {
             .await
     }
 
+    /// Whether a permission of the turn this owner runs still waits for the person's choice. A
+    /// plain read without the write lock: a turn checks it before paying to revalidate its
+    /// agent for the reply.
+    pub(crate) async fn chat_permission_waits(
+        &self,
+        session_id: &SessionId,
+        owner_token: &str,
+        permission_id: &str,
+    ) -> Result<bool, String> {
+        let session_id = session_id.clone();
+        let owner_token = owner_token.to_owned();
+        let permission_id = permission_id.to_owned();
+        Ok(read(self, move |db| {
+            let status: Option<String> = db
+                .query_row(
+                    "SELECT status FROM chat_pending_permissions \
+                     WHERE session_id=?1 AND owner_token=?2 AND permission_id=?3",
+                    params![session_id, owner_token, permission_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(status.as_deref() == Some("PENDING"))
+        })
+        .await?
+        .unwrap_or(false))
+    }
+
     /// Deliver the person's choice to the agent: claim it (`SELECTED -> DELIVERING`) against the
     /// owner token and `stop_requested`, have `write` send `selected` with the chosen option, and
     /// record `DELIVERED` or `EXPIRED`, all in one `IMMEDIATE` transaction. The write lock is held
