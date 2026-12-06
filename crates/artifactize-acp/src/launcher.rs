@@ -2,7 +2,7 @@
 //! native image and every launch input are attested before consent and rebuilt at admission.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -100,17 +100,19 @@ impl Sources {
                 "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
             ));
         }
-        let mut repository: Vec<_> = enclosing
-            .into_iter()
-            .chain(identity.worktree_path.clone())
-            .collect();
+        let mut repository = Vec::new();
+        let mut add = |path| {
+            if workspace.as_ref() != Some(&path) && !repository.contains(&path) {
+                repository.push(path);
+            }
+        };
+        for path in enclosing.into_iter().chain(identity.worktree_path.clone()) {
+            add(path);
+        }
         if let Some(common) = &identity.common_dir {
-            repository.push(common.clone());
+            add(common.clone());
             for checkout in workspace::launch_worktrees(common)? {
-                let root = platform::canonicalize(&checkout.path)?;
-                if !repository.contains(&root) {
-                    repository.push(root);
-                }
+                add(platform::canonicalize(&checkout.path)?);
             }
         }
         Ok(Self {
@@ -120,17 +122,47 @@ impl Sources {
     }
 
     pub(crate) fn check(&self, path: &Path) -> Result<(), LaunchError> {
+        self.check_with(path, platform::is_within)
+    }
+
+    fn check_with(
+        &self,
+        path: &Path,
+        mut is_within: impl FnMut(&Path, &Path) -> bool,
+    ) -> Result<(), LaunchError> {
         let mut roots = self
             .workspace
             .iter()
             .map(|root| ("workspace", root))
             .chain(self.repository.iter().map(|root| ("repository", root)));
-        if let Some((kind, root)) = roots.find(|(_, root)| platform::is_within(path, root)) {
+        if let Some((kind, root)) = roots.find(|(_, root)| is_within(path, root)) {
             return Err(LaunchError::RepositorySource(format!(
                 "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and its repository.",
                 platform::path_text(path),
                 platform::path_text(root)
             )));
+        }
+        Ok(())
+    }
+
+    /// PATH often contains many entries with the same prefixes. Inspect each distinct
+    /// spelling once while still rejecting a repository anywhere in its alias chain.
+    fn check_search_path(&self, search: &OsStr) -> Result<(), LaunchError> {
+        let mut inspected = platform::paths::PathInspection::default();
+        let mut check =
+            |path: &Path| self.check_with(path, |path, root| inspected.is_within(path, root));
+        let mut checked = BTreeSet::new();
+        for directory in std::env::split_paths(search).filter(|directory| directory.is_absolute()) {
+            if !checked.insert(directory.as_os_str().to_owned()) {
+                continue;
+            }
+            check(&directory)?;
+            let target = platform::canonicalize(&directory)
+                .or_else(|_| platform::paths::resolve_target(&directory))?;
+            if target.as_os_str() != directory.as_os_str() {
+                check(&target)?;
+            }
+            platform::launch_source::check_aliases(&directory, &mut check)?;
         }
         Ok(())
     }
@@ -335,13 +367,7 @@ impl Launcher {
             sources.check_explicit_operands(value)?;
         }
         if let Some(search) = platform::environment::lookup(env, "PATH") {
-            for directory in
-                std::env::split_paths(search).filter(|directory| directory.is_absolute())
-            {
-                sources.check(&directory)?;
-                sources.check(&platform::paths::resolve_target(&directory)?)?;
-                platform::launch_source::check_aliases(&directory, |alias| sources.check(alias))?;
-            }
+            sources.check_search_path(search)?;
         }
         Self::open(
             spec,

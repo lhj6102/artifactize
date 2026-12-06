@@ -1,4 +1,6 @@
-pub use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
+pub use artifactize_foundation::platform::paths::{
+    PathInspection, canonical_target, resolve_target,
+};
 use std::{
     io,
     path::{Path, PathBuf},

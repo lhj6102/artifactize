@@ -44,17 +44,17 @@ pub(crate) fn open_absolute(path: &Path) -> io::Result<File> {
 /// repository link which in turn points back outside. A package cannot supply that hop.
 pub(crate) fn check_aliases<E: From<io::Error>>(
     path: &Path,
-    check: impl Fn(&Path) -> Result<(), E>,
+    mut check: impl FnMut(&Path) -> Result<(), E>,
 ) -> Result<(), E> {
     // Refuse unusually indirect paths or a cycle introduced after canonicalization.
     const MAX_ALIAS_HOPS: usize = 128;
     let mut remaining = MAX_ALIAS_HOPS;
-    visit_aliases(path, &check, &mut remaining)
+    visit_aliases(path, &mut check, &mut remaining)
 }
 
 fn visit_aliases<E: From<io::Error>>(
     path: &Path,
-    check: &impl Fn(&Path) -> Result<(), E>,
+    check: &mut impl FnMut(&Path) -> Result<(), E>,
     hops: &mut usize,
 ) -> Result<(), E> {
     let prefixes: Vec<_> = path.ancestors().collect();

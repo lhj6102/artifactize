@@ -1,6 +1,7 @@
 //! Normalize a location, including a suffix not yet present on disk.
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     io,
     path::{Component, Path, PathBuf},
@@ -218,22 +219,80 @@ fn push_name(path: &mut PathBuf, name: &OsStr) {
     path.as_mut_os_string().push(name);
 }
 
+fn path_identity(path: &Path) -> Option<super::private::FileIdentity> {
+    super::files::open_directory(path)
+        .or_else(|_| {
+            super::files::canonicalize(path).and_then(|path| super::files::open_regular(&path))
+        })
+        .and_then(|file| super::private::file_identity(&file))
+        .ok()
+}
+
 /// Compare opened identities when both exist, or their resolved location keys otherwise.
 pub fn paths_equal(left: &Path, right: &Path) -> bool {
     if left.as_os_str() == right.as_os_str() {
         return true;
     }
-    let identity = |path: &Path| {
-        super::files::open_directory(path)
-            .or_else(|_| {
-                super::files::canonicalize(path).and_then(|path| super::files::open_regular(&path))
-            })
-            .and_then(|file| super::private::file_identity(&file))
-    };
-    match (identity(left), identity(right)) {
-        (Ok(left), Ok(right)) => left == right,
+    match (path_identity(left), path_identity(right)) {
+        (Some(left), Some(right)) => left == right,
         _ => canonical_target(left)
             .is_ok_and(|left| canonical_target(right).is_ok_and(|right| left == right)),
+    }
+}
+
+/// Native containment observations for one operation on a group of paths. This does not
+/// confer a lease: discard it before starting another operation or giving paths to a child.
+#[derive(Default)]
+pub struct PathInspection {
+    identities: BTreeMap<OsString, Option<super::private::FileIdentity>>,
+    locations: BTreeMap<OsString, Option<PathBuf>>,
+}
+
+impl PathInspection {
+    /// Include the root itself, comparing by native identity even when an ancestor's
+    /// spelling differs. Shared ancestors and roots are opened once per inspection.
+    pub fn is_within(&mut self, path: &Path, root: &Path) -> bool {
+        self.is_within_with(path, root, path_identity)
+    }
+
+    fn is_within_with(
+        &mut self,
+        path: &Path,
+        root: &Path,
+        identity: impl Fn(&Path) -> Option<super::private::FileIdentity>,
+    ) -> bool {
+        path.ancestors()
+            .any(|ancestor| ancestor.as_os_str() == root.as_os_str())
+            || path.ancestors().any(|ancestor| {
+                let candidate = self.identity(ancestor, &identity);
+                let root_id = self.identity(root, &identity);
+                match (candidate, root_id) {
+                    (Some(candidate), Some(root_id)) => candidate == root_id,
+                    _ => {
+                        for path in [ancestor, root] {
+                            self.locations
+                                .entry(path.as_os_str().to_owned())
+                                .or_insert_with(|| canonical_target(path).ok());
+                        }
+                        self.locations[ancestor.as_os_str()]
+                            .as_ref()
+                            .is_some_and(|key| {
+                                Some(key) == self.locations[root.as_os_str()].as_ref()
+                            })
+                    }
+                }
+            })
+    }
+
+    fn identity(
+        &mut self,
+        path: &Path,
+        read: impl FnOnce(&Path) -> Option<super::private::FileIdentity>,
+    ) -> Option<super::private::FileIdentity> {
+        *self
+            .identities
+            .entry(path.as_os_str().to_owned())
+            .or_insert_with(|| read(path))
     }
 }
 
