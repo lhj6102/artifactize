@@ -6,6 +6,7 @@ import { SevereServiceError } from "webdriverio";
 import type { BatchLifecycle } from "./batch-lifecycle.ts";
 import { checkE2eApp, readCandidate } from "./build.ts";
 import { selectedScenarios } from "./catalog.ts";
+import { antigravityEvidence } from "./fixtures/antigravity.ts";
 import { own, type Owned } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
 import { appsAtOnce, displayEnvironment, displayScreenshot, fallbackImage, fallbackImageEnvironment, samePath, setVariable, startupImage, variable, type Environment } from "./platform.ts";
@@ -246,7 +247,13 @@ export const config = {
     const shown = (globalThis as { browser?: WebdriverIO.Browser }).browser;
     const last = nativePath(context.root, LAST_WINDOW);
     const ended = shown?.sessionId === undefined && exists(last);
-    await keepEvidence(variable("DESKTOP_TEST_SCENARIO") ?? "", context.evidence, failure, ended ? readBytes(last) : shown);
+    const id = variable("DESKTOP_TEST_SCENARIO") ?? "";
+    let fixture = "";
+    if (id === "terminal-chat-and-agent-update") {
+      try { fixture = `\n--- Antigravity fixture timestamps ---\n${JSON.stringify(antigravityEvidence(context.fixture), null, 2)}`; }
+      catch { fixture = "\nCould not read Antigravity fixture timestamps."; }
+    }
+    await keepEvidence(id, context.evidence, failure + fixture, ended ? readBytes(last) : shown);
   },
   mochaOpts: { timeout: Math.max(...selected.map((item) => item.timeout ?? 180000)) },
 };
