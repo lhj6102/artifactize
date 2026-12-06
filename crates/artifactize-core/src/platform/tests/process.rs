@@ -207,12 +207,6 @@ impl Drop for Left {
         // only stops at the watchdog.
         let killed = std::time::Instant::now();
         while !crate::test_os::gone(pid) && killed.elapsed() < WATCHDOG {
-            // On Linux this test process can adopt the deliberately detached fixture.
-            #[cfg(target_os = "linux")]
-            // SAFETY: `pid` is our recorded fixture; waitpid cannot reap a non-child.
-            unsafe {
-                libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
-            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -222,7 +216,7 @@ impl Drop for Left {
 // breakaway, as the run's does, keeps every descendant in it.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn output_a_process_outside_the_session_still_holds_is_named_and_the_exit_is_kept() {
+async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
     let scratch = crate::test_os::tempdir();
     let record = scratch.path().join("left");
     // Declared after `scratch`, so it is dropped first.
@@ -234,33 +228,63 @@ async fn output_a_process_outside_the_session_still_holds_is_named_and_the_exit_
         env: BTreeMap::from([("PATH".into(), crate::test_os::path())]),
         timeout: WATCHDOG,
     };
-    let (armed, grace_armed) = oneshot::channel();
-    PIPE_GRACE_ARMED.set(Some(armed));
+    // macOS may lose a descendant outside the command's session. Keep exercising
+    // the capture deadline there; on Linux the reaper owns even that descendant.
+    #[cfg(target_os = "macos")]
+    let grace_armed = {
+        let (armed, grace_armed) = oneshot::channel();
+        PIPE_GRACE_ARMED.set(Some(armed));
+        grace_armed
+    };
     let cancellation = CancellationToken::new();
     let work = process::run(command, cancellation.clone(), |_| async { Ok(()) });
     crate::test_os::scoped(cancellation, work, async move |running| {
-        busy(async {
-            tokio::select! {
-                armed = grace_armed => armed.unwrap(),
-                outcome = &mut *running => panic!("run ended before the pipe grace: {outcome:?}"),
-            }
-        })
-        .await;
-        tokio::time::advance(process::OUTPUT_CLOSE_GRACE).await;
-        let result = running.await.unwrap();
-        use crate::tools::human::log::Stream::{Stderr, Stdout};
-        let Err(process::Error::Capture(error)) = result else {
-            panic!("the held pipes must fail the capture: {result:?}");
-        };
-        assert!(error.output.status.success());
-        assert_eq!(error.output.stdout, b"done");
-        assert!(matches!(
-            error.failures.as_slice(),
-            [
-                (Stdout, process::StreamFailure::Open),
-                (Stderr, process::StreamFailure::Open)
-            ]
-        ));
+        #[cfg(target_os = "linux")]
+        {
+            // A broken cleanup must not hold the test with its virtual clock stopped.
+            let deadline = std::time::Instant::now() + WATCHDOG;
+            let result = busy(async {
+                tokio::select! {
+                    result = &mut *running => Some(result),
+                    () = async {
+                        while std::time::Instant::now() < deadline {
+                            tokio::task::yield_now().await;
+                        }
+                    } => None,
+                }
+            })
+            .await
+            .expect("the owned descendant must not hold the pipes open")
+            .unwrap()
+            .unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"done");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            busy(async {
+                tokio::select! {
+                    armed = grace_armed => armed.unwrap(),
+                    outcome = &mut *running => panic!("run ended before the pipe grace: {outcome:?}"),
+                }
+            })
+            .await;
+            tokio::time::advance(process::OUTPUT_CLOSE_GRACE).await;
+            let result = running.await.unwrap();
+            use crate::tools::human::log::Stream::{Stderr, Stdout};
+            let Err(process::Error::Capture(error)) = result else {
+                panic!("the held pipes must fail the capture: {result:?}");
+            };
+            assert!(error.output.status.success());
+            assert_eq!(error.output.stdout, b"done");
+            assert!(matches!(
+                error.failures.as_slice(),
+                [
+                    (Stdout, process::StreamFailure::Open),
+                    (Stderr, process::StreamFailure::Open)
+                ]
+            ));
+        }
     })
     .await;
 }
