@@ -16,7 +16,7 @@ globalThis.ResizeObserver ??= class {
 afterEach(() => { cleanup(); clearMocks(); });
 
 const row = (id: string, project = "app"): ReviewMatch => ({
-  id, target: { run: "run-a", node: `e:${id}/signoff` }, waitingRuns: ["run-a"], title: `${id}/signoff`, eval: `${id}/signoff`,
+  id, target: { run: "run-a", node: `e:${id}/signoff`, artifact: `a:${id}` }, waitingRuns: ["run-a"], title: `${id}/signoff`, eval: `${id}/signoff`,
   worktree: `/${project}`, project, projectKey: `/${project}`, branch: "main", age: "now",
   mark: { status: "WAITING_HUMAN", glyph: "▶" }, claimant: null, mine: false,
 });

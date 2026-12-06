@@ -2021,7 +2021,10 @@ export type ReviewPoint = {
 
 export type ReviewTarget = {
 	run: string,
+	/**  The reviewed eval's node in the Run's graph. */
 	node: string,
+	/**  The node of the Artifact that declares that eval, which Verify opens with it. */
+	artifact: string,
 };
 
 export type Row = {

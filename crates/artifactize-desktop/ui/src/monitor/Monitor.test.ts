@@ -98,7 +98,7 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
         case "human_search":
           return {
             reviews: snapshot().waiting.map((row) => ({
-              id: row.id, target: { run: "run-0", node: "e:release/signoff" }, title: row.title, eval: row.eval,
+              id: row.id, target: { run: "run-0", node: "e:release/signoff", artifact: "a:release" }, title: row.title, eval: row.eval,
               worktree: "/app", project: row.project, branch: row.branch, age: row.age, mark: row.mark, claimant: null, mine: false,
             })),
             next: null,
