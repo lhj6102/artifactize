@@ -107,7 +107,6 @@ pub(crate) struct AcpTurnInput<'a> {
 /// Execute one ACP Chat turn with full Trust, Pool, MCP relays, Permission CAS,
 /// and secret redaction guarantees.
 pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -> AcpTurnOutcome {
-    let trace = artifactize_acp::platform::e2e_trace::Phase::begin("daemon ACP turn");
     let current_warm_owner = match WarmOwner::current() {
         Ok(owner) => owner,
         Err(error) => {
@@ -296,7 +295,6 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
 
     // Re-verify executable hash, Workspace Trust, and live quiescence right before warm reuse
     // or fresh spawn (`C-TRUST-BEFORE-WORKTREE`, `C-ONE-TURN-OWNERSHIP`).
-    trace.mark("relays ready; opening child");
     let (mut child, is_fresh_child) = match child {
         Some(warm) => {
             let launch = input.launch.clone();
@@ -405,7 +403,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     )
     .await;
 
-    let outcome = match turn_res {
+    match turn_res {
         Ok(completed) => {
             if completed.can_park_warm {
                 child.mark_quiescent(Some(completed.remote_session_id));
@@ -472,9 +470,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 warm_owner: None,
             }
         }
-    };
-    trace.done();
-    outcome
+    }
 }
 
 struct CompletedTurn {
@@ -571,7 +567,6 @@ async fn execute_on_child(
     redactor: StreamRedactor,
     recorder: &mut Recorder,
 ) -> Result<CompletedTurn, (Failure, bool)> {
-    let trace = artifactize_acp::platform::e2e_trace::Phase::begin("daemon execute on child");
     let cancel = input.turn_cancel;
     if cancel.is_cancelled() {
         return Err((Failure::cancelled(), false));
@@ -599,7 +594,6 @@ async fn execute_on_child(
     }
 
     let skills = input.skills.index(&crate::inventory(input.state));
-    trace.mark("child initialized");
     // 2. Open session: try `session/load` when eligible, otherwise `session/new` (+ Handoff).
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
@@ -745,7 +739,6 @@ async fn execute_on_child(
         }
     }
 
-    trace.mark("session opened and binding saved");
     // 3. Apply configOptions in dependency order (model -> mode -> thought_level -> rest).
     // Aborts on mode mismatch before `session/prompt` (never silently downgrades approval level).
     let applied = tokio::select! {
@@ -757,7 +750,6 @@ async fn execute_on_child(
             res.map_err(|p| (Failure::from(p), false))?
         }
     };
-    trace.mark("configuration applied");
     let mut state = TurnAccumulator::new(input.launch.name().to_owned());
     for notice in &applied.notices {
         state.record_config_fallback(recorder, &redactor, notice);
@@ -898,7 +890,6 @@ async fn execute_on_child(
             }
         }
     };
-    trace.mark("prompt sent; entering receive loop");
     remaining_budget = remaining_budget.saturating_sub(prompt_started.elapsed());
 
     // 6. Main event loop: streams updates, handles VerifyBridge tool calls, handles SQLite
@@ -1015,7 +1006,6 @@ async fn execute_on_child(
                 }
             }
             Ok(Continue(PromptFrame::Update(event))) => {
-                trace.mark("received update");
                 // The turn runs under the mode the user chose, or not at all.
                 let changed = match &event {
                     SessionEvent::ConfigOptionsUpdated { options } => {
@@ -1055,7 +1045,6 @@ async fn execute_on_child(
                 );
             }
             Ok(Continue(PromptFrame::Permission(req))) => {
-                trace.mark("received permission request");
                 if let Err(error) = admit_permission(
                     input,
                     &mut child.connection,
@@ -1196,7 +1185,6 @@ async fn execute_on_child(
             }
             let can_park_warm =
                 permissions_quiescent && !question_was_open && input.plugins.is_empty();
-            trace.done();
             Ok(CompletedTurn {
                 answer: bounded_answer,
                 remote_session_id: opened.session_id,

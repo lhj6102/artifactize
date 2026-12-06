@@ -536,7 +536,6 @@ impl Script<'_> {
         sources: &Sources,
         stage: Option<&Path>,
     ) -> Result<Launcher, LaunchError> {
-        let trace = platform::e2e_trace::Phase::begin("script entrypoint");
         let entry = sources.resolve(&self.entry)?;
         let (runtime_path, interpreter_config) = match self.runtime {
             Runtime::Node => (self.runtime_path, Vec::new()),
@@ -556,11 +555,8 @@ impl Script<'_> {
             return Err(UNSUPPORTED.into());
         }
         let executable = snapshot(&runtime_path, image)?;
-        trace.mark("interpreter hashed");
         platform::runtime_inputs::native(&runtime_path, &executable.sha256())?;
-        trace.mark("bootstrap inputs verified");
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
-        trace.mark("stage parent checked");
         let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v3");
         snapshot.field(match self.runtime {
@@ -664,7 +660,6 @@ impl Script<'_> {
             executable_sha256: digest,
             args_hash: trust::hash_args(args),
         };
-        trace.done();
         Ok(Launcher {
             fingerprint,
             executable,

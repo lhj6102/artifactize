@@ -9,8 +9,8 @@ import { selectedScenarios } from "./catalog.ts";
 import { own, type Owned } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
 import { appsAtOnce, displayEnvironment, displayScreenshot, fallbackImage, fallbackImageEnvironment, samePath, setVariable, startupImage, variable, type Environment } from "./platform.ts";
-import { asNativePath, copyFile, embeddedPorts, exists, makeDirectory, nativePath, readBytes, readJson, suitePath, writeJson, writeText } from "./portable.ts";
-import { ACP_TRACE, APPS_UNRELEASED, COMPLETED, LAST_WINDOW, keepEvidence, type Context } from "./scenario.ts";
+import { asNativePath, embeddedPorts, exists, makeDirectory, nativePath, readBytes, readJson, suitePath, writeJson, writeText } from "./portable.ts";
+import { APPS_UNRELEASED, COMPLETED, LAST_WINDOW, keepEvidence, type Context } from "./scenario.ts";
 
 const candidate = readCandidate();
 const selected = selectedScenarios(JSON.parse(variable("DESKTOP_TEST_BATCH") ?? "[]") as string[]);
@@ -40,8 +40,6 @@ const scenarioPorts = new Map<string, number>();
 const scenarioStates = new Map<string, { state: Context["root"]; fallback: Context["root"] }>();
 let observeService: (() => Service[]) | undefined;
 const workers = new Map<string, { id: string; restarted: boolean }>();
-// Temporary diagnostics for the four journeys that need a native ACP timeline.
-const tracing = new Set(["settings-antigravity", "terminal-chat-and-agent-update", "chat-side", "chat-agent-run"]);
 
 /** WDIO can log an ordinary service error without propagating it to the batch result. */
 export function trackServiceShutdown(owner: BatchLifecycle, services: () => Service[]): void {
@@ -81,16 +79,6 @@ async function finishTeardown(owner: BatchLifecycle): Promise<void> {
       const failure = new Error(`the Tauri service failed to stop the apps of the batch (${selected.map((each) => each.id).join(", ")}) once ${selected[index].id}'s flow had ended`, { cause: serviceFailure });
       await keepEvidence(selected[index].id, nativePath(evidence, selected[index].id), inspect(failure, { depth: null }), windows[index]).catch((cause: unknown) => failures.push(cause));
     }
-  }
-  for (const [index, scope] of scopes.entries()) {
-    const id = selected[index].id;
-    const trace = nativePath(scope.root, ACP_TRACE);
-    if (!exists(trace)) continue;
-    try {
-      copyFile(trace, nativePath(output, `${id}-${ACP_TRACE}`));
-      const failed = nativePath(evidence, id);
-      if (exists(nativePath(failed, "failure.txt"))) copyFile(trace, nativePath(failed, ACP_TRACE));
-    } catch (error) { failures.push(error); }
   }
   // The filesystem may allow removing files while a live app still uses them.
   if (!stopped) throw new AggregateError(failures, "apps not released; scenario inputs kept");
@@ -179,13 +167,7 @@ export const config = {
           const input = await item.prepare(scope);
           // An app that quits in order records it there (exitsBy): a crash does not.
           const exits = makeDirectory(nativePath(scope.root, "app-exits"));
-          const env: Environment = { ...environment(input.fixture), ...displayEnvironment(), ARTIFACTIZE_NO_UPDATE_CHECK: "1", ARTIFACTIZE_E2E_EXIT_DIR: exits, ...input.env };
-          if (tracing.has(item.id)) {
-            const trace = nativePath(scope.root, ACP_TRACE);
-            writeText(trace, "");
-            env.ARTIFACTIZE_E2E_ACP_TRACE = trace;
-            env.DESKTOP_TEST_AGY_TRACE = trace;
-          }
+          const env = { ...environment(input.fixture), ...displayEnvironment(), ARTIFACTIZE_NO_UPDATE_CHECK: "1", ARTIFACTIZE_E2E_EXIT_DIR: exits, ...input.env };
           const app = asNativePath(input.app ?? candidate.app);
           if (!samePath(app, candidate.app)) checkE2eApp(app, scope.root, env);
           return { scope, input, env, app };

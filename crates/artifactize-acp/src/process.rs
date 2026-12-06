@@ -333,7 +333,6 @@ async fn spawn_isolated_with<T, F>(
 where
     F: Future<Output = io::Result<T>>,
 {
-    let trace = platform::e2e_trace::Phase::begin("isolated native launch");
     let spec = spec.clone();
     let (launch_args, version_args) = match arguments {
         Arguments::Launch(args) => (args.to_vec(), None),
@@ -352,12 +351,9 @@ where
                         version,
                     }
                 });
-        let inspecting = platform::e2e_trace::Phase::begin("isolated launch inspection");
         let sources = Sources::discover(worktree.as_deref())?;
-        inspecting.mark("source roots checked");
         let launcher = Launcher::plan(&spec, arguments, &probe_path, &sources, &env, true)
             .map_err(io::Error::other)?;
-        inspecting.done();
         Ok::<_, io::Error>((
             launcher.executable,
             launcher.args,
@@ -366,17 +362,13 @@ where
         ))
     })
     .await??;
-    trace.mark("plan ready");
     args.extend_from_slice(session_args);
     let script = stage.as_ref();
-    let registered = |admission| {
-        trace.mark("native child created");
-        async move {
-            if let Some(script) = script {
-                Stage::verify_async(script).await?;
-            }
-            before_admit(admission).await
+    let registered = |admission| async move {
+        if let Some(script) = script {
+            Stage::verify_async(script).await?;
         }
+        before_admit(admission).await
     };
     let (child, binding) = Launch {
         executable,
@@ -386,9 +378,7 @@ where
         environment,
     }
     .spawn_native_registered(console, registered)
-    .await
-    .inspect_err(|error| trace.io_error(error))?;
-    trace.done();
+    .await?;
     Ok((
         IsolatedChild {
             child,

@@ -176,7 +176,6 @@ pub async fn status(
     repo: Option<&std::path::Path>,
     inventory: &Inventory,
 ) -> Status {
-    let trace = platform::e2e_trace::Phase::begin("agent status");
     let Ok(preset) = preset(agent) else {
         // A Registry or custom agent is signed in when its Chat answers.
         return Status::of(probe_status(agent, acp, repo, inventory).await);
@@ -185,15 +184,12 @@ pub async fn status(
         Ok(found) => found,
         Err(status) => return *status,
     };
-    trace.mark("CLI version checked");
     let state = match preset.agent().sign_in {
         SignIn::Commands { status, .. } => command_status(preset, status, repo, inventory).await,
         SignIn::Acp { .. } | SignIn::Terminal { .. } => {
             probe_status(agent, acp, repo, inventory).await
         }
     };
-    trace.mark("sign-in probe answered");
-    trace.done();
     Status {
         path: Some(path),
         version,
@@ -389,7 +385,6 @@ pub async fn login_with(
     inventory: &Inventory,
     show: impl FnOnce(&Prompt),
 ) -> Result<(), String> {
-    let trace = platform::e2e_trace::Phase::begin("CLI sign-in");
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     let preset = preset(agent)?;
     let name = preset.agent().name;
@@ -410,7 +405,6 @@ pub async fn login_with(
             State::TooOld { error } | State::Failed { error } => error,
             _ => format!("{name} cannot sign in."),
         })?;
-    trace.mark("CLI version checked");
     let spec = AgentSpec::of_cli(preset);
     let redactor = inventory.stream_with(spec.known_secrets());
     let login_dir = crate::workspace::isolated_probe("artifactize-acp-login-", repo)
@@ -425,7 +419,6 @@ pub async fn login_with(
     )
     .await
     .map_err(|error| redactor.redact_all(&format!("Cannot start {name}: {error}.")))?;
-    trace.mark("login child returned from spawn");
     let input = cli.stdin().take().expect("sign-in stdin is piped");
     let mut output = ProgramLines::new(
         BufReader::new(cli.stdout().take().expect("sign-in stdout is piped")),
@@ -518,7 +511,6 @@ pub async fn login_with(
     result?;
     cli.release()
         .map_err(|_| format!("Cannot release the finished {name} sign-in."))?;
-    trace.done();
     Ok(())
 }
 
