@@ -83,7 +83,7 @@ export const LIGHTS: Record<Light, { icon: IconName; colour: string }> = {
   run: { icon: "run", colour: "--running" },
   reused: { icon: "reused", colour: "--reused" },
   checking: { icon: "checking", colour: "--checking" },
-  unchecked: { icon: "checking", colour: "--ink-2" },
+  unchecked: { icon: "notrun", colour: "--ink-2" },
 };
 
 /** A status's icon: each its own silhouette. */
