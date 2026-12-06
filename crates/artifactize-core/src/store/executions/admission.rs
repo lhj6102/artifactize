@@ -301,27 +301,6 @@ pub(super) fn available(
     Ok(None)
 }
 
-pub(super) async fn open_read_only(
-    state: &std::path::Path,
-) -> Result<Option<tokio_rusqlite::Connection>, String> {
-    let state = crate::workspace::canonical_target(state).map_err(|e| e.to_string())?;
-    store::receipts::check_files(&state)?;
-    if !state
-        .join(store::DATABASE)
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(None);
-    }
-    tokio_rusqlite::Connection::open_with_flags(
-        state.join(store::DATABASE),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .await
-    .map(Some)
-    .map_err(|e| e.to_string())
-}
-
 /// Read the latest completed record or the live owner of each key without creating or
 /// changing the database.
 impl Receipts {

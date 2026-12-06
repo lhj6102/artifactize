@@ -1,10 +1,15 @@
 //! A native Pi RPC peer that loads the supplied extension entry and uses real stdio MCP.
 
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde_json::{Value, json};
 
-use super::{PluginPeer, Result, receive, record, send};
+use super::{PluginPeer, Result, exit_with_fixture, receive, record, send, skill_loader};
 
 pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
     let observations = PathBuf::from(paths);
@@ -12,47 +17,44 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
         .append(true)
         .create(true)
         .open(&observations)?;
-    let workspace = std::env::current_dir()?;
+    exit_with_fixture(&observations);
     let config = PathBuf::from(std::env::var_os("PI_CODING_AGENT_DIR").ok_or("Missing Pi config")?);
-    let servers: Vec<(String, Value)> = match args {
-        [mode, rpc] if mode == "--mode" && rpc == "rpc" => Vec::new(),
+    let (servers, notifications) = match args {
+        [mode, rpc] if mode == "--mode" && rpc == "rpc" => (Vec::new(), Vec::new()),
         [mode, rpc, extension, path]
             if mode == "--mode" && rpc == "rpc" && extension == "--extension" =>
         {
-            let path = PathBuf::from(path).canonicalize()?;
-            if path.starts_with(workspace.canonicalize()?)
-                || path.starts_with(config.canonicalize()?)
-            {
-                return Err(
-                    "Pi received extension code from the workspace or its own configuration".into(),
-                );
+            let node = std::env::var_os("CHAT_FIXTURE_NODE")
+                .ok_or("Missing JavaScript engine for Pi extension")?;
+            let host = config.join("pi_extension.mjs");
+            let mcp = if config.join("old-pi-fixture").is_file() {
+                "unavailable"
+            } else {
+                "available"
+            };
+            let result = Command::new(node).arg(host).arg(path).arg(mcp).output()?;
+            if !result.status.success() {
+                return Err(format!(
+                    "Pi's extension host could not load the JavaScript: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                )
+                .into());
             }
-            record(
-                &mut observations_file,
-                json!({"role":"pi-extension", "path":path}),
-            )?;
-            let source = fs::read_to_string(path)?;
-            if !source.contains("pi.registerMcpServer(name, config)") {
-                return Err("Pi received no native MCP registrations".into());
-            }
-            let literal = source
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("const configEntries = JSON.parse(")?
-                        .strip_suffix(");")
-                })
-                .ok_or("No extension entries")?;
-            serde_json::from_str(&serde_json::from_str::<String>(literal)?)?
+            let outcome: Value = serde_json::from_slice(&result.stdout)?;
+            (
+                serde_json::from_value::<Vec<(String, Value)>>(outcome["servers"].clone())?,
+                serde_json::from_value::<Vec<String>>(outcome["notifications"].clone())?,
+            )
         }
         _ => return Err("Expected Pi RPC, with at most one ephemeral extension".into()),
     };
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    if !servers.is_empty() && !config.join("old-pi-fixture").exists() {
+    for message in notifications {
         send(
             &mut output,
             json!({"type":"extension_ui_request", "id":"mcp-fixture",
-            "method":"notify", "message":"Artifactize Chat MCP relays registered"}),
+            "method":"notify", "message":message}),
         )?;
     }
     let model = json!({"provider":"fixture", "id":"local-model"});
@@ -73,20 +75,44 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
             "success":true, "data":data}),
         )?;
         if command == "prompt" {
-            let (name, config) = servers
+            record(&mut observations_file, json!({"role":"pi-prompt"}))?;
+            let mut task_result = None;
+            let mut skill_result = None;
+            for (name, config) in servers
                 .iter()
-                .find(|(_, config)| config["exposure"] == "direct")
-                .ok_or("Pi has no directly exposed Chat plugins")?;
-            let (mut peer, tools) = PluginPeer::discover(config)?;
-            let tool = tools
-                .iter()
-                .find(|tool| tool["description"] == "Fixture Task")
-                .ok_or("Pi did not discover the fixture tool")?;
-            let result = peer.call(&tool["name"], json!({}))?;
-            record(
-                &mut observations_file,
-                json!({"role":"pi-plugin-result", "server":name, "text":result}),
-            )?;
+                .filter(|(_, config)| config["exposure"] == "direct")
+            {
+                let (mut peer, tools) = PluginPeer::discover(config)?;
+                for tool in &tools {
+                    if tool["description"] == "Fixture Task" {
+                        let result = peer.call(&tool["name"], json!({}))?;
+                        fs::write(
+                            observations.with_extension("pi-relay"),
+                            serde_json::to_vec(config)?,
+                        )?;
+                        record(
+                            &mut observations_file,
+                            json!({"role":"pi-plugin-result", "server":name, "text":result}),
+                        )?;
+                        task_result = Some(result);
+                    } else if skill_loader(&tool["inputSchema"]) {
+                        let result = peer.call(
+                            &tool["name"],
+                            json!({"plugin":"fixture", "skill":"pi-checkout"}),
+                        )?;
+                        record(
+                            &mut observations_file,
+                            json!({"role":"pi-skill-result", "server":name, "text":result}),
+                        )?;
+                        skill_result = Some(result);
+                    }
+                }
+            }
+            let result = format!(
+                "{}; {}",
+                task_result.ok_or("Pi did not discover its configured tool")?,
+                skill_result.ok_or("Pi did not discover its configured skill reader")?
+            );
             send(
                 &mut output,
                 json!({"type":"message_update", "assistantMessageEvent":{
@@ -99,6 +125,16 @@ pub fn rpc(args: &[OsString], paths: OsString) -> Result<()> {
             )?;
             send(&mut output, json!({"type":"agent_settled"}))?;
         }
+    }
+    Ok(())
+}
+
+pub fn assert_retired(registration: &Path) -> Result<()> {
+    let config = serde_json::from_slice(&fs::read(registration)?)?;
+    if PluginPeer::discover(&config).is_ok() {
+        return Err(
+            "MCP Initialize and List Tools still work on the completed turn's relay".into(),
+        );
     }
     Ok(())
 }

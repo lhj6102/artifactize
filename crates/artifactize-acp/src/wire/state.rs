@@ -8,7 +8,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::Deserialize;
@@ -93,8 +96,16 @@ pub(super) fn is_state(event: &SessionEvent) -> bool {
 
 /// The reports of one connection, shared by its stdout reader and whoever follows them.
 pub(super) struct Reported {
-    sessions: Mutex<VecDeque<(String, SessionState)>>,
+    sessions: Mutex<VecDeque<(String, Report)>>,
     changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct Report {
+    pending: SessionState,
+    // The display follower consumes `pending`; the next prompt still needs the latest idle
+    // config changes to verify the chosen mode before writing session/prompt.
+    idle_config: SessionState,
 }
 
 impl Default for Reported {
@@ -107,25 +118,66 @@ impl Default for Reported {
 }
 
 impl Reported {
-    /// Fold one report in receive order and wake the follower.
-    pub(super) fn fold(&self, session_id: &str, event: &SessionEvent, idle: bool) {
-        {
-            let mut sessions = self.sessions.lock().expect("ACP session reports lock");
-            let state = match sessions.iter().position(|(id, _)| id == session_id) {
-                Some(index) => {
-                    let entry = sessions.remove(index).expect("reported session entry");
-                    sessions.push_front(entry);
-                    &mut sessions[0].1
-                }
-                None => {
-                    sessions.push_front((session_id.to_owned(), SessionState::default()));
-                    sessions.truncate(MAX_SESSIONS);
-                    &mut sessions[0].1
-                }
-            };
-            state.fold(event, idle);
+    fn fold_locked(
+        sessions: &mut VecDeque<(String, Report)>,
+        session_id: &str,
+        event: &SessionEvent,
+        idle: bool,
+    ) {
+        if let Some(index) = sessions.iter().position(|(id, _)| id == session_id) {
+            let entry = sessions.remove(index).expect("reported session entry");
+            sessions.push_front(entry);
+        } else {
+            sessions.push_front((session_id.to_owned(), Report::default()));
+            sessions.truncate(MAX_SESSIONS);
         }
+        let report = &mut sessions[0].1;
+        report.pending.fold(event, idle);
+        if idle
+            && matches!(
+                event,
+                SessionEvent::ConfigOptionsUpdated { .. } | SessionEvent::ModeChanged { .. }
+            )
+        {
+            report.idle_config.fold(event, true);
+        }
+    }
+
+    /// Fold a queued state report when parking a connection.
+    pub(super) fn fold(&self, session_id: &str, event: &SessionEvent, idle: bool) {
+        Self::fold_locked(
+            &mut self.sessions.lock().expect("ACP session reports lock"),
+            session_id,
+            event,
+            idle,
+        );
         self.changed.send_replace(());
+    }
+
+    pub(super) fn receive(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        engaged: &AtomicBool,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().expect("ACP session reports lock");
+        let idle = !engaged.load(Ordering::SeqCst);
+        Self::fold_locked(&mut sessions, session_id, event, idle);
+        drop(sessions);
+        self.changed.send_replace(());
+        idle
+    }
+
+    pub(super) fn engage(
+        &self,
+        session_id: &str,
+        engaged: &AtomicBool,
+        known: &[ConfigOption],
+    ) -> Option<Vec<ConfigOption>> {
+        let mut sessions = self.sessions.lock().expect("ACP session reports lock");
+        engaged.store(true, Ordering::SeqCst);
+        let (_, report) = sessions.iter_mut().find(|(id, _)| id == session_id)?;
+        std::mem::take(&mut report.idle_config).options_over(known)
     }
 
     pub(super) fn follow(self: &Arc<Self>) -> StateFollow {
@@ -156,7 +208,7 @@ impl StateFollow {
             .lock()
             .expect("ACP session reports lock");
         let index = sessions.iter().position(|(id, _)| id == session_id)?;
-        let (_, state) = sessions.remove(index)?;
+        let state = std::mem::take(&mut sessions[index].1.pending);
         (!state.is_empty()).then_some(state)
     }
 }

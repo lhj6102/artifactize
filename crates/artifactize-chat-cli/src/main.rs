@@ -162,7 +162,16 @@ async fn run(cli: Cli) -> Result<u8, String> {
     let json = cli.json;
     match cli.command {
         Command::Ls { worktree, query } => {
-            match request(&client, Request::Sessions { worktree, query }).await? {
+            match request(
+                &client,
+                Request::Sessions {
+                    worktree,
+                    query,
+                    with_archived: false,
+                },
+            )
+            .await?
+            {
                 Reply::Sessions(sessions) if !json => {
                     for session in sessions {
                         line(&format!(

@@ -261,7 +261,7 @@ fn published_names(config: &RepoConfig, program: &lang::Program) -> Result<(), C
                 artifact.views.human_tools.keys().collect()
             };
             for fqn in tools {
-                let published = fqn.published(name.as_str());
+                let published = fqn.published(name);
                 if let Some((other, other_fqn)) = seen.insert(published.clone(), (name, fqn)) {
                     let this = lowered[name.as_str()];
                     let span = this
@@ -763,16 +763,6 @@ pub(super) fn sources(root: &Path) -> Result<BTreeMap<PathBuf, String>, ConfigEr
         .collect()
 }
 
-pub(super) fn logical_join(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    if parent.as_os_str().is_empty() {
-        return PathBuf::from(name);
-    }
-    let mut path = parent.as_os_str().to_owned();
-    path.push("/");
-    path.push(name);
-    PathBuf::from(path)
-}
-
 pub(super) fn read_regular_text(path: &Path) -> std::io::Result<String> {
     let file = crate::platform::open_regular(path)?;
     #[cfg(test)]
@@ -780,8 +770,16 @@ pub(super) fn read_regular_text(path: &Path) -> std::io::Result<String> {
     read_definition(file)
 }
 
-fn read_definition(mut file: std::fs::File) -> std::io::Result<String> {
+fn read_definition(file: std::fs::File) -> std::io::Result<String> {
+    let limit = lang::MAX_SOURCE_BYTES as u64;
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, lang::SOURCE_TOO_LARGE);
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
     let mut source = String::new();
-    file.read_to_string(&mut source)?;
+    file.take(limit + 1).read_to_string(&mut source)?;
+    if source.len() > lang::MAX_SOURCE_BYTES {
+        return Err(too_large());
+    }
     Ok(source)
 }

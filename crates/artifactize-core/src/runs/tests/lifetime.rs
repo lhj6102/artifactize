@@ -53,6 +53,63 @@ async fn observer_reconciles_a_saved_run_without_a_matching_owner() {
 }
 
 #[tokio::test]
+async fn stale_exit_observation_keeps_the_verdict_and_waiting_review() {
+    use crate::types::{RequestStatus, RunStatus};
+
+    let root = crate::test_os::tempdir();
+    let repo = root.path().join("repo");
+    let state = root.path().join("state");
+    std::fs::create_dir(&repo).unwrap();
+    crate::test_declaration::write(
+        &repo,
+        repo.join("index.artf"),
+        json!({"name":"app", "fingerprint":false, "evals":[{
+            "id":"sign", "title":"Review", "profile":{"kind":"human"},
+            "payload":{"instruction":"Check."}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let (id, accepted) = crate::project::verify::reserve(
+        &repo,
+        Some(&state),
+        &Selection::All,
+        &VerifyOptions::default(),
+        None,
+        None,
+        &Origin::Cli,
+    )
+    .await
+    .unwrap();
+    assert!(accepted);
+    let mut launcher = crate::process::child_identity(std::process::id()).unwrap();
+    launcher.start_time = launcher.start_time.wrapping_add(1);
+    let receipts = store::OwnedReceipts::open(&state, &repo).await.unwrap();
+    receipts
+        .control(&id, move |_, control| {
+            control.as_mut().unwrap().worker = Worker::Starting { launcher };
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let initial = store::read_run(&state, &id).await.unwrap();
+    let mut signoff = store::Request::clone(&initial.requests[0]);
+    signoff.state = store::RequestState::Deferred;
+    receipts.save_request(&signoff).await.unwrap();
+    let stale = store::read_run(&state, &id).await.unwrap();
+    let mut settled = stale.run.clone();
+    settled.state = store::RunState::Yellow {
+        at: crate::broker::now(),
+    };
+    receipts.finish(&settled, &[]).await.unwrap();
+    drop(receipts);
+
+    let observed = reconcile(&state, stale).await.unwrap();
+    assert_eq!(observed.run.status(), RunStatus::Yellow);
+    assert_eq!(observed.requests[0].status(), RequestStatus::Deferred);
+}
+
+#[tokio::test]
 async fn reservation_retry_cancel_and_failed_launch_release_their_writer_before_return() {
     let root = crate::test_os::tempdir();
     let repo = root.path().join("repo");

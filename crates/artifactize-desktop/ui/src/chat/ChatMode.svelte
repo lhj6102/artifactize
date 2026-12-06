@@ -17,9 +17,14 @@
     onStateChanged,
     type BranchKey,
     type ChatAgentCommand,
+    type ChatMcpSkippedServer,
+    type ChatMention,
     type ChatRun,
+    type ChatRunState,
     type ChatSession,
+    type ChatStarterKind,
     type ChatToolContent,
+    type ChatTurn,
   } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import { keyOf } from "../monitor/monitor-state.svelte";
@@ -31,17 +36,26 @@
   import Reference from "../shell/Reference.svelte";
   import { composing } from "../shell/keys";
   import { targetSummary } from "./model-providers";
-  import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
+  import { commandText, suggestCommands } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
-  import { activity } from "./tool-line";
+  import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
+  import { activity, taskStatus } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
   import ChatQuestion from "./ChatQuestion.svelte";
+  import PermissionCard from "./PermissionCard.svelte";
+  import PlanSteps from "./PlanSteps.svelte";
+  import { plansBefore } from "./plan-card";
   import ModelPicker from "./ModelPicker.svelte";
+  import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
+  import ChangesPanel from "./ChangesPanel.svelte";
+  import SideChatPanel from "./SideChatPanel.svelte";
+  import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
+  import UsageGauge from "./UsageGauge.svelte";
 
   const app = getAppState();
   const { current, chat: c } = app;
@@ -86,8 +100,36 @@
   })).filter((folder) => !c.query.trim() || folder.members.length > 0 || folder.agents.some((agent) => agent.visible.length > 0)));
   const view = $derived(c.view);
   const session = $derived(view?.session ?? null);
-  const turns = $derived((view?.turns ?? []).map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
+  /** Chat knows a project: a folder opened, a launch, a branch with Runs or a session's. */
+  const project = $derived(c.paneBranches.length > 0 || c.sessions.length > 0);
+  /** The first-run checklist's three steps, while one of them is still to do (J-CHAT-FIRST-RUN);
+   * null once all are done, or until the library has said how far this machine is. */
+  const firstRun = $derived.by(() => {
+    const { connected, verified } = c;
+    if (connected === null || verified === null || !c.paneListed || (connected && project && verified)) return null;
+    return [
+      { name: "Connect an agent", detail: "Sign in to an agent's CLI, or set up an API provider.", done: connected, action: "Open Settings", ready: true, act: () => app.openSettings("agents") },
+      { name: "Open a project", detail: "Any folder; one in a Git checkout brings its branches.", done: project, action: "Open folder…", ready: true, act: () => c.openFolder() },
+      { name: "Verify for the first time", detail: "Start a chat on a branch and ask its agent to verify it.", done: verified, action: "New chat", ready: project, act: () => app.newChat() },
+    ];
+  });
+  /** What the shown empty session offers to start with, once read for its checkout (J-CHAT-STARTERS). */
+  const starters = $derived(session && c.starters?.worktree === session.worktree ? c.starters.list : []);
+  const turns = $derived(c.turns.map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
   type Shown = (typeof turns)[number];
+  /** The session's latest plan steps as each plan card was asked (J-CHAT-PLAN). */
+  const plans = $derived(plansBefore(c.turns));
+  /** The side chat's, for its own plan cards (J-CHAT-SIDE). */
+  const sidePlans = $derived(plansBefore(c.side.turns));
+  /** Why the shown session can open no side chat, or null when it can (J-CHAT-SIDE). */
+  const sideOff = $derived.by(() => {
+    if (!session) return null;
+    if (session.unavailable !== null) return session.unavailable;
+    if (session.shelf === "archived") return "Unarchive the chat to open a side chat";
+    if (session.target?.engine !== "acp") return "A side chat needs an agent";
+    if (turns.length === 0) return "Send a first message to open a side chat";
+    return null;
+  });
   const graph = $derived(session?.view === "graph");
   const mainMin = $derived(graph ? mainSplitMinimum(app.windowWidth) : 30);
   const live = $derived(graph && session?.unavailable === null);
@@ -107,6 +149,28 @@
   let commandsClosedAt = $state<string | null>(null);
   const commandList = $derived(suggestion.kind === "commands" && commandsClosedAt !== typed ? suggestion.commands : []);
   const commandOn = $derived(Math.min(commandAt, Math.max(0, commandList.length - 1)));
+  /** Where the caret stands in the composer, which says the `@` word being typed. */
+  let caret = $state(0);
+  /** The `@` word the caret ends, for an agent (J-CHAT-MENTION); `/` commands come first. */
+  const mentionWord = $derived(session?.target?.engine === "acp" && commandList.length === 0 ? mentionAt(typed, caret) : null);
+  /** The mention the keyboard is on, and the text the list was closed at with Esc. */
+  let mentionAtKey = $state(0);
+  let mentionsClosedAt = $state<string | null>(null);
+  /** What `@` found for the shown session's checkout, in its three groups. */
+  const mentionGroups = $derived.by(() => {
+    const shown = c.mentions;
+    if (!session || !mentionWord || mentionsClosedAt === typed || shown?.worktree !== session.worktree) return [];
+    const { files, artifacts, runs } = shown.found;
+    type Item = { mention: ChatMention; detail: string; state: ChatRunState | null | undefined };
+    const groups: { label: string; items: Item[] }[] = [
+      { label: "Files", items: files.map(({ path, folder }) => ({ mention: { kind: "file", path, folder }, detail: "", state: undefined })) },
+      { label: "Artifacts", items: artifacts.map(({ name, definition, line }) => ({ mention: { kind: "artifact", name }, detail: `${definition}:${line}`, state: undefined })) },
+      { label: "Runs", items: runs.map(({ id, state, comment }) => ({ mention: { kind: "run", id }, detail: comment ?? "", state })) },
+    ];
+    return groups.filter((group) => group.items.length > 0);
+  });
+  const mentionList = $derived(mentionGroups.flatMap((group) => group.items));
+  const mentionOn = $derived(Math.min(mentionAtKey, Math.max(0, mentionList.length - 1)));
   /** The shown session's composer, and what its agent reads besides text and links. */
   const drafting = $derived(session ? c.composer(session.id) : undefined);
   const accepts = $derived(session?.target?.engine === "acp" ? (c.accepts.get(session.target.agent) ?? null) : null);
@@ -168,6 +232,12 @@
     return files ? (images ? "Attach images or files" : "Attach files") : "Attach images";
   }
 
+  /** A server the session's agent was not given, and why (J-CHAT-MCP). */
+  function skippedText({ name, transport, reason }: ChatMcpSkippedServer): string {
+    const kind = transport === "stdio" ? "stdio" : transport.toUpperCase();
+    return reason === "unsupportedTransport" ? `${name} (the agent does not take ${kind} servers)` : `${name} (a Chat plugin has its name)`;
+  }
+
   /** What a sent attachment is called beside it. */
   function attachmentName(item: ChatToolContent): string {
     switch (item.kind) {
@@ -177,6 +247,10 @@
         return item.uri;
       case "link":
         return item.label ?? item.uri;
+      case "mention":
+        return mentionName(item.mention);
+      case "summary":
+        return "Summary of this chat";
       default:
         return item.kind;
     }
@@ -211,43 +285,16 @@
     return item.unseen ? (item.outcome === "completed" ? "finished" : item.outcome) : null;
   }
 
-  function planStepIcon(status: "pending" | "in_progress" | "completed" | "failed") {
-    switch (status) {
-      case "completed":
-        return "green";
-      case "in_progress":
-        return "running";
-      case "failed":
-        return "red";
-      default:
-        return "queued";
-    }
-  }
-
-  function permissionSettledLabel(
-    status: "pending" | "selected" | "delivering" | "delivered" | "cancelled" | "expired",
-    selectedOptionId: string | null,
-    options: { optionId: string; name: string }[],
-  ): string {
-    if (status === "delivered" || status === "delivering" || status === "selected") {
-      const picked = options.find((opt) => opt.optionId === selectedOptionId)?.name;
-      return picked ? `Chosen: ${picked}` : "Submitted";
-    }
-    if (status === "cancelled") return "Cancelled";
-    if (status === "expired") return "Expired";
-    return "Waiting";
-  }
-
   /** A Run card's status word and its icon's status. */
-  function runStatus(card: ChatRun): { word: string; status: "RUNNING" | "GREEN" | "RED" | "ERROR" | "YELLOW" | "WAITING_HUMAN" | "QUEUED" | "INCOMPLETE" } {
-    switch (card.state) {
+  function runStatus(state: ChatRunState | null): { word: string; status: "RUNNING" | "GREEN" | "RED" | "ERROR" | "YELLOW" | "WAITING_HUMAN" | "QUEUED" | "INCOMPLETE" } {
+    switch (state) {
       case "green":
         return { word: "GREEN", status: "GREEN" };
       case "red":
         return { word: "RED", status: "RED" };
       case "error":
       case "cancelled":
-        return { word: (card.state ?? "").toUpperCase(), status: "ERROR" };
+        return { word: (state ?? "").toUpperCase(), status: "ERROR" };
       case "incomplete":
         return { word: "INCOMPLETE", status: "INCOMPLETE" };
       case "yellow":
@@ -266,9 +313,72 @@
     }
   }
 
-  function write(text: string) {
+  /** A starter's icon: what it asks the agent to do. */
+  function starterIcon(kind: ChatStarterKind): { name: "verify" | "artifact" | "red"; tone: string } {
+    switch (kind) {
+      case "verify":
+        return { name: "verify", tone: "" };
+      case "declare":
+        return { name: "artifact", tone: "" };
+      case "fix":
+        return { name: "red", tone: "tone-red" };
+    }
+  }
+
+  /** Read what an empty session's checkout offers each time its starters are shown. */
+  const readingStarters = (worktree: string): Attachment => () => {
+    untrack(() => void c.readStarters(worktree));
+  };
+
+  /** Read how far this machine is on the first-run path each time the main area has no
+   * session, and again once Settings closes over it (an agent may have been signed in). */
+  const readingFirstRun: Attachment = () => {
+    if (app.monitor.settings) return;
+    untrack(() => void c.readFirstRun());
+  };
+
+  function write(text: string, at = text.length) {
     if (session) c.composer(session.id)?.type(text);
     commandAt = 0;
+    moved(text, at);
+  }
+
+  /** A line comment from the Changes panel becomes the next message: it is put in the
+   * composer after what is already typed there, for the person to send (J-CHAT-CHANGES). */
+  function commentInComposer(text: string) {
+    const typedNow = typed.trimEnd();
+    const next = typedNow === "" ? text : `${typedNow}\n\n${text}`;
+    write(next);
+    c.panes.composer?.focus({ preventScroll: true });
+  }
+
+  /** The caret moved: ask what the `@` word it ends names, or close the list when it ends none. */
+  function moved(text: string, at: number) {
+    const before = mentionWord;
+    caret = at;
+    const word = session?.target?.engine === "acp" ? mentionAt(text, at) : null;
+    if (word && session) {
+      if (before?.start !== word.start || before.query !== word.query) mentionAtKey = 0;
+      void c.findMentions(session.worktree, word.query);
+    } else {
+      c.closeMentions();
+    }
+  }
+
+  /** Name `mention` in the `@` word's place and attach it, once; the caret follows the name. */
+  async function chooseMention(mention: ChatMention) {
+    const word = mentionWord;
+    if (!session || !drafting || !word) return;
+    if (!drafting.attached.some(({ attachment }) => attachment.kind === "mention" && sameMention(attachment.mention, mention))) {
+      drafting.attach({ attachment: { kind: "mention", mention }, name: mentionName(mention) });
+      if (drafting.problem !== null) return;
+    }
+    const next = withMention(typed, word, mention);
+    write(next.text, next.caret);
+    const field = c.panes.composer;
+    field?.focus({ preventScroll: true });
+    await tick();
+    field?.setSelectionRange(next.caret, next.caret);
   }
 
   /** Put a command in the composer, ready for what it takes. */
@@ -299,6 +409,26 @@
       if (event.key === "Escape" && !running) {
         event.preventDefault();
         commandsClosedAt = typed;
+        return;
+      }
+    }
+    // While mentions are listed, the arrows move along them, Enter or Tab names one and Esc
+    // closes the list.
+    if (mentionList.length > 0) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : mentionList.length - 1;
+        mentionAtKey = (mentionOn + step) % mentionList.length;
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        void chooseMention(mentionList[mentionOn].mention);
+        return;
+      }
+      if (event.key === "Escape" && !running) {
+        event.preventDefault();
+        mentionsClosedAt = typed;
         return;
       }
     }
@@ -371,7 +501,7 @@
    * view when it changes. Re-marks as the conversation streams. */
   const marking: Attachment<HTMLElement> = (log) => {
     const find = c.find;
-    void view?.turns;
+    void c.turns;
     const highlights = typeof CSS !== "undefined" && "highlights" in CSS ? CSS.highlights : null;
     const text = find && find.text.trim() !== "" ? find.text.toLowerCase() : "";
     if (!find || text === "") {
@@ -458,16 +588,20 @@
   };
 
   /** The shown session and the list read again as the library changes them, one read of each at
-   * a time and only while Chat is on screen; what changed meanwhile is read when it is shown. */
-  const rereading = new Coalesced(() => c.read(), () => app.mode === "chat");
-  const listing = new Coalesced(() => c.list(), () => app.mode === "chat");
+   * a time, also while another mode is shown: Chat's state stays current behind it, so showing
+   * Chat again never shows what has already changed (J-MODES). Only drawing waits: the hidden
+   * workspace is not laid out until it is shown. */
+  const rereading = new Coalesced(() => c.read());
+  const sideReading = new Coalesced(() => c.side.read());
+  const listing = new Coalesced(() => c.list());
   const following: Attachment = () => {
     if (app.mode !== "chat") return;
-    untrack(() => {
-      rereading.showing();
-      listing.showing();
-      c.acknowledge();
-    });
+    untrack(() => c.acknowledge());
+  };
+  /** The session the person looks at, for the bar's Chat count (J-CHAT-ATTENTION). */
+  const looking: Attachment = () => {
+    const id = app.mode === "chat" ? c.selected : null;
+    untrack(() => c.look(id));
   };
 
   onMount(() => {
@@ -475,12 +609,16 @@
     void c.listPaneFolders();
     const unsession = onSessionChanged((id) => {
       if (id === c.selected) rereading.request();
+      if (id === c.side.id) sideReading.request();
       listing.request();
     });
     // A Run a session started moves on, or a checkout changed: the cards and sessions follow.
     const unstate = onStateChanged(() => {
       rereading.request();
+      if (c.side.id !== null) sideReading.request();
       listing.request();
+      // A first Run started anywhere ticks the first-run checklist's last step (J-LIVE).
+      if (c.verified === false) void c.readVerified();
     });
     return () => {
       unsession();
@@ -489,20 +627,59 @@
   });
 </script>
 
-{#snippet runCard(card: ChatRun)}
-  {@const status = runStatus(card)}
+{#snippet runCard(card: ChatRun, inSide: boolean)}
+  {@const status = runStatus(card.state)}
   {@const attention = [...card.failed, ...card.waiting].join(", ")}
-  <div class="run" data-run={card.id}>
+  <div class="run" class:asks={!inSide && !graph && sideOff === null} data-run={card.id}>
     <span class={tone(status.status)}><Icon name={statusIcon(status.status)} /></span>
     <span class="mono">{card.id}</span>
     <b class={tone(status.status)}>{status.word}</b>
     <span class="what">{attention}</span>
+    {#if !inSide && !graph && sideOff === null}
+      <!-- A side chat about this Run, the Run attached to its message (J-CHAT-SIDE, D-CHAT-38). -->
+      <button class="button small quiet" onclick={() => void c.openSide(card.id)}>Ask about this Run</button>
+    {/if}
     <Reference onclick={() => app.showRun(card.id)}>Open in Verify</Reference>
   </div>
 {/snippet}
 
-<!-- What the agent did in a turn and how it ended, in the conversation and in the reply card. -->
-{#snippet turnBody(turn: Shown)}
+<!-- What a person sent, with what was attached to it, in the conversation and the side chat. -->
+{#snippet userMessage(turn: ChatTurn)}
+  <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
+    {#each turn.attachments as item, index (index)}
+      <li>
+        {#if item.kind === "image" && item.data !== null}
+          <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
+        {:else}
+          <Icon name={item.kind === "mention" ? mentionIcon(item.mention) : item.kind === "summary" ? "chat" : item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
+        {/if}
+      </li>
+    {/each}
+  </ul>{/if}</div>
+{/snippet}
+
+<!-- A side chat's turn, its cards its own (J-CHAT-SIDE). -->
+{#snippet sideTurn(turn: ChatTurn, id: string | null)}
+  {@render turnBody({ ...turn, activity: activity(turn.blocks) }, { id, plans: sidePlans, side: true })}
+{/snippet}
+
+<!-- What the agent reported it changed in an ended turn: one line that opens the Changes panel (J-CHAT-CHANGES, D-CHAT-31). -->
+{#snippet changedLine(turn: Shown, at: number)}
+  {#if turn.changes && turn.state.kind !== "running" && turn.state.kind !== "waitingPermission" && session}
+    {@const { files, added, removed } = turn.changes}
+    {@const sid = session.id}
+    {@const open = c.changes.shown?.session === sid && c.changes.shown.turn === at}
+    <button class="changed" aria-expanded={open} onclick={() => { if (open) c.changes.close(); else { c.side.close(); c.changes.open(sid, at, view); } }}>
+      <span class="icon"><Icon name="edit" /></span>
+      <span>Changed {files} {files === 1 ? "file" : "files"}</span>
+      <span class="counts">+{added} −{removed}</span>
+    </button>
+  {/if}
+{/snippet}
+
+<!-- What the agent did in a turn and how it ended, in the conversation, the reply card and the
+     side chat (J-CHAT-SIDE), whose cards answer for the side chat's own session. -->
+{#snippet turnBody(turn: Shown, owner: { id: string | null; plans: ReturnType<typeof plansBefore>; side: boolean })}
   {@const turnActive = turn.state.kind === "running" || turn.state.kind === "waitingPermission"}
   {#each turn.activity as part (part.at)}
     {#if part.kind === "group"}
@@ -519,62 +696,23 @@
     {:else if part.block.kind === "plan"}
       <div class="plan" role="region" aria-label="Agent plan">
         <p class="plan-label">Plan</p>
-        <ol>
-          {#each part.block.steps as step, stepIndex (stepIndex)}
-            <li class:done={step.status === "completed"} class:failed={step.status === "failed"}>
-              <span class="step-icon" class:tone-running={step.status === "in_progress"}>
-                <Icon name={planStepIcon(step.status)} />
-              </span>
-              <span>{step.content}</span>
-            </li>
-          {/each}
-        </ol>
+        <PlanSteps steps={part.block.steps} />
       </div>
     {:else if part.block.kind === "question"}
       {@const question = part.block}
-      {#if session}
-        {@const sid = session.id}
+      {#if owner.id !== null}
+        {@const sid = owner.id}
         {#key question.questionId}
           <ChatQuestion {question} sessionId={sid} />
         {/key}
       {/if}
     {:else if part.block.kind === "permission"}
-      {@const perm = part.block}
-      <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">
-        <div class="perm-head">
-          <span class="perm-title">{perm.title}</span>
-          <span class="perm-status" class:waiting={perm.status === "pending"}>
-            {permissionSettledLabel(perm.status, perm.selectedOptionId, perm.options)}
-          </span>
-        </div>
-        {#if perm.summary}<p class="perm-summary mono">{perm.summary}</p>{/if}
-        {#if perm.detail}<pre class="perm-detail">{perm.detail}</pre>{/if}
-        {#if perm.content.length > 0}
-          <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->
-          <div class="perm-content"><ToolContent items={perm.content} /></div>
-        {/if}
-        {#if perm.status === "pending" && session}
-          {@const sid = session.id}
-          {@const busy = c.respondingPermission.has(perm.permissionId)}
-          <div class="perm-actions">
-            {#each perm.options as option (option.optionId)}
-              <button
-                type="button"
-                class="button small"
-                disabled={busy}
-                onclick={() => void c.respondPermission(sid, perm.permissionId, option.optionId)}
-              >
-                <span>{option.name}</span>
-                {#if option.persistsInAgentSettings}
-                  <span class="perm-persist">May be saved in agent settings</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+      <PermissionCard permission={part.block} sessionId={owner.id} steps={owner.plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
+    {:else if part.block.kind === "task"}
+      <!-- A Task with no Run: one quiet line, as a notice (D-CHAT-13). -->
+      <p class="notice-block" role="status">{part.block.task.message ?? `${part.block.task.tool}: ${taskStatus[part.block.task.status]}`}</p>
     {:else if part.block.kind === "handoff"}
       <!-- One quiet line, as a notice (D-CHAT-13). -->
       <p class="notice-block" role="status">Continued from {part.block.from} to {part.block.to}</p>
@@ -582,7 +720,7 @@
       <!-- An image, resource or link the agent's message carried, in its place (D-CHAT-13). -->
       <div class="content-block"><ToolContent items={[part.block.content]} /></div>
     {:else}
-      {@render runCard(part.block.card)}
+      {@render runCard(part.block.card, owner.side)}
     {/if}
   {/each}
   {#if turn.state.kind === "stopped"}
@@ -598,10 +736,19 @@
 {#snippet composer(current: ChatSession)}
   {@const canSendTarget = current.target !== null && current.target.engine !== "legacyClaudeAgent"}
   {@const switchedFrom = c.view?.session.id === current.id ? c.view.handoffFrom : null}
+  {@const archived = current.shelf === "archived"}
+  <!-- An archived session, or one whose branch cannot be worked on now, sends nothing. -->
+  {@const off = current.unavailable !== null || archived}
   <div class="composer">
     {#if !graph && current.unavailable}
       <!-- The session's branch cannot be worked on now: it says why, and sends nothing. -->
       <p class="unavailable" role="status">{current.unavailable}</p>
+    {:else if archived && current.unavailable === null}
+      <!-- An archived session is read until it is unarchived (J-CHAT-ARCHIVE). -->
+      <p class="unavailable" role="status">
+        <span>This chat is archived.</span>
+        <button class="button small quiet" disabled={c.shelving.has(current.id)} onclick={() => void c.shelve(current.id, "listed")}>Unarchive</button>
+      </p>
     {/if}
     {#if current.legacyMigrationNotice}
       <div class="legacy-banner" role="status">
@@ -615,6 +762,19 @@
       <!-- Switching engine or agent is said above the composer before the next message (D-CHAT-13). -->
       <div class="legacy-banner" role="status">
         <span>Switched from {switchedFrom}; the next message continues with a handoff.</span>
+      </div>
+    {/if}
+    {#if !graph && turns.length === 0 && !off}
+      {@const ready = canSendTarget && !running && !submitting}
+      <!-- An empty session's starters, by its checkout's state; each sends one prompt (J-CHAT-STARTERS). -->
+      <div class="starters" role="group" aria-label="Start with" {@attach readingStarters(current.worktree)}>
+        {#each starters as starter (starter.kind)}
+          {@const icon = starterIcon(starter.kind)}
+          <button class="starter" disabled={!ready} title={ready ? undefined : "Choose a model to send"} aria-labelledby="starter-{starter.kind}" aria-describedby="starter-{starter.kind}-detail" onclick={() => void c.start(starter.prompt)}>
+            <span class="step-icon {icon.tone}"><Icon name={icon.name} /></span>
+            <span class="step-text"><span class="step-name" id="starter-{starter.kind}">{starter.title}</span><span class="step-detail" id="starter-{starter.kind}-detail">{starter.detail}</span></span>
+          </button>
+        {/each}
       </div>
     {/if}
     {#if rejected}
@@ -646,8 +806,42 @@
       </div>
     {:else if suggestion.kind === "hint"}
       <p class="command-line"><span class="command-name">/{suggestion.command.name}</span> <span class="command-hint">{suggestion.command.hint}</span></p>
+    {:else if mentionList.length > 0}
+      <!-- What `@` names, in the `/` list's look: the checkout's files and folders, its Artifacts and its Runs (J-CHAT-MENTION). -->
+      <div class="commands" id="chat-mentions" role="listbox" aria-label="Mentions">
+        {#each mentionGroups as group (group.label)}
+          <div class="mention-group" role="group" aria-label={group.label}>
+            <p class="mention-label" aria-hidden="true">{group.label}</p>
+            {#each group.items as item (mentionName(item.mention))}
+              {@const index = mentionList.indexOf(item)}
+              <button
+                type="button"
+                class="command"
+                class:on={index === mentionOn}
+                id={`chat-mention-${index}`}
+                role="option"
+                aria-selected={index === mentionOn}
+                tabindex="-1"
+                onpointerdown={(event) => event.preventDefault()}
+                onclick={() => void chooseMention(item.mention)}
+              >
+                {#if item.state !== undefined}
+                  {@const status = runStatus(item.state)}
+                  <span class="mention-icon {tone(status.status)}"><Icon name={statusIcon(status.status)} /></span>
+                  <span class="command-name">{mentionName(item.mention)}</span>
+                  <b class="mention-verdict {tone(status.status)}">{status.word}</b>
+                {:else}
+                  <span class="mention-icon quiet"><Icon name={mentionIcon(item.mention)} /></span>
+                  <span class="command-name">{mentionName(item.mention)}</span>
+                {/if}
+                {#if item.detail}<span class="command-description">{item.detail}</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {/each}
+      </div>
     {/if}
-    <div class="box" class:off={current.unavailable !== null} class:pointer-edit={c.composerPointer}>
+    <div class="box" class:off class:pointer-edit={c.composerPointer}>
       {#if drafting && (drafting.attached.length > 0 || (drafting.linking && current.target?.engine === "acp"))}
         <div class="attached">
           {#if drafting.attached.length > 0}
@@ -656,6 +850,8 @@
                 <li class="chip">
                   {#if item.attachment.kind === "image"}
                     <img src="data:{item.attachment.mimeType};base64,{item.attachment.data}" alt="" />
+                  {:else if item.attachment.kind === "mention"}
+                    <Icon name={mentionIcon(item.attachment.mention)} />
                   {:else}
                     <Icon name={item.attachment.kind === "link" ? "link" : "file"} />
                   {/if}
@@ -679,16 +875,19 @@
         class="bare-field"
         rows="2"
         aria-label="Message"
-        disabled={current.unavailable !== null}
+        disabled={off}
         placeholder="Ask the agent to work on this branch…"
         bind:this={c.panes.composer}
         value={typed}
         onpointerdown={() => (c.composerPointer = true)}
+        onfocus={() => c.prespawn()}
         onblur={() => (c.composerPointer = false)}
-        oninput={(event) => write(event.currentTarget.value)}
+        oninput={(event) => write(event.currentTarget.value, event.currentTarget.selectionStart)}
         onkeydown={composerKey}
-        aria-controls={commandList.length > 0 ? "chat-commands" : undefined}
-        aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : undefined}
+        onkeyup={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) moved(event.currentTarget.value, event.currentTarget.selectionStart); }}
+        onclick={(event) => moved(event.currentTarget.value, event.currentTarget.selectionStart)}
+        aria-controls={commandList.length > 0 ? "chat-commands" : mentionList.length > 0 ? "chat-mentions" : undefined}
+        aria-activedescendant={commandList.length > 0 ? `chat-command-${commandOn}` : mentionList.length > 0 ? `chat-mention-${mentionOn}` : undefined}
         onpaste={pasted}
       ></textarea>
       <div class="row">
@@ -697,7 +896,7 @@
           {@const reads = c.accepts.get(current.target.agent)}
           {#if reads && pickable(reads) !== null}
             {@const label = attachLabel(reads.images, reads.files)}
-            <button class="button icon-button quiet" title={label} aria-label={label} disabled={current.unavailable !== null} onclick={() => picker?.click()}><Icon name="attach" /></button>
+            <button class="button icon-button quiet" title={label} aria-label={label} disabled={off} onclick={() => picker?.click()}><Icon name="attach" /></button>
             <input
               class="picker"
               type="file"
@@ -713,31 +912,11 @@
               }}
             />
           {/if}
-          <button class="button icon-button quiet" title="Attach a link" aria-label="Attach a link" aria-expanded={drafting?.linking ?? false} disabled={current.unavailable !== null} onclick={() => { if (drafting) drafting.linking = !drafting.linking; }}><Icon name="link" /></button>
+          <button class="button icon-button quiet" title="Attach a link" aria-label="Attach a link" aria-expanded={drafting?.linking ?? false} disabled={off} onclick={() => { if (drafting) drafting.linking = !drafting.linking; }}><Icon name="link" /></button>
         {/if}
         <span class="spacer"></span>
         {#if agent.usage && current.target?.engine === "acp"}
-          {@const usage = agent.usage}
-          {@const share = Math.min(1, usage.used / usage.size)}
-          {@const spent = usage.cost?.amount != null ? cost(usage.cost.amount, usage.cost.currency) : null}
-          <!-- The context the session uses, as its agent reports it (J-CHAT-USAGE). -->
-          <span
-            class="usage"
-            class:high={share >= 0.8}
-            role="meter"
-            aria-label="Context used"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(share * 100)}
-            aria-valuetext={`${tokens(usage.used)} of ${tokens(usage.size)} tokens${spent ? `, ${spent}` : ""}`}
-          >
-            <svg class="ring" viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" pathLength="100" />
-              <circle class="used" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray={`${share * 100} 100`} />
-            </svg>
-            <span>{Math.round(share * 100)}%</span>
-            {#if spent}<span class="spent">{spent}</span>{/if}
-          </span>
+          <UsageGauge session={current.id} usage={agent.usage} />
         {/if}
         {#if stopping}
           <span class="stopping" role="status"><span class="tone-running"><Icon name="running" /></span>Stopping…</span>
@@ -745,7 +924,7 @@
           <button class="button icon-button" disabled={current.unavailable !== null} title="Stop (Esc)" aria-label="Stop (Esc)" aria-keyshortcuts="Escape" onclick={() => void c.stop()}><Icon name="stop" /></button>
         {:else}
           {#if !canSendTarget}<span class="need-model" id="chat-need-model">{current.legacyMigrationNotice ? "Switch target to send" : "Choose a model to send"}</span>{/if}
-          <button class="button icon-button primary" title="Send (Enter)" aria-label="Send (Enter)" aria-describedby={canSendTarget ? undefined : "chat-need-model"} aria-keyshortcuts="Enter" disabled={!canSendTarget || typed.trim() === "" || current.unavailable !== null || submitting} onclick={() => void c.send()}><Icon name="send" /></button>
+          <button class="button icon-button primary" title="Send (Enter)" aria-label="Send (Enter)" aria-describedby={canSendTarget ? undefined : "chat-need-model"} aria-keyshortcuts="Enter" disabled={!canSendTarget || typed.trim() === "" || off || submitting} onclick={() => void c.send()}><Icon name="send" /></button>
         {/if}
       </div>
     </div>
@@ -764,7 +943,7 @@
           {#if card.turn.state.kind === "running"}<span class="tone-running" aria-label="Running"><Icon name="running" /></span>{/if}
         </button>
         {#if !card.folded}
-          <div class="reply-body" {@attach followReply}>{@render turnBody(card.turn)}</div>
+          <div class="reply-body" {@attach followReply}>{@render turnBody(card.turn, { id: current.id, plans, side: false })}</div>
         {/if}
       </section>
     {/if}
@@ -777,7 +956,7 @@
   {#if session}<ScanState branch={session.branchKey} />{/if}
 {/snippet}
 
-<div class="mode" {@attach following}>
+<div class="mode" {@attach following} {@attach looking}>
   <PaneGroup direction="horizontal" autoSaveId="chat-layout" class="columns">
     {#if app.paneShown}
       <Split id="chat-pane" order={1} defaultSize={20} minSize={PANE_MIN}>
@@ -792,7 +971,7 @@
                   value={c.query}
                   bind:this={c.panes.search}
                   aria-label="Search chats"
-                  placeholder="Search chats"
+                  placeholder="Search: text, is:pinned, is:archived"
                   autofocus
                   oninput={(event) => c.search(event.currentTarget.value)}
                   onblur={(event) => { if (event.currentTarget.value === "") c.searching = false; }}
@@ -810,7 +989,8 @@
             {/if}
           </div>
           <div class="sessions">
-            {#if c.listed && c.query.trim() && folders.length === 0}<p class="empty">No chat matches.</p>{/if}
+            {#if c.listProblem && c.query.trim()}<p class="empty refused" role="status">{c.listProblem}</p>
+            {:else if c.listed && c.query.trim() && folders.length === 0}<p class="empty">No chat matches.</p>{/if}
             {#if folders.length > 0}<p class="group">Projects</p>{/if}
             {#each folders as { project, members, agents, branch } (project)}
               {@const open = c.query.trim() !== "" || !c.folded.has(project)}
@@ -824,13 +1004,15 @@
                 <ul aria-label="Sessions of {project}">
                   {#each members as item (item.id)}
                     {@const state = sessionState(item)}
-                    <li>
+                    <li class="session-row">
                       <button class="row-button session" class:selected={c.selected === item.id} aria-current={c.selected === item.id ? "true" : undefined} onclick={() => void c.open(item.id)}>
                         <span class="title">{item.title || "New chat"}</span>
                         {#if item.branch}<span class="branch">{item.branch}</span>{/if}
                         <span class="spacer"></span>
+                        {#if item.shelf === "pinned"}<span class="pinned"><Icon name="pin" label="Pinned" /></span>{/if}
                         <span class="age" class:state class:running={state === "running"} class:waiting={state === "waiting"} class:failed={state === "failed"} class:finished={state === "finished"}>{state ?? ages.get(item.id)}</span>
                       </button>
+                      <SessionMenu session={item} place="row" />
                     </li>
                   {/each}
                   {#each agents as { worktree, branch, listing, visible } (worktree)}
@@ -865,6 +1047,10 @@
                 </ul>
               {/if}
             {/each}
+            {#if !c.query.trim()}
+              <!-- Any folder becomes a project, before its first Run (J-PROJECT-OPEN). -->
+              <button class="row-button open-folder" onclick={() => c.openFolder()}><span class="lead"><Icon name="folder" /></span>Open folder…</button>
+            {/if}
           </div>
         </section>
       </Split>
@@ -888,6 +1074,7 @@
                 <Icon name="find" />
                 <!-- svelte-ignore a11y_autofocus -->
                 <input
+                  class="bare-field"
                   aria-label="Find in the conversation"
                   value={find.text}
                   autofocus
@@ -900,6 +1087,9 @@
             {:else}
               <button class="tool" aria-label="Find (Ctrl+F)" title="Find" aria-keyshortcuts="Control+F" onclick={() => (c.find = { text: "", at: 0 })}><Icon name="find" /></button>
             {/if}
+            {@const sideShown = c.side.main === session.id}
+            <!-- A side chat beside the conversation, also while a turn runs (J-CHAT-SIDE, D-CHAT-36). -->
+            <button class="tool" aria-label="Side chat" title={sideOff ?? "Side chat"} aria-expanded={sideShown} disabled={sideOff !== null && !sideShown} onclick={() => (sideShown ? c.side.close() : void c.openSide())}><Icon name="chat" /></button>
           {/if}
           {#if session && live}
             <button class="tool" aria-label="Refresh (Ctrl+R)" title="Reload graph declarations" aria-keyshortcuts="Control+R F5" onclick={() => void current.open(session.branchKey, true)}>Refresh</button>
@@ -912,11 +1102,30 @@
           {#if session}
             {@const label = running ? "Stop the running turn to move the chat" : "Move to another checkout"}
             <span class="tool-sep"></span>
+            <SessionMenu session={session} place="stage" />
             <button class="tool" aria-label="Move to another checkout" title={label} aria-expanded={c.moving !== null} disabled={running} onclick={() => void c.openMove()}><Icon name="move" /></button>
           {/if}
         {/snippet}
         {#if !session}
-          <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+          <div class="start" {@attach readingFirstRun}>
+            {#if firstRun}
+              <!-- The first-run checklist, while a step is still to do (J-CHAT-FIRST-RUN). -->
+              <section class="plan first-run" aria-labelledby="first-run-title">
+                <p class="plan-label" id="first-run-title">Get started</p>
+                <ol>
+                  {#each firstRun as step, at (step.name)}
+                    <li class:done={step.done}>
+                      <span class="step-icon"><Icon name={step.done ? "green" : "queued"} label={step.done ? "Done" : "To do"} /></span>
+                      <span class="step-text"><span class="step-name">{at + 1}. {step.name}</span><span class="step-detail">{step.detail}</span></span>
+                      {#if !step.done}<button class="button small" disabled={!step.ready} onclick={step.act}>{step.action}</button>{/if}
+                    </li>
+                  {/each}
+                </ol>
+              </section>
+            {:else}
+              <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+            {/if}
+          </div>
         {:else if graph}
           {#if session.unavailable !== null}
             <div class="graph-off">
@@ -933,24 +1142,37 @@
             {/key}
           {/if}
         {:else}
+          {@const shownSession = session}
+          {#snippet changesPanel()}
+            <ChangesPanel session={shownSession} oncomment={commentInComposer} />
+          {/snippet}
+          {#snippet sidePanel()}
+            <SideChatPanel message={userMessage} body={sideTurn} />
+          {/snippet}
+          <!-- The Changes panel docks over the conversation's right as the Detail docks over a
+               graph, from the stage header down; the conversation and composer keep the rest. -->
+          <div class="conversation-stage">
+            <GraphStage detail={c.changes.shown?.session === session.id ? changesPanel : c.side.main === session.id ? sidePanel : undefined}>
           <div class="chat">
             {#key session.id}
               <div class="reading">
                 <div class="convo" role="log" aria-label="Conversation" {@attach follow} {@attach marking} onscroll={(event) => remember(event.currentTarget)}>
                   <div class="column">
+                    {#if session.mcp && (session.mcp.skipped.length > 0 || !session.mcp.runReferencesAvailable)}
+                      <!-- The MCP servers this session started with, where they differ from Settings: quiet lines, as notices (J-CHAT-MCP, D-CHAT-30). -->
+                      <div class="mcp-notice" role="group" aria-label="MCP servers">
+                        {#if !session.mcp.runReferencesAvailable}
+                          <p class="notice-block" role="status">No Run references in this session: the Artifactize MCP server was off when it started.</p>
+                        {/if}
+                        {#if session.mcp.skipped.length > 0}
+                          <p class="notice-block" role="status">Started without {session.mcp.skipped.map(skippedText).join(", ")}.</p>
+                        {/if}
+                        <button class="button small quiet" onclick={() => app.openSettings("mcp")}>MCP settings</button>
+                      </div>
+                    {/if}
                     {#each turns as turn, at (at)}
-                      <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
-                        {#each turn.attachments as item, index (index)}
-                          <li>
-                            {#if item.kind === "image" && item.data !== null}
-                              <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
-                            {:else}
-                              <Icon name={item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
-                            {/if}
-                          </li>
-                        {/each}
-                      </ul>{/if}</div>
-                      <div class="turn">{@render turnBody(turn)}</div>
+                      {@render userMessage(turn)}
+                      <div class="turn">{@render turnBody(turn, { id: session.id, plans, side: false })}{@render changedLine(turn, at)}</div>
                     {/each}
                   </div>
                 </div>
@@ -963,6 +1185,8 @@
               </div>
             {/key}
             {@render composer(session)}
+          </div>
+            </GraphStage>
           </div>
         {/if}
       </Stage>
@@ -1002,6 +1226,148 @@
   </Dialog.Portal>
 </Dialog.Root>
 
+<!-- Open folder: any folder becomes a project of Chat's, before its first Run (J-PROJECT-OPEN). -->
+<Dialog.Root open={c.openingFolder !== null} onOpenChange={(open) => { if (!open && !c.openingFolder?.busy) c.openingFolder = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog open-folder">
+      <Dialog.Title class="dialog-title">Open folder</Dialog.Title>
+      {#if c.openingFolder}
+        {@const opening = c.openingFolder}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.openProject(); }}>
+          <div class="dialog-body">
+            <label class="field">
+              <span class="field-name">Folder</span>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="field-input text"
+                aria-label="Folder"
+                placeholder="The folder's full path"
+                spellcheck="false"
+                autocomplete="off"
+                autofocus
+                value={opening.typed}
+                oninput={(event) => (c.openingFolder = { ...opening, typed: event.currentTarget.value, error: null })}
+              />
+            </label>
+            {#if opening.error}<p class="refused" role="alert">{opening.error}</p>{/if}
+            <p class="starting quiet">It stays among Chat's projects, so a chat can work in it before its first Run; a folder in a Git checkout opens that checkout and its branches.</p>
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={opening.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={opening.busy || opening.typed.trim() === ""}>Open</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Rename chat: the name a session is shown by (J-CHAT-SESSIONS). -->
+<Dialog.Root open={c.renaming !== null} onOpenChange={(open) => { if (!open && !c.renaming?.busy) c.renaming = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog rename-chat">
+      <Dialog.Title class="dialog-title">Rename chat</Dialog.Title>
+      {#if c.renaming}
+        {@const renaming = c.renaming}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.rename(); }}>
+          <div class="dialog-body">
+            <label class="field">
+              <span class="field-name">Name</span>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="field-input text"
+                aria-label="Name"
+                placeholder="The chat's own title"
+                autofocus
+                value={renaming.typed}
+                oninput={(event) => (c.renaming = { ...renaming, typed: event.currentTarget.value, error: null })}
+                onfocus={(event) => event.currentTarget.select()}
+              />
+            </label>
+            {#if renaming.error}<p class="refused" role="alert">{renaming.error}</p>{/if}
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={renaming.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={renaming.busy}>Rename</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Remove chat: a decision that cannot be undone, said once (J-CHAT-SESSIONS). -->
+<Dialog.Root open={c.removing !== null} onOpenChange={(open) => { if (!open && !c.removing?.busy) c.removing = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog remove-chat">
+      <Dialog.Title class="dialog-title">Remove chat</Dialog.Title>
+      {#if c.removing}
+        {@const removing = c.removing}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.remove(); }}>
+          <div class="dialog-body">
+            <p class="removed-name">{removing.title || "New chat"}</p>
+            <p class="starting quiet">Its conversation is removed from Artifactize for good; the agent keeps its own record, which ACP cannot delete.</p>
+            {#if removing.error}<p class="refused" role="alert">{removing.error}</p>{/if}
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={removing.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={removing.busy}>Remove</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Commit with evidence: the agent commits, or opens a pull request, citing the branch's
+     latest Run; Git stays the agent's, under its own permission cards (J-CHAT-COMMIT, D-CHAT-34). -->
+<Dialog.Root open={c.committing !== null} onOpenChange={(open) => { if (!open) c.committing = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog commit-chat">
+      <Dialog.Title class="dialog-title">Commit with evidence</Dialog.Title>
+      {#if c.committing}
+        {@const offer = c.committing.offer}
+        {@const anyway = offer.warning === null ? "" : " anyway"}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.commit("commit"); }}>
+          <div class="dialog-body">
+            {#if offer.run}
+              {@const run = offer.run}
+              {@const status = runStatus(run.state)}
+              <dl class="trust-facts evidence" aria-label="Evidence">
+                <dt>Run</dt>
+                <dd><span class={tone(status.status)}><Icon name={statusIcon(status.status)} /></span> <span class="mono">{run.id}</span> <span class={tone(status.status)}>{status.word}</span></dd>
+                <dt>Reused</dt>
+                <dd class="count">{run.reused} of {run.evals} evals</dd>
+                {#if run.signedOff.length > 0}
+                  <dt>Signed off</dt>
+                  <dd>{#each run.signedOff as signoff (signoff.eval)}<span class="evidence-item"><span class="mono">{signoff.eval}</span>{signoff.reviewer === null ? "" : ` by ${signoff.reviewer}`} <span class={tone(signoff.verdict === "green" ? "GREEN" : "RED")}>{signoff.verdict === "green" ? "GREEN" : "RED"}</span></span>{/each}</dd>
+                {/if}
+                {#if run.waiting.length > 0}
+                  <dt>Waiting</dt>
+                  <dd>{#each run.waiting as waiting (waiting)}<span class="evidence-item mono">{waiting}</span>{/each}</dd>
+                {/if}
+              </dl>
+            {/if}
+            {#if offer.warning}<p class="commit-warning" role="alert">{offer.warning}</p>{/if}
+            <p class="starting quiet">The agent runs Git with its own tools and permission cards, and writes this evidence into its message.</p>
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            {#if offer.pullRequest !== null}
+              <button class="button" type="button" onclick={() => void c.commit("pullRequest")}>Open pull request{anyway}</button>
+            {/if}
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter">Commit{anyway}</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
 <!-- New chat: the branch the session works on. -->
 <Dialog.Root bind:open={c.creating}>
   <Dialog.Portal>
@@ -1033,7 +1399,7 @@
               {:else if starting}
                 {targetSummary(starting, c.agents.map((item) => item.entry))}
               {:else if reading}
-                Reading the models…
+                Looking for an agent or model…
               {:else}
                 No target is available. The session starts without one; set up an agent or an API provider in Settings to send.
               {/if}
@@ -1042,7 +1408,7 @@
         </div>
         <div class="dialog-actions">
           <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
-          <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={!c.worktree || reading}>Create</button>
+          <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={!c.worktree || c.creatingSession}>Create</button>
         </div>
       </form>
     </Dialog.Content>
@@ -1301,6 +1667,25 @@
   .age.running { color: var(--running); }
   .age.failed { color: var(--red); }
   .age.finished { color: var(--ink); }
+  /* A session's row (D-CHAT-19): lit whole under the pointer, its actions' more icon in the
+   * age's place while the pointer or the keyboard is on it or its menu is open; a pinned
+   * session's pin before its age. */
+  .session-row {
+    position: relative;
+  }
+  .session-row:hover .session:not(.selected) {
+    background: var(--surface-group);
+  }
+  .session-row:hover .age,
+  .session-row:focus-within .age,
+  .session-row:has(:global(.more.open)) .age {
+    visibility: hidden;
+  }
+  .pinned {
+    display: inline-flex;
+    flex: none;
+    color: var(--ink-2);
+  }
   /* The view tabs (D-CHAT-10): two words, the shown one bright over the current mark. */
   .views {
     display: flex;
@@ -1349,9 +1734,12 @@
     background: var(--surface-input);
     color: var(--ink-2);
   }
+  /* Being typed in, the whole field carries the 1px editing mark inside its edge, the keyboard's
+     ring outside it (D-SYS-13); the field takes the stage header's face, as its figure does. */
   .find:focus-within {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+    box-shadow: inset 0 0 0 1px var(--current-mark);
   }
   .find input {
     flex: 1;
@@ -1374,12 +1762,27 @@
     padding: 6px var(--pad);
     color: var(--ink-2);
   }
-  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2). */
+  /* A search the library refuses says why in the list's place, in red (D-CHAT-1). */
+  .empty.refused {
+    color: var(--red);
+    font-size: var(--text-small);
+  }
+  /* The Changes panel docks from the stage header's bottom: the conversation has no strip of
+     graph tools above it (D-CHAT-31). */
+  .conversation-stage {
+    --graph-top: 0px;
+    height: 100%;
+    min-height: 0;
+  }
+  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2),
+     centred in what the Changes panel leaves of the area. */
   .chat {
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto;
     height: 100%;
     min-height: 0;
+    box-sizing: border-box;
+    padding-right: var(--detail-cover, 0px);
     background: var(--surface-app);
   }
   .reading { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; }
@@ -1494,6 +1897,27 @@
     min-width: 0;
   }
   .failed { color: var(--red); }
+  /* What an ended turn changed: one quiet line as a tool's (D-CHAT-4), opening the Changes
+     panel (D-CHAT-31). */
+  .changed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    align-self: flex-start;
+    min-height: var(--row-dense);
+    margin: 0;
+    padding: 0 4px 0 0;
+    border: 0;
+    background: none;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--text-small);
+    cursor: pointer;
+  }
+  .changed:hover, .changed[aria-expanded="true"] { background: var(--surface-group); }
+  .changed:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .changed .icon { display: inline-flex; color: var(--ink-3); }
+  .changed .counts { font-variant-numeric: tabular-nums; }
   .end {
     margin: 2px 0;
     color: var(--ink-2);
@@ -1516,6 +1940,7 @@
     background: var(--surface-panel);
     font-size: var(--text-small);
   }
+  .run.asks { grid-template-columns: var(--icon) max-content max-content minmax(0, 1fr) max-content max-content; }
   .run b { font-weight: inherit; }
   .run > span:first-child {
     display: inline-flex;
@@ -1550,6 +1975,9 @@
     opacity: 0.6;
   }
   .unavailable {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 0 0 6px;
     color: var(--ink-2);
     font-size: var(--text-small);
@@ -1617,13 +2045,14 @@
   .command-hint { color: var(--ink-2); font-size: var(--text-small); white-space: nowrap; }
   .command-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-small); }
   .command-line { margin: 0 0 6px; padding: 0 8px; font-size: var(--text-small); overflow-wrap: anywhere; }
-  /* The context gauge: a ring filled as the context fills, its share and the cost beside it. */
-  .usage { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
-  .ring { width: 14px; height: 14px; transform: rotate(-90deg); }
-  .ring circle { fill: none; stroke: var(--line-group); stroke-width: 2.5; }
-  .ring .used { stroke: var(--ink-2); }
-  .usage.high .ring .used { stroke: var(--yellow); }
-  .spent { color: var(--ink-2); }
+  /* The `@` list's groups, labelled as the target menu's are (D-CHAT-18). */
+  .mention-group { display: flex; flex-direction: column; }
+  .mention-label { margin: 0; padding: 8px 8px 4px; color: var(--ink-2); font-size: var(--text-label); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+  .mention-group:first-child .mention-label { padding-top: 4px; }
+  .mention-icon { display: inline-flex; align-self: center; }
+  .mention-icon.quiet { color: var(--ink-3); }
+  /* A Run's verdict word, in its colour as its reference has it (D-CHAT-5). */
+  .mention-verdict { font-size: var(--text-small); font-weight: inherit; white-space: nowrap; }
   .rejected, .stopping { display: flex; align-items: center; gap: 8px; font-size: var(--text-small); }
   .rejected { margin: 0 0 6px; }
   .rejected .failed { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -1714,8 +2143,17 @@
     padding-top: 8px;
   }
   :global(.dialog.new-chat),
-  :global(.dialog.move-chat) {
+  :global(.dialog.open-folder),
+  :global(.dialog.move-chat),
+  :global(.dialog.rename-chat),
+  :global(.dialog.remove-chat),
+  :global(.dialog.commit-chat) {
     width: min(420px, 92vw);
+  }
+  /* Remove chat names the session it removes, as it is shown in the Pane. */
+  .removed-name {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
   }
   .field {
     display: grid;
@@ -1790,39 +2228,43 @@
   }
   .plan li { display: flex; align-items: center; gap: 6px; }
   .plan li.done { color: var(--ink-2); }
-  .plan li.failed { color: var(--red); }
   .step-icon { display: inline-flex; flex: none; color: var(--ink-3); }
-  .permission {
+  /* The first-run checklist where the main area says how to start (D-CHAT-24): the plan's
+   * look, each step's name over its quiet line, its one action at its right until it is done. */
+  .first-run { max-width: var(--measure); margin: 6px var(--pad); padding: 8px 10px; }
+  .first-run ol { gap: 8px; }
+  .first-run li .button { margin-left: auto; flex: none; }
+  .step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .step-name { color: var(--ink); }
+  .first-run li.done .step-name { color: var(--ink-2); }
+  .step-detail { color: var(--ink-2); font-size: var(--text-small); }
+  /* An empty session's starters (D-CHAT-25): a row of quiet cards above the composer, each its
+   * icon, name and line, the whole card its button. */
+  .starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 0 0 8px; }
+  .starters:empty { display: none; }
+  .starter {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 8px;
     padding: 8px 10px;
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
     background: var(--surface-panel);
-    font-size: var(--text-small);
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
-  .perm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .perm-title { font-weight: 600; color: var(--ink); }
-  .perm-status { color: var(--ink-2); }
-  .perm-status.waiting { color: var(--yellow); }
-  .perm-summary { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
-  .perm-detail {
-    margin: 0;
-    padding: 6px 8px;
-    max-height: 240px;
-    overflow: auto;
-    background: var(--surface-input);
-    border-radius: var(--radius-control);
-    font-family: var(--mono);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .perm-content { max-height: 320px; overflow: auto; color: var(--ink-2); }
-  .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .perm-actions .button { display: inline-flex; flex-direction: column; align-items: flex-start; height: auto; padding: 4px 10px; }
-  .perm-persist { font-size: var(--text-label); color: var(--ink-2); font-weight: 400; }
+  /* As a button: hover steps its edge up to a field's line; unavailable, its words step down. */
+  .starter:hover:not(:disabled) { border-color: var(--line-input); }
+  .starter:disabled { cursor: default; }
+  .starter:disabled .step-name { color: var(--ink-3); }
+  .starter .step-icon { padding-top: 1px; }
+  /* Open folder closes the Pane's projects, a row as theirs, its folder in their icon column (D-CHAT-23). */
+  .open-folder { color: var(--ink-2); }
   .notice-block { margin: 0; color: var(--ink-2); font-size: var(--text-small); }
+  /* The session's MCP notice: its quiet lines, then MCP settings, as quiet as they are. */
+  .mcp-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
   .legacy-banner {
     padding: 6px 10px;
     border: 1px solid var(--line-panel);
@@ -1841,4 +2283,9 @@
   }
   .trust-facts dt { color: var(--ink-2); }
   .trust-facts dd { margin: 0; overflow-wrap: anywhere; }
+  /* Commit with evidence (D-CHAT-34): the Run's facts as Trust workspace lists its own, each
+   * sign-off on a line of its own; the warning in --ink, above the quiet line. */
+  .evidence-item { display: block; }
+  .evidence .count { font-variant-numeric: tabular-nums; }
+  .commit-warning { margin: 0 0 8px; color: var(--ink); font-size: var(--text-small); }
 </style>

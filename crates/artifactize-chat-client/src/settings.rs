@@ -163,6 +163,8 @@ pub enum AgentAvailability {
         /// What the agent accepts in a message besides text and links.
         #[serde(default)]
         prompt: PromptCapabilities,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<crate::mcp::Capabilities>,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -215,7 +217,7 @@ pub struct SignInStatus {
 
 /// A user-configured, native-stdio MCP server. Only variables explicitly named in `env` and
 /// non-secret native process variables are present in the child.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Plugin {
     pub name: String,
@@ -229,7 +231,7 @@ pub struct Plugin {
     pub skills: Vec<Skill>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Skill {
     pub name: String,

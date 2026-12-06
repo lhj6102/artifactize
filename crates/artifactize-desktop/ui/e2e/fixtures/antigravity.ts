@@ -26,6 +26,10 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
   const answer = nativePath(fixture.root, "agy-answer");
   // Each prompt the stand-in receives, one line each: none may arrive before Trust.
   const prompts = nativePath(fixture.root, "agy-prompts");
+  // The ACP child records its startup cwd and the test's consent boundary, independently of
+  // whether Chat ever sends anything to it. The test alone writes the boundary file.
+  const starts = nativePath(fixture.root, "agy-starts");
+  const consent = nativePath(fixture.root, "agy-consent");
   return {
     env: {
       ...withPathFirst(env, [bin], (folder) => !folderHoldsCommand(folder, "agy")),
@@ -34,10 +38,12 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
       DESKTOP_TEST_AGY_VERSION: version,
       DESKTOP_TEST_AGY_ANSWER: answer,
       DESKTOP_TEST_AGY_PROMPTS: prompts,
+      DESKTOP_TEST_AGY_STARTS: starts,
+      DESKTOP_TEST_AGY_CONSENT: consent,
       DESKTOP_TEST_AGY_SIGNED_IN: nativePath(fixture.root, "agy-signed-in"),
       // The engine checks the URL's shape; the stand-in browser never contacts Google.
       DESKTOP_TEST_BROWSER_RECORD_ONLY: SIGN_IN_URL,
     },
-    data: { staged: nativePath(staged, command), installed: nativePath(bin, command), version, answer, prompts },
+    data: { staged: nativePath(staged, command), installed: nativePath(bin, command), version, answer, prompts, starts, consent },
   };
 }

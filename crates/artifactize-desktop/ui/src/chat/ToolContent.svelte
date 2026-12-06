@@ -2,6 +2,7 @@
   // D-CHAT-13: what an agent reported about a tool call, in its order, in a tool's details and on
   // a permission card.
   import type { ChatToolContent } from "../ipc/client";
+  import { mentionName } from "./mentions";
 
   let { items }: { items: ChatToolContent[] } = $props();
 
@@ -32,8 +33,12 @@
   {:else if item.kind === "resource"}
     <p class="label">{typed(item.uri || "Resource", item.mimeType)}</p>
     {#if item.text !== null}<pre>{item.text}{item.truncated ? "\n… Output truncated" : ""}</pre>{/if}
-  {:else}
+  {:else if item.kind === "link"}
     <p class="label">{item.label ? `${item.label} · ${item.uri}` : item.uri}</p>
+  {:else if item.kind === "mention"}
+    <p class="label">@{mentionName(item.mention)}</p>
+  {:else}
+    <p class="label">Summary of this chat</p>
   {/if}
 {/each}
 

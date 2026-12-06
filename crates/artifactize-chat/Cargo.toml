@@ -17,11 +17,15 @@ name = "daemon_probe"
 # The test executable also runs as the native ACP fixture when invoked with ACP arguments.
 harness = false
 
+[features]
+windows-contract-ssh-profile = ["artifactize-chat-client/windows-contract-ssh-profile"]
+
 [dependencies]
 artifactize-acp.workspace = true
 artifactize-chat-client.workspace = true
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 rig-core = { version = "=0.43.0", default-features = false, features = ["reqwest", "rustls"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }

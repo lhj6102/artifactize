@@ -323,6 +323,55 @@ fn empty_current_mode_update_is_forwarded_and_raw_input_is_typed() {
     };
     assert_eq!(req_unknown.detail, None);
 
+    // Leaving plan mode keeps its standard kind and the plan the agent shows with it.
+    let leave_plan = json!({
+        "jsonrpc": "2.0",
+        "id": "rpc-3",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "leave-plan",
+                "title": "Leave plan mode",
+                "kind": "switch_mode",
+                "status": "pending",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "1. Edit `src/a.rs`" } }]
+            },
+            "options": [
+                { "optionId": "approve", "name": "Approve plan", "kind": "allow_once" },
+                { "optionId": "reject", "name": "Reject plan", "kind": "reject_once" }
+            ]
+        }
+    });
+    let WireFrame::PermissionRequest(leave) =
+        parse_wire_frame(leave_plan.to_string().as_bytes(), &no_secrets)
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected permission request");
+    };
+    assert_eq!(leave.tool_kind, ToolKind::SwitchMode);
+    assert_eq!(leave.call_id.as_deref(), Some("leave-plan"));
+    assert!(matches!(
+        leave.content.as_slice(),
+        [ToolContent::Content { content: ContentBlock::Text { text, .. } }] if text == "1. Edit `src/a.rs`"
+    ));
+    assert_eq!(
+        leave
+            .options
+            .iter()
+            .map(|option| (option.option_id.as_str(), option.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("approve", PermissionOptionKind::AllowOnce),
+            ("reject", PermissionOptionKind::RejectOnce)
+        ]
+    );
+    assert_eq!(
+        ToolKind::from_db(ToolKind::SwitchMode.as_str()),
+        ToolKind::SwitchMode
+    );
+
     // Secret straddling TOOL_OUTPUT_BYTES is redacted BEFORE truncation.
     let secret = "sk-boundary-secret-token-xyz";
     let boundary_redactor = StreamRedactor::new([secret.to_owned()]);
@@ -736,6 +785,58 @@ fn a_permission_request_names_its_tool_call_and_shows_its_content() {
     );
 }
 
+#[test]
+fn an_option_id_shared_with_an_unknown_option_kind_is_ambiguous() {
+    let line = json!({
+        "jsonrpc":"2.0", "id":4, "method":"session/request_permission",
+        "params":{"sessionId":"s1", "options":[
+            {"optionId":"duplicate", "name":"Allow once", "kind":"allow_once"},
+            {"optionId":"duplicate", "name":"Unknown", "kind":"new_kind"},
+            {"optionId":"reject", "name":"Reject", "kind":"reject_once"},
+        ]},
+    });
+    let Some(WireFrame::PermissionRequest(request)) =
+        parse_wire_frame(line.to_string().as_bytes(), &StreamRedactor::new([])).unwrap()
+    else {
+        panic!("expected a permission request with the unambiguous reject option");
+    };
+    assert_eq!(
+        request
+            .options
+            .iter()
+            .map(|option| option.option_id.as_str())
+            .collect::<Vec<_>>(),
+        ["reject"]
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_permission_invalidates_selection_before_the_client_dequeues_it() {
+    let line = json!({
+        "jsonrpc":"2.0", "id":4, "method":"session/request_permission",
+        "params":{"sessionId":"s1", "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]},
+    });
+    let (tx, mut rx) = mpsc::channel(4);
+    let signals = Arc::new(ReaderSignals::default());
+    signals.active_prompt_id.store(1, Ordering::SeqCst);
+    let lines = format!("{line}\n{line}\n").into_bytes();
+    stdout_reader_loop(
+        std::io::Cursor::new(lines),
+        tx,
+        StreamRedactor::new([]),
+        signals.clone(),
+    )
+    .await;
+    assert!(signals.prompt_end_queued.load(Ordering::SeqCst));
+    assert!(matches!(
+        rx.recv().await,
+        Some(WireFrame::PermissionRequest(_))
+    ));
+    assert!(
+        matches!(rx.recv().await, Some(WireFrame::ProtocolError(message)) if message.contains("reused"))
+    );
+}
+
 /// Frames the reader loop sends for `lines`, with `secret` declared.
 async fn read_frames(lines: &[Value], secret: &str) -> Vec<WireFrame> {
     let stdout: Vec<u8> = lines
@@ -826,4 +927,60 @@ async fn a_running_commands_output_streams_redacted_before_its_calls_next_update
         "ACP-ORDER: the output comes before the update that ends the call: {order:?}"
     );
     assert_eq!(order.first(), Some(&"call"));
+}
+
+/// A text resource reaches an agent without embedded context as the same text under its URI,
+/// redacted alike; data it cannot read is still refused, and an agent that reads embedded
+/// context gets the resource itself.
+#[test]
+fn a_text_resource_goes_as_text_to_an_agent_without_embedded_context() {
+    let redactor = StreamRedactor::new(["sk-mention-secret-value-123".to_owned()]);
+    let text = |text: &str| ContentBlock::Resource {
+        uri: "artifactize:run/run-7".into(),
+        mime_type: Some("text/plain".into()),
+        text: Some(text.into()),
+        blob: None,
+        truncated: false,
+    };
+    let plain = PromptCapabilities {
+        image: false,
+        audio: false,
+        embedded_context: false,
+    };
+    let blocks = prompt_attachments(
+        &[text("Run run-7: RED, key sk-mention-secret-value-123")],
+        plain,
+        "Agent",
+        &redactor,
+    )
+    .unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    let said = blocks[0]["text"].as_str().unwrap();
+    assert!(said.starts_with("<context ref=\"artifactize:run/run-7\">\nRun run-7: RED"));
+    assert!(said.ends_with("\n</context>"));
+    assert!(!said.contains("sk-mention-secret-value-123"));
+    let data = ContentBlock::Resource {
+        uri: "report.pdf".into(),
+        mime_type: Some("application/pdf".into()),
+        text: None,
+        blob: Some("cGRm".into()),
+        truncated: false,
+    };
+    assert_eq!(
+        prompt_attachments(&[data], plain, "Agent", &redactor),
+        Err("Agent does not accept attached files in a message.".into())
+    );
+    let embedded = PromptCapabilities {
+        embedded_context: true,
+        ..plain
+    };
+    let blocks =
+        prompt_attachments(&[text("Run run-7: RED")], embedded, "Agent", &redactor).unwrap();
+    assert_eq!(
+        blocks,
+        [json!({"type": "resource", "resource": {
+            "uri": "artifactize:run/run-7", "mimeType": "text/plain", "text": "Run run-7: RED"
+        }})]
+    );
 }

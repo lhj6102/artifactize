@@ -1,7 +1,8 @@
 //! A Run on its code: the definition files the Run read, each `artf` and `eval` line with the
 //! Run's verdict where it is declared, and the explorer's folders and files, each with the
-//! first light of the evals declared in it or under it. Pure: it reads the files the Run saved
-//! (`store::read_run_sources`), the environment they were read with, and the Run's tree.
+//! first light of the evals declared in it or under it. [`saved`] reads the files the Run
+//! kept; the rest is pure: those files, the environment they were read with, and the Run's
+//! tree.
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -19,7 +20,7 @@ use super::{
 use crate::{
     config::lang,
     store::definitions::Source,
-    types::{ArtifactName, EvalId},
+    types::{ArtifactName, EvalId, RunId},
 };
 
 /// The Run's code: the explorer's rows and the files they show.
@@ -108,6 +109,30 @@ pub enum Word {
     Human,
     Waiting,
     Blocked,
+}
+
+/// The definition files a Run read, as it read them: what [`Saved::code`] lights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved(pub(crate) Vec<Source>);
+
+impl Saved {
+    /// The Run's code: these files read again with `environment`, lit by `tree` as of `now`.
+    pub fn code(
+        &self,
+        environment: &BTreeMap<String, Option<String>>,
+        tree: &[Node],
+        now: OffsetDateTime,
+    ) -> Result<Code, String> {
+        code(&self.0, environment, tree, now)
+    }
+}
+
+/// The definition files Run `run` read, from the Verify state at `state`; none for a Run saved
+/// before Runs kept their code. A Run's code never changes, so a surface may keep what it read.
+pub async fn saved(state: &Path, run: &RunId) -> Result<Option<Saved>, String> {
+    Ok(crate::store::read_run_sources(state, run.as_str())
+        .await?
+        .map(Saved))
 }
 
 /// The Run's code: `sources` read again with `environment`, lit by `tree` as of `now`.

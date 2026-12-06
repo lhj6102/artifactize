@@ -508,7 +508,7 @@ impl ArtifactDeclarations {
             .human_tools
             .iter()
             .map(|(operation, declaration)| {
-                let name: ToolName = operation.published(self.artifact.as_str());
+                let name: ToolName = operation.published(&self.artifact);
                 let command = registry.is_command(&name).then(|| registry.command(&name));
                 let tool = Tool {
                     name,
@@ -586,7 +586,7 @@ fn declared(
                         HumanTool::Viewer(tool) => (HumanToolKind::Viewer, &tool.description),
                     };
                     Tool {
-                        name: operation.published(id.as_str()),
+                        name: operation.published(id),
                         fqn: operation.clone(),
                         artifact: id.clone(),
                         kind,

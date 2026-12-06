@@ -52,7 +52,7 @@ artf cli = rust-crate!(
 
 - **Comments** start with `//` and run to the end of the line. Layout and comments carry no meaning.
 - **Strings** are `"…"` on one line, with JSON's escapes (`\"`, `\\`, `\n`, `\t`, `\uXXXX`, …), or `"""…"""` across lines: the line break after the opening quotes, a last line holding only the closing quotes' indentation, and the indentation every line shares are dropped, and a backslash at a line's end joins the next line. Inside a string, `@{…}` is a [slot](#slots); write `@@{` for a literal `@{`. Other braces (`{#id}`, `{"json": true}`, `${HOME}`) are ordinary text. `'''…'''` is a raw string: no escapes and no slots.
-- **Values** are strings, integers, `true`/`false`, lists `[a, b]`, blocks `{ key = value }` (entries separated by line breaks or commas), names (an Artifact, a toolset, a profile, a parameter), calls `name(key = value, …)` and macro calls `name!(key = value, …)`. An optional field is left out rather than given an empty value.
+- **Values** are strings, integers, `true`/`false`, lists `[a, b]`, blocks `{ key = value }` (entries separated by line breaks, commas or spaces), names (an Artifact, a toolset, a profile, a parameter), calls `name(key = value, …)` and macro calls `name!(key = value, …)`. An optional field is left out rather than given an empty value.
 - **Names** start with an ASCII letter and use ASCII letters, digits, `-` and `_`. Toolset names can have dot-separated segments, as in `plugin.checks`. Artifacts, toolsets, macros and profiles share one project-wide namespace: you cannot declare the same name twice. Two Artifact names also cannot differ only in case. Use the declared spelling when referring to a name. Avoid Windows device names such as `con` or `nul` for Artifacts. Eval IDs are unique within their Artifact.
 
 ## Declarations {#declarations}
@@ -155,7 +155,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 - **Fields**: a setting takes `backend` and `model`, and optionally `reasoning`, `timeout_ms`, `max_tool_calls` and `max_tokens`, as described in [Agent evals](../concepts/evals.md#agent-evals). Every branch is a complete setting: nothing is inherited from `default`.
 - **Choosing by the environment**: `match VARIABLE { default => { … }, LABEL => { … } }` runs the branch named by the environment variable's value. `default` is required and runs while the variable is unset or empty, or is set to a label declared for that variable by another profile but not this one. If no profile declares that label for the variable, the value is an error. Every branch is checked, even when it is not selected. A Run records the values it read in its saved graph.
 - **Use**: an Agent eval names a profile (`eval review : reviewer = { … }`).
-- **Reuse and fingerprints**: a profile is how an eval runs, not what it judges, so no profile or branch changes an Eval definition hash, reuse key or definitions fingerprint.
+- **Reuse and fingerprints**: a profile is how an eval runs, not what it judges, so no profile or branch changes an Eval definition hash, reuse key or definitions fingerprint. A Run can therefore reuse a result another profile produced. It still keeps the two apart: each result names the profile the Run asked for and the profile that produced it, and `verify`'s summary counts the reused results another profile produced (`2 produced by another profile`). How the environment chose a branch is not recorded as a difference.
 
 ## Macros {#macros}
 

@@ -10,10 +10,9 @@ use tokio_tungstenite::{
 };
 
 use super::approval::Request;
-use crate::{
-    platform::codex_daemon::SharedIo,
-    wire::{ErrorData, INITIALIZE_TIMEOUT, LINE_BYTES, error::AUTH_REQUIRED},
-};
+use crate::wire::{ErrorData, INITIALIZE_TIMEOUT, LINE_BYTES, error::AUTH_REQUIRED};
+
+use crate::platform::owned_codex::Socket;
 
 // A local WebSocket handshake should return immediately; reserve most of the
 // session-open deadline for the native stdio fallback if there is no daemon.
@@ -141,7 +140,7 @@ enum Transport<R, W> {
         // Keep a partially read frame across `select!` cancellation.
         line: Vec<u8>,
     },
-    Shared(Box<WebSocketStream<SharedIo>>),
+    Shared(Box<WebSocketStream<Box<dyn Socket>>>),
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
@@ -165,7 +164,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         Self::shared_socket(Box::new(tokio::io::join(stdout, stdin))).await
     }
 
-    pub(super) async fn shared_socket(stream: SharedIo) -> Result<Self> {
+    pub(super) async fn shared_socket(stream: Box<dyn Socket>) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(LINE_BYTES as usize))
             .max_frame_size(Some(LINE_BYTES as usize));
@@ -185,7 +184,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
     }
 
     pub(super) fn shared(&self) -> bool {
-        matches!(self.transport, Transport::Shared(_))
+        match self.transport {
+            Transport::Stdio { .. } => false,
+            Transport::Shared(_) => true,
+        }
     }
 
     pub(super) async fn initialize(&mut self) -> Result<()> {

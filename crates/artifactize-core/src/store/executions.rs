@@ -4,7 +4,7 @@ mod mutex;
 mod wire;
 pub use admission::{Capacity, Claim};
 pub(in crate::store) use admission::{ProfileIdentity, owner_died};
-use admission::{available, open_read_only, sharing_identity};
+use admission::{available, sharing_identity};
 pub use wire::{Execution, ExecutionOptions, Origin, Producer, Provenance};
 
 use crate::types::{ExecutionId, ExecutionStatus, ReuseKey};
@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{
     Receipts, Request, history,
-    receipts::{Error, schema_initialized, update_request},
+    receipts::{Error, update_request},
 };
 
 /// The latest completed record of a key.
@@ -82,28 +82,16 @@ async fn read_claims<K: Ord + Send + 'static>(
     if keys.is_empty() {
         return Ok(Default::default());
     }
-    let Some(connection) = open_read_only(state).await? else {
-        return Ok(Default::default());
-    };
-    let result = connection
-        .call(move |db| -> Result<_, Error> {
-            super::wait_when_busy(db)?;
-            let transaction = db.transaction()?;
-            if !schema_initialized(&transaction)? {
-                return Ok(Default::default());
+    super::connection::read_existing(state, move |db| {
+        let mut entries = BTreeMap::new();
+        for (id, key, profile) in keys {
+            if let Some(claim) = available(db, &key, profile.as_ref())? {
+                entries.insert(id, claim);
             }
-            let mut entries = std::collections::BTreeMap::new();
-            for (id, key, profile) in keys {
-                if let Some(claim) = available(&transaction, &key, profile.as_ref())? {
-                    entries.insert(id, claim);
-                }
-            }
-            transaction.commit()?;
-            Ok(entries)
-        })
-        .await
-        .map_err(|e| e.to_string());
-    super::connection::finish(connection, result).await
+        }
+        Ok(entries)
+    })
+    .await
 }
 
 // Use the same guarded expression in the index and the query: a damaged audit row
@@ -131,41 +119,29 @@ pub async fn read_latest_cached(
     if keys.is_empty() {
         return Ok(Default::default());
     }
-    let Some(connection) = open_read_only(state).await? else {
-        return Ok(Default::default());
-    };
     let keys = keys.to_vec();
-    let result = connection
-        .call(move |db| -> Result<_, Error> {
-            super::wait_when_busy(db)?;
-            let transaction = db.transaction()?;
-            if !schema_initialized(&transaction)? {
-                return Ok(Default::default());
-            }
-            let mut latest = std::collections::BTreeMap::new();
-            {
-                let mut statement = transaction.prepare(&format!(
-                    "SELECT e.data FROM executions e WHERE e.eval_def_hash=? AND ({PROVENANCE_EVAL})=? AND {} ORDER BY {} LIMIT 1",
-                    history::RECORD,
-                    history::LATEST
-                ))?;
-                for (eval_id, eval_def_hash) in keys {
-                    let data: Option<String> = statement
-                        .query_row(params![eval_def_hash, eval_id], |row| row.get(0))
-                        .optional()?;
-                    if let Some(data) = data
-                        && let Some(execution) = super::unreadable::evidence("execution", &data)
-                    {
-                        latest.insert((eval_id, eval_def_hash), execution);
-                    }
+    super::connection::read_existing(state, move |db| {
+        let mut latest = std::collections::BTreeMap::new();
+        {
+            let mut statement = db.prepare(&format!(
+                "SELECT e.data FROM executions e WHERE e.eval_def_hash=? AND ({PROVENANCE_EVAL})=? AND {} ORDER BY {} LIMIT 1",
+                history::RECORD,
+                history::LATEST
+            ))?;
+            for (eval_id, eval_def_hash) in keys {
+                let data: Option<String> = statement
+                    .query_row(params![eval_def_hash, eval_id], |row| row.get(0))
+                    .optional()?;
+                if let Some(data) = data
+                    && let Some(execution) = super::unreadable::evidence("execution", &data)
+                {
+                    latest.insert((eval_id, eval_def_hash), execution);
                 }
             }
-            transaction.commit()?;
-            Ok(latest)
-        })
-        .await
-        .map_err(|e| e.to_string());
-    super::connection::finish(connection, result).await
+        }
+        Ok(latest)
+    })
+    .await
 }
 
 impl Receipts {

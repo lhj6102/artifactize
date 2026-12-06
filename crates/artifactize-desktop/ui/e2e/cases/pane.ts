@@ -1,9 +1,13 @@
 // The left pane: hiding and resizing it, starring a branch, searching, and the reviews waiting
 // for a person as other processes change them.
 import assert from "node:assert/strict";
+import { humanEval } from "../fixtures/declarations.ts";
 import { addRepository, addWorktrees, artifactize, createProject, createRelease, declareRelease, orderRuns, request, requests, savedRuns, signOff, verify, verifyWaiting } from "../fixtures/repo.ts";
 import { nativePath, removeTree, type NativePath } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+
+/** Enough waiting requests to spill into a second page. */
+const PAGING_REVIEWS = 105;
 
 export const scenarios: Scenario[] = [
   scenario({
@@ -203,6 +207,36 @@ export const scenarios: Scenario[] = [
       assert.match(await app.review.debugState(), new RegExp(`^Request ${newer} `));
     },
   }),
+  scenario({
+    id: "review-more",
+    title: "More reviews appends the next matching page without changing the open review",
+    journeys: ["J-REVIEW-LIST"],
+    prepare: async (own) => {
+      const body = Array.from({ length: PAGING_REVIEWS }, (_, at) => humanEval(`check-${at}`, `Check ${at}`, `Review item ${at}.`)).join("\n");
+      const fixture = createProject(own, [[["items"], "items", { tools: "files", body }]], false);
+      // Every review waits before the app starts, so none arrives above the first page.
+      await verifyWaiting(fixture, fixture.repo, PAGING_REVIEWS);
+      return { fixture, args: ["review"], data: null };
+    },
+    run: async (app) => {
+      await app.review.moreAvailable();
+      const first = (await app.review.list()).map(({ id }) => id);
+      assert.ok(first.length > 0 && first.length < PAGING_REVIEWS, "the list shows one page out of all the matching reviews");
+      await app.review.openListed(first[0]);
+      const instruction = await app.review.instruction();
+      await app.review.more();
+      await app.until(async () => (await app.review.list()).length === PAGING_REVIEWS, "the second page's reviews appended");
+      const all = (await app.review.list()).map(({ id }) => id);
+      assert.deepEqual(all.slice(0, first.length), first, "the first page keeps its place");
+      assert.equal(new Set(all).size, PAGING_REVIEWS, "each matching review appears once");
+      assert.equal(await app.review.instruction(), instruction, "the open review is kept while another page loads");
+      const older = all.at(-1)!;
+      await app.review.openListed(older);
+      await app.review.until((shown) => shown.stage === "Waiting", "the older review reads as a waiting request");
+      assert.match(await app.review.debugState(), new RegExp(`^Request ${older} `), "the older request opens from the second page");
+    },
+  }),
+
   scenario({
     id: "review-live-arrival",
     title: "a Human review created while Review is shown, with a review open, joins the list and the bar's count without leaving Review; claimed and released elsewhere it stays, naming its claimant while claimed, and submitted elsewhere it leaves",

@@ -227,9 +227,7 @@
   function goBack() {
     const target = review?.view?.target;
     if (!target) return;
-    const eval_ = target.node;
-    const artifact = eval_.startsWith("e:") ? `a:${eval_.slice(2).split("/")[0]}` : eval_;
-    app.showRun(target.run, artifact, eval_);
+    app.showRun(target.run, target.artifact, target.node);
   }
 
   /** Move focus to the list or the main area; the Pane shows first when it is hidden. */
@@ -366,6 +364,7 @@
                   <Icon name="find" />
                   <!-- svelte-ignore a11y_autofocus -->
                   <input
+                    class="bare-field"
                     aria-label="Find in the conversation"
                     value={looking.text}
                     autofocus
@@ -428,9 +427,12 @@
     background: var(--surface-input);
     color: var(--ink-2);
   }
+  /* Being typed in, the whole field carries the 1px editing mark inside its edge, the keyboard's
+     ring outside it (D-SYS-13); the field takes the stage header's face, as its figure does. */
   .find:focus-within {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+    box-shadow: inset 0 0 0 1px var(--current-mark);
   }
   .find input {
     flex: 1;

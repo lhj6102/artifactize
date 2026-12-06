@@ -3,7 +3,7 @@ use super::{Context, Worker};
 use crate::{
     process,
     store::{self, Receipts, RunView},
-    types::{FailureCode, RequestStatus, RunId},
+    types::{FailureCode, RunId},
 };
 use tokio_util::sync::CancellationToken;
 /// Bound only the internal handoff, not a verification's lifetime.
@@ -291,33 +291,15 @@ pub(super) async fn recover_in(
     receipts
         .retire_worker(&view.run.id, FailureCode::OwnerDied)
         .await?;
-    let mut run = view.run.clone();
-    run.state = store::RunState::Error {
-        at: crate::broker::now(),
-        error: Some("Run worker died; interrupted work is not replayed.".into()),
-    };
-    if let Some(control) = &mut run.control {
-        control.failure_code = Some(FailureCode::OwnerDied);
-    }
-    let requests: Vec<_> = view
-        .requests
-        .iter()
-        .map(|view| {
-            let mut request = store::Request::clone(view);
-            if !matches!(
-                request.status(),
-                RequestStatus::Green | RequestStatus::Red | RequestStatus::Error
-            ) {
-                request.state = store::RequestState::failed(
-                    "Run worker died.".into(),
-                    Some(FailureCode::OwnerDied),
-                    crate::broker::now(),
-                );
-            }
-            request
-        })
-        .collect();
-    receipts.finish(&run, &requests).await
+    // Re-read under the write transaction: a second recovery may have settled
+    // the Run, and a Human may have submitted a result since the snapshot.
+    fail(
+        receipts,
+        &view.run.id,
+        FailureCode::OwnerDied,
+        "Run worker died; interrupted work is not replayed.".into(),
+    )
+    .await
 }
 
 #[cfg(test)]

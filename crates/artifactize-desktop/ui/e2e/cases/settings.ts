@@ -1,21 +1,29 @@
 // Settings: the modal and its tabs, the Agents tab's one list (the agents' own CLI sign-ins and
 // what each can do, the API providers' keys, custom providers and their models, the Registry),
-// opening on Agents for a new person, the shared review store and the sign-off grace.
+// opening on Agents for a new person, the MCP servers Chat gives its agents, the scheduled
+// verifies, the shared review store and the sign-off grace.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
-import { AGY_LINK, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
+import { isDeepStrictEqual } from "node:util";
+import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_PLAN_ARTIFACTS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { check } from "../fixtures/declarations.ts";
-import { artifactizeAsync, createEmpty, createProject, createRelease, declareRelease, environment, newFixture, signoffGrace, type Fixture } from "../fixtures/repo.ts";
-import { portablePath, registryPlatform } from "../platform.ts";
-import { appendText, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
+import { artifactizeAsync, cliJson, createEmpty, createEvals, createProject, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
+import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
+import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+import { ACP_START_TIMEOUT } from "../views/chat.ts";
+
+/** Settings can run the CLI version command and sign-in status probe in sequence (30 s each). */
+const AGENT_SETUP_TIMEOUT = 65_000;
 
 const KEY = "sk-environment-0123456789";
 const SAVED = "gm-saved-0123456789";
+/** An MCP server's header value: write-only, so Settings never shows it again. */
+const MCP_HEADER = "Bearer mcp-e2e-0123456789";
+const MCP_URL = "https://mcp.example.invalid/mcp";
 const TOKEN = "azt_e2esettingstoken0123456789abcdef";
 
 /** The keys and custom providers this machine has set up, as `provider list --json` prints them. */
@@ -54,7 +62,11 @@ export const scenarios: Scenario[] = [
       let shown = await app.settings.until((each) => each.entries.some((entry) => entry.name === "OpenAI"), "the agents and API providers listed");
       assert.deepEqual(shown.tabs, [
         { name: "Agents", selected: true },
-        { name: "Limits", selected: false },
+        { name: "MCP", selected: false },
+        { name: "Usage", selected: false },
+        { name: "Review", selected: false },
+        { name: "Notifications", selected: false },
+        { name: "Schedules", selected: false },
         { name: "Remote store", selected: false },
       ]);
       const group = (name: string) => shown.entries.filter((entry) => entry.group === name).map((entry) => entry.name);
@@ -67,20 +79,21 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(row("Antigravity")?.caps, ["(Chat)"]);
       // OpenAI's key from the environment: connected, for Chat and Review.
       assert.deepEqual([row("OpenAI")?.connection, ...(row("OpenAI")?.caps ?? [])], ["Connected", "Chat", "Review"]);
-      shown = await app.settings.tab("Limits");
+      shown = await app.settings.tab("Review");
       assert.match(shown.text, /Sign-off idle grace/);
       await app.settings.tab("Agents");
       await app.settings.entry("OpenAI");
       await app.settings.factUntil("key-openai", (text) => text === "set from the environment (OPENAI_API_KEY)", "the OpenAI key is set from its variable");
       assert.equal(await app.settings.fact("provider-state"), "Key set");
-      assert.ok(!(await app.text()).includes(KEY), "never its value");
+      assert.equal(await app.settings.value("provider-key"), "", "the environment key is not prefilled");
+      assert.equal(await app.settings.exposes(KEY), false, "the environment key is absent from Settings' text and field values");
       await app.settings.entry("Gemini API");
       await app.settings.factUntil("key-gemini", (text) => text === "not set", "no Gemini key");
       await app.settings.enter("provider-key", SAVED);
       await app.settings.button("Save key");
       await app.settings.factUntil("key-gemini", (text) => text === "saved here", "the Gemini key saved");
       assert.equal(await app.settings.value("provider-key"), "", "the key left the field");
-      assert.ok(!(await app.text()).includes(SAVED), "and shows nowhere");
+      assert.equal(await app.settings.exposes(SAVED), false, "the saved key is absent from Settings' text and field values");
       assert.ok((await providers(fixture)).keys.some((key) => key.provider === "gemini" && key.source === "saved"), "the CLI uses the saved key");
       await app.settings.until((each) => each.entries.find((entry) => entry.name === "Gemini API")?.connection === "Connected", "Gemini API connected by its saved key");
       await app.settings.button("Remove saved key");
@@ -221,7 +234,7 @@ export const scenarios: Scenario[] = [
       await app.chat.working();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible", AGENT_SETUP_TIMEOUT);
       await app.settings.button("Update");
       await app.settings.until((shown) => shown.text.includes("Updates after this agent’s running Chat turns finish."), "the update is pending behind the turn");
       assert.equal(readText(version), "1.5.22", "the CLI has not run its updater while Chat is active");
@@ -231,19 +244,27 @@ export const scenarios: Scenario[] = [
       await app.chat.finished();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed", AGENT_SETUP_TIMEOUT);
     },
   }),
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, stops a turn, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE"],
+    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses and what the session, today and the project cost, which Settings' Usage tab sums per agent, project and day, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-USAGE-DETAIL", "J-SET-USAGE", "J-CHAT-MENTION", "J-CHAT-PLAN"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
     },
-    run: async (app, { fixture, data: { staged, installed, version, answer, prompts } }) => {
+    run: async (app, { fixture, data: { staged, installed, version, answer, prompts, starts, consent } }) => {
+      const launches = () => (readTextIfExists(starts) ?? "").trim().split("\n").filter(Boolean)
+        .map((line) => JSON.parse(line) as { cwd: string; consent: boolean });
+      const workspaceLaunches = () => launches().filter(({ cwd }) => samePath(asNativePath(cwd), fixture.repo));
+      const notLaunched = () => assert.deepEqual(workspaceLaunches(), [], "the ACP agent did not start in the untrusted checkout");
+      const pendingTrust = async () => {
+        notLaunched();
+        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+      };
       const status = (ok: (text: string) => boolean, what: string) => app.settings.factUntil("agent-state", ok, what);
       await app.settings.open();
       await app.settings.entry("Antigravity");
@@ -279,16 +300,25 @@ export const scenarios: Scenario[] = [
       await app.settings.button("List models");
       const models = await app.settings.modelsUntil((list) => list.length === AGY_MODELS.length, "the CLI's account models");
       assert.deepEqual(models, AGY_MODELS.map(({ name, value }) => `${name} · ${value}`));
+      assert.ok(launches().length > 0, "List models exercised the ACP launch recorder in an isolated directory");
+      notLaunched();
       await app.settings.close("Close");
       await app.mode("Chat");
       await app.chat.create();
       await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.enter("/");
+      assert.deepEqual(await app.chat.composeState(), { draft: "/", commands: false, trust: false }, "focusing and typing in the untrusted composer offers neither commands nor a Trust prompt");
+      notLaunched();
       // A link goes with the message; it waits in the composer through the Trust dialog.
       await app.chat.attachLink(AGY_LINK);
       await app.chat.send(AGY_PROMPT, false);
-      // Until the reviewer trusts the workspace, the agent receives no prompt.
+      await app.chat.trustWorkspace(pendingTrust, "Cancel");
+      assert.deepEqual(await app.chat.composeState(), { draft: AGY_PROMPT, commands: false, trust: false }, "declining keeps the draft without starting the agent");
+      notLaunched();
+      await app.chat.sendTyped();
       const trust = await app.chat.trustWorkspace(async () => {
-        assert.equal(readTextIfExists(prompts), null, "the agent got no prompt while Trust waited");
+        await pendingTrust();
+        writeText(consent, "about to click Trust and continue");
       });
       assert.match(trust.agent, /Antigravity.*antigravity/, `trust dialog names the agent: ${trust.agent}`);
       assert.ok(trust.scope.includes(portablePath(realNativePath(fixture.repo))), `trust dialog names the repository scope: ${trust.scope}`);
@@ -299,6 +329,9 @@ export const scenarios: Scenario[] = [
       await app.chat.says(AGY_PROMPT);
       await app.chat.says(AGY_PARTIAL);
       await app.chat.working();
+      const working = workspaceLaunches();
+      assert.ok(working.length > 0, "Trust and continue started the ACP agent in this checkout");
+      assert.ok(working.every((start) => start.consent), "no ACP startup in the checkout preceded consent");
       assert.ok((readTextIfExists(prompts) ?? "").includes(AGY_PROMPT), "trusted, the agent got the prompt");
       const linkedPrompt = (readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]";
       assert.ok((JSON.parse(linkedPrompt) as { type?: string; uri?: string }[]).some((part) => part.type === "resource_link" && part.uri === AGY_LINK), `the agent got the attached link: ${linkedPrompt}`);
@@ -311,7 +344,7 @@ export const scenarios: Scenario[] = [
       // with every diff and offers its options, and the one chosen reaches it.
       await app.chat.send(AGY_PERMISSION_PROMPT, false);
       const diffs = AGY_PERMISSION_FILES.map((path) => `Diff for ${path}`);
-      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer");
+      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer", ACP_START_TIMEOUT);
       assert.deepEqual(asked.options, AGY_PERMISSION_OPTIONS.map(({ name }) => name));
       assert.deepEqual(asked.diffs, diffs, "the card shows the tool call it is about, every diff");
       const command = await app.chat.tool(AGY_COMMAND_TITLE);
@@ -320,11 +353,14 @@ export const scenarios: Scenario[] = [
       assert.equal(command.reason, AGY_COMMAND_OUTPUT[0].trim(), "a failed command says why on its line");
       await app.chat.choosePermission(AGY_PERMISSION_TITLE, "Allow once");
       await app.chat.says(agyChose("allow-once"));
-      await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
+      await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0 && card.folded, "the card records the choice, folded to its one line");
       await app.chat.finished();
       assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
-      // The agent's own command, chosen from the composer, reaches it as typed.
+      // A new session in the now-trusted workspace offers its agent's commands before Send.
+      const beforeCommand = readTextIfExists(prompts);
+      await app.chat.create(AGY_MODELS[1].value);
       assert.equal(await app.chat.command("/rel", AGY_COMMAND.name), `/${AGY_COMMAND.name} `);
+      assert.equal(readTextIfExists(prompts), beforeCommand, "the first command was offered without prompting");
       await app.chat.attachLink(AGY_LINK);
       await app.chat.sendTyped();
       await app.chat.says(AGY_COMMAND_ANSWER);
@@ -334,9 +370,74 @@ export const scenarios: Scenario[] = [
         { type: "text", text: `/${AGY_COMMAND.name} ` },
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
-      assert.equal(await app.chat.usageUntil((text) => text.startsWith("50k of 200k"), "the gauge shows the context the agent reported"), "50k of 200k tokens");
+      await app.chat.usage("25%", "50k of 200k tokens, $0.42");
+      // A click on the gauge opens what the session, today and its project cost, as Chat sums
+      // the agent's reports; Usage in Settings shows the same cost per agent, project and day.
+      assert.deepEqual(await app.chat.usagePopoverUntil((sums) => sums["This session"] === "$0.42", "the popover sums the reported cost"), {
+        Context: "50k of 200k tokens",
+        "This session": "$0.42",
+        Today: "$0.42",
+        "This project": "$0.42",
+      });
+      await app.chat.usageInSettings();
+      await app.settings.until((shown) => shown.tabs.some((tab) => tab.name === "Usage" && tab.selected), "Settings opened on its Usage tab");
+      assert.deepEqual(await app.settings.tableUntil("Chat cost by agent", (rows) => rows.length > 0, "Chat's cost per agent"), [["Antigravity", "$0.42"]]);
+      const days = await app.settings.tableUntil("Chat cost by day", (rows) => rows.length > 0, "Chat's cost per day");
+      assert.deepEqual(days.map((row) => row.slice(1)), [["Antigravity", "repo", "$0.42"]], "the day's agent and project with what they cost");
+      await app.settings.close("Close");
+      // Leaving plan mode is a plan card: the plan, its steps and the Artifacts it may touch.
+      // Revise… answers with the agent's reject option and leaves a follow-up in the composer,
+      // unsent; sent, the agent plans again, and Accept answers with its allow option.
+      await app.chat.send(AGY_PLAN_PROMPT, false);
+      const proposed = await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Waiting" && card.touches.length > 0, "the plan card waits with its estimate");
+      assert.deepEqual(proposed.actions, ["Accept", "Revise…", "Reject"]);
+      assert.deepEqual(proposed.plan, ["Rewrite release/notes.md", "Check the wording"], "the plan reads as Markdown");
+      assert.deepEqual(proposed.code, ["release/notes.md"], "the plan's inline code reads as code");
+      assert.deepEqual(proposed.steps, [AGY_PLAN_STEP], "the session's latest plan steps");
+      assert.deepEqual(proposed.touches, AGY_PLAN_ARTIFACTS, "the Artifact whose folder holds what the plan names");
+      const promptsBeforeRevise = readTextIfExists(prompts);
+      await app.chat.choosePlan(AGY_PLAN_TITLE, "Revise…");
+      await app.chat.says(agyChose("reject-plan"));
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Rejected" && card.actions.length === 0, "the revised plan's card is settled");
+      await app.chat.finished();
+      assert.equal((await app.chat.composeState()).draft, AGY_PLAN_REVISE, "Revise… leaves the follow-up in the composer");
+      assert.equal(readTextIfExists(prompts), promptsBeforeRevise, "Revise… sends nothing by itself");
+      await app.chat.append("keep the old heading");
+      await app.chat.sendTyped();
+      await app.chat.says(`${AGY_PLAN_REVISE}keep the old heading`);
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Waiting" && card.actions.length === 3, "the agent asks again with its revised plan");
+      await app.chat.choosePlan(AGY_PLAN_TITLE, "Accept");
+      await app.chat.says(agyChose("approve-plan"));
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Accepted" && card.actions.length === 0, "the accepted plan's card is settled");
+      await app.chat.finished();
+      // `@` names a file of the checkout, an Artifact of its Current and its Run: each waits as
+      // a chip, goes to the agent as standard ACP content, and shows under the sent message.
+      const [{ id: run }] = savedRuns(fixture);
+      await app.chat.write(`${AGY_MENTION_PROMPT} `);
+      await app.chat.mention("@notes", "Files", "release/notes.md");
+      await app.chat.mention("@sh", "Artifacts", "ship");
+      assert.equal(await app.chat.mention("@", "Runs", run), `${AGY_MENTION_PROMPT} @release/notes.md @ship @${run} `);
+      assert.deepEqual(await app.chat.attached(), ["release/notes.md", "ship", run], "each named thing waits as a chip");
+      await app.chat.sendTyped();
+      await app.chat.says(AGY_MENTION_ANSWER);
+      await app.chat.finished();
+      await app.until(async () => JSON.stringify(await app.chat.sentAttachments()) === JSON.stringify(["release/notes.md", "ship", run]), "the sent message shows what it named");
+      const mentionPrompt = JSON.parse((readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]") as { type: string; text?: string; uri?: string; name?: string; resource?: { uri: string; text?: string } }[];
+      assert.deepEqual(mentionPrompt.map((part) => part.type), ["text", "resource_link", "resource", "resource"], `the agent got the text and what it named: ${JSON.stringify(mentionPrompt)}`);
+      // The message is the prompt's text as typed (after any handoff Chat puts before it).
+      assert.ok((mentionPrompt[0].text ?? "").endsWith(`${AGY_MENTION_PROMPT} @release/notes.md @ship @${run} `), `the message reached the agent as typed: ${mentionPrompt[0].text}`);
+      assert.equal(mentionPrompt[1].name, "release/notes.md");
+      assert.match(mentionPrompt[1].uri ?? "", /^file:\/\/.*\/release\/notes\.md$/, "a file goes as a link to its file URI");
+      const [artifact, named] = [mentionPrompt[2].resource, mentionPrompt[3].resource];
+      assert.equal(artifact?.uri, "artifactize:artifact/ship");
+      assert.match(artifact?.text ?? "", /^Artifactize Artifact ship of this checkout's Current\.\nDefined at \S+\.artf:\d+/, "an Artifact says where it is defined");
+      assert.match(artifact?.text ?? "", /\nStatus now: /, "an Artifact says its status now");
+      assert.ok((artifact?.text ?? "").includes(`artifactize:run/${run} (WAITING_HUMAN)`), `an Artifact names the checkout's newest Run by its link: ${artifact?.text}`);
+      assert.equal(named?.uri, `artifactize:run/${run}`, "a Run goes by the link Artifactize's tools read");
+      assert.ok((named?.text ?? "").startsWith(`Artifactize Run ${run}: WAITING_HUMAN.`), `a Run says its verdict: ${named?.text}`);
+      assert.match(named?.text ?? "", /Waiting for a person:\n- release\/signoff \(defined at \S+\.artf:\d+\)/, "a Run names the evals that wait for a person, with where they are defined");
       await app.chat.send(AGY_STOP_PROMPT, false);
-      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
+      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop", ACP_START_TIMEOUT);
       await app.chat.stop(AGY_STOP_FINAL);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Cancelled" && card.options.length === 0, "Stop keeps the closed card and the final agent update");
       await app.settings.open();
@@ -346,6 +447,91 @@ export const scenarios: Scenario[] = [
       await app.settings.until((each) => /No trusted workspaces\./.test(each.text), "trusted workspace revoked");
       await app.settings.button("Sign out");
       await status((text) => text === "Not signed in", "Antigravity CLI signed out again");
+    },
+  }),
+
+  scenario({
+    id: "settings-mcp",
+    title: "The MCP tab pins the built-in Artifactize server first and turns it off for one project, saying its sessions will have no Run references; a server is refused by the library, then added with a write-only header, checked against an agent that does not take its transport, and a Chat session there says it started without it and without Run references; the server is turned off and removed after confirming",
+    journeys: ["J-SET-MCP", "J-CHAT-MCP"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: null };
+    },
+    run: async (app) => {
+      await app.settings.open();
+      const shown = await app.settings.tab("MCP");
+      let mcp = await app.settings.mcpUntil((each) => each.builtIn !== null, "the MCP settings are read");
+      assert.match(shown.text, /^Changes apply from the next session: ACP cannot change the MCP servers of a session that has started\./);
+      assert.deepEqual(mcp, { builtIn: { on: true, noRuns: null }, servers: [] }, "the built-in server alone, on");
+      // A server the library refuses says why in its words; the refused value leaves the form.
+      await app.settings.button("Add server");
+      await app.settings.select("mcp-agent", "Claude");
+      await app.settings.factUntil("mcp-accepts", (text) => text === "Takes stdio; HTTP and SSE not known yet", "an agent that has not said leaves every transport available");
+      await app.settings.enter("mcp-name", "docs search");
+      await app.settings.choose("mcp-transport", "http");
+      await app.settings.enter("mcp-url", MCP_URL);
+      await app.settings.button("Add header");
+      await app.settings.enterLabelled("Header", "Authorization");
+      await app.settings.enterLabelled("Value of Authorization", MCP_HEADER);
+      await app.settings.button("Save");
+      await app.settings.until((each) => each.text.includes("MCP server names must be 1–64 ASCII letters, digits, hyphens or underscores."), "the library refuses the name");
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "a submitted value leaves the form, refused or not");
+      await app.settings.enter("mcp-name", "docs-search");
+      await app.settings.enterLabelled("Value of Authorization", MCP_HEADER);
+      await app.settings.button("Save");
+      mcp = await app.settings.mcpUntil((each) => each.servers.length === 1, "the saved server is listed");
+      assert.deepEqual(mcp.servers, [{ on: true, cells: ["docs-search", "HTTP", MCP_URL, "All projects"] }]);
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "the header's value is never shown");
+      // Antigravity, asked, takes stdio servers only: its form says so and keeps HTTP, saved, chosen.
+      await app.settings.mcpServer("docs-search", "Edit");
+      await app.until(async () => (await app.settings.value("mcp-name")) === "docs-search", "the form holds the saved server");
+      await app.settings.select("mcp-agent", "Antigravity");
+      await app.settings.button("Ask again");
+      await app.settings.factUntil("mcp-accepts", (text) => text === "Takes stdio", "Antigravity said it takes stdio servers only", AGENT_SETUP_TIMEOUT);
+      assert.equal(await app.settings.fact("mcp-refused-http"), "Antigravity does not take HTTP servers: sessions with it start without them.");
+      assert.equal(await app.settings.radioUsable("mcp-transport", "sse"), false, "a transport the agent does not take cannot be chosen");
+      assert.equal(await app.settings.radioUsable("mcp-transport", "http"), true, "the saved transport stays chosen");
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "the saved header shows by its name alone");
+      assert.match((await app.settings.read())?.text ?? "", /authorization/, "the saved header's name");
+      await app.settings.button("Cancel");
+      // Off for this project: its new sessions will have no Run references.
+      const [, project] = await app.settings.options("mcp-project");
+      await app.settings.select("mcp-project", project);
+      assert.equal(await app.settings.toggleBuiltInMcp(), false);
+      mcp = await app.settings.mcpUntil((each) => each.builtIn?.noRuns !== null, "the tab says what turning it off means");
+      assert.match(mcp.builtIn?.noRuns ?? "", new RegExp(`^New Chat sessions in ${project} will have no Run references`));
+      await app.settings.close("Close");
+      // A session there starts without the server Antigravity does not take and without Run references.
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[0].name);
+      await app.chat.send(`/${AGY_COMMAND.name}`, false);
+      await app.chat.trustWorkspace();
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      const notice = await app.chat.mcpNotice((lines) => lines.length === 2, "the session says how it started");
+      assert.deepEqual(notice, [
+        "No Run references in this session: the Artifactize MCP server was off when it started.",
+        "Started without docs-search (the agent does not take HTTP servers).",
+      ]);
+      await app.chat.openMcpSettings();
+      await app.settings.until((each) => each.tabs.some((tab) => tab.name === "MCP" && tab.selected), "MCP settings open from the notice");
+      // Turned off, then removed once confirmed; Cancel keeps it.
+      assert.equal(await app.settings.toggleMcpServer("docs-search"), false);
+      await app.settings.mcpServer("docs-search", "Remove…");
+      assert.match(await app.settings.removeMcpAsked(), /docs-search/, "the dialog names the server");
+      await app.settings.answerRemoveMcp("Cancel");
+      assert.equal((await app.settings.mcp()).servers.length, 1, "Cancel keeps the server");
+      await app.settings.mcpServer("docs-search", "Remove…");
+      await app.settings.removeMcpAsked();
+      await app.settings.answerRemoveMcp("Remove");
+      await app.settings.mcpUntil((each) => each.servers.length === 0, "the removed server is gone");
+      await app.settings.close("Close");
     },
   }),
 
@@ -399,32 +585,100 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
+    id: "settings-custom-agent",
+    title: "Custom agent saves a machine-local ACP command for Chat, keeps its secret write-only, and removes it from Settings",
+    journeys: ["J-SET-REGISTRY"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: { entry: native.env.DESKTOP_TEST_AGY_PROGRAM } };
+    },
+    run: async (app, { data: { entry } }) => {
+      const name = "Local ACP Fixture";
+      const secret = "fixture-only-custom-env-secret";
+      const args = `${entry}\nacp`;
+      await app.settings.open();
+      await app.settings.entry("Custom agent");
+      await app.settings.enter("agent-id", "local-acp-fixture");
+      await app.settings.enter("agent-name", name);
+      await app.settings.enter("agent-command", nodeProgram);
+      await app.settings.enter("agent-args", args);
+      await app.settings.enter("agent-env", "FIXTURE_SETTING=local");
+      await app.settings.enter("agent-secret-key", "FIXTURE_PRIVATE");
+      await app.settings.enter("agent-secret-val", secret);
+      await app.settings.button("Save");
+      await app.settings.until((shown) => shown.entries.some((row) => row.name === name && row.chosen && row.group === "Agents"), "the custom agent's saved setup is selected");
+      assert.match((await app.settings.setupFact("Review")) ?? "", /^Chat only\. /);
+      await app.settings.button("Edit");
+      assert.equal(await app.settings.value("agent-args"), args, "the saved argument vector can be edited");
+      assert.equal(await app.settings.value("agent-env"), "FIXTURE_SETTING=local");
+      await app.settings.until((shown) => shown.text.includes("Remove FIXTURE_PRIVATE"), "the form lists the saved secret by name alone");
+      assert.equal(await app.settings.exposes(secret), false);
+      await app.settings.close("Close");
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[1].name);
+      await app.chat.send(`/${AGY_COMMAND.name}`, false);
+      const trust = await app.chat.trustWorkspace();
+      assert.ok(trust.agent.includes(name), "the chosen Chat target is the saved custom agent");
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      await app.settings.open();
+      await app.settings.entry(name);
+      await app.settings.button("Remove agent");
+      await app.settings.until((shown) => !shown.entries.some((row) => row.name === name), "the custom agent was removed");
+    },
+  }),
+
+  scenario({
     id: "settings-remote",
     title: "the Remote store tab signs in to a shared review store, shows its URL and share level as facts and its status in one line, Check status reads it again, a push says what it pushed, and Sign out signs out",
     journeys: ["J-SET-REMOTE", "J-SET-REMOTE-STATUS"],
     prepare: async (own) => {
-      const fixture = createProject(own, [[["app"], "app", check("check", "app")]]);
+      const fixture = createEvals(own, ["publish"]);
+      const { id, runId, evalId } = request(fixture, "app/publish");
+      const saved = cliJson<{ key: string; executionId: string; result: unknown; execution: unknown }>(fixture, ["request", "show", id]);
+      assert.match(saved.key, /^[0-9a-f]{64}$/);
+      assert.ok(saved.executionId && saved.execution && saved.result, "the fixture has a local reusable result before signing in");
+      const route = `/v1/entries/${saved.key}`;
+      const expected = { key: saved.key, evalId, runId, requestId: id, executionId: saved.executionId, verdict: "GREEN", result: saved.result, execution: saved.execution };
       const principal = nativePath(own.root, "remote-principal");
       const received = nativePath(own.root, "remote-received");
       writeText(principal, "alice-laptop");
       writeText(received, "");
       const store = await serveLoopbackHttp((request, response) => {
-        request.resume();
         const answer = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+        if (request.headers.authorization === `Bearer ${TOKEN}` && request.method === "PUT" && request.url === route) {
+          let body = "";
+          request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+          request.once("end", () => {
+            let record: Record<string, unknown>;
+            try {
+              record = JSON.parse(body) as Record<string, unknown>;
+            } catch {
+              return answer(400, { error: "Expected a JSON result." });
+            }
+            if (!record || !Object.entries(expected).every(([key, value]) => isDeepStrictEqual(record[key], value))) {
+              return answer(400, { error: "The entry does not match the fixture's saved full result." });
+            }
+            if (readText(received)) return answer(200, { created: false });
+            appendText(received, `${JSON.stringify({ route, record })}\n`);
+            return answer(200, { created: true });
+          });
+          return;
+        }
+        request.resume();
         if (request.headers.authorization !== `Bearer ${TOKEN}`) return answer(401, { error: "Invalid or revoked token." });
         if (request.method === "GET" && request.url === "/v1/whoami") return answer(200, { principal: readText(principal), scopes: ["read", "publish"] });
         if (request.method === "POST" && request.url === "/v1/lookup") return answer(200, { entries: [] });
-        if (request.method === "PUT" && request.url?.startsWith("/v1/entries/")) {
-          appendText(received, `${request.url}\n`);
-          return answer(200, { created: true });
-        }
         return answer(404, { error: "Not found." });
       });
       own.defer(() => store.close());
       const env = { ...environment(fixture), ARTIFACTIZE_REMOTE: undefined, ARTIFACTIZE_E2E_DATE: String(Date.UTC(2026, 0, 12, 12) / 1000) };
-      return { fixture, env, data: { url: `${store.url}/`, principal, received } };
+      return { fixture, env, data: { url: `${store.url}/`, principal, received, route, expected } };
     },
-    run: async (app, { data: { url, principal, received } }) => {
+    run: async (app, { data: { url, principal, received, route, expected } }) => {
       await app.settings.open();
       await app.settings.tab("Remote store");
       await app.settings.enter("remote-url", url);
@@ -440,11 +694,85 @@ export const scenarios: Scenario[] = [
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 0 pushed today", "Check status read the status again");
       await app.settings.button("Push results");
       await app.settings.remoteUntil((shown) => /^Pushed 1, already in the store 0, skipped 0\./.test(shown.Status ?? ""), "the push's result takes the status line");
-      assert.equal(readText(received).split("\n").filter(Boolean).length, 1, "the store received the result");
+      const { route: path, record } = JSON.parse(readText(received)) as { route: string; record: Record<string, unknown> };
+      assert.equal(path, route, "the store persisted the result at its reuse key");
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, record[key]])), expected, "the store persisted the exact saved result and its full execution");
       await app.settings.button("Check status");
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 1 pushed today", "what was pushed today counted");
       await app.settings.button("Sign out of the store");
       await app.settings.remoteUntil((shown) => shown.Said === "Signed out", "signed out");
+    },
+  }),
+
+  scenario({
+    id: "settings-schedules",
+    // Its app is started again: the phases run one after the other, alone.
+    alone: true,
+    title: "the Schedules tab says schedules run only while the app is open, saves a schedule on a branch Verify lists with its next time, Run now verifies the branch as one of its times, the schedule verifies the branch by itself when its time comes, its history shows each Run's status and opens it in Verify, and the schedule is kept for the next launch",
+    journeys: ["J-SET-SCHEDULE", "J-SET-SCHEDULE-RUNS"],
+    // It waits for the schedule's own time, the next whole minute at least 100 seconds away.
+    timeout: 420_000,
+    prepare: async (own) => {
+      const fixture = createProject(own, [[["app"], "app", "basis = true\n"]]);
+      return { fixture, args: ["--repo", fixture.repo], data: { before: savedRuns(fixture).map((run) => run.id) } };
+    },
+    run: async (app, { fixture, data: { before } }) => {
+      await app.settings.open();
+      const shown = await app.settings.tab("Schedules");
+      assert.match(shown.text, /^Schedules run only while this app is open\. A time that passes while it is closed is shown as missed and does not run later\./);
+      await app.settings.until((each) => each.text.includes("No schedules."), "no schedule yet");
+      await app.settings.button("New schedule");
+      assert.deepEqual(await app.settings.options("schedule-branch"), ["repo / master"], "the branches Verify lists");
+      // Its time: the next whole minute at least 100 seconds away, as the system's clock reads it
+      // here and in the app.
+      const time = new Date(Date.now() + 100_000);
+      time.setSeconds(0, 0);
+      time.setMinutes(time.getMinutes() + 1);
+      const at = `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+      const rule = `Every day at ${at}`;
+      await app.settings.enter("schedule-at", at);
+      await app.settings.button("Save");
+      const [saved] = await app.settings.schedulesUntil((each) => each.length === 1, "the schedule listed");
+      assert.equal(saved.on, true);
+      assert.equal(saved.cells[0], "repo / master");
+      assert.equal(saved.cells[1], rule);
+      assert.equal(saved.cells[2], `Next ${time.getDate() === new Date().getDate() ? "Today" : "Tomorrow"} ${at}`, "its next time");
+      assert.deepEqual(saved.history, [], "nothing ran yet");
+      // Run now verifies the branch as at one of its times; the history shows the Run as it ends.
+      await app.settings.scheduleButton("Run now");
+      const [ran] = await app.settings.schedulesUntil(
+        (each) => /^Today \d\d:\d\d GREEN run-\S+ Run now$/.test(each[0]?.history[0] ?? ""),
+        "the Run now's Run ended GREEN in the history",
+        120_000,
+      );
+      const run = ran.history[0].split(" ")[3];
+      // At its time, the schedule verifies the branch by itself, with no one asking.
+      const timed = new RegExp(`^Today ${at} GREEN (run-[^ ]+)$`);
+      const [came] = await app.settings.schedulesUntil((each) => timed.test(each[0]?.history[0] ?? ""), `the Run of ${at} ended GREEN in the history`, 300_000);
+      const own = timed.exec(came.history[0])?.[1] ?? "";
+      assert.equal(came.history[1], ran.history[0], "the Run now's Run under it");
+      assert.match(came.cells[2], new RegExp(`^Next Tomorrow ${at}$`), "its next time a day on");
+      const listed = cliJson<{ id: string; comment: string | null }[]>(fixture, ["run", "list", "--all"]).filter((each) => !before.includes(each.id));
+      assert.deepEqual(
+        listed.map((each) => [each.id, each.comment]).sort(),
+        [[own, `Scheduled · ${rule}`], [run, `Scheduled · ${rule}`]].sort(),
+        "two new Runs, the ones the history names, each saying what started it",
+      );
+      // The history's Run opens in Verify.
+      await app.settings.scheduleReference(own);
+      await app.graph.titled(own);
+      return { run, own, rule };
+    },
+    // A later app of this machine's user keeps the schedule and its history.
+    restarted: async (app, _input, carried) => {
+      const { run, own, rule } = carried as { run: string; own: string; rule: string };
+      await app.settings.open();
+      await app.settings.tab("Schedules");
+      const [kept] = await app.settings.schedulesUntil((each) => each.length === 1 && each[0].history.length > 0, "the schedule kept for the next launch");
+      assert.equal(kept.cells[1], rule);
+      assert.match(kept.cells[2], /^Next (Today|Tomorrow) \d\d:\d\d$/);
+      assert.ok(kept.history.some((line) => line.endsWith(`GREEN ${own}`)), `its timed Run kept in the history: ${kept.history.join(" | ")}`);
+      assert.ok(kept.history.some((line) => line.includes(`GREEN ${run} Run now`)), `its Run now's Run kept in the history: ${kept.history.join(" | ")}`);
     },
   }),
 
@@ -459,7 +787,7 @@ export const scenarios: Scenario[] = [
     },
     run: async (app, { fixture }) => {
       await app.settings.open();
-      await app.settings.tab("Limits");
+      await app.settings.tab("Review");
       assert.equal(await app.settings.value("grace-seconds"), "120", "the grace in force");
       assert.equal(await app.settings.usable("Save"), false, "Save waits for another value");
       const grace = 5;

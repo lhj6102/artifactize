@@ -3,9 +3,10 @@
 // camera, and an Artifact's own tools.
 import assert from "node:assert/strict";
 import { CHAT_MODEL, CONTINUE_ANSWER, CONTINUE_PROMPT, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, MOVE_ANSWER, MOVE_FILE, MOVE_MARKER, MOVE_PROMPT, installChatProvider } from "../fixtures/chat.ts";
-import { declareArtifact } from "../fixtures/declarations.ts";
-import { REVIEW_FINDING, REVIEW_MODEL, addWorktree, createChecking, createCheckedOnce, createLarge, createParts, createRelease, createReviewed, createStates, git, request, savedRuns } from "../fixtures/repo.ts";
-import { appendText, nativePath, removeTree, writeText } from "../portable.ts";
+import { check, declareArtifact } from "../fixtures/declarations.ts";
+import { REVIEW_FINDING, REVIEW_MODEL, addWorktree, artifactizeAsync, createChecking, createCheckedOnce, createLarge, createParts, createRelease, createReviewed, createStates, git, request, savedRuns } from "../fixtures/repo.ts";
+import { processRunning } from "../platform.ts";
+import { appendText, nativePath, readTextIfExists, removeTree, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
 /** A comment written into a declaration after its Run. */
@@ -340,15 +341,18 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "chat-without-target",
-    title: "started with graph --repo and no provider or Chat agent configured, New chat creates a targetless session whose Graph still draws the branch's Current",
+    title: "New chat creates while its provider is still discovering models, and a targetless session can draw the branch’s Current",
     journeys: ["J-LAUNCH", "J-CHAT-NEW", "J-CHAT-GRAPH", "J-CHAT-MODEL"],
     prepare: async (own) => {
       const fixture = createChecking(own);
-      return { fixture, args: ["graph", "--repo", fixture.repo], data: null };
+      const modelGate = nativePath(fixture.root, "release-model-list");
+      await installChatProvider(own, fixture, modelGate);
+      return { fixture, args: ["graph", "--repo", fixture.repo], data: { modelGate } };
     },
-    run: async (app) => {
-      const starting = await app.chat.createFromDialog("repo / master");
-      assert.match(starting, /No target is available/, `targetless New chat explains why no target is set: ${starting}`);
+    run: async (app, { data: { modelGate } }) => {
+      await app.chat.createFromDialog("repo / master", "Looking for an agent or model…");
+      // The only provider cannot have answered its catalogue request yet.
+      writeText(modelGate, "release discovery after Create");
       assert.equal(await app.chat.selected(), "Choose a model");
       await app.chat.show("Graph");
       await app.graph.node("a:other", (node) => node.label === "other: not checked", "a targetless session draws its declarations");
@@ -362,9 +366,18 @@ export const scenarios: Scenario[] = [
     prepare: async (own) => {
       const fixture = createChecking(own);
       await installChatProvider(own, fixture);
-      return { fixture, args: ["graph", "--repo", fixture.repo], data: { gate: fixture.gate } };
+      return { fixture, args: ["graph", "--repo", fixture.repo], data: { gate: fixture.gate, runs: fixture.runs } };
     },
-    run: async (app, { fixture, data: { gate } }) => {
+    run: async (app, { fixture, data: { gate, runs } }) => {
+      async function fingerprint(at: number): Promise<number> {
+        let pid = 0;
+        await app.until(async () => {
+          pid = Number((readTextIfExists(runs) ?? "").trim().split("\n")[at] ?? 0);
+          return pid > 0;
+        }, `gated fingerprint ${at + 1} started`);
+        assert.ok(processRunning(pid), "the fingerprint is still blocked at the closed gate");
+        return pid;
+      }
       await app.chat.createFromDialog("repo / master");
       await app.chat.show("Graph");
       await app.graph.node("a:slow", (node) => node.label === "slow: not checked", "declarations draw without computing status");
@@ -374,9 +387,16 @@ export const scenarios: Scenario[] = [
       await app.detail.close();
       await app.graph.checkAll();
       await app.graph.until(async () => /^Checking, 1 fingerprints left/.test(await app.graph.scan()), "only the gated fingerprint remains");
+      const cancelled = await fingerprint(0);
       await app.graph.cancelCheck();
       await app.graph.until(async () => (await app.graph.scan()) === "Workspace not checked", "cancelling keeps the declaration graph");
+      await app.until(async () => !processRunning(cancelled), "Cancel stopped the gated fingerprint before it could publish");
+      writeText(gate, "go");
+      assert.equal((await app.graph.node("a:slow")).label, "slow: not checked", "opening the gate after Cancel cannot check the node");
+      assert.equal(await app.graph.scan(), "Workspace not checked");
+      removeTree(gate);
       await app.graph.checkAll();
+      await fingerprint(1);
       writeText(gate, "go");
       await app.graph.node("a:slow", (node) => node.label === "slow: would run (1 eval)", "slow coloured in place once its fingerprint is in");
       await app.graph.node("a:quick", (node) => /^quick: (would run|waiting)/.test(node.label), "quick too");
@@ -399,9 +419,10 @@ export const scenarios: Scenario[] = [
       // The message sent from Graph heads the reply card as the reply streams.
       await app.until(async () => (await app.chat.reply())?.said === GRAPH_PROMPT, "the reply card shows the message sent from Graph");
       await app.graph.node("a:slow");
-      writeText(nativePath(fixture.root, GRAPH_GATE), "answer");
+      await app.until(async () => (await app.chat.reply())?.text.includes(GRAPH_ANSWER) === true, "the reply streamed into the card before the turn could finish");
+      await app.chat.working();
+      writeText(nativePath(fixture.root, GRAPH_GATE), "finish the answer");
       await app.chat.finished();
-      await app.until(async () => (await app.chat.reply())?.text.includes(GRAPH_ANSWER) === true, "the reply streamed into the card");
       await app.chat.viewShown("Graph");
       await app.chat.toggleReply();
       assert.equal((await app.chat.reply())?.text, "", "folded to its head");
@@ -409,11 +430,20 @@ export const scenarios: Scenario[] = [
       // Conversation holds the whole turn; Find marks where a text appears and steps through it.
       await app.chat.show("Conversation");
       await app.chat.says(GRAPH_ANSWER);
+      const shown = { text: "see", current: true, inView: true };
+      const offscreen = { text: "see", current: false, inView: false };
       assert.equal(await app.chat.find("SEE"), "1 of 2", "ignoring case: you see, I see");
+      await app.chat.findMarks([shown, offscreen]);
       assert.equal(await app.chat.findStep(), "2 of 2");
+      await app.chat.findMarks([offscreen, shown]);
       assert.equal(await app.chat.findStep(true), "1 of 2");
+      await app.chat.findMarks([shown, offscreen]);
       assert.equal(await app.chat.find("no such words"), "No match");
+      await app.chat.findMarks([]);
+      assert.equal(await app.chat.find("SEE"), "1 of 2");
+      await app.chat.findMarks([shown, offscreen]);
       await app.chat.closeFind();
+      await app.chat.findMarks([]);
       // The card was the Graph view's: gone once Conversation was shown.
       await app.chat.show("Graph");
       assert.equal(await app.chat.reply(), null);
@@ -471,6 +501,30 @@ export const scenarios: Scenario[] = [
       // From the project's row, New chat starts on that project's newest session's branch.
       await app.chat.newChatIn("repo");
       await app.until(async () => await app.chat.newChatBranch() === "repo / elsewhere", "New chat starts on the project's newest session's branch");
+    },
+  }),
+
+  scenario({
+    id: "current-finished-run",
+    title: "a Run that finishes while Chat shows its branch's Current relights only the Run's scope without checking the worktree",
+    journeys: ["J-MAIN-CURRENT"],
+    prepare: async (own) => {
+      const fixture = createChecking(own);
+      declareArtifact(fixture.repo, ["deliverable"], "deliverable", check("check", "deliverable"));
+      return { fixture, args: ["graph", "--repo", fixture.repo], data: { runs: fixture.runs } };
+    },
+    run: async (app, { fixture, data: { runs } }) => {
+      await app.chat.createFromDialog("repo / master");
+      await app.chat.show("Graph");
+      await app.graph.node("a:deliverable", (node) => node.label === "deliverable: not checked", "the Run's target starts unchecked");
+      await app.graph.node("a:slow", (node) => node.label === "slow: not checked", "the unrelated gated Artifact starts unchecked");
+      const done = await artifactizeAsync(fixture, ["verify", "deliverable", "--wait", "--json"]);
+      assert.equal(done.status, 0, done.stderr);
+      assert.equal(JSON.parse(done.stdout).status, "GREEN");
+      await app.graph.node("a:deliverable", (node) => /^deliverable: reused/.test(node.label), "the shown Current relit the finished Run's target from saved evidence");
+      assert.equal((await app.graph.node("a:slow")).label, "slow: not checked", "no status is computed outside the Run's scope");
+      assert.equal(await app.graph.scan(), "Workspace not checked");
+      assert.equal(readTextIfExists(runs), null, "the Run did not launch a workspace fingerprint");
     },
   }),
 

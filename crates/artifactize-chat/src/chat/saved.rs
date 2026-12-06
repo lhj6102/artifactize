@@ -190,27 +190,48 @@ impl Chat {
                     "This conversation is no longer in the agent’s recent sessions.".into(),
                 )
             })?;
+        let (plugins, session_mcp) = self
+            .project_mcp(&worktree, Some(&checkout))
+            .await
+            .map_err(Problem::Failed)?;
+        let turn = self.plugin_turn(id, &worktree, 1, session_mcp.secrets());
+        let skills = crate::plugins::Skills::new(&plugins);
+        let relays =
+            crate::plugins::relay::Relays::prepare(&turn, &plugins, &skills, &self.shutdown)
+                .map_err(Problem::Failed)?;
+        let mut inventory = crate::inventory(&self.state);
+        inventory.merge(turn.mcp_secrets.clone());
+        for secret in relays.secrets() {
+            inventory.include(secret);
+        }
         let owner = self.owner().clone();
         let (mut connection, child) = launch
-            .spawn_registered(&worktree, &crate::inventory(&self.state), move |identity| {
+            .spawn_registered(&worktree, &inventory, move |identity| {
                 Registration::new(&owner, identity)
             })
             .await?;
         let replay = async {
-            if !connection.initialize().await?.capabilities.load_session {
+            let capabilities = connection.initialize().await?.capabilities;
+            if !capabilities.load_session {
                 return Err(Problem::Failed(
                     "The agent no longer supports loading sessions.".into(),
                 ));
             }
-            connection.session_replay(&record.id, &worktree).await
+            let (servers, mcp) = session_mcp.for_agent(&relays.servers, capabilities.mcp);
+            Ok((
+                connection
+                    .session_replay(&record.id, &worktree, &servers)
+                    .await?,
+                mcp,
+            ))
         }
         .await;
-        if let Ok(replay) = &replay {
+        if let Ok((replay, _)) = &replay {
             let _ = connection.session_close(&replay.opened.session_id).await;
         }
         drop(connection);
         let _ = child.terminate().await;
-        let replay = replay?;
+        let (replay, mcp) = replay?;
         let remote_id = if replay.pending_fork.is_some() {
             record.id.clone()
         } else {
@@ -235,6 +256,8 @@ impl Chat {
         let session = Session {
             id: id.clone(),
             title,
+            name: None,
+            shelf: Shelf::Listed,
             worktree: worktree.clone(),
             repository: Some(checkout.clone()),
             target: Some(target),
@@ -258,6 +281,7 @@ impl Chat {
                 runtime_fingerprint: launch.runtime_fingerprint().into(),
                 warm_owner: None,
                 handoff_owed: false,
+                mcp: Some(mcp),
             }),
             running: false,
             waiting_permission: false,
@@ -267,6 +291,7 @@ impl Chat {
             legacy_migration_notice: false,
             previous_engine: None,
             unavailable: None,
+            side_of: None,
         };
         let session = crate::task::blocking(move || session.with_checkout())
             .await

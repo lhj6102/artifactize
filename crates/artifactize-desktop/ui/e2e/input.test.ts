@@ -55,6 +55,22 @@ function focusPage(html: string) {
   return { page, browser, focused: () => page.window.document.activeElement?.id };
 }
 
+test("a composing Enter reaches the focused field with the composition flag", async () => {
+  const { page, browser } = focusPage('<textarea>확이</textarea>');
+  try {
+    const field = page.window.document.querySelector("textarea")!;
+    field.focus();
+    const events: [string, string, boolean][] = [];
+    for (const type of ["keydown", "keyup"]) field.addEventListener(type, (event) => {
+      const key = event as KeyboardEvent;
+      events.push([type, key.key, key.isComposing]);
+    });
+    await dispatchInput(browser, { kind: "key", key: "Enter", composing: true });
+    assert.deepEqual(events, [["keydown", "Enter", true], ["keyup", "Enter", true]]);
+    assert.equal(field.value, "확이", "the native input device, not the key fallback, writes the commit");
+  } finally { page.window.close(); }
+});
+
 test("Tab follows positive tabindex then tree order, Shift reverses and document ends wrap", async () => {
   const { page, browser, focused } = focusPage('<button id="zero-a">A</button><input id="two" tabindex="2"><input id="one" tabindex="1"><a id="link" href="#">link</a><button id="zero-b">B</button>');
   try {

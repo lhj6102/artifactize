@@ -124,13 +124,34 @@ impl Fixture {
     fn records(&self, kind: &str) -> Vec<Value> {
         let records = harness::records(&self.log(), kind);
         for record in &records {
-            for field in ["pid", "child"] {
-                if let Some(pid) = record[field].as_u64() {
-                    self.processes.borrow_mut().own(u32::try_from(pid).unwrap());
-                }
+            self.own_recorded(record);
+        }
+        self.own_children();
+        records
+    }
+    /// Own a harness process by the birth it recorded itself, never by whatever holds its PID
+    /// now: a session that already ended may have left its PID to an unrelated process.
+    fn own_recorded(&self, record: &Value) {
+        if let (Some(pid), Some(birth)) = (record["pid"].as_u64(), record["birth"].as_u64()) {
+            self.processes
+                .borrow_mut()
+                .own_identity(u32::try_from(pid).unwrap(), birth);
+        }
+    }
+    /// Every session child writes its marker, with its own birth, before its leader records.
+    fn own_children(&self) {
+        let Ok(entries) = fs::read_dir(self.log()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("child-")
+                && let Ok(marker) = serde_json::from_str::<Value>(
+                    &support::declaration::read_text(entry.path()).unwrap_or_default(),
+                )
+            {
+                self.own_recorded(&marker);
             }
         }
-        records
     }
     fn rewrite(&self, edit: impl FnOnce(&mut Value)) {
         let mut definition = support::declaration::read(
@@ -149,17 +170,7 @@ impl Fixture {
     fn own_processes(&mut self) {
         // Every invocation writes its child marker before the structured record,
         // including failures during startup.
-        if let Ok(entries) = fs::read_dir(self.log()) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("child-")
-                    && let Ok(pid) = support::declaration::read_text(entry.path())
-                        .unwrap_or_default()
-                        .parse()
-                {
-                    self.processes.get_mut().own(pid);
-                }
-            }
-        }
+        self.own_children();
         for kind in ["start", "call", "stop"] {
             self.records(kind);
         }
@@ -501,6 +512,8 @@ fn next_session_start_sweeps_live_or_leaderless_orphans_but_never_reused_leaders
         });
         let started = fixture.records("start").pop().unwrap();
         let leader = started["pid"].as_u64().unwrap() as u32;
+        // The leader's own birth, so it is signalled only while it still holds its PID.
+        let birth = started["birth"].as_u64().unwrap();
         let descendant = started["child"].as_u64().unwrap() as u32;
         let directory = PathBuf::from(started["directory"].as_str().unwrap());
         support::os::kill(owner.id());
@@ -516,8 +529,7 @@ fn next_session_start_sweeps_live_or_leaderless_orphans_but_never_reused_leaders
         }
         assert!(support::os::running(descendant));
         if variant == "leaderless" {
-            support::os::kill(leader);
-            support::os::wait_until(Duration::from_secs(10), || !support::os::running(leader));
+            support::os::stop_owned(leader, birth, false).unwrap();
         }
         if variant == "mismatch" {
             let path = directory.join("owner.json");
@@ -555,9 +567,9 @@ fn next_session_start_sweeps_live_or_leaderless_orphans_but_never_reused_leaders
         // Always reap here; non-zombie variants already have a cached exit status.
         owner.reap().unwrap();
         if variant == "mismatch" {
-            assert!(support::os::running(leader));
+            assert!(support::os::same_process_running(leader, birth));
             assert!(support::os::running(descendant));
-            support::os::kill_tree(leader);
+            support::os::stop_owned(leader, birth, true).unwrap();
         }
         support::os::wait_until(Duration::from_secs(10), || {
             !support::os::running(descendant)

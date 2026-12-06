@@ -112,13 +112,42 @@ pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
         .collect()
 }
 
+/// A copier child, not libtest, owns the destination's write handle on Unix. Another test
+/// forking in parallel cannot accidentally hold that writer and make the image unexecutable.
+pub(crate) fn copy_executable(exe: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if !exe.try_exists()? {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let output = Command::new("cp")
+            .env("LC_ALL", "C")
+            .arg(exe)
+            .arg(to)
+            .output()?;
+        if output.status.success() {
+            Ok(())
+        } else if !exe.try_exists()?
+            || String::from_utf8_lossy(&output.stderr).contains("No such file or directory")
+        {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+        }
+    }
+    #[cfg(windows)]
+    std::fs::copy(exe, to).map(drop)
+}
+
 pub(crate) fn program_alias(
     exe: &std::path::Path,
     dir: &std::path::Path,
     name: &str,
 ) -> std::path::PathBuf {
     let alias = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(exe, &alias).unwrap();
+    copy_executable(exe, &alias).expect("copy executable alias");
     alias
 }
 

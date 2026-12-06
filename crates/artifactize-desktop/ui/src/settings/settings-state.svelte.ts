@@ -1,3 +1,5 @@
+import { readAgentCatalogues } from "../chat/model-providers";
+import { McpState } from "./mcp-state.svelte";
 import { createContext } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import {
@@ -25,6 +27,7 @@ import {
   type Share,
   type SignoffGrace,
   type Target,
+  type UsageReport,
 } from "../ipc/client";
 
 /** What the Agents tab shows at its right (J-SET-AGENTS): an agent (built-in, from the
@@ -201,17 +204,25 @@ export class SettingsState {
   graceSeconds = $state<number | null>(null);
   graceError = $state<string | null>(null);
   graceSaving = $state(false);
+  /** What Chat and Agent evals cost, read whenever the Usage tab is shown; replaced whole. */
+  usage = $state.raw<UsageReport | null>(null);
+  usageError = $state<string | null>(null);
+  usageReading = $state(false);
+
+  /** The MCP tab's servers and the built-in Artifactize server (J-SET-MCP). */
+  readonly mcp: McpState;
 
   readonly #commands: Commands;
 
   constructor(commands: Commands) {
     this.#commands = commands;
+    this.mcp = new McpState(commands);
   }
 
   /** Read everything again: another process may have signed in, saved a key or changed a
    * custom provider. */
   async load() {
-    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace()]);
+    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace(), this.mcp.load()]);
   }
 
   /** The chosen built-in agent, from the agent catalog. */
@@ -567,6 +578,19 @@ export class SettingsState {
     }
   }
 
+  /** Read what Chat and Agent evals cost; what was read before stays shown meanwhile. */
+  async loadUsage() {
+    this.usageReading = true;
+    try {
+      this.usage = await call(this.#commands.usageReport());
+      this.usageError = null;
+    } catch (failure) {
+      this.usageError = message(failure);
+    } finally {
+      this.usageReading = false;
+    }
+  }
+
   async saveGrace() {
     // Whether the number is a grace the library accepts is the library's answer, shown on Save.
     if (this.graceSeconds === null) return;
@@ -675,6 +699,14 @@ export class SettingsState {
     this.#clearModels();
     const read = this.#modelReads;
     this.listing = true;
+    if (choice.kind === "agent") {
+      void readAgentCatalogues(this.#commands).then((cached) => {
+        const probe = cached[choice.id];
+        if (read === this.#modelReads && this.listing && probe?.kind === "ready" && probe.models.length > 0) {
+          this.models = this.#agentModels(probe, null);
+        }
+      });
+    }
     try {
       const listing = await this.#readModels(choice);
       if (read === this.#modelReads) this.models = listing;
@@ -701,6 +733,10 @@ export class SettingsState {
       info?.review.kind === "harness" ? call(this.#commands.modelsList(choice.id)) : Promise.resolve(null),
     ]);
     this.chatAgentProbes.set(choice.id, probe);
+    return this.#agentModels(probe, review);
+  }
+
+  #agentModels(probe: ChatAgentAvailability, review: ModelsResult | null): ModelsListing {
     // Chat's models first, as the agent offers them; Review's after, each listed once.
     const models: ListedModel[] =
       probe.kind === "ready" ? probe.models.map((model) => ({ slug: model.slug, displayName: model.displayName, chat: true, review: false })) : [];

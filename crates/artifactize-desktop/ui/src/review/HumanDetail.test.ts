@@ -252,9 +252,9 @@ describe("HumanDetail", () => {
 
   it("Esc leaves the issues field first, then cancels running work, then leaves the review", async () => {
     let stop!: () => void;
-    backend("review", undefined, draftLibrary(), (cmd) => {
+    const calls = backend("review", undefined, draftLibrary(), (cmd) => {
       if (cmd === "human_run") return new Promise((resolve) => (stop = () => resolve({ text: "■ error: cancelled", error: true })));
-      if (cmd === "human_cancel") { stop(); return null; }
+      if (cmd === "human_cancel") return null;
       return undefined;
     });
     let left = 0;
@@ -267,12 +267,14 @@ describe("HumanDetail", () => {
     await user.click(field());
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(screen.getByLabelText("Human review"));
+    expect(calls.filter(({ cmd }) => cmd === "human_cancel")).toHaveLength(0);
     expect(left).toBe(0);
     await user.keyboard("{Escape}");
-    await waitFor(() => expect((within(bar()).getByRole("button", { name: "Release claim (u)" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "human_cancel")).toHaveLength(1));
     expect(left).toBe(0);
-    await user.keyboard("{Escape}");
-    expect(left).toBe(1);
+    stop();
+    await waitFor(() => expect(left).toBe(1));
+    expect((within(bar()).getByRole("button", { name: "Release claim (u)" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("submits while a tool runs, cancelling that tool first", async () => {
@@ -326,7 +328,25 @@ describe("HumanDetail", () => {
     expect(screen.queryByRole("log", { name: "Tool log" })).toBeNull();
   });
 
-  it("lists Points after the runs; Insert puts a point into the issues field at its caret, else at its end; remove goes by point identity", async () => {
+  it("shows tool runs and points newest last, as they happened", async () => {
+    const early: ReviewPoint = { text: "L2:C9", at: "2026-11-23T00:01:00Z", source: "release · Markdown" };
+    const late: ReviewPoint = { text: "#checkout .total", at: "2026-11-23T00:03:00Z", source: "checkout · HTML Viewer" };
+    const kept = draftLibrary();
+    backend("review", undefined, kept);
+    const review = new Review("run-a-2", new Jobs());
+    renderHosted(HumanDetail, { review, onback: () => {} });
+    await within(await screen.findByRole("group", { name: "Decision" })).findByText("Yours");
+    kept.draft.points = [early, late];
+    await review.readDraft();
+    const ran = { run: "1", at: Date.parse("2026-11-23T00:02:00Z"), operation: "notes", artifact: "release", lines: [], end: { text: "■ exit 0", error: false } };
+    review.logged([ran]);
+    await screen.findByRole("button", { name: "Ran notes · release" });
+    const said = [...document.querySelectorAll(".column > .run, .column > .points li")].map((row) =>
+      row.matches(".run") ? "run" : row.querySelector(".text")?.textContent);
+    expect(said).toEqual(["L2:C9", "run", "#checkout .total"]);
+  });
+
+  it("lists Points; Insert puts a point into the issues field at its caret, else at its end; remove goes by point identity", async () => {
     const old: ReviewPoint = { text: "L2:C9", at: "2026-11-23T00:01:00Z", source: "release · Markdown" };
     const fresh: ReviewPoint = { text: "#checkout .total", at: "2026-11-23T00:02:00Z", source: "checkout · HTML Viewer" };
     const kept = draftLibrary();

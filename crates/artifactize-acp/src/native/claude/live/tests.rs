@@ -8,7 +8,7 @@ use super::*;
 fn only_a_live_pid_with_the_matching_start_and_workspace_needs_a_fork() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("claude-config");
-    let directory = root.join("sessions");
+    let directory = platform::paths::resolve_target(&root.join("sessions")).unwrap();
     fs::create_dir_all(&directory).unwrap();
     let cwd = fixture.path();
     let id = Uuid::new_v4();
@@ -20,17 +20,17 @@ fn only_a_live_pid_with_the_matching_start_and_workspace_needs_a_fork() {
     };
     let start_of = |pid| (pid == 42).then(|| "7738".into());
     write_record(cwd, 42, "7738");
-    assert!(fork_live_in(&root, cwd, id, start_of));
-    assert!(!fork_live_in(&root, cwd, id, |_| None));
-    assert!(!fork_live_in(&root, cwd, Uuid::new_v4(), start_of));
+    assert!(fork_live_in(&directory, cwd, id, start_of));
+    assert!(!fork_live_in(&directory, cwd, id, |_| None));
+    assert!(!fork_live_in(&directory, cwd, Uuid::new_v4(), start_of));
     write_record(cwd, 42, "7737");
-    assert!(!fork_live_in(&root, cwd, id, start_of));
+    assert!(!fork_live_in(&directory, cwd, id, start_of));
     write_record(cwd, 43, "7738");
-    assert!(!fork_live_in(&root, cwd, id, start_of));
+    assert!(!fork_live_in(&directory, cwd, id, start_of));
     write_record(&directory, 42, "7738");
-    assert!(!fork_live_in(&root, cwd, id, start_of));
+    assert!(!fork_live_in(&directory, cwd, id, start_of));
     fs::write(record, b"not a complete registry record").unwrap();
-    assert!(!fork_live_in(&root, cwd, id, start_of));
+    assert!(!fork_live_in(&directory, cwd, id, start_of));
 }
 
 #[test]

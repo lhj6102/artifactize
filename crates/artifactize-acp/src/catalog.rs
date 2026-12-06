@@ -327,6 +327,7 @@ pub struct CustomAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryInstallSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Expected bytes of a direct native entrypoint, not the checksum of an opaque wrapper.
     pub entrypoint_sha256: Option<String>,
 }
 
@@ -348,7 +349,8 @@ impl SecretEnvValue {
         Ok(Self(raw.to_owned()))
     }
 
-    pub(crate) fn expose(&self) -> &str {
+    /// Access only for launch configuration and redaction, never for display.
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -366,6 +368,7 @@ pub struct AgentSpec {
     pub name: String,
     pub tier: AgentTier,
     pub program: String,
+    pub(crate) entrypoint_sha256: Option<String>,
     pub args: Vec<String>,
     pub version_args: Vec<String>,
     pub minimum_version: Option<semver::Version>,
@@ -387,6 +390,7 @@ impl AgentSpec {
             name: preset.agent().name.to_owned(),
             tier: AgentTier::Preset,
             program: preset.program().to_owned(),
+            entrypoint_sha256: None,
             args: preset.args().iter().map(|arg| (*arg).to_owned()).collect(),
             version_args: preset
                 .version_args
@@ -584,6 +588,8 @@ pub enum AgentAvailability {
         /// What the agent accepts in a prompt besides text and links.
         #[serde(default)]
         prompt: crate::PromptCapabilities,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<crate::wire::McpCapabilities>,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -612,6 +618,22 @@ pub enum AgentAvailability {
         version: Option<String>,
         error: String,
     },
+}
+
+impl AgentAvailability {
+    /// Update the model catalogue from the ACP session's advertised config options, preserving
+    /// per-model effort data already discovered by a probe for the other, non-active models.
+    pub fn update_config(&mut self, options: Vec<ConfigOption>) {
+        if let Self::Ready {
+            models,
+            config_options,
+            ..
+        } = self
+        {
+            *models = crate::wire::listed_models(&options, models);
+            *config_options = options;
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -701,22 +723,20 @@ pub fn resolve_spec(
     state: &State,
     repo: Option<&Path>,
 ) -> Result<AgentSpec, String> {
-    resolve_spec_with_sources(agent_id, state, repo, None).map_err(|error| error.to_string())
+    let sources = Sources::discover(repo).map_err(|error| error.to_string())?;
+    resolve_spec_with_sources(agent_id, state, repo, &sources).map_err(|error| error.to_string())
 }
 
 pub(crate) fn resolve_spec_with_sources(
     agent_id: &AgentId,
     state: &State,
     repo: Option<&Path>,
-    sources: Option<&Sources>,
+    sources: &Sources,
 ) -> Result<AgentSpec, LaunchError> {
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
         return Ok(AgentSpec::from_preset(preset));
     }
-    let storage = match sources {
-        Some(sources) => Storage::inspect_launch(state, repo, sources)?,
-        None => Storage::inspect(state, repo, Tokens::Agents)?,
-    };
+    let storage = Storage::inspect_launch(state, repo, sources)?;
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -740,6 +760,7 @@ pub(crate) fn resolve_spec_with_sources(
         name: custom.name,
         tier,
         program: custom.command,
+        entrypoint_sha256: custom.entrypoint_sha256,
         args: custom.args,
         version_args: vec!["--version".into()],
         minimum_version: None,
@@ -773,6 +794,11 @@ pub async fn save_custom_agent(
     }
     if agent.command.trim().is_empty() {
         return Err("Custom ACP agent command cannot be empty.".into());
+    }
+    if let Some(digest) = &agent.entrypoint_sha256
+        && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err("The direct ACP executable pin must be a SHA-256 digest.".into());
     }
     let secrets_storage = Storage::new(state, repo, Tokens::Secrets)?;
     let _secrets_lock = secrets_storage.lock(SECRETS_LOCK).await?;
@@ -864,17 +890,20 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let inventory = state.inventory();
-    let spec = match Sources::discover(repo)
-        .map_err(LaunchError::from)
-        .and_then(|sources| resolve_spec_with_sources(agent_id, state, repo, Some(&sources)))
-    {
-        Ok(spec) => spec,
+    let validated = (|| {
+        let sources = Sources::discover(repo)?;
+        let inventory = state.launch_inventory(&sources)?;
+        let spec = resolve_spec_with_sources(agent_id, state, repo, &sources)
+            .map_err(|error| error.redacted(&inventory.stream()))?;
+        Ok::<_, LaunchError>((spec, inventory))
+    })();
+    let (spec, inventory) = match validated {
+        Ok(launch) => launch,
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: None,
                 version: None,
-                error: error.redacted(&inventory.stream()).to_string(),
+                error: error.to_string(),
             };
         }
     };
@@ -1003,6 +1032,7 @@ fn scrub_availability(
             models,
             config_options,
             prompt,
+            mcp,
         } => {
             let Some(executable) = path(executable) else {
                 return AgentAvailability::Failed {
@@ -1026,6 +1056,7 @@ fn scrub_availability(
                     .collect(),
                 config_options: super::transport::redact_options(&config_options, redactor),
                 prompt,
+                mcp,
             }
         }
         AgentAvailability::NotSetUp {
@@ -1325,6 +1356,7 @@ async fn run_live_probe(
     } else {
         conn.auth_methods()
     };
+    let mcp = conn.mcp_capabilities();
     drop(conn);
     let _ = process::terminate(&mut child).await;
     let _ = child.cleanup().await;
@@ -1340,6 +1372,7 @@ async fn run_live_probe(
             models,
             config_options,
             prompt,
+            mcp,
         },
         Err(problem) => {
             let classified = if stderr_text.contains(super::wire::AUTH_LINK_MARKER) {
@@ -1693,6 +1726,7 @@ async fn install_pinned_npm(
         tool: process::Installer::Npm,
         args,
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };
@@ -1745,6 +1779,7 @@ async fn install_pinned_uv(
             venv_dir.as_os_str().to_owned(),
         ],
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: VENV_CREATE_TIMEOUT,
     };
@@ -1773,6 +1808,7 @@ async fn install_pinned_uv(
         tool: process::Installer::Uv,
         args,
         cwd: empty_cwd.path().to_path_buf(),
+        workspace: repo.map(Path::to_owned),
         env: platform::environment::installer_env(),
         timeout: PACKAGE_INSTALL_TIMEOUT,
     };
@@ -1962,9 +1998,9 @@ pub fn compute_launcher_fingerprint(
     worktree: &Path,
     state: &State,
 ) -> Result<LauncherFingerprint, LaunchError> {
-    let inventory = state.inventory();
-    let redactor = inventory.stream_with(spec.known_secrets());
     let sources = Sources::discover(Some(worktree))?;
+    let inventory = state.launch_inventory(&sources)?;
+    let redactor = inventory.stream_with(spec.known_secrets());
     Launcher::plan(
         spec,
         Arguments::Launch(&spec.args),

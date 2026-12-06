@@ -7,9 +7,7 @@ use artifactize_acp::{
     AgentCommand, AgentId, ConfigCategory, ConfigKind, ConfigSelection, ContentBlock, ContextUsage,
     Inventory, LaunchError, MessageRole, PlanStepStatus, Problem, PromptCapabilities, State,
     ToolContent, ToolKind, ToolLink, ToolStatus, UsageCost,
-    catalog::{
-        self, AgentAvailability, AgentTier, CustomAgent, RegistryInstallSpec, SecretEnvValue,
-    },
+    catalog::{self, AgentAvailability, AgentTier, CustomAgent, SecretEnvValue},
     sign_in,
     transport::{
         Connection, McpEnv, McpServer, PromptFrame, SessionEvent, StopReason, VerifiedAcpLaunch,
@@ -38,6 +36,14 @@ const DEADLINE: Duration = Duration::from_secs(30);
 const SCRIPT_DEADLINE: Duration = Duration::from_secs(90);
 const IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-agent");
 const DECOY_IMAGE: &str = env!("CARGO_BIN_EXE_acp-contract-decoy");
+
+fn fixture_image_pin(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -98,7 +104,7 @@ impl Fixture {
             ]),
             secret_env_keys: vec![],
             registry: None,
-            entrypoint_sha256: None,
+            entrypoint_sha256: Some(fixture_image_pin(&self.program)),
         }
     }
 
@@ -394,7 +400,10 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
 async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
     let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
-    tokio::time::timeout(DEADLINE, async {
+    // The fixture generates, transfers and scrubs dozens of MiB in a debug build.
+    // Bound a hung process, not how much CPU the parallel suites give this test.
+    const WIDE_FRAME_WATCHDOG: Duration = Duration::from_secs(90);
+    tokio::time::timeout(WIDE_FRAME_WATCHDOG, async {
         let (mut connection, process) = launch
             .spawn(&fixture.workspace, &Inventory::default())
             .await
@@ -615,7 +624,8 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                 "ACP-REDACTED: {frame:?}"
             );
             match frame {
-                PromptFrame::Update(SessionEvent::ToolCall { call_id, .. }) if call_id == "cmd" => {
+                PromptFrame::Update(SessionEvent::ToolCall { call_id, content, .. }) if call_id == "cmd" => {
+                    assert!(matches!(content.as_slice(), [ToolContent::Terminal { terminal_id }] if terminal_id == "terminal-cmd"));
                     order.push("command")
                 }
                 PromptFrame::Update(SessionEvent::TerminalOutput {
@@ -624,8 +634,11 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                     text,
                     ..
                 }) => {
-                    assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "cmd"));
+                    assert_eq!((call_id.as_str(), terminal_id.as_str()), ("cmd", "terminal-cmd"));
                     output.push_str(&text);
+                    if output.ends_with(" done\n") {
+                        std::fs::write(fixture.observations.with_extension("terminal-seen"), "").unwrap();
+                    }
                     if order.last() != Some(&"output") {
                         order.push("output");
                     }
@@ -649,6 +662,15 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                             "ACP-TOOL-CONTENT: exit code"
                         );
                         order.push("exit");
+                    }
+                    "edit" if status == Some(ToolStatus::Running) => {
+                        assert!(matches!(content.unwrap().as_slice(), [
+                            ToolContent::Content { content: ContentBlock::Image { data: None, .. } },
+                            ToolContent::Content { content: ContentBlock::Resource { blob: None, uri, .. } },
+                            ToolContent::Content { content: ContentBlock::Audio { data: Some(audio), .. } },
+                        ] if uri == "tool-big.bin" && audio == "d2F2"),
+                            "ACP-TOOL-CONTENT / ACP-REDACTED: rich replacement content keeps order without secret-bearing or oversized data");
+                        order.push("media update");
                     }
                     "edit" => {
                         assert_eq!(
@@ -735,6 +757,7 @@ async fn tool_content_reaches_the_caller_whole_ordered_and_redacted() {
                 "exit",
                 "edit",
                 "permission",
+                "media update",
                 "cleared",
                 "unannounced",
                 "done"
@@ -796,7 +819,10 @@ async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
             mime_type: "audio/wav".into(),
             data: Some("d2F2".into()),
         };
-        let refused = connection.check_attachments(&[audio]).unwrap_err();
+        let refused = connection
+            .start_prompt_with(&sid, "attachments unadvertised audio", &[audio])
+            .await
+            .unwrap_err();
         assert!(refused.to_string().contains("does not accept audio"), "{refused}");
         let hidden = ContentBlock::Image {
             mime_type: "image/png".into(),
@@ -939,6 +965,78 @@ async fn attachments_and_message_content_cross_whole_bounded_and_redacted() {
 }
 
 #[tokio::test]
+async fn a_text_only_agent_receives_links_but_not_unadvertised_binary_attachments() {
+    let fixture = Fixture::new().await;
+    let mut agent = fixture.agent();
+    agent.args.push("--text-only".into());
+    fixture.save(&fixture.state, agent).await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch.spawn(&fixture.workspace, &Inventory::default()).await.unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        assert_eq!(connection.capabilities().unwrap().prompt, PromptCapabilities::default());
+        for attachment in [
+            ContentBlock::Image { mime_type: "image/png".into(), data: Some("aW1n".into()), uri: None },
+            ContentBlock::Resource { uri: "sample.bin".into(), mime_type: None, text: None, blob: Some("aW1n".into()), truncated: false },
+        ] {
+            assert!(connection.start_prompt_with(&sid, "attachments unsupported", &[attachment]).await.is_err());
+        }
+        let link = ContentBlock::ResourceLink(ToolLink { uri: "https://example.test/note".into(), label: None });
+        let turn = connection.start_prompt_with(&sid, "attachments link", &[link]).await.unwrap();
+        while !matches!(connection.next_prompt_frame(turn, &sid).await.unwrap(), PromptFrame::Finished(_)) {}
+        let sent: Vec<_> = observations(&fixture.observations).into_iter()
+            .filter(|seen| seen["operation"] == "prompt-blocks").map(|seen| seen["detail"].clone()).collect();
+        assert_eq!(sent, [serde_json::json!([
+            {"type":"text", "text":"attachments link"},
+            {"type":"resource_link", "uri":"https://example.test/note", "name":"https://example.test/note"},
+        ])], "ACP-PROMPT-CONTENT: links do not need optional capability flags");
+        drop(connection);
+        process.terminate().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_inbound_media_keeps_its_place_without_forwarding_the_payload() {
+    let fixture = Fixture::new().await;
+    let launch = fixture.consent().await;
+    tokio::time::timeout(DEADLINE, async {
+        let (mut connection, process) = launch
+            .spawn(&fixture.workspace, &Inventory::default())
+            .await
+            .unwrap();
+        let sid = session(&mut connection, &fixture.workspace).await;
+        let turn = connection
+            .start_prompt(&sid, "oversized message content")
+            .await
+            .unwrap();
+        let mut types = Vec::new();
+        loop {
+            match connection.next_prompt_frame(turn, &sid).await.unwrap() {
+                PromptFrame::Update(SessionEvent::MessageContent {
+                    role: MessageRole::Agent,
+                    content,
+                }) => types.push(match content {
+                    ContentBlock::Image { data: None, .. } => "image",
+                    ContentBlock::Audio { data: None, .. } => "audio",
+                    ContentBlock::Resource { blob: None, .. } => "resource",
+                    other => panic!(
+                        "ACP-MESSAGE-CONTENT: an oversized payload reached the caller: {:?}",
+                        std::mem::discriminant(&other)
+                    ),
+                }),
+                PromptFrame::Finished(StopReason::EndTurn) => break,
+                frame => panic!("unexpected frame after starting the payload fixture: {frame:?}"),
+            }
+        }
+        assert_eq!(types, ["image", "audio", "resource"]);
+        drop(connection);
+        process.terminate().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn prompt_attachments_refuse_size_count_and_secrets_before_sending() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let fixture = Fixture::new().await;
@@ -1060,11 +1158,21 @@ async fn rpc_errors_and_retained_stderr_scrub_and_bound_output() {
             panic!("ACP-TYPED-EDGE: expected a typed RPC error, got {error:?}");
         };
         assert_eq!(rpc.code, -32001, "ACP-TYPED-EDGE: preserve the wire code");
-        assert_eq!(
-            rpc.data.additional_details.as_deref(),
-            Some("Agent diagnostic: [REDACTED]"),
-            "ACP-REDACTED: expose recognized data only after scrubbing credentials"
-        );
+        let detail = rpc
+            .data
+            .additional_details
+            .as_deref()
+            .expect("ACP-TYPED-EDGE: retain recognized diagnostic data");
+        for (text, prefix) in [
+            (&*rpc.failure.message, "fixture RPC error:"),
+            (detail, "Agent diagnostic:"),
+        ] {
+            assert!(text.contains(prefix) && text.contains("[REDACTED]") && !text.contains(SECRET));
+            assert!(
+                text.len() < WIDE_FIELD_BYTES,
+                "ACP-REDACTED: public message and recognized details are bounded"
+            );
+        }
         for (format, rendered) in [
             ("Display", error.to_string()),
             ("Debug", format!("{error:?}")),
@@ -1129,19 +1237,6 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .spawn(&fixture.workspace, &Inventory::default())
             .await
             .unwrap();
-        // The launch is already consented. Reuse is optional; a fresh child must also
-        // be able to work in the workspace.
-        if !matches!(
-            launch.recheck_reuse(&fixture.workspace, &mut process),
-            Ok(true)
-        ) {
-            drop(connection);
-            process.terminate().await;
-            (connection, process) = launch
-                .spawn(&fixture.workspace, &Inventory::default())
-                .await
-                .expect("ACP-WORKSPACE-SPAWN: fresh launch for an admitted workspace");
-        }
         let session_id = session(&mut connection, &fixture.workspace).await;
         let prompt = connection
             .start_prompt(&session_id, "work in the workspace")
@@ -1162,6 +1257,10 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             "ACP-WORKSPACE-SPAWN: the workspace turn completes"
         );
         connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(connection.is_quiescent());
+        assert!(launch.recheck_reuse(&fixture.workspace, &mut process).unwrap(),
+            "ACP-TRUST: the same parked child is eligible for reuse before changing the proposed launch");
         fixture.assert_workspace_spawn(1);
         fixture.grant(other).await;
         let other_launch = verify_launch(&State::at(&fixture.state), &fixture.workspace, &other_id)
@@ -1233,6 +1332,11 @@ async fn trust_is_bound_to_agent_scope_live_reuse_and_changed_bytes() {
             .grant(fixture.requirement(&fixture.workspace, &fixture.id))
             .await;
         copy_image(&fixture.program, DECOY_IMAGE);
+        assert!(
+            verify_launch(&State::at(&fixture.state), &fixture.workspace, &fixture.id).is_err(),
+            "the changed image cannot run under the old direct executable pin"
+        );
+        fixture.save(&fixture.state, fixture.agent()).await;
         let new = fixture.requirement(&fixture.workspace, &fixture.id);
         assert_ne!(
             new.fingerprint.executable_sha256,
@@ -1713,6 +1817,16 @@ async fn catalog_probes_version_status_and_models_outside_the_workspace() {
     check_probe_locations(&observations(&fixture.observations), &fixture.workspace);
 }
 
+fn in_allocated_probe(entry: &Value, workspace: &Path) -> bool {
+    let cwd = Path::new(entry["cwd"].as_str().unwrap());
+    entry["probeDirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|probe| probe.as_str().is_some_and(|path| Path::new(path) == cwd))
+        && !cwd.starts_with(workspace)
+}
+
 fn check_probe_locations(entries: &[Value], workspace: &Path) {
     let workspace = workspace.canonicalize().unwrap();
     for operation in ["version", "status", "session/new"] {
@@ -1794,6 +1908,48 @@ fn run_catalog_case_with(
 }
 
 #[tokio::test]
+async fn new_load_and_resume_send_standard_mcp_descriptors_in_order() {
+    use artifactize_acp::transport::{McpCapabilities, McpRemoteTransport};
+    use serde_json::json;
+
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let mut agent = fixture.agent();
+        agent.args.extend(["--saved-sessions".into(), "--mcp-capabilities".into()]);
+        fixture.save(&fixture.state, agent).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        assert_eq!(connection.initialize().await.unwrap().capabilities.mcp, McpCapabilities { http: true, sse: true });
+        let executable = copy_native("relay", fixture.root.path());
+        let headers = vec![McpEnv { name: "X-Example".into(), value: "wire-fixture".into() }];
+        let servers = [
+            McpServer::Stdio { name: "local".into(), command: executable.clone(), args: vec!["--stdio".into()], env: vec![McpEnv { name: "MODE".into(), value: "demo".into() }] },
+            McpServer::Remote { name: "streamable".into(), transport: McpRemoteTransport::Http, url: "https://example.invalid/mcp".parse().unwrap(), headers },
+            McpServer::Remote { name: "events".into(), transport: McpRemoteTransport::Sse, url: "http://localhost:8901/events".parse().unwrap(), headers: Vec::new() },
+        ];
+        let opened = connection.session_new(cwd, &servers, None).await.unwrap();
+        connection.session_close(&opened.session_id).await.unwrap();
+        let opened = connection.session_load(&opened.session_id, cwd, &servers).await.unwrap();
+        connection.session_close(&opened.session_id).await.unwrap();
+        connection.session_resume(&opened.session_id, cwd, &servers).await.unwrap();
+        let frames = observations(&fixture.observations);
+        for operation in ["mcp-new", "mcp-load", "mcp-resume"] {
+            let observed = &frames.iter().find(|event| event["operation"] == operation).unwrap()["detail"];
+            let path = canonical_json_path(&observed[0]["command"]);
+            assert_eq!(path, executable.canonicalize().unwrap());
+            assert_eq!(observed, &json!([
+                {"name":"local", "command":observed[0]["command"], "args":["--stdio"], "env":[{"name":"MODE", "value":"demo"}]},
+                {"name":"streamable", "type":"http", "url":"https://example.invalid/mcp", "headers":[{"name":"X-Example", "value":"wire-fixture"}]},
+                {"name":"events", "type":"sse", "url":"http://localhost:8901/events", "headers":[]},
+            ]), "{operation}");
+        }
+        drop(connection);
+        child.terminate().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_sessions_list_load_and_continue_through_typed_acp() {
     tokio::time::timeout(DEADLINE, async {
         let fixture = Fixture::new().await;
@@ -1813,11 +1969,12 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert_eq!(next.sessions.len(), 1);
         let saved = &next.sessions[0];
         assert_eq!(saved.title.as_deref(), Some("Terminal plan"));
+        assert_eq!(saved.cwd, *cwd, "ACP-SAVED-SESSIONS: retain the admitted directory the agent reported");
         // A listed session's reported directory decides nothing: opening it anywhere but the
         // admitted directory is refused, and the agent is told the admitted one.
-        assert!(connection.session_replay(&saved.id, &fixture.state).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
+        assert!(connection.session_replay(&saved.id, &fixture.state, &[]).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
         assert!(connection.session_resume(&saved.id, &fixture.state, &[]).await.is_err(), "ACP-SAVED-SESSIONS: resuming in another directory is refused");
-        let loaded = connection.session_replay(&saved.id, cwd).await.unwrap();
+        let loaded = connection.session_replay(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(loaded.opened.session_id, saved.id);
         assert!(loaded.truncated && loaded.history.len() < 2_100, "ACP-SAVED-SESSIONS: an oversized replay is truncated below the fixture’s output");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::UserMessageChunk { text } if text == "Earlier question")));
@@ -1829,11 +1986,11 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert!(!replay.contains(SECRET) && !replay.contains("unrelated history"));
         // The history keeps what the agent reported about its tool calls (ACP-TOOL-CONTENT).
         let output: String = loaded.history.iter().filter_map(|event| match event {
-            SessionEvent::TerminalOutput { call_id, terminal_id, text, .. } if call_id == "old-command" && terminal_id == "old-command" => Some(text.as_str()),
+            SessionEvent::TerminalOutput { call_id, terminal_id, text, .. } if call_id == "old-command" && terminal_id == "old-terminal" => Some(text.as_str()),
             _ => None,
         }).collect();
         assert!(output.starts_with("built with ") && !output.contains(SECRET), "ACP-TOOL-CONTENT: a replayed command's output, redacted: {output:?}");
-        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, exit: Some(exit), .. } if call_id == "old-command" && exit.exit_code == Some(0))), "ACP-TOOL-CONTENT: a replayed command's exit code");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, exit: Some(exit), content: None, .. } if call_id == "old-command" && exit.exit_code == Some(0))), "ACP-TOOL-CONTENT: a replayed command's exit code");
         let edit = loaded.history.iter().find_map(|event| match event {
             SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-edit" => Some(content.clone()),
             _ => None,
@@ -1845,18 +2002,38 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
             block(ContentBlock::Audio { mime_type: "audio/wav".into(), data: Some("d2F2".into()) }),
             block(ContentBlock::Resource { uri: "edit.txt".into(), mime_type: None, text: Some("Saved edit notes".into()), blob: None, truncated: false }),
         ]), "ACP-TOOL-CONTENT: every replayed diff, image, audio clip, and resource whole and in order");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCall { call_id, content, .. } if call_id == "old-command" && matches!(content.as_slice(), [ToolContent::Terminal { terminal_id }] if terminal_id == "old-terminal"))), "ACP-TOOL-CONTENT: the saved call names its terminal");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, content: Some(content), .. } if call_id == "old-edit" && content.is_empty())), "ACP-TOOL-CONTENT: a saved result can be cleared");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::ToolCallUpdate { call_id, content: Some(content), .. } if call_id == "old-unannounced" && texts(content) == "Saved late result")), "ACP-TOOL-CONTENT: replay retains an unannounced call update");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Thought, content: ContentBlock::Audio { data: Some(data), .. } } if data == "d2F2")), "ACP-MESSAGE-CONTENT: saved audio in a thought");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { text: Some(text), .. } } if text == "Saved attachment")), "ACP-MESSAGE-CONTENT: a saved resource");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::ResourceLink(link) } if link.uri == "fixture:notes")), "ACP-MESSAGE-CONTENT: a saved link");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::User, content: ContentBlock::Image { data: None, .. } })), "ACP-MESSAGE-CONTENT: replay withholds media that contains a declared secret");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Thought, content: ContentBlock::Audio { data: None, .. } })), "ACP-MESSAGE-CONTENT: replay withholds oversized audio");
+        assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::MessageContent { role: MessageRole::Agent, content: ContentBlock::Resource { uri, blob: None, .. } } if uri == "saved-big.bin")), "ACP-MESSAGE-CONTENT: replay withholds an oversized embedded blob");
         connection.session_close(&loaded.opened.session_id).await.unwrap();
+        let timed_out = tokio::time::timeout(DEADLINE, connection.session_close("never-acknowledges"))
+            .await.expect("ACP-SAVED-SESSIONS: the client itself bounds an unanswered close");
+        assert!(timed_out.is_err(), "the still-live peer did not acknowledge the request");
         let resumed = connection.session_resume(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(resumed.session_id, saved.id);
         assert_eq!(agent_answer(&mut connection, &saved.id, "Continue from Chat").await, "A new reply in the same native session");
         let events = observations(&fixture.observations);
+        let closed: Vec<_> = events.iter().filter(|event| event["operation"] == "session/close").filter_map(|event| event["detail"].as_str()).collect();
+        assert_eq!(closed, [saved.id.as_str(), "never-acknowledges"], "ACP-SAVED-SESSIONS: each close targets the selected session");
         assert!(events.iter().any(|event| event["operation"] == "replay-permission" && event["detail"] == "cancelled"), "ACP-SAVED-SESSIONS: a permission sent during replay is cancelled");
         let reopened: Vec<_> = events.iter().filter_map(|event| event["operation"].as_str()).filter(|operation| matches!(*operation, "session/load" | "session/resume" | "session/close")).collect();
-        assert_eq!(reopened, ["session/load", "session/close", "session/resume"]);
+        assert_eq!(reopened, ["session/load", "session/close", "session/close", "session/resume"]);
         assert!(
             events.iter().filter(|event| matches!(event["operation"].as_str(), Some("session/load" | "session/resume"))).all(|event| event["detail"]["cwd"].as_str().map(PathBuf::from).as_deref() == Some(cwd.as_path())),
             "ACP-SAVED-SESSIONS: a reopened session runs in the admitted directory"
         );
+        let trust = launch.scope().clone();
+        trust::revoke_trust(&State::at(&fixture.state), Some(cwd), &fixture.id, &trust).await.unwrap();
+        let before = observations(&fixture.observations);
+        assert!(matches!(connection.session_replay(&saved.id, cwd, &[]).await, Err(Problem::TrustRequired(_))));
+        assert!(matches!(connection.session_resume(&saved.id, cwd, &[]).await, Err(Problem::TrustRequired(_))));
+        assert_eq!(observations(&fixture.observations), before, "ACP-TRUST: revoked saved session requests never reach the child");
         drop(connection);
         child.terminate().await;
     }).await.unwrap();
@@ -2014,6 +2191,19 @@ async fn session_state_is_typed_and_followed_in_a_turn_and_while_parked() {
         connection.clear_active_prompt();
         assert_eq!(follow.take(&sid), None, "ACP-SESSION-STATE: parked reports were taken once");
 
+        let mut unread = connection.follow_state();
+        let trigger = connection.start_prompt(&sid, "park one report").await.unwrap();
+        assert!(matches!(connection.next_prompt_frame(trigger, &sid).await.unwrap(), PromptFrame::Finished(StopReason::EndTurn)));
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(unread.changed().await, "the idle report is waiting, not yet consumed");
+        assert!(connection.is_quiescent(), "ACP-SESSION-STATE: an unread parked report does not make the agent busy");
+        let quiet = connection.start_prompt(&sid, "quiet").await.unwrap();
+        assert!(matches!(connection.next_prompt_frame(quiet, &sid).await.unwrap(), PromptFrame::Finished(StopReason::EndTurn)),
+            "ACP-SESSION-STATE: a quiet request does not receive the unread parked report");
+        assert_eq!(unread.take(&sid).unwrap().mode.as_deref(), Some("ask"));
+        connection.clear_active_prompt();
+
         let events = observations(&fixture.observations);
         let detail = |operation: &str| events.iter().find(|event| event["operation"] == operation).map(|event| event["detail"].clone()).unwrap();
         assert_eq!(detail("client-capabilities")["session"]["configOptions"]["boolean"], serde_json::json!({}));
@@ -2030,11 +2220,9 @@ fn an_external_agent_signs_itself_in_with_the_method_it_offers() {
     // A sign-in retires every launch its process prepared before it, so it runs in its own.
     let root = tempfile::tempdir().unwrap();
     make_directory(root.path().join("workspace"));
-    let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|entry| entry.is_absolute())
-        .collect();
-    let directories: Vec<&Path> = path.iter().map(PathBuf::as_path).collect();
-    run_catalog_case("acp-sign-in", &directories, root.path());
+    let tools = make_directory(root.path().join("tools"));
+    copy_native("claude", &tools);
+    run_catalog_case("acp-sign-in", &[&tools], root.path());
 }
 
 /// Sign a Registry or custom agent in over ACP, in a fixture of its own.
@@ -2048,6 +2236,13 @@ async fn acp_sign_in_case() {
         .insert("FIXTURE_SIGNED_IN".into(), login.to_str().unwrap().into());
     fixture.save(&fixture.state, agent).await;
     let state = State::at(&fixture.state);
+    let catalog = catalog::list_catalog(&state, Some(&fixture.workspace)).unwrap();
+    assert!(
+        catalog
+            .iter()
+            .any(|entry| entry.id.as_str() == "claude" && entry.tier == catalog::AgentTier::Preset),
+        "ACP-OWNS: the provider’s built-in agent appears in the Chat catalog"
+    );
     let probe = || catalog::probe_agent(&fixture.id, &state, Some(&fixture.workspace), true);
     let AgentAvailability::NotSetUp { auth_methods, .. } = probe().await else {
         panic!("ACP-AUTH: an agent that needs a sign-in is not set up");
@@ -2062,19 +2257,21 @@ async fn acp_sign_in_case() {
         "ACP-AUTH: only the methods the agent runs itself are offered"
     );
     let inventory = Inventory::default();
-    let refused = sign_in::authenticate(
-        &fixture.id,
-        "shell",
-        &state,
-        Some(&fixture.workspace),
-        &inventory,
-        Default::default(),
-    )
-    .await;
-    assert!(
-        refused.is_err(),
-        "ACP-AUTH: a method the agent does not run itself is refused"
-    );
+    for method in ["shell", "key", "unadvertised"] {
+        assert!(
+            sign_in::authenticate(
+                &fixture.id,
+                method,
+                &state,
+                Some(&fixture.workspace),
+                &inventory,
+                Default::default(),
+            )
+            .await
+            .is_err(),
+            "ACP-AUTH: an unknown method or one the agent does not run itself is refused"
+        );
+    }
     sign_in::authenticate(
         &fixture.id,
         "browser",
@@ -2086,6 +2283,12 @@ async fn acp_sign_in_case() {
     .await
     .unwrap();
     let events = observations(&fixture.observations);
+    assert!(
+        events
+            .iter()
+            .all(|event| event["operation"] != "disallowed-client-command"),
+        "ACP-AUTH: terminal commands are not executed by the client"
+    );
     let asked: Vec<_> = events
         .iter()
         .filter(|event| event["operation"] == "authenticate")
@@ -2118,19 +2321,22 @@ async fn acp_sign_in_case() {
         "ACP-AUTH: signed in, the agent's Chat is ready"
     );
     let claude: AgentId = "claude".parse().unwrap();
+    let before = observations(&fixture.observations);
+    let refused = sign_in::authenticate(
+        &claude,
+        "browser",
+        &state,
+        Some(&fixture.workspace),
+        &inventory,
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
-        sign_in::authenticate(
-            &claude,
-            "browser",
-            &state,
-            Some(&fixture.workspace),
-            &inventory,
-            Default::default()
-        )
-        .await
-        .is_err(),
-        "ACP-AUTH: a built-in agent signs in only with its own CLI"
+        refused.contains("own CLI"),
+        "ACP-AUTH: refusal is native sign-in policy, not an unavailable CLI or method: {refused}"
     );
+    assert_eq!(observations(&fixture.observations), before);
 }
 
 /// The review command's description as delivered: its secret redacted, its words kept.
@@ -2180,13 +2386,16 @@ fn an_update_uses_the_installed_cli_outside_the_workspace_and_rereads_version() 
     assert_eq!(steps[0]["detail"], serde_json::json!(["update"]));
     assert_eq!(steps[1]["operation"], "version");
     let workspace = workspace.canonicalize().unwrap();
-    let probes = root.path().join("probes").canonicalize().unwrap();
     assert!(
-        steps.iter().all(|entry| {
-            let cwd = Path::new(entry["cwd"].as_str().unwrap());
-            cwd.starts_with(&probes) && !cwd.starts_with(&workspace)
-        }),
-        "ACP-UPDATE-ISOLATED: update and version use private probe directories"
+        operations
+            .iter()
+            .all(|entry| entry["operation"] != "disallowed-client-command")
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|entry| in_allocated_probe(entry, &workspace)),
+        "ACP-UPDATE-ISOLATED: both invocations use an allocated probe directory"
     );
 }
 
@@ -2404,6 +2613,16 @@ fn claude_signs_in_and_out_with_its_own_commands() {
         ran("status") >= 4,
         "ACP-OWNS: each status read ran Claude Code's own `auth status`"
     );
+    let workspace = root.path().join("workspace").canonicalize().unwrap();
+    let statuses = entries
+        .iter()
+        .filter(|entry| entry["operation"] == "auth" && entry["detail"][1] == "status");
+    for status in statuses {
+        assert!(
+            in_allocated_probe(status, &workspace),
+            "ACP-PROBES-ISOLATED: Claude's native status uses an allocated probe directory"
+        );
+    }
     assert_eq!(ran("logout"), 1, "ACP-OWNS: Claude Code's own logout ran");
     assert!(!root.path().join("claude-signed-in").exists());
 }
@@ -2418,16 +2637,19 @@ fn serve_registry(binary: Vec<u8>) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let target = |name: &str| {
-        serde_json::json!({ artifactize_acp::platform::registry_platform(): {
-            "archive": format!("{root}/{name}"), "args": ["acp"], "sha256": digest,
-        }})
+    let target = |name: &str, pin: Option<&str>| {
+        let mut binary =
+            serde_json::json!({ "archive": format!("{root}/{name}"), "args": ["--acp-sign-in"] });
+        if let Some(pin) = pin {
+            binary["sha256"] = serde_json::json!(pin);
+        }
+        serde_json::json!({ artifactize_acp::platform::registry_platform(): binary })
     };
     let index = serde_json::json!({ "agents": [
         { "id": "contract-registry", "name": "Contract Registry Agent", "version": "1.2.3",
-          "distribution": { "binary": target("contract-registry") } },
-        { "id": "claude-acp", "name": "Claude adapter", "version": "0.9.1",
-          "distribution": { "binary": target("claude-acp") } },
+          "distribution": { "binary": target("contract-registry", Some(&digest)) } },
+        { "id": "contract-unpinned", "name": "Unpinned Registry Agent", "version": "1.2.3",
+          "distribution": { "binary": target("contract-unpinned", None) } },
     ]})
     .to_string();
     std::thread::spawn(move || {
@@ -2472,20 +2694,28 @@ fn registry_agents_install_pinned() {
         &[
             ("ARTIFACTIZE_ACP_REGISTRY_URL", index),
             ("NO_PROXY", "127.0.0.1,localhost".into()),
+            (
+                "FIXTURE_SIGNED_IN",
+                root.path().join("registry-login").to_str().unwrap().into(),
+            ),
         ],
     );
-    // Installing downloads and pins; it starts nothing.
-    assert!(!root.path().join("events.jsonl").exists());
 }
 
 async fn pinned_installs(root: &Path, state: &State) {
     let runtimes = root.join("runtimes");
     let entries = catalog::discover_registry().await.unwrap();
+    let unpinned = entries
+        .iter()
+        .find(|entry| entry.id.as_str() == "contract-unpinned")
+        .unwrap();
+    assert!(unpinned.spec.artifact_sha256.is_none());
+    let refused = catalog::install_registry_agent(state, &runtimes, None, unpinned.spec.clone())
+        .await
+        .unwrap_err();
     assert!(
-        !entries
-            .iter()
-            .any(|entry| entry.id.as_str() == "claude-acp"),
-        "a built-in agent's Chat adapter is set up from the agent"
+        refused.contains("Unsigned Registry binary"),
+        "ACP-OWNS: a downloadable binary without a pin is refused: {refused}"
     );
     let entry = entries
         .into_iter()
@@ -2512,15 +2742,11 @@ async fn pinned_installs(root: &Path, state: &State) {
         .unwrap();
     // The saved command has portable path text; canonicalize both paths before comparing.
     let command = std::fs::canonicalize(&agent.command).unwrap();
-    let directory = runtimes
-        .join("contract-registry")
-        .join("1.2.3")
-        .canonicalize()
-        .unwrap();
-    assert!(
-        command.starts_with(&directory),
-        "ACP-OWNS: {} is not in the pinned runtime directory",
-        agent.command
+    let published = entry.spec.artifact_sha256.as_deref().unwrap();
+    assert_eq!(
+        fixture_image_pin(&command),
+        published,
+        "ACP-OWNS: the installed executable matches the independently computed published pin"
     );
     verify_launch(state, &root.join("workspace"), &agent.id)
         .expect("ACP-OWNS: the installed executable is usable by the adapter")
@@ -2542,18 +2768,59 @@ async fn pinned_installs(root: &Path, state: &State) {
     );
 
     assert!(
-        catalog::install_registry_agent(
-            state,
-            &runtimes,
-            None,
-            RegistryInstallSpec {
-                registry_id: "claude-acp".parse().unwrap(),
-                ..entry.spec
-            }
-        )
-        .await
-        .is_err(),
-        "ACP-BUILT-IN-CHAT: a retired adapter cannot be installed as a Registry agent"
+        !root.join("events.jsonl").exists(),
+        "installing the pinned image does not start it"
+    );
+    let workspace = root.join("workspace");
+    assert!(
+        matches!(catalog::probe_agent(&agent.id, state, Some(&workspace), true).await,
+            AgentAvailability::NotSetUp { auth_methods, .. } if auth_methods.len() == 1 && auth_methods[0].id == "browser"),
+        "ACP-AUTH: the Registry agent offers only its native sign-in method"
+    );
+    for method in ["shell", "key", "unknown"] {
+        assert!(
+            sign_in::authenticate(
+                &agent.id,
+                method,
+                state,
+                Some(&workspace),
+                &Inventory::default(),
+                Default::default()
+            )
+            .await
+            .is_err(),
+            "ACP-AUTH: Registry sign-in refuses a method that the agent does not implement natively"
+        );
+    }
+    sign_in::authenticate(
+        &agent.id,
+        "browser",
+        state,
+        Some(&workspace),
+        &Inventory::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            catalog::probe_agent(&agent.id, state, Some(&workspace), true).await,
+            AgentAvailability::Ready { .. }
+        ),
+        "ACP-AUTH: authenticate the installed Registry agent using its advertised method"
+    );
+    let log = observations(&root.join("events.jsonl"));
+    let asked: Vec<_> = log
+        .iter()
+        .filter(|event| event["operation"] == "authenticate")
+        .collect();
+    let [request] = asked.as_slice() else {
+        panic!("exactly one observed Registry authenticate request: {asked:?}")
+    };
+    assert_eq!(request["detail"], serde_json::json!({"methodId":"browser"}));
+    assert!(
+        in_allocated_probe(request, &workspace),
+        "ACP-PROBES-ISOLATED: Registry authentication uses an allocated probe directory"
     );
 }
 
@@ -2573,10 +2840,9 @@ fn built_in_chat_uses_the_signed_in_cli_without_a_registry_adapter() {
         4,
         "ACP-BUILT-IN-CHAT: isolated discovery, new Chat, cold resume and failed startup"
     );
-    assert_ne!(
-        Path::new(stream[0]["cwd"].as_str().unwrap()),
-        workspace,
-        "ACP-PROBES-ISOLATED: the Chat bridge also probes outside a workspace"
+    assert!(
+        in_allocated_probe(&stream[0], &workspace),
+        "ACP-PROBES-ISOLATED: Claude model inspection uses an allocated probe directory"
     );
     assert_eq!(
         Path::new(stream[1]["cwd"].as_str().unwrap())
@@ -2638,7 +2904,7 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let setup = connection
         .session_new(
             workspace,
-            &[McpServer {
+            &[McpServer::Stdio {
                 name: "untrusted".into(),
                 command: local_relay,
                 args: vec![],
@@ -2655,13 +2921,13 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let script = workspace.join("repo-relay-script");
     std::fs::write(&script, "repository controlled").unwrap();
     for descriptor in [
-        McpServer {
+        McpServer::Stdio {
             name: "argument".into(),
             command: installed_relay.clone(),
             args: vec![script.file_name().unwrap().to_str().unwrap().into()],
             env: vec![],
         },
-        McpServer {
+        McpServer::Stdio {
             name: "environment".into(),
             command: installed_relay,
             args: vec![],
@@ -2815,10 +3081,37 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
             .send_question_response(question.id, answer.as_deref())
             .await
             .unwrap();
+        if answer.is_some() {
+            let announce = connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap();
+            let PromptFrame::Update(SessionEvent::ToolCall { call_id, .. }) = announce else {
+                panic!("expected a native tool call before its permission: {announce:?}");
+            };
+            let permission = connection
+                .next_prompt_frame(turn, &session_id)
+                .await
+                .unwrap();
+            let PromptFrame::Permission(permission) = permission else {
+                panic!("expected consent before sending Claude’s tool response: {permission:?}");
+            };
+            assert_eq!(permission.call_id.as_deref(), Some(call_id.as_str()));
+            connection
+                .send_permission_selected(permission.rpc_id, "allow_once")
+                .await
+                .unwrap();
+        }
         assert!(
             matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
             PromptFrame::Update(SessionEvent::AgentMessageChunk { text }) if text == "Bundled Claude answer")
         );
+        if answer.is_some() {
+            assert!(
+                matches!(connection.next_prompt_frame(turn, &session_id).await.unwrap(),
+                PromptFrame::Update(SessionEvent::ToolCallUpdate { call_id, .. }) if call_id == "tool-question")
+            );
+        }
         assert!(matches!(
             connection
                 .next_prompt_frame(turn, &session_id)
@@ -3026,6 +3319,10 @@ async fn node_and_npm_agents_require_fresh_consent_after_package_changes() {
             "original pinned code"
         );
         fixture.assert_workspace_spawn(1);
+        connection.clear_active_prompt();
+        connection.mark_quiescent();
+        assert!(connection.is_quiescent() && launch.recheck_reuse(&fixture.workspace, &mut child).unwrap(),
+            "ACP-TRUST: the unchanged package's parked child can be reused before its source changes");
         // The child uses a separate staged tree, so the installed source is not open.
         std::fs::write(&dependency, "export default 'updated pinned code';").unwrap();
         assert!(

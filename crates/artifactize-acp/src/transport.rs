@@ -5,7 +5,7 @@ use crate::{
     launcher::{Arguments, Launcher, Sources},
     native::{self, CliIo},
     platform,
-    process::LiveChild,
+    process::{AdmittedStdin, LiveChild},
     task::blocking,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
@@ -27,13 +27,13 @@ use crate::redactor::StreamRedactor;
 pub use crate::wire::{
     AUTH_LINK_MARKER, AgentCapabilities, AppliedConfig, CodexErrorDetail, CodexErrorInfo,
     Connection, DIFF_BYTES, ErrorData, FINAL_ANSWER_BYTES, IncomingPermission, IncomingQuestion,
-    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpEnv, McpServer,
-    OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS, PROMPT_CONTEXT_BYTES,
-    PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, QuestionAnswer,
-    QuestionField, QuestionId, QuestionOption, RateLimit, ReplayedSession, RpcError, SessionEvent,
-    SessionPage, SessionState, StateFollow, StopReason, TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS,
-    TURN_PERSISTED_BYTES, bound_text, check_prompt_attachments, reconcile_non_mode_options,
-    valid_question_answers,
+    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpCapabilities, McpEnv,
+    McpRemoteTransport, McpServer, OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS,
+    PROMPT_CONTEXT_BYTES, PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame,
+    QuestionAnswer, QuestionField, QuestionId, QuestionOption, RateLimit, Rechecked,
+    ReplayedSession, RpcError, SessionEvent, SessionPage, SessionState, StateFollow, StopReason,
+    TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text,
+    check_prompt_attachments, reconcile_non_mode_options, valid_question_answers,
 };
 
 /// An ACP agent launch with a checked executable and workspace consent. Both are checked again
@@ -70,7 +70,7 @@ impl VerifiedAcpLaunch {
             &self.spec.id,
             &self.state,
             Some(worktree),
-            Some(&sources),
+            &sources,
         )
         .map_err(|error| launch_problem(error, &self.redactor(inventory)))?;
         let redactor = inventory.stream_with(
@@ -82,8 +82,15 @@ impl VerifiedAcpLaunch {
         let environment_digest = active_spec.environment_digest();
         // A reconfigured agent cannot use the old proof. Still validate the new declaration
         // with its own environment so an invalid source never produces a trust offer.
-        let updated_env = (environment_digest != self.spec.environment_digest())
-            .then(|| active_spec.managed_env(inventory));
+        let updated_env = if environment_digest != self.spec.environment_digest() {
+            let trusted = self
+                .state
+                .launch_inventory(&sources)
+                .map_err(|error| launch_problem(error, &redactor))?;
+            Some(active_spec.managed_env(&trusted))
+        } else {
+            None
+        };
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
@@ -176,8 +183,8 @@ pub fn verify_launch(
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
     let identity = repository::identify(worktree);
     let sources = Sources::new(Some(worktree), &identity)?;
-    let inventory = state.inventory();
-    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), Some(&sources))
+    let inventory = state.launch_inventory(&sources)?;
+    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), &sources)
         .map_err(|error| error.redacted(&inventory.stream()))?;
     let environment = spec.managed_env(&inventory);
     let redactor = inventory.stream_with(spec.known_secrets());
@@ -244,6 +251,27 @@ impl VerifiedAcpLaunch {
         inventory.stream_with(self.spec.known_secrets())
     }
 
+    fn inventory(&self, worktree: &Path) -> Result<Inventory, Problem> {
+        let sources = Sources::discover(Some(worktree))
+            .map_err(|error| Problem::Failed(error.to_string()))?;
+        self.state
+            .launch_inventory(&sources)
+            .map_err(|error| launch_problem(error, &Inventory::default().stream()))
+    }
+
+    /// Scrub a complete user-authored value, where a managed credential may have been
+    /// pasted with JSON or URL escapes. The streaming redactor alone matches literal pieces.
+    pub fn scrub_text(&self, inventory: &Inventory, text: &str) -> String {
+        let secrets = self.spec.known_secrets();
+        let mut all = inventory.clone();
+        for secret in &secrets {
+            all.include(secret.clone());
+        }
+        // The launch redactor also covers the agent's short explicitly granted values,
+        // which the general-purpose inventory does not replace in ordinary prose.
+        all.stream_with(secrets).redact_all(&all.scrub(text))
+    }
+
     /// Check consent again and bind warm reuse to the originally admitted live image, directory,
     /// and launch. `false` means retire the child rather than send another ACP prompt to it.
     pub fn recheck_reuse(
@@ -251,7 +279,7 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
-        let inventory = self.state.inventory();
+        let inventory = self.inventory(worktree)?;
         let env = self.spec.managed_env(&inventory);
         let (_, directory) =
             self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
@@ -308,9 +336,10 @@ impl VerifiedAcpLaunch {
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
         let spec = &self.spec;
+        let trusted = self.inventory(worktree)?;
+        let environment = spec.managed_env(&trusted);
         let mut inventory = inventory.clone();
-        inventory.merge(self.state.inventory());
-        let environment = spec.managed_env(&inventory);
+        inventory.merge(trusted);
         let redactor = inventory.stream_with(spec.known_secrets());
         let launch = self.clone();
         let candidate = worktree.to_owned();
@@ -334,11 +363,16 @@ impl VerifiedAcpLaunch {
                 "ACP worktree changed before opening the bundled session.".into(),
             ));
         }
-        let mut stages: Vec<_> = launcher.stage.into_iter().map(Arc::new).collect();
+        let mut stages: Vec<_> = launcher.stage.take().into_iter().map(Arc::new).collect();
         if let Some((session, _)) = session {
             // Add only native session selectors and privately staged, host-generated configuration.
+            if let Some(stage) = session.stage {
+                launcher
+                    .add_stage(&stage)
+                    .map_err(|error| launch_problem(error, &redactor))?;
+                stages.push(Arc::new(stage));
+            }
             launcher.args.extend(session.args);
-            stages.extend(session.stage.map(Arc::new));
         }
         let launch = Launch {
             executable: launcher.executable,
@@ -393,6 +427,8 @@ impl VerifiedAcpLaunch {
             )
             .0
         });
+        let live = Arc::new(live);
+        let stdin = AdmittedStdin::new(stdin, &live);
         let authority = Arc::new(WorkspaceAuthority {
             launch: self.clone(),
             worktree: worktree.to_owned(),
@@ -422,7 +458,7 @@ pub(crate) struct WorkspaceAuthority {
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
     stages: Vec<Arc<platform::script_stage::Stage>>,
-    live: LiveChild,
+    live: Arc<LiveChild>,
 }
 
 impl WorkspaceAuthority {
@@ -438,7 +474,7 @@ impl WorkspaceAuthority {
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
-        let inventory = self.launch.state.inventory();
+        let inventory = self.launch.inventory(&self.worktree)?;
         let (_, directory) = self
             .launch
             .open_and_reverify_before_exec(&self.worktree, &self.environment, false, &inventory)

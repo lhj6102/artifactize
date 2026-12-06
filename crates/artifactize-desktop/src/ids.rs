@@ -255,6 +255,11 @@ key!(
     artifactize_core::types::RunId
 );
 key!(
+    /// An Artifact name as an IPC argument, checked where it arrives.
+    ArtifactKey,
+    artifactize_core::types::ArtifactName
+);
+key!(
     /// A tree node id as an IPC argument, checked where it arrives.
     NodeKey,
     artifactize_core::monitor::NodeId

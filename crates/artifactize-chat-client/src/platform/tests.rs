@@ -16,6 +16,24 @@ fn a_state_overlapping_the_profile_is_refused_before_creating_the_store() {
     assert!(!nested.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_state_released_while_a_forked_child_still_shares_its_lock_is_taken_once_the_child_lets_go() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("private-chat");
+    let profile = root.path().join("verify-profile");
+    let owner = Owner::take(&state, Some(&profile)).unwrap();
+    // A child forked before its program starts holds the same open directory, and its lock.
+    let inherited = owner.directory().handle().try_clone().unwrap();
+    drop(owner);
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(inherited);
+    });
+    assert!(Owner::take(&state, Some(&profile)).is_ok());
+    child.join().unwrap();
+}
+
 #[test]
 fn unlinking_the_legacy_lock_cannot_elect_a_second_state_owner() {
     let root = tempfile::tempdir().unwrap();

@@ -162,7 +162,11 @@ artf! rust-production-part(package, paths, role = strict,
       title = "The crate upholds the Verify stack's review invariant"
       red_at = "P1"
       instruction = """
-        Read the Review invariants of @{artf spec-verify-engine} and @{artf spec-verify-library}.
+        Read the Packages line and Review invariants of @{artf spec-verify-engine}, and
+        the Review invariants of @{artf spec-verify-library}. Use the part's Cargo crate
+        path to apply that mapping: `artifactize-engine` is the logical package comprising
+        `artifactize-core` and `artifactize-tools`; `verify-harness` is `artifactize-harness`.
+        Judge ownership against the spec's logical packages.
         Follow module references into @{artf split-rust-review-source} for context only.
         Review only production code of @{artf self} against each of them that concerns this
         crate: VE-NO-CHAT-KNOWLEDGE (cite concrete knowledge of a Chat session or store, an

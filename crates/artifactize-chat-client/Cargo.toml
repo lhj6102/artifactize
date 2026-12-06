@@ -8,6 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 
+[features]
+# Only debug Windows contract builds redirect a verified native profile into fixture storage.
+windows-contract-ssh-profile = []
+
 [dependencies]
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true

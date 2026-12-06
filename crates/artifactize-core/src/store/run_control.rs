@@ -267,9 +267,12 @@ impl Receipts {
         let id = id.clone();
         self.connection.call(move |db| -> Result<(), Error> {
             let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (status, control) = saved_control(&transaction, &id)?;
+            if !status.is_open() {
+                return Ok(());
+            }
             let at = crate::broker::now();
             let error = "Run worker stopped.";
-            let (_, control) = saved_control(&transaction, &id)?;
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
                 let running = {
                     let mut statement = transaction.prepare(

@@ -41,6 +41,8 @@ it("reacts through shared context to dispatch, reverse completion and failure wi
   expect(Object.isFrozen(before.commands.browse)).toBe(true);
   expect(Object.isFrozen(before.search)).toBe(true);
 
+  // A generated IPC binding resolves a typed domain refusal as a result. `call` raises it
+  // after the command completed; only a rejected binding promise counts as a transport failure.
   pending[1].reject({ kind: "missing", message: "Native search failed" });
   await waitFor(() => expect(shown("A first").commands.browse.completed).toBe(1));
   expect(shown("A second").search?.completed).toBe(true);
@@ -60,6 +62,17 @@ it("reacts through shared context to dispatch, reverse completion and failure wi
   expect(window.artifactizeCommands.revision).toBe(6);
   view.unmount();
   expect(Object.hasOwn(window, "artifactizeCommands")).toBe(false);
+});
+
+it("counts rejected binding promises separately from domain refusals", async () => {
+  const pending = backend();
+  render(ActivityHost, { label: "A", query: "public query" });
+  await waitFor(() => expect(pending).toHaveLength(2));
+  pending[1].reject(new Error("The transport disconnected"));
+  await waitFor(() => expect(shown("A first").commands.browse).toEqual({ started: 2, completed: 1, failed: 1, pending: 1 }));
+  expect(shown("A second").search).toEqual({ query: "public query", sequence: 2, completed: true, failed: true });
+  pending[0].resolve(results);
+  await waitFor(() => expect(shown("A first").commands.browse).toEqual({ started: 2, completed: 2, failed: 1, pending: 0 }));
 });
 
 it("keeps roots and captured async commands isolated when an older root unmounts", async () => {

@@ -172,7 +172,7 @@
     if (mode === "graph") {
       const target = next.launch ?? app.launch.graphBranch;
       if (launched) select(launched);
-      if (target) void app.showBranchGraph(target);
+      if (target) void app.showBranchGraph(target, true);
       return;
     }
     if (launched) select(launched);
@@ -232,13 +232,13 @@
     if (m.opened && m.opened.tab !== tab) m.opened = { source: m.opened.source, node: m.opened.node, tab };
   }
 
-  /** Close the Detail; focus that was in it goes back to the Main area. Leaving one step at a
-   * time: a Human review shown in it first cancels its running work, then leaves its form, and
-   * only then the Detail closes. */
-  function closeDetail() {
-    if (m.opened === null) return;
-    const held = m.opened.request === undefined ? undefined : app.reviews[m.opened.request];
-    if (held && !held.escape()) return;
+  /** Stop any work of the Detail's review, then close it and return its focus to the Main area. */
+  async function closeDetail() {
+    const closing = m.opened;
+    if (closing === null) return;
+    const stopped = closing.request === undefined ? undefined : app.reviews[closing.request]?.cancelWork();
+    if (stopped) await stopped;
+    if (m.opened !== closing) return;
     const inside = panes.detail?.contains(document.activeElement) ?? false;
     m.opened = null;
     if (inside) void focus("main");

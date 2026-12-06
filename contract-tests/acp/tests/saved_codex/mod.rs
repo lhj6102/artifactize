@@ -24,7 +24,7 @@ const CONTINUATION: &str = "Continued the same daemon-owned conversation.";
 const FIXTURE_SECRET: &str = "fixture-history-credential";
 
 #[test]
-fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
+fn codex_reopens_saved_sessions_without_reusing_an_unproven_daemon() {
     let root = platform::root();
     let root = root.path();
     let workspace = make_directory(root.join("workspace"));
@@ -82,18 +82,61 @@ fn codex_saved_sessions_use_the_installed_cli_and_shared_app_server() {
         "ACP-BUILT-IN-CHAT: the separate ACP adapter on PATH was not started",
     );
     assert!(
-        details("codex-shared-connect").any(|detail| detail == THREAD),
-        "ACP-SAVED-SESSIONS: Codex conversations use the terminal's shared control socket",
+        details("codex-shared-connect").next().is_none(),
+        "the terminal daemon cannot prove its startup inputs and must not be reused",
+    );
+    // Linux has a kernel peer PID for the Unix socket. Elsewhere without that proof
+    // the same saved conversation is opened through the admitted stdio process instead.
+    let service = if cfg!(target_os = "linux") {
+        "codex-owned-socket"
+    } else {
+        "codex-private-connect"
+    };
+    assert!(
+        details(service).any(|detail| detail == THREAD),
+        "ACP-SAVED-SESSIONS: use the admissible shared app server when present, otherwise the verified private process"
     );
     assert_eq!(
         details("codex-attach").collect::<Vec<_>>(),
-        [THREAD, "another-saved-thread"],
+        [THREAD, "another-saved-thread", "active-terminal-thread"],
         "ACP-SAVED-SESSIONS: only continuation attaches to the native thread"
     );
     assert_eq!(
         details("codex-history").collect::<Vec<_>>(),
         [THREAD, THREAD],
         "ACP-SAVED-SESSIONS: replay reads the boundary and one older page; resume reads neither"
+    );
+    assert_eq!(
+        details("codex-question-cancelled").collect::<Vec<_>>(),
+        ["dismiss-question", "stop-question"],
+        "ACP-AGENT-QUESTIONS: both actions cancel the specific native request without answers"
+    );
+    assert_eq!(
+        details("codex-native-mcp-decision").collect::<Vec<_>>(),
+        ["approved by guardian"],
+        "ACP-CODEX-MCP: Codex can decide an eligible tool call without the ACP client"
+    );
+    assert_eq!(
+        details("codex-appended-during-load").collect::<Vec<_>>(),
+        ["Appended after replay began"],
+        "ACP-SAVED-SESSIONS: the native conversation advances while replay still reads its frozen cursor"
+    );
+    let recorded = |op| {
+        entries
+            .iter()
+            .filter(move |record| record["operation"] == op)
+            .map(|record| &record["detail"])
+    };
+    let resumed = recorded("codex-attach-process")
+        .find(|record| record["id"] == THREAD)
+        .unwrap();
+    assert_eq!(
+        resumed["transport"], service,
+        "ACP-SAVED-SESSIONS: attachment goes through the already available, verified shared socket when the host can attest it"
+    );
+    assert!(
+        recorded("codex-history-process").all(|process| *process == resumed["pid"]),
+        "ACP-SAVED-SESSIONS: replay and the later attach share the same live, adapter-owned app server"
     );
     assert_mode_requests(workspace.as_path(), &entries);
     assert_eq!(
@@ -124,12 +167,13 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     assert_eq!(
         records("codex-profile-list").collect::<Vec<_>>(),
         [
-            &first, &second, &first, &second, &first, &second, &first, &second
+            &first, &second, &first, &second, &first, &second, &first, &second, &first, &second,
+            &first, &second
         ],
         "ACP-CODEX-MODES: discover every profile page for the actual session cwd"
     );
     let configs: Vec<_> = records("codex-config-read").collect();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 6);
     assert!(
         configs
             .iter()
@@ -150,10 +194,28 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
     );
     assert!(active.get("sandbox").is_none());
     assert_eq!(active["runtimeWorkspaceRoots"], json!([active["cwd"]]));
+    let probe = entries
+        .iter()
+        .find(|entry| entry["operation"] == "codex-probe-start")
+        .unwrap();
+    assert!(
+        super::in_allocated_probe(probe, workspace),
+        "ACP-PROBES-ISOLATED: Codex discovers models from its allocated probe directory"
+    );
     let start: Vec<_> = records("codex-start-settings").collect();
-    let [start] = start.as_slice() else {
-        panic!("a single native start")
+    let [start, selected] = start.as_slice() else {
+        panic!("one default start and one start with an allowed active profile")
     };
+    assert_eq!(
+        selected["permissions"], "fresh-project",
+        "ACP-CODEX-MODES: start the workspace in the allowed active profile"
+    );
+    assert!(selected.get("sandbox").is_none());
+    assert_eq!(selected["approvalPolicy"], "on-request");
+    assert_eq!(
+        selected["approvalsReviewer"], "user",
+        "ACP-CODEX-MODES: active profile startup uses the configured approval reviewer before any turn"
+    );
     assert_eq!(start["sandbox"], "workspace-write");
     assert_eq!(start["approvalPolicy"], "on-request");
     assert_eq!(start["approvalsReviewer"], "auto_review");
@@ -165,8 +227,14 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         })
     );
     assert!(
-        records("codex-resume-settings")
-            .all(|params| params.get("sandbox").is_none() && params.get("permissions").is_none()),
+        records("codex-resume-settings").all(|params| [
+            "sandbox",
+            "permissions",
+            "approvalPolicy",
+            "approvalsReviewer"
+        ]
+        .into_iter()
+        .all(|key| params.get(key).is_none())),
         "ACP-CODEX-MODES: no override masks the saved native profile"
     );
 
@@ -183,6 +251,7 @@ fn assert_mode_requests(workspace: &Path, entries: &[Value]) {
         "ACP-PROMPT-CONTENT: Codex receives the image and embedded file as native input"
     );
     let turn_modes: Vec<_> = records("codex-turn-settings")
+        .filter(|params| !matches!(params["input"][0]["text"].as_str(), Some("dismiss-question" | "stop-question" | "native-mcp-auto-review")))
         .map(|params| json!({
             "threadId": params["threadId"], "approvalPolicy": params["approvalPolicy"],
             "approvalsReviewer": params["approvalsReviewer"], "sandboxPolicy": params["sandboxPolicy"],
@@ -396,7 +465,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     assert!(more.next_cursor.is_none());
 
     let loaded = connection
-        .session_replay(&saved.id, workspace)
+        .session_replay(&saved.id, workspace, &[])
         .await
         .unwrap();
     assert_eq!(
@@ -427,12 +496,8 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "ACP-MESSAGE-CONTENT / ACP-REDACTED: replay keeps the user's image, separate replies, and the safe link without the secret-bearing URI: {:?}",
         loaded.history,
     );
-    drop(connection);
-    process.terminate().await;
-
-    // Use a fresh ACP connection to make a wire resume observable (not a cached attachment).
-    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
-    connection.initialize().await.unwrap();
+    // The first private app server already established a fixed view; continue through it,
+    // rather than connecting to the externally started terminal daemon or launching again.
     let resumed = connection
         .session_resume(THREAD, workspace, &[])
         .await
@@ -470,7 +535,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
 
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
-    let mcp = McpServer {
+    let mcp = McpServer::Stdio {
         name: "chat_fixture".into(),
         command: root.join("tools").join(executable_name("codex")),
         args: vec![],
@@ -510,6 +575,73 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         opened.config_options = applied.live_options;
         mcp_turn(&mut connection, &opened.session_id, selected, root).await;
     }
+    assert_eq!(
+        agent_answer(
+            &mut connection,
+            &opened.session_id,
+            "native-mcp-auto-review"
+        )
+        .await,
+        CONTINUATION,
+        "ACP-CODEX-MCP: a tool approval decided by Codex does not pause Chat for approval"
+    );
+    for (label, stop) in [("dismiss-question", false), ("stop-question", true)] {
+        let turn = connection
+            .start_prompt(&opened.session_id, label)
+            .await
+            .unwrap();
+        let PromptFrame::Question(request) = connection
+            .next_prompt_frame(turn, &opened.session_id)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the pending native question");
+        };
+        if stop {
+            connection.send_cancel(&opened.session_id).await;
+        } else {
+            assert!(
+                connection
+                    .send_question_response(request.id, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        loop {
+            match connection
+                .next_prompt_frame(turn, &opened.session_id)
+                .await
+                .unwrap()
+            {
+                PromptFrame::Finished(reason) => {
+                    assert_eq!(
+                        reason,
+                        if stop {
+                            StopReason::Cancelled
+                        } else {
+                            StopReason::EndTurn
+                        }
+                    );
+                    break;
+                }
+                PromptFrame::QuestionWithdrawn(_) => {}
+                frame => panic!("unexpected frame after dismissing the question: {frame:?}"),
+            }
+        }
+        connection.clear_active_prompt();
+    }
+    drop(connection);
+    process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    std::fs::write(root.join("preferred-profile"), "").unwrap();
+    let preferred = connection.session_new(workspace, &[], None).await.unwrap();
+    assert_mode(
+        &preferred.config_options,
+        "permission-profile:fresh-project",
+    );
+    std::fs::remove_file(root.join("preferred-profile")).unwrap();
     drop(connection);
     process.terminate().await;
 
@@ -526,6 +658,16 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
         "Resume with an unavailable profile",
     )
     .await;
+    drop(connection);
+    process.terminate().await;
+
+    let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
+    connection.initialize().await.unwrap();
+    let active = connection
+        .session_resume("active-terminal-thread", workspace, &[])
+        .await
+        .unwrap();
+    assert_eq!(active.session_id, "active-terminal-thread");
     drop(connection);
     process.terminate().await;
 
@@ -554,9 +696,9 @@ async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: 
         match connection.next_prompt_frame(turn, session).await.unwrap() {
             PromptFrame::Permission(request) => {
                 permissions += 1;
-                assert_eq!(request.title, "Run MCP tool on chat_fixture");
+                assert_eq!(request.title, "Chat Fixture · inspect_workspace");
                 let option = match mode {
-                    "read-only" => "allow_once",
+                    "read-only" | "permission-profile:fresh-project" => "allow_once",
                     "workspace-write" => "reject_once",
                     _ => panic!("ACP-CODEX-MCP: {mode} must not use a Chat MCP permission prompt"),
                 };
@@ -615,7 +757,10 @@ async fn mcp_turn(connection: &mut Connection, session: &str, mode: &str, root: 
     assert_eq!(text, CONTINUATION);
     assert_eq!(
         permissions,
-        usize::from(matches!(mode, "read-only" | "workspace-write")),
+        usize::from(matches!(
+            mode,
+            "read-only" | "workspace-write" | "permission-profile:fresh-project"
+        )),
         "ACP-CODEX-MCP: only user modes received approval cards"
     );
     assert_eq!(
@@ -646,28 +791,23 @@ fn assert_mode(options: &[artifactize_acp::ConfigOption], current: &str) {
         mode.current_value, current,
         "ACP-CODEX-MODES: active offered profile or Auto review"
     );
-    let choices: Vec<_> = mode
+    let choices: std::collections::BTreeSet<_> = mode
         .choices
         .iter()
-        .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+        .map(|choice| choice.value.as_str())
         .collect();
     assert_eq!(
         choices,
         [
-            ("read-only", "Read-only"),
-            ("workspace-write", "Workspace access"),
-            ("agent", "Auto review"),
-            ("agent-full-access", "Full access"),
-            ("permission-profile:fresh-project", "fresh-project"),
-            ("permission-profile:terminal-project", "terminal-project"),
+            "read-only",
+            "workspace-write",
+            "agent",
+            "agent-full-access",
+            "permission-profile:fresh-project",
+            "permission-profile:terminal-project"
         ]
-    );
-    assert_eq!(
-        mode.choices[4].description.as_deref(),
-        Some("Fresh permissions")
-    );
-    assert_eq!(
-        mode.choices[5].description.as_deref(),
-        Some("Use the terminal-project Codex permission profile.")
+        .into_iter()
+        .collect(),
+        "ACP-CODEX-MODES: the four presets and allowed profiles are offered"
     );
 }

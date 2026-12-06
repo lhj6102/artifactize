@@ -8,7 +8,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	launch: () => typedError<LaunchView, Failure>(__TAURI_INVOKE("launch")),
-	/**  Create an empty Chat session for the chosen worktree; `null` leaves its target unset. */
+	/**  Create an empty Chat session. Without an explicit selection, the daemon uses its cached default. */
 	chatCreate: (worktree: PathKey, branch: 
 /**  A Git repository's branch, by the repository's common directory. */
 { kind: "branch"; common: PathKey; 
@@ -17,20 +17,39 @@ branch: string } |
 /**  A detached Git worktree, by its folder. */
 { kind: "detached"; common: PathKey; path: PathKey } | 
 /**  A folder outside Git. */
-{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
+{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
 	/**
 	 *  Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
 	 *  next turn without sending a message.
 	 */
-	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
+	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
 	/**  Keep the chosen view for this session without sending a message or reordering Chat. */
-	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
+	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
 	/**  Move a saved Chat to one of the live choices without adding a message. */
-	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
+	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
+	/**
+	 *  Name a session; `null` or a blank name gives it back the title its agent or first message
+	 *  gave it.
+	 */
+	chatRename: (id: string, name: string | null) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_rename", { id, name })),
+	/**
+	 *  Pin, unpin, archive or unarchive a session. Archiving closes its agent's session; the
+	 *  library refuses it while a turn runs.
+	 */
+	chatShelve: (id: string, shelf: ChatShelf) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_shelve", { id, shelf })),
+	/**
+	 *  Remove a session and its conversation from Artifactize for good. The agent's own record of
+	 *  its session stays: ACP has no way to delete it. `false` when it was already gone.
+	 */
+	chatRemove: (id: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_remove", { id })),
 	/**  Navigate to the newest usable Chat of a branch, or its newest saved Chat if none can work. */
 	chatLatestForBranch: (branch: BranchKey) => typedError<{
 	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
 	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
 	worktree: PathKey,
 	project: string,
 	branch: string,
@@ -44,6 +63,9 @@ branch: string } |
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf?: string | null,
 } | null, Failure>(__TAURI_INVOKE("chat_latest_for_branch", { branch })),
 	/**
 	 *  Read the starting target for a new session. `null` means no agent or provider is ready and
@@ -58,8 +80,11 @@ branch: string } |
 { kind: "detached"; common: PathKey; path: PathKey } | 
 /**  A folder outside Git. */
 { kind: "folder"; path: PathKey } | null) => typedError<{ engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null, Failure>(__TAURI_INVOKE("chat_default_target", { worktree, branch })),
-	/**  List saved sessions newest first. `null` applies no worktree or query filter. */
-	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
+	/**
+	 *  List saved sessions newest first, each project's pinned ones first. `null` applies no
+	 *  worktree or query filter; archived sessions are listed only for `is:archived`.
+	 */
+	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession_Serialize[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
 	/**  List agent-owned sessions for one folder, subject to Workspace Trust. */
 	chatAgentSessions: (workspace: PathKey) => typedError<ChatAgentSessions, Failure>(__TAURI_INVOKE("chat_agent_sessions", { workspace })),
 	/**  Open and save one agent-owned session before the common conversation view attaches. */
@@ -69,15 +94,51 @@ branch: string } |
 	/**  Acknowledge the latest settled outcome for this machine user. */
 	chatMarkSeen: (id: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_mark_seen", { id })),
 	/**
+	 *  The session the person looks at: Chat shown with it open, or `null` while Chat is not
+	 *  shown. It leaves the bar's Chat count, which is told again and returned (J-CHAT-ATTENTION).
+	 */
+	chatLook: (id: string | null) => __TAURI_INVOKE<ChatAttention>("chat_look", { id }),
+	/**
 	 *  Read a session, its conversation with its Run references, and live ACP configOptions,
 	 *  then follow it while it is shown.
 	 */
-	chatOpen: (id: string) => typedError<ChatView, Failure>(__TAURI_INVOKE("chat_open", { id })),
+	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
+	/**
+	 *  Start a side chat of session `id`, also while `id`'s turn runs; the library refuses one for
+	 *  a session with no agent, an archived one or a side chat.
+	 */
+	chatSideCreate: (id: string) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_side_create", { id })),
+	/**  Session `id`'s side chats, newest first. */
+	chatSideChats: (id: string) => typedError<ChatSession_Serialize[], Failure>(__TAURI_INVOKE("chat_side_chats", { id })),
+	/**
+	 *  Read the side chat the panel shows and follow it beside the shown session, every change of
+	 *  it announced as the shown session's are; `None` once the panel closes.
+	 */
+	chatSideOpen: (id: string | null) => typedError<{
+	session: ChatSession_Serialize,
+	activity: ChatActivity,
+	turns: ChatTurn_Serialize[],
+	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
+	/**
+	 *  The engine or agent the conversation last ran on, when the session's target is another:
+	 *  the next message continues there with a Handoff.
+	 */
+	handoffFrom: string | null,
+} | null, Failure>(__TAURI_INVOKE("chat_side_open", { id })),
+	/**
+	 *  The files the agent reported changing in one turn of session `id`, or in all its turns
+	 *  (J-CHAT-CHANGES), read from the conversation as Chat keeps it.
+	 */
+	chatChanges: (id: string, scope: ChatChangeScope) => typedError<ChatChanges, Failure>(__TAURI_INVOKE("chat_changes", { id, scope })),
 	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
 	 */
 	chatSend: (id: string, text: string, attachments: ChatAttachment[], selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSendResult, Failure>(__TAURI_INVOKE("chat_send", { id, text, attachments, selection })),
+	/**  Prepare an unused ACP session in the background, only if Workspace Trust already allows it. */
+	chatPrespawn: (id: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_prespawn", { id })),
 	/**  Submit a user choice for a pending ACP permission request (`PENDING -> SELECTED`). */
 	chatPermissionRespond: (id: string, permissionId: string, optionId: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_permission_respond", { id, permissionId, optionId })),
 	/**  Answer or dismiss an agent question in the active Chat turn. */
@@ -95,6 +156,47 @@ branch: string } |
 	chatStop: (id: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_stop", { id })),
 	/**  Open an HTTP(S) link from a conversation in the system browser. */
 	chatOpenLink: (url: string) => typedError<null, Failure>(__TAURI_INVOKE("chat_open_link", { url })),
+	/**
+	 *  List what `@` followed by `query` names in `worktree`: its files and folders, its Current's
+	 *  Artifacts and its recent Runs, best first. Files and Artifacts come from an index read in the
+	 *  background; the Runs are listed now.
+	 */
+	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
+	/**
+	 *  Estimate which Artifacts of `worktree`'s Current the plan `text` touches, best known first;
+	 *  nothing when the Current cannot be read or the plan names nothing of it.
+	 */
+	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
+	/**
+	 *  Keep `folder`, a folder's full path, as a project of Chat's, and return the branch a new
+	 *  Chat in it works on: the checkout it is in, or the folder itself outside Git.
+	 */
+	chatOpenProject: (folder: PathKey) => typedError<ChatBranch, Failure>(__TAURI_INVOKE("chat_open_project", { folder })),
+	/**  Whether this machine has started a Run yet: the first-run checklist's last step. */
+	chatFirstRun: () => typedError<ChatFirstRun, Failure>(__TAURI_INVOKE("chat_first_run")),
+	/**  What an empty session in `worktree` offers to start with, read from the checkout now. */
+	chatStarters: (worktree: PathKey) => typedError<ChatStarter[], Failure>(__TAURI_INVOKE("chat_starters", { worktree })),
+	/**
+	 *  What Commit with evidence offers for the checkout `worktree`: its latest Run read now
+	 *  through the Verify library, and whether it has a remote for a pull request.
+	 */
+	chatCommitOffer: (worktree: PathKey) => typedError<ChatCommitOffer, Failure>(__TAURI_INVOKE("chat_commit_offer", { worktree })),
+	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
+	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
+	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
+	chatMcpRemove: (name: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_mcp_remove", { name })),
+	chatMcpSetEnabled: (name: string, enabled: boolean) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_set_enabled", { name, enabled })),
+	/**  Pass null as `enabled` to clear an override and inherit the default for this project. */
+	chatMcpSetBuiltinEnabled: (project: string | null, enabled: boolean | null) => typedError<null, Failure>(__TAURI_INVOKE("chat_mcp_set_builtin_enabled", { project, enabled })),
+	/**
+	 *  No cached initialize answer is distinct from stdio-only. Refresh uses the agent's
+	 *  existing isolated probe path; it never launches the agent in a project.
+	 */
+	chatMcpCapabilities: (agent: string, refresh: boolean) => typedError<{
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+} | null, Failure>(__TAURI_INVOKE("chat_mcp_capabilities", { agent, refresh })),
 	/**  Navigate, read the state and return what to show. */
 	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
@@ -332,6 +434,8 @@ branch: string } |
 	agentUpdate: (agent: string) => typedError<string, Failure>(__TAURI_INVOKE("agent_update", { agent })),
 	/**  List all built-in ACP presets, Registry-installed, and custom ACP Chat agents. */
 	chatAgentsList: () => typedError<ChatAgentCatalogEntry[], Failure>(__TAURI_INVOKE("chat_agents_list")),
+	/**  Read the last model and option listings without starting any agent. */
+	chatAgentCatalogues: () => typedError<{ [key in string]: ChatAgentAvailability }, Failure>(__TAURI_INVOKE("chat_agent_catalogues")),
 	/**  Probe one ACP Chat agent strictly inside an empty private tempdir. */
 	chatAgentProbe: (agent: string, refresh: boolean) => typedError<ChatAgentAvailability, Failure>(__TAURI_INVOKE("chat_agent_probe", { agent, refresh })),
 	/**  Save or update a machine-local custom ACP Chat agent and its write-only secrets. */
@@ -362,15 +466,39 @@ branch: string } |
 	signoffGrace: () => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace")),
 	/**  `limits --signoff-idle-grace SECONDS`: the Runs started afterwards take it. */
 	signoffGraceSet: (seconds: number) => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace_set", { seconds })),
+	/**
+	 *  What Settings › Usage shows: Chat's sums from the daemon, which this starts if it is not
+	 *  running, and Agent evals' from the Runs' summaries, read together.
+	 */
+	usageReport: () => typedError<UsageReport, Failure>(__TAURI_INVOKE("usage_report")),
+	/**  What the session `id`, today and the session's project cost, as its popover shows it. */
+	chatSessionUsage: (id: string) => typedError<ChatSessionUsage, Failure>(__TAURI_INVOKE("chat_session_usage", { id })),
+	/**  Show one notification: `title` says what happened, `body` where. */
+	notify: (title: string, body: string) => typedError<null, Failure>(__TAURI_INVOKE("notify", { title, body })),
+	/**  Every schedule, its next time and its history (J-SET-SCHEDULE). */
+	schedules: () => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedules")),
+	/**  Add a schedule, or change one, on a branch Verify lists now. */
+	scheduleSave: (edit: ScheduleEdit) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_save", { edit })),
+	/**  Turn a schedule on or off. */
+	scheduleTurn: (id: string, on: boolean) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_turn", { id, on })),
+	/**  Remove a schedule with its history; the Runs it started stay. */
+	scheduleRemove: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_remove", { id })),
+	/**
+	 *  Run a schedule now, as at one of its times (J-SET-SCHEDULE-RUNS); its history shows the Run,
+	 *  or why it could not start.
+	 */
+	scheduleRun: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_run", { id })),
 };
 
 /** Events */
 export const events = {
 	activeReviewChanged: makeEvent<ActiveReviewChanged>("active-review-changed"),
+	chatAttention: makeEvent<ChatAttention>("chat-attention"),
 	currentChanged: makeEvent<CurrentChanged>("current-changed"),
 	humanDraftChanged: makeEvent<HumanDraftChanged>("human-draft-changed"),
 	humanToolLog: makeEvent<HumanToolLog>("human-tool-log"),
 	runFinished: makeEvent<RunFinished>("run-finished"),
+	schedulesChanged: makeEvent<SchedulesChanged>("schedules-changed"),
 	sessionChanged: makeEvent<SessionChanged>("session-changed"),
 	stateChanged: makeEvent<StateChanged>("state-changed"),
 };
@@ -543,7 +671,10 @@ export type ChatActivity =
 "idle" | 
 /**  A turn runs. */
 "running" | 
-/**  A turn runs and waits for an answer to a permission request. */
+/**
+ *  A turn runs and waits on a person: an answer to a permission request or to a blocking
+ *  agent question, which the library reports alike as `waiting_permission`.
+ */
 "waitingPermission";
 
 /**  The attachments an agent advertised it reads; a link goes to any agent. */
@@ -618,7 +749,24 @@ export type ChatAttachment =
 /**  A text file, by its name, with its text. */
 { kind: "file"; name: string; mimeType: string | null; text: string } | 
 /**  A link, sent as it was written and never opened by the app. */
-{ kind: "link"; uri: string };
+{ kind: "link"; uri: string } | 
+/**
+ *  A file, folder, Artifact or Run of the session's checkout, named with `@`; read in the
+ *  checkout when the message is sent (J-CHAT-MENTION).
+ */
+{ kind: "mention"; mention: ChatMention };
+
+/**
+ *  The bar's Chat count changed, or turns ended or began to wait: the count of sessions that
+ *  need a look, and what just happened in which session (J-CHAT-ATTENTION). Told as an event,
+ *  and as the answer to `chat_look`.
+ */
+export type ChatAttention = {
+	count: number,
+	signals: ChatSignal[],
+	/**  Counts up with each telling: an older one that arrives late changes nothing. */
+	sequence: number,
+};
 
 /**  A way a Registry or custom agent signs itself in, as it advertised it. */
 export type ChatAuthMethod = {
@@ -632,6 +780,8 @@ export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text
 content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
 /**  The tool call the request is about, and what it shows of it. */
 callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | 
+/**  A Task the agent started, how it stands and its links (CC-TYPED). */
+{ kind: "task"; task: ChatTask } | 
 /**  A message's image, audio, resource or link, in its place among the message's text. */
 { kind: "content"; content: ChatToolContent } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
@@ -643,6 +793,39 @@ export type ChatBranch = {
 	project: string,
 	name: string,
 	workspace: PathKey,
+};
+
+/**  Which turns the changes are of: one turn, by its place in the conversation, or all. */
+export type ChatChangeScope = { kind: "turn"; at: number } | { kind: "session" };
+
+/**  How many files a scope changed, and how many lines in all. */
+export type ChatChangeSummary = {
+	files: number,
+	added: number,
+	removed: number,
+};
+
+export type ChatChanges = {
+	summary: ChatChangeSummary,
+	files: ChatFileChange[],
+};
+
+/**  What Commit with evidence offers for a checkout, read now. */
+export type ChatCommitOffer = {
+	/**  The branch's latest Run; none when the branch has no Run yet. */
+	run: ChatEvidence | null,
+	/**
+	 *  Why the evidence deserves a second look before going ahead: the Run is not GREEN, or
+	 *  there is none. A person may still go ahead.
+	 */
+	warning: string | null,
+	/**  The message that asks the agent to commit. */
+	commit: string,
+	/**
+	 *  The message that asks it to open a pull request, offered only when the checkout has a
+	 *  remote to push to.
+	 */
+	pullRequest: string | null,
 };
 
 export type ChatConfigCategory = "model" | "mode" | "thought_level" | "other";
@@ -694,14 +877,157 @@ export type ChatCustomAgentInput = {
 	mcpStdio?: boolean,
 };
 
+/**  One stretch of an edit: its changed lines with a few kept ones around them. */
+export type ChatDiffHunk = {
+	lines: ChatDiffLine[],
+};
+
+export type ChatDiffLine = {
+	kind: ChatLineKind,
+	text: string,
+};
+
 export type ChatDirectBackend = { kind: "builtin"; provider: string } | { kind: "custom"; name: string };
 
 export type ChatDistributionKind = "binary" | "archive" | "npx" | "uvx";
+
+/**  The branch's latest Run as the message cites it. */
+export type ChatEvidence = {
+	id: string,
+	state: ChatRunState,
+	/**  How many evals the Run has, and how many of them reused a result. */
+	evals: number,
+	reused: number,
+	signedOff: ChatSignedOff[],
+	/**  The sign-offs that still wait for a person. */
+	waiting: string[],
+};
+
+/**  A file the agent reported changing, its edits in the order it reported them. */
+export type ChatFileChange = {
+	/**  From the session's checkout when it lies inside it, else as the agent named it. */
+	path: string,
+	added: number,
+	removed: number,
+	/**  The agent's report of an edit was cut short, so its counts are of what was kept. */
+	truncated: boolean,
+	hunks: ChatDiffHunk[],
+};
+
+/**  How far this machine is on the first-run path, beyond its agents (J-ONBOARD reads those). */
+export type ChatFirstRun = {
+	/**  A Run was started on this machine, whatever its outcome. */
+	verified: boolean,
+};
 
 export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
 	argsHash: string,
+};
+
+/**  How one line of a change reads. */
+export type ChatLineKind = "kept" | "added" | "removed";
+
+/**  A link as the agent's server gave it, not interpreted. */
+export type ChatLink = {
+	uri: string,
+	label: string | null,
+};
+
+export type ChatMcpBuiltIn = {
+	name: string,
+	/**  Effective for the project passed to `chat_mcp_list`, or the default when omitted. */
+	enabled: boolean,
+	enabledByDefault: boolean,
+	projectOverrides: ChatMcpProjectOverride[],
+	/**  When false, a new Chat there won't emit Artifactize Run references. */
+	runReferencesAvailable: boolean,
+};
+
+export type ChatMcpCapabilities = {
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+};
+
+export type ChatMcpEdit = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	/**  Omit a key to keep it, or send null to clear it. A transport change clears old values. */
+	secrets?: { [key in string]: string | null },
+};
+
+export type ChatMcpProjectOverride = {
+	root: PathKey,
+	enabled: boolean,
+};
+
+export type ChatMcpScope = { kind: "allProjects" } | { kind: "projects"; roots: PathKey[] };
+
+export type ChatMcpServer = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	secretKeys: string[],
+};
+
+export type ChatMcpSettings = {
+	builtIn: ChatMcpBuiltIn,
+	servers: ChatMcpServer[],
+};
+
+export type ChatMcpSkipReason = "unsupportedTransport" | "configuredPluginName";
+
+export type ChatMcpSkippedServer = {
+	name: string,
+	transport: ChatMcpTransportKind,
+	reason: ChatMcpSkipReason,
+};
+
+export type ChatMcpTransport = { kind: "stdio"; command: PathKey; args: string[] } | { kind: "http"; url: string } | { kind: "sse"; url: string };
+
+export type ChatMcpTransportKind = "stdio" | "http" | "sse";
+
+/**  One thing a person named with `@`, as the composer holds it and the conversation shows it. */
+export type ChatMention = 
+/**  A file or folder, by its path from the checkout's root. */
+{ kind: "file"; path: PathKey; folder: boolean } | 
+/**  An Artifact of the checkout's Current. */
+{ kind: "artifact"; name: string } | 
+/**  A Run of the checkout. */
+{ kind: "run"; id: string };
+
+export type ChatMentionArtifact = {
+	name: string,
+	/**  The file that binds it, from the project's root with `/`, and the binding's line. */
+	definition: PathKey,
+	line: number,
+};
+
+export type ChatMentionFile = {
+	/**  Its path from the checkout's root, with `/`. */
+	path: PathKey,
+	folder: boolean,
+};
+
+export type ChatMentionRun = {
+	id: string,
+	/**  Its state as its reference shows it; none when the Run cannot be read. */
+	state: ChatRunState | null,
+	createdAt: number | null,
+	/**  What its requester said it works on. */
+	comment: string | null,
+};
+
+/**  What `@` finds for the text after it, in the list's three groups, best first. */
+export type ChatMentions = {
+	files: ChatMentionFile[],
+	artifacts: ChatMentionArtifact[],
+	runs: ChatMentionRun[],
 };
 
 export type ChatOutcome = "running" | "completed" | "failed" | "stopped" | "interrupted";
@@ -779,9 +1105,30 @@ export type ChatRunState = "preparing" | "running" | "waiting" | "waiting_human"
 
 export type ChatSendResult = { kind: "accepted" } | { kind: "trustRequired"; requirement: ChatTrustRequirement };
 
-export type ChatSession = {
+export type ChatSession = ChatSession_Serialize | ChatSession_Deserialize;
+
+export type ChatSessionMcp = {
+	runReferencesAvailable: boolean,
+	skipped: ChatMcpSkippedServer[],
+};
+
+/**  What a session's usage popover sums besides its context: the session, today and its project. */
+export type ChatSessionUsage = {
+	session: ChatSpent,
+	today: ChatSpent,
+	project: string,
+	projectSpent: ChatSpent,
+};
+
+export type ChatSessionView = "conversation" | "graph";
+
+export type ChatSession_Deserialize = {
 	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
 	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
 	worktree: PathKey,
 	project: string,
 	branch: string,
@@ -795,11 +1142,106 @@ export type ChatSession = {
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf: string | null,
 };
 
-export type ChatSessionView = "conversation" | "graph";
+export type ChatSession_Serialize = {
+	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
+	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
+	worktree: PathKey,
+	project: string,
+	branch: string,
+	branchKey: BranchKey,
+	view: ChatSessionView,
+	unavailable: string | null,
+	target: ChatTarget | null,
+	createdAt: string,
+	updatedAt: string,
+	activity: ChatActivity,
+	legacyMigrationNotice: boolean,
+	outcome: ChatOutcome | null,
+	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf?: string | null,
+};
+
+/**
+ *  Where a session stands among the others: listed, pinned first in its project, or archived
+ *  out of the Pane's list, read-only until it is unarchived.
+ */
+export type ChatShelf = "listed" | "pinned" | "archived";
+
+/**  A turn that just ended, or just began to wait on a person, in one session. */
+export type ChatSignal = {
+	session: string,
+	title: string,
+	project: string,
+	branch: string,
+	kind: ChatSignalKind,
+};
+
+/**  What happened to the turn: how it ended, or that it waits on a permission or a question. */
+export type ChatSignalKind = "waiting" | "completed" | "failed" | "stopped" | "interrupted";
+
+/**  A Human sign-off the Run holds: its eval, who submitted it when the Run says, and how. */
+export type ChatSignedOff = {
+	eval: string,
+	reviewer: string | null,
+	verdict: ChatSignoffVerdict,
+};
+
+/**  How a person settled a Human sign-off the Run holds. */
+export type ChatSignoffVerdict = "green" | "red";
+
+/**  What Chat's agents reported they cost: one sum per currency, none when no agent named one. */
+export type ChatSpent = {
+	cost: UsageCost[],
+};
+
+/**  One starter: its name, a line saying what it is about, and the one prompt it sends. */
+export type ChatStarter = {
+	kind: ChatStarterKind,
+	title: string,
+	detail: string,
+	prompt: string,
+	/**  The Run a fix starter is about. */
+	run: string | null,
+};
+
+/**  What an empty session offers to start with, by what it asks the agent to do. */
+export type ChatStarterKind = 
+/**  Verify the session's branch. */
+"verify" | 
+/**  Draft the project's first Artifact declarations. */
+"declare" | 
+/**  Fix what the branch's newest ended Run found. */
+"fix";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
+
+/**
+ *  A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+ *  (DS-RUN-REFERENCE), and any other as a quiet line.
+ */
+export type ChatTask = {
+	id: string,
+	tool: string,
+	status: ChatTaskStatus,
+	message: string | null,
+	result: string | null,
+	links: ChatLink[],
+	/**  The Runs its links name, in order. */
+	runs: string[],
+};
+
+export type ChatTaskStatus = "working" | "inputRequired" | "completed" | "failed" | "cancelled";
 
 /**
  *  One item of what an agent reported about a tool call, in its order, as the conversation shows
@@ -807,7 +1249,14 @@ export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: 
  */
 export type ChatToolContent = { kind: "text"; text: string; truncated: boolean } | { kind: "image"; mimeType: string; data: string | null } | { kind: "audio"; mimeType: string } | { kind: "resource"; uri: string; mimeType: string | null; text: string | null; truncated: boolean } | { kind: "link"; uri: string; label: string | null } | { kind: "diff"; diff: ChatToolDiff } | 
 /**  A command's output so far; `truncated` when earlier output was left out. */
-{ kind: "terminal"; output: string; truncated: boolean };
+{ kind: "terminal"; output: string; truncated: boolean } | 
+/**  A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION). */
+{ kind: "mention"; mention: ChatMention } | 
+/**
+ *  The summary of session `session`'s conversation a side chat's first message carried
+ *  (J-CHAT-SIDE).
+ */
+{ kind: "summary"; session: string };
 
 export type ChatToolDiff = {
 	path: string,
@@ -818,7 +1267,9 @@ export type ChatToolDiff = {
 
 export type ChatToolKind = "read" | "edit" | "command" | 
 /**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
-"verify" | "other";
+"verify" | 
+/**  The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`). */
+"switchMode" | "other";
 
 export type ChatToolLocation = {
 	path: string,
@@ -848,25 +1299,89 @@ export type ChatTrustRequirement = {
 
 export type ChatTrustScope = { kind: "gitRepo"; commonDir: PathKey } | { kind: "directory"; canonicalPath: PathKey };
 
-export type ChatTurn = {
+export type ChatTurn = ChatTurn_Serialize | ChatTurn_Deserialize;
+
+export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+
+export type ChatTurn_Deserialize = {
 	user: string,
 	/**  What the person attached to the message, in order. */
 	attachments: ChatToolContent[],
 	blocks: ChatBlock[],
 	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes: ChatChangeSummary | null,
 };
 
-export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+export type ChatTurn_Serialize = {
+	user: string,
+	/**  What the person attached to the message, in order. */
+	attachments: ChatToolContent[],
+	blocks: ChatBlock[],
+	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes?: ChatChangeSummary | null,
+};
+
+/**  What Chat cost, as the daemon sums it. */
+export type ChatUsage = {
+	/**  `YYYY-MM-DD`. */
+	today: string,
+	agents: ChatUsageTotal[],
+	projects: ChatUsageTotal[],
+	/**  Newest first, over the last [`USAGE_DAYS`] days. */
+	days: ChatUsageDay[],
+};
 
 export type ChatUsageCost = {
 	amount: number | null,
 	currency: string,
 };
 
-export type ChatView = {
-	session: ChatSession,
+/**  One day of Chat's usage. */
+export type ChatUsageDay = {
+	/**  `YYYY-MM-DD`. */
+	day: string,
+	spent: ChatSpent,
+	entries: ChatUsageEntry[],
+};
+
+/**  What one agent cost in one project on one day. */
+export type ChatUsageEntry = {
+	agent: string,
+	project: string,
+	spent: ChatSpent,
+};
+
+/**  Chat's usage, or why it could not be read. */
+export type ChatUsageState = { kind: "read"; usage: ChatUsage } | { kind: "failed"; message: string };
+
+/**  A sum for one agent or one project, by its name. */
+export type ChatUsageTotal = {
+	name: string,
+	spent: ChatSpent,
+};
+
+export type ChatView = ChatView_Serialize | ChatView_Deserialize;
+
+export type ChatView_Deserialize = {
+	session: ChatSession_Deserialize,
 	activity: ChatActivity,
-	turns: ChatTurn[],
+	turns: ChatTurn_Deserialize[],
+	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
+	/**
+	 *  The engine or agent the conversation last ran on, when the session's target is another:
+	 *  the next message continues there with a Handoff.
+	 */
+	handoffFrom: string | null,
+};
+
+export type ChatView_Serialize = {
+	session: ChatSession_Serialize,
+	activity: ChatActivity,
+	turns: ChatTurn_Serialize[],
 	liveConfigOptions: ChatConfigOption[],
 	/**  The commands and context usage the session's agent reported. */
 	agent: ChatAgentState,
@@ -986,12 +1501,20 @@ export type CurrentView = {
 	/**  Outstanding fingerprints once the scope is known. */
 	checking: number | null,
 	artifacts: number,
+	/**
+	 *  The evals verify would run again as the last check found them, in the graph's order:
+	 *  none before a check (J-CHAT-CHANGES).
+	 */
+	wouldRun: WouldRun[],
 };
 
 export type CustomProvider = {
 	name: string,
 	target: Target,
 };
+
+/**  A day of the week, Monday first, as a person picks it. */
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
 export type DeclaredEdge = {
 	source: string,
@@ -1096,6 +1619,36 @@ export type DraftReadiness = {
 
 /**  The API a custom endpoint speaks. */
 export type EndpointApi = "openaiResponses" | "openaiChat" | "anthropic" | "gemini";
+
+/**  One day's Runs. */
+export type EvalDayView = {
+	/**  `YYYY-MM-DD`. */
+	day: string,
+	spent: EvalSpentView,
+	projects: EvalProjectView[],
+};
+
+/**  One project's Runs. */
+export type EvalProjectView = {
+	project: string,
+	spent: EvalSpentView,
+};
+
+/**  What some Runs' Agent evals spent, in tokens: Agent evals record no cost. */
+export type EvalSpentView = {
+	runs: number,
+	/**
+	 *  `None` when none of the Runs reported tokens. A count of tokens stays below 2^53, the
+	 *  integers a number carries exactly.
+	 */
+	tokens: number | null,
+};
+
+/**  What Agent evals spent over the last [`USAGE_DAYS`] days. */
+export type EvalUsageView = {
+	days: EvalDayView[],
+	projects: EvalProjectView[],
+};
 
 export type Evidence = {
 	title: string,
@@ -1548,7 +2101,10 @@ export type ReviewPoint = {
 
 export type ReviewTarget = {
 	run: string,
+	/**  The reviewed eval's node in the Run's graph. */
 	node: string,
+	/**  The node of the Artifact that declares that eval, which Verify opens with it. */
+	artifact: string,
 };
 
 export type Row = {
@@ -1638,6 +2194,75 @@ export type ScanStatus =
 { state: "scanned" } | 
 /**  It failed, and why; what it published before stays shown. */
 { state: "failed"; reason: string };
+
+/**  A new schedule (`id` none) or a changed one, as the form saves it. */
+export type ScheduleEdit = {
+	id: string | null,
+	branch: BranchKey,
+	days: Day[],
+	/**  `09:00`. */
+	at: string,
+	fix: boolean,
+};
+
+export type ScheduleEntry = {
+	/**  The time it was for, `Today 09:00`. */
+	at: string,
+	happened: ScheduleHappened,
+};
+
+export type ScheduleFix = { kind: "asked"; session: string; title: string } | { kind: "unasked"; reason: string };
+
+export type ScheduleHappened = { kind: "missed" } | { kind: "unstarted"; reason: string } | { kind: "run"; run: string; mark: Mark; 
+/**  Its status in the words of Verify's timeline: `GREEN`, `Running`, `Queued`. */
+status: string; 
+/**  Started with Run now. */
+byHand: boolean; fix: ScheduleFix | null };
+
+/**  A scheduled Run that just ended RED or ERROR, on which branch. */
+export type ScheduleSignal = {
+	run: string,
+	project: string,
+	branch: string,
+	/**  `RED` or `ERROR`. */
+	verdict: string,
+};
+
+export type ScheduleView = {
+	id: string,
+	branch: BranchKey,
+	project: string,
+	/**  The branch, a detached worktree's folder, or empty for a folder outside Git. */
+	name: string,
+	days: Day[],
+	/**  The time of day, `09:00`. */
+	at: string,
+	/**  The rule in words, `Every day at 09:00`. */
+	rule: string,
+	on: boolean,
+	fix: boolean,
+	/**  When it runs next, `Tomorrow 09:00`; none while it is off. */
+	next: string | null,
+	/**  Newest first. */
+	history: ScheduleEntry[],
+};
+
+/**
+ *  The schedules changed, or a scheduled Run ended RED or ERROR (`signals`): the window reads
+ *  them again, and notifies of each signal as the Notifications setting says (J-SET-NOTIFY).
+ */
+export type SchedulesChanged = {
+	signals: ScheduleSignal[],
+	/**  Counts up with each telling: an older one that arrives late changes nothing. */
+	sequence: number,
+};
+
+/**  Every schedule as the Schedules tab shows it. */
+export type SchedulesView = {
+	schedules: ScheduleView[],
+	/**  Why the kept schedules cannot be read; none can be changed until they can. */
+	problem: string | null,
+};
 
 export type SectionName = "outcome" | "waits" | "what" | "provenance" | "technical";
 
@@ -1855,6 +2480,22 @@ export type UpstreamMark = {
 	complete: boolean,
 };
 
+/**  An amount in the currency an agent named. */
+export type UsageCost = {
+	amount: number | null,
+	currency: string,
+};
+
+/**  Settings › Usage: Chat apart from Agent evals. */
+export type UsageReport = {
+	/**  How many days the report covers, today included. */
+	days: number,
+	/**  Today on this machine's calendar, `YYYY-MM-DD`. */
+	today: string,
+	chat: ChatUsageState,
+	evals: EvalUsageView,
+};
+
 export type Verdict = "GREEN" | "RED";
 
 export type ViewerContext = {
@@ -1905,6 +2546,19 @@ export type WaitingRow = {
 };
 
 export type Weight = "bold" | "normal" | "dim";
+
+/**  An eval of the Current that verify would run again: its result cannot be reused. */
+export type WouldRun = {
+	/**  Its node, as the graph's Detail opens it. */
+	node: string,
+	artifact: string,
+	/**  Its id within its Artifact. */
+	name: string,
+	title: string,
+	profile: Profile,
+	/**  Why its result cannot be reused. */
+	reason: string,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

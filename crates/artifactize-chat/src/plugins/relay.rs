@@ -28,6 +28,7 @@ struct Route {
     turn: Turn,
     source: Source,
     cancel: CancellationToken,
+    admitted: Arc<OnceLock<CancellationToken>>,
 }
 #[derive(Clone)]
 enum Source {
@@ -38,6 +39,7 @@ enum Source {
 pub(crate) struct Relays {
     pub servers: Vec<McpServer>,
     tokens: Vec<String>,
+    admitted: Arc<OnceLock<CancellationToken>>,
     cancel: CancellationToken,
 }
 impl Relays {
@@ -50,6 +52,7 @@ impl Relays {
         let mut this = Self {
             servers: Vec::new(),
             tokens: Vec::new(),
+            admitted: Arc::default(),
             cancel: cancel.child_token(),
         };
         if plugins.is_empty() && skills.is_empty() {
@@ -74,9 +77,10 @@ impl Relays {
                     turn: turn.clone(),
                     source,
                     cancel: this.cancel.child_token(),
+                    admitted: this.admitted.clone(),
                 },
             );
-            this.servers.push(McpServer {
+            this.servers.push(McpServer::Stdio {
                 name,
                 command: command.clone(),
                 args: vec!["__plugin".into(), state.clone(), token.clone()],
@@ -86,6 +90,14 @@ impl Relays {
         }
         Ok(this)
     }
+    /// A prepared session may connect and discover tool schemas, but only a durable prompt
+    /// owns calls and transcript writes. Admit them immediately before sending that prompt.
+    pub(crate) fn admit(&self, cancel: &CancellationToken) {
+        self.admitted
+            .set(cancel.clone())
+            .expect("ACP relays admitted once");
+    }
+
     pub(crate) fn secrets(&self) -> impl Iterator<Item = String> + '_ {
         self.tokens.iter().cloned()
     }
@@ -136,7 +148,7 @@ pub(crate) async fn serve(
                 Err(error) => {
                     return wire::write(
                         &mut stream,
-                        &Reply::Failed(crate::inventory(&route.turn.state).scrub(&error)),
+                        &Reply::Failed(route.turn.inventory().scrub(&error)),
                     )
                     .await;
                 }
@@ -201,7 +213,7 @@ impl ServerHandler for Server {
             .map_err(|_| {
                 rmcp::ErrorData::internal_error("MCP plugin could not list its tools.", None)
             })?;
-        super::sanitize(&crate::inventory(&self.route.turn.state), result).map_err(|_| {
+        super::sanitize(&self.route.turn.inventory(), result).map_err(|_| {
             rmcp::ErrorData::internal_error("MCP plugin returned invalid tools.", None)
         })
     }
@@ -211,16 +223,25 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let turn = &self.route.turn;
-        let inventory = crate::inventory(&turn.state);
+        let inventory = turn.inventory();
+        let Some(cancel) = self
+            .route
+            .admitted
+            .get()
+            .filter(|cancel| !cancel.is_cancelled() && !self.route.cancel.is_cancelled())
+        else {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("This ACP session has no active prompt."),
+            ])));
+        };
         let result = match &self.tools {
-            Tools::Skills(skills)
-                if request.name == super::LOAD_SKILL && !self.route.cancel.is_cancelled() =>
-            {
+            Tools::Skills(skills) if request.name == super::LOAD_SKILL => {
                 Ok(skills.call(request.arguments, &inventory))
             }
             Tools::Plugin { plugin, host } => tokio::select! {
                 result = with_progress(context, invoke_plugin(turn, host.clone(), plugin, request)) => result,
                 _ = self.route.cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
+                _ = cancel.cancelled() => Err("This ACP turn no longer admits MCP calls.".into()),
             },
             _ => Err("No such Chat skill tool is available.".into()),
         };

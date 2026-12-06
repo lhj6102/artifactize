@@ -69,7 +69,7 @@ fn render_eval(out: &mut String, eval: &LoweredEval) {
                 .collect();
             let mut call = format!(
                 "runtime(command = {}, args = [{}]",
-                quote(command),
+                quote(&crate::platform::program_text(command)),
                 args.join(", ")
             );
             if let Some(timeout) = timeout_ms {
@@ -129,7 +129,7 @@ fn render_fingerprint(fingerprint: &Fingerprint) -> String {
             let files: Vec<_> = files.iter().map(|file| file.as_str().to_owned()).collect();
             let mut call = format!(
                 "script(command = {}, args = [{}], files = {}",
-                quote(command),
+                quote(&crate::platform::program_text(command)),
                 args.join(", "),
                 strings(&files)
             );

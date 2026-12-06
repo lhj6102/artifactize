@@ -103,7 +103,7 @@ pub async fn list(state: &Path, history: bool) -> Result<Vec<Entry>, String> {
     let result = connection
         .call(move |db| -> Result<_, Error> {
             let mut statement = db.prepare(&format!(
-                "SELECT * FROM (SELECT e.key,e.eval_def_hash,e.id,e.status,json_extract(e.data,'$.provenance.repoPath'),json_extract(e.data,'$.provenance.evalId'),json_extract(e.data,'$.fingerprint'),json_extract(e.data,'$.completedAt'),json_extract(e.data,'$.origin.store'),count(*) OVER (PARTITION BY e.key),e.bytes,e.last_used,row_number() OVER (PARTITION BY e.key ORDER BY {LATEST}) AS rank,e.data FROM executions e WHERE {RECORD}) WHERE ?1 OR rank=1 ORDER BY 1,rank"
+                "SELECT * FROM (SELECT e.key,e.eval_def_hash,e.id,e.status,NULL,json_extract(e.data,'$.provenance.evalId'),json_extract(e.data,'$.fingerprint'),json_extract(e.data,'$.completedAt'),json_extract(e.data,'$.origin.store'),count(*) OVER (PARTITION BY e.key),e.bytes,e.last_used,row_number() OVER (PARTITION BY e.key ORDER BY {LATEST}) AS rank,e.data FROM executions e WHERE {RECORD}) WHERE ?1 OR rank=1 ORDER BY 1,rank"
             ))?;
             Ok(statement
                 .query_map([history], |row| {
@@ -119,7 +119,8 @@ pub async fn list(state: &Path, history: bool) -> Result<Vec<Entry>, String> {
                         eval_def_hash: row.get(1)?,
                         execution_id: id,
                         verdict: row.get(3)?,
-                        repo_path: row.get::<_, String>(4)?.into(),
+                        // The decoded record: its saved `/` text may spell a non-Unicode name.
+                        repo_path: execution.provenance.repo_path,
                         eval_id: row.get(5)?,
                         fingerprint: row.get(6)?,
                         completed_at: row.get(7)?,
@@ -274,12 +275,12 @@ pub(super) fn touch(
 #[derive(Debug, Clone, Copy)]
 struct Caps {
     entries: i64,
-    bytes: i64,
+    bytes: u64,
 }
 
 const CAPS: Caps = Caps {
     entries: MAX_ENTRIES,
-    bytes: MAX_BYTES,
+    bytes: MAX_BYTES.unsigned_abs(),
 };
 
 /// Collect the key history once a Run has finished. The newest record of each eval in each
@@ -327,7 +328,8 @@ struct Record {
     /// The eval it reviewed; a saved id that no longer reads is no eval's latest record.
     eval: Option<crate::types::EvalId>,
     human: bool,
-    bytes: i64,
+    /// The saved payload size; a count that is no size, such as a negative one, is none.
+    bytes: Option<u64>,
     last_used: crate::types::Timestamp,
     /// Exact SQLite TEXT spelling of `last_used` for TOCTOU-safe compare-and-evict.
     last_used_raw: String,
@@ -350,12 +352,16 @@ fn read_history_records(db: &mut rusqlite::Connection) -> Result<Vec<Record>, Er
             let last_used: crate::types::Timestamp = row.get(5)?;
             Ok(Record {
                 id: row.get(0)?,
-                checkout: row.get::<_, Option<String>>(1)?.map(Into::into),
+                // Saved paths are `/` text with a reversible spelling of non-Unicode names; one
+                // that does not decode names no checkout.
+                checkout: row
+                    .get::<_, Option<String>>(1)?
+                    .and_then(|text| artifactize_tools::files::path_from_text(&text).ok()),
                 eval: row
                     .get::<_, Option<String>>(2)?
                     .and_then(|eval| eval.parse().ok()),
                 human: row.get(3)?,
-                bytes: row.get(4)?,
+                bytes: u64::try_from(row.get::<_, i64>(4)?).ok(),
                 last_used,
                 last_used_raw,
                 held: row.get(6)?,
@@ -434,25 +440,30 @@ fn eviction_candidates<'a>(
         if record.held {
             continue;
         }
-        if record.bytes > MAX_ENTRY_BYTES as i64 {
-            evicted.push(record);
-        } else if !newest {
-            history.push(record);
+        // An oversized record leaves, and so does one whose saved size does not read.
+        match record.bytes {
+            Some(bytes) if bytes <= MAX_ENTRY_BYTES as u64 => {
+                if !newest {
+                    history.push((record, bytes));
+                }
+            }
+            _ => evicted.push(record),
         }
     }
     // Human sign-offs leave last; among the rest the least recently used leave first.
-    history.sort_by(|a, b| {
+    history.sort_by(|(a, _), (b, _)| {
         b.human
             .cmp(&a.human)
             .then_with(|| b.last_used.cmp(&a.last_used))
     });
-    let (mut entries, mut bytes) = (0, 0);
-    for record in history {
-        if entries < caps.entries && bytes + record.bytes <= caps.bytes {
-            entries += 1;
-            bytes += record.bytes;
-        } else {
-            evicted.push(record);
+    let (mut entries, mut bytes) = (0, 0_u64);
+    for (record, size) in history {
+        match bytes.checked_add(size) {
+            Some(total) if entries < caps.entries && total <= caps.bytes => {
+                entries += 1;
+                bytes = total;
+            }
+            _ => evicted.push(record),
         }
     }
     evicted

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::mpsc,
     task::JoinHandle,
 };
@@ -32,7 +32,7 @@ use crate::{
     process::IsolatedAuthority,
     transport::{
         WorkspaceAuthority,
-        outbound::{Authority, Outbound},
+        outbound::{Authority, Outbound, STDIN_WRITE_TIMEOUT},
     },
 };
 
@@ -78,6 +78,11 @@ impl std::fmt::Debug for RpcId {
     }
 }
 
+/// Proof that a connection revalidated its admitted authority for one frame. Only the adapter
+/// issues it, and the frame it was issued for consumes it.
+#[must_use]
+pub struct Rechecked(pub(crate) ());
+
 /// Opaque handle for the corresponding permission response. Only its already-scrubbed
 /// diagnostic label can be seen outside the protocol adapter.
 #[derive(Clone)]
@@ -114,12 +119,15 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for `session/set_config_option` and legacy model/mode setters.
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
-/// Grace window to drain stdout after sending `session/cancel` before terminating the child.
+/// How long a stopped prompt may stay silent before Stop settles without its end; it restarts
+/// after each frame the agent sends is handled.
 pub const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// A person may need to confirm the account in a browser while the agent signs in.
 pub const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// At most this many sign-in methods of one agent are kept.
 const MAX_AUTH_METHODS: usize = 16;
+/// At most this many frames of a stopped prompt are read before Stop settles.
+const CANCEL_DRAIN_FRAMES: usize = 256;
 /// Best-effort write timeout for the `session/cancel` notification itself.
 const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 /// Maximum size of one JSON-RPC line on ACP stdio.
@@ -163,20 +171,78 @@ pub const AUTH_LINK_MARKER: &str = "Open the following link to authenticate the 
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// MCP server descriptor sent in `session/new` and `session/load`.
-#[derive(Debug, Clone, Serialize)]
-pub struct McpServer {
-    pub name: String,
-    #[serde(serialize_with = "crate::platform::path_serde::native::serialize_path")]
-    pub command: std::path::PathBuf,
-    pub args: Vec<String>,
-    pub env: Vec<McpEnv>,
+/// Standard ACP MCP descriptor. Stdio has no `type` discriminator on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum McpServer {
+    Stdio {
+        name: String,
+        #[serde(serialize_with = "crate::platform::path_serde::native::serialize_path")]
+        command: std::path::PathBuf,
+        args: Vec<String>,
+        env: Vec<McpEnv>,
+    },
+    Remote {
+        name: String,
+        #[serde(rename = "type")]
+        transport: McpRemoteTransport,
+        url: url::Url,
+        headers: Vec<McpEnv>,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl McpServer {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Remote { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpEnv {
     pub name: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for McpEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpEnv")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpRemoteTransport {
+    Http,
+    Sse,
+}
+
+/// ACP requires stdio; HTTP and SSE are independent opt-ins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCapabilities {
+    #[serde(default)]
+    pub http: bool,
+    #[serde(default)]
+    pub sse: bool,
+}
+
+impl McpCapabilities {
+    pub fn supports(self, server: &McpServer) -> bool {
+        match server {
+            McpServer::Stdio { .. } => true,
+            McpServer::Remote {
+                transport: McpRemoteTransport::Http,
+                ..
+            } => self.http,
+            McpServer::Remote {
+                transport: McpRemoteTransport::Sse,
+                ..
+            } => self.sse,
+        }
+    }
 }
 
 /// Typed agent capabilities extracted from `initialize`.
@@ -196,6 +262,7 @@ pub struct AgentCapabilities {
     pub auth_methods: Vec<crate::AuthMethod>,
     /// What the agent accepts in a prompt besides text and links.
     pub prompt: PromptCapabilities,
+    pub mcp: McpCapabilities,
 }
 
 /// Typed result of `initialize`.
@@ -499,6 +566,9 @@ struct ReaderSignals {
     thought_pending: AtomicBool,
     /// Active `session/prompt` request ID (0 when no prompt is active).
     active_prompt_id: AtomicU64,
+    /// The reader sees IDs before frames enter the queue; an ambiguous ID closes approval
+    /// for the whole prompt even if the client has not dequeued the duplicate yet.
+    server_ids: Mutex<std::collections::BTreeSet<RpcId>>,
     /// Set to true as soon as the stdout reader observes the active prompt's `Response`/`Error`,
     /// or `Eof`/`SignedOut`/`ProtocolError`, so permission delivery never overtakes prompt end.
     prompt_end_queued: AtomicBool,
@@ -523,7 +593,6 @@ pub struct Connection {
     parked_rx_lines: Option<u64>,
     next_request_id: u64,
     last_prompt_id: Option<u64>,
-    permission_ids: std::collections::BTreeSet<RpcId>,
     capabilities: Option<AgentCapabilities>,
     /// Option and mode changes the agent reported while a configuration request waited for its
     /// answer, for [`Self::apply_config_options`] to take into account.
@@ -534,7 +603,7 @@ impl Connection {
     pub(crate) fn with_workspace_authority(
         spec: &AgentSpec,
         stdout: ChildStdout,
-        stdin: ChildStdin,
+        stdin: crate::process::AdmittedStdin,
         redactor: StreamRedactor,
         authority: Arc<WorkspaceAuthority>,
     ) -> Self {
@@ -582,7 +651,6 @@ impl Connection {
             parked_rx_lines: None,
             next_request_id: 0,
             last_prompt_id: None,
-            permission_ids: std::collections::BTreeSet::new(),
             capabilities: None,
             config_updates: Vec::new(),
         }
@@ -613,6 +681,18 @@ impl Connection {
         }
         self.buffered_frames = kept;
         self.parked_rx_lines = Some(self.signals.rx_lines.load(Ordering::SeqCst));
+    }
+
+    /// Resume a prepared `session/new` as a turn. Idle config reports become the opening
+    /// snapshot; later changes are queued for the normal pre-prompt mode/config checks.
+    pub fn engage_prepared(&mut self, opened: &mut OpenedSession) {
+        if let Some(options) = self.signals.reported.engage(
+            &opened.session_id,
+            &self.signals.engaged,
+            &opened.config_options,
+        ) {
+            opened.config_options = options;
+        }
     }
 
     /// Follow what the agent reports about its sessions, in a turn and while parked.
@@ -836,6 +916,10 @@ impl Connection {
                 .system_prompt
                 .is_some(),
             auth_methods: auth_methods(result.auth_methods, &self.redactor),
+            mcp: match result.agent_capabilities.mcp_capabilities {
+                Some(RawMcpCapabilities::Offered(offered)) => offered,
+                _ => McpCapabilities::default(),
+            },
             prompt: match result.agent_capabilities.prompt_capabilities {
                 Some(RawPromptCapabilities::Offered(offered)) => offered,
                 _ => PromptCapabilities::default(),
@@ -1320,22 +1404,7 @@ impl Connection {
         else {
             return Ok((Vec::new(), config));
         };
-        let mut models: Vec<ListedModel> = model_opt
-            .choices
-            .iter()
-            .filter_map(|choice| {
-                Some(ListedModel::new(
-                    choice.value.parse().ok()?,
-                    choice.name.clone(),
-                ))
-            })
-            .collect();
-        for model in models
-            .iter_mut()
-            .filter(|model| model.slug.as_str() == model_opt.current_value)
-        {
-            *model = listed_with_thought(model, &config);
-        }
+        let mut models = listed_models(&config, &[]);
         if !session.uses_legacy_models {
             for model in models
                 .iter_mut()
@@ -1474,99 +1543,107 @@ impl Connection {
                 event = &mut interrupt => return Ok(Break(event)),
                 frame = self.next_raw_frame("session/prompt") => frame?,
             };
-            match frame {
-                WireFrame::Update {
-                    session_id: sid,
-                    event,
-                } if sid == session_id => return Ok(Continue(PromptFrame::Update(event))),
-                // The reader has already turned output chunks into redacted updates.
-                WireFrame::Update { .. } | WireFrame::TerminalOutput { .. } => {}
-                WireFrame::PermissionRequest(mut req)
-                    if req.session_id == session_id
-                        && safe_label(&self.redactor, &req.session_id) == req.session_id
-                        && req.rpc_id.observed_prompt == prompt_request_id
-                        && self.signals.active_prompt_id.load(Ordering::SeqCst)
-                            == prompt_request_id =>
-                {
-                    if self.permission_ids.len() >= TURN_DISPLAY_EVENTS
-                        || !self.permission_ids.insert(req.rpc_id.wire.clone())
-                    {
-                        return Err(Problem::Failed(
-                            "ACP agent reused or exceeded its permission request identifiers."
-                                .into(),
-                        ));
-                    }
-                    req.rpc_id.grant = Some(Arc::new(PermissionGrant {
-                        connection: self.id,
-                        prompt: prompt_request_id,
-                        options: req
-                            .options
-                            .iter()
-                            .map(|opt| opt.option_id.clone())
-                            .collect(),
-                        spent: AtomicBool::new(false),
-                    }));
-                    return Ok(Continue(PromptFrame::Permission(req)));
-                }
-                WireFrame::PermissionRequest(req) => {
-                    self.send_permission_cancelled(req.rpc_id).await?;
-                }
-                WireFrame::QuestionRequest {
-                    session_id: sid,
-                    mut question,
-                } if sid == session_id
-                    && question.id.prompt == prompt_request_id
-                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
-                        == prompt_request_id =>
-                {
-                    question.id.connection = self.id;
-                    return Ok(Continue(PromptFrame::Question(question)));
-                }
-                WireFrame::QuestionRequest { question, .. } => {
-                    self.send_json(&question::reply(question.id.number, None))
-                        .await?;
-                }
-                WireFrame::QuestionWithdrawn {
-                    session_id: sid,
-                    mut id,
-                } if sid == session_id && id.prompt == prompt_request_id => {
-                    id.connection = self.id;
-                    return Ok(Continue(PromptFrame::QuestionWithdrawn(id)));
-                }
-                WireFrame::QuestionWithdrawn { .. } => {}
-                WireFrame::UnknownServerRequest { id, .. } => {
-                    self.send_method_not_found(id).await?;
-                }
-                WireFrame::Response {
-                    id,
-                    reply: Reply::Prompt(reason),
-                } if id == prompt_request_id => {
-                    return Ok(Continue(PromptFrame::Finished(reason)));
-                }
-                WireFrame::Error { id, error } if id == prompt_request_id => {
-                    return Err(error.classify(
-                        &self.agent_name,
-                        &self.auth_hint,
-                        "session/prompt",
-                        &self.redactor,
-                    ));
-                }
-                WireFrame::SignedOut => {
-                    return Err(Problem::SignedOut {
-                        agent: self.agent_name.clone(),
-                        hint: self.auth_hint.clone(),
-                    });
-                }
-                WireFrame::Eof => {
-                    return Err(Problem::Failed(format!(
-                        "{} exited while handling ACP session/prompt.",
-                        self.agent_name
-                    )));
-                }
-                WireFrame::ProtocolError(msg) => return Err(Problem::Failed(msg)),
-                WireFrame::Response { .. } | WireFrame::Error { .. } => {}
+            if let Some(frame) = self
+                .prompt_frame(prompt_request_id, session_id, frame)
+                .await?
+            {
+                return Ok(Continue(frame));
             }
         }
+    }
+
+    /// Hand one frame of an active prompt to the caller, or answer it here and return `None`:
+    /// requests of another prompt or session, unknown requests, and updates of another session.
+    async fn prompt_frame(
+        &mut self,
+        prompt_request_id: u64,
+        session_id: &str,
+        frame: WireFrame,
+    ) -> Result<Option<PromptFrame>, Problem> {
+        Ok(match frame {
+            WireFrame::Update {
+                session_id: sid,
+                event,
+            } if sid == session_id => Some(PromptFrame::Update(event)),
+            // The reader has already turned output chunks into redacted updates.
+            WireFrame::Update { .. } | WireFrame::TerminalOutput { .. } => None,
+            WireFrame::PermissionRequest(mut req)
+                if req.session_id == session_id
+                    && safe_label(&self.redactor, &req.session_id) == req.session_id
+                    && req.rpc_id.observed_prompt == prompt_request_id
+                    && self.signals.active_prompt_id.load(Ordering::SeqCst)
+                        == prompt_request_id =>
+            {
+                req.rpc_id.grant = Some(Arc::new(PermissionGrant {
+                    connection: self.id,
+                    prompt: prompt_request_id,
+                    options: req
+                        .options
+                        .iter()
+                        .map(|opt| opt.option_id.clone())
+                        .collect(),
+                    spent: AtomicBool::new(false),
+                }));
+                Some(PromptFrame::Permission(req))
+            }
+            WireFrame::PermissionRequest(req) => {
+                self.send_permission_cancelled(req.rpc_id).await?;
+                None
+            }
+            WireFrame::QuestionRequest {
+                session_id: sid,
+                mut question,
+            } if sid == session_id
+                && question.id.prompt == prompt_request_id
+                && self.signals.active_prompt_id.load(Ordering::SeqCst) == prompt_request_id =>
+            {
+                question.id.connection = self.id;
+                Some(PromptFrame::Question(question))
+            }
+            WireFrame::QuestionRequest { question, .. } => {
+                self.send_json(&question::reply(question.id.number, None))
+                    .await?;
+                None
+            }
+            WireFrame::QuestionWithdrawn {
+                session_id: sid,
+                mut id,
+            } if sid == session_id && id.prompt == prompt_request_id => {
+                id.connection = self.id;
+                Some(PromptFrame::QuestionWithdrawn(id))
+            }
+            WireFrame::QuestionWithdrawn { .. } => None,
+            WireFrame::UnknownServerRequest { id, .. } => {
+                self.send_method_not_found(id).await?;
+                None
+            }
+            WireFrame::Response {
+                id,
+                reply: Reply::Prompt(reason),
+            } if id == prompt_request_id => Some(PromptFrame::Finished(reason)),
+            WireFrame::Error { id, error } if id == prompt_request_id => {
+                return Err(error.classify(
+                    &self.agent_name,
+                    &self.auth_hint,
+                    "session/prompt",
+                    &self.redactor,
+                ));
+            }
+            WireFrame::SignedOut => {
+                return Err(Problem::SignedOut {
+                    agent: self.agent_name.clone(),
+                    hint: self.auth_hint.clone(),
+                });
+            }
+            WireFrame::Eof => {
+                return Err(Problem::Failed(format!(
+                    "{} exited while handling ACP session/prompt.",
+                    self.agent_name
+                )));
+            }
+            WireFrame::ProtocolError(msg) => return Err(Problem::Failed(msg)),
+            WireFrame::Response { .. } | WireFrame::Error { .. } => None,
+        })
     }
 
     /// Send ACP `session/request_permission` `selected` outcome on the wire.
@@ -1575,11 +1652,31 @@ impl Connection {
         rpc_id: PermissionId,
         option_id: &str,
     ) -> Result<(), Problem> {
+        let rechecked = self.recheck_permission_reply().await?;
+        self.send_rechecked_permission_selected(rechecked, rpc_id, option_id)
+            .await
+    }
+
+    /// Revalidate the admitted launch and workspace for a permission reply. This is the costly
+    /// part of a reply, so a caller that must write the reply under a lock pays it first.
+    pub async fn recheck_permission_reply(&mut self) -> Result<Rechecked, Problem> {
+        self.outbound.recheck(None, &self.redactor).await
+    }
+
+    /// Send `selected` for a permission after [`Self::recheck_permission_reply`]. The grant is
+    /// still checked here, against the prompt as it is when the reply is written.
+    pub async fn send_rechecked_permission_selected(
+        &mut self,
+        rechecked: Rechecked,
+        rpc_id: PermissionId,
+        option_id: &str,
+    ) -> Result<(), Problem> {
         self.outbound
-            .send(
+            .send_rechecked(
+                rechecked,
                 &permission_selected_reply(rpc_id.wire, option_id),
                 &self.agent_name,
-                &self.redactor,
+                STDIN_WRITE_TIMEOUT,
                 || {
                     // Trust revalidation may take time. Check prompt completion after it, not
                     // before it, so an already-queued completion still wins over approval.
@@ -1697,22 +1794,41 @@ impl Connection {
         mut update: impl FnMut(SessionEvent),
     ) {
         self.clear_active_prompt();
-        let _ = tokio::time::timeout(PROMPT_CANCEL_GRACE, async {
-            loop {
-                match self.next_prompt_frame(prompt_request_id, session_id).await {
-                    Ok(PromptFrame::Update(event)) => update(event),
-                    Ok(PromptFrame::QuestionWithdrawn(_)) => {}
-                    Ok(PromptFrame::Permission(req)) => {
-                        self.send_permission_cancelled(req.rpc_id).await?;
+        // The grace bounds how long the agent stays silent: it restarts before each frame is
+        // awaited, so the time this side takes over a frame (recording an update, revalidating
+        // its authority to answer a late request, writing that answer) never counts against
+        // the agent, and an answer the agent is owed is always written before Stop settles.
+        // A count, not a clock, ends an agent that keeps sending after Stop.
+        for _ in 0..CANCEL_DRAIN_FRAMES {
+            let frame = tokio::select! {
+                biased;
+                () = tokio::time::sleep(PROMPT_CANCEL_GRACE) => break,
+                frame = self.next_raw_frame("session/prompt") => frame,
+            };
+            let Ok(frame) = frame else { break };
+            match self
+                .prompt_frame(prompt_request_id, session_id, frame)
+                .await
+            {
+                Ok(None | Some(PromptFrame::QuestionWithdrawn(_))) => {}
+                Ok(Some(PromptFrame::Update(event))) => update(event),
+                Ok(Some(PromptFrame::Permission(req))) => {
+                    if self.send_permission_cancelled(req.rpc_id).await.is_err() {
+                        break;
                     }
-                    Ok(PromptFrame::Question(question)) => {
-                        self.send_question_response(question.id, None).await?;
-                    }
-                    Ok(PromptFrame::Finished(_)) | Err(_) => break Ok::<(), Problem>(()),
                 }
+                Ok(Some(PromptFrame::Question(question))) => {
+                    if self
+                        .send_question_response(question.id, None)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(PromptFrame::Finished(_))) | Err(_) => break,
             }
-        })
-        .await;
+        }
     }
 
     async fn send_method_not_found(&mut self, id: RpcId) -> Result<(), Problem> {
@@ -1824,7 +1940,12 @@ impl Connection {
                     self.signals.engaged.store(true, Ordering::SeqCst);
                     *self.signals.request.lock().expect("ACP request lock") = Some((id, request));
                     if matches!(request, Request::Prompt) {
-                        self.permission_ids.clear();
+                        let mut server_ids = self
+                            .signals
+                            .server_ids
+                            .lock()
+                            .expect("ACP permission ID lock");
+                        server_ids.clear();
                         self.last_prompt_id = Some(id);
                         self.signals
                             .prompt_end_queued
@@ -1915,27 +2036,24 @@ impl IsolatedConnection {
     pub(crate) fn new(
         spec: &AgentSpec,
         stdout: ChildStdout,
-        stdin: ChildStdin,
+        stdin: crate::process::AdmittedStdin,
         redactor: StreamRedactor,
         authority: IsolatedAuthority,
         bundled: Option<(crate::native::Kind, crate::native::Invocation)>,
     ) -> Self {
         if let Some((kind, invocation)) = bundled {
             let mut io = Some(crate::native::CliIo { stdout, stdin });
-            let (stdout, stdin, task) = crate::native::start(
-                kind,
-                authority.cwd().to_owned(),
-                move |request| {
-                    std::future::ready(if request.shared_codex {
-                        Err("An isolated probe cannot attach to the user's Codex daemon.".into())
-                    } else {
-                        io.take().map(crate::native::Link::Cli).ok_or_else(|| {
-                            "The isolated CLI has already opened its session.".into()
-                        })
-                    })
-                },
-                invocation.session_id,
-            );
+            let (stdout, stdin, task) =
+                crate::native::start(
+                    kind,
+                    authority.cwd().to_owned(),
+                    move |_| {
+                        std::future::ready(io.take().map(crate::native::Link::Stdio).ok_or_else(
+                            || "The isolated CLI has already opened its session.".into(),
+                        ))
+                    },
+                    invocation.session_id,
+                );
             let mut connection = Connection::new(
                 spec,
                 stdout,
@@ -1993,6 +2111,10 @@ impl IsolatedConnection {
 
     pub(crate) async fn authenticate(&mut self, method: &str) -> Result<(), Problem> {
         self.connection.authenticate(method).await
+    }
+
+    pub(crate) fn mcp_capabilities(&self) -> Option<McpCapabilities> {
+        self.connection.capabilities().map(|caps| caps.mcp)
     }
 
     /// The sign-in methods the agent advertised when it was initialized.
@@ -2150,8 +2272,9 @@ async fn stdout_reader_loop(
         if let WireFrame::Update { session_id, event } = &parsed
             && state::is_state(event)
         {
-            let idle = !signals.engaged.load(Ordering::SeqCst);
-            signals.reported.fold(session_id, event, idle);
+            let idle = signals
+                .reported
+                .receive(session_id, event, &signals.engaged);
             if idle {
                 continue;
             }
@@ -2516,6 +2639,21 @@ fn parse_line(
         }
     };
     if let Some(method) = incoming.method {
+        let prompt = {
+            let mut ids = signals
+                .server_ids
+                .lock()
+                .expect("ACP server request ID lock");
+            let prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+            if let Some(id) = incoming.id.as_ref()
+                && prompt != 0
+                && (ids.len() >= TURN_DISPLAY_EVENTS || !ids.insert(id.clone()))
+            {
+                signals.prompt_end_queued.store(true, Ordering::SeqCst);
+                return Err("ACP agent reused or exceeded its server request identifiers.".into());
+            }
+            prompt
+        };
         return match (incoming.id, method.as_str()) {
             (Some(RpcId::Number(number)), question::ASK) if signals.bundled => {
                 let request: question::Request = incoming
@@ -2534,7 +2672,7 @@ fn parse_line(
                 signals.question_live.store(number, Ordering::SeqCst);
                 let id = QuestionId {
                     number,
-                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    prompt,
                     connection: 0,
                 };
                 Ok(Some(Parsed::Frame(WireFrame::QuestionRequest {
@@ -2559,7 +2697,7 @@ fn parse_line(
                 );
                 let id = QuestionId {
                     number: request.request_id,
-                    prompt: signals.active_prompt_id.load(Ordering::SeqCst),
+                    prompt,
                     connection: 0,
                 };
                 Ok(Some(Parsed::Frame(WireFrame::QuestionWithdrawn {
@@ -2573,7 +2711,7 @@ fn parse_line(
                     .and_then(|raw| serde_json::from_str(raw.get()).ok())
                     .ok_or("ACP agent sent malformed session/request_permission parameters.")?;
                 let mut request = normalize_permission(id, params, redactor);
-                request.rpc_id.observed_prompt = signals.active_prompt_id.load(Ordering::SeqCst);
+                request.rpc_id.observed_prompt = prompt;
                 Ok(Some(Parsed::Frame(WireFrame::PermissionRequest(request))))
             }
             (Some(id), _) => Ok(Some(Parsed::Frame(WireFrame::UnknownServerRequest {
@@ -2702,6 +2840,36 @@ pub(crate) fn method_not_found_reply(id: RpcId) -> Value {
     })
 }
 
+pub(crate) fn listed_models(config: &[ConfigOption], previous: &[ListedModel]) -> Vec<ListedModel> {
+    let Some(option) = config
+        .iter()
+        .find(|opt| opt.category == ConfigCategory::Model)
+    else {
+        return Vec::new();
+    };
+    option
+        .choices
+        .iter()
+        .filter_map(|choice| {
+            let slug = choice.value.parse().ok()?;
+            let base = ListedModel::new(slug, choice.name.clone());
+            if choice.value == option.current_value {
+                return Some(listed_with_thought(&base, config));
+            }
+            Some(
+                previous
+                    .iter()
+                    .find(|model| model.slug == base.slug)
+                    .map_or(base, |model| {
+                        let mut model = model.clone();
+                        model.display_name.clone_from(&choice.name);
+                        model
+                    }),
+            )
+        })
+        .collect()
+}
+
 fn listed_with_thought(model: &ListedModel, config: &[ConfigOption]) -> ListedModel {
     let base = ListedModel::new(model.slug.clone(), model.display_name.clone());
     let Some(option) = config
@@ -2801,8 +2969,18 @@ struct RawCapabilities {
     auth: RawAuthCapabilities,
     #[serde(default)]
     prompt_capabilities: Option<RawPromptCapabilities>,
+    #[serde(default)]
+    mcp_capabilities: Option<RawMcpCapabilities>,
     #[serde(default, rename = "_meta")]
     meta: RawAgentMeta,
+}
+
+/// A malformed `mcpCapabilities` does not opt in to an optional transport.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMcpCapabilities {
+    Offered(McpCapabilities),
+    Other(serde::de::IgnoredAny),
 }
 
 /// A malformed `promptCapabilities` offers nothing beyond text and links.
@@ -3559,6 +3737,7 @@ fn map_tool_kind(kind: Option<&str>) -> ToolKind {
         Some("read" | "search") => ToolKind::Read,
         Some("edit" | "delete" | "move") => ToolKind::Edit,
         Some("execute") => ToolKind::Command,
+        Some("switch_mode") => ToolKind::SwitchMode,
         _ => ToolKind::Other,
     }
 }
@@ -3827,7 +4006,9 @@ pub(crate) fn prompt_attachments(
                 blob,
                 ..
             } => {
-                if !accepts.embedded_context {
+                // Every agent reads text (ACP's baseline): a text resource goes to an agent
+                // without embedded context as the same text under its URI; data cannot.
+                if !accepts.embedded_context && (text.is_none() || blob.is_some()) {
                     return Err(refused("attached files"));
                 }
                 let uri = tool_link(redactor, uri.clone(), None)
@@ -3852,6 +4033,13 @@ pub(crate) fn prompt_attachments(
                         resource["blob"] = json!(checked_media("file", blob.as_ref())?);
                     }
                     _ => return Err("An attached file must hold either text or data.".into()),
+                }
+                if !accepts.embedded_context {
+                    let text = resource["text"].as_str().unwrap_or_default();
+                    return Ok(json!({
+                        "type": "text",
+                        "text": format!("<context ref=\"{uri}\">\n{text}\n</context>"),
+                    }));
                 }
                 Ok(json!({"type": "resource", "resource": resource}))
             }
@@ -4203,9 +4391,17 @@ fn normalize_permission(
         title.clone()
     };
     let detail = tool.tool.input(redactor);
+    let mut identifiers = std::collections::BTreeSet::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
+    for option in &raw.options {
+        if !identifiers.insert(&option.option_id) {
+            ambiguous.insert(option.option_id.clone());
+        }
+    }
     let options = raw
         .options
         .into_iter()
+        .filter(|opt| !ambiguous.contains(&opt.option_id))
         .filter_map(|opt| {
             let kind = match opt.kind.as_str() {
                 "allow_once" => PermissionOptionKind::AllowOnce,

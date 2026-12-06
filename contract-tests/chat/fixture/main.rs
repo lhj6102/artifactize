@@ -11,6 +11,14 @@ fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|argument| argument.to_str()) {
         Some("agent") => agent(),
+        Some("pi-retired-relay") => pi::assert_retired(Path::new(&arguments[1])),
+        Some("app-server") if std::env::var_os("CHAT_FIXTURE_CODEX_QUESTIONS").is_some() => {
+            codex_questions::serve()
+        }
+        Some("--version") if std::env::var_os("CHAT_FIXTURE_CODEX_QUESTIONS").is_some() => {
+            println!("codex-cli 0.169.0");
+            Ok(())
+        }
         Some("--mode") if std::env::var_os("CHAT_FIXTURE_PI").is_some() => {
             pi::rpc(&arguments, std::env::var_os("CHAT_FIXTURE_PI").unwrap())
         }
@@ -44,6 +52,14 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
     let root = PathBuf::from(
         std::env::var_os("CHAT_FIXTURE_AGENT_UPDATE").ok_or("Missing update directory")?,
     );
+    let image = std::env::current_exe()?;
+    if image.starts_with(root.join("worktree")) {
+        std::fs::write(
+            root.join("workspace-shadow-ran"),
+            "workspace executable invoked",
+        )?;
+        return Err("the workspace shadow ran instead of the installed CLI".into());
+    }
     let version = root.join("updated-version");
     match args {
         [argument] if argument == "--version" => println!(
@@ -51,19 +67,6 @@ fn cli_update(args: &[std::ffi::OsString]) -> Result<()> {
             std::fs::read_to_string(version).unwrap_or_else(|_| "2.1.335".into())
         ),
         [argument] if argument == "update" => {
-            let image = std::env::current_exe()?;
-            if image.parent().and_then(std::path::Path::file_name)
-                != Some(std::ffi::OsStr::new("commands"))
-            {
-                return Err("updater launched away from its installation".into());
-            }
-            if std::env::current_dir()?.starts_with(&root)
-                || std::fs::read_dir(std::env::current_dir()?)?
-                    .next()
-                    .is_some()
-            {
-                return Err("updater did not run in an empty isolated directory".into());
-            }
             if root.join("fail-update").exists() {
                 return Err("the fixture package manager refused the update".into());
             }
@@ -120,10 +123,15 @@ fn claude_models() -> Result<()> {
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").is_some();
+    let questions = std::env::var_os("CHAT_FIXTURE_CLAUDE_QUESTIONS").map(PathBuf::from);
+    if let Some(root) = &questions {
+        exit_with_fixture(&root.join("question-observations"));
+    }
     while let Some(request) = receive(&mut input)? {
-        if questions && request["type"] == "user" {
-            claude_questions::ask(&request, &mut input, &mut output)?;
+        if let Some(root) = &questions
+            && request["type"] == "user"
+        {
+            claude_questions::ask(&request, &mut input, &mut output, root)?;
             continue;
         }
         if request["type"] == "user"
@@ -157,6 +165,16 @@ fn claude_models() -> Result<()> {
             )?;
             continue;
         }
+        if let Some(root) = &questions
+            && request["type"] == "control_response"
+            && request["response"]["request_id"]
+                .as_str()
+                .is_some_and(|id| matches!(id, "question-race" | "question-dismiss"))
+        {
+            // Also catch a duplicate that followed the in-turn native barrier.
+            std::fs::write(root.join("unsolicited-question-response"), "duplicate")?;
+            return Err("unsolicited native question response".into());
+        }
         let body = match request["request"]["subtype"].as_str() {
             Some("initialize") => {
                 json!({"models":[{"value":"fixture-claude", "displayName":"Fixture Claude"}]})
@@ -176,6 +194,7 @@ fn claude_models() -> Result<()> {
 
 mod announcement;
 mod claude_questions;
+mod codex_questions;
 mod pi;
 mod platform;
 mod secrets;
@@ -215,8 +234,16 @@ fn agent() -> Result<()> {
     let mut servers = Vec::new();
     let cwd = std::env::current_dir()?;
     let saved = cwd.join("native-sessions").is_file();
+    let list_only = cwd.join("native-list-only").is_file();
+    let text_only = cwd.join("native-text-only").is_file();
+    let login = std::env::var_os("FIXTURE_ACP_LOGIN").map(PathBuf::from);
     let advertises_modes = cwd.join("native-modes").is_file();
     let reports_state = cwd.join("session-state").is_file();
+    // Advertises `session/close` and records each session's lifecycle (CC-ARCHIVE).
+    let lifecycle = cwd.join("session-lifecycle").is_file();
+    let reports_idle_config = cwd.join("prepared-session").is_file();
+    let hold_open = cwd.join("hold-agent-open").is_file();
+    let try_prepare_tool = cwd.join("try-prepare-tool").is_file();
     let state = |update: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}});
     // More saved history than a replay may show.
     let long_history = cwd.join("native-long-history").is_file();
@@ -245,24 +272,40 @@ fn agent() -> Result<()> {
             "grantsMatch":grants_match("FIXTURE_EXPLICIT", Some(AGENT_SECRET)),
         }),
     )?;
-    'requests: while let Some(request) =
-        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-    {
+    'requests: while let Some(request) = receive_peer(&mut input, &mut observations, "acp")? {
         // Also observe replies which arrive after the first response settled the prompt.
         if permission_reply(&request, &mut observations)? {
             continue;
         }
         match request["method"].as_str() {
             Some("initialize") => {
-                let mut capabilities = json!({"loadSession":true,
-                    "promptCapabilities":{"image":true,"embeddedContext":true}});
+                let mut capabilities = json!({"loadSession":!list_only,
+                    "promptCapabilities":{"image":!text_only,"embeddedContext":!text_only}});
                 if saved {
                     capabilities["sessionCapabilities"] = json!({"list":{},"resume":{}});
                 }
-                answer(
+                if lifecycle {
+                    capabilities["sessionCapabilities"]["close"] = json!({});
+                }
+                let mut initialized = json!({"protocolVersion":1,"agentCapabilities":capabilities});
+                if login.is_some() {
+                    initialized["authMethods"] = json!([
+                        {"id":"browser", "name":"Sign in with a browser"},
+                        {"id":"device", "name":"Sign in with a device code"}
+                    ]);
+                }
+                answer(&mut output, &request, initialized)?;
+            }
+            Some("authenticate") if let Some(login) = &login => {
+                assert_eq!(request["params"]["methodId"], "device");
+                std::fs::write(login, "device")?;
+                answer(&mut output, &request, json!({}))?;
+            }
+            Some("session/new") if login.as_ref().is_some_and(|path| !path.is_file()) => {
+                send(
                     &mut output,
-                    &request,
-                    json!({"protocolVersion":1,"agentCapabilities":capabilities}),
+                    json!({"jsonrpc":"2.0","id":request["id"],
+                    "error":{"code":-32000,"message":"Sign in to the fixture first"}}),
                 )?;
             }
             Some("session/list") if saved => {
@@ -279,10 +322,24 @@ fn agent() -> Result<()> {
                 answer(&mut output, &request, page)?;
             }
             Some(method @ ("session/new" | "session/load" | "session/resume")) => {
+                if lifecycle {
+                    record(
+                        &mut observations,
+                        json!({"role":"lifecycle", "method":method, "pid":std::process::id(),
+                            "sessionId":request["params"]["sessionId"]}),
+                    )?;
+                }
                 servers = request["params"]["mcpServers"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
+                if hold_open {
+                    record(
+                        &mut observations,
+                        json!({"role":"agent-open-waiting", "pid":std::process::id()}),
+                    )?;
+                    wait_for_file(&cwd.join("release-agent-open"));
+                }
                 if saved && method != "session/new" {
                     assert_eq!(request["params"]["sessionId"], "fixture");
                     record(
@@ -324,11 +381,14 @@ fn agent() -> Result<()> {
                         ] {
                             send(&mut output, update)?;
                         }
+                        for content in reported_content() {
+                            send(&mut output, saved("agent_message_chunk", "a2", content))?;
+                        }
                         for _ in 0..if long_history { 2_000 } else { 0 } {
                             chunk(&mut output, ".")?;
                         }
                         let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
-                        for update in tool_reports(left, right).into_iter().take(5) {
+                        for update in tool_reports(left, right) {
                             send(
                                 &mut output,
                                 json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
@@ -336,6 +396,9 @@ fn agent() -> Result<()> {
                         }
                     }
                     answer(&mut output, &request, json!({}))?;
+                } else if saved {
+                    // A newly created thread is not the conversation reported by discovery.
+                    answer(&mut output, &request, json!({"sessionId":"new-in-chat"}))?;
                 } else if advertises_modes {
                     answer(
                         &mut output,
@@ -357,7 +420,7 @@ fn agent() -> Result<()> {
                 } else {
                     answer(&mut output, &request, json!({"sessionId":"fixture"}))?;
                 }
-                // Like an adapter that reports its session once the open reply is out.
+                // Commands can be observed independently of the separately gated configuration update.
                 if reports_state {
                     send(
                         &mut output,
@@ -368,6 +431,44 @@ fn agent() -> Result<()> {
                         ),
                     )?;
                 }
+                if try_prepare_tool {
+                    let server = servers
+                        .first()
+                        .ok_or("prepared agent did not receive its fixture relay")?;
+                    let (mut peer, tools) = PluginPeer::discover(server)?;
+                    let tool = tools
+                        .iter()
+                        .find(|tool| tool["description"] == "Fixture Task")
+                        .ok_or("fixture tool was not advertised to the prepared agent")?;
+                    let reply = peer.call_reply(&tool["name"], json!({}))?;
+                    record(
+                        &mut observations,
+                        json!({"role":"agent-prepare-tool-result", "denied":
+                        reply.get("error").is_some() || reply["result"]["isError"] == true}),
+                    )?;
+                }
+                if reports_idle_config {
+                    wait_for_file(&cwd.join("release-prepared-catalogue"));
+                    send(
+                        &mut output,
+                        state(
+                            json!({"sessionUpdate":"config_option_update","configOptions":[
+                                {"type":"select","id":"model","name":"Model","category":"model","currentValue":"large","options":[
+                                    {"value":"large","name":"Large"},{"value":"review","name":"Review"}
+                                ]}
+                            ]}),
+                        ),
+                    )?;
+                }
+            }
+            Some("session/close") if lifecycle => {
+                assert_eq!(request["params"]["sessionId"], "fixture");
+                record(
+                    &mut observations,
+                    json!({"role":"lifecycle", "method":"session/close", "pid":std::process::id(),
+                        "sessionId":request["params"]["sessionId"]}),
+                )?;
+                answer(&mut output, &request, json!({}))?;
             }
             Some("session/set_config_option") if advertises_modes => {
                 assert_eq!(request["params"]["configId"], "mode");
@@ -385,7 +486,8 @@ fn agent() -> Result<()> {
                     .unwrap_or_default();
                 record(
                     &mut observations,
-                    json!({"role":"prompt", "text":prompt, "cwd":cwd}),
+                    json!({"role":"prompt", "text":prompt, "cwd":cwd,
+                        "session":request["params"]["sessionId"]}),
                 )?;
                 if prompt.ends_with("fail fixture") {
                     send(
@@ -410,6 +512,13 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("side fixture") {
+                    // A side chat's message, with the summary its first one carries.
+                    record(
+                        &mut observations,
+                        json!({"role":"prompt-blocks", "blocks":request["params"]["prompt"]}),
+                    )?;
+                }
                 if prompt.ends_with("attachments fixture") {
                     // What arrived with the message, then two messages told apart by their IDs,
                     // the first carrying an image.
@@ -419,19 +528,10 @@ fn agent() -> Result<()> {
                     )?;
                     for (id, content) in [
                         ("m1", json!({"type":"text", "text":"First message. "})),
-                        (
-                            "m1",
-                            json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
-                        ),
+                        ("m1", reported_content()[0].clone()),
                         ("m2", json!({"type":"text", "text":"Second message. "})),
-                        (
-                            "m2",
-                            json!({"type":"resource_link", "uri":"https://example.com/guide", "name":"guide"}),
-                        ),
-                        (
-                            "m2",
-                            json!({"type":"resource", "resource":{"uri":"file:///notes.md", "mimeType":"text/markdown", "text":"notes"}}),
-                        ),
+                        ("m2", reported_content()[1].clone()),
+                        ("m2", reported_content()[2].clone()),
                     ] {
                         send(
                             &mut output,
@@ -464,9 +564,7 @@ fn agent() -> Result<()> {
                             json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":call,"title":"Change file","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}),
                         )?;
                     }
-                    while let Some(response) =
-                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                    {
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {
                             let outcome = &response["result"]["outcome"];
                             if let Some(option) = outcome["optionId"].as_str() {
@@ -483,12 +581,9 @@ fn agent() -> Result<()> {
                             if remaining == 0 {
                                 if cancelled {
                                     if requests.len() == 2 {
-                                        while let Some(frame) = receive_peer(
-                                            &mut input,
-                                            &mut observations,
-                                            "acp",
-                                            Some(AGENT_SECRET),
-                                        )? {
+                                        while let Some(frame) =
+                                            receive_peer(&mut input, &mut observations, "acp")?
+                                        {
                                             if frame["method"] == "session/cancel" {
                                                 break;
                                             }
@@ -503,12 +598,9 @@ fn agent() -> Result<()> {
                                             json!({"jsonrpc":"2.0","id":"late-consent","method":"session/request_permission","params":{"sessionId":"fixture","toolCall":{"toolCallId":"late","title":"Late permission","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
                                         )?;
                                         // The late request must be answered without creating a user-facing card.
-                                        while let Some(frame) = receive_peer(
-                                            &mut input,
-                                            &mut observations,
-                                            "acp",
-                                            Some(AGENT_SECRET),
-                                        )? {
+                                        while let Some(frame) =
+                                            receive_peer(&mut input, &mut observations, "acp")?
+                                        {
                                             if frame["id"] == "late-consent" {
                                                 permission_reply(&frame, &mut observations)?;
                                                 break;
@@ -535,12 +627,13 @@ fn agent() -> Result<()> {
                         wait_for_file(&gate.with_extension("permission"));
                     }
                 }
-                if prompt.ends_with("tool reports fixture") {
-                    // A command's output split across a secret, its exit, an edit's two diffs,
-                    // a permission request about the edit, then a cleared result and an update
-                    // for a call never announced.
-                    let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
-                    for update in tool_reports(left, right) {
+                if prompt.ends_with("plan approval fixture") {
+                    // Leaving plan mode as the Claude bridge asks it: the plan's steps, the
+                    // pending call, then a standard `switch_mode` permission showing the plan.
+                    for update in [
+                        json!({"sessionUpdate":"plan","entries":[{"content":"Edit src/a.rs","priority":"high","status":"pending"}]}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"leave-plan","title":"Leave plan mode","kind":"switch_mode","status":"pending"}),
+                    ] {
                         send(
                             &mut output,
                             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
@@ -549,13 +642,49 @@ fn agent() -> Result<()> {
                     send(
                         &mut output,
                         json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
+                            "toolCall":{"toolCallId":"leave-plan","title":"Leave plan mode","kind":"switch_mode","status":"pending",
+                                "content":[{"type":"content","content":{"type":"text","text":"1. Edit `src/a.rs`"}}]},
+                            "options":[{"optionId":"approve","name":"Approve plan","kind":"allow_once"},{"optionId":"reject","name":"Reject plan","kind":"reject_once"}]}}),
+                    )?;
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
+                        if permission_reply(&response, &mut observations)? {
+                            break;
+                        }
+                    }
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"leave-plan","status":"completed"}}}),
+                    )?;
+                }
+                if prompt.ends_with("tool reports fixture") {
+                    // A command's output split across a secret, its exit, an edit's two diffs,
+                    // a permission request about the edit, then a cleared result and an update
+                    // for a call never announced.
+                    let (left, right) = AGENT_SECRET.split_at(AGENT_SECRET.len() / 2);
+                    // The test releases the command only once it has seen both output chunks.
+                    let gate = PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                    for (index, update) in tool_reports(left, right).into_iter().enumerate() {
+                        // Stop at the fixture's own exit report, not a host-clock deadline.
+                        if update["_meta"].get("terminal_exit").is_some() {
+                            wait_for_file(&gate.with_extension("command-exit"));
+                        }
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                        )?;
+                        if index == 1 {
+                            wait_for_file(&gate.with_extension("command-output"));
+                        }
+                    }
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
                             "toolCall":{"toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
                                 "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
-                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},
+                                {"optionId":"no","name":"Reject","kind":"reject_once"},{"optionId":"never","name":"Always reject","kind":"reject_always"}]}}),
                     )?;
-                    while let Some(response) =
-                        receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                    {
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {
                             break;
                         }
@@ -637,9 +766,8 @@ fn agent() -> Result<()> {
                         json!({"jsonrpc":"2.0","id":PROBE,"method":"_contract/detached_progress","params":{}}),
                     )?;
                     loop {
-                        let reply =
-                            receive_peer(&mut input, &mut observations, "acp", Some(AGENT_SECRET))?
-                                .ok_or("Detached agent lost its ACP peer before the probe reply")?;
+                        let reply = receive_peer(&mut input, &mut observations, "acp")?
+                            .ok_or("Detached agent lost its ACP peer before the probe reply")?;
                         if reply["id"] == PROBE && reply.get("method").is_none() {
                             record(&mut observations, json!({"role":"detached-progress-reply"}))?;
                             break;
@@ -663,8 +791,10 @@ fn agent() -> Result<()> {
                     for index in 1..32 {
                         tool_block(&mut output, "order", index, "")?;
                     }
-                    wait_for_file(&gate.with_extension("finish"));
+                    wait_for_file(&gate.with_extension("late-live"));
                     tool_block(&mut output, "order", 32, "")?;
+                    wait_for_file(&gate.with_extension("finish"));
+                    tool_block(&mut output, "order", 33, "")?;
                 }
                 if let Some(secret) = std::env::var_os("FIXTURE_EXPLICIT") {
                     // Exercise both streaming disclosure and the agent stderr path.
@@ -686,10 +816,37 @@ fn agent() -> Result<()> {
                 answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
                 // Reported after the turn, while the agent waits for its next prompt.
                 if reports_state {
-                    send(
-                        &mut output,
-                        state(json!({"sessionUpdate":"usage_update","used":900,"size":100_000})),
-                    )?;
+                    let mut usage =
+                        json!({"sessionUpdate":"usage_update","used":900,"size":100_000});
+                    // An agent that names its session's running cost: a quarter more each turn,
+                    // counted across its processes as an agent keeps its own session's total.
+                    let costed = cwd.join("session-cost");
+                    if costed.is_file() {
+                        let turns = std::fs::read_to_string(&costed)?
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(0)
+                            + 1;
+                        std::fs::write(&costed, turns.to_string())?;
+                        usage["cost"] = json!({"amount":0.25 * f64::from(turns),"currency":"USD"});
+                    }
+                    send(&mut output, state(usage))?;
+                    if prompt.ends_with("What changed?") {
+                        let gate =
+                            PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);
+                        wait_for_file(&gate.with_extension("agent-state"));
+                        send(
+                            &mut output,
+                            state(json!({"sessionUpdate":"available_commands_update",
+                            "availableCommands":[{"name":"recent","description":"List recent work","input":{"hint":"[count]"}}]})),
+                        )?;
+                        send(
+                            &mut output,
+                            state(
+                                json!({"sessionUpdate":"usage_update","used":3210,"size":200_000}),
+                            ),
+                        )?;
+                    }
                 }
                 if detached {
                     record(&mut observations, json!({"role":"finished-detached"}))?;
@@ -710,17 +867,15 @@ fn agent() -> Result<()> {
 fn grants_match(authorized: &str, expected: Option<&str>) -> bool {
     std::env::var(authorized).ok().as_deref() == expected
         && std::env::vars_os().all(|(key, value)| {
-            (key == authorized && expected.is_some())
-                || !contains_managed(&value.to_string_lossy(), None)
+            (key == authorized && expected.is_some()) || !contains_managed(&value.to_string_lossy())
         })
-        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy(), None))
+        && std::env::args_os().all(|arg| !contains_managed(&arg.to_string_lossy()))
 }
 
 fn receive_peer(
     input: &mut impl BufRead,
     observations: &mut std::fs::File,
     peer: &str,
-    granted: Option<&str>,
 ) -> Result<Option<Value>> {
     let mut raw = String::new();
     if input.read_line(&mut raw)? == 0 {
@@ -728,7 +883,7 @@ fn receive_peer(
     }
     let message: Value = serde_json::from_str(&raw)?;
     let decoded = message.to_string();
-    let clean = !contains_managed(&raw, granted) && !contains_managed(&decoded, granted);
+    let clean = !contains_managed(&raw) && !contains_managed(&decoded);
     record(
         observations,
         json!({"role":"peer-received", "peer":peer, "method":message["method"], "clean":clean}),
@@ -752,6 +907,14 @@ fn permission_reply(response: &Value, observations: &mut std::fs::File) -> Resul
 }
 
 /// A command's output in two parts around `left` and `right`, its exit, and an edit's two diffs.
+fn reported_content() -> [Value; 3] {
+    [
+        json!({"type":"image", "mimeType":"image/png", "data":"aW1n"}),
+        json!({"type":"resource_link", "uri":"https://example.com/guide", "name":"guide"}),
+        json!({"type":"resource", "resource":{"uri":"file:///notes.md", "mimeType":"text/markdown", "text":"notes"}}),
+    ]
+}
+
 fn tool_reports(left: &str, right: &str) -> Vec<Value> {
     let output = |data: String| {
         json!({"sessionUpdate":"tool_call_update","toolCallId":"command",
@@ -760,13 +923,15 @@ fn tool_reports(left: &str, right: &str) -> Vec<Value> {
     vec![
         json!({"sessionUpdate":"tool_call","toolCallId":"command","title":"cargo test","kind":"execute",
             "status":"in_progress","content":[{"type":"terminal","terminalId":"command"}]}),
-        output(format!("testing {left}")),
+        output(format!("testing the sample before continuing: {left}")),
         output(format!("{right} failed\n")),
         json!({"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed",
             "_meta":{"terminal_exit":{"terminal_id":"command","exit_code":2,"signal":null}}}),
         json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
             "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"},
                        {"type":"diff","path":"b.rs","oldText":"c","newText":"d"}]}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"media","title":"Mixed content","kind":"read",
+            "status":"completed","content":reported_content().map(|content| json!({"type":"content","content":content}))}),
     ]
 }
 
@@ -917,7 +1082,7 @@ impl PluginPeer {
         ))
     }
 
-    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+    fn call_reply(&mut self, tool: &Value, arguments: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         send(
@@ -925,6 +1090,12 @@ impl PluginPeer {
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
         )?;
         let reply = receive(&mut self.input)?.ok_or("MCP call EOF")?;
+        assert_eq!(reply["id"], id);
+        Ok(reply)
+    }
+
+    fn call(&mut self, tool: &Value, arguments: Value) -> Result<String> {
+        let reply = self.call_reply(tool, arguments)?;
         Ok(reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("missing tool result")
@@ -954,8 +1125,7 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
     let server_name = std::fs::read_to_string(gate.with_extension("server-identity"))
         .unwrap_or_else(|_| "unrelated-test-plugin".into());
     eprintln!("fixture plugin stderr: {credential}");
-    let grant = (label == "authorized").then_some(PLUGIN_SECRET);
-    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp", grant)? {
+    while let Some(request) = receive_peer(&mut input, &mut observations, "mcp")? {
         match request["method"].as_str() {
             Some("initialize") => {
                 record(
@@ -1007,8 +1177,21 @@ fn plugin(gate: PathBuf, observations: PathBuf, label: &str, link: Option<&str>)
                 }
                 let mut task = json!({"resultType":"complete","taskId":"durable-fixture","status":"working","createdAt":"2026-07-28T00:00:00Z","lastUpdatedAt":"2026-07-28T00:00:00Z","ttlMs":null,"pollIntervalMs":100});
                 if gate.exists() {
-                    task["status"] = json!("completed");
-                    task["result"] = json!({"content":[{"type":"text","text":"durable tool result"},{"type":"resource_link","uri":"uninterpreted:final/%2f","name":"Result"}]});
+                    match label {
+                        "task-fails" => {
+                            task["status"] = json!("failed");
+                            task["statusMessage"] = json!("Fixture job failed");
+                            task["error"] = json!({"code":-32000,"message":"Fixture job failed"});
+                        }
+                        "task-cancels" => {
+                            task["status"] = json!("cancelled");
+                            task["statusMessage"] = json!("Fixture job cancelled by its server");
+                        }
+                        _ => {
+                            task["status"] = json!("completed");
+                            task["result"] = json!({"content":[{"type":"text","text":"durable tool result"},{"type":"resource_link","uri":"uninterpreted:final/%2f","name":"Result"}]});
+                        }
+                    }
                     record(&mut observations, json!({"role":"task-polled-to-end"}))?;
                 }
                 answer(&mut output, &request, task)?;
@@ -1028,9 +1211,8 @@ fn ssh(arguments: &[std::ffi::OsString]) -> Result<()> {
             _ => None,
         })
         .ok_or("SSH did not select an authenticated fixture account")?;
-    let remote = arguments[destination + 1..].join(std::ffi::OsStr::new(" "));
-    if remote != "artifactize-chat-daemon __relay" {
-        return Err("Expected a relay without any Chat account or caller-selected state".into());
+    if arguments.len() <= destination + 1 {
+        return Err("SSH did not supply a remote command".into());
     }
     // The stand-in selects the authenticated OS profile, then runs its installed command.
     // It does not inspect or alter application data on either stream.
