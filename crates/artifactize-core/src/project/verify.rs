@@ -17,7 +17,7 @@ use crate::{
     workspace,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct VerifyOptions {
     pub modes: crate::runs::RunModes,
     /// Optional per-Run concurrency cap; absent admits every READY eval.
@@ -52,7 +52,14 @@ pub async fn verify(
     crate::runs::wait(&context, &observation.run, None, cancellation).await?;
     crate::runs::view(&context, &observation.run).await
 }
+/// Outcome of reserving a Run inside the store or Verify engine.
+pub(crate) enum Reserved {
+    Accepted(Box<Run>),
+    Existing(crate::types::RunId),
+}
+
 /// Validate declarations and reserve initial requests; fingerprints and remote I/O follow admission.
+#[cfg(test)]
 pub(crate) async fn reserve(
     repo: &Path,
     state_dir: Option<&Path>,
@@ -62,6 +69,86 @@ pub(crate) async fn reserve(
     request_args_hash: Option<&str>,
     origin: &crate::runs::Origin,
 ) -> Result<(crate::types::RunId, bool), String> {
+    let state = store::state_dir(state_dir)?;
+    let repo_canonical = crate::workspace::canonical_target(repo).map_err(|e| e.to_string())?;
+    let receipts = Receipts::open(&state, &repo_canonical).await?;
+    let result = reserve_in(
+        repo,
+        &state,
+        &receipts,
+        selection,
+        options,
+        request_key,
+        request_args_hash,
+        origin,
+        None,
+        None,
+    )
+    .await
+    .map(|reserved| match reserved {
+        Reserved::Accepted(run) => (run.id, true),
+        Reserved::Existing(id) => (id, false),
+    });
+    let closed = receipts.close().await;
+    result.and_then(|reserved| closed.map(|()| reserved))
+}
+
+/// Pure read-only preflight check before launching or contacting the Verify engine daemon.
+/// Rejects invalid options, declarations, selections, profile variables, or `limits.json`
+/// without creating the state directory or touching SQLite.
+pub(crate) fn validate_submission(
+    repo: &Path,
+    state: &Path,
+    selection: &Selection,
+    options: &VerifyOptions,
+) -> Result<(), String> {
+    if options.jobs == Some(0) {
+        return Err("jobs must be at least 1.".into());
+    }
+    let _ = super::fingerprint_parallelism(options)?;
+    let config =
+        read_workspace_declarations_with(repo, &|name| match options.profile_variables.get(name) {
+            Some(value) => value.clone(),
+            None => config::lang::process_environment(name),
+        })
+        .map_err(|e| e.to_string())?;
+    for (name, value) in &options.profile_variables {
+        if !config
+            .program
+            .as_ref()
+            .is_some_and(|program| program.environment.contains_key(name))
+        {
+            return Err(format!("No profile matches variable `{name}`."));
+        }
+        if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(format!(
+                "Profile variable `{name}` needs a branch name or null."
+            ));
+        }
+    }
+    let graph = Graph::new(&config).map_err(|e| e.to_string())?;
+    let _ = selection.plan(&config, &graph, options.recursive)?;
+    workspace::outside_workspace(&config.root, state).map_err(|e| e.to_string())?;
+    let _ = crate::limits::Limits::read(state)?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reservation inputs plus optional Verify engine connection, caller environment, and admitted owner"
+)]
+pub(crate) async fn reserve_in(
+    repo: &Path,
+    state: &Path,
+    receipts: &Receipts,
+    selection: &Selection,
+    options: &VerifyOptions,
+    request_key: Option<&crate::types::RequestKey>,
+    request_args_hash: Option<&str>,
+    origin: &crate::runs::Origin,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    admitted_owner: Option<crate::process::ChildIdentity>,
+) -> Result<Reserved, String> {
     if options.jobs == Some(0) {
         return Err("jobs must be at least 1.".into());
     }
@@ -69,7 +156,10 @@ pub(crate) async fn reserve(
     let config =
         read_workspace_declarations_with(repo, &|name| match options.profile_variables.get(name) {
             Some(value) => value.clone(),
-            None => config::lang::process_environment(name),
+            None => match caller_env {
+                Some(env) => crate::platform::environment::lookup_text(env, name),
+                None => config::lang::process_environment(name),
+            },
         })
         .map_err(|e| e.to_string())?;
     for (name, value) in &options.profile_variables {
@@ -107,113 +197,109 @@ pub(crate) async fn reserve(
             plan.required.iter().copied(),
         ));
     }
-    let state = store::state_dir(state_dir)?;
+    let state = store::state_dir(Some(state))?;
     let _limits = crate::limits::Limits::read(&state)?;
-    let receipts = Receipts::open(&state, &config.root).await?;
-    let result = async {
-        let runs = workspace::prepare_directory(&state.join("runs"), &config.root)
-            .map_err(|e| e.to_string())?;
-        let directory =
-            crate::platform::private_tempdir_in("run-", &runs).map_err(|e| e.to_string())?;
-        let id = directory
-            .path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .expect("generated run directory names are ASCII")
-            .to_owned();
-        directory.keep().map_err(|e| e.to_string())?;
-        let run = Run {
-            modes: options.modes.clone(),
-            control: Some(crate::runs::Control::starting()?),
-            request_key: request_key.cloned(),
-            request_args_hash: request_args_hash.map(str::to_owned),
-            origin: Some(origin.clone()),
-            comment: options.comment.clone(),
-            id: id.parse()?,
-            repo_path: config.root.clone(),
-            repository: crate::repository::identify(&config.root),
-            state_dir: state,
-            state: crate::store::RunState::Running,
-            created_at: now(),
-            selection: selection.clone(),
-            definitions,
-            jobs: options.jobs,
-            fingerprint_jobs: Some(parallelism.limit()),
-            max_executions: options.max_executions,
-            executions_started: 0,
-            wait_timeout_ms: None,
-            wait_timed_out: false,
-            reuse_only: options.reuse_only.clone(),
-            recursive: options.recursive,
-            force: options.force,
-            validation: Default::default(),
-            stopped_backends: Vec::new(),
-            evidence: BTreeMap::new(),
-        };
-        let requests: Vec<_> = plan
-            .included
-            .iter()
-            .enumerate()
-            .map(|(ordinal, eval)| Request {
-                state: crate::store::RequestState::pending(
-                    crate::types::RequestStatus::Queued,
-                    None,
-                )
+    let runs = workspace::prepare_directory(&state.join("runs"), &config.root)
+        .map_err(|e| e.to_string())?;
+    let directory =
+        crate::platform::private_tempdir_in("run-", &runs).map_err(|e| e.to_string())?;
+    let id = directory
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .expect("generated run directory names are ASCII")
+        .to_owned();
+    directory.keep().map_err(|e| e.to_string())?;
+    let control = match admitted_owner {
+        Some(owner) => crate::runs::Control::admitted(owner),
+        None => crate::runs::Control::starting()?,
+    };
+    let run = Run {
+        modes: options.modes.clone(),
+        control: Some(control),
+        request_key: request_key.cloned(),
+        request_args_hash: request_args_hash.map(str::to_owned),
+        origin: Some(origin.clone()),
+        comment: options.comment.clone(),
+        id: id.parse()?,
+        repo_path: config.root.clone(),
+        repository: crate::repository::identify(&config.root),
+        state_dir: state,
+        state: crate::store::RunState::Running,
+        created_at: now(),
+        selection: selection.clone(),
+        definitions,
+        jobs: options.jobs,
+        fingerprint_jobs: Some(parallelism.limit()),
+        max_executions: options.max_executions,
+        executions_started: 0,
+        wait_timeout_ms: None,
+        wait_timed_out: false,
+        reuse_only: options.reuse_only.clone(),
+        recursive: options.recursive,
+        force: options.force,
+        validation: Default::default(),
+        stopped_backends: Vec::new(),
+        evidence: BTreeMap::new(),
+    };
+    let requests: Vec<_> = plan
+        .included
+        .iter()
+        .enumerate()
+        .map(|(ordinal, eval)| Request {
+            state: crate::store::RequestState::pending(crate::types::RequestStatus::Queued, None)
                 .expect("queued state"),
-                id: format!("{}-{}", run.id, ordinal + 1)
-                    .parse()
-                    .expect("generated request id is a safe segment"),
-                run_id: run.id.clone(),
-                eval_id: eval.id.clone(),
-                target: eval.target.clone(),
-                title: eval.declaration.title.clone(),
-                profile: (eval.declaration.profile()).into(),
-                requested_profile: (eval.declaration.profile()).into(),
-                eval_def_hash: cache::eval_definition_hash(&eval.declaration),
-                options: ExecutionOptions {
-                    mutex: eval.declaration.mutex.clone(),
-                    ..ExecutionOptions::new(eval.declaration.profile())
-                },
-                execution_id: None,
-                provenance: None,
-                usage: None,
-                reused_usage: None,
-                joined: false,
-                producer: None,
-                reviewer: None,
-                origin: None,
-                session_id: None,
-                session: None,
-                review_notes: None,
-                human_definition: None,
-                payload: eval.declaration.payload().into(),
-                references: eval.references.clone(),
-                deps: eval.deps.clone(),
-                force: options.force && selected_ids.contains(&eval.id),
-                fingerprint: None,
-                key: None,
-                fingerprints: Default::default(),
-                created_at: run.created_at,
-                started_at: None,
-                cwd: config.root.join(config.artifacts[&eval.target].folder()),
-                run_dir: None,
-                argv: None,
-                child: None,
-                blocked_reason: None,
-                blocked_by: Vec::new(),
-            })
-            .collect();
-        let id = receipts.reserve(&run, &requests).await?;
-        let accepted = id == run.id;
-        if !accepted {
-            let _ = std::fs::remove_dir(run.state_dir.join("runs").join(run.id.as_str()));
-        }
-        Ok((id, accepted))
+            id: format!("{}-{}", run.id, ordinal + 1)
+                .parse()
+                .expect("generated request id is a safe segment"),
+            run_id: run.id.clone(),
+            eval_id: eval.id.clone(),
+            target: eval.target.clone(),
+            title: eval.declaration.title.clone(),
+            profile: (eval.declaration.profile()).into(),
+            requested_profile: (eval.declaration.profile()).into(),
+            eval_def_hash: cache::eval_definition_hash(&eval.declaration),
+            options: ExecutionOptions {
+                mutex: eval.declaration.mutex.clone(),
+                ..ExecutionOptions::new(eval.declaration.profile())
+            },
+            execution_id: None,
+            provenance: None,
+            usage: None,
+            reused_usage: None,
+            joined: false,
+            producer: None,
+            reviewer: None,
+            origin: None,
+            session_id: None,
+            session: None,
+            review_notes: None,
+            human_definition: None,
+            payload: eval.declaration.payload().into(),
+            references: eval.references.clone(),
+            deps: eval.deps.clone(),
+            force: options.force && selected_ids.contains(&eval.id),
+            fingerprint: None,
+            key: None,
+            fingerprints: Default::default(),
+            created_at: run.created_at,
+            started_at: None,
+            cwd: config.root.join(config.artifacts[&eval.target].folder()),
+            run_dir: None,
+            argv: None,
+            child: None,
+            blocked_reason: None,
+            blocked_by: Vec::new(),
+        })
+        .collect();
+    let id = receipts.reserve(&run, &requests).await?;
+    if id == run.id {
+        Ok(Reserved::Accepted(Box::new(run)))
+    } else {
+        let _ = std::fs::remove_dir(run.state_dir.join("runs").join(run.id.as_str()));
+        Ok(Reserved::Existing(id))
     }
-    .await;
-    let closed = receipts.close().await;
-    result.and_then(|reserved| closed.map(|()| reserved))
 }
 /// Keep the failure kind typed through execution; prefixes belong only to display.
 #[derive(Debug, thiserror::Error)]
@@ -244,9 +330,19 @@ impl From<&str> for Error {
 
 /// Execute exactly the admitted Run. Never reserve a second Run or substitute changed declarations.
 pub(crate) async fn execute(
+    run: Run,
+    receipts: &Receipts,
+    cancellation: CancellationToken,
+) -> Result<(), Error> {
+    execute_in(run, receipts, cancellation, None, None).await
+}
+
+pub(crate) async fn execute_in(
     mut run: Run,
     receipts: &Receipts,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<std::ffi::OsString, std::ffi::OsString>>>,
+    coordinator: Option<Arc<crate::runs::engine::Coordinator>>,
 ) -> Result<(), Error> {
     let selection = &run.selection.clone();
     let options = &VerifyOptions {
@@ -280,7 +376,12 @@ pub(crate) async fn execute(
     };
     crate::platform::release_free_memory();
     let prepared = inputs
-        .prepare(&runs, &parallelism, cancellation.clone())
+        .prepare(
+            &runs,
+            &parallelism,
+            cancellation.clone(),
+            caller_env.clone(),
+        )
         .await?;
     if cancellation.is_cancelled() {
         return Err("Project preparation was cancelled.".into());
@@ -314,10 +415,11 @@ pub(crate) async fn execute(
     // The store is asked once for every key, and a record that completed after the local
     // latest is mirrored into the local history before the Run claims anything. A forced Run
     // reads nothing from the store, but publishes its results like any other.
-    let remote = Session::open(Some(&state), Some(&config.root))?;
+    let remote =
+        Session::open_for_run(&state, &config.root, run.id.clone(), caller_env.as_deref())?;
     // Results from a fake provider must never reach the shared review store.
     if remote.is_some()
-        && let Some(variable) = crate::llm::active_test_endpoint()
+        && let Some(variable) = crate::llm::active_test_endpoint_in(caller_env.as_ref())
     {
         return Err(format!(
             "{variable} points Agent reviews at a local test endpoint; set ARTIFACTIZE_REMOTE=off so their results stay out of the review store."
@@ -358,11 +460,11 @@ pub(crate) async fn execute(
                     .map(|fingerprint| (name.clone(), fingerprint.value.clone()))
             })
             .collect();
-        receipts.save_request(request).await?;
     }
+    receipts.save_requests(&requests).await?;
     run.control.as_mut().expect("owned Run").activity = crate::runs::Activity::Executing;
     receipts.save_run(&run).await?;
-    let mut evidence = match broker::schedule(
+    let mut evidence = match broker::schedule_in(
         config.clone(),
         &graph,
         &plan.evals,
@@ -375,6 +477,8 @@ pub(crate) async fn execute(
         receipts,
         remote.clone(),
         cancellation.clone(),
+        caller_env,
+        coordinator,
     )
     .await
     {
@@ -545,11 +649,44 @@ pub(crate) async fn execute(
     }
     // The reuse history is collected once per Run, before it ends so that whoever waits for
     // the end also sees a failure, which only warns.
-    if let Err(error) = store::history::collect(&run.state_dir).await {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "Cache GC failed: {error}");
-    }
+    let evicted_executions = match receipts.collect_history().await {
+        Ok(evicted) => evicted,
+        Err(error) => {
+            crate::process::append_worker_diagnostic(
+                &run.state_dir,
+                &run.id,
+                &format!("Cache GC failed: {error}"),
+            );
+            Vec::new()
+        }
+    };
     receipts.finish(&run, &requests).await?;
+    match receipts
+        .collect_retention_with_candidates(limits.state_retention(), evicted_executions)
+        .await
+    {
+        Ok(report) if !report.removed_run_ids.is_empty() => {
+            if let Err(error) =
+                store::retention::remove_run_directories(&run.state_dir, report.removed_run_ids)
+                    .await
+            {
+                crate::process::append_worker_diagnostic(
+                    &run.state_dir,
+                    &run.id,
+                    &format!("State retention directory cleanup failed: {error}"),
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::process::append_worker_diagnostic(
+                &run.state_dir,
+                &run.id,
+                &format!("State retention failed: {error}"),
+            );
+        }
+    }
+    let _ = receipts.checkpoint_passive().await;
     // Saved Agent conversations past their size bound are collected; a failure only warns.
     let state = run.state_dir.clone();
     let bounds = limits.agent_sessions();
@@ -560,10 +697,10 @@ pub(crate) async fn execute(
     .map_err(|e| e.to_string())
     .and_then(|collected| collected);
     if let Err(error) = collected {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "Agent session collection failed: {error}"
+        crate::process::append_worker_diagnostic(
+            &run.state_dir,
+            &run.id,
+            &format!("Agent session collection failed: {error}"),
         );
     }
     Ok(())

@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -42,6 +44,8 @@ pub(super) async fn execute(
     stops: &Stops,
     cancellation: CancellationToken,
     deferred_human: bool,
+    lease: Option<crate::runs::engine::ExecutionLease>,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Result<Request, String> {
     if matches!(prepared, Ok(Prepared::Human)) && !cancellation.is_cancelled() {
         request.state = if deferred_human {
@@ -55,6 +59,7 @@ pub(super) async fn execute(
         request.blocked_reason = Some("Waiting for a Human claim and submission.".into());
         execution.state = request.state.clone().try_into()?;
         receipts.wait_for_human(&execution, &request).await?;
+        drop(lease);
         return Ok(request);
     }
     let outcome = match prepared {
@@ -77,7 +82,7 @@ pub(super) async fn execute(
                 .find(|eval| eval.id == request.eval_id)
                 .expect("included eval");
             let mut recorder = agent::session::Recorder::new(saving.as_ref(), &request, &session);
-            let review = agent::execute(
+            let review = agent::execute_with_env(
                 &config,
                 eval,
                 &run_dir,
@@ -85,6 +90,7 @@ pub(super) async fn execute(
                 &mut recorder,
                 cancellation.clone(),
                 &tools,
+                caller_env.clone(),
             )
             .await;
             let cleaned = tools.close().await;
@@ -150,7 +156,16 @@ pub(super) async fn execute(
             .iter()
             .find(|eval| eval.id == request.eval_id)
             .expect("included eval");
-        match cache::recheck(&config, eval, &run_dir, parallelism, cancellation.clone()).await {
+        match cache::recheck_with_env(
+            &config,
+            eval,
+            &run_dir,
+            parallelism,
+            cancellation.clone(),
+            caller_env.clone(),
+        )
+        .await
+        {
             Ok(Some(value)) if &value == expected => outcome,
             Ok(_) => Err((
                 "Fingerprint changed during review.".into(),
@@ -175,12 +190,13 @@ pub(super) async fn execute(
             .find(|eval| eval.id == request.eval_id)
             .expect("included eval");
         if cache::live_input(&config, eval).is_some() {
-            match cache::recheck_observations(
+            match cache::recheck_observations_with_env(
                 &config,
                 &request.fingerprints,
                 &run_dir,
                 parallelism,
                 cancellation.clone(),
+                caller_env.clone(),
             )
             .await
             {
@@ -224,6 +240,9 @@ pub(super) async fn execute(
     // Admission sees a backend stop before completing frees this review's slot.
     stops.record(&request);
     receipts.complete_execution(&execution, &request).await?;
+    if let Some(lease) = lease {
+        lease.complete();
+    }
     Ok(request)
 }
 
@@ -264,6 +283,7 @@ pub(super) fn prepare(
     state: &Path,
     saving: Option<&agent::session::Saving>,
     request: &mut Request,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Prepared, String> {
     cache::validate_file_inputs(config, eval)?;
     if matches!(eval.declaration.profile(), Profile::Human {}) {
@@ -297,12 +317,13 @@ pub(super) fn prepare(
     let cwd = scope::scoped_path(&config.root, config.artifacts[&eval.target].folder())
         .map_err(|e| e.to_string())?;
     let program = scope::executable(&config.root, &scope, &eval.target, command)?;
-    let mut prepared = runtime::Command::prepare(
+    let mut prepared = runtime::Command::prepare_with_env(
         program,
         args.iter().map(|arg| arg.native().into()).collect(),
         &config.root,
         run_dir,
         *timeout_ms,
+        caller_env,
     )
     .map_err(|e| e.to_string())?;
     prepared.cwd = cwd;

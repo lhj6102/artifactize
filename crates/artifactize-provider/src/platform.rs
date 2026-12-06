@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     path::Path,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 pub(crate) mod credential_files;
@@ -24,8 +24,44 @@ pub(crate) fn absolute(path: &Path) -> io::Result<std::path::PathBuf> {
 pub(crate) fn var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
-pub(crate) fn var_text(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+
+type EnvLookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
+
+/// Environment lookup for provider credentials, base URLs and Codex home.
+/// Defaults to this process's environment; callers hosting multiple isolated Runs
+/// supply a per-Run snapshot lookup so credentials and overrides never leak across Runs.
+#[derive(Clone, Default)]
+pub struct Env(Option<Arc<EnvLookup>>);
+
+impl Env {
+    /// Read from the current process's environment.
+    pub fn process() -> Self {
+        Self(None)
+    }
+
+    /// Read from a caller-supplied environment lookup.
+    pub fn custom(lookup: impl Fn(&str) -> Option<OsString> + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(lookup)))
+    }
+
+    pub(crate) fn var(&self, name: &str) -> Option<OsString> {
+        match &self.0 {
+            Some(lookup) => lookup(name),
+            None => var(name),
+        }
+    }
+
+    pub(crate) fn var_text(&self, name: &str) -> Option<String> {
+        self.var(name).and_then(|value| value.into_string().ok())
+    }
+
+    /// The Codex CLI's home: its own `CODEX_HOME`, else `.codex` in the user's home.
+    pub(crate) fn codex_home(&self) -> Option<std::path::PathBuf> {
+        self.var(crate::auth::codex::CODEX_HOME_VARIABLE)
+            .filter(|value| !value.is_empty())
+            .map(env_path)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+    }
 }
 
 pub(crate) fn as_text(value: &OsStr) -> Result<&str, &'static str> {
@@ -42,14 +78,6 @@ pub(crate) fn env_path(value: OsString) -> std::path::PathBuf {
         return path;
     }
     value.into()
-}
-
-/// The Codex CLI's home: its own `CODEX_HOME`, else `.codex` in the user's home.
-pub(crate) fn codex_home() -> Option<std::path::PathBuf> {
-    var(crate::auth::codex::CODEX_HOME_VARIABLE)
-        .filter(|value| !value.is_empty())
-        .map(env_path)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
 }
 
 pub(crate) fn entry_missing(path: &Path) -> bool {

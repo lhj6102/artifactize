@@ -1,7 +1,12 @@
 //! Scoped, sequential Agent reviews with budgets and one tools-disabled result repair, and
 //! follow-ups that continue a saved review's conversation.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::{OsStr, OsString},
+    path::Path,
+    sync::Arc,
+};
 
 mod claude_agent;
 pub mod error;
@@ -87,14 +92,43 @@ pub async fn execute(
     cancellation: CancellationToken,
     tools: &crate::tools::sessions::Sessions,
 ) -> Review {
+    execute_with_env(
+        config,
+        eval,
+        output,
+        state,
+        recorder,
+        cancellation,
+        tools,
+        None,
+    )
+    .await
+}
+
+/// [`execute`] isolated to a Run's captured caller environment instead of this process's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "review configuration, eval target, output/state paths, recorder, cancellation, tool sessions and caller environment"
+)]
+pub(crate) async fn execute_with_env(
+    config: &RepoConfig,
+    eval: &Eval,
+    output: &Path,
+    state: &Path,
+    recorder: &mut Recorder,
+    cancellation: CancellationToken,
+    tools: &crate::tools::sessions::Sessions,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
+) -> Review {
     let Profile::Agent { backend, model, .. } = eval.declaration.profile() else {
         unreachable!("Agent executor requires an Agent profile")
     };
-    let client = llm::route(
+    let client = llm::route_with_env(
         backend,
         Some(state),
         Some(&config.root),
         "for this Agent backend",
+        caller_env.as_ref(),
     )
     .and_then(|route| match route {
         llm::Route::ClaudeAgent => Ok(None),
@@ -110,6 +144,7 @@ pub async fn execute(
                 recorder,
                 cancellation,
                 tools,
+                caller_env,
             )
             .await
         }
@@ -122,6 +157,7 @@ pub async fn execute(
                 recorder,
                 cancellation,
                 tools,
+                caller_env,
             )
             .await
         }
@@ -137,6 +173,10 @@ enum ReviewBackend<'a> {
     Claude,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backend route, review config/eval/output, recorder, cancellation, sessions and caller environment"
+)]
 async fn run_review(
     route: ReviewBackend<'_>,
     config: &RepoConfig,
@@ -145,6 +185,7 @@ async fn run_review(
     recorder: &mut Recorder,
     cancellation: CancellationToken,
     tools: &crate::tools::sessions::Sessions,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Review {
     let mut attempts = Vec::new();
     let result: Result<verdict::ValidatedResult, Failure> = async {
@@ -164,8 +205,13 @@ async fn run_review(
             max_tokens: *max_tokens,
             max_tool_calls: *max_tool_calls,
         }
-        .resolve()?;
-        let registry = Registry::new(config, &eval.id)?.with_sessions(tools);
+        .resolve_with(|name| match caller_env.as_deref() {
+            Some(env) => crate::platform::environment::lookup(env, name).map(OsStr::to_os_string),
+            None => crate::platform::environment::var(name),
+        })?;
+        let registry = Registry::new(config, &eval.id)?
+            .with_sessions(tools)
+            .with_caller_env(caller_env.clone());
         let Prompt { system, text } = prompt_text(eval, &registry);
         let system = match route {
             ReviewBackend::Http(_) => system.to_owned(),
@@ -205,9 +251,10 @@ async fn run_review(
             ReviewBackend::Claude => {
                 harness::claude::review(
                     review,
-                    llm::claude_agent::host(
+                    llm::claude_agent::host_with_env(
                         &crate::platform::temporary_directory(),
                         Some(registry.root()),
+                        caller_env.as_deref(),
                     ),
                     &mut sink,
                 )

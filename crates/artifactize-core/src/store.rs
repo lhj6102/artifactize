@@ -49,6 +49,7 @@ pub(crate) mod reader;
 mod removed;
 pub use removed::retire_removed_signoffs;
 mod requests;
+pub(crate) mod retention;
 pub(crate) use executions::read_profiled_executions;
 pub use executions::{
     Capacity, Claim, Execution, ExecutionOptions, Origin, Producer, Provenance,

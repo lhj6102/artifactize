@@ -439,10 +439,14 @@ async fn release(context: &runs::Context, state: &Path, id: &RunId) -> Result<()
                     changes.next_reconciled().await;
                 }
             }
-            // Terminal state is saved before the durable worker closes its last
-            // connection. Its exact identity must also exit before TempDir drops.
+            // Terminal state is saved before the Verify engine closes its last connection.
+            // Wait for the shared engine to exit only once no other open Runs remain on this state.
             let view = artifactize_core::store::read_run(state, id).await?;
-            if let Some(control) = view.run.control {
+            let other_open = artifactize_core::store::read_open_run_ids(state)
+                .await
+                .map(|ids| !ids.is_empty())
+                .unwrap_or(false);
+            if !other_open && let Some(control) = view.run.control {
                 let owner = match control.worker {
                     runs::Worker::Starting { launcher } => Some(launcher),
                     runs::Worker::Admitted { owner } => Some(owner),

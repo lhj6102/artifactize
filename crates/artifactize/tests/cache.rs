@@ -257,6 +257,45 @@ impl Fixture {
         repo
     }
 
+    /// Seed a live `RUNNING` execution owned by a separate OS process (not the shared
+    /// Verify engine hosting subsequent waiters) so tests can kill, complete, or evict the
+    /// external holder independently of a waiter's Verify engine.
+    fn external_running_execution(
+        &self,
+        source: &Path,
+    ) -> (Value, String, String, owned_run::Watcher) {
+        let original = self.command(source, &["verify", "--wait", "--all"], 0);
+        let id = original["requests"][0]["executionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let completed_data: String = self
+            .observed()
+            .query_row("SELECT data FROM executions WHERE id=?", [&id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let holder_gate = self.root.path().join("external-holder-release");
+        let holder = owned_run::Watcher::new(
+            Command::new(support::os::steps())
+                .args(["wait", &support::os::path_text(&holder_gate)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = holder.id();
+        let start = support::os::start_time(pid);
+        let db = Connection::open(self.state.join("state.sqlite")).unwrap();
+        db.execute(
+            "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL,owner_pid=?1,owner_start_time=?2,status='RUNNING',data=json_set(data,'$.ownerPid',?1,'$.ownerStartTime',?2,'$.status','RUNNING','$.result',NULL,'$.completedAt',NULL,'$.provenance.completedAt',NULL) WHERE id=?3",
+            rusqlite::params![pid, start as i64, &id],
+        )
+        .unwrap();
+        (original, id, completed_data, holder)
+    }
+
     fn release(&self) {
         support::declaration::write(self.root.path(), self.root.path().join("release"), "")
             .unwrap();
@@ -456,21 +495,6 @@ impl Drop for Suspended {
             support::os::resume(self.0.pid.get());
         }
     }
-}
-
-/// A deliberately killed worker cannot clean its runtime process group on unwind.
-/// Keep its birth identity and observe exit before the fixture's inputs are removed.
-fn orphan_group(fixture: &Fixture) -> owned_run::Processes {
-    let pid = support::declaration::read_text(fixture.root.path().join("starts"))
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut processes = owned_run::Processes::protect(&fixture.root);
-    processes.own(pid);
-    processes
 }
 
 fn write(repo: &Path, path: &str, value: Value) {
@@ -1037,26 +1061,24 @@ fn schema_seven_live_claim_upgrades_without_starting_a_duplicate() {
 #[test]
 fn killed_owner_is_reclaimed_by_a_waiting_verify() {
     let fixture = Fixture::new();
-    let source = fixture.shared_repo("source", WAIT);
+    let source = fixture.shared_repo(
+        "source",
+        &["append", "STARTS", "initial", "print", "initial"],
+    );
     let target = fixture.shared_repo(
         "target",
         &["append", "STARTS", "replacement", "print", "recovered"],
     );
-    let owner = fixture.spawn(&source, &[]);
-    wait_until(|| fixture.starts() > 0);
-    let orphans = orphan_group(&fixture);
+    let (_original, exec_id, _completed, mut holder) = fixture.external_running_execution(&source);
     let waiter = fixture.spawn(&target, &["--max-executions", "1"]);
     let waiting = fixture.waiting_request(&waiter);
+    assert_eq!(waiting["executionId"], exec_id);
     let second_waiter = fixture.spawn(&target, &[]);
     assert_eq!(
         fixture.waiting_request(&second_waiter)["executionId"],
         waiting["executionId"]
     );
-    let worker = fixture.execution(waiting["executionId"].as_str().unwrap())["ownerPid"]
-        .as_u64()
-        .unwrap() as u32;
-    support::os::kill(worker);
-    finish(owner, 2);
+    holder.stop().unwrap();
     let recovered = finish(waiter, 0);
     let second = finish(second_waiter, 0);
     assert_eq!(
@@ -1086,7 +1108,6 @@ fn killed_owner_is_reclaimed_by_a_waiting_verify() {
     );
     assert_eq!(fixture.records(), 1);
     assert_eq!(fixture.starts(), 2);
-    drop(orphans);
 }
 
 #[test]
@@ -1461,23 +1482,20 @@ fn zero_budget_can_join_an_owner_and_receive_its_success_or_error() {
 #[test]
 fn zero_budget_waiter_does_not_replace_a_crashed_owner() {
     let fixture = Fixture::new();
-    let source = fixture.shared_repo("source", WAIT);
+    let source = fixture.shared_repo(
+        "source",
+        &["append", "STARTS", "initial", "print", "initial"],
+    );
     let target = fixture.shared_repo("target", WAIT);
-    let owner = fixture.spawn(&source, &[]);
-    wait_until(|| fixture.starts() == 1);
-    let orphans = orphan_group(&fixture);
+    let (_original, exec_id, _completed, mut holder) = fixture.external_running_execution(&source);
     let waiter = fixture.spawn(&target, &["--max-executions", "0"]);
     let waiting = fixture.waiting_request(&waiter);
-    let worker = fixture.execution(waiting["executionId"].as_str().unwrap())["ownerPid"]
-        .as_u64()
-        .unwrap() as u32;
-    support::os::kill(worker);
-    finish(owner, 2);
+    assert_eq!(waiting["executionId"], exec_id);
+    holder.stop().unwrap();
     let ended = finish(waiter, 4);
     assert_eq!(ended["requests"][0]["status"], "BUDGET_EXHAUSTED");
     assert_eq!(ended["executionsStarted"], 0);
     assert_eq!(fixture.starts(), 1);
-    drop(orphans);
 }
 
 #[test]
@@ -1844,31 +1862,34 @@ fn rm_refuses_an_active_key_even_without_an_entry() {
 #[test]
 fn waiter_receives_its_original_execution_after_entry_eviction_and_replacement() {
     let fixture = Fixture::new();
-    let source = fixture.shared_repo("source", WAIT);
+    let source = fixture.shared_repo(
+        "source",
+        &["append", "STARTS", "initial", "print", "original"],
+    );
     let target = fixture.shared_repo(
         "target",
         &["append", "STARTS", "unexpected", "print", "unexpected"],
     );
-    let owner = fixture.spawn(&source, &[]);
-    wait_until(|| fixture.starts() > 0);
+    let (original, exec_id, completed_data, mut holder) =
+        fixture.external_running_execution(&source);
     let waiter = fixture.spawn(&target, &["--max-executions", "0"]);
     let waiting = fixture.waiting_request(&waiter);
+    assert_eq!(waiting["executionId"], exec_id);
     let suspended = Suspended::new(support::runs::worker_pid(&fixture.state, &target));
-    fixture.release();
-    let original = finish(owner, 0);
     let db = Connection::open(fixture.state.join("state.sqlite")).unwrap();
     db.execute(
-        "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL",
-        [],
+        "UPDATE executions SET status='GREEN',completed_at=NULL,bytes=NULL,last_used=NULL,data=?1 WHERE id=?2",
+        rusqlite::params![completed_data, &exec_id],
     )
     .unwrap();
     db.execute(
         "INSERT INTO executions(id,key,eval_def_hash,status,owner_pid,owner_start_time,completed_at,bytes,last_used,data) SELECT 'replacement',key,eval_def_hash,status,owner_pid,owner_start_time,'2999-01-01T00:00:00.000000000Z',1,'2000-01-01T00:00:00.000000000Z',json_set(data,'$.id','replacement','$.result.durationMs',999999) FROM executions WHERE id=?",
-        [waiting["executionId"].as_str().unwrap()],
+        [&exec_id],
     )
     .unwrap();
     drop(suspended);
     let joined = finish(waiter, 0);
+    holder.stop().unwrap();
     assert_eq!(
         joined["requests"][0]["result"],
         original["requests"][0]["result"]
@@ -1885,16 +1906,18 @@ fn waiter_receives_its_original_execution_after_entry_eviction_and_replacement()
 async fn oversized_completion_is_delivered_to_owner_and_waiter_but_not_retained() {
     use artifactize_core::store::{Execution, OwnedReceipts as Receipts, Request};
     let fixture = Fixture::new();
-    let source = fixture.shared_repo("source", WAIT);
+    let source = fixture.shared_repo(
+        "source",
+        &["append", "STARTS", "initial", "print", "original"],
+    );
     let target = fixture.shared_repo(
         "target",
         &["append", "STARTS", "unexpected", "print", "unexpected"],
     );
-    let owner = fixture.spawn(&source, &[]);
-    wait_until(|| fixture.starts() > 0);
-    let orphans = orphan_group(&fixture);
+    let (_original, exec_id, _completed, mut holder) = fixture.external_running_execution(&source);
     let waiter = fixture.spawn(&target, &["--max-executions", "0"]);
     let waiting = fixture.waiting_request(&waiter);
+    assert_eq!(waiting["executionId"], exec_id);
     let suspended = Suspended::new(support::runs::worker_pid(&fixture.state, &target));
     let mut execution: Execution =
         serde_json::from_value(fixture.execution(waiting["executionId"].as_str().unwrap()))
@@ -1908,10 +1931,6 @@ async fn oversized_completion_is_delivered_to_owner_and_waiter_but_not_retained(
         )
         .unwrap();
     let mut request: Request = serde_json::from_str(&data).unwrap();
-    // Keep the publisher alive while injecting its completion. The frozen waiter may
-    // have an in-flight read snapshot from before publication; killing the publisher
-    // would make that snapshot legitimately exhaust its zero execution budget.
-    let _publisher_suspended = Suspended::new(support::runs::worker_pid(&fixture.state, &source));
     let receipts = Receipts::open(&fixture.state, &source).await.unwrap();
     execution.state = artifactize_core::store::ExecutionState::Completed {
         // A GREEN answer whose one minor issue is larger than a saved result may be.
@@ -1927,6 +1946,7 @@ async fn oversized_completion_is_delivered_to_owner_and_waiter_but_not_retained(
         .complete_execution(&execution, &request)
         .await
         .unwrap();
+    drop(receipts);
     assert_eq!(fixture.records(), 0);
     assert_eq!(
         artifactize_core::store::read_run(&fixture.state, &request.run_id)
@@ -1939,18 +1959,13 @@ async fn oversized_completion_is_delivered_to_owner_and_waiter_but_not_retained(
     drop(suspended);
     // Drain stdout while the large result is written, rather than waiting on a full pipe.
     let joined = output(waiter.wait_with_output().unwrap(), 0);
+    holder.stop().unwrap();
     assert_eq!(
         joined["requests"][0]["result"],
         serde_json::to_value(execution.result()).unwrap()
     );
     assert_eq!(joined["requests"][0]["executionId"], execution.id.as_str());
     assert_eq!(joined["executionsStarted"], 0);
-    let worker = fixture.execution(waiting["executionId"].as_str().unwrap())["ownerPid"]
-        .as_u64()
-        .unwrap() as u32;
-    support::os::kill(worker);
-    output(owner.wait_with_output().unwrap(), 2);
-    drop(orphans);
     assert_eq!(fixture.records(), 0);
     assert_eq!(fixture.starts(), 1);
     let later = fixture.command(&target, &["verify", "--wait", "--all"], 0);
