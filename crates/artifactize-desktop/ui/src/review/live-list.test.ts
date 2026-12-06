@@ -17,7 +17,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 const launch: LaunchView = { mode: "review", state: "/state", reviewer: "alice", request: null, graphBranch: null };
 
 const row = (id: string, claimant: string | null = null): ReviewMatch => ({
-  id, target: { run: `run-${id}`, node: "e:release/signoff" }, title: "release/signoff", eval: `${id}/signoff`,
+  id, target: { run: `run-${id}`, node: "e:release/signoff" }, waitingRuns: [`run-${id}`], title: "release/signoff", eval: `${id}/signoff`,
   worktree: `/${id}`, project: id, projectKey: `/${id}`, branch: "main", age: "now",
   mark: { status: "WAITING_HUMAN", glyph: "▶" }, claimant, mine: false,
 });

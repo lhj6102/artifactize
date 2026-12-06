@@ -1621,6 +1621,8 @@ export type HumanView = {
 	/**  Draft and Tool log events use this original request ID, including for followers. */
 	owner: string,
 	target: ReviewTarget,
+	/**  Distinct Runs currently waiting on this Human execution, newest first. */
+	waitingRuns: string[],
 	notes: string | null,
 	title: string,
 	/**  The Artifact the reviewed eval belongs to: its tools come first. */
@@ -1950,6 +1952,8 @@ export type ReviewDraft = {
 export type ReviewMatch = {
 	id: string,
 	target: ReviewTarget,
+	/**  Distinct Runs currently waiting on this Human execution, newest first. */
+	waitingRuns: string[],
 	title: string,
 	eval: string,
 	worktree: PathKey,

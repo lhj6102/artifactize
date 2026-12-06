@@ -12,21 +12,16 @@ use artifactize_core::{
     types::{FailureCode, RequestStatus, RunId, RunStatus},
 };
 use serde_json::json;
-use std::{fs, time::Duration};
+use std::{fs, future::ready, time::Duration};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-async fn library_wait_for_action_returns_failure_early_and_never_owns_the_run() {
+async fn library_action_wait_returns_a_failure_while_other_work_is_running() {
     let project = Project::new();
-    // Let the 40-second observer deadline expire before either gated runtime can time out.
-    fn gated(action: &str) -> String {
-        const RUNTIME_WATCHDOG_MS: u64 = 90_000;
-        runtime("check", action).replace(") =", &format!(", timeout_ms = {RUNTIME_WATCHDOG_MS}) ="))
-    }
-    let failing = artifact("bad", &gated("gate-first-red"));
-    let slower = artifact("slow", &gated("gate"));
-    project.declare(&format!("{failing}{slower}"));
+    let failing = artifact("bad", &runtime("check", "gate-first-red"));
+    let running = artifact("slow", &runtime("check", "gate"));
+    project.declare(&format!("{failing}{running}"));
     let context = project.context();
     let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
         .await
@@ -40,69 +35,229 @@ async fn library_wait_for_action_returns_failure_early_and_never_owns_the_run() 
     })
     .await;
 
-    let cancel = CancellationToken::new();
-    let observing =
-        runs::wait_for_action(&context, &run, runs::ActionWaitBound::Task, cancel.clone());
-    tokio::pin!(observing);
+    let observe = runs::wait_for_action(
+        &context,
+        &run,
+        runs::ActionWaitBound::Task,
+        CancellationToken::new(),
+    );
+    tokio::pin!(observe);
     tokio::select! {
         biased;
-        result = &mut observing => panic!("both workers are held: {result:?}"),
-        () = tokio::task::yield_now() => cancel.cancel(),
+        result = &mut observe => panic!("LIB-WAIT-FOR-ACTION: returned before failure: {result:?}"),
+        () = ready(()) => fs::write(project.repo.join("release-first"), "release").unwrap(),
     }
-    assert!(
-        tokio::time::timeout(WATCHDOG, observing)
-            .await
-            .unwrap()
-            .is_err()
-    );
+    let summary = tokio::time::timeout(WATCHDOG, observe)
+        .await
+        .expect("LIB-WAIT-FOR-ACTION: failure returns without releasing the other eval")
+        .unwrap();
+    assert_eq!(summary.run, run);
+    assert_eq!(summary.action, Some(runs::Action::RequestFailed));
+    assert_eq!(summary.state, runs::State::Running);
+    assert_eq!(summary.counts.get(&RequestStatus::Running), Some(&1));
+    let [failed] = summary.requests_needing_action.as_slice() else {
+        panic!("LIB-WAIT-FOR-ACTION: expected only the failed request: {summary:?}");
+    };
+    assert_eq!(failed.eval, "bad/check");
+    assert!(matches!(failed.status, runs::ActionStatus::Red));
 
-    // The public inline bound expires while both real workers are gated by this fixture.
-    let latest = tokio::time::timeout(
+    project.release();
+    let settled = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(settled.state, runs::State::Red);
+    let summary = tokio::time::timeout(
         WATCHDOG,
         runs::wait_for_action(
             &context,
             &run,
-            runs::ActionWaitBound::Inline,
+            runs::ActionWaitBound::Task,
             CancellationToken::new(),
         ),
     )
     .await
-    .unwrap()
+    .expect("LIB-WAIT-FOR-ACTION: a fresh observer sees the failed Run has settled")
     .unwrap();
-    assert_eq!(latest.action, None);
-    assert_eq!(latest.state, runs::State::Running);
-    assert_eq!(latest.counts.get(&RequestStatus::Running), Some(&2));
+    assert_eq!(summary.run, run);
+    assert_eq!(summary.state, runs::State::Red);
+    assert_eq!(summary.action, Some(runs::Action::Settled));
+}
 
-    let observe = || {
-        tokio::time::timeout(
-            WATCHDOG,
-            runs::wait_for_action(
-                &context,
-                &run,
-                runs::ActionWaitBound::Task,
-                CancellationToken::new(),
-            ),
-        )
-    };
-    fs::write(project.repo.join("release-first"), "release").unwrap();
-    let failed = observe().await.unwrap().unwrap();
-    assert_eq!(failed.action, Some(runs::Action::RequestFailed));
-    assert_eq!(failed.state, runs::State::Running);
-    let [request] = failed.requests_needing_action.as_slice() else {
-        panic!("one failing request")
-    };
-    assert_eq!(request.eval, "bad/check");
-    assert!(matches!(request.status, runs::ActionStatus::Red));
-    assert_eq!(failed.counts.get(&RequestStatus::Running), Some(&1));
+#[tokio::test]
+async fn library_action_wait_returns_when_only_a_signoff_remains() {
+    let project = Project::new();
+    let running = artifact("slow", &runtime("check", "gate"));
+    let signoff = artifact(
+        "review",
+        r#"eval sign : human = {
+            title = "Review"
+            instruction = "Inspect @{artf slow}."
+        }"#,
+    );
+    project.declare(&format!("{running}{signoff}"));
+    // Keep the unanswered sign-off open past the observer's watchdog.
+    Limits::set_signoff_idle_grace(&project.state, Duration::from_secs(600)).unwrap();
+    let context = project.context();
+    let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    project.ready().await;
 
-    project.release();
-    let ended = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+    let observe = runs::wait_for_action(
+        &context,
+        &run,
+        runs::ActionWaitBound::Task,
+        CancellationToken::new(),
+    );
+    tokio::pin!(observe);
+    tokio::select! {
+        biased;
+        result = &mut observe => panic!("LIB-WAIT-FOR-ACTION: returned with work still running: {result:?}"),
+        () = ready(()) => project.release(),
+    }
+    let summary = tokio::time::timeout(WATCHDOG, observe)
+        .await
+        .expect("LIB-WAIT-FOR-ACTION: only sign-offs remain; the observer must return")
+        .unwrap();
+    assert_eq!(summary.run, run);
+    assert_eq!(summary.action, Some(runs::Action::NoMachineWork));
+    assert_eq!(summary.state, runs::State::WaitingHuman);
+    assert_eq!(
+        summary.counts,
+        [(RequestStatus::Green, 1), (RequestStatus::Deferred, 1)].into()
+    );
+    let [signoff] = summary.waiting_signoffs.as_slice() else {
+        panic!("LIB-RUN-SUMMARY: expected the pending sign-off: {summary:?}");
+    };
+    assert_eq!(signoff.eval, "review/sign");
+    assert!(matches!(signoff.status, runs::SignoffStatus::Deferred));
+
+    runs::cancel(&context, &run).await.unwrap();
+    let settled = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(ended.state, runs::State::Red);
-    let settled = observe().await.unwrap().unwrap();
+    assert_eq!(settled.state, runs::State::Cancelled);
+}
+
+#[tokio::test]
+async fn library_action_wait_returns_the_latest_summary_at_its_bound() {
+    let project = Project::new();
+    let first = artifact("first", &runtime("check", "gate-first"));
+    let running = artifact("slow", &runtime("check", "gate"));
+    project.declare(&format!("{first}{running}"));
+    let context = project.context();
+    let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    project.ready().await;
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready-first"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
+    let initial = runs::summary(&context, &run).await.unwrap();
+    assert_eq!(initial.counts, [(RequestStatus::Running, 2)].into());
+    assert_eq!(initial.action, None);
+
+    let observe = runs::wait_for_action(
+        &context,
+        &run,
+        runs::ActionWaitBound::Inline,
+        CancellationToken::new(),
+    );
+    tokio::pin!(observe);
+    tokio::select! {
+        biased;
+        result = &mut observe => panic!("LIB-WAIT-FOR-ACTION: returned before expiry or action: {result:?}"),
+        () = async {
+            fs::write(project.repo.join("release-first"), "release").unwrap();
+            until(|| async {
+                let current = runs::summary(&context, &run).await.unwrap();
+                (current.counts.get(&RequestStatus::Green) == Some(&1)).then_some(())
+            }).await;
+        } => {},
+    }
+
+    // Move only the library observer's clock, not the separate engine process or its fixture.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(runs::INLINE_WAIT_SECONDS)).await;
+    tokio::time::resume();
+    let summary = tokio::time::timeout(WATCHDOG, observe)
+        .await
+        .expect("LIB-WAIT-FOR-ACTION: the bounded observer must return without an action")
+        .unwrap();
+    assert_eq!(summary.run, run);
+    assert_eq!(summary.state, runs::State::Running);
+    assert_eq!(summary.action, None);
+    assert_eq!(
+        summary.counts,
+        [(RequestStatus::Green, 1), (RequestStatus::Running, 1)].into(),
+        "LIB-WAIT-FOR-ACTION: expiry returns the changed state, not the opening snapshot"
+    );
+
+    project.release();
+    let settled = runs::wait(&context, &run, Some(WATCHDOG), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(settled.state, runs::State::Green);
+}
+
+#[tokio::test]
+async fn cancelling_or_dropping_a_library_action_wait_leaves_the_run_active() {
+    let project = Project::new();
+    project.gate();
+    let context = project.context();
+    let run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    project.ready().await;
+
+    for cancel in [true, false] {
+        let token = CancellationToken::new();
+        {
+            let observe =
+                runs::wait_for_action(&context, &run, runs::ActionWaitBound::Task, token.clone());
+            tokio::pin!(observe);
+            tokio::select! {
+                biased;
+                result = &mut observe => panic!("LIB-WAIT-FOR-ACTION: returned while the only eval is gated: {result:?}"),
+                before = runs::summary(&context, &run) => {
+                    assert_eq!(before.unwrap().counts.get(&RequestStatus::Running), Some(&1));
+                },
+            }
+            if cancel {
+                token.cancel();
+                tokio::time::timeout(WATCHDOG, observe)
+                    .await
+                    .expect("LIB-WAIT-FOR-ACTION: cancelling the observer ends the wait")
+                    .expect_err("LIB-WAIT-FOR-ACTION: the wait reports cancellation");
+            }
+        } // The second observer's polled future is dropped with its token still live.
+        let active = runs::summary(&context, &run).await.unwrap();
+        assert_eq!(active.state, runs::State::Running);
+        assert_eq!(active.counts.get(&RequestStatus::Running), Some(&1));
+    }
+
+    project.release();
+    let settled = tokio::time::timeout(
+        WATCHDOG,
+        runs::wait_for_action(
+            &context,
+            &run,
+            runs::ActionWaitBound::Task,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("LIB-WAIT-FOR-ACTION: a fresh observer sees the Run finish")
+    .unwrap();
+    assert_eq!(settled.run, run);
+    assert_eq!(settled.state, runs::State::Green);
     assert_eq!(settled.action, Some(runs::Action::Settled));
-    assert_eq!(settled.state, runs::State::Red);
 }
 
 #[tokio::test]
@@ -1002,7 +1157,8 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
     tokio::time::timeout(WATCHDOG, async {
         loop {
             changes.next_reconciled().await;
-            let review::Review { exact, owner } = review::read(&project.state, &id).await.unwrap();
+            let review::Review { exact, owner, .. } =
+                review::read(&project.state, &id).await.unwrap();
             if exact.request.id == id
                 && owner.request.status().is_human_wait()
                 && owner.claim.as_ref() == Some(&claim)
@@ -1393,4 +1549,197 @@ async fn assert_not_mcp_over_http(url: &url::Url, token: &str) {
             "MCP-STANDARD: team review store is not an alternate MCP transport at {method} {route}: {reply}"
         );
     }
+}
+
+#[tokio::test]
+async fn human_signoff_does_not_join_failed_owner_and_review_groups_waiting_runs() {
+    let project = Project::new();
+    project.declare(
+        r#"
+        tool contract = { human preview = builtin(op = "read", args = ["@{path self}"]) }
+        artf app : files & contract = {
+            path = "content.txt"
+            eval sign : human = {
+                title = "Review contract input"
+                instruction = "Read the contract input."
+            }
+        }
+    "#,
+    );
+    Limits::set_signoff_idle_grace(&project.state, Duration::from_secs(600)).unwrap();
+    let context = project.context();
+
+    // Run 1 starts the Human sign-off and Run 2 joins Run 1's live Human execution.
+    let failed_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let first_execution_id = until(|| async {
+        let view = runs::view(&context, &failed_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .and_then(|request| request.execution_id.clone())
+    })
+    .await;
+
+    let second_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let joined_before_cancel = until(|| async {
+        let view = runs::view(&context, &second_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        joined_before_cancel.execution_id.as_ref(),
+        Some(&first_execution_id),
+        "VE-STATE-SHARED: concurrent Runs with the same reuse key join the active Human execution"
+    );
+
+    // Cancelling Run 1 settles Run 1 as ERROR and closes its execution, while Run 2 moves to a
+    // fresh live Human execution rather than inheriting Run 1's error.
+    runs::cancel(&context, &failed_run).await.unwrap();
+    let _failed_view = until(|| async {
+        let view = runs::view(&context, &failed_run).await.unwrap();
+        (view.run.status() == RunStatus::Error
+            && view
+                .requests
+                .first()
+                .is_some_and(|request| request.status() == RequestStatus::Error))
+        .then_some(view)
+    })
+    .await;
+    let second_after_cancel = until(|| async {
+        let view = runs::view(&context, &second_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| {
+                request.status().is_human_wait()
+                    && request.execution_id.as_ref() != Some(&first_execution_id)
+            })
+            .cloned()
+    })
+    .await;
+    let live_execution_id = second_after_cancel
+        .execution_id
+        .clone()
+        .expect("VE-UNCHANGED: surviving follower moves to a live Human execution");
+    assert_ne!(
+        live_execution_id, first_execution_id,
+        "VE-UNCHANGED: surviving follower no longer references the failed owner's execution"
+    );
+
+    // Run 3 with the same reuse key joins the surviving live Human execution, not Run 1's failed one.
+    let third_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let third_waiting = until(|| async {
+        let view = runs::view(&context, &third_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        third_waiting.execution_id.as_ref(),
+        Some(&live_execution_id),
+        "VE-STATE-SHARED: a new Run after owner ERROR joins the live Human execution, not the failed one"
+    );
+
+    // Review lists one item per waiting Human execution with all waiting Runs attached.
+    let query = review::search::DEFAULT.parse().unwrap();
+    let reviewer = "contract-reviewer".parse().unwrap();
+    let found = review::search::search(&project.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.requests.len(),
+        1,
+        "VE-STATE-SHARED: Review lists one waiting Human review per reuse key, not one row per Run"
+    );
+    let (listed_view, listed_entry) = &found.requests[0];
+    assert_eq!(
+        listed_view.request.id, second_after_cancel.id,
+        "VE-STATE-SHARED: Review lists the live owning request"
+    );
+    assert!(
+        listed_entry.waiting_runs.contains(&second_run)
+            && listed_entry.waiting_runs.contains(&third_run)
+            && !listed_entry.waiting_runs.contains(&failed_run),
+        "VE-STATE-SHARED: grouped Review entry lists every waiting Run and excludes the failed Run: {:?}",
+        listed_entry.waiting_runs
+    );
+
+    // Opening the follower directly resolves to the live owner and reports both waiting Runs.
+    let opened = review::read(&project.state, &third_waiting.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.owner.request.id, second_after_cancel.id,
+        "LIB-OWNS-FLOWS: opening a joined follower resolves to the live owning request"
+    );
+    assert!(
+        opened.waiting_runs.contains(&second_run)
+            && opened.waiting_runs.contains(&third_run)
+            && !opened.waiting_runs.contains(&failed_run),
+        "VE-STATE-SHARED: review::read reports the waiting Runs for the shared execution: {:?}",
+        opened.waiting_runs
+    );
+
+    // Follow claim through Subscription, then submit once and verify every waiting Run settles GREEN.
+    let mut changes = Subscription::new(&project.state).await;
+    let claim = human::claim_request(&project.state, &listed_view.request.id, &reviewer)
+        .await
+        .unwrap();
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let current = review::read(&project.state, &third_waiting.id)
+                .await
+                .unwrap();
+            if current.owner.claim.as_ref() == Some(&claim) {
+                break;
+            }
+            changes.next_reconciled().await;
+        }
+    })
+    .await
+    .expect("LIB-FOLLOW: follower observes the claim on its live owner through state changes");
+    changes.close().await.unwrap();
+
+    let answer = human::Submission::new(Verdict::Green, vec![]).unwrap();
+    human::submit_and_publish(
+        &project.state,
+        &listed_view.request.id,
+        &reviewer,
+        &answer,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    for waiting_run in [&second_run, &third_run] {
+        let _settled = until(|| async {
+            let view = runs::view(&context, waiting_run).await.unwrap();
+            (view.run.status() == RunStatus::Green
+                && view
+                    .requests
+                    .first()
+                    .is_some_and(|request| request.status() == RequestStatus::Green))
+            .then_some(view)
+        })
+        .await;
+    }
+    let after = review::search::search(&project.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert!(
+        after.requests.is_empty(),
+        "VE-UNCHANGED: recording the Human result once clears the grouped waiting review"
+    );
 }

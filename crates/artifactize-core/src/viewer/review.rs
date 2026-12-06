@@ -44,7 +44,7 @@ pub async fn review_scope(
     shown: &RequestId,
     reviewer: &ReviewerId,
 ) -> Result<Option<ReviewScope>, String> {
-    let review::Review { exact, owner } = review::read(state, shown).await?;
+    let review::Review { exact, owner, .. } = review::read(state, shown).await?;
     if review::review_refusal(Some(&owner), reviewer).is_some() {
         return Ok(None);
     }

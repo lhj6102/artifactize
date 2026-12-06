@@ -36,6 +36,8 @@ impl From<artifactize_core::review::Target> for ReviewTarget {
 pub struct ReviewMatch {
     pub id: RequestKey,
     pub target: ReviewTarget,
+    /// Distinct Runs currently waiting on this Human execution, newest first.
+    pub waiting_runs: Vec<RunKey>,
     pub title: String,
     pub eval: String,
     pub worktree: PathKey,
@@ -104,6 +106,7 @@ async fn search_page(app: &App, parsed: &search::Query, start: u32) -> Result<Re
             ReviewMatch {
                 id: request.id.clone().into(),
                 target: artifactize_core::review::Target::from(request.as_ref()).into(),
+                waiting_runs: entry.waiting_runs.into_iter().map(Into::into).collect(),
                 title: request.title.clone(),
                 eval: entry.eval,
                 worktree: PathKey::new(&entry.repository),

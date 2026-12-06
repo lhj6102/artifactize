@@ -4,6 +4,7 @@ import { fill, press } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
 
 const MAIN = `main[aria-label="Chat"]:not([hidden]) section[aria-label="Chat's main area"]`;
+const SESSION_TABS = `${MAIN} > header [role="tablist"][aria-label="Session view"]`;
 const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
 /** What waits above the composer's text, apart from what sent messages show in the log. */
@@ -11,6 +12,8 @@ const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 /** A first question or permission can follow ACP initialize (15 s) plus session/open (30 s),
  * including the admitted executable rechecks before those requests reach the agent. */
 export const ACP_START_TIMEOUT = 60_000;
+/** Import first re-lists the saved session and then initializes a separate agent to replay it. */
+const ACP_IMPORT_TIMEOUT = 2 * ACP_START_TIMEOUT;
 /** A permission card: its status, its option buttons, the diffs it shows, and whether it is
  * folded to its one line, as a settled card is. */
 type PermissionCard = { status: string; options: string[]; diffs: string[]; folded: boolean };
@@ -87,7 +90,7 @@ export class Chat {
   }
 
   private viewTab(view: "Conversation" | "Graph") {
-    return this.browser.$(`${MAIN} > header [role="tablist"][aria-label="Session view"]`).$(`[role="tab"]=${view}`);
+    return this.browser.$(SESSION_TABS).$(`[role="tab"]=${view}`);
   }
 
   /** Move the shown session through its Move tool to the checkout `checkout` (as the dialog
@@ -224,7 +227,12 @@ export class Chat {
     await row.waitForEnabled({ timeoutMsg: `the agent's saved session ${title} was listed` });
     if (!(await row.getText()).includes(agent)) throw new Error(`The ${title} row does not name ${agent}`);
     await row.click();
-    await this.viewShown("Conversation");
+    await holds(this.browser, () => this.browser.execute((name, tabs) => {
+      const selected = document.querySelector('[aria-label="Chats"] button.session[aria-current="true"] .title');
+      const tab = document.querySelector<HTMLElement>(`${tabs} [role="tab"][aria-selected="true"]`);
+      return selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
+        && tab.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }, title, SESSION_TABS), `the saved session ${title} is selected and shows its Conversation`, ACP_IMPORT_TIMEOUT);
   }
 
   /** The branch New chat's dialog shows chosen, if it is open. */
