@@ -427,6 +427,12 @@ async function reviewLoop(candidate: Candidate, work: string): Promise<Recording
       for (const [index, fails] of FAILS.entries()) {
         const lights = planned(bugs);
         const last = fails.length === 0;
+        // record() needs LIVE_FRAMES frames of this Run in progress. No try is fully reused: the
+        // first runs everything, and each later one runs again what the fix before it changed
+        // (the last runs release, whose BUG try 3 found). Each such check takes its seconds, so
+        // its Artifact is seen waiting or running for at least that long.
+        const runs = LOOP.flatMap((artifact) => artifact.evals.map(([check]) => `${artifact.name}/${check}`)).filter((id) => !reusable.has(id));
+        if (runs.length === 0) throw new Error(`try ${index + 1} would reuse every eval, so no frame could show it in progress`);
         const frames = join(work, `loop-${index + 1}`);
         mkdirSync(frames);
         const started = run(candidate.cli, ["--repo", fixture.repo, "--state-dir", fixture.state, "verify", "--all", "--json"], { env: { ...env } });
