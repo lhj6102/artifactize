@@ -323,7 +323,14 @@ impl Scheduler<'_, '_> {
                         .iter_mut()
                         .find(|saved| saved.id == request.id && saved.status().is_human_wait())
                     {
-                        evidence.insert(request.eval_id.clone(), settled(&request));
+                        if matches!(
+                            request.status(),
+                            crate::types::RequestStatus::Green
+                                | crate::types::RequestStatus::Red
+                                | crate::types::RequestStatus::Error
+                        ) {
+                            evidence.insert(request.eval_id.clone(), settled(&request));
+                        }
                         *saved = request;
                     }
                 }

@@ -895,7 +895,8 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
     tokio::time::timeout(WATCHDOG, async {
         loop {
             changes.next_reconciled().await;
-            let review::Review { exact, owner } = review::read(&project.state, &id).await.unwrap();
+            let review::Review { exact, owner, .. } =
+                review::read(&project.state, &id).await.unwrap();
             if exact.request.id == id
                 && owner.request.status().is_human_wait()
                 && owner.claim.as_ref() == Some(&claim)
@@ -1286,4 +1287,197 @@ async fn assert_not_mcp_over_http(url: &url::Url, token: &str) {
             "MCP-STANDARD: team review store is not an alternate MCP transport at {method} {route}: {reply}"
         );
     }
+}
+
+#[tokio::test]
+async fn human_signoff_does_not_join_failed_owner_and_review_groups_waiting_runs() {
+    let project = Project::new();
+    project.declare(
+        r#"
+        tool contract = { human preview = builtin(op = "read", args = ["@{path self}"]) }
+        artf app : files & contract = {
+            path = "content.txt"
+            eval sign : human = {
+                title = "Review contract input"
+                instruction = "Read the contract input."
+            }
+        }
+    "#,
+    );
+    Limits::set_signoff_idle_grace(&project.state, Duration::from_secs(600)).unwrap();
+    let context = project.context();
+
+    // Run 1 starts the Human sign-off and Run 2 joins Run 1's live Human execution.
+    let failed_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let first_execution_id = until(|| async {
+        let view = runs::view(&context, &failed_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .and_then(|request| request.execution_id.clone())
+    })
+    .await;
+
+    let second_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let joined_before_cancel = until(|| async {
+        let view = runs::view(&context, &second_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        joined_before_cancel.execution_id.as_ref(),
+        Some(&first_execution_id),
+        "VE-STATE-SHARED: concurrent Runs with the same reuse key join the active Human execution"
+    );
+
+    // Cancelling Run 1 settles Run 1 as ERROR and closes its execution, while Run 2 moves to a
+    // fresh live Human execution rather than inheriting Run 1's error.
+    runs::cancel(&context, &failed_run).await.unwrap();
+    let _failed_view = until(|| async {
+        let view = runs::view(&context, &failed_run).await.unwrap();
+        (view.run.status() == RunStatus::Error
+            && view
+                .requests
+                .first()
+                .is_some_and(|request| request.status() == RequestStatus::Error))
+        .then_some(view)
+    })
+    .await;
+    let second_after_cancel = until(|| async {
+        let view = runs::view(&context, &second_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| {
+                request.status().is_human_wait()
+                    && request.execution_id.as_ref() != Some(&first_execution_id)
+            })
+            .cloned()
+    })
+    .await;
+    let live_execution_id = second_after_cancel
+        .execution_id
+        .clone()
+        .expect("VE-UNCHANGED: surviving follower moves to a live Human execution");
+    assert_ne!(
+        live_execution_id, first_execution_id,
+        "VE-UNCHANGED: surviving follower no longer references the failed owner's execution"
+    );
+
+    // Run 3 with the same reuse key joins the surviving live Human execution, not Run 1's failed one.
+    let third_run = runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
+        .await
+        .unwrap()
+        .run;
+    let third_waiting = until(|| async {
+        let view = runs::view(&context, &third_run).await.unwrap();
+        view.requests
+            .first()
+            .filter(|request| request.status().is_human_wait())
+            .cloned()
+    })
+    .await;
+    assert_eq!(
+        third_waiting.execution_id.as_ref(),
+        Some(&live_execution_id),
+        "VE-STATE-SHARED: a new Run after owner ERROR joins the live Human execution, not the failed one"
+    );
+
+    // Review lists one item per waiting Human execution with all waiting Runs attached.
+    let query = review::search::DEFAULT.parse().unwrap();
+    let reviewer = "contract-reviewer".parse().unwrap();
+    let found = review::search::search(&project.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.requests.len(),
+        1,
+        "VE-STATE-SHARED: Review lists one waiting Human review per reuse key, not one row per Run"
+    );
+    let (listed_view, listed_entry) = &found.requests[0];
+    assert_eq!(
+        listed_view.request.id, second_after_cancel.id,
+        "VE-STATE-SHARED: Review lists the live owning request"
+    );
+    assert!(
+        listed_entry.waiting_runs.contains(&second_run)
+            && listed_entry.waiting_runs.contains(&third_run)
+            && !listed_entry.waiting_runs.contains(&failed_run),
+        "VE-STATE-SHARED: grouped Review entry lists every waiting Run and excludes the failed Run: {:?}",
+        listed_entry.waiting_runs
+    );
+
+    // Opening the follower directly resolves to the live owner and reports both waiting Runs.
+    let opened = review::read(&project.state, &third_waiting.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.owner.request.id, second_after_cancel.id,
+        "LIB-OWNS-FLOWS: opening a joined follower resolves to the live owning request"
+    );
+    assert!(
+        opened.waiting_runs.contains(&second_run)
+            && opened.waiting_runs.contains(&third_run)
+            && !opened.waiting_runs.contains(&failed_run),
+        "VE-STATE-SHARED: review::read reports the waiting Runs for the shared execution: {:?}",
+        opened.waiting_runs
+    );
+
+    // Follow claim through Subscription, then submit once and verify every waiting Run settles GREEN.
+    let mut changes = Subscription::new(&project.state).await;
+    let claim = human::claim_request(&project.state, &listed_view.request.id, &reviewer)
+        .await
+        .unwrap();
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let current = review::read(&project.state, &third_waiting.id)
+                .await
+                .unwrap();
+            if current.owner.claim.as_ref() == Some(&claim) {
+                break;
+            }
+            changes.next_reconciled().await;
+        }
+    })
+    .await
+    .expect("LIB-FOLLOW: follower observes the claim on its live owner through state changes");
+    changes.close().await.unwrap();
+
+    let answer = human::Submission::new(Verdict::Green, vec![]).unwrap();
+    human::submit_and_publish(
+        &project.state,
+        &listed_view.request.id,
+        &reviewer,
+        &answer,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    for waiting_run in [&second_run, &third_run] {
+        let _settled = until(|| async {
+            let view = runs::view(&context, waiting_run).await.unwrap();
+            (view.run.status() == RunStatus::Green
+                && view
+                    .requests
+                    .first()
+                    .is_some_and(|request| request.status() == RequestStatus::Green))
+            .then_some(view)
+        })
+        .await;
+    }
+    let after = review::search::search(&project.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert!(
+        after.requests.is_empty(),
+        "VE-UNCHANGED: recording the Human result once clears the grouped waiting review"
+    );
 }

@@ -3,7 +3,8 @@ mod mirror;
 mod mutex;
 mod wire;
 pub use admission::{Capacity, Claim};
-use admission::{ProfileIdentity, available, open_read_only, sharing_identity};
+pub(in crate::store) use admission::{ProfileIdentity, owner_died};
+use admission::{available, open_read_only, sharing_identity};
 pub use wire::{Execution, ExecutionOptions, Origin, Producer, Provenance};
 
 use crate::types::{ExecutionId, ExecutionStatus, ReuseKey};
