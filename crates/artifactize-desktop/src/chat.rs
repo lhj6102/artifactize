@@ -14,6 +14,7 @@ use crate::{
 
 pub(crate) mod changes;
 pub(crate) mod first_run;
+pub(crate) mod fix;
 pub(crate) mod mcp;
 pub(crate) mod mention;
 pub(crate) mod notice;

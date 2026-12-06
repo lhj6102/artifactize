@@ -1,7 +1,7 @@
 // Settings: the modal and its tabs, the Agents tab's one list (the agents' own CLI sign-ins and
 // what each can do, the API providers' keys, custom providers and their models, the Registry),
-// opening on Agents for a new person, the MCP servers Chat gives its agents, the shared review
-// store and the sign-off grace.
+// opening on Agents for a new person, the MCP servers Chat gives its agents, the scheduled
+// verifies, the shared review store and the sign-off grace.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -10,7 +10,7 @@ import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_PLAN_ARTIFACTS, A
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
+import { artifactizeAsync, cliJson, createEmpty, createEvals, createProject, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
 import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
 import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
@@ -65,6 +65,7 @@ export const scenarios: Scenario[] = [
         { name: "MCP", selected: false },
         { name: "Limits", selected: false },
         { name: "Notifications", selected: false },
+        { name: "Schedules", selected: false },
         { name: "Remote store", selected: false },
       ]);
       const group = (name: string) => shown.entries.filter((entry) => entry.group === name).map((entry) => entry.name);
@@ -685,6 +686,78 @@ export const scenarios: Scenario[] = [
       await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 1 pushed today", "what was pushed today counted");
       await app.settings.button("Sign out of the store");
       await app.settings.remoteUntil((shown) => shown.Said === "Signed out", "signed out");
+    },
+  }),
+
+  scenario({
+    id: "settings-schedules",
+    // Its app is started again: the phases run one after the other, alone.
+    alone: true,
+    title: "the Schedules tab says schedules run only while the app is open, saves a schedule on a branch Verify lists with its next time, Run now verifies the branch as one of its times, the schedule verifies the branch by itself when its time comes, its history shows each Run's status and opens it in Verify, and the schedule is kept for the next launch",
+    journeys: ["J-SET-SCHEDULE", "J-SET-SCHEDULE-RUNS"],
+    // It waits for the schedule's own time, the next whole minute at least 100 seconds away.
+    timeout: 420_000,
+    prepare: async (own) => {
+      const fixture = createProject(own, [[["app"], "app", "basis = true\n"]]);
+      return { fixture, args: ["--repo", fixture.repo], data: { before: savedRuns(fixture).map((run) => run.id) } };
+    },
+    run: async (app, { fixture, data: { before } }) => {
+      await app.settings.open();
+      const shown = await app.settings.tab("Schedules");
+      assert.match(shown.text, /^Schedules run only while this app is open\. A time that passes while it is closed is shown as missed and does not run later\./);
+      await app.settings.until((each) => each.text.includes("No schedules."), "no schedule yet");
+      await app.settings.button("New schedule");
+      assert.deepEqual(await app.settings.options("schedule-branch"), ["repo / master"], "the branches Verify lists");
+      // Its time: the next whole minute at least 100 seconds away, as the system's clock reads it
+      // here and in the app.
+      const time = new Date(Date.now() + 100_000);
+      time.setSeconds(0, 0);
+      time.setMinutes(time.getMinutes() + 1);
+      const at = `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+      const rule = `Every day at ${at}`;
+      await app.settings.enter("schedule-at", at);
+      await app.settings.button("Save");
+      const [saved] = await app.settings.schedulesUntil((each) => each.length === 1, "the schedule listed");
+      assert.equal(saved.on, true);
+      assert.equal(saved.cells[0], "repo / master");
+      assert.equal(saved.cells[1], rule);
+      assert.equal(saved.cells[2], `Next ${time.getDate() === new Date().getDate() ? "Today" : "Tomorrow"} ${at}`, "its next time");
+      assert.deepEqual(saved.history, [], "nothing ran yet");
+      // Run now verifies the branch as at one of its times; the history shows the Run as it ends.
+      await app.settings.scheduleButton("Run now");
+      const [ran] = await app.settings.schedulesUntil(
+        (each) => /^Today \d\d:\d\d GREEN run-\S+ Run now$/.test(each[0]?.history[0] ?? ""),
+        "the Run now's Run ended GREEN in the history",
+        120_000,
+      );
+      const run = ran.history[0].split(" ")[3];
+      // At its time, the schedule verifies the branch by itself, with no one asking.
+      const timed = new RegExp(`^Today ${at} GREEN (run-[^ ]+)$`);
+      const [came] = await app.settings.schedulesUntil((each) => timed.test(each[0]?.history[0] ?? ""), `the Run of ${at} ended GREEN in the history`, 300_000);
+      const own = timed.exec(came.history[0])?.[1] ?? "";
+      assert.equal(came.history[1], ran.history[0], "the Run now's Run under it");
+      assert.match(came.cells[2], new RegExp(`^Next Tomorrow ${at}$`), "its next time a day on");
+      const listed = cliJson<{ id: string; comment: string | null }[]>(fixture, ["run", "list", "--all"]).filter((each) => !before.includes(each.id));
+      assert.deepEqual(
+        listed.map((each) => [each.id, each.comment]).sort(),
+        [[own, `Scheduled · ${rule}`], [run, `Scheduled · ${rule}`]].sort(),
+        "two new Runs, the ones the history names, each saying what started it",
+      );
+      // The history's Run opens in Verify.
+      await app.settings.scheduleReference(own);
+      await app.graph.titled(own);
+      return { run, own, rule };
+    },
+    // A later app of this machine's user keeps the schedule and its history.
+    restarted: async (app, _input, carried) => {
+      const { run, own, rule } = carried as { run: string; own: string; rule: string };
+      await app.settings.open();
+      await app.settings.tab("Schedules");
+      const [kept] = await app.settings.schedulesUntil((each) => each.length === 1 && each[0].history.length > 0, "the schedule kept for the next launch");
+      assert.equal(kept.cells[1], rule);
+      assert.match(kept.cells[2], /^Next (Today|Tomorrow) \d\d:\d\d$/);
+      assert.ok(kept.history.some((line) => line.endsWith(`GREEN ${own}`)), `its timed Run kept in the history: ${kept.history.join(" | ")}`);
+      assert.ok(kept.history.some((line) => line.includes(`GREEN ${run} Run now`)), `its Run now's Run kept in the history: ${kept.history.join(" | ")}`);
     },
   }),
 

@@ -382,7 +382,7 @@ describe("Settings", () => {
     backend();
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "MCP", "Limits", "Notifications", "Remote store"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "MCP", "Limits", "Notifications", "Schedules", "Remote store"]);
     // Codex already signed in: Chat and Review are both ready.
     await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");

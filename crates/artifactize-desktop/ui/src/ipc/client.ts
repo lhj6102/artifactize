@@ -1,6 +1,6 @@
 // The frontend's only door to the backend: typed commands that throw a typed failure, and
 // event subscriptions that always clean up.
-import type { BranchKey, ChatAttention, Failure, KeyedLog } from "./bindings";
+import type { BranchKey, ChatAttention, Failure, KeyedLog, SchedulesChanged } from "./bindings";
 import { commands as bindings, events } from "./bindings";
 import { getActivity, observeCommands } from "./activity.svelte";
 
@@ -78,6 +78,10 @@ export const onChatAttention = (callback: (attention: ChatAttention) => void) =>
   subscribe(events.chatAttention.listen, callback);
 
 /** A review's draft changed, here, in another process or through a viewer's Point: read it again. */
+/** The schedules changed, or scheduled Runs ended RED or ERROR (J-SET-SCHEDULE-RUNS). */
+export const onSchedulesChanged = (callback: (changed: SchedulesChanged) => void) =>
+  subscribe(events.schedulesChanged.listen, callback);
+
 export const onHumanDraftChanged = (callback: (id: string) => void) =>
   subscribe(events.humanDraftChanged.listen, (payload) => callback(payload.id));
 

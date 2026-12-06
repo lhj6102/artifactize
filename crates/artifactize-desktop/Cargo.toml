@@ -28,6 +28,8 @@ path = "tests/support/run-worker.rs"
 [dependencies]
 artifactize-core = { path = "../artifactize-core" }
 artifactize-chat-client.workspace = true
+# Scheduled verifies keep their schedules in a private file through its platform layer.
+artifactize-foundation.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 # The `@` mention index walks a checkout as Git sees it (.gitignore and the like).
 ignore = "0.4"
@@ -46,6 +48,8 @@ thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
+# Scheduled verifies read times of day in the system's time zone, daylight saving included.
+jiff = { version = "0.2", features = ["serde"] }
 # A mentioned file goes to the agent as its file URI.
 url = "2"
 
