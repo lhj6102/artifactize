@@ -9,7 +9,9 @@ import { tick } from "svelte";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
+  ChatAgentSessions,
   ChatBlock,
+  ChatBranch,
   ChatCommitOffer,
   ChatMentions,
   ChatSendResult,
@@ -2261,4 +2263,68 @@ it("offers Commit with evidence only for an agent's session, and not while its t
   const item = await screen.findByRole("menuitem", { name: "Commit with evidence…" });
   expect(item.getAttribute("aria-disabled")).toBe("true");
   expect(item.getAttribute("title")).toBe("Stop the running turn first");
+});
+
+it("updates the sidebar row from chat_open immediately when a turn ends and removes opened external agent chats without re-listing", async () => {
+  const deferred: { list?: (sessions: ChatSession[]) => void } = {};
+  let listCount = 0;
+  const external: ChatAgentSessions = {
+    sessions: [
+      { agent: "claude", agentName: "Claude", id: "ext-1", title: "External thread", updatedAt: "2026-11-21T01:00:00Z" },
+    ],
+    trustRequired: [],
+  };
+  const runningSession: ChatSession = { ...session, activity: "running" };
+  const completedSession: ChatSession = { ...session, activity: "idle", outcome: "completed" };
+  let openedExternal = false;
+  const { calls, state } = backendWith((cmd) => {
+    if (cmd === "chat_list") {
+      listCount += 1;
+      if (listCount >= 2 && deferred.list === undefined) {
+        return new Promise<ChatSession[]>((resolve) => {
+          deferred.list = resolve;
+        });
+      }
+      return [openedExternal ? completedSession : state.session];
+    }
+    if (cmd === "chat_branches") {
+      return [{
+        key: session.branchKey,
+        name: "main",
+        workspace: session.worktree,
+        project: session.project,
+      } satisfies ChatBranch];
+    }
+    if (cmd === "chat_agent_sessions") return external;
+    if (cmd === "chat_open_agent_session") {
+      openedExternal = true;
+      return { kind: "opened", data: session.id };
+    }
+    return undefined;
+  });
+  state.session = runningSession;
+  state.running = true;
+  show();
+
+  const pane = screen.getByLabelText("Chats");
+  const row = await within(pane).findByRole("button", { name: /Fix checkout rounding/ });
+  expect(row.getAttribute("aria-label") ?? row.textContent).toBeTruthy();
+  await within(pane).findByText("External thread");
+  await fireEvent.click(row);
+  await screen.findByRole("button", { name: "Stop (Esc)" });
+
+  // Turn completes and emits session-changed; chat_open returns idle while chat_list is still held.
+  state.session = completedSession;
+  state.running = false;
+  await emit("session-changed", { session: session.id });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Stop (Esc)" })).toBeNull());
+  const updatedRow = within(pane).getByRole("button", { name: /Fix checkout rounding/ });
+  expect(within(updatedRow).queryByText("Running")).toBeNull();
+  deferred.list?.([completedSession]);
+
+  // Opening an external agent chat removes its row without calling chat_agent_sessions again.
+  const beforeAgentCalls = calls.filter(({ cmd }) => cmd === "chat_agent_sessions").length;
+  await fireEvent.click(within(pane).getByRole("button", { name: /External thread/ }));
+  await waitFor(() => expect(within(pane).queryByText("External thread")).toBeNull());
+  expect(calls.filter(({ cmd }) => cmd === "chat_agent_sessions").length).toBe(beforeAgentCalls);
 });

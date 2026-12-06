@@ -693,6 +693,7 @@ pub struct Chat {
     acp_state: acp::State,
     active: Arc<ActiveTurns>,
     agent_access: Arc<updating::AgentAccess>,
+    discovery: Arc<saved::DiscoveryCache>,
     importing: Arc<tokio::sync::Mutex<()>>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
@@ -814,6 +815,7 @@ impl Chat {
             receipts: Receipts::new(owner),
             active: Arc::default(),
             agent_access: Arc::default(),
+            discovery: Arc::default(),
             importing: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
@@ -1565,7 +1567,10 @@ impl Chat {
                 name
             ));
         }
-        acp::trust::grant_trust(self.acp_state(), None, agent_id, scope, fingerprint).await
+        let granted =
+            acp::trust::grant_trust(self.acp_state(), None, agent_id, scope, fingerprint).await?;
+        self.discovery.invalidate_all();
+        Ok(granted)
     }
 
     /// List all saved machine-local ACP Workspace Trust records.
@@ -1581,6 +1586,7 @@ impl Chat {
     ) -> Result<bool, String> {
         let removed = acp::trust::revoke_trust(self.acp_state(), None, agent_id, scope).await?;
         if removed {
+            self.discovery.invalidate_all();
             // A pending launch must also observe revocation, before or after it parks.
             for warming in self
                 .active

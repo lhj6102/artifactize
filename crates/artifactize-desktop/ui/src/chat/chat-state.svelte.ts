@@ -35,6 +35,12 @@ import { ChangesPanel } from "./changes-state.svelte";
 import { quote, SideChat } from "./side-state.svelte";
 import { estimateText, isPlan, plansBefore, REVISE_PROMPT } from "./plan-card";
 
+/** Limit automatic agent-session discovery on mount per project to its primary/active worktrees
+ * so multi-worktree repositories do not spawn dozens of ACP subprocesses at once. */
+export const AUTO_DISCOVER_WORKTREES = 2;
+/** Cap concurrent worktree agent-session discovery calls so switching into Chat stays snappy. */
+const MAX_DISCOVERY_WORKTREES = 2;
+
 class QuestionDraft {
   answers = $state<Record<number, ChatQuestionAnswer>>({});
   busy = $state(false);
@@ -149,7 +155,10 @@ export class ChatModeState {
    * (J-CHAT-STARTERS). */
   starters = $state.raw<{ worktree: string; list: ChatStarter[] } | null>(null);
   readonly agentSessions = new SvelteMap<string, ChatAgentSessions | "loading" | { error: string }>();
+  readonly refreshingAgentSessions = new SvelteSet<string>();
   readonly openingAgentSessions = new SvelteSet<string>();
+  #discovering = 0;
+  readonly #discoveryQueue: (() => void)[] = [];
   /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
     action: { kind: "send"; id: string; prompt?: string; attached?: Attached[] } | { kind: "side" } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
@@ -337,14 +346,33 @@ export class ChatModeState {
     await this.#submit(view.session.id, view.session.worktree, prompt);
   }
 
+  async #withDiscoverySlot<T>(run: () => Promise<T>): Promise<T> {
+    if (this.#discovering >= MAX_DISCOVERY_WORKTREES) {
+      await new Promise<void>((resolve) => this.#discoveryQueue.push(resolve));
+    }
+    this.#discovering += 1;
+    try {
+      return await run();
+    } finally {
+      this.#discovering -= 1;
+      this.#discoveryQueue.shift()?.();
+    }
+  }
+
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
     const previous = this.agentSessions.get(worktree);
-    if (previous === "loading" || (previous !== undefined && !refresh)) return;
-    this.agentSessions.set(worktree, "loading");
+    if (previous === "loading" || this.refreshingAgentSessions.has(worktree) || (previous !== undefined && !refresh)) return;
+    if (previous && "sessions" in previous) {
+      this.refreshingAgentSessions.add(worktree);
+    } else {
+      this.agentSessions.set(worktree, "loading");
+    }
     try {
-      this.agentSessions.set(worktree, await call(this.ipc.chatAgentSessions(worktree)));
+      this.agentSessions.set(worktree, await this.#withDiscoverySlot(() => call(this.ipc.chatAgentSessions(worktree))));
     } catch (failure) {
       this.agentSessions.set(worktree, { error: message(failure) });
+    } finally {
+      this.refreshingAgentSessions.delete(worktree);
     }
   }
 
@@ -362,7 +390,13 @@ export class ChatModeState {
         this.trustPrompt = { action: { kind: "open", session }, worktree, requirement: opened.data, busy: false, error: null };
       } else {
         await Promise.all([this.open(opened.data), this.list()]);
-        void this.listAgentSessions(worktree, true);
+        const cached = this.agentSessions.get(worktree);
+        if (cached && cached !== "loading" && "sessions" in cached) {
+          this.agentSessions.set(worktree, {
+            ...cached,
+            sessions: cached.sessions.filter((item) => item.id !== session.id),
+          });
+        }
       }
     } catch (failure) {
       this.error = message(failure);
@@ -622,6 +656,24 @@ export class ChatModeState {
         return;
       }
       this.view = view;
+      const current = this.sessions;
+      const index = current.findIndex((item) => item.id === view.session.id);
+      if (index !== -1) {
+        const prior = current[index];
+        const next = view.session;
+        if (
+          prior.activity !== next.activity ||
+          prior.outcome !== next.outcome ||
+          prior.unseen !== next.unseen ||
+          prior.title !== next.title ||
+          prior.name !== next.name ||
+          prior.updatedAt !== next.updatedAt ||
+          prior.shelf !== next.shelf ||
+          prior.worktree !== next.worktree
+        ) {
+          this.sessions = current.map((item, i) => (i === index ? next : item));
+        }
+      }
       this.changes.follow(view);
       const echo = this.#echo?.pending;
       if (this.#echo?.id === id && echo && view.turns.length > echo.at) this.#echo = { id, pending: null };

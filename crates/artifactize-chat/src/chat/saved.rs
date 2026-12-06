@@ -1,6 +1,9 @@
 //! Recent agent-owned sessions, mediated by the same catalog and trust as Chat turns.
 
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Instant,
+};
 
 use artifactize_chat_client as client;
 use futures_util::{StreamExt as _, stream};
@@ -18,6 +21,107 @@ const RECENT_SESSIONS: usize = 50;
 const DISCOVERY_CONCURRENCY: usize = 4;
 /// A server can page through nonmatching entries, but cannot keep a discovery request open forever.
 const MAX_PAGES: usize = 4;
+/// Reuse one worktree's discovered agent sessions briefly so concurrent opens and worktree
+/// switches do not re-spawn every CLI back to back.
+const AGENT_SESSIONS_TTL: Duration = Duration::from_secs(30);
+/// Remember CLIs that do not advertise `session/list` + `session/load` for this long while their
+/// runtime fingerprint stays unchanged, avoiding pointless ACP spawn-and-initialize probes.
+const UNSUPPORTED_LISTING_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedAgentRecords {
+    agent: AgentId,
+    name: String,
+    records: Vec<ListedSession>,
+}
+
+#[derive(Clone)]
+struct CachedWorktreeListing {
+    fetched_at: Instant,
+    agents: Vec<CachedAgentRecords>,
+    trust_required: Vec<client::settings::TrustRequirement>,
+}
+
+#[derive(Default)]
+pub(crate) struct DiscoveryCache {
+    worktree_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    worktrees: Mutex<BTreeMap<PathBuf, CachedWorktreeListing>>,
+    unsupported_listing: Mutex<BTreeMap<(AgentId, String), Instant>>,
+}
+
+impl DiscoveryCache {
+    fn worktree_lock(&self, worktree: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        self.worktree_locks
+            .lock()
+            .expect("discovery worktree lock")
+            .entry(worktree.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn cached_worktree(&self, worktree: &Path) -> Option<CachedWorktreeListing> {
+        let mut cache = self.worktrees.lock().expect("discovery cache lock");
+        let entry = cache.get(worktree)?;
+        if entry.fetched_at.elapsed() < AGENT_SESSIONS_TTL {
+            Some(entry.clone())
+        } else {
+            cache.remove(worktree);
+            None
+        }
+    }
+
+    fn store_worktree(&self, worktree: &Path, listing: CachedWorktreeListing) {
+        self.worktrees
+            .lock()
+            .expect("discovery cache lock")
+            .insert(worktree.to_owned(), listing);
+    }
+
+    fn find_record(
+        &self,
+        worktree: &Path,
+        agent: &AgentId,
+        imported_id: &SessionId,
+    ) -> Option<ListedSession> {
+        let cached = self.cached_worktree(worktree)?;
+        cached
+            .agents
+            .into_iter()
+            .filter(|entry| &entry.agent == agent)
+            .flat_map(|entry| entry.records)
+            .find(|record| import_id(worktree, agent, &record.id) == *imported_id)
+    }
+
+    fn is_unsupported_listing(&self, agent: &AgentId, runtime_fingerprint: &str) -> bool {
+        let mut map = self
+            .unsupported_listing
+            .lock()
+            .expect("unsupported listing cache lock");
+        let key = (agent.clone(), runtime_fingerprint.to_owned());
+        if let Some(at) = map.get(&key) {
+            if at.elapsed() < UNSUPPORTED_LISTING_TTL {
+                return true;
+            }
+            map.remove(&key);
+        }
+        false
+    }
+
+    fn mark_unsupported_listing(&self, agent: AgentId, runtime_fingerprint: String) {
+        self.unsupported_listing
+            .lock()
+            .expect("unsupported listing cache lock")
+            .insert((agent, runtime_fingerprint), Instant::now());
+    }
+
+    pub(crate) fn invalidate_all(&self) {
+        self.worktrees.lock().expect("discovery cache lock").clear();
+        self.unsupported_listing
+            .lock()
+            .expect("unsupported listing cache lock")
+            .clear();
+    }
+}
 
 impl Chat {
     pub(crate) async fn agent_sessions(
@@ -26,6 +130,8 @@ impl Chat {
     ) -> Result<client::AgentSessions, String> {
         let (worktree, _) = checkout_for(workspace, None).await?;
         crate::workspace::check_state(&self.state, &worktree)?;
+        let worktree_lock = self.discovery.worktree_lock(&worktree);
+        let _coalesced = worktree_lock.lock().await;
         let known = store::chat::list(&self.receipts, Some(&worktree)).await?;
         let owned = known
             .iter()
@@ -40,51 +146,74 @@ impl Chat {
                 [Some(session.id.clone()), remote].into_iter().flatten()
             })
             .collect::<HashSet<_>>();
-        let agents = catalog::list_catalog(self.acp_state(), None)?;
-        let mut listings = stream::iter(agents.into_iter().map(|agent| {
-            let worktree = &worktree;
-            async move {
-                let _busy = self.agent_read(&agent.id).await;
-                match self.agent_launch(worktree, &agent.id).await {
-                    Ok(launch) => {
-                        let listing = self.list_agent(worktree, &launch).await;
-                        Ok((agent.id, agent.name, listing.unwrap_or_default()))
+        let cached = if let Some(hit) = self.discovery.cached_worktree(&worktree) {
+            hit
+        } else {
+            let agents = catalog::list_catalog(self.acp_state(), None)?;
+            let mut listings = stream::iter(agents.into_iter().map(|agent| {
+                let worktree = &worktree;
+                async move {
+                    let _busy = self.agent_read(&agent.id).await;
+                    match self.agent_launch(worktree, &agent.id).await {
+                        Ok(launch) => {
+                            let listing = self.list_agent(worktree, &launch).await;
+                            Ok((agent.id, agent.name, listing.unwrap_or_default()))
+                        }
+                        Err(problem) => Err(problem),
                     }
-                    Err(problem) => Err(problem),
+                }
+            }))
+            .buffer_unordered(DISCOVERY_CONCURRENCY);
+            let mut discovered_agents = Vec::new();
+            let mut trust_required = Vec::new();
+            while let Some(listing) = listings.next().await {
+                match listing {
+                    Ok((agent, name, records)) => {
+                        discovered_agents.push(CachedAgentRecords {
+                            agent,
+                            name,
+                            records,
+                        });
+                    }
+                    Err(Problem::TrustRequired(requirement)) => {
+                        trust_required.push(
+                            serde_json::from_value(
+                                serde_json::to_value(requirement)
+                                    .map_err(|error| error.to_string())?,
+                            )
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
-        }))
-        .buffer_unordered(DISCOVERY_CONCURRENCY);
+            trust_required.sort_by(|a: &client::settings::TrustRequirement, b| {
+                a.agent_name.cmp(&b.agent_name)
+            });
+            let fresh = CachedWorktreeListing {
+                fetched_at: Instant::now(),
+                agents: discovered_agents,
+                trust_required,
+            };
+            self.discovery.store_worktree(&worktree, fresh.clone());
+            fresh
+        };
         let mut sessions = Vec::new();
-        let mut trust_required = Vec::new();
-        while let Some(listing) = listings.next().await {
-            match listing {
-                Ok((agent, name, records)) => {
-                    for record in records {
-                        let id = import_id(&worktree, &agent, &record.id);
-                        if !owned.contains(&id) {
-                            sessions.push(client::AgentSession {
-                                id: id.as_str().parse()?,
-                                agent: agent.as_str().parse()?,
-                                title: title(&record, &name),
-                                agent_name: name.clone(),
-                                updated_at: record
-                                    .updated_at
-                                    .and_then(Timestamp::new)
-                                    .map(|time| time.to_string()),
-                            });
-                        }
-                    }
+        for entry in cached.agents {
+            for record in entry.records {
+                let id = import_id(&worktree, &entry.agent, &record.id);
+                if !owned.contains(&id) {
+                    sessions.push(client::AgentSession {
+                        id: id.as_str().parse()?,
+                        agent: entry.agent.as_str().parse()?,
+                        title: title(&record, &entry.name),
+                        agent_name: entry.name.clone(),
+                        updated_at: record
+                            .updated_at
+                            .and_then(Timestamp::new)
+                            .map(|time| time.to_string()),
+                    });
                 }
-                Err(Problem::TrustRequired(requirement)) => {
-                    trust_required.push(
-                        serde_json::from_value(
-                            serde_json::to_value(requirement).map_err(|error| error.to_string())?,
-                        )
-                        .map_err(|error| error.to_string())?,
-                    );
-                }
-                Err(_) => {}
             }
         }
         sessions.sort_by(|a, b| {
@@ -92,11 +221,9 @@ impl Chat {
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        trust_required
-            .sort_by(|a: &client::settings::TrustRequirement, b| a.agent_name.cmp(&b.agent_name));
         Ok(client::AgentSessions {
             sessions,
-            trust_required,
+            trust_required: cached.trust_required,
         })
     }
 
@@ -120,6 +247,12 @@ impl Chat {
         worktree: &Path,
         launch: &VerifiedAcpLaunch,
     ) -> Result<Vec<ListedSession>, Problem> {
+        if self
+            .discovery
+            .is_unsupported_listing(launch.agent(), launch.runtime_fingerprint())
+        {
+            return Ok(Vec::new());
+        }
         let owner = self.owner().clone();
         let (mut connection, child) = launch
             .spawn_registered(worktree, &crate::inventory(&self.state), move |identity| {
@@ -129,6 +262,10 @@ impl Chat {
         let listed = async {
             let capabilities = connection.initialize().await?.capabilities;
             if !capabilities.list_sessions || !capabilities.load_session {
+                self.discovery.mark_unsupported_listing(
+                    launch.agent().clone(),
+                    launch.runtime_fingerprint().to_owned(),
+                );
                 return Ok(Vec::new());
             }
             let mut cursor = None;
@@ -180,16 +317,19 @@ impl Chat {
             return Ok(existing);
         }
         let launch = self.agent_launch(&worktree, agent).await?;
-        let record = self
-            .list_agent(&worktree, &launch)
-            .await?
-            .into_iter()
-            .find(|record| import_id(&worktree, agent, &record.id) == *id)
-            .ok_or_else(|| {
-                Problem::Failed(
-                    "This conversation is no longer in the agent’s recent sessions.".into(),
-                )
-            })?;
+        let record = match self.discovery.find_record(&worktree, agent, id) {
+            Some(record) => record,
+            None => self
+                .list_agent(&worktree, &launch)
+                .await?
+                .into_iter()
+                .find(|record| import_id(&worktree, agent, &record.id) == *id)
+                .ok_or_else(|| {
+                    Problem::Failed(
+                        "This conversation is no longer in the agent’s recent sessions.".into(),
+                    )
+                })?,
+        };
         let (plugins, session_mcp) = self
             .project_mcp(&worktree, Some(&checkout))
             .await

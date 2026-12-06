@@ -56,6 +56,7 @@
   import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
   import UsageGauge from "./UsageGauge.svelte";
+  import { AUTO_DISCOVER_WORKTREES } from "./chat-state.svelte";
 
   const app = getAppState();
   const { current, chat: c } = app;
@@ -1015,7 +1016,8 @@
                       <SessionMenu session={item} place="row" />
                     </li>
                   {/each}
-                  {#each agents as { worktree, branch, listing, visible } (worktree)}
+                  {#each agents as { worktree, branch, listing, visible }, worktreeIndex (worktree)}
+                    {@const autoDiscover = worktreeIndex < AUTO_DISCOVER_WORKTREES || session?.worktree === worktree}
                     {#each visible as item (item.id)}
                       <li>
                         <button class="row-button session" disabled={c.openingAgentSessions.has(item.id)} onclick={() => void c.openAgentSession(worktree, item)}>
@@ -1028,7 +1030,7 @@
                       </li>
                     {/each}
                     {#if !c.query.trim()}
-                      <li {@attach () => untrack(() => { void c.listAgentSessions(worktree); })}>
+                      <li {@attach () => untrack(() => { if (autoDiscover) void c.listAgentSessions(worktree); })}>
                         {#if listing === "loading"}
                           <p class="empty" role="status">Finding agent chats…</p>
                         {:else if listing && "sessions" in listing}
@@ -1039,7 +1041,9 @@
                           <p class="empty" role="status">{listing.error}</p>
                         {/if}
                         {#if listing && listing !== "loading"}
-                          <button class="row-button agent-discover" onclick={() => void c.listAgentSessions(worktree, true)}>Refresh agent chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                          <button class="row-button agent-discover" disabled={c.refreshingAgentSessions.has(worktree)} onclick={() => void c.listAgentSessions(worktree, true)}>{c.refreshingAgentSessions.has(worktree) ? "Refreshing agent chats…" : "Refresh agent chats"}{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                        {:else if !autoDiscover && listing === undefined}
+                          <button class="row-button agent-discover" onclick={() => void c.listAgentSessions(worktree, true)}>Find agent chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
                         {/if}
                       </li>
                     {/if}
