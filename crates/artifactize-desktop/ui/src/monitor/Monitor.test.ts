@@ -9,6 +9,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { BrowseView, ChatSession, ChatSessionView, CurrentView, LaunchView, Navigate, RunPanel } from "../ipc/client";
 import App from "../App.svelte";
+import { renderHosted } from "../test-host";
+import Monitor from "./Monitor.svelte";
 import { branch, branchKey, browseView, runChip, waitingRow } from "./fixtures";
 import { draftLibrary, humanView } from "../review/fixtures";
 
@@ -126,6 +128,13 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
             source: asked.source, node: asked.node, target: "artifact", title: asked.node, summary: "", request: null, profile: null,
             mark: null, plan: null, outcome: null, sections: [], evidence: null, card: null, running: false,
           };
+        }
+        case "detail_row": {
+          const { node } = args as { node: string };
+          const { run } = snapshot();
+          if (run.kind !== "read" || node !== run.node) return null;
+          return { id: node, kind: "run", name: run.id, glyph: "✓", tone: "green", weight: "normal", marks: "", text: [], right: "",
+            changed: false, done: true, attention: false, urgent: false, upstream: [], children: [] };
         }
         case "request_detail":
           return { profile: "human", request: (args as { id: string }).id };
@@ -486,6 +495,29 @@ it("names the Run by its Pane entry only, with the graph's tools, Run details an
   await fireEvent.click(details);
   await waitFor(() => expect(details.getAttribute("aria-pressed")).toBe("false"));
   expect(screen.queryByRole("complementary", { name: "Detail" })).toBeNull();
+});
+
+it("keeps Detail opened while a reference to the already shown Run is being read", async () => {
+  const feature = branch("main", [runChip("run-2", "YELLOW")]);
+  const snapshot = browseView(1, { branches: [feature], run: {
+    kind: "read", id: "run-2", branch: feature.key, chatBranch: feature.key, origin: null, headline: null,
+    node: "r:run-2", mark: { status: "YELLOW", glyph: "✓" }, needs: [],
+  } });
+  let finish!: (view: BrowseView) => void;
+  backend(monitor(), () => snapshot, undefined, null, saved, () => new Promise((resolve) => { finish = resolve; }));
+  const { app } = renderHosted(Monitor);
+  app.browse.view = snapshot;
+  app.monitor.shown = { kind: "run", branch: feature.key, run: "run-2" };
+  app.mode = "chat";
+  app.showRun("run-2");
+  const details = await screen.findByRole("button", { name: "Run details" });
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  await fireEvent.click(details);
+  await waitFor(() => expect(details.getAttribute("aria-pressed")).toBe("true"));
+  finish({ ...snapshot, revision: 2 });
+  await waitFor(() => expect(app.monitor.selected).toMatchObject({ kind: "chip", chip: "run-2" }));
+  expect(details.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("complementary", { name: "Detail" })).toBeTruthy();
 });
 
 it("stars a branch from its entry, and takes a star away", async () => {

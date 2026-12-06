@@ -354,7 +354,8 @@ export class AppState {
     }
     m.runRead = null;
     m.shown = { kind: "run", branch, run };
-    m.opened = node === null ? null : { source: { kind: "run", run }, node, tab };
+    if (node !== null) m.opened = { source: { kind: "run", run }, node, tab };
+    else if (m.opened?.source.kind !== "run" || m.opened.source.run !== run) m.opened = null;
   }
 
   /** The backend's launch arrived: remember it; the first snapshot opens what it asks for. */
