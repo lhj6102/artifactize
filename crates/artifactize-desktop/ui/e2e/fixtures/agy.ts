@@ -22,13 +22,6 @@ if (!signedIn || !version || !answer || !prompts || !starts || !consent) throw n
 const args = process.argv.slice(2).join(" ");
 const lines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-// Temporary native diagnostic. Record only the phase and its time, never request contents.
-const methods = new Set(["initialize", "session/list", "session/load", "session/resume", "session/set_config_option", "session/prompt"]);
-let phases = 0;
-function recordPhase(phase: string): void {
-  if (phases++ < 64) appendFileSync(`${prompts}-methods`, `${JSON.stringify([process.pid, phase, new Date().toISOString()])}\n`);
-}
-
 /** One MCP tool call on the CLI's own server, started in the session's folder for the call. */
 async function callOwnServer(cwd: string, name: string, toolArguments: object): Promise<{ content?: object[]; isError?: boolean }> {
   if (!ownServer) throw new Error("the stand-in has no MCP server of its own");
@@ -55,7 +48,6 @@ async function callOwnServer(cwd: string, name: string, toolArguments: object): 
 }
 
 if (args === "--version") {
-  recordPhase("version");
   console.log(`agy ${readFileSync(version, "utf8")}`);
 } else if (args === "update" && saved) {
   writeFileSync(version, "1.5.23");
@@ -71,7 +63,6 @@ if (args === "--version") {
   let model = AGY_MODELS[0].value;
   let sessionId = "agy-fixture";
   let cwd = process.cwd();
-  recordPhase("start");
   appendFileSync(starts, `${JSON.stringify({ cwd, consent: existsSync(consent) })}\n`);
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
@@ -86,7 +77,6 @@ if (args === "--version") {
     const next = await input.next();
     if (next.done) break;
     const { id, method, params } = JSON.parse(next.value) as { id: number; method: string; params: Record<string, unknown> };
-    if (methods.has(method)) recordPhase(method);
     if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
     if (typeof params?.cwd === "string") cwd = params.cwd;
     const message = method === "session/prompt" ? agyMessage(params.prompt) : "";
