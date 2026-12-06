@@ -249,7 +249,7 @@ export const config = {
     const ended = shown?.sessionId === undefined && exists(last);
     const id = variable("DESKTOP_TEST_SCENARIO") ?? "";
     let fixture = "";
-    if (id === "terminal-chat-and-agent-update") {
+    if (context.env?.DESKTOP_TEST_AGY_PROGRAM) {
       try { fixture = `\n--- Antigravity fixture timestamps ---\n${JSON.stringify(antigravityEvidence(context.fixture), null, 2)}`; }
       catch { fixture = "\nCould not read Antigravity fixture timestamps."; }
     }
