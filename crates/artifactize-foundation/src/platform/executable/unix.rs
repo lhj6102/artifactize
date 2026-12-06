@@ -82,7 +82,7 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
     #[cfg(not(target_os = "linux"))]
     let mut images = image::Images::new()?;
     let mut staged = images.stage(&mut file)?;
-    super::verify_image(&mut staged.file, digest)?;
+    staged.verify_contents(digest)?;
     let mut original = path;
     let mut args = args.to_vec();
 
@@ -140,7 +140,7 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
         let expected = super::digest(&mut loader.bound_image(&staged.file, &image.path)?)?;
         let mut rewritten =
             images.stage_from(&mut loader.bound_image(&staged.file, &image.path)?)?;
-        super::verify_image(&mut rewritten.file, expected)?;
+        rewritten.verify_contents(expected)?;
         staged = rewritten;
         Some(image)
     } else {
@@ -164,20 +164,19 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
         .iter()
         .map(|script| script.file.as_raw_fd())
         .collect();
-    let checked = scripts.iter().chain([&staged]);
-    #[cfg(target_os = "linux")]
-    let checked = checked.chain(loader.iter());
-    let paths = checked
-        .map(image::ImagePath::new)
-        .collect::<io::Result<Vec<_>>>()?;
     let guards = (lease.clone(), directory, staged, scripts, loader);
     let mut command = Command::from(command);
     command.kill_on_drop(true);
     let command = ResolvedCommand::verified(command, move || {
         // Keep these descriptors (including the working directory) and any private
         // stage live even if a supervisor hands off or cancels the spawn future.
-        let _guards = &guards;
-        paths.iter().try_for_each(image::ImagePath::check)?;
+        let (_lease, _directory, staged, scripts, _loader) = &guards;
+        let checked = scripts.iter().chain([staged]);
+        #[cfg(target_os = "linux")]
+        let checked = checked.chain(_loader.iter());
+        checked
+            .into_iter()
+            .try_for_each(image::Image::check_binding)?;
         // SAFETY: fchdir and fcntl take live descriptors owned by the binding.
         unsafe {
             if libc::fchdir(cwd_fd) == -1 {
