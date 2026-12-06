@@ -49,6 +49,23 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
   };
 }
 
+/** Group allowlisted fixture timestamps by process, without exporting process IDs or inputs. */
+function antigravityPhases(fixture: Fixture): unknown {
+  const known = new Set(["start", "version", "initialize", "session/list", "session/load", "session/resume", "session/set_config_option", "session/prompt"]);
+  const text = readTextIfExists(nativePath(fixture.root, "agy-prompts-methods"));
+  const processes = new Map<number, { phase: string; at: string }[]>();
+  for (const line of (text ?? "").trim().split("\n").slice(0, 256)) {
+    try {
+      const [pid, phase, at] = JSON.parse(line) as [number, string, string];
+      if (!Number.isSafeInteger(pid) || !known.has(phase) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(at)) continue;
+      const events = processes.get(pid) ?? [];
+      events.push({ phase, at });
+      processes.set(pid, events);
+    } catch { /* Ignore a read concurrent with the fixture writing its last record. */ }
+  }
+  return [...processes.values()];
+}
+
 /** Observe the fixture’s existing logs after a journey fails. No path, prompt, or other input
  * is copied to evidence; file times stay in UTC so they can be aligned with runner logs. */
 export function antigravityEvidence(fixture: Fixture): object {
@@ -69,5 +86,6 @@ export function antigravityEvidence(fixture: Fixture): object {
       catch { return false; }
     }).length },
     prompts: observed(prompts),
+    processes: antigravityPhases(fixture),
   };
 }
