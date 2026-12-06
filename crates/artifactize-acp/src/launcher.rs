@@ -149,6 +149,7 @@ impl Sources {
     /// spelling once while still rejecting a repository anywhere in its alias chain.
     fn check_search_path(&self, search: &OsStr) -> Result<(), LaunchError> {
         let mut inspected = platform::paths::PathInspection::default();
+        let mut aliases = platform::launch_source::PathAliases::default();
         let mut check =
             |path: &Path| self.check_with(path, |path, root| inspected.is_within(path, root));
         let mut checked = BTreeSet::new();
@@ -157,12 +158,10 @@ impl Sources {
                 continue;
             }
             check(&directory)?;
-            let target = platform::canonicalize(&directory)
-                .or_else(|_| platform::paths::resolve_target(&directory))?;
+            let target = aliases.target(&directory, &mut check)?;
             if target.as_os_str() != directory.as_os_str() {
                 check(&target)?;
             }
-            platform::launch_source::check_aliases(&directory, &mut check)?;
         }
         Ok(())
     }

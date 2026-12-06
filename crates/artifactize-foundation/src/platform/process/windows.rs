@@ -120,7 +120,8 @@ impl ResolvedCommand {
         check_working_directory(&std::fs::canonicalize(cwd)?)
     }
 
-    /// Start the exact image without altering its process group or Job.
+    /// Start the command without altering its process group or Job. Only a command built by
+    /// a verified launch has an image binding; an ordinary command selects by name.
     pub fn spawn(mut self) -> io::Result<tokio::process::Child> {
         self.check_working_directory()?;
         let _guard = SPAWN.lock().unwrap();

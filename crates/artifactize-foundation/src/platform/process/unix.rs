@@ -28,7 +28,10 @@ use super::{Program, ResolvedCommand};
 pub(super) type Binding = Option<Box<dyn Fn() -> io::Result<()> + Send + Sync>>;
 
 impl Program {
-    /// Execute the resolved path. The kernel handles its native loader or shebang.
+    /// Build an ordinary command from the resolved name. The kernel handles its native loader
+    /// or shebang. This is not evidence that the named bytes stayed the same. A caller that
+    /// checks a digest or obtains consent must give the checked
+    /// [`Executable`](crate::platform::executable::Executable) to `Launch` instead.
     pub fn command(
         self,
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
@@ -54,7 +57,8 @@ impl ResolvedCommand {
         }
     }
 
-    /// Start the exact image without altering its process group.
+    /// Start the command without altering its process group. Only a command built by a
+    /// verified launch has a pre-exec image binding; an ordinary command opens its pathname.
     pub fn spawn(mut self) -> io::Result<tokio::process::Child> {
         if let Some(verify) = self.binding {
             // SAFETY: each binding uses only async-signal-safe operations and memory
