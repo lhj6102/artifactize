@@ -1,6 +1,7 @@
-// Settings as a person reads it: a modal over the screen with its tabs (Agents, Limits, Remote
-// store), the Agents tab's one list of agents and API providers with each one's setup, the shared
-// review store and the limits; each action waits for what it shows.
+// Settings as a person reads it: a modal over the screen with its tabs (Agents, MCP, Limits,
+// Notifications, Remote store), the Agents tab's one list of agents and API providers with each
+// one's setup, the MCP servers, the shared review store and the limits; each action waits for
+// what it shows.
 import { clickAt, pointerGapClick, visibleCenter } from "../input.ts";
 import { fill } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
@@ -14,6 +15,13 @@ const LIST = 'nav[aria-label="Agents and API providers"]';
 /** One row of the Agents tab's list: its name, whether it is chosen, its connection (as its dot
  * says it) and what it can do, each it cannot do yet in brackets (`["Chat", "(Review)"]`). */
 export type Entry = { name: string; chosen: boolean; group: string; connection: string | null; caps: string[] };
+
+/** The MCP tab as read: the built-in server's checkbox and what is said when it is off, then
+ * each server's row (its checkbox, then its name, transport, command or URL, and projects). */
+export type McpShown = {
+  builtIn: { on: boolean; noRuns: string | null } | null;
+  servers: { on: boolean; cells: string[] }[];
+};
 
 /** Settings as read: its tabs with the shown one, the Agents tab's list with the chosen row,
  * and the text of what the shown tab shows. */
@@ -99,9 +107,81 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Agents" | "Limits" | "Notifications" | "Remote store"): Promise<Shown> {
+  async tab(name: "Agents" | "MCP" | "Limits" | "Notifications" | "Remote store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
+  }
+
+  /** The MCP tab, once it shows the library's settings. */
+  mcp(): Promise<McpShown> {
+    return this.browser.execute((selector) => {
+      const panel = document.querySelector(`${selector} #settings-panel-mcp`);
+      const builtIn = panel?.querySelector('section[aria-labelledby="mcp-builtin-title"]');
+      const box = builtIn?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      return {
+        builtIn: box ? { on: box.checked, noRuns: builtIn?.querySelector('[data-testid="mcp-no-runs"]')?.textContent?.replace(/\s+/g, " ").trim() ?? null } : null,
+        servers: [...(panel?.querySelectorAll('ul[aria-label="MCP servers"] > li') ?? [])].map((row) => ({
+          on: row.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked ?? false,
+          cells: [...row.querySelectorAll(":scope > span")].map((cell) => cell.textContent?.trim() ?? ""),
+        })),
+      };
+    }, SETTINGS);
+  }
+
+  /** The MCP tab once `ok` holds for it. */
+  async mcpUntil(ok: (shown: McpShown) => boolean, what: string): Promise<McpShown> {
+    return until(this.browser, () => this.mcp(), ok, what);
+  }
+
+  /** Click the built-in server's checkbox: it turns over. */
+  async toggleBuiltInMcp(): Promise<boolean> {
+    const before = (await this.mcp()).builtIn?.on;
+    await this.browser.$(`${SETTINGS} section[aria-labelledby="mcp-builtin-title"] input[type="checkbox"]`).click();
+    const after = await this.mcpUntil((shown) => shown.builtIn !== null && shown.builtIn.on !== before, "the built-in MCP server turned over");
+    return after.builtIn!.on;
+  }
+
+  /** Click the checkbox of the MCP server `name`: it turns over once the library saved it. */
+  async toggleMcpServer(name: string): Promise<boolean> {
+    const on = async () => (await this.mcp()).servers.find((server) => server.cells[0] === name)?.on;
+    const before = await on();
+    await this.browser.$(`${SETTINGS} li[data-server=${JSON.stringify(name)}] input[type="checkbox"]`).click();
+    await holds(this.browser, async () => (await on()) === !before, `${name} turned ${before ? "off" : "on"}`);
+    return !before;
+  }
+
+  /** Click the button `button` (Edit, Remove…) of the MCP server `name`. */
+  async mcpServer(name: string, button: "Edit" | "Remove…"): Promise<void> {
+    await this.browser.$(`${SETTINGS} li[data-server=${JSON.stringify(name)}]`).$(`button=${button}`).click();
+  }
+
+  /** The Remove MCP server dialog's text, once it is open. */
+  async removeMcpAsked(): Promise<string> {
+    const dialog = this.browser.$('[role="dialog"].remove-mcp');
+    await dialog.waitForDisplayed({ timeoutMsg: "Remove MCP server opened" });
+    return (await dialog.getText()).replace(/\s+/g, " ").trim();
+  }
+
+  /** Click the Remove MCP server dialog's `button`: it closes. */
+  async answerRemoveMcp(button: "Remove" | "Cancel"): Promise<void> {
+    const dialog = this.browser.$('[role="dialog"].remove-mcp');
+    await dialog.$(`button=${button}`).click();
+    await dialog.waitForDisplayed({ reverse: true, timeoutMsg: `Remove MCP server closed by ${button}` });
+  }
+
+  /** Type `text` into the field named `label` (a header's name or value). */
+  async enterLabelled(label: string, text: string): Promise<void> {
+    await fill(this.browser, `${SETTINGS} input[aria-label=${JSON.stringify(label)}]`, text);
+  }
+
+  /** The options the choice field `id` offers, as their text. */
+  options(id: string): Promise<string[]> {
+    return this.browser.execute((selector, field) => [...(document.querySelector<HTMLSelectElement>(`${selector} #${field}`)?.options ?? [])].map((option) => option.text.trim()), SETTINGS, id);
+  }
+
+  /** Whether the radio `value` of the inputs named `name` can be chosen. */
+  radioUsable(name: string, value: string): Promise<boolean> {
+    return this.browser.$(`${SETTINGS} input[name="${name}"][value="${value}"]`).isEnabled();
   }
 
   /** Whether the Notifications tab's one choice is on (J-SET-NOTIFY). */
