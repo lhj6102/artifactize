@@ -1,16 +1,17 @@
 // Mode references as a person follows them across Verify, Review and Chat.
 import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
-import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_MODELS, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_COMMIT_TITLE, AGY_MODELS, AGY_PULL_REQUEST_TITLE, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, agyChose } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
-import { addRepository, artifactize, cli, createEmpty, createRelease, declareRelease, environment, git, initRepo, request, requests, verifyWaiting } from "../fixtures/repo.ts";
-import { exists, makeDirectory, nativePath, readText, writeText } from "../portable.ts";
+import { addRepository, artifactize, cli, createEmpty, createRelease, declareRelease, environment, git, initRepo, request, requests, savedRuns, signOff, verifyWaiting } from "../fixtures/repo.ts";
+import { exists, makeDirectory, nativePath, readText, readTextIfExists, writeText, type NativePath } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 import type { App } from "../views/app.ts";
+import { ACP_START_TIMEOUT } from "../views/chat.ts";
 import { windows } from "../views/viewers.ts";
 
 /** The name a person gives the session that started a Run (J-CHAT-SESSIONS). */
@@ -437,6 +438,72 @@ export const scenarios: Scenario[] = [
       assert.equal((await app.chat.composeState()).draft, `In ${AGY_CHANGES_FILE}, about this added line:\n> - Ready to ship on Friday.\n${comment}`);
       assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"], "the comment was not sent");
       await app.chat.closeChanges();
+    },
+  }),
+  scenario<{ prompts: NativePath }>({
+    id: "chat-commit",
+    title: "Commit with evidence asks the session's agent to commit, citing the branch's latest Run: while the Run waits for a person the dialog warns and goes ahead anyway, the message carries the Run, and the agent's Git command asks on its own permission card; once a person signed off and the checkout has a remote, it offers to open a pull request that names who signed off",
+    journeys: ["J-CHAT-COMMIT"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: { prompts: native.data.prompts } };
+    },
+    run: async (app, { fixture, data: { prompts } }) => {
+      const { id: signoff, runId: run } = request(fixture);
+      /** What the agent was last asked: its text and the Run it carries. */
+      const asked = () => {
+        const prompt = JSON.parse((readTextIfExists(prompts) ?? "").trim().split("\n").at(-1) ?? "[]") as { type: string; text?: string; resource?: { uri: string; text?: string } }[];
+        return { text: prompt.find((part) => part.type === "text")?.text ?? "", run: prompt.find((part) => part.type === "resource")?.resource };
+      };
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[0].name);
+      // The branch's latest Run still waits for its sign-off: the dialog says what it cites and
+      // warns; without a remote it offers no pull request.
+      const waiting = await app.chat.openCommit();
+      assert.deepEqual(waiting.facts.map(([term]) => term), ["Run", "Reused", "Waiting"]);
+      assert.equal(waiting.facts[0][1], `${run} Waiting`);
+      assert.match(waiting.facts[1][1], /^0 of \d+ evals$/);
+      assert.equal(waiting.facts[2][1], "release/signoff");
+      assert.equal(waiting.warning, "The branch's latest Run has not ended yet.");
+      assert.deepEqual(waiting.buttons, ["Cancel", "Commit anyway"]);
+      await app.chat.commitWith("Commit anyway");
+      await app.chat.trustWorkspace();
+      // The agent's own Git command waits on its permission card; the app ran none.
+      await app.chat.permissionUntil(AGY_COMMIT_TITLE, (card) => card.status === "Waiting", "the agent's git commit waits on its permission card", ACP_START_TIMEOUT);
+      const commit = asked();
+      assert.ok(commit.text.includes(`citing the attached Artifactize Run ${run} as its evidence`), commit.text);
+      assert.ok(commit.text.includes(`Artifactize-Run: ${run} (WAITING_HUMAN)\nArtifactize-Reused: 0 of `), commit.text);
+      assert.ok(commit.text.includes("Artifactize-Waiting: release/signoff"), commit.text);
+      assert.ok(commit.text.includes("Do not push."), commit.text);
+      assert.equal(commit.run?.uri, `artifactize:run/${run}`, "the Run goes as the resource a @ mention attaches");
+      assert.ok((commit.run?.text ?? "").startsWith(`Artifactize Run ${run}: WAITING_HUMAN.`), commit.run?.text);
+      await app.chat.choosePermission(AGY_COMMIT_TITLE, "Allow once");
+      await app.chat.says(agyChose("allow-once"));
+      await app.chat.finished();
+      // A person signs off, and the checkout gets a remote: GREEN, by whom, and a pull request.
+      signOff(fixture, signoff, "bob");
+      await app.until(async () => savedRuns(fixture).find((saved) => saved.id === run)?.status === "GREEN", "the Run ended GREEN once bob signed off", 60_000);
+      git(fixture, fixture.repo, "remote", "add", "origin", portablePath(nativePath(fixture.root, "origin.git")));
+      const green = await app.chat.openCommit();
+      assert.deepEqual(green.facts.map(([term]) => term), ["Run", "Reused", "Signed off"]);
+      assert.equal(green.facts[0][1], `${run} GREEN`);
+      assert.equal(green.facts[2][1], "release/signoff by bob GREEN");
+      assert.equal(green.warning, null);
+      assert.deepEqual(green.buttons, ["Cancel", "Open pull request", "Commit"]);
+      await app.chat.commitWith("Open pull request");
+      await app.chat.permissionUntil(AGY_PULL_REQUEST_TITLE, (card) => card.status === "Waiting", "the agent's gh pr create waits on its permission card");
+      const pullRequest = asked();
+      assert.ok(pullRequest.text.includes("push the branch to its remote"), pullRequest.text);
+      assert.ok(pullRequest.text.includes(`Artifactize-Run: ${run} (GREEN)`), pullRequest.text);
+      assert.ok(pullRequest.text.includes("Artifactize-Signed-off: release/signoff by bob (GREEN)"), pullRequest.text);
+      assert.ok((pullRequest.run?.text ?? "").includes("Signed off by people:\n- release/signoff by bob (GREEN)"), pullRequest.run?.text);
+      await app.chat.choosePermission(AGY_PULL_REQUEST_TITLE, "Reject");
+      await app.chat.says(agyChose("reject-once"));
     },
   }),
   scenario({

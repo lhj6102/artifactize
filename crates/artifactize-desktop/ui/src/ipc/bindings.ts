@@ -150,6 +150,11 @@ branch: string } |
 	chatFirstRun: () => typedError<ChatFirstRun, Failure>(__TAURI_INVOKE("chat_first_run")),
 	/**  What an empty session in `worktree` offers to start with, read from the checkout now. */
 	chatStarters: (worktree: PathKey) => typedError<ChatStarter[], Failure>(__TAURI_INVOKE("chat_starters", { worktree })),
+	/**
+	 *  What Commit with evidence offers for the checkout `worktree`: its latest Run read now
+	 *  through the Verify library, and whether it has a remote for a pull request.
+	 */
+	chatCommitOffer: (worktree: PathKey) => typedError<ChatCommitOffer, Failure>(__TAURI_INVOKE("chat_commit_offer", { worktree })),
 	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
 	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
 	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
@@ -769,6 +774,24 @@ export type ChatChanges = {
 	files: ChatFileChange[],
 };
 
+/**  What Commit with evidence offers for a checkout, read now. */
+export type ChatCommitOffer = {
+	/**  The branch's latest Run; none when the branch has no Run yet. */
+	run: ChatEvidence | null,
+	/**
+	 *  Why the evidence deserves a second look before going ahead: the Run is not GREEN, or
+	 *  there is none. A person may still go ahead.
+	 */
+	warning: string | null,
+	/**  The message that asks the agent to commit. */
+	commit: string,
+	/**
+	 *  The message that asks it to open a pull request, offered only when the checkout has a
+	 *  remote to push to.
+	 */
+	pullRequest: string | null,
+};
+
 export type ChatConfigCategory = "model" | "mode" | "thought_level" | "other";
 
 export type ChatConfigChoice = {
@@ -831,6 +854,18 @@ export type ChatDiffLine = {
 export type ChatDirectBackend = { kind: "builtin"; provider: string } | { kind: "custom"; name: string };
 
 export type ChatDistributionKind = "binary" | "archive" | "npx" | "uvx";
+
+/**  The branch's latest Run as the message cites it. */
+export type ChatEvidence = {
+	id: string,
+	state: ChatRunState,
+	/**  How many evals the Run has, and how many of them reused a result. */
+	evals: number,
+	reused: number,
+	signedOff: ChatSignedOff[],
+	/**  The sign-offs that still wait for a person. */
+	waiting: string[],
+};
 
 /**  A file the agent reported changing, its edits in the order it reported them. */
 export type ChatFileChange = {
@@ -1106,6 +1141,16 @@ export type ChatSignal = {
 
 /**  What happened to the turn: how it ended, or that it waits on a permission or a question. */
 export type ChatSignalKind = "waiting" | "completed" | "failed" | "stopped" | "interrupted";
+
+/**  A Human sign-off the Run holds: its eval, who submitted it when the Run says, and how. */
+export type ChatSignedOff = {
+	eval: string,
+	reviewer: string | null,
+	verdict: ChatSignoffVerdict,
+};
+
+/**  How a person settled a Human sign-off the Run holds. */
+export type ChatSignoffVerdict = "green" | "red";
 
 /**  One starter: its name, a line saying what it is about, and the one prompt it sends. */
 export type ChatStarter = {

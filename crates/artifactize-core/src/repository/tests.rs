@@ -88,3 +88,18 @@ fn a_removed_worktree_folder_is_not_listed() {
     std::fs::remove_dir_all(&other).unwrap();
     assert_eq!(branches(worktrees(&common)), [Some("main".into())]);
 }
+
+#[test]
+fn a_checkout_has_a_remote_once_one_is_added() {
+    let root = crate::test_os::tempdir();
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    assert!(!has_remote(&checkout), "a folder outside Git has none");
+    crate::test_os::git(&checkout, &["init", "--quiet"]);
+    assert!(!has_remote(&checkout));
+    crate::test_os::git(
+        &checkout,
+        &["remote", "add", "origin", "https://example.test/shop.git"],
+    );
+    assert!(has_remote(&checkout));
+}

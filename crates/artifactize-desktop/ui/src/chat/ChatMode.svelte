@@ -1302,6 +1302,52 @@
   </Dialog.Portal>
 </Dialog.Root>
 
+<!-- Commit with evidence: the agent commits, or opens a pull request, citing the branch's
+     latest Run; Git stays the agent's, under its own permission cards (J-CHAT-COMMIT, D-CHAT-34). -->
+<Dialog.Root open={c.committing !== null} onOpenChange={(open) => { if (!open) c.committing = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog commit-chat">
+      <Dialog.Title class="dialog-title">Commit with evidence</Dialog.Title>
+      {#if c.committing}
+        {@const offer = c.committing.offer}
+        {@const anyway = offer.warning === null ? "" : " anyway"}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.commit("commit"); }}>
+          <div class="dialog-body">
+            {#if offer.run}
+              {@const run = offer.run}
+              {@const status = runStatus(run.state)}
+              <dl class="trust-facts evidence" aria-label="Evidence">
+                <dt>Run</dt>
+                <dd><span class={tone(status.status)}><Icon name={statusIcon(status.status)} /></span> <span class="mono">{run.id}</span> <span class={tone(status.status)}>{status.word}</span></dd>
+                <dt>Reused</dt>
+                <dd class="count">{run.reused} of {run.evals} evals</dd>
+                {#if run.signedOff.length > 0}
+                  <dt>Signed off</dt>
+                  <dd>{#each run.signedOff as signoff (signoff.eval)}<span class="evidence-item"><span class="mono">{signoff.eval}</span>{signoff.reviewer === null ? "" : ` by ${signoff.reviewer}`} <span class={tone(signoff.verdict === "green" ? "GREEN" : "RED")}>{signoff.verdict === "green" ? "GREEN" : "RED"}</span></span>{/each}</dd>
+                {/if}
+                {#if run.waiting.length > 0}
+                  <dt>Waiting</dt>
+                  <dd>{#each run.waiting as waiting (waiting)}<span class="evidence-item mono">{waiting}</span>{/each}</dd>
+                {/if}
+              </dl>
+            {/if}
+            {#if offer.warning}<p class="commit-warning" role="alert">{offer.warning}</p>{/if}
+            <p class="starting quiet">The agent runs Git with its own tools and permission cards, and writes this evidence into its message.</p>
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            {#if offer.pullRequest !== null}
+              <button class="button" type="button" onclick={() => void c.commit("pullRequest")}>Open pull request{anyway}</button>
+            {/if}
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter">Commit{anyway}</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
 <!-- New chat: the branch the session works on. -->
 <Dialog.Root bind:open={c.creating}>
   <Dialog.Portal>
@@ -2086,7 +2132,8 @@
   :global(.dialog.open-folder),
   :global(.dialog.move-chat),
   :global(.dialog.rename-chat),
-  :global(.dialog.remove-chat) {
+  :global(.dialog.remove-chat),
+  :global(.dialog.commit-chat) {
     width: min(420px, 92vw);
   }
   /* Remove chat names the session it removes, as it is shown in the Pane. */
@@ -2222,4 +2269,9 @@
   }
   .trust-facts dt { color: var(--ink-2); }
   .trust-facts dd { margin: 0; overflow-wrap: anywhere; }
+  /* Commit with evidence (D-CHAT-34): the Run's facts as Trust workspace lists its own, each
+   * sign-off on a line of its own; the warning in --ink, above the quiet line. */
+  .evidence-item { display: block; }
+  .evidence .count { font-variant-numeric: tabular-nums; }
+  .commit-warning { margin: 0 0 8px; color: var(--ink); font-size: var(--text-small); }
 </style>

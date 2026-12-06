@@ -1,5 +1,6 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
 pub(crate) mod engine;
+mod evidence;
 mod follow;
 #[cfg(test)]
 #[path = "tests/lifetime.rs"]
@@ -19,6 +20,7 @@ use crate::{
 };
 #[doc(hidden)]
 pub use engine::{BeforeRunHook, serve as serve_engine, serve_with_hook as serve_engine_with_hook};
+pub use evidence::{Evidence, SignedOff, SignoffVerdict, evidence};
 pub use follow::{Follow, FollowUpdate, RunFinished, reconcile_open, workspaces};
 pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,

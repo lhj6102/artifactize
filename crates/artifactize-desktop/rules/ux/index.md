@@ -32,8 +32,8 @@ A screen shows what the task at hand needs and says it once. What runs or went w
 as an icon, a count or a time, not as a sentence; the app speaks in sentences only for what
 went wrong, why a control is disabled, a place that would otherwise be empty, a decision
 that cannot be undone, a setting whose name cannot say what it is (J-SET-SIGNOFF-GRACE) or
-when it applies (J-SET-MCP, J-SET-SCHEDULE), and what a list leaves out by design
-(J-CHAT-CHANGES).
+when it applies (J-SET-MCP, J-SET-SCHEDULE), a Run cited as evidence that is not GREEN and
+who runs Git for it (J-CHAT-COMMIT), and what a list leaves out by design (J-CHAT-CHANGES).
 What an agent or a person wrote (a Chat message, a tool's output, an instruction) is content and
 is shown as written.
 
