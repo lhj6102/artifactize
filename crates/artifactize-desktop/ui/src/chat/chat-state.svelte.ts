@@ -18,6 +18,7 @@ import {
   type ChatSession,
   type ChatSessionView,
   type ChatShelf,
+  type ChatStarter,
   type ChatTarget,
   type ChatTrustRequirement,
   type ChatTurn,
@@ -176,11 +177,23 @@ export class ChatModeState {
   providerError = $state<string | null>(null);
   modelQuery = $state("");
   paneBranches = $state.raw<ChatBranch[]>([]);
+  /** The library has answered the Pane's first listing of the projects' checkouts. */
+  paneListed = $state(false);
+  /** Open folder (J-PROJECT-OPEN): the folder's path as typed, what the library refused and
+   * whether it is being opened; null while closed. */
+  openingFolder = $state.raw<{ typed: string; error: string | null; busy: boolean } | null>(null);
+  /** How far this machine is on the first-run path (J-CHAT-FIRST-RUN), as the library last
+   * said: an agent or API provider set up, and a Run started; null until read. */
+  connected = $state<boolean | null>(null);
+  verified = $state<boolean | null>(null);
+  /** What an empty session offers to start with, for the checkout it was read for
+   * (J-CHAT-STARTERS). */
+  starters = $state.raw<{ worktree: string; list: ChatStarter[] } | null>(null);
   readonly agentSessions = new SvelteMap<string, ChatAgentSessions | "loading" | { error: string }>();
   readonly openingAgentSessions = new SvelteSet<string>();
   /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
-    action: { kind: "send"; id: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
+    action: { kind: "send"; id: string; prompt?: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
     worktree: string;
     requirement: ChatTrustRequirement;
     busy: boolean;
@@ -237,6 +250,7 @@ export class ChatModeState {
   #lists = 0;
   #providerReads = 0;
   #defaults = 0;
+  #starterReads = 0;
 
   constructor(
     readonly ipc: Commands,
@@ -281,6 +295,77 @@ export class ChatModeState {
     } catch {
       // Saved Chat rows are still available when their live checkout cannot be enumerated.
     }
+    this.paneListed = true;
+  }
+
+  /** Read again how far this machine is on the first-run path: whether an agent or an API
+   * provider is set up (J-ONBOARD's question) and whether a Run was started. */
+  async readFirstRun(): Promise<void> {
+    await Promise.all([
+      call(this.ipc.agentsSetUp()).then((connected) => (this.connected = connected), () => {}),
+      this.readVerified(),
+    ]);
+  }
+
+  /** Read again whether this machine has started a Run. Unread, the last answer stays. */
+  async readVerified(): Promise<void> {
+    try {
+      this.verified = (await call(this.ipc.chatFirstRun())).verified;
+    } catch {
+      // The checklist keeps what it last read; it is a guide, not a gate.
+    }
+  }
+
+  /** Open the Open folder dialog, its field empty. */
+  openFolder(): void {
+    this.openingFolder = { typed: "", error: null, busy: false };
+  }
+
+  /** Open the typed folder as a project: it joins the Pane's projects and New chat opens on it.
+   * A refusal stays in the dialog. */
+  async openProject(): Promise<boolean> {
+    const opening = this.openingFolder;
+    if (!opening || opening.busy || opening.typed.trim() === "") return false;
+    this.openingFolder = { ...opening, busy: true, error: null };
+    try {
+      const branch = await call(this.ipc.chatOpenProject(opening.typed.trim()));
+      this.openingFolder = null;
+      await this.listPaneFolders();
+      await this.newChat(branch.key, true);
+      return true;
+    } catch (failure) {
+      if (this.openingFolder) this.openingFolder = { ...this.openingFolder, busy: false, error: message(failure) };
+      return false;
+    }
+  }
+
+  /** Read what an empty session in `worktree` offers to start with; a later read wins. */
+  async readStarters(worktree: string): Promise<void> {
+    const mine = ++this.#starterReads;
+    try {
+      const list = await call(this.ipc.chatStarters(worktree));
+      if (mine === this.#starterReads) this.starters = { worktree, list: list ?? [] };
+    } catch {
+      if (mine === this.#starterReads) this.starters = { worktree, list: [] };
+    }
+  }
+
+  /** Send a starter's one prompt as the shown session's message, as Send would; what the
+   * composer holds stays in it. */
+  async start(prompt: string): Promise<void> {
+    const view = this.view;
+    if (
+      !view ||
+      view.activity !== "idle" ||
+      view.turns.length > 0 ||
+      view.session.unavailable !== null ||
+      view.session.shelf === "archived" ||
+      view.session.target === null ||
+      view.session.target.engine === "legacyClaudeAgent"
+    ) {
+      return;
+    }
+    await this.#submit(view.session.id, view.session.worktree, prompt);
   }
 
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
@@ -643,16 +728,17 @@ export class ChatModeState {
   /** Send what session `id`'s composer holds; the library decides whether the session takes it.
    * Trust's retry comes here past `send`'s checks of the shown session: the library held the
    * session while it checked the launcher, so a read from then may still say a turn runs. */
-  async #submit(id: string, worktree: string): Promise<void> {
+  async #submit(id: string, worktree: string, prompt?: string): Promise<void> {
     const composer = this.composer(id);
     if (!composer) return;
-    const text = composer.shown;
-    const attached = composer.attached;
+    // A starter's prompt goes on its own; the composer's draft stays where it is.
+    const text = prompt ?? composer.shown;
+    const attached = prompt === undefined ? composer.attached : [];
     if (text.trim() === "" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     const view = this.view?.session.id === id ? this.view : null;
     this.sending.set(id, true);
     this.rejected.delete(id);
-    const finish = composer.begin();
+    const finish = prompt === undefined ? composer.begin() : () => {};
     const at = view?.turns.length;
     const priorReply = this.replies.get(id);
     if (at !== undefined) {
@@ -679,7 +765,7 @@ export class ChatModeState {
       if (outcome.kind === "trustRequired") {
         rollback();
         this.trustPrompt = {
-          action: { kind: "send", id },
+          action: { kind: "send", id, prompt },
           worktree,
           requirement: outcome.requirement,
           busy: false,
@@ -724,7 +810,7 @@ export class ChatModeState {
           await this.openAgentSession(prompt.worktree, prompt.action.session);
           break;
         case "send":
-          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree);
+          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree, prompt.action.prompt);
           break;
       }
     } catch (failure) {

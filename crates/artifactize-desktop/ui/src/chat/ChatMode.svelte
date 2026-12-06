@@ -21,6 +21,7 @@
     type ChatRun,
     type ChatRunState,
     type ChatSession,
+    type ChatStarterKind,
     type ChatToolContent,
   } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
@@ -90,6 +91,21 @@
   })).filter((folder) => !c.query.trim() || folder.members.length > 0 || folder.agents.some((agent) => agent.visible.length > 0)));
   const view = $derived(c.view);
   const session = $derived(view?.session ?? null);
+  /** Chat knows a project: a folder opened, a launch, a branch with Runs or a session's. */
+  const project = $derived(c.paneBranches.length > 0 || c.sessions.length > 0);
+  /** The first-run checklist's three steps, while one of them is still to do (J-CHAT-FIRST-RUN);
+   * null once all are done, or until the library has said how far this machine is. */
+  const firstRun = $derived.by(() => {
+    const { connected, verified } = c;
+    if (connected === null || verified === null || !c.paneListed || (connected && project && verified)) return null;
+    return [
+      { name: "Connect an agent", detail: "Sign in to an agent's CLI, or set up an API provider.", done: connected, action: "Open Settings", ready: true, act: () => app.openSettings("agents") },
+      { name: "Open a project", detail: "Any folder; one in a Git checkout brings its branches.", done: project, action: "Open folder…", ready: true, act: () => c.openFolder() },
+      { name: "Verify for the first time", detail: "Start a chat on a branch and ask its agent to verify it.", done: verified, action: "New chat", ready: project, act: () => app.newChat() },
+    ];
+  });
+  /** What the shown empty session offers to start with, once read for its checkout (J-CHAT-STARTERS). */
+  const starters = $derived(session && c.starters?.worktree === session.worktree ? c.starters.list : []);
   const turns = $derived(c.turns.map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
   type Shown = (typeof turns)[number];
   const graph = $derived(session?.view === "graph");
@@ -293,6 +309,30 @@
         return { word: "Status unavailable", status: "INCOMPLETE" };
     }
   }
+
+  /** A starter's icon: what it asks the agent to do. */
+  function starterIcon(kind: ChatStarterKind): { name: "verify" | "artifact" | "red"; tone: string } {
+    switch (kind) {
+      case "verify":
+        return { name: "verify", tone: "" };
+      case "declare":
+        return { name: "artifact", tone: "" };
+      case "fix":
+        return { name: "red", tone: "tone-red" };
+    }
+  }
+
+  /** Read what an empty session's checkout offers each time its starters are shown. */
+  const readingStarters = (worktree: string): Attachment => () => {
+    untrack(() => void c.readStarters(worktree));
+  };
+
+  /** Read how far this machine is on the first-run path each time the main area has no
+   * session, and again once Settings closes over it (an agent may have been signed in). */
+  const readingFirstRun: Attachment = () => {
+    if (app.monitor.settings) return;
+    untrack(() => void c.readFirstRun());
+  };
 
   function write(text: string, at = text.length) {
     if (session) c.composer(session.id)?.type(text);
@@ -562,6 +602,8 @@
     const unstate = onStateChanged(() => {
       rereading.request();
       listing.request();
+      // A first Run started anywhere ticks the first-run checklist's last step (J-LIVE).
+      if (c.verified === false) void c.readVerified();
     });
     return () => {
       unsession();
@@ -705,6 +747,19 @@
       <!-- Switching engine or agent is said above the composer before the next message (D-CHAT-13). -->
       <div class="legacy-banner" role="status">
         <span>Switched from {switchedFrom}; the next message continues with a handoff.</span>
+      </div>
+    {/if}
+    {#if !graph && turns.length === 0 && !off}
+      {@const ready = canSendTarget && !running && !submitting}
+      <!-- An empty session's starters, by its checkout's state; each sends one prompt (J-CHAT-STARTERS). -->
+      <div class="starters" role="group" aria-label="Start with" {@attach readingStarters(current.worktree)}>
+        {#each starters as starter (starter.kind)}
+          {@const icon = starterIcon(starter.kind)}
+          <button class="starter" disabled={!ready} title={ready ? undefined : "Choose a model to send"} aria-labelledby="starter-{starter.kind}" aria-describedby="starter-{starter.kind}-detail" onclick={() => void c.start(starter.prompt)}>
+            <span class="step-icon {icon.tone}"><Icon name={icon.name} /></span>
+            <span class="step-text"><span class="step-name" id="starter-{starter.kind}">{starter.title}</span><span class="step-detail" id="starter-{starter.kind}-detail">{starter.detail}</span></span>
+          </button>
+        {/each}
       </div>
     {/if}
     {#if rejected}
@@ -997,6 +1052,10 @@
                 </ul>
               {/if}
             {/each}
+            {#if !c.query.trim()}
+              <!-- Any folder becomes a project, before its first Run (J-PROJECT-OPEN). -->
+              <button class="row-button open-folder" onclick={() => c.openFolder()}><span class="lead"><Icon name="folder" /></span>Open folder…</button>
+            {/if}
           </div>
         </section>
       </Split>
@@ -1049,7 +1108,25 @@
           {/if}
         {/snippet}
         {#if !session}
-          <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+          <div class="start" {@attach readingFirstRun}>
+            {#if firstRun}
+              <!-- The first-run checklist, while a step is still to do (J-CHAT-FIRST-RUN). -->
+              <section class="plan first-run" aria-labelledby="first-run-title">
+                <p class="plan-label" id="first-run-title">Get started</p>
+                <ol>
+                  {#each firstRun as step, at (step.name)}
+                    <li class:done={step.done}>
+                      <span class="step-icon"><Icon name={step.done ? "green" : "queued"} label={step.done ? "Done" : "To do"} /></span>
+                      <span class="step-text"><span class="step-name">{at + 1}. {step.name}</span><span class="step-detail">{step.detail}</span></span>
+                      {#if !step.done}<button class="button small" disabled={!step.ready} onclick={step.act}>{step.action}</button>{/if}
+                    </li>
+                  {/each}
+                </ol>
+              </section>
+            {:else}
+              <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+            {/if}
+          </div>
         {:else if graph}
           {#if session.unavailable !== null}
             <div class="graph-off">
@@ -1128,6 +1205,43 @@
           <div class="dialog-actions">
             <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
             <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={moving.busy || moving.worktree === own || moving.branches === null}>Move</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Open folder: any folder becomes a project of Chat's, before its first Run (J-PROJECT-OPEN). -->
+<Dialog.Root open={c.openingFolder !== null} onOpenChange={(open) => { if (!open && !c.openingFolder?.busy) c.openingFolder = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog open-folder">
+      <Dialog.Title class="dialog-title">Open folder</Dialog.Title>
+      {#if c.openingFolder}
+        {@const opening = c.openingFolder}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.openProject(); }}>
+          <div class="dialog-body">
+            <label class="field">
+              <span class="field-name">Folder</span>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="field-input text"
+                aria-label="Folder"
+                placeholder="The folder's full path"
+                spellcheck="false"
+                autocomplete="off"
+                autofocus
+                value={opening.typed}
+                oninput={(event) => (c.openingFolder = { ...opening, typed: event.currentTarget.value, error: null })}
+              />
+            </label>
+            {#if opening.error}<p class="refused" role="alert">{opening.error}</p>{/if}
+            <p class="starting quiet">It stays among Chat's projects, so a chat can work in it before its first Run; a folder in a Git checkout opens that checkout and its branches.</p>
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={opening.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={opening.busy || opening.typed.trim() === ""}>Open</button>
           </div>
         </form>
       {/if}
@@ -1941,6 +2055,7 @@
     padding-top: 8px;
   }
   :global(.dialog.new-chat),
+  :global(.dialog.open-folder),
   :global(.dialog.move-chat),
   :global(.dialog.rename-chat),
   :global(.dialog.remove-chat) {
@@ -2026,6 +2141,39 @@
   .plan li.done { color: var(--ink-2); }
   .plan li.failed { color: var(--red); }
   .step-icon { display: inline-flex; flex: none; color: var(--ink-3); }
+  /* The first-run checklist where the main area says how to start (D-CHAT-24): the plan's
+   * look, each step's name over its quiet line, its one action at its right until it is done. */
+  .first-run { max-width: var(--measure); margin: 6px var(--pad); padding: 8px 10px; }
+  .first-run ol { gap: 8px; }
+  .first-run li .button { margin-left: auto; flex: none; }
+  .step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .step-name { color: var(--ink); }
+  .first-run li.done .step-name { color: var(--ink-2); }
+  .step-detail { color: var(--ink-2); font-size: var(--text-small); }
+  /* An empty session's starters (D-CHAT-25): a row of quiet cards above the composer, each its
+   * icon, name and line, the whole card its button. */
+  .starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 0 0 8px; }
+  .starters:empty { display: none; }
+  .starter {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--line-panel);
+    border-radius: var(--radius-control);
+    background: var(--surface-panel);
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  /* As a button: hover steps its edge up to a field's line; unavailable, its words step down. */
+  .starter:hover:not(:disabled) { border-color: var(--line-input); }
+  .starter:disabled { cursor: default; }
+  .starter:disabled .step-name { color: var(--ink-3); }
+  .starter .step-icon { padding-top: 1px; }
+  /* Open folder closes the Pane's projects, a row as theirs, its folder in their icon column (D-CHAT-23). */
+  .open-folder { color: var(--ink-2); }
   .permission {
     display: flex;
     flex-direction: column;
