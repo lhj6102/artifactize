@@ -261,6 +261,23 @@ pub(in crate::store) fn named(body: &str) -> Result<Vec<Sha256Digest>, String> {
     Ok(names)
 }
 
+/// Every record hash `body` references, including its definition files (`sources`).
+pub(in crate::store) fn all_referenced(body: &str) -> Result<Vec<Sha256Digest>, String> {
+    let body: Body<'_> = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    let mut names: Vec<_> = body
+        .artifacts
+        .into_iter()
+        .flatten()
+        .map(|(_, hash)| hash)
+        .chain(body.evals.into_iter().flatten())
+        .chain(body.relations.into_iter().flatten())
+        .chain(body.sources.into_iter().flatten())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 /// The definitions `head` and `body` were split from, with `records` holding what the body
 /// names.
 pub(in crate::store) fn assemble(

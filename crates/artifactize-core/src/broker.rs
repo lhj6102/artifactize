@@ -117,9 +117,9 @@ pub(crate) fn budget_reason(run: &Run) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the Run's inputs, its local and remote stores, and cancellation"
+    reason = "the Run's inputs, stores, cancellation, optional caller env, and optional engine coordinator"
 )]
-pub(crate) async fn schedule(
+pub(crate) async fn schedule_in(
     config: Arc<RepoConfig>,
     graph: &Graph<'_>,
     evals: &[&crate::config::Eval],
@@ -132,6 +132,8 @@ pub(crate) async fn schedule(
     receipts: &Receipts,
     remote: Option<Arc<Session>>,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<std::ffi::OsString, std::ffi::OsString>>>,
+    coordinator: Option<Arc<crate::runs::engine::Coordinator>>,
 ) -> Result<BTreeMap<crate::config::EvalId, Evidence>, String> {
     let cancellation = cancellation.child_token();
     let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -150,6 +152,8 @@ pub(crate) async fn schedule(
         remote,
         cancellation: cancellation.clone(),
         tasks: &mut tasks,
+        caller_env,
+        coordinator,
     }
     .run()
     .await;
@@ -225,6 +229,8 @@ struct Scheduler<'a, 'g> {
     remote: Option<Arc<Session>>,
     cancellation: CancellationToken,
     tasks: &'a mut JoinSet<Result<(usize, Request), String>>,
+    caller_env: Option<Arc<BTreeMap<std::ffi::OsString, std::ffi::OsString>>>,
+    coordinator: Option<Arc<crate::runs::engine::Coordinator>>,
 }
 
 impl Scheduler<'_, '_> {
@@ -283,6 +289,10 @@ impl Scheduler<'_, '_> {
             .collect();
         let stops = Stops::new(self.run.stopped_backends.clone());
         loop {
+            let wake_gen = self
+                .coordinator
+                .as_ref()
+                .map(|coordinator| coordinator.wake_generation());
             let completed = evidence.len();
             // Optional team-store lookups retain their separate due cadence; local session
             // events and cached redraws never schedule remote work. Forced Runs read none.
@@ -357,7 +367,13 @@ impl Scheduler<'_, '_> {
                         continue;
                     }
                     if let Some(key) = self.keys.get(&eval.id)
-                        && let Some(execution) = self.receipts.cached_execution(&key.value).await?
+                        && let Some(execution) = if index.is_some() {
+                            // `reuse_execution` below updates both the request and `last_used`
+                            // in a single IMMEDIATE write transaction.
+                            self.receipts.lookup_cached(&key.value).await?
+                        } else {
+                            self.receipts.cached_execution(&key.value).await?
+                        }
                     {
                         let verdict = execution.verdict().ok_or_else(|| {
                             format!("Cached execution {} has no verdict.", execution.id)
@@ -452,10 +468,17 @@ impl Scheduler<'_, '_> {
                 }
             }
             let waiting_external = admission_wait || human_wait;
+            let engine_wake = async {
+                match (&self.coordinator, wake_gen) {
+                    (Some(coordinator), Some(since)) => coordinator.wait_wake(since).await,
+                    _ => std::future::pending().await,
+                }
+            };
             let joined = tokio::select! {
                 biased;
                 result = self.tasks.join_next(), if !self.tasks.is_empty() => result,
                 _ = self.cancellation.cancelled(), if !cancelled => None,
+                _ = engine_wake, if waiting_external && self.coordinator.is_some() && !cancelled => None,
                 _ = changes.next_state(), if !cancelled => None,
                 _ = reconcile.tick(), if waiting_external && !cancelled => None,
                 _ = tokio::time::sleep_until(grace_due.unwrap_or_else(tokio::time::Instant::now)),
@@ -483,10 +506,12 @@ fn superseded(request: &Request) -> bool {
     request.error_code() == Some(crate::types::FailureCode::Superseded)
 }
 
-/// Claim an execution for a request: a forced review takes no claim of its key and joins
-/// nothing, while any other first looks up the remote store again (a hit becomes a local
-/// record). With `capacity`, starting also takes a slot of the backend.
+/// Claim an execution for a request, routing through the single-owner Verify engine
+/// [`crate::runs::engine::Coordinator`] when present so concurrent Runs deduplicate
+/// in-flight work and arbitrate backend slots/mutex tags in memory.
+#[expect(clippy::too_many_arguments, reason = "store/coordinator claim inputs")]
 async fn claim(
+    coordinator: Option<&Arc<crate::runs::engine::Coordinator>>,
     receipts: &Receipts,
     remote: Option<&Session>,
     run_force: bool,
@@ -494,7 +519,24 @@ async fn claim(
     request: &Request,
     allow_start: bool,
     capacity: Option<Capacity>,
-) -> Result<Claim, String> {
+) -> Result<(Claim, Option<crate::runs::engine::ExecutionLease>), String> {
+    if let Some(coordinator) = coordinator {
+        use crate::runs::engine::EngineClaim;
+        return Ok(
+            match coordinator
+                .claim(remote, run_force, execution, request, allow_start, capacity)
+                .await?
+            {
+                EngineClaim::Owned(lease) => (Claim::Owned, Some(lease)),
+                EngineClaim::BudgetExhausted => (Claim::BudgetExhausted, None),
+                EngineClaim::Full => (Claim::Full, None),
+                EngineClaim::Mutex { eval_id, run_id } => (Claim::Mutex { eval_id, run_id }, None),
+                EngineClaim::Reuse(execution) => (Claim::Reuse(execution), None),
+                EngineClaim::Wait(execution_id) => (Claim::Wait(execution_id), None),
+                EngineClaim::WaitHuman(id) => (Claim::WaitHuman(id), None),
+            },
+        );
+    }
     let keyed = execution.key.is_some() && !request.force;
     if let (Some(remote), Some(key), true, false) = (remote, &execution.key, keyed, run_force) {
         remote.refresh(receipts, vec![key.clone()]).await?;
@@ -508,4 +550,5 @@ async fn claim(
             capacity,
         )
         .await
+        .map(|claim| (claim, None))
 }

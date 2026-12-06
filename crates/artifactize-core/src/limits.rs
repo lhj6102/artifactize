@@ -38,6 +38,14 @@ const SESSION_TARGET_DENOMINATOR: u64 = 4;
 pub const SIGNOFF_IDLE_GRACE: Duration = Duration::from_secs(120);
 /// The longest idle grace accepted, a day: longer would keep a forgotten Run open for good.
 pub const MAX_SIGNOFF_IDLE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Default maximum number of terminal Runs retained before oldest unpinned Runs expire.
+pub const DEFAULT_MAX_RUNS: u64 = 500;
+/// Default maximum age in days for terminal Runs before unpinned Runs expire.
+pub const DEFAULT_MAX_AGE_DAYS: u64 = 90;
+/// Upper bound on configured retention days (ten years) to reject overflowing durations.
+const MAX_RETENTION_DAYS: u64 = 3650;
+/// Upper bound on configured retained Runs to reject implausible declarations.
+const MAX_RETENTION_RUNS: u64 = 1_000_000;
 /// The field `signoffIdleGraceSeconds` is saved under.
 const GRACE_FIELD: &str = "signoffIdleGraceSeconds";
 
@@ -50,6 +58,7 @@ pub struct Limits {
     agent_sessions: AgentSessions,
     #[serde(rename = "signoffIdleGraceSeconds", serialize_with = "seconds")]
     signoff_idle_grace: Duration,
+    state_retention: StateRetention,
 }
 
 fn seconds<S: serde::Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
@@ -62,7 +71,58 @@ impl Default for Limits {
             backends: BTreeMap::new(),
             agent_sessions: AgentSessions::default(),
             signoff_idle_grace: SIGNOFF_IDLE_GRACE,
+            state_retention: StateRetention::default(),
         }
+    }
+}
+
+/// Bounded retention of historical terminal Runs in the state database. Reusable executions
+/// (reuse keys), open Runs, unsettled Human sign-offs, and each live checkout's newest Run
+/// are always preserved regardless of these limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateRetention {
+    enabled: bool,
+    max_runs: u64,
+    max_age_days: u64,
+}
+
+impl StateRetention {
+    pub fn new(enabled: bool, max_runs: u64, max_age_days: u64) -> Result<Self, String> {
+        if !(1..=MAX_RETENTION_RUNS).contains(&max_runs) {
+            return Err(format!(
+                "stateRetention.maxRuns must be between 1 and {MAX_RETENTION_RUNS}."
+            ));
+        }
+        if !(1..=MAX_RETENTION_DAYS).contains(&max_age_days) {
+            return Err(format!(
+                "stateRetention.maxAgeDays must be between 1 and {MAX_RETENTION_DAYS}."
+            ));
+        }
+        Ok(Self {
+            enabled,
+            max_runs,
+            max_age_days,
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn max_runs(&self) -> u64 {
+        self.max_runs
+    }
+
+    pub fn max_age_days(&self) -> u64 {
+        self.max_age_days
+    }
+}
+
+impl Default for StateRetention {
+    fn default() -> Self {
+        Self::new(true, DEFAULT_MAX_RUNS, DEFAULT_MAX_AGE_DAYS)
+            .expect("valid default retention bounds")
     }
 }
 
@@ -126,6 +186,32 @@ struct Declared {
     agent_sessions: Field<DeclaredSessions>,
     #[serde(default, skip_serializing_if = "Field::missing")]
     signoff_idle_grace_seconds: Field<u64>,
+    #[serde(default, skip_serializing_if = "Field::missing")]
+    state_retention: Field<DeclaredRetention>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeclaredRetention {
+    #[serde(default, skip_serializing_if = "Field::missing")]
+    enabled: Field<bool>,
+    #[serde(default, skip_serializing_if = "Field::missing")]
+    max_runs: Field<u64>,
+    #[serde(default, skip_serializing_if = "Field::missing")]
+    max_age_days: Field<u64>,
+}
+
+impl DeclaredRetention {
+    fn resolve(&self) -> Result<StateRetention, String> {
+        StateRetention::new(
+            self.enabled.value().copied().unwrap_or(true),
+            self.max_runs.value().copied().unwrap_or(DEFAULT_MAX_RUNS),
+            self.max_age_days
+                .value()
+                .copied()
+                .unwrap_or(DEFAULT_MAX_AGE_DAYS),
+        )
+    }
 }
 
 impl Declared {
@@ -151,10 +237,17 @@ impl Declared {
             }
             None => original_grace.unwrap_or(SIGNOFF_IDLE_GRACE),
         };
+        let state_retention = self
+            .state_retention
+            .value()
+            .map(DeclaredRetention::resolve)
+            .transpose()?
+            .unwrap_or_default();
         Ok(Limits {
             backends: self.backends.clone().unwrap_or_default(),
             agent_sessions,
             signoff_idle_grace,
+            state_retention,
         })
     }
 }
@@ -336,6 +429,11 @@ impl Limits {
     /// How long a Run with nothing but unclaimed sign-offs left stays open before it ends.
     pub fn signoff_idle_grace(&self) -> Duration {
         self.signoff_idle_grace
+    }
+
+    /// Bounded retention policy for old terminal Runs in the state database.
+    pub fn state_retention(&self) -> StateRetention {
+        self.state_retention
     }
 }
 

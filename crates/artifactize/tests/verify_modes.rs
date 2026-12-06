@@ -606,9 +606,24 @@ async fn c2_the_idle_grace_holds_a_run_with_only_signoffs_left_open() {
     assert_eq!(fixture.settled(&run).await.run.status(), RunStatus::Red);
 
     let output = support::os::run(fixture.command().args(["limits", "--json"]));
+    let limits_json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(limits_json["signoffIdleGraceSeconds"], 86400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["signoffIdleGraceSeconds"],
-        86400
+        limits_json["stateRetention"],
+        json!({"enabled": true, "maxRuns": 500, "maxAgeDays": 90})
+    );
+    let text_output = support::os::run(fixture.command().args(["limits"]));
+    assert!(
+        text_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_output.stderr)
+    );
+    let limits_text = String::from_utf8_lossy(&text_output.stdout);
+    assert!(
+        limits_text.contains("State retention:")
+            && limits_text.contains("500")
+            && limits_text.contains("90"),
+        "expected state retention summary in text output, got: {limits_text}"
     );
     let output =
         support::os::run(

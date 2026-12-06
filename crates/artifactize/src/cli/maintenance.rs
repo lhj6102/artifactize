@@ -134,6 +134,18 @@ pub(super) fn limits(
             writeln!(out, "Agent sessions: not saved")
         }
         .map_err(|e| e.to_string())?;
+        let retention = limits.state_retention();
+        if retention.enabled() {
+            writeln!(
+                out,
+                "State retention: up to {} terminal Runs and {} days (reuse history preserved)",
+                retention.max_runs(),
+                retention.max_age_days()
+            )
+        } else {
+            writeln!(out, "State retention: disabled")
+        }
+        .map_err(|e| e.to_string())?;
     }
     Ok(0)
 }

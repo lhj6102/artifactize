@@ -257,6 +257,17 @@ pub(super) async fn fail(
 }
 
 pub(super) async fn recover(state: &std::path::Path, view: &RunView) -> Result<(), String> {
+    let receipts = Receipts::open(state, &view.run.repo_path).await?;
+    let result = recover_in(&receipts, state, view).await;
+    let closed = receipts.close().await;
+    result.and(closed)
+}
+
+pub(super) async fn recover_in(
+    receipts: &Receipts,
+    state: &std::path::Path,
+    view: &RunView,
+) -> Result<(), String> {
     if let Some(super::Control {
         worker: Worker::Admitted { owner },
         ..
@@ -277,24 +288,18 @@ pub(super) async fn recover(state: &std::path::Path, view: &RunView) -> Result<(
         }
     }
     crate::tools::sessions::recover(state).map_err(|e| e.to_string())?;
-    let receipts = Receipts::open(state, &view.run.repo_path).await?;
-    let result = async {
-        receipts
-            .retire_worker(&view.run.id, FailureCode::OwnerDied)
-            .await?;
-        // Re-read under the write transaction: a second recovery may have settled
-        // the Run, and a Human may have submitted a result since the snapshot.
-        fail(
-            &receipts,
-            &view.run.id,
-            FailureCode::OwnerDied,
-            "Run worker died; interrupted work is not replayed.".into(),
-        )
-        .await
-    }
-    .await;
-    let closed = receipts.close().await;
-    result.and(closed)
+    receipts
+        .retire_worker(&view.run.id, FailureCode::OwnerDied)
+        .await?;
+    // Re-read under the write transaction: a second recovery may have settled
+    // the Run, and a Human may have submitted a result since the snapshot.
+    fail(
+        receipts,
+        &view.run.id,
+        FailureCode::OwnerDied,
+        "Run worker died; interrupted work is not replayed.".into(),
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -3,13 +3,12 @@ pub(super) mod connection;
 mod latest;
 mod wire;
 
-pub(crate) use connection::NotifyingConnection;
 #[cfg(any(test, feature = "test-support"))]
 pub use connection::OwnedReceipts;
-pub(crate) use connection::regular_files;
 pub use connection::{
     DATABASE, EARLIER_STATE, Receipts, read_state_id, schema_error, state_schema,
 };
+pub(crate) use connection::{NotifyingConnection, check_existing_state, regular_files};
 pub(super) use connection::{REVISIONS, SHARED_DEFINITIONS, check_files, schema_initialized};
 pub(super) use latest::{ATTEMPTS, BACKFILL_ATTEMPTS};
 pub use latest::{LastRequest, read_latest_requests};
@@ -41,7 +40,8 @@ impl Receipts {
         let requests = requests.to_vec();
         self.connection
             .call(move |db| -> Result<(), Error> {
-                let transaction = db.transaction()?;
+                let transaction =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 super::run_record::insert(&transaction, &run)?;
                 for (ordinal, request) in requests.iter().enumerate() {
                     transaction.execute(
@@ -67,6 +67,26 @@ impl Receipts {
         let request = request.clone();
         self.connection
             .call(move |db| update_request(db, &request))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Persist a batch of requests in one IMMEDIATE write transaction instead of per-row commits.
+    pub async fn save_requests(&self, requests: &[Request]) -> Result<(), String> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let requests = requests.to_vec();
+        self.connection
+            .call(move |db| -> Result<(), Error> {
+                let transaction =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for request in &requests {
+                    update_request(&transaction, request)?;
+                }
+                transaction.commit()?;
+                Ok(())
+            })
             .await
             .map_err(|e| e.to_string())
     }

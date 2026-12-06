@@ -30,23 +30,62 @@ pub struct Session {
     principal: OnceCell<Option<Principal>>,
     offline: AtomicBool,
     looked_up: Mutex<HashMap<crate::types::ReuseKey, Instant>>,
-}
-
-fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr().lock(), "{message}");
+    diagnostic: Option<(std::path::PathBuf, crate::types::RunId)>,
 }
 
 impl Session {
+    fn warn(&self, message: &str) {
+        if let Some((state, run_id)) = &self.diagnostic {
+            crate::process::append_worker_diagnostic(state, run_id, message);
+        } else {
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+        }
+    }
+
     /// Resolve the configuration offline; `None` when no remote is configured.
     pub fn open(state: Option<&Path>, repo: Option<&Path>) -> Result<Option<Arc<Self>>, String> {
-        Ok(remote::remote(state, repo)?.map(|remote| {
-            Arc::new(Self {
-                remote,
-                principal: OnceCell::new(),
-                offline: AtomicBool::new(false),
-                looked_up: Mutex::default(),
-            })
-        }))
+        Self::open_with_env(state, repo, None)
+    }
+
+    pub(crate) fn open_with_env(
+        state: Option<&Path>,
+        repo: Option<&Path>,
+        caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::open_inner(state, repo, caller_env, None)
+    }
+
+    pub(crate) fn open_for_run(
+        state: &Path,
+        repo: &Path,
+        run_id: crate::types::RunId,
+        caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::open_inner(
+            Some(state),
+            Some(repo),
+            caller_env,
+            Some((state.to_path_buf(), run_id)),
+        )
+    }
+
+    fn open_inner(
+        state: Option<&Path>,
+        repo: Option<&Path>,
+        caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+        diagnostic: Option<(std::path::PathBuf, crate::types::RunId)>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Ok(
+            remote::remote_with_env(state, repo, caller_env)?.map(|remote| {
+                Arc::new(Self {
+                    remote,
+                    principal: OnceCell::new(),
+                    offline: AtomicBool::new(false),
+                    looked_up: Mutex::default(),
+                    diagnostic,
+                })
+            }),
+        )
     }
 
     fn failed<T: Default>(&self, failure: Failure) -> Result<T, String> {
@@ -58,7 +97,7 @@ impl Session {
             return Err(failure.into());
         }
         if !self.offline.swap(true, Ordering::SeqCst) {
-            warn(&format!(
+            self.warn(&format!(
                 "{}; continuing without the remote review store.",
                 failure.message().trim_end_matches('.')
             ));
@@ -111,7 +150,7 @@ impl Session {
             });
             match mirrored {
                 Ok(execution) => executions.push(execution),
-                Err(error) => warn(&format!(
+                Err(error) => self.warn(&format!(
                     "Ignoring an invalid remote review record: {error}"
                 )),
             }
@@ -179,7 +218,7 @@ impl Session {
         let record = match record(execution, principal, self.remote.share) {
             Ok(record) => record,
             Err(reason) => {
-                warn(&format!("This result stays local: {reason}."));
+                self.warn(&format!("This result stays local: {reason}."));
                 return Ok(());
             }
         };

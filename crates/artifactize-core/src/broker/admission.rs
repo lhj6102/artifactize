@@ -313,7 +313,8 @@ impl<'a> Scheduler<'a, '_> {
                     .and_then(|name| Some((name.clone(), self.limits.limit(backend)?))),
                 _ => None,
             };
-            let mut claim = claim(
+            let (mut claim, mut lease) = claim(
+                self.coordinator.as_ref(),
                 self.receipts,
                 self.remote.as_deref(),
                 self.run.force,
@@ -326,10 +327,11 @@ impl<'a> Scheduler<'a, '_> {
             if let (Claim::BudgetExhausted, Some((backend, limit)), true) =
                 (&claim, &limited, allow_start)
             {
-                claim = if full.contains(backend) {
-                    Claim::Full
+                let (next_claim, next_lease) = if full.contains(backend) {
+                    (Claim::Full, None)
                 } else {
-                    let claim = self::claim(
+                    let result = self::claim(
+                        self.coordinator.as_ref(),
                         self.receipts,
                         self.remote.as_deref(),
                         self.run.force,
@@ -344,8 +346,10 @@ impl<'a> Scheduler<'a, '_> {
                     .await?;
                     // The backend may have stopped while this review waited for a slot.
                     backend_stopped = stops.of(request);
-                    claim
+                    result
                 };
+                claim = next_claim;
+                lease = next_lease;
             }
             match claim {
                 Claim::Mutex { eval_id, run_id } => {
@@ -509,6 +513,7 @@ impl<'a> Scheduler<'a, '_> {
                 &self.run.state_dir,
                 saving,
                 request,
+                self.caller_env.as_deref(),
             );
             if prepared.is_ok() && !human && !self.cancellation.is_cancelled() {
                 self.run.executions_started += 1;
@@ -530,6 +535,7 @@ impl<'a> Scheduler<'a, '_> {
             let parallelism = self.parallelism.clone();
             let agent = request.profile.kind() == crate::config::ProfileKind::Agent;
             let stops = stops.clone();
+            let caller_env = self.caller_env.clone();
             self.tasks.spawn(async move {
                 let mut execution = execution;
                 // An Agent result pins the files its tools execute, hashed before the
@@ -546,16 +552,20 @@ impl<'a> Scheduler<'a, '_> {
                                         saving,
                                         ..
                                     } => match tools::Registry::new(&config, &request.eval_id) {
-                                        Ok(registry) => Ok(execution::Prepared::Agent {
-                                            state: state.clone(),
-                                            session,
-                                            saving,
-                                            tools: registry.sessions(
-                                                &state,
-                                                None,
-                                                cancellation.clone(),
-                                            ),
-                                        }),
+                                        Ok(registry) => {
+                                            let registry =
+                                                registry.with_caller_env(caller_env.clone());
+                                            Ok(execution::Prepared::Agent {
+                                                state: state.clone(),
+                                                session,
+                                                saving,
+                                                tools: registry.sessions(
+                                                    &state,
+                                                    None,
+                                                    cancellation.clone(),
+                                                ),
+                                            })
+                                        }
                                         Err(error) => Err(error),
                                     },
                                     prepared => Ok(prepared),
@@ -577,6 +587,8 @@ impl<'a> Scheduler<'a, '_> {
                     &stops,
                     cancellation,
                     deferred_human,
+                    lease,
+                    caller_env,
                 )
                 .await?;
                 Ok((index, request))

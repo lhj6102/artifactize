@@ -44,11 +44,22 @@ impl Command {
         run_dir: &Path,
         timeout: Option<Duration>,
     ) -> Result<Self, Error> {
+        Self::prepare_with_env(program, args, workspace, run_dir, timeout, None)
+    }
+
+    pub(crate) fn prepare_with_env(
+        program: OsString,
+        args: Vec<OsString>,
+        workspace: &Path,
+        run_dir: &Path,
+        timeout: Option<Duration>,
+        caller_env: Option<&std::collections::BTreeMap<OsString, OsString>>,
+    ) -> Result<Self, Error> {
         let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
         if timeout.is_zero() || timeout > MAX_TIMEOUT {
             return Err(Error::InvalidTimeout);
         }
-        let (cwd, directory, env) = environment::prepare(workspace, run_dir)?;
+        let (cwd, directory, env) = environment::prepare(workspace, run_dir, caller_env)?;
         Ok(Self {
             command: process::Command {
                 program,
