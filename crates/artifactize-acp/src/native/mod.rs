@@ -528,6 +528,7 @@ async fn run<D, F, Fut>(
                     "sessionCapabilities": system_prompt_capability(kind, json!({"list":{},"load":{},"resume":{},"close":{}})),
                     // Every bridge hands images and embedded files to its CLI (`Driver::prompt`).
                     "promptCapabilities": {"image":true,"audio":false,"embeddedContext":true},
+                    "mcpCapabilities": {"http": kind == Kind::Claude, "sse": kind == Kind::Claude},
                 },
                 "authMethods": [],
             })),

@@ -79,6 +79,7 @@ fn session(root: &Path, branch: &str) -> Session {
         outcome: None,
         unseen: false,
         unavailable: None,
+        mcp: None,
     }
 }
 

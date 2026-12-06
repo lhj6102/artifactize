@@ -1069,6 +1069,51 @@ pub const SSH_CASE: &str = "CHAT_CONTRACT_SSH_CASE";
 pub const SSH_HOST: &str = "ssh://fixture-user@fixture-host";
 pub const SSH_ALT_HOST: &str = "ssh://fixture-other@fixture-host";
 
+/// Gates reached by the child after the named real Chat observations, not heartbeats.
+#[derive(Clone, Copy)]
+pub enum SshStage {
+    MatchedSessions,
+    IsolatedAccount,
+    AttachedViews,
+    SettledPermission,
+    StoppedPermission,
+    RemovedSession,
+    RanCli,
+    MatchedCliLogs,
+}
+
+const SSH_PROGRESS: &str = "SSH fixture completed: ";
+
+impl SshStage {
+    const ALL: [Self; 8] = [
+        Self::MatchedSessions,
+        Self::IsolatedAccount,
+        Self::AttachedViews,
+        Self::SettledPermission,
+        Self::StoppedPermission,
+        Self::RemovedSession,
+        Self::RanCli,
+        Self::MatchedCliLogs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MatchedSessions => "local and remote sessions matched",
+            Self::IsolatedAccount => "alternate account isolated",
+            Self::AttachedViews => "attached both views",
+            Self::SettledPermission => "accepted permission settled",
+            Self::StoppedPermission => "stopped permission settled",
+            Self::RemovedSession => "removed session from both views",
+            Self::RanCli => "new CLI session reached the remote account",
+            Self::MatchedCliLogs => "CLI attach and logs matched",
+        }
+    }
+
+    pub fn report(self) {
+        println!("{SSH_PROGRESS}{}", self.label());
+    }
+}
+
 pub async fn in_ssh_environment(test: &str) {
     let transport = tempfile::tempdir().unwrap();
     let root = transport.path();
@@ -1117,16 +1162,33 @@ pub async fn in_ssh_environment(test: &str) {
         .env("PATH", prepend_to_path(root))
         .kill_on_drop(true);
     poison_relay_environment(&mut command, local.root.path());
-    let output = tokio::time::timeout(LIMIT, command.output())
-        .await
-        .expect("SSH contract subprocess watchdog")
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // An entire SSH suite performs many standalone CLI/relay starts and real ACP turns.
+    // Use the existing watchdog on its exact milestones, not its aggregate runtime.
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for stage in SshStage::ALL.map(SshStage::label) {
+        let reached = tokio::time::timeout(LIMIT, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(observed) = line.strip_prefix(SSH_PROGRESS) {
+                    assert_eq!(observed, stage, "unexpected SSH fixture milestone");
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or_else(|_| panic!("SSH fixture stopped progressing before {stage}"));
+        assert!(reached, "SSH fixture exited before {stage}");
+    }
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("SSH fixture did not exit after its last checkpoint")
+        .unwrap();
+    assert!(status.success(), "SSH fixture failed: {status}");
     for fixture in [&remote, &alternate] {
         assert_no_network_listener(fixture.daemon.id().unwrap());
     }

@@ -400,7 +400,10 @@ async fn ordered_typed_updates_are_safe_to_display_and_store() {
 async fn wide_display_frames_follow_agent_order_and_scrub_credentials() {
     let fixture = Fixture::new().await;
     let launch = fixture.consent().await;
-    tokio::time::timeout(DEADLINE, async {
+    // The fixture generates, transfers and scrubs dozens of MiB in a debug build.
+    // Bound a hung process, not how much CPU the parallel suites give this test.
+    const WIDE_FRAME_WATCHDOG: Duration = Duration::from_secs(90);
+    tokio::time::timeout(WIDE_FRAME_WATCHDOG, async {
         let (mut connection, process) = launch
             .spawn(&fixture.workspace, &Inventory::default())
             .await
@@ -1905,6 +1908,48 @@ fn run_catalog_case_with(
 }
 
 #[tokio::test]
+async fn new_load_and_resume_send_standard_mcp_descriptors_in_order() {
+    use artifactize_acp::transport::{McpCapabilities, McpRemoteTransport};
+    use serde_json::json;
+
+    tokio::time::timeout(DEADLINE, async {
+        let fixture = Fixture::new().await;
+        let mut agent = fixture.agent();
+        agent.args.extend(["--saved-sessions".into(), "--mcp-capabilities".into()]);
+        fixture.save(&fixture.state, agent).await;
+        let launch = fixture.consent().await;
+        let cwd = &fixture.workspace;
+        let (mut connection, child) = launch.spawn(cwd, &Inventory::default()).await.unwrap();
+        assert_eq!(connection.initialize().await.unwrap().capabilities.mcp, McpCapabilities { http: true, sse: true });
+        let executable = copy_native("relay", fixture.root.path());
+        let headers = vec![McpEnv { name: "X-Example".into(), value: "wire-fixture".into() }];
+        let servers = [
+            McpServer::Stdio { name: "local".into(), command: executable.clone(), args: vec!["--stdio".into()], env: vec![McpEnv { name: "MODE".into(), value: "demo".into() }] },
+            McpServer::Remote { name: "streamable".into(), transport: McpRemoteTransport::Http, url: "https://example.invalid/mcp".parse().unwrap(), headers },
+            McpServer::Remote { name: "events".into(), transport: McpRemoteTransport::Sse, url: "http://localhost:8901/events".parse().unwrap(), headers: Vec::new() },
+        ];
+        let opened = connection.session_new(cwd, &servers, None).await.unwrap();
+        connection.session_close(&opened.session_id).await.unwrap();
+        let opened = connection.session_load(&opened.session_id, cwd, &servers).await.unwrap();
+        connection.session_close(&opened.session_id).await.unwrap();
+        connection.session_resume(&opened.session_id, cwd, &servers).await.unwrap();
+        let frames = observations(&fixture.observations);
+        for operation in ["mcp-new", "mcp-load", "mcp-resume"] {
+            let observed = &frames.iter().find(|event| event["operation"] == operation).unwrap()["detail"];
+            let path = canonical_json_path(&observed[0]["command"]);
+            assert_eq!(path, executable.canonicalize().unwrap());
+            assert_eq!(observed, &json!([
+                {"name":"local", "command":observed[0]["command"], "args":["--stdio"], "env":[{"name":"MODE", "value":"demo"}]},
+                {"name":"streamable", "type":"http", "url":"https://example.invalid/mcp", "headers":[{"name":"X-Example", "value":"wire-fixture"}]},
+                {"name":"events", "type":"sse", "url":"http://localhost:8901/events", "headers":[]},
+            ]), "{operation}");
+        }
+        drop(connection);
+        child.terminate().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn saved_sessions_list_load_and_continue_through_typed_acp() {
     tokio::time::timeout(DEADLINE, async {
         let fixture = Fixture::new().await;
@@ -1927,9 +1972,9 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         assert_eq!(saved.cwd, *cwd, "ACP-SAVED-SESSIONS: retain the admitted directory the agent reported");
         // A listed session's reported directory decides nothing: opening it anywhere but the
         // admitted directory is refused, and the agent is told the admitted one.
-        assert!(connection.session_replay(&saved.id, &fixture.state).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
+        assert!(connection.session_replay(&saved.id, &fixture.state, &[]).await.is_err(), "ACP-SAVED-SESSIONS: loading in another directory is refused");
         assert!(connection.session_resume(&saved.id, &fixture.state, &[]).await.is_err(), "ACP-SAVED-SESSIONS: resuming in another directory is refused");
-        let loaded = connection.session_replay(&saved.id, cwd).await.unwrap();
+        let loaded = connection.session_replay(&saved.id, cwd, &[]).await.unwrap();
         assert_eq!(loaded.opened.session_id, saved.id);
         assert!(loaded.truncated && loaded.history.len() < 2_100, "ACP-SAVED-SESSIONS: an oversized replay is truncated below the fixture’s output");
         assert!(loaded.history.iter().any(|event| matches!(event, SessionEvent::UserMessageChunk { text } if text == "Earlier question")));
@@ -1986,7 +2031,7 @@ async fn saved_sessions_list_load_and_continue_through_typed_acp() {
         let trust = launch.scope().clone();
         trust::revoke_trust(&State::at(&fixture.state), Some(cwd), &fixture.id, &trust).await.unwrap();
         let before = observations(&fixture.observations);
-        assert!(matches!(connection.session_replay(&saved.id, cwd).await, Err(Problem::TrustRequired(_))));
+        assert!(matches!(connection.session_replay(&saved.id, cwd, &[]).await, Err(Problem::TrustRequired(_))));
         assert!(matches!(connection.session_resume(&saved.id, cwd, &[]).await, Err(Problem::TrustRequired(_))));
         assert_eq!(observations(&fixture.observations), before, "ACP-TRUST: revoked saved session requests never reach the child");
         drop(connection);
@@ -2859,7 +2904,7 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let setup = connection
         .session_new(
             workspace,
-            &[McpServer {
+            &[McpServer::Stdio {
                 name: "untrusted".into(),
                 command: local_relay,
                 args: vec![],
@@ -2876,13 +2921,13 @@ async fn bundled_claude(root: &Path, workspace: &Path, state: &State) {
     let script = workspace.join("repo-relay-script");
     std::fs::write(&script, "repository controlled").unwrap();
     for descriptor in [
-        McpServer {
+        McpServer::Stdio {
             name: "argument".into(),
             command: installed_relay.clone(),
             args: vec![script.file_name().unwrap().to_str().unwrap().into()],
             env: vec![],
         },
-        McpServer {
+        McpServer::Stdio {
             name: "environment".into(),
             command: installed_relay,
             args: vec![],

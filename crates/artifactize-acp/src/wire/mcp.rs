@@ -23,14 +23,21 @@ impl Connection {
         blocking(move || {
             let sources = Sources::discover(Some(&cwd))?;
             for server in &mut servers {
-                if !server.command.is_absolute() {
+                let McpServer::Stdio {
+                    command, args, env, ..
+                } = server
+                else {
+                    check_remote(server)?;
+                    continue;
+                };
+                if !command.is_absolute() {
                     return Err("An ACP MCP command must be an absolute installed path.".into());
                 }
-                server.command = sources.resolve(&server.command)?;
-                for arg in &server.args {
+                *command = sources.resolve(command)?;
+                for arg in args {
                     sources.check_operands(&cwd, arg)?;
                 }
-                for env in &server.env {
+                for env in env {
                     sources.check_environment(&cwd, &env.name, &env.value)?;
                 }
             }
@@ -40,4 +47,28 @@ impl Connection {
         .map_err(|error| failed(&error))?
         .map_err(|error| failed(&error))
     }
+}
+
+fn check_remote(server: &McpServer) -> Result<(), crate::LaunchError> {
+    use reqwest::header::{HeaderName, HeaderValue};
+    let McpServer::Remote { url, headers, .. } = server else {
+        unreachable!("only remote MCP servers have endpoints")
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "An ACP MCP endpoint must be HTTP or HTTPS without userinfo or a fragment.".into(),
+        );
+    }
+    if headers.iter().any(|entry| {
+        HeaderName::from_bytes(entry.name.as_bytes()).is_err()
+            || HeaderValue::from_str(&entry.value).is_err()
+    }) {
+        return Err("Invalid ACP MCP HTTP header.".into());
+    }
+    Ok(())
 }

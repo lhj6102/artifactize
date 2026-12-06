@@ -1,12 +1,14 @@
 //! Framed request and reply exchange shared only with the daemon.
-use crate::{model::*, settings::*};
+use crate::{mcp, model::*, settings::*};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 5;
+pub const REVISION: u16 = MCP_REVISION;
+/// The first revision supporting managed MCP servers.
+pub(crate) const MCP_REVISION: u16 = 6;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
@@ -86,6 +88,29 @@ pub enum Request {
         id: SessionId,
     },
     CachedAgentCatalogues,
+    McpSettings {
+        plugin: mcp::Name,
+        project: Option<mcp::AbsolutePath>,
+    },
+    McpAdd {
+        server: mcp::Edit,
+    },
+    McpEdit {
+        name: mcp::Name,
+        server: mcp::Edit,
+    },
+    McpRemove {
+        name: mcp::Name,
+    },
+    McpSetEnabled {
+        name: mcp::Name,
+        enabled: bool,
+    },
+    McpSetPluginEnabled {
+        name: mcp::Name,
+        project: Option<mcp::AbsolutePath>,
+        enabled: Option<bool>,
+    },
     Move {
         id: SessionId,
         #[serde(with = "crate::platform::path_serde")]
@@ -253,6 +278,12 @@ impl Request {
             Self::CreateDefault { .. } | Self::Prespawn { .. } | Self::CachedAgentCatalogues => {
                 CHAT_PREPARATION_REVISION
             }
+            Self::McpSettings { .. }
+            | Self::McpAdd { .. }
+            | Self::McpEdit { .. }
+            | Self::McpRemove { .. }
+            | Self::McpSetEnabled { .. }
+            | Self::McpSetPluginEnabled { .. } => MCP_REVISION,
             _ => 1,
         }
     }
@@ -315,6 +346,8 @@ pub enum Reply {
     SignIn(SignInStatus),
     Login(LoginState),
     Plugins(Vec<Plugin>),
+    McpSettings(mcp::Settings),
+    McpServer(mcp::Server),
 }
 
 pub async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {

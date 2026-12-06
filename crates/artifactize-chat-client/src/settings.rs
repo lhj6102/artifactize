@@ -163,6 +163,8 @@ pub enum AgentAvailability {
         /// What the agent accepts in a message besides text and links.
         #[serde(default)]
         prompt: PromptCapabilities,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<crate::mcp::Capabilities>,
     },
     NotSetUp {
         #[serde(with = "crate::platform::path_serde::option")]

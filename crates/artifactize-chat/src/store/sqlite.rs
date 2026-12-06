@@ -53,6 +53,10 @@ pub(super) fn open(owner: Owner) -> Result<Connection, String> {
     connection
         .pragma_update(None, "temp_store", "MEMORY")
         .map_err(|err| err.to_string())?;
+    // Settings can contain managed credentials; SQLite should not retain deleted values on its free pages.
+    connection
+        .pragma_update(None, "secure_delete", true)
+        .map_err(|err| err.to_string())?;
     connection
         .pragma_update(None, "synchronous", "EXTRA")
         .map_err(|err| err.to_string())?;

@@ -68,7 +68,7 @@ export function watchCaptureStop(): () => void {
 
 export async function launchCapture(scope: Owned, app: string, args: string[], env: Environment, width: number, height: number, wait: number, register: (stop: () => Promise<void>) => void) {
   const receipt = nativePath(scope.root, "app-process.json");
-  const appEnv = { ...env, ARTIFACTIZE_E2E_OWNER_FILE: receipt };
+  const appEnv: Environment = { ...env, ARTIFACTIZE_E2E_OWNER_FILE: receipt };
   const saved = { ...process.env };
   const { ports: [embeddedPort], close } = await embeddedPorts(1);
   let browser: WebdriverIO.Browser | undefined;
@@ -86,8 +86,12 @@ export async function launchCapture(scope: Owned, app: string, args: string[], e
   })();
   register(stop);
   try {
-    for (const name of Object.keys(process.env)) if (appEnv[name as keyof typeof appEnv] === undefined) delete process.env[name];
-    Object.assign(process.env, appEnv);
+    for (const name of new Set([...Object.keys(process.env), ...Object.keys(appEnv)])) {
+      const value = appEnv[name];
+      // Assignment to process.env stringifies undefined instead of unsetting it.
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     const capabilities = service.createTauriCapabilities(app, { appArgs: args, driverProvider: "embedded", startTimeout: wait, commandTimeout: wait, logLevel: "error" });
     capabilities["wdio:enforceWebDriverClassic"] = true;
     capabilities["wdio:tauriServiceOptions"] = { ...capabilities["wdio:tauriServiceOptions"], embeddedPort };

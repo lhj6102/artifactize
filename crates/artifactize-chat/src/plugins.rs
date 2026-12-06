@@ -26,6 +26,7 @@ use tokio::sync::Notify;
 
 pub(crate) mod relay;
 mod skills;
+pub(crate) use skills::SERVER as SKILLS_SERVER;
 mod tasks;
 pub(crate) use skills::{Skills, TOOL as LOAD_SKILL};
 pub(crate) use tasks::recover;
@@ -123,11 +124,19 @@ pub(crate) struct Turn {
     pub change: Arc<Notify>,
     pub active: tokio_util::task::TaskTracker,
     pub shutdown: tokio_util::sync::CancellationToken,
+    pub mcp_secrets: artifactize_provider::secret::Inventory,
 }
 impl Turn {
+    fn inventory(&self) -> artifactize_provider::secret::Inventory {
+        let mut inventory = crate::inventory(&self.state);
+        inventory.merge(self.mcp_secrets.clone());
+        inventory
+    }
+
     fn append(&self, kind: Kind) -> Result<(), String> {
         let mut recorder = Recorder::chat(&self.owner, &self.session, self.send)?;
         recorder.observe(self.change.clone());
+        recorder.include_inventory(self.mcp_secrets.clone());
         recorder.event(kind);
         recorder.check_saved()
     }
@@ -160,7 +169,7 @@ struct Host {
 }
 impl Host {
     async fn connect(turn: &Turn, plugin: &Plugin) -> Result<Self, String> {
-        let inventory = crate::inventory(&turn.state);
+        let inventory = turn.inventory();
         if plugin.args.iter().any(|arg| inventory.contains(arg))
             || inventory.contains(&platform::path_text(&plugin.command))
         {
@@ -319,7 +328,7 @@ async fn invoke(
     mut call: CallToolRequestParams,
 ) -> Result<CallToolResult, String> {
     let mut args = serde_json::to_value(&call).map_err(string)?;
-    if crate::inventory(&turn.state).scrub_json(&mut args) {
+    if turn.inventory().scrub_json(&mut args) {
         return Err("Tool arguments contain a managed credential.".into());
     }
     let name = call.name.to_string();
@@ -339,7 +348,7 @@ async fn invoke(
         }
         _ => return Err("Unsupported response from MCP plugin.".into()),
     };
-    let result = sanitize(&crate::inventory(&turn.state), result)?;
+    let result = sanitize(&turn.inventory(), result)?;
     let links = links(result.meta.as_ref(), &result.content);
     if !links.is_empty() {
         let _ = turn.append(Kind::Links { links });

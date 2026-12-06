@@ -106,12 +106,14 @@ pub fn lookup<'a>(environment: &'a BTreeMap<OsString, OsString>, name: &str) -> 
 }
 
 #[cfg(unix)]
-pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
+/// Compare two variable names using the host environment’s rules.
+pub fn same_name(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
 #[cfg(windows)]
-pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
+/// Compare two variable names using the host environment’s rules.
+pub fn same_name(left: &OsStr, right: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     let left: Vec<_> = left.encode_wide().collect();

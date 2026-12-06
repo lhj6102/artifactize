@@ -756,6 +756,8 @@ pub struct Session {
     pub outcome: Option<Outcome>,
     pub unseen: bool,
     pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<crate::mcp::Session>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

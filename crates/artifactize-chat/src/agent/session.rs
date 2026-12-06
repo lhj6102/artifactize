@@ -87,6 +87,10 @@ impl Recorder {
     pub fn id(&self) -> &SessionId {
         &self.id
     }
+    pub(crate) fn include_inventory(&mut self, inventory: artifactize_provider::secret::Inventory) {
+        self.inventory.merge(inventory);
+    }
+
     pub fn observe(&mut self, observer: std::sync::Arc<tokio::sync::Notify>) {
         self.observer = Some(observer);
     }

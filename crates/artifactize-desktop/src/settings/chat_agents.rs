@@ -256,6 +256,7 @@ impl From<AgentAvailability> for ChatAgentAvailability {
                 models,
                 config_options,
                 prompt,
+                ..
             } => Self::Ready {
                 accepts: ChatAgentAccepts {
                     images: prompt.image,

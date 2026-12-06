@@ -13,6 +13,10 @@ import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, dec
 import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
 import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+import { ACP_START_TIMEOUT } from "../views/chat.ts";
+
+/** Settings can run the CLI version command and sign-in status probe in sequence (30 s each). */
+const AGENT_SETUP_TIMEOUT = 65_000;
 
 const KEY = "sk-environment-0123456789";
 const SAVED = "gm-saved-0123456789";
@@ -223,7 +227,7 @@ export const scenarios: Scenario[] = [
       await app.chat.working();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible", AGENT_SETUP_TIMEOUT);
       await app.settings.button("Update");
       await app.settings.until((shown) => shown.text.includes("Updates after this agent’s running Chat turns finish."), "the update is pending behind the turn");
       assert.equal(readText(version), "1.5.22", "the CLI has not run its updater while Chat is active");
@@ -233,7 +237,7 @@ export const scenarios: Scenario[] = [
       await app.chat.finished();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed", AGENT_SETUP_TIMEOUT);
     },
   }),
 
@@ -333,7 +337,7 @@ export const scenarios: Scenario[] = [
       // with every diff and offers its options, and the one chosen reaches it.
       await app.chat.send(AGY_PERMISSION_PROMPT, false);
       const diffs = AGY_PERMISSION_FILES.map((path) => `Diff for ${path}`);
-      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer");
+      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer", ACP_START_TIMEOUT);
       assert.deepEqual(asked.options, AGY_PERMISSION_OPTIONS.map(({ name }) => name));
       assert.deepEqual(asked.diffs, diffs, "the card shows the tool call it is about, every diff");
       const command = await app.chat.tool(AGY_COMMAND_TITLE);
@@ -387,7 +391,7 @@ export const scenarios: Scenario[] = [
       assert.ok((named?.text ?? "").startsWith(`Artifactize Run ${run}: WAITING_HUMAN.`), `a Run says its verdict: ${named?.text}`);
       assert.match(named?.text ?? "", /Waiting for a person:\n- release\/signoff \(defined at \S+\.artf:\d+\)/, "a Run names the evals that wait for a person, with where they are defined");
       await app.chat.send(AGY_STOP_PROMPT, false);
-      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
+      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop", ACP_START_TIMEOUT);
       await app.chat.stop(AGY_STOP_FINAL);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Cancelled" && card.options.length === 0, "Stop keeps the closed card and the final agent update");
       await app.settings.open();

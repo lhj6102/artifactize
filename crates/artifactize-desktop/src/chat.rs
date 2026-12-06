@@ -12,6 +12,7 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod mcp;
 pub(crate) mod mention;
 pub(crate) mod notice;
 pub(crate) mod plugin;
@@ -396,6 +397,8 @@ pub struct ChatSession {
     pub legacy_migration_notice: bool,
     pub outcome: Option<ChatOutcome>,
     pub unseen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<mcp::ChatSessionMcp>,
 }
 
 impl From<client::Session> for ChatSession {
@@ -430,6 +433,7 @@ impl From<client::Session> for ChatSession {
             legacy_migration_notice,
             outcome,
             unseen,
+            mcp: session.mcp.map(Into::into),
         }
     }
 }

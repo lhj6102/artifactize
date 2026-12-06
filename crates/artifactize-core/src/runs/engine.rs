@@ -314,9 +314,24 @@ async fn handle_client(
     )
     .await?;
 
-    let request: ClientFrame = tokio::select! {
-        _ = client_shutdown.cancelled() => return Ok(()),
-        result = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream)) => result??,
+    let request: Option<ClientFrame> = {
+        let request = read_frame(&mut stream);
+        tokio::pin!(request);
+        let arrived = tokio::select! {
+            biased;
+            _ = client_shutdown.cancelled() => None,
+            result = tokio::time::timeout(REQUEST_TIMEOUT, &mut request) => Some(result??),
+        };
+        if arrived.is_none() {
+            // Read the in-flight request before refusing it. Closing a welcomed
+            // connection with unread input can reset the peer, which cannot safely
+            // retry an unkeyed submission of unknown outcome.
+            tokio::time::timeout(HELLO_TIMEOUT, &mut request).await??;
+        }
+        arrived
+    };
+    let Some(request) = request.filter(|_| !coordinator.is_shutting_down()) else {
+        return write_bounded(&mut stream, &ServerFrame::ShuttingDown).await;
     };
     let response = match request {
         ClientFrame::SubmitRun {
@@ -662,8 +677,20 @@ mod tests {
         let reply: ServerFrame = read_frame(&mut hung).await.unwrap();
         assert!(matches!(reply, ServerFrame::Welcome { .. }));
 
-        // Leave `hung` open without sending any request; ask the engine to shut down via a
-        // second client and verify it still drains and exits cleanly.
+        // A hung client stays open without sending any request. Another welcomed
+        // client delays writing until the control peer has confirmed shutdown.
+        let mut racing = endpoint.connect().await.unwrap();
+        write_frame(
+            &mut racing,
+            &ClientFrame::Hello {
+                version: VERSION,
+                identity: endpoint.identity.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let ready: ServerFrame = read_frame(&mut racing).await.unwrap();
+        assert!(matches!(ready, ServerFrame::Welcome { .. }));
         let mut control = endpoint.connect().await.unwrap();
         write_frame(
             &mut control,
@@ -682,6 +709,15 @@ mod tests {
         let ack: ServerFrame = read_frame(&mut control).await.unwrap();
         assert!(matches!(ack, ServerFrame::Ack));
         drop(control);
+
+        write_frame(&mut racing, &ClientFrame::ShutdownIfIdle)
+            .await
+            .unwrap();
+        let rejected: ServerFrame = read_frame(&mut racing).await.unwrap();
+        assert!(
+            matches!(rejected, ServerFrame::ShuttingDown),
+            "a welcomed peer gets an explicit rejection on a drained engine"
+        );
 
         tokio::time::timeout(TEST_TIMEOUT, server)
             .await

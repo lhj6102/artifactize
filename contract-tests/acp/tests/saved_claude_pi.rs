@@ -368,7 +368,7 @@ async fn claude(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path) {
         BTreeMap::from([(LIVE, Some("Terminal Claude")), (COLD, Some("Cold Claude"))]),
         "ACP-SAVED-SESSIONS: list native Claude sessions by their recorded working directory"
     );
-    let loaded = connection.session_replay(LIVE, cwd).await.unwrap();
+    let loaded = connection.session_replay(LIVE, cwd, &[]).await.unwrap();
     assert_replayed(&loaded.history);
     assert!(!loaded.truncated);
     assert!(
@@ -449,13 +449,13 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         .unwrap();
     assert_eq!(listed.title.as_deref(), Some("Terminal Pi"));
     assert_eq!(listed.cwd, *cwd);
-    assert!(connection.session_replay(FOREIGN, cwd).await.is_err());
-    let loaded = connection.session_replay(PI, cwd).await.unwrap();
+    assert!(connection.session_replay(FOREIGN, cwd, &[]).await.is_err());
+    let loaded = connection.session_replay(PI, cwd, &[]).await.unwrap();
     assert_eq!(loaded.opened.session_id, PI);
     assert_replayed(&loaded.history);
     assert!(!loaded.truncated);
     connection.session_close(PI).await.unwrap();
-    let long = connection.session_replay(LONG_PI, cwd).await.unwrap();
+    let long = connection.session_replay(LONG_PI, cwd, &[]).await.unwrap();
     assert!(
         matches!(long.history.as_slice(),
             [SessionEvent::UserMessageChunk { text: user }, SessionEvent::AgentMessageChunk { text: answer }]
@@ -485,26 +485,34 @@ async fn pi(launch: &VerifiedAcpLaunch, cwd: &Path, events: &Path, store: &Path)
         operation(events, "pi-switch").is_empty(),
         "a foreign record cannot cause a native switch"
     );
-    let relay = McpServer {
+    let program = cwd
+        .parent()
+        .unwrap()
+        .join("tools")
+        .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX));
+    let descriptor = |command, args| McpServer::Stdio {
         name: "workspace tools".into(),
-        command: cwd
-            .parent()
-            .unwrap()
-            .join("tools")
-            .join(format!("fixture-relay{}", std::env::consts::EXE_SUFFIX)),
-        args: vec!["fixture-relay-argument".into()],
+        command,
+        args,
         env: vec![artifactize_acp::transport::McpEnv {
             name: "FIXTURE_RELAY_MARKER".into(),
             value: "registered".into(),
         }],
     };
-    let unsupported = McpServer {
-        args: vec![
-            "fixture-relay-argument".into(),
-            "fixture-relay-without-builtin-mcp".into(),
-        ],
-        ..relay.clone()
-    };
+    let argument = "fixture-relay-argument";
+    let relay = descriptor(program.clone(), vec![argument.into()]);
+    let untrusted = descriptor(cwd.join(".pi/settings.json"), vec![argument.into()]);
+    assert!(
+        connection
+            .session_resume(PI, cwd, &[untrusted])
+            .await
+            .is_err(),
+        "ACP-NO-REPO-CONFIG: refusing a worktree MCP executable before opening Pi"
+    );
+    let unsupported = descriptor(
+        program,
+        vec![argument.into(), "fixture-relay-without-builtin-mcp".into()],
+    );
     let fresh_unavailable = connection
         .session_new(cwd, std::slice::from_ref(&unsupported), None)
         .await
