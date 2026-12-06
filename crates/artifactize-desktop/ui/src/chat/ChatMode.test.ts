@@ -1847,3 +1847,62 @@ it("shows no MCP notice for a session that started with every server and its Run
   const log = within(await screen.findByRole("log", { name: "Conversation" }));
   expect(log.queryByRole("group", { name: "MCP servers" })).toBeNull();
 });
+
+it("an ended turn that changed files says so in one line, which opens its changes with what would run, and a line comment goes to the composer", async () => {
+  const changes = {
+    summary: { files: 1, added: 1, removed: 1 },
+    files: [{
+      path: "checkout/total.ts", added: 1, removed: 1, truncated: false,
+      hunks: [{ lines: [
+        { kind: "kept", text: "export function total() {" },
+        { kind: "removed", text: "  return sum;" },
+        { kind: "added", text: "  return round(sum);" },
+      ] }],
+    }],
+  };
+  const sessionWide = { summary: { files: 2, added: 3, removed: 1 }, files: [...changes.files, { path: "README.md", added: 2, removed: 0, truncated: false, hunks: [{ lines: [{ kind: "added", text: "Rounded." }, { kind: "added", text: "Done." }] }] }] };
+  const scanned = {
+    branch: session.branchKey, scannedAt: Date.UTC(2026, 10, 21), declarations: 1, revision: 2, scan: { state: "scanned" }, checking: null, artifacts: 1,
+    wouldRun: [{ node: "e:checkout/unit", artifact: "checkout", name: "unit", title: "The unit tests pass", profile: "runtime", reason: "Its inputs changed." }],
+  };
+  const { calls, state } = backendWith((cmd, args) => {
+    if (cmd === "chat_changes") return (args.scope as { kind: string }).kind === "turn" ? changes : sessionWide;
+    if (cmd === "current_scan") return scanned;
+    return undefined;
+  });
+  state.turns = [
+    { attachments: [], user: "Round the total.", blocks: [{ kind: "text", text: "Rounded." }], state: { kind: "completed" }, changes: changes.summary },
+    { attachments: [], user: "Keep going.", blocks: [], state: { kind: "running" }, changes: { files: 1, added: 2, removed: 0 } },
+  ];
+  state.running = true;
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = await screen.findByRole("log", { name: "Conversation" });
+  // Only the ended turn has its line; the running one says nothing yet.
+  const line = await within(log).findByRole("button", { name: "Changed 1 file +1 −1" });
+  expect(within(log).queryAllByRole("button", { name: /^Changed / })).toHaveLength(1);
+  await fireEvent.click(line);
+  const panel = await screen.findByRole("region", { name: "Changes" });
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_changes")?.args).toMatchObject({ id: "chat-1", scope: { kind: "turn", at: 0 } }));
+  await within(panel).findByText("checkout/total.ts");
+  expect(panel.textContent).toContain("1 file +1 −1");
+  expect(panel.textContent).toContain("Only the edits the agent reported are shown here");
+  // What would run is the branch's Current, checked as Check all checks it.
+  await waitFor(() => expect(calls.some(({ cmd }) => cmd === "current_scan")).toBe(true));
+  const wouldRun = await within(panel).findByRole("list", { name: "Would run" });
+  expect(wouldRun.textContent).toContain("checkout/unit");
+  // The whole session's changes.
+  await fireEvent.click(within(panel).getByRole("tab", { name: "This session" }));
+  await within(panel).findByText("README.md");
+  expect(panel.textContent).toContain("2 files +3 −1");
+  // A comment on a line becomes the next message, in the composer, not sent.
+  await fireEvent.click(within(panel).getByRole("button", { name: /^Comment on added line: +return round\(sum\);$/ }));
+  const field = await within(panel).findByLabelText<HTMLTextAreaElement>("Comment on this line");
+  await fireEvent.input(field, { target: { value: "Round half up." } });
+  await fireEvent.click(within(panel).getByRole("button", { name: "Add to message" }));
+  const composer = screen.getByLabelText<HTMLTextAreaElement>("Message");
+  expect(composer.value).toBe("In checkout/total.ts, about this added line:\n>   return round(sum);\nRound half up.");
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+  await fireEvent.click(within(panel).getByRole("button", { name: "Close (Esc)" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Changes" })).toBeNull());
+});

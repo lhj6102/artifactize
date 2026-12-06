@@ -64,6 +64,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_mark_seen,
             chat::chat_look,
             chat::chat_open,
+            chat::changes::chat_changes,
             chat::chat_send,
             chat::chat_prespawn,
             chat::chat_permission_respond,

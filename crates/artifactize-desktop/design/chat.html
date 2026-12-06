@@ -311,6 +311,95 @@
 </ol>
 
 <figure class="figure">
+<div class="stage" style="--w: 1280; --h: 600">
+<div class="stage-inner">
+<div class="m-window" style="grid-template-rows: minmax(0, 1fr)">
+  <section class="m-main">
+    <div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"><span class="m-viewswitch"><span class="on">Conversation</span><span>Graph</span></span></span><span class="m-stage-tools"><span class="m-tool" aria-label="Find in the conversation" title="Find in the conversation"><span class="m-icon i-find"></span></span><span class="m-tool-sep"></span><span class="m-tool" aria-label="Chat actions" title="Chat actions"><span class="m-icon i-more"></span></span><span class="m-tool" aria-label="Move to another checkout" title="Move to another checkout"><span class="m-icon i-move"></span></span></span></div>
+    <div class="m-chat" style="position: relative; padding-right: 560px; background: var(--surface-app)">
+      <div class="m-convo">
+        <div class="m-msg">Round the total once, after the discount.</div>
+        <div class="m-turn">
+          <div class="m-call"><span class="m-icon i-edit"></span>Edited <span class="m-target">checkout/total.ts</span><span>+1 −2</span></div>
+          <div class="m-call"><span class="m-icon i-edit"></span>Edited <span class="m-target">checkout/total.test.ts</span><span>+2 −0</span></div>
+          <div class="m-call"><span class="m-icon i-command"></span>Ran <span class="m-target">pnpm format</span></div>
+          <p>The total is rounded once, after the discount, and a test covers it.</p>
+          <div class="m-call" style="align-self: flex-start; padding-right: 4px; background: var(--surface-group)"><span class="m-icon i-edit"></span>Changed 2 files<span>+3 −2</span></div>
+        </div>
+      </div>
+      <div class="m-composer">
+        <div class="m-composer-box kfocus">
+          <div class="m-composer-text">In checkout/total.ts, about this added line:<br />&gt;   return round(sum - discount(cart));<br />Round half up, as the receipts do.</div>
+          <div class="m-composer-row"><span class="m-picker">Claude <span class="m-picker-effort">· Opus 5.5 · high</span><span class="m-icon i-unfold"></span></span><span class="m-spacer"></span><span class="m-icon-button primary" aria-label="Send"><span class="m-icon i-send"></span></span></div>
+        </div>
+      </div>
+    </div>
+    <aside class="m-dock" style="top: 32px; width: 560px">
+      <div class="m-main-head"><div class="m-dock-title"><h2>Changes</h2></div><span class="m-button small">Close</span></div>
+      <div class="m-body">
+        <div class="m-views" style="justify-content: space-between"><span style="display: flex; gap: 8px"><span class="chosen">This turn</span><span class="m-bar-sep">|</span><span class="other">This session</span></span><span class="m-quiet" style="font-size: var(--text-small)">2 files +3 −2</span></div>
+        <div class="m-sec">
+          <div class="m-sec-head">Would run</div>
+          <div class="m-sec-body">
+            <div style="display: flex; justify-content: space-between; align-items: center; font-size: var(--text-small)"><span class="m-quiet">14:32:08</span><span class="m-button small quiet">Check again</span></div>
+            <ul class="m-rows">
+              <li class="m-row" style="padding: 1px 0"><span class="m-icon i-run tone-running"></span><span class="m-mono">checkout/unit</span><span class="m-quiet">The unit tests pass</span><span></span></li>
+              <li class="m-row" style="padding: 1px 0"><span class="m-icon i-run tone-running"></span><span class="m-mono">checkout/looks-right</span><span class="m-quiet">A person checks the receipt page</span><span></span></li>
+              <li class="m-row" style="padding: 1px 0"><span class="m-icon i-run tone-running"></span><span class="m-mono">docs/format</span><span class="m-quiet">The docs are formatted</span><span></span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="m-sec">
+          <div class="m-sec-head">Files</div>
+          <div class="m-sec-body">
+            <p class="m-quiet" style="margin: 0 0 6px; font-size: var(--text-small)">Only the edits the agent reported are shown here; what a command changed shows only in what would run.</p>
+            <p style="display: flex; gap: 8px; margin: 8px 0 4px; font-size: var(--text-small)"><span class="m-mono">checkout/total.ts</span><span class="m-quiet">+1 −2</span></p>
+            <div style="margin-top: 4px; padding: 4px 0; border-left: 2px solid var(--line-group); border-radius: var(--radius-control); background: var(--surface-input)">
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--ink-3)"> </span><span style="color: var(--ink-2)">export function total(cart: Cart): number {</span></div>
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--red)">−</span><span style="color: var(--ink-2)">  const sum = round(subtotal(cart));</span></div>
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--red)">−</span><span style="color: var(--ink-2)">  return round(sum - discount(cart));</span></div>
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap; background: var(--surface-group)"><span style="width: 1.5ch; color: var(--green)">+</span><span>  return round(subtotal(cart) - discount(cart));</span></div>
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--ink-3)"> </span><span style="color: var(--ink-2)">}</span></div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 6px; margin: 4px 8px 6px">
+              <div class="m-input focused" style="height: auto; min-height: 44px; align-items: flex-start"><span>Round half up, as the receipts do.</span></div>
+              <div style="display: flex; justify-content: flex-end; gap: 6px"><span class="m-button small">Cancel</span><span class="m-button small primary">Add to message</span></div>
+            </div>
+            <p style="display: flex; gap: 8px; margin: 8px 0 4px; font-size: var(--text-small)"><span class="m-mono">checkout/total.test.ts</span><span class="m-quiet">+2 −0</span></p>
+            <div style="margin-top: 4px; padding: 4px 0; border-left: 2px solid var(--line-group); border-radius: var(--radius-control); background: var(--surface-input)">
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--green)">+</span><span style="color: var(--ink)">it("rounds once, after the discount", () =&gt;</span></div>
+              <div style="display: flex; gap: 0; padding: 0 8px; font: var(--text-small) / 1.6 var(--mono); white-space: pre-wrap"><span style="width: 1.5ch; color: var(--green)">+</span><span style="color: var(--ink)">  expect(total(cartWithDiscount)).toBe(9.99));</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </section>
+</div>
+<span class="callout" style="left: 420px; top: 300px">50</span>
+<span class="callout" style="left: 720px; top: 40px">51</span>
+<span class="callout" style="left: 900px; top: 78px">52</span>
+<span class="callout" style="left: 1236px; top: 120px">53</span>
+<span class="callout" style="left: 1236px; top: 240px">54</span>
+<span class="callout" style="left: 1236px; top: 330px">55</span>
+<span class="callout" style="left: 1236px; top: 400px">56</span>
+<span class="callout" style="left: 460px; top: 512px">57</span>
+</div>
+<figcaption>Stage 1280 × 600. A turn that ended after editing two files and running a formatter: its last line says what it changed, and a click on it opened Changes over the conversation's right, on this turn. At the panel's top what verify would run again, the formatter's change to the docs included; under it the files the agent reported editing, a comment being written on one added line, and that comment already in the composer from an earlier Add to message.</figcaption>
+</figure>
+
+<ol class="notes">
+  <li><span class="n">50</span><div><b>Changed</b><span>An ended turn's last line when its agent reported editing files: how many, and the lines added and removed in all. A click opens Changes on this turn; lit while it shows.</span></div></li>
+  <li><span class="n">51</span><div><b>Changes</b><span>Docked at the conversation's right as the Detail docks over a graph, its width the Detail's; the conversation and the composer centre in the room left of it. Close at its header's right.</span></div></li>
+  <li><span class="n">52</span><div><b>This turn · This session</b><span>A plain text choice of whose edits it shows, with how many files and lines beside it.</span></div></li>
+  <li><span class="n">53</span><div><b>Would run</b><span>The evals verify would run again on the branch as it is now, from its Current checked when the panel opens; the time it was checked, and Check again. A change a command made shows here, not as a diff.</span></div></li>
+  <li><span class="n">54</span><div><b>Agent-reported edits only</b><span>One quiet sentence says what Files leaves out.</span></div></li>
+  <li><span class="n">55</span><div><b>A file</b><span>Its path from the checkout's root, its lines added and removed, then its edits as a diff reads.</span></div></li>
+  <li><span class="n">56</span><div><b>Line comment</b><span>A click on a line opens a field under it; Add to message puts the comment into the composer.</span></div></li>
+  <li><span class="n">57</span><div><b>In the composer</b><span>The comment names the file and quotes the line; the person sends it as any message.</span></div></li>
+</ol>
+
+<figure class="figure">
 <div class="stage" style="--w: 1280; --h: 300">
 <div class="stage-inner">
 <div class="m-window" style="grid-template-rows: minmax(0, 1fr)">
@@ -411,6 +500,10 @@
   <dd><b>Rename chat</b> and <b>Remove chat</b> are dialogs as the overlays draw one (D-OVL-1), 420px wide. Rename chat has one field, <b>Name</b>, a text field on <code>--surface-input</code> inside <code>--line-input</code> holding the name the session is shown by, selected, its placeholder <i>The chat's own title</i> in <code>--ink-2</code> once emptied; then Cancel and the primary Rename. Remove chat names the session, as its row does, in <code>--ink</code>, then one <code>--ink-2</code> sentence at <code>--text-small</code>: <i>Its conversation is removed from Artifactize for good; the agent keeps its own record, which ACP cannot delete.</i>; then Cancel and the primary Remove. What the library refuses says why in <code>--red</code> at <code>--text-small</code> under the field or the sentence, the dialog staying open. <span class="avoid">a second sentence or a checkbox to confirm; Remove as a destructive red button; renaming in place in the Pane's row.</span></dd>
   <dt id="D-CHAT-30">D-CHAT-30</dt>
   <dd>A session that started without some of the MCP servers Settings gives (J-CHAT-MCP) says so once, at the top of its conversation column, above its first message, in the quiet anatomy of a notice block (D-CHAT-13): one line at <code>--text-small</code> in <code>--ink-2</code>, <i>No Run references in this session: the Artifactize MCP server was off when it started.</i>, while the built-in server was off for it, so a missing Run reference is not taken for a failed verify; one line, <i>Started without</i> and each server left out by name with why in brackets (<i>the agent does not take HTTP servers</i>, <i>a Chat plugin has its name</i>), when the session's agent was not given some; then <i>MCP settings</i>, a quiet small button that opens Settings on MCP (D-SET-14). A session that started with every server and its Run references shows nothing. <span class="avoid">a banner, card or coloured line for it; the notice repeated per turn; a warning tone; the notice above the composer, where what the next message does is said.</span></dd>
+  <dt id="D-CHAT-31">D-CHAT-31</dt>
+  <dd>What an ended turn changed (J-CHAT-CHANGES) is its last line, drawn as a tool's line (D-CHAT-4) but a button of its own: the edit icon in <code>--ink-3</code>, <i>Changed 2 files</i> and <i>+3 −2</i> in tabular figures, at <code>--text-small</code> in <code>--ink-2</code>, <code>--row-dense</code> high and as wide as its words; <code>--surface-group</code> under the pointer and while its panel shows. <b>Changes</b> docks over the conversation's right edge as the Detail docks over a graph (D-INS-1): a panel on <code>--surface-panel</code> from the stage header's bottom to the area's bottom, meeting the conversation at a 1px <code>--line-panel</code> line, its width the Detail's and dragged by its left edge; the conversation column and the composer centre in the room left of it. Its header row holds <i>Changes</i> and Close, as the Detail's (D-INS-2); under it the plain text choice <i>This turn</i> | <i>This session</i>, drawn as an eval's Summary and log are (D-INS-5, D-SYS-13), the count at the row's right in <code>--ink-2</code> at <code>--text-small</code>. Then sections under header rows that do not fold (J-DETAIL-SECTIONS' look): <i>Would run</i>, the check's state as the graph's status line says it (its time, <i>n left</i> with the checking icon, or why in <code>--red</code>) with <b>Check again</b> as a small quiet button at the row's right, then one row per eval, <code>--row-dense</code> high: the would-run icon in <code>--running</code>, <code>Artifact/eval</code> in <code>--mono</code>, its title in <code>--ink-2</code>, cut with an ellipsis; or one <code>--ink-2</code> line, <i>Nothing would run again.</i>. <i>Files</i> starts with one <code>--ink-2</code> sentence at <code>--text-small</code>, <i>Only the edits the agent reported are shown here; what a command changed shows only in what would run.</i>, then each file: its path in <code>--mono</code> in <code>--ink</code>, wrapping, and its <i>+a −b</i> in <code>--ink-2</code>; under it each stretch of its edits as a tool's diff is drawn (D-CHAT-13): <code>--surface-input</code>, <code>--radius-control</code>, a 2px <code>--line-group</code> edge, its lines in <code>--mono</code> at <code>--text-small</code>, each led by its mark, <i>+</i> in <code>--green</code>, <i>−</i> in <code>--red</code>, or a space; an added line in <code>--ink</code>, a removed or kept one in <code>--ink-2</code>. <span class="avoid">a summary card or a box around the Changed line; the line on a turn still running; Changes as a dialog, a new window or a third column that narrows the Pane; a whole file where only its edits were reported; colours on the line's counts; a diff's background in red or green; would-run evals listed without a check of the checkout; a missing sentence that the files are the agent's reports.</span></dd>
+  <dt id="D-CHAT-32">D-CHAT-32</dt>
+  <dd>A line of Changes is the whole row's button, <code>--surface-group</code> under the pointer and while a comment is written on it, the keyboard's 2px <code>--focus</code> ring inside it. A click opens under it, inside the stretch's box, a two-line text field on <code>--surface-panel</code> inside <code>--line-input</code> with the editing outline (D-SYS-13), its placeholder <i>Comment on this line</i> in <code>--ink-2</code>, then Cancel and the primary <b>Add to message</b>, small, at the right, Add to message disabled while the field is empty. Added, the field closes and the comment stands in the composer as text, after what was typed there, the composer focused (D-CHAT-6). <span class="avoid">a comment sent by itself; comments kept on the line after they are added; a comment thread; a field over the diff.</span></dd>
 </dl>
 </main>
 </div>

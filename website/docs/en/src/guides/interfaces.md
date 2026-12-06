@@ -31,6 +31,10 @@ A Chat session works in its branch's worktree. If you check out a different bran
 
 In the project's Chat Pane, use **Find {agent} chats** to find recent conversations in that worktree and **Refresh agent chats** to check again. Open a conversation to see its saved history, including the images its messages carried, and continue with the same agent. Chat tells you if only part of the history could be shown.
 
+### Review what a turn changed {#review-changes}
+
+When an agent's turn ends after it reported editing files, the turn ends with one line such as **Changed 2 files +3 −1**. Click it to open **Changes** beside the conversation. **This turn** and **This session** switch between that turn's edits and every edit in the session, each file with the lines added and removed. Changes shows only the edits the agent reported; a file a command changed is not listed. At the top, **Would run** checks the branch's Current, as **Check all** does, and lists the evals the next verify would run again, so a change a command made shows there too. **Check again** checks once more. Click a line of an edit to comment on it: **Add to message** puts your comment, with the file and the line, into the message box, and you send it as any message.
+
 ### Codex permission modes {#codex-permission-modes}
 
 Choose a mode under Codex in the selector below the message box. The choice applies to later turns.

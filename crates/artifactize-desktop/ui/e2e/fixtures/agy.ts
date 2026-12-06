@@ -3,7 +3,8 @@ import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { join } from "node:path";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -157,6 +158,26 @@ if (args === "--version") {
         chunk(agyChose(chosen));
         result = { stopReason: "end_turn" };
       }
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_CHANGELOG_PROMPT)) {
+      // Asked before the first edit's prompt: a later prompt can carry the earlier turns' text.
+      const changelog = join(cwd, AGY_CHANGELOG_FILE);
+      writeFileSync(changelog, AGY_CHANGELOG_TEXT);
+      update({ sessionUpdate: "tool_call", toolCallId: "write-changelog", title: `Write ${AGY_CHANGELOG_FILE}`, kind: "edit", status: "completed",
+        content: [{ type: "diff", path: changelog, oldText: null, newText: AGY_CHANGELOG_TEXT }] });
+      chunk(AGY_CHANGELOG_ANSWER);
+      result = { stopReason: "end_turn" };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_CHANGES_PROMPT)) {
+      // An edit it reports as an ACP diff, written in the checkout as the agent's tool writes
+      // it, then a command that changes another file there and reports no diff.
+      const notes = join(cwd, AGY_CHANGES_FILE);
+      writeFileSync(notes, AGY_CHANGES_NEW);
+      update({ sessionUpdate: "tool_call", toolCallId: "edit-release", title: `Edit ${AGY_CHANGES_FILE}`, kind: "edit", status: "completed",
+        locations: [{ path: notes }], content: [{ type: "diff", path: notes, oldText: AGY_CHANGES_OLD, newText: AGY_CHANGES_NEW }] });
+      update({ sessionUpdate: "tool_call", toolCallId: "format-docs", title: AGY_COMMAND_FORMAT, kind: "execute", status: "in_progress" });
+      appendFileSync(join(cwd, AGY_COMMAND_FILE), "Formatted.\n");
+      update({ sessionUpdate: "tool_call_update", toolCallId: "format-docs", status: "completed" });
+      chunk(AGY_CHANGES_ANSWER);
+      result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_VERIFY_PROMPT)) {
       // The CLI's own server answers, so the call never passes Chat's: the reference is what
       // the tool returned.

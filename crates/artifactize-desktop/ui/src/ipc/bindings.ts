@@ -102,6 +102,11 @@ branch: string } |
 	 */
 	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
 	/**
+	 *  The files the agent reported changing in one turn of session `id`, or in all its turns
+	 *  (J-CHAT-CHANGES), read from the conversation as Chat keeps it.
+	 */
+	chatChanges: (id: string, scope: ChatChangeScope) => typedError<ChatChanges, Failure>(__TAURI_INVOKE("chat_changes", { id, scope })),
+	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
 	 */
@@ -719,6 +724,21 @@ export type ChatBranch = {
 	workspace: PathKey,
 };
 
+/**  Which turns the changes are of: one turn, by its place in the conversation, or all. */
+export type ChatChangeScope = { kind: "turn"; at: number } | { kind: "session" };
+
+/**  How many files a scope changed, and how many lines in all. */
+export type ChatChangeSummary = {
+	files: number,
+	added: number,
+	removed: number,
+};
+
+export type ChatChanges = {
+	summary: ChatChangeSummary,
+	files: ChatFileChange[],
+};
+
 export type ChatConfigCategory = "model" | "mode" | "thought_level" | "other";
 
 export type ChatConfigChoice = {
@@ -768,15 +788,39 @@ export type ChatCustomAgentInput = {
 	mcpStdio?: boolean,
 };
 
+/**  One stretch of an edit: its changed lines with a few kept ones around them. */
+export type ChatDiffHunk = {
+	lines: ChatDiffLine[],
+};
+
+export type ChatDiffLine = {
+	kind: ChatLineKind,
+	text: string,
+};
+
 export type ChatDirectBackend = { kind: "builtin"; provider: string } | { kind: "custom"; name: string };
 
 export type ChatDistributionKind = "binary" | "archive" | "npx" | "uvx";
+
+/**  A file the agent reported changing, its edits in the order it reported them. */
+export type ChatFileChange = {
+	/**  From the session's checkout when it lies inside it, else as the agent named it. */
+	path: string,
+	added: number,
+	removed: number,
+	/**  The agent's report of an edit was cut short, so its counts are of what was kept. */
+	truncated: boolean,
+	hunks: ChatDiffHunk[],
+};
 
 export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
 	argsHash: string,
 };
+
+/**  How one line of a change reads. */
+export type ChatLineKind = "kept" | "added" | "removed";
 
 export type ChatMcpBuiltIn = {
 	name: string,
@@ -1072,15 +1116,29 @@ export type ChatTrustRequirement = {
 
 export type ChatTrustScope = { kind: "gitRepo"; commonDir: PathKey } | { kind: "directory"; canonicalPath: PathKey };
 
-export type ChatTurn = {
+export type ChatTurn = ChatTurn_Serialize | ChatTurn_Deserialize;
+
+export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+
+export type ChatTurn_Deserialize = {
 	user: string,
 	/**  What the person attached to the message, in order. */
 	attachments: ChatToolContent[],
 	blocks: ChatBlock[],
 	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes: ChatChangeSummary | null,
 };
 
-export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+export type ChatTurn_Serialize = {
+	user: string,
+	/**  What the person attached to the message, in order. */
+	attachments: ChatToolContent[],
+	blocks: ChatBlock[],
+	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes?: ChatChangeSummary | null,
+};
 
 export type ChatUsageCost = {
 	amount: number | null,
@@ -1092,7 +1150,7 @@ export type ChatView = ChatView_Serialize | ChatView_Deserialize;
 export type ChatView_Deserialize = {
 	session: ChatSession_Deserialize,
 	activity: ChatActivity,
-	turns: ChatTurn[],
+	turns: ChatTurn_Deserialize[],
 	liveConfigOptions: ChatConfigOption[],
 	/**  The commands and context usage the session's agent reported. */
 	agent: ChatAgentState,
@@ -1106,7 +1164,7 @@ export type ChatView_Deserialize = {
 export type ChatView_Serialize = {
 	session: ChatSession_Serialize,
 	activity: ChatActivity,
-	turns: ChatTurn[],
+	turns: ChatTurn_Serialize[],
 	liveConfigOptions: ChatConfigOption[],
 	/**  The commands and context usage the session's agent reported. */
 	agent: ChatAgentState,
@@ -1226,6 +1284,11 @@ export type CurrentView = {
 	/**  Outstanding fingerprints once the scope is known. */
 	checking: number | null,
 	artifacts: number,
+	/**
+	 *  The evals verify would run again as the last check found them, in the graph's order:
+	 *  none before a check (J-CHAT-CHANGES).
+	 */
+	wouldRun: WouldRun[],
 };
 
 export type CustomProvider = {
@@ -2141,6 +2204,19 @@ export type WaitingRow = {
 };
 
 export type Weight = "bold" | "normal" | "dim";
+
+/**  An eval of the Current that verify would run again: its result cannot be reused. */
+export type WouldRun = {
+	/**  Its node, as the graph's Detail opens it. */
+	node: string,
+	artifact: string,
+	/**  Its id within its Artifact. */
+	name: string,
+	title: string,
+	profile: Profile,
+	/**  Why its result cannot be reused. */
+	reason: string,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

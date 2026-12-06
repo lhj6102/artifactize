@@ -12,6 +12,7 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod changes;
 pub(crate) mod mcp;
 pub(crate) mod mention;
 pub(crate) mod notice;
@@ -1103,6 +1104,9 @@ pub struct ChatTurn {
     pub attachments: Vec<ChatToolContent>,
     pub blocks: Vec<ChatBlock>,
     pub state: ChatTurnState,
+    /// What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<changes::ChatChangeSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -1632,10 +1636,11 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
     } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
     let activity = ChatActivity::new(session.running, session.waiting_permission);
+    let root = artifactize_tools::files::path_text(&session.worktree);
     Ok(ChatView {
         session: session.into(),
         activity,
-        turns: conversation(app.chat.verify_state(), turns).await,
+        turns: conversation(app.chat.verify_state(), &root, turns).await,
         live_config_options: live_config_options.into_iter().map(Into::into).collect(),
         agent: agent.into(),
         handoff_from,
@@ -1645,10 +1650,15 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
 /// The turns as this app shows them. A Run a block refers to becomes one Run reference where
 /// the conversation first refers to it, read through the Verify library; later references to
 /// the same Run add nothing, and a Task or links with no Run read as a quiet line.
-async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<ChatTurn> {
+async fn conversation(
+    state: &std::path::Path,
+    root: &str,
+    turns: Vec<client::Turn>,
+) -> Vec<ChatTurn> {
     let mut referred = std::collections::BTreeSet::new();
     let mut shown = Vec::with_capacity(turns.len());
     for turn in turns {
+        let changed = changes::changes(&turn.blocks, root);
         let mut blocks = Vec::with_capacity(turn.blocks.len());
         for block in turn.blocks {
             let refers = run_link::runs(&block);
@@ -1688,6 +1698,7 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
                 .collect(),
             blocks,
             state: turn.state.into(),
+            changes: (!changed.is_empty()).then(|| changes::summary(&changed)),
         });
     }
     shown
@@ -2052,6 +2063,7 @@ mod tests {
         };
         let shown = conversation(
             state.path(),
+            "/repo",
             vec![
                 turn(vec![task, other, links]),
                 turn(vec![Block::Links {
