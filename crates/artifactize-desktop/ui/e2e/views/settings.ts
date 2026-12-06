@@ -1,7 +1,7 @@
 // Settings as a person reads it: a modal over the screen with its tabs (Agents, MCP, Limits,
-// Notifications, Remote store), the Agents tab's one list of agents and API providers with each
-// one's setup, the MCP servers, the shared review store and the limits; each action waits for
-// what it shows.
+// Notifications, Schedules, Remote store), the Agents tab's one list of agents and API providers
+// with each one's setup, the MCP servers, the scheduled verifies, the shared review store and
+// the limits; each action waits for what it shows.
 import { clickAt, pointerGapClick, visibleCenter } from "../input.ts";
 import { fill } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
@@ -22,6 +22,10 @@ export type McpShown = {
   builtIn: { on: boolean; noRuns: string | null } | null;
   servers: { on: boolean; cells: string[] }[];
 };
+
+/** One schedule of the Schedules tab as read: whether it is on, its row's words (branch, rule,
+ * next time), and its history's lines, newest first. */
+export type ScheduleShown = { on: boolean; cells: string[]; history: string[] };
 
 /** Settings as read: its tabs with the shown one, the Agents tab's list with the chosen row,
  * and the text of what the shown tab shows. */
@@ -107,7 +111,7 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Agents" | "MCP" | "Limits" | "Notifications" | "Remote store"): Promise<Shown> {
+  async tab(name: "Agents" | "MCP" | "Limits" | "Notifications" | "Schedules" | "Remote store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
   }
@@ -182,6 +186,33 @@ export class Settings {
   /** Whether the radio `value` of the inputs named `name` can be chosen. */
   radioUsable(name: string, value: string): Promise<boolean> {
     return this.browser.$(`${SETTINGS} input[name="${name}"][value="${value}"]`).isEnabled();
+  }
+
+  /** The Schedules tab's schedules, as shown. */
+  schedules(): Promise<ScheduleShown[]> {
+    return this.browser.execute((selector) => {
+      const panel = document.querySelector(`${selector} #settings-panel-schedules`);
+      return [...(panel?.querySelectorAll('ul[aria-label="Schedules"] > li') ?? [])].map((row) => ({
+        on: row.querySelector<HTMLInputElement>('.head input[type="checkbox"]')?.checked ?? false,
+        cells: [...row.querySelectorAll(".head > span")].map((cell) => cell.textContent?.trim() ?? ""),
+        history: [...row.querySelectorAll(".history > li")].map((line) => line.textContent?.replace(/\s+/g, " ").trim() ?? ""),
+      }));
+    }, SETTINGS);
+  }
+
+  /** The Schedules tab's schedules once `ok` holds for them. */
+  async schedulesUntil(ok: (shown: ScheduleShown[]) => boolean, what: string, timeout = 15000): Promise<ScheduleShown[]> {
+    return until(this.browser, () => this.schedules(), ok, what, timeout);
+  }
+
+  /** Click the button `button` (Run now, Edit, Remove…) of the schedule shown first. */
+  async scheduleButton(button: "Run now" | "Edit" | "Remove…"): Promise<void> {
+    await this.browser.$(`${SETTINGS} ul[aria-label="Schedules"] > li .head`).$(`button=${button}`).click();
+  }
+
+  /** Click the reference `name` (a Run, or a Chat session) in the first schedule's history. */
+  async scheduleReference(name: string): Promise<void> {
+    await this.browser.$(`${SETTINGS} ul[aria-label="Schedules"] > li .history`).$(`button*=${name}`).click();
   }
 
   /** Whether the Notifications tab's one choice is on (J-SET-NOTIFY). */

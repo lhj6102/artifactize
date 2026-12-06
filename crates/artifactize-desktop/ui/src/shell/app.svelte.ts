@@ -3,7 +3,7 @@
 // Shared with createContext.
 import { createContext } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
-import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView } from "../ipc/client";
+import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView, type SchedulesChanged } from "../ipc/client";
 import { ArtifactStarState } from "../monitor/artifact-star-state.svelte";
 import { Activity, observeCommands } from "../ipc/activity.svelte";
 import { Browse } from "../monitor/browse.svelte";
@@ -21,6 +21,7 @@ import { Leaving } from "./leaving.svelte";
 import { Notices } from "./notices.svelte";
 import { Release } from "./release.svelte";
 import { Sections } from "./sections.svelte";
+import { ScheduleState } from "../settings/schedules-state.svelte";
 
 /** The three modes the bottom bar switches between, each a workspace of its own. */
 export type WindowMode = "chat" | "verify" | "review";
@@ -106,8 +107,11 @@ export class AppState {
   chatCount = $state(0);
   /** The newest telling of the Chat count taken in. */
   #told = 0;
-  /** Whether Chat's signals reach the system's notifications while the window is behind. */
+  /** Whether Chat's signals and failed scheduled verifies reach the system's notifications
+   * while the window is behind. */
   readonly notices = new Notices();
+  /** The scheduled verifies, as Settings' Schedules tab shows them. */
+  readonly schedules = new ScheduleState(this.ipc);
   /** The Open by ID dialog. */
   asking = $state(false);
   wanted = $state("");
@@ -205,6 +209,17 @@ export class AppState {
       if (this.#told === told.sequence) this.chatCount = told.count;
     });
     for (const { title, body } of this.notices.due(told.signals, this.focused)) {
+      // A system that cannot show it leaves nothing to say in the window.
+      void call(this.ipc.notify(title, body)).catch(() => {});
+    }
+  }
+
+  /** The app told of changed schedules, and of scheduled Runs that ended RED or ERROR: the
+   * Schedules tab reads them again, and each failure becomes a notification while the setting
+   * is on and the window is not in front (J-SET-SCHEDULE-RUNS, J-SET-NOTIFY). */
+  schedulesChanged(told: SchedulesChanged): void {
+    if (!this.schedules.changed(told)) return;
+    for (const { title, body } of this.notices.dueScheduled(told.signals, this.focused)) {
       // A system that cannot show it leaves nothing to say in the window.
       void call(this.ipc.notify(title, body)).catch(() => {});
     }
@@ -340,4 +355,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "mcp" | "limits" | "notifications" | "remote";
+export type SettingsTab = "agents" | "mcp" | "limits" | "notifications" | "schedules" | "remote";

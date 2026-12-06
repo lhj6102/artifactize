@@ -427,6 +427,19 @@ branch: string } |
 	signoffGraceSet: (seconds: number) => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace_set", { seconds })),
 	/**  Show one notification: `title` says what happened, `body` where. */
 	notify: (title: string, body: string) => typedError<null, Failure>(__TAURI_INVOKE("notify", { title, body })),
+	/**  Every schedule, its next time and its history (J-SET-SCHEDULE). */
+	schedules: () => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedules")),
+	/**  Add a schedule, or change one, on a branch Verify lists now. */
+	scheduleSave: (edit: ScheduleEdit) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_save", { edit })),
+	/**  Turn a schedule on or off. */
+	scheduleTurn: (id: string, on: boolean) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_turn", { id, on })),
+	/**  Remove a schedule with its history; the Runs it started stay. */
+	scheduleRemove: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_remove", { id })),
+	/**
+	 *  Run a schedule now, as at one of its times (J-SET-SCHEDULE-RUNS); its history shows the Run,
+	 *  or why it could not start.
+	 */
+	scheduleRun: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_run", { id })),
 };
 
 /** Events */
@@ -437,6 +450,7 @@ export const events = {
 	humanDraftChanged: makeEvent<HumanDraftChanged>("human-draft-changed"),
 	humanToolLog: makeEvent<HumanToolLog>("human-tool-log"),
 	runFinished: makeEvent<RunFinished>("run-finished"),
+	schedulesChanged: makeEvent<SchedulesChanged>("schedules-changed"),
 	sessionChanged: makeEvent<SessionChanged>("session-changed"),
 	stateChanged: makeEvent<StateChanged>("state-changed"),
 };
@@ -1267,6 +1281,9 @@ export type CustomProvider = {
 	target: Target,
 };
 
+/**  A day of the week, Monday first, as a person picks it. */
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
 export type DeclaredEdge = {
 	source: string,
 	target: string,
@@ -1908,6 +1925,75 @@ export type ScanStatus =
 { state: "scanned" } | 
 /**  It failed, and why; what it published before stays shown. */
 { state: "failed"; reason: string };
+
+/**  A new schedule (`id` none) or a changed one, as the form saves it. */
+export type ScheduleEdit = {
+	id: string | null,
+	branch: BranchKey,
+	days: Day[],
+	/**  `09:00`. */
+	at: string,
+	fix: boolean,
+};
+
+export type ScheduleEntry = {
+	/**  The time it was for, `Today 09:00`. */
+	at: string,
+	happened: ScheduleHappened,
+};
+
+export type ScheduleFix = { kind: "asked"; session: string; title: string } | { kind: "unasked"; reason: string };
+
+export type ScheduleHappened = { kind: "missed" } | { kind: "unstarted"; reason: string } | { kind: "run"; run: string; mark: Mark; 
+/**  Its status in the words of Verify's timeline: `GREEN`, `Running`, `Queued`. */
+status: string; 
+/**  Started with Run now. */
+byHand: boolean; fix: ScheduleFix | null };
+
+/**  A scheduled Run that just ended RED or ERROR, on which branch. */
+export type ScheduleSignal = {
+	run: string,
+	project: string,
+	branch: string,
+	/**  `RED` or `ERROR`. */
+	verdict: string,
+};
+
+export type ScheduleView = {
+	id: string,
+	branch: BranchKey,
+	project: string,
+	/**  The branch, a detached worktree's folder, or empty for a folder outside Git. */
+	name: string,
+	days: Day[],
+	/**  The time of day, `09:00`. */
+	at: string,
+	/**  The rule in words, `Every day at 09:00`. */
+	rule: string,
+	on: boolean,
+	fix: boolean,
+	/**  When it runs next, `Tomorrow 09:00`; none while it is off. */
+	next: string | null,
+	/**  Newest first. */
+	history: ScheduleEntry[],
+};
+
+/**
+ *  The schedules changed, or a scheduled Run ended RED or ERROR (`signals`): the window reads
+ *  them again, and notifies of each signal as the Notifications setting says (J-SET-NOTIFY).
+ */
+export type SchedulesChanged = {
+	signals: ScheduleSignal[],
+	/**  Counts up with each telling: an older one that arrives late changes nothing. */
+	sequence: number,
+};
+
+/**  Every schedule as the Schedules tab shows it. */
+export type SchedulesView = {
+	schedules: ScheduleView[],
+	/**  Why the kept schedules cannot be read; none can be changed until they can. */
+	problem: string | null,
+};
 
 export type SectionName = "outcome" | "waits" | "what" | "provenance" | "technical";
 
