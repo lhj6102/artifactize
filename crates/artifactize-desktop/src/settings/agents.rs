@@ -428,28 +428,46 @@ pub async fn agents_set_up(app: tauri::State<'_, App>) -> Result<bool, Failure> 
         app.launch.settings_repo(),
     )
     .map_err(Failure::Account)?;
-    if !list.custom.is_empty()
-        || list
-            .keys
-            .iter()
-            .any(|key| key.source() != artifactize_core::auth::providers::KeySource::Absent)
-    {
+    if has_api_provider(&list) {
         return Ok(true);
     }
     for agent in agents::AGENTS {
-        let agent = agent_id(agent.id)?;
-        if let Ok(status) = status(
-            &app,
-            Request::SignInStatus {
-                agent,
-                repo: workspace(&app),
-            },
-        )
+        if signed_in(&app, agent_id(agent.id)?).await {
+            return Ok(true);
+        }
+    }
+    for agent in super::chat_agents::added_agents(&app)
         .await
-            && matches!(status.state, AgentState::SignedIn { .. })
-        {
+        .unwrap_or_default()
+    {
+        if signed_in(&app, agent).await {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn has_api_provider(list: &artifactize_core::auth::providers::Providers) -> bool {
+    use artifactize_core::auth::providers::{CustomView, KeySource};
+    // An endpoint can run without a key. An alias only adds a name to a built-in target;
+    // it cannot make that provider usable if its key is absent.
+    list.keys
+        .iter()
+        .any(|key| key.source() != KeySource::Absent)
+        || list
+            .custom
+            .values()
+            .any(|provider| matches!(provider, CustomView::Endpoint { .. }))
+}
+
+async fn signed_in(app: &App, agent: AgentId) -> bool {
+    status(
+        app,
+        Request::SignInStatus {
+            agent,
+            repo: workspace(app),
+        },
+    )
+    .await
+    .is_ok_and(|status| matches!(status.state, AgentState::SignedIn { .. }))
 }

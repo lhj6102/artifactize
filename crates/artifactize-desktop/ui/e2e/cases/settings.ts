@@ -117,12 +117,13 @@ export const scenarios: Scenario[] = [
     journeys: ["J-ONBOARD"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
-      // Nothing set up: no key, no custom provider and no agent's CLI on PATH.
+      // An alias with no underlying key must not count as a connected provider.
+      cliJson(fixture, ["provider", "add", "work-alias", "--alias", "openai"]);
       const env = { ...environment(fixture), OPENAI_API_KEY: undefined, ANTHROPIC_API_KEY: undefined, GEMINI_API_KEY: undefined };
       return { fixture, args: ["--repo", fixture.repo], env, data: null };
     },
     run: async (app) => {
-      const shown = await app.settings.until((each) => each.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened on Agents by itself");
+      const shown = await app.settings.until((each) => each.tabs.some((tab) => tab.name === "Agents" && tab.selected) && each.entries.some((entry) => entry.name === "work-alias"), "Settings opened on Agents by itself with the unconfigured alias");
       assert.ok(shown.entries.every((entry) => entry.connection !== "Connected"), "nothing is connected");
       await app.settings.close("Close");
       await app.graph.node("a:release");
