@@ -65,7 +65,7 @@ impl VerifiedAcpLaunch {
                 platform::path_text(worktree)
             ))
         })?;
-        let identity = repository::identify(worktree);
+        let identity = repository::launch_identity(worktree);
         let sources = Sources::new(Some(worktree), &identity)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         let inventory = self
@@ -88,7 +88,7 @@ impl VerifiedAcpLaunch {
         env: &std::collections::BTreeMap<OsString, OsString>,
         stage: bool,
         redact_with: &Inventory,
-    ) -> Result<(Launcher, std::fs::File), Problem> {
+    ) -> Result<(Launcher, std::fs::File, Sources), Problem> {
         let WorkspaceInputs {
             directory: verified_cwd,
             identity,
@@ -140,9 +140,10 @@ impl VerifiedAcpLaunch {
                 ),
             })));
         }
-        match trust::check_trust(
+        match trust::check_launch_trust(
             &self.state,
-            Some(worktree),
+            worktree,
+            &sources,
             &self.spec.id,
             &self.spec.name,
             &scope,
@@ -173,7 +174,7 @@ impl VerifiedAcpLaunch {
                         ),
                     })));
                 }
-                Ok((launcher, verified_cwd))
+                Ok((launcher, verified_cwd, sources))
             }
             Ok(()) => Err(Problem::TrustRequired(Box::new(TrustRequirement {
                 agent_id: self.spec.id.clone(),
@@ -206,7 +207,7 @@ pub fn verify_launch(
     worktree: &Path,
     agent_id: &AgentId,
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
-    let identity = repository::identify(worktree);
+    let identity = repository::launch_identity(worktree);
     let sources = Sources::new(Some(worktree), &identity)?;
     let inventory = state.launch_inventory(&sources)?;
     let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), &sources)
@@ -224,9 +225,10 @@ pub fn verify_launch(
     .map_err(|error| error.redacted(&redactor))?
     .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
-    match trust::check_trust(
+    match trust::check_launch_trust(
         state,
-        Some(worktree),
+        worktree,
+        &sources,
         &spec.id,
         &spec.name,
         &scope,
@@ -299,7 +301,7 @@ impl VerifiedAcpLaunch {
         let inputs = self.workspace_inputs(worktree)?;
         let env = self.spec.managed_env(&inputs.inventory);
         let inventory = inputs.inventory.clone();
-        let (_, directory) =
+        let (_, directory, _) =
             self.open_and_reverify_before_exec(worktree, inputs, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
@@ -357,18 +359,18 @@ impl VerifiedAcpLaunch {
         let mut inventory = inventory.clone();
         let launch = self.clone();
         let candidate = worktree.to_owned();
-        let (mut launcher, directory, environment, redactor) = blocking(move || {
+        let (mut launcher, directory, sources, environment, redactor) = blocking(move || {
             let inputs = launch.workspace_inputs(&candidate)?;
             let environment = launch.spec.managed_env(&inputs.inventory);
             inventory.merge(inputs.inventory.clone());
             let redactor = launch.redactor(&inventory);
-            let (launcher, directory) = launch
+            let (launcher, directory, sources) = launch
                 .open_and_reverify_before_exec(&candidate, inputs, &environment, true, &inventory)
                 .map_err(|problem| match problem {
                     Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                     other => other,
                 })?;
-            Ok::<_, Problem>((launcher, directory, environment, redactor))
+            Ok::<_, Problem>((launcher, directory, sources, environment, redactor))
         })
         .await
         .map_err(|error| Problem::Failed(error.to_string()))??;
@@ -407,9 +409,10 @@ impl VerifiedAcpLaunch {
                 for stage in &stages {
                     platform::script_stage::Stage::verify_async(stage).await?;
                 }
-                if trust::check_trust(
+                if trust::check_launch_trust(
                     &self.state,
-                    Some(worktree),
+                    worktree,
+                    &sources,
                     &spec.id,
                     &spec.name,
                     &self.scope,
@@ -495,7 +498,7 @@ impl WorkspaceAuthority {
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
         let inputs = self.launch.workspace_inputs(&self.worktree)?;
         let inventory = inputs.inventory.clone();
-        let (_, directory) = self
+        let (_, directory, _) = self
             .launch
             .open_and_reverify_before_exec(
                 &self.worktree,

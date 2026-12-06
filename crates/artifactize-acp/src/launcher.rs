@@ -80,7 +80,9 @@ pub(crate) struct Sources {
 
 impl Sources {
     pub(crate) fn discover(workspace: Option<&Path>) -> io::Result<Self> {
-        let identity = workspace.map(workspace::identify).unwrap_or_default();
+        let identity = workspace
+            .map(workspace::launch_identity)
+            .unwrap_or_default();
         Self::new(workspace, &identity)
     }
 
@@ -424,9 +426,7 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let executable =
-                Executable::from_file(&command, image).map_err(|error| error.to_string())?;
-            platform::runtime_inputs::native(&command, &executable.sha256())?;
+            let executable = platform::runtime_inputs::snapshot(&command, image)?;
             // Catalog presets name the provider's direct CLI; other native entries must
             // name an independently pinned native artifact. Do not bless an arbitrary
             // launcher merely because it does not match one of the recognized wrappers.
@@ -554,8 +554,7 @@ impl Script<'_> {
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
         }
-        let executable = snapshot(&runtime_path, image)?;
-        platform::runtime_inputs::native(&runtime_path, &executable.sha256())?;
+        let executable = platform::runtime_inputs::snapshot(&runtime_path, image)?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v3");
@@ -913,15 +912,6 @@ impl<'a> Snapshot<'a> {
         }
         Ok(())
     }
-}
-
-fn snapshot(path: &Path, file: File) -> Result<Executable, String> {
-    Executable::from_file(path, file).map_err(|error| {
-        format!(
-            "Cannot read ACP executable {}: {error}.",
-            platform::path_text(path)
-        )
-    })
 }
 
 #[cfg(test)]

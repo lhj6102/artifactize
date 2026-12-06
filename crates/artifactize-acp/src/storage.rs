@@ -180,7 +180,8 @@ fn check_marker(dir: &File) -> Result<(), Option<io::Error>> {
 
 impl Storage {
     pub fn runtime_root(path: &Path, repo: Option<&Path>) -> Result<PathBuf, String> {
-        let storage = Self::open_path(path, repo, Tokens::Agents, true)?;
+        let sources = Sources::discover(repo).map_err(|error| error.to_string())?;
+        let storage = Self::open_path(path, repo, Tokens::Agents, true, &sources)?;
         storage.check_path()?;
         Ok(storage.directory)
     }
@@ -197,13 +198,14 @@ impl Storage {
         state: &State,
         workspace: Option<&Path>,
         sources: &Sources,
+        tokens: Tokens,
     ) -> Result<Self, LaunchError> {
         // Refuse declared sources before reading any state. Check the canonical, pinned directory
         // as well, including Git metadata stored separately from the worktree.
         let declared = std::path::absolute(state.records_path())?;
         sources.check(&declared)?;
         platform::launch_source::check_aliases(&declared, |alias| sources.check(alias))?;
-        let storage = Self::inspect(state, workspace, Tokens::Agents)?;
+        let storage = Self::open_scoped(state, workspace, tokens, false, sources)?;
         sources.check(&storage.directory)?;
         Ok(storage)
     }
@@ -214,16 +216,27 @@ impl Storage {
         tokens: Tokens,
         create: bool,
     ) -> Result<Self, String> {
+        let sources = Sources::discover(repo).map_err(|error| error.to_string())?;
+        Self::open_scoped(state, repo, tokens, create, &sources)
+    }
+
+    fn open_scoped(
+        state: &State,
+        repo: Option<&Path>,
+        tokens: Tokens,
+        create: bool,
+        sources: &Sources,
+    ) -> Result<Self, String> {
         if let Some(directory) = &state.directory {
             return Self::owned(
-                resolve_path(&state.root, repo)?,
+                resolve_path(&state.root, sources)?,
                 directory,
                 repo,
                 tokens,
                 create,
             );
         }
-        Self::open_path(&state.records_path(), repo, tokens, create)
+        Self::open_path(&state.records_path(), repo, tokens, create, sources)
     }
 
     fn open_path(
@@ -231,8 +244,9 @@ impl Storage {
         repo: Option<&Path>,
         tokens: Tokens,
         create: bool,
+        sources: &Sources,
     ) -> Result<Self, String> {
-        let directory = resolve_path(directory, repo)?;
+        let directory = resolve_path(directory, sources)?;
         let checked = CheckedDirectory::open(&directory, repo, tokens)?;
         let checked = if create && checked.directory.is_none() {
             platform::create_private_dir_all(&directory).map_err(|e| e.to_string())?;
@@ -355,10 +369,9 @@ impl Storage {
     }
 }
 
-fn resolve_path(path: &Path, workspace: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_path(path: &Path, sources: &Sources) -> Result<PathBuf, String> {
     // A repository link is itself a source, even if the state it selects lives outside.
     let declared = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let sources = Sources::discover(workspace).map_err(|error| error.to_string())?;
     sources
         .check(&declared)
         .map_err(|error| error.to_string())?;

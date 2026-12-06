@@ -46,7 +46,7 @@ impl Authority {
     ) -> Result<(), Problem> {
         let inputs = self.launch.workspace_inputs(&self.cwd)?;
         let inventory = inputs.inventory.clone();
-        let (_, directory) = self
+        let (_, directory, _) = self
             .launch
             .open_and_reverify_before_exec(&self.cwd, inputs, &self.environment, false, &inventory)
             .map_err(|problem| match problem {
@@ -161,7 +161,7 @@ pub(super) async fn start<R: Send + 'static>(
             let environment = launch.spec.managed_env(&inputs.inventory);
             inventory.merge(inputs.inventory.clone());
             let redactor = launch.redactor(&inventory);
-            let (_, directory) = launch.open_and_reverify_before_exec(
+            let (_, directory, _) = launch.open_and_reverify_before_exec(
                 &cwd,
                 inputs,
                 &environment,

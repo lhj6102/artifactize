@@ -9,6 +9,7 @@ use artifactize_provider::llm::models::ListedModel;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
@@ -736,7 +737,7 @@ pub(crate) fn resolve_spec_with_sources(
     if let Some(preset) = preset_by_id(agent_id.as_str()) {
         return Ok(AgentSpec::from_preset(preset));
     }
-    let storage = Storage::inspect_launch(state, repo, sources)?;
+    let storage = Storage::inspect_launch(state, repo, sources, Tokens::Agents)?;
     let custom = storage
         .read::<SavedAgents>(AGENTS_FILE)?
         .unwrap_or_default()
@@ -1241,7 +1242,7 @@ async fn run_live_probe(
             };
         }
     };
-    let detected_version = probe_version(
+    let version = probe_version(
         spec,
         worktree,
         version_dir.path(),
@@ -1251,6 +1252,20 @@ async fn run_live_probe(
     )
     .await;
     drop(version_dir);
+    let detected_version = match version {
+        Ok(version) => version,
+        Err(error) if spec.minimum_version.is_some() => {
+            return AgentAvailability::Failed {
+                executable: Some(executable.to_path_buf()),
+                version: None,
+                error: redactor.redact_all(&format!(
+                    "Cannot read the {} CLI version: {error}",
+                    spec.name
+                )),
+            };
+        }
+        Err(_) => None,
+    };
     if let Some(minimum) = &spec.minimum_version {
         match detected_version
             .as_deref()
@@ -1438,9 +1453,9 @@ async fn probe_version(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     inventory: &Inventory,
-) -> Option<String> {
+) -> io::Result<Option<String>> {
     if spec.version_args.is_empty() {
-        return None;
+        return Ok(None);
     }
     let output = process::run_isolated(
         spec,
@@ -1456,15 +1471,14 @@ async fn probe_version(
             .min(INITIALIZE_TIMEOUT),
         cancel.clone(),
     )
-    .await
-    .ok()?;
+    .await?;
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    catalog_version(
+    Ok(catalog_version(
         &spec.id,
         &inventory.scrub(&platform::output_text(&output.stdout)),
-    )
+    ))
 }
 
 /// Keep the version as the CLI spells it. Cursor's dated builds can have leading zeroes

@@ -765,6 +765,11 @@ describe("Settings", () => {
     // Edit: the saved header by its name alone; removing it sends the removal only.
     await fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const editing = screen.getByRole("form", { name: "MCP server" });
+    const agent = within(editing).getByLabelText<HTMLSelectElement>("Agent");
+    expect(agent.value).toBe("claude");
+    await fireEvent.change(agent, { target: { value: "codex" } });
+    await waitFor(() => expect(screen.getByTestId("mcp-accepts").textContent).toBe("Takes stdio, SSE"));
+    expect(agent.value).toBe("codex");
     expect(within(editing).getByLabelText<HTMLInputElement>("Name").value).toBe("docs-search");
     expect(within(editing).getByText("authorization")).toBeTruthy();
     expect(within(editing).getByLabelText<HTMLInputElement>("Value of authorization").placeholder).toBe("Saved; type to replace");

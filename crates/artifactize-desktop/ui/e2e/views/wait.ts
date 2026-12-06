@@ -47,9 +47,12 @@ export async function drewPage(browser: WebdriverIO.Browser, what: string, timeo
 
 /** Choose the option `option` (as it reads) of the choice field `select`, as a click on it does. */
 export async function chooseOption(browser: WebdriverIO.Browser, select: string, option: string): Promise<void> {
-  const options = await browser.execute((field) => [...(document.querySelector<HTMLSelectElement>(field)?.options ?? [])].map((each) => each.text.trim()), select);
-  const at = options.indexOf(option);
-  if (at < 0) throw new Error(`${select} offers no ${option}: ${options.join(", ")}`);
-  await clickOption(browser, await browser.$(`${select} option:nth-child(${at + 1})`).getElement());
-  await holds(browser, () => browser.execute((field, index) => document.querySelector<HTMLSelectElement>(field)?.selectedIndex === index, select, at), `${option} chosen`);
+  const literal = JSON.stringify(option);
+  const choice = await browser.$(select).$(`./option[normalize-space(.)=${literal}]`).getElement();
+  await choice.waitForExist({ timeoutMsg: `${select} offers ${option}` });
+  await clickOption(browser, choice);
+  await holds(browser, () => browser.execute((field, wanted) => {
+    const chosen = document.querySelector<HTMLSelectElement>(field)?.selectedOptions[0];
+    return chosen?.text.trim() === wanted;
+  }, select, option), `${option} chosen`);
 }

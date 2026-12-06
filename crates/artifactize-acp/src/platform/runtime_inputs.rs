@@ -3,9 +3,14 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
+
+use artifactize_foundation::platform::executable::Executable;
+
+#[cfg(any(target_os = "linux", windows))]
+use std::io::Read;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -15,6 +20,7 @@ mod macos;
 /// Allow large native provider CLIs, but bound untrusted native image metadata reads.
 const IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
+#[cfg(any(target_os = "linux", windows))]
 fn read_image(executable: &Path, expected: &str) -> io::Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let mut image = Vec::new();
@@ -222,9 +228,20 @@ pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
     linux::check(path, expected)
 }
 
+/// Read, validate and pin a native runtime. Darwin parses dependencies from the very bytes
+/// hashed into the launch proof, rather than reading the image a second time.
 #[cfg(target_os = "macos")]
-pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
-    macos::check(path, expected)
+pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
+    let (executable, bytes) = Executable::inspect(path, file, IMAGE_BYTES)?;
+    macos::check(&bytes)?;
+    Ok(executable)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
+    let executable = Executable::from_file(path, file)?;
+    native(path, &executable.sha256())?;
+    Ok(executable)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
