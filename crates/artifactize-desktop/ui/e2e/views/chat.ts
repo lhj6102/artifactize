@@ -656,6 +656,17 @@ export class Chat {
   }
 
   /** The Runs the conversation refers to, in order, once it shows `count` of them. */
+  /** The lines the shown session's MCP notice says, once `ok` holds for them (J-CHAT-MCP). */
+  async mcpNotice(ok: (lines: string[]) => boolean, what: string): Promise<string[]> {
+    return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll(`${log} [role="group"][aria-label="MCP servers"] [role="status"]`)]
+      .map((line) => line.textContent?.replace(/\s+/g, " ").trim() ?? ""), LOG), ok, what);
+  }
+
+  /** Click the MCP notice's MCP settings. */
+  async openMcpSettings(): Promise<void> {
+    await this.browser.$(`${LOG} [role="group"][aria-label="MCP servers"]`).$("button=MCP settings").click();
+  }
+
   async runCards(count: number): Promise<string[]> {
     return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll(`${log} [data-run]`)].map((card) => card.getAttribute("data-run") ?? ""), LOG),
       (runs) => runs.length === count && runs.every((run) => /^run-/.test(run)), `Chat shows ${count} Run cards`);

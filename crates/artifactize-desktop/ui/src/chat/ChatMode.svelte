@@ -17,6 +17,7 @@
     onStateChanged,
     type BranchKey,
     type ChatAgentCommand,
+    type ChatMcpSkippedServer,
     type ChatMention,
     type ChatRun,
     type ChatRunState,
@@ -208,6 +209,12 @@
   /** What the Attach button says it attaches. */
   function attachLabel(images: boolean, files: boolean): string {
     return files ? (images ? "Attach images or files" : "Attach files") : "Attach images";
+  }
+
+  /** A server the session's agent was not given, and why (J-CHAT-MCP). */
+  function skippedText({ name, transport, reason }: ChatMcpSkippedServer): string {
+    const kind = transport === "stdio" ? "stdio" : transport.toUpperCase();
+    return reason === "unsupportedTransport" ? `${name} (the agent does not take ${kind} servers)` : `${name} (a Chat plugin has its name)`;
   }
 
   /** What a sent attachment is called beside it. */
@@ -1148,6 +1155,18 @@
               <div class="reading">
                 <div class="convo" role="log" aria-label="Conversation" {@attach follow} {@attach marking} onscroll={(event) => remember(event.currentTarget)}>
                   <div class="column">
+                    {#if session.mcp && (session.mcp.skipped.length > 0 || !session.mcp.runReferencesAvailable)}
+                      <!-- The MCP servers this session started with, where they differ from Settings: quiet lines, as notices (J-CHAT-MCP, D-CHAT-30). -->
+                      <div class="mcp-notice" role="group" aria-label="MCP servers">
+                        {#if !session.mcp.runReferencesAvailable}
+                          <p class="notice-block" role="status">No Run references in this session: the Artifactize MCP server was off when it started.</p>
+                        {/if}
+                        {#if session.mcp.skipped.length > 0}
+                          <p class="notice-block" role="status">Started without {session.mcp.skipped.map(skippedText).join(", ")}.</p>
+                        {/if}
+                        <button class="button small quiet" onclick={() => app.openSettings("mcp")}>MCP settings</button>
+                      </div>
+                    {/if}
                     {#each turns as turn, at (at)}
                       <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
                         {#each turn.attachments as item, index (index)}
@@ -2205,6 +2224,8 @@
   .perm-actions .button { display: inline-flex; flex-direction: column; align-items: flex-start; height: auto; padding: 4px 10px; }
   .perm-persist { font-size: var(--text-label); color: var(--ink-2); font-weight: 400; }
   .notice-block { margin: 0; color: var(--ink-2); font-size: var(--text-small); }
+  /* The session's MCP notice: its quiet lines, then MCP settings, as quiet as they are. */
+  .mcp-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
   .legacy-banner {
     padding: 6px 10px;
     border: 1px solid var(--line-panel);

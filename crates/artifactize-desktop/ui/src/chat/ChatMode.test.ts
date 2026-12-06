@@ -1918,3 +1918,37 @@ it("makes the starters unavailable while the session has no target", async () =>
   expect(card.disabled).toBe(true);
   expect(card.title).toBe("Choose a model to send");
 });
+
+it("says in the conversation which MCP servers a session started without and that it has no Run references, and opens MCP settings", async () => {
+  const { state } = backend();
+  state.session = {
+    ...session,
+    mcp: {
+      runReferencesAvailable: false,
+      skipped: [
+        { name: "docs-search", transport: "http", reason: "unsupportedTransport" },
+        { name: "github", transport: "stdio", reason: "configuredPluginName" },
+      ],
+    },
+  };
+  const { app } = show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = within(await screen.findByRole("log", { name: "Conversation" }));
+  const notice = await log.findByRole("group", { name: "MCP servers" });
+  expect(within(notice).getAllByRole("status").map((line) => line.textContent)).toEqual([
+    "No Run references in this session: the Artifactize MCP server was off when it started.",
+    "Started without docs-search (the agent does not take HTTP servers), github (a Chat plugin has its name).",
+  ]);
+  await fireEvent.click(within(notice).getByRole("button", { name: "MCP settings" }));
+  expect(app.settingsTab).toBe("mcp");
+  expect(app.monitor.settings).toBe(true);
+});
+
+it("shows no MCP notice for a session that started with every server and its Run references", async () => {
+  const { state } = backend();
+  state.session = { ...session, mcp: { runReferencesAvailable: true, skipped: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = within(await screen.findByRole("log", { name: "Conversation" }));
+  expect(log.queryByRole("group", { name: "MCP servers" })).toBeNull();
+});
