@@ -831,10 +831,22 @@ async fn acp_agent_is_rejected_in_declarations_profiles_and_run_admission() {
     .unwrap();
     check_acp_rejected("an unreferenced profile", "A profile is `: agent`");
 
-    // An agent of the agent catalog without a reviewer harness is Chat only: its name is
-    // refused as a backend, and no custom HTTP provider can take it.
+    // A catalog agent without a reviewer harness is Chat only, even when named as an
+    // ordinary agent backend rather than via ACP evaluator syntax.
+    fs::remove_file(project.repo.join(".artifactize/profiles.artfprofiles")).unwrap();
+    project.declare(&artifact(
+        "app",
+        &format!(
+            r#"eval review : agent(backend = "{ACP_AGENT}", model = "contract-model") = {{
+                title = "Check fixture input"
+                instruction = "Review the fixture."
+            }}"#
+        ),
+    ));
+    check_acp_rejected("an inline Chat-only agent backend", "is Chat only");
+
     agent_project(&project, ACP_AGENT, 1);
-    check_acp_rejected("a Chat-only agent as a backend", "is Chat only");
+    check_acp_rejected("a Chat-only agent backend in a profile", "is Chat only");
     let refused = run(&["verify", "--all", "--wait", "--json"]);
     assert_eq!(
         refused.status.code(),

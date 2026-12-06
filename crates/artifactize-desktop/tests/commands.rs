@@ -2868,3 +2868,83 @@ fn an_artifacts_tools_follow_its_declaration_when_it_moves_or_is_renamed() {
         "release-tools_notes_notes"
     );
 }
+
+#[test]
+#[ignore = "run by command_tests_run_without_an_inherited_remote_store"]
+fn review_search_and_open_group_waiting_runs_for_shared_human_signoff() {
+    let fixture = fixture();
+    // Second Run with the same reuse key joins the first Run's waiting Human execution.
+    verify(&fixture.repo, &fixture.state);
+    let runs: Vec<String> = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(artifactize_core::store::read_runs(
+                &fixture.state,
+                None,
+                10,
+                0,
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id.to_string())
+            .collect()
+    };
+    assert_eq!(runs.len(), 2);
+
+    let window = window(&fixture, Mode::Review);
+    let page = invoke(
+        &window,
+        "human_search",
+        json!({"query": artifactize_core::review::search::DEFAULT, "start": null}),
+    )
+    .unwrap();
+    let reviews = page["reviews"].as_array().unwrap();
+    assert_eq!(
+        reviews.len(),
+        1,
+        "Review lists one item per waiting Human execution: {reviews:?}"
+    );
+    let listed_runs: Vec<&str> = reviews[0]["waitingRuns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run.as_str().unwrap())
+        .collect();
+    for run in &runs {
+        assert!(
+            listed_runs.contains(&run.as_str()),
+            "human_search waitingRuns missing {run}: {listed_runs:?}"
+        );
+    }
+
+    let id = reviews[0]["id"].as_str().unwrap();
+    let opened = invoke(&window, "human_open", json!({"id": id, "reload": true})).unwrap();
+    let detail_runs: Vec<&str> = opened["waitingRuns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run.as_str().unwrap())
+        .collect();
+    for run in &runs {
+        assert!(
+            detail_runs.contains(&run.as_str()),
+            "human_open waitingRuns missing {run}: {detail_runs:?}"
+        );
+    }
+    let waiting_field = opened["technical"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == "Waiting runs")
+        .expect("Debug technical section includes Waiting runs");
+    let value = waiting_field["value"].as_str().unwrap();
+    for run in &runs {
+        assert!(
+            value.contains(run.as_str()),
+            "Waiting runs field missing {run}: {value}"
+        );
+    }
+}

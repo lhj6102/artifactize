@@ -13,7 +13,7 @@ pub(super) use connection::{REVISIONS, SHARED_DEFINITIONS, check_files, schema_i
 pub(super) use latest::{ATTEMPTS, BACKFILL_ATTEMPTS};
 pub use latest::{LastRequest, read_latest_requests};
 pub(crate) use latest::{read_attempts, read_deferred};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 pub use wire::{QueueReason, Request, Run, RunView, StoppedBackend};
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +66,19 @@ impl Receipts {
     pub async fn save_request(&self, request: &Request) -> Result<(), String> {
         let request = request.clone();
         self.connection
-            .call(move |db| update_request(db, &request))
+            .call(move |db| -> Result<(), Error> {
+                let transaction =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let prior_execution = saved_execution_id(&transaction, &request.id)?;
+                update_request(&transaction, &request)?;
+                close_owned_human_if_settled(
+                    &transaction,
+                    &request,
+                    prior_execution.as_ref().or(request.execution_id.as_ref()),
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
             .await
             .map_err(|e| e.to_string())
     }
@@ -81,8 +93,21 @@ impl Receipts {
             .call(move |db| -> Result<(), Error> {
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut settled = Vec::new();
+                // Update every request in the batch first so closing an owned WAITING_HUMAN
+                // execution never promotes another request that is also settling in this batch.
                 for request in &requests {
+                    let prior_execution = saved_execution_id(&transaction, &request.id)?;
                     update_request(&transaction, request)?;
+                    if !request.status().is_human_wait() {
+                        settled.push((
+                            request,
+                            prior_execution.or_else(|| request.execution_id.clone()),
+                        ));
+                    }
+                }
+                for (request, execution_id) in settled {
+                    close_owned_human_if_settled(&transaction, request, execution_id.as_ref())?;
                 }
                 transaction.commit()?;
                 Ok(())
@@ -112,12 +137,21 @@ impl Receipts {
             .call(move |db| -> Result<(), Error> {
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut settled = Vec::new();
                 for request in requests {
                     // A concurrent submission may already have settled this saved request.
                     if request.status().is_human_wait() {
                         continue;
                     }
-                    transaction.execute("UPDATE requests SET status=?,data=?,execution_id=? WHERE id=? AND status NOT IN ('GREEN','RED','ERROR')", params![request.status(),serde_json::to_string(&request)?,request.execution_id,request.id])?;
+                    let prior_execution = saved_execution_id(&transaction, &request.id)?;
+                    let updated = transaction.execute("UPDATE requests SET status=?,data=?,execution_id=? WHERE id=? AND status NOT IN ('GREEN','RED','ERROR')", params![request.status(),serde_json::to_string(&request)?,request.execution_id,request.id])?;
+                    if updated > 0 {
+                        let execution_id = prior_execution.or_else(|| request.execution_id.clone());
+                        settled.push((request, execution_id));
+                    }
+                }
+                for (request, execution_id) in &settled {
+                    close_owned_human_if_settled(&transaction, request, execution_id.as_ref())?;
                 }
                 super::run_control::save(&transaction, run)?;
                 transaction.commit()?;
@@ -140,6 +174,64 @@ pub(super) fn update_request(db: &rusqlite::Connection, request: &Request) -> Re
     )? != 1
     {
         return Err(Error::Invalid("Review request not found.".into()));
+    }
+    Ok(())
+}
+
+fn saved_execution_id(
+    db: &rusqlite::Connection,
+    request_id: &crate::types::RequestId,
+) -> Result<Option<crate::types::ExecutionId>, Error> {
+    Ok(db
+        .query_row(
+            "SELECT execution_id FROM requests WHERE id=?",
+            [request_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// If a request transitioned out of waiting while still owning a `WAITING_HUMAN` execution,
+/// close or repair that execution in the same transaction so no future request joins it.
+fn close_owned_human_if_settled(
+    db: &rusqlite::Connection,
+    request: &Request,
+    execution_id: Option<&crate::types::ExecutionId>,
+) -> Result<(), Error> {
+    if request.status().is_human_wait() {
+        return Ok(());
+    }
+    let Some(execution_id) = execution_id else {
+        return Ok(());
+    };
+    let row: Option<(crate::types::ExecutionStatus, Option<crate::types::RequestId>)> = db
+        .query_row(
+            "SELECT status,CASE WHEN json_valid(data) THEN json_extract(data,'$.provenance.requestId') END FROM executions WHERE id=?",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((crate::types::ExecutionStatus::WaitingHuman, Some(owner_id))) = row else {
+        return Ok(());
+    };
+    if owner_id != request.id {
+        return Ok(());
+    }
+    let at = request.completed_at().unwrap_or_else(crate::broker::now);
+    if request.status() == crate::types::RequestStatus::Error {
+        let _ = super::human::close_human_owner_execution(
+            db,
+            execution_id,
+            &request.id,
+            request.error_code(),
+            request
+                .error()
+                .unwrap_or("Owning Human request ended in ERROR."),
+            at,
+        )?;
+    } else {
+        let _ = super::human::repair_stale_human_execution(db, execution_id, at)?;
     }
     Ok(())
 }

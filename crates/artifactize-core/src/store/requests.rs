@@ -265,8 +265,8 @@ pub async fn read_original_as(
     }
 }
 
-/// The recorded owner of a live review, or its exact receipt if that owner is gone.
-/// An operational read failure still propagates.
+/// The recorded owner of a live review, or its exact receipt if that owner is gone or no
+/// longer waiting. An operational read failure still propagates.
 pub async fn read_review_owner(state: &Path, view: &RequestView) -> Result<RequestView, String> {
     let Some(id) = original_id(view).filter(|_| view.request.status().is_human_wait()) else {
         return Ok(view.clone());
@@ -280,7 +280,11 @@ pub async fn read_review_owner(state: &Path, view: &RequestView) -> Result<Reque
         },
     )
     .await?;
-    Ok(found.into_iter().next().unwrap_or_else(|| view.clone()))
+    Ok(found
+        .into_iter()
+        .next()
+        .filter(|owner| owner.request.status().is_human_wait())
+        .unwrap_or_else(|| view.clone()))
 }
 
 fn original_id(view: &RequestView) -> Option<&crate::types::RequestId> {
@@ -308,8 +312,14 @@ pub async fn read_waiting_originals(
         .map(|view| (&view.request.id, view))
         .collect();
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_executions = std::collections::BTreeSet::new();
     let mut originals: Vec<RequestView> = Vec::with_capacity(waiting.len());
     for view in &waiting {
+        if let Some(execution_id) = &view.request.execution_id
+            && !seen_executions.insert(execution_id.clone())
+        {
+            continue;
+        }
         let source = view
             .execution
             .as_ref()
@@ -323,7 +333,7 @@ pub async fn read_waiting_originals(
             Some(original) => Some((*original).clone()),
             None => read_original(state, view).await.ok(),
         };
-        // A follower whose original is gone or no longer waits stays listed as itself.
+        // A follower whose original is gone or no longer waits stays listed once as itself.
         let original = original
             .filter(|original| original.request.status().is_human_wait())
             .unwrap_or_else(|| view.clone());
@@ -332,6 +342,130 @@ pub async fn read_waiting_originals(
         }
     }
     Ok(originals)
+}
+
+/// Every distinct Run currently waiting (`WAITING_HUMAN` or `DEFERRED`) on each execution in
+/// `execution_ids`, ordered newest Run first. When `live` is true, Runs whose repository folder
+/// no longer exists are omitted.
+pub async fn read_waiting_runs_by_execution(
+    state: &Path,
+    execution_ids: &[crate::types::ExecutionId],
+    live: bool,
+) -> Result<std::collections::BTreeMap<crate::types::ExecutionId, Vec<crate::types::RunId>>, String>
+{
+    if execution_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let state = canonical_target(state).map_err(|e| e.to_string())?;
+    let Some(connection) = open_read(&state).await? else {
+        return Ok(Default::default());
+    };
+    let ids = execution_ids.to_vec();
+    let result = connection
+        .call(move |db| -> Result<_, Error> {
+            super::wait_when_busy(db)?;
+            let transaction = db.transaction()?;
+            if !schema_initialized(&transaction)? {
+                return Ok(Default::default());
+            }
+            // Drive from `json_each(?1)` with `CROSS JOIN` so SQLite seeks `request_execution`
+            // per execution ID instead of scanning all waiting requests in the database.
+            let mut statement = transaction.prepare(
+                "SELECT q.execution_id,q.run_id,r.repo FROM json_each(?1) j CROSS JOIN requests q ON q.execution_id=j.value JOIN runs r ON r.id=q.run_id WHERE q.status IN ('WAITING_HUMAN','DEFERRED') ORDER BY r.rowid DESC,q.ordinal",
+            )?;
+            let rows = statement
+                .query_map([serde_json::to_string(&ids)?], |row| {
+                    Ok((
+                        row.get::<_, crate::types::ExecutionId>(0)?,
+                        row.get::<_, crate::types::RunId>(1)?,
+                        super::path_column(row, 2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            transaction.commit()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| e.to_string());
+    let rows = super::connection::finish(connection, result).await?;
+    let mut exists = std::collections::BTreeMap::new();
+    let mut grouped: std::collections::BTreeMap<
+        crate::types::ExecutionId,
+        Vec<crate::types::RunId>,
+    > = std::collections::BTreeMap::new();
+    for (execution_id, run_id, repo) in rows {
+        if live
+            && !*exists
+                .entry(repo.clone())
+                .or_insert_with(|| crate::platform::paths::target_is_dir(&repo))
+        {
+            continue;
+        }
+        let runs = grouped.entry(execution_id).or_default();
+        if !runs.contains(&run_id) {
+            runs.push(run_id);
+        }
+    }
+    Ok(grouped)
+}
+
+/// Every distinct Run currently waiting on `execution_id`, newest Run first.
+pub async fn read_waiting_runs(
+    state: &Path,
+    execution_id: &crate::types::ExecutionId,
+) -> Result<Vec<crate::types::RunId>, String> {
+    Ok(
+        read_waiting_runs_by_execution(state, std::slice::from_ref(execution_id), false)
+            .await?
+            .remove(execution_id)
+            .unwrap_or_default(),
+    )
+}
+
+/// One deterministic waiting request representing `execution_id` when its original owner is not
+/// waiting (for example during a read-only search or count before repair).
+pub(crate) async fn read_canonical_waiting_request(
+    state: &Path,
+    execution_id: &crate::types::ExecutionId,
+    live: bool,
+) -> Result<Option<crate::types::RequestId>, String> {
+    let state = canonical_target(state).map_err(|e| e.to_string())?;
+    let Some(connection) = open_read(&state).await? else {
+        return Ok(None);
+    };
+    let execution_id = execution_id.clone();
+    let result = connection
+        .call(move |db| -> Result<_, Error> {
+            super::wait_when_busy(db)?;
+            let transaction = db.transaction()?;
+            if !schema_initialized(&transaction)? {
+                return Ok(None);
+            }
+            let mut statement = transaction.prepare(
+                "SELECT q.id,r.repo FROM requests q JOIN runs r ON r.id=q.run_id WHERE q.execution_id=?1 AND q.status IN ('WAITING_HUMAN','DEFERRED') ORDER BY r.rowid DESC,q.ordinal",
+            )?;
+            let rows = statement
+                .query_map([&execution_id], |row| {
+                    Ok((
+                        row.get::<_, crate::types::RequestId>(0)?,
+                        super::path_column(row, 1)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            transaction.commit()?;
+            Ok(Some(rows))
+        })
+        .await
+        .map_err(|e| e.to_string());
+    let Some(rows) = super::connection::finish(connection, result).await? else {
+        return Ok(None);
+    };
+    Ok(rows
+        .into_iter()
+        .find(|(_, repo)| !live || crate::platform::paths::target_is_dir(repo))
+        .map(|(id, _)| id))
 }
 
 /// Up to `limit` requests with one of `statuses` (any status when empty) from position

@@ -14,6 +14,7 @@ fn entry() -> Entry {
         kind: ProfileKind::Human,
         status: RequestStatus::WaitingHuman,
         tags: vec!["type:style".into()],
+        waiting_runs: vec!["run-a".parse().unwrap()],
     }
 }
 

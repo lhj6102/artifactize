@@ -2071,3 +2071,387 @@ async fn a_removed_follower_ends_alone_and_the_last_removed_repository_ends_the_
         ("ERROR".to_owned(), Some(FailureCode::RepositoryRemoved))
     );
 }
+
+fn force_request_status(state: &Path, request_id: &str, status: &str, data: &Value) {
+    let db = rusqlite::Connection::open(state.join(store::DATABASE)).unwrap();
+    db.execute(
+        "UPDATE requests SET status=?1, data=?2 WHERE id=?3",
+        rusqlite::params![status, data.to_string(), request_id],
+    )
+    .unwrap();
+}
+
+fn execution_status(state: &Path, execution_id: &str) -> String {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join(store::DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT status FROM executions WHERE id=?",
+        [execution_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn make_inconsistent_error_owner(state: &Path, owner_id: &str, message: &str, clear_def: bool) {
+    let db = rusqlite::Connection::open(state.join(store::DATABASE)).unwrap();
+    let raw: String = db
+        .query_row("SELECT data FROM requests WHERE id=?", [owner_id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut data: Value = serde_json::from_str(&raw).unwrap();
+    data["status"] = json!("ERROR");
+    data["error"] = json!(message);
+    data["completedAt"] = json!("2026-12-05T09:27:00Z");
+    if clear_def {
+        data.as_object_mut().unwrap().remove("humanDefinition");
+    }
+    force_request_status(state, owner_id, "ERROR", &data);
+}
+
+#[tokio::test]
+async fn existing_inconsistent_error_owner_and_deferred_followers_are_repaired_on_next_verify() {
+    let fixture = Fixture::new(true);
+    fixture.no_idle_grace();
+    let run1 = fixture.cli_verify();
+    let run2 = fixture.cli_verify();
+    let mut other = Fixture::new(true);
+    other.state = fixture.state.clone();
+    other._root.track(&other.state, &other.repo);
+    let run3 = other.cli_verify();
+    fixture.yellow(&run1).await;
+    fixture.yellow(&run2).await;
+    fixture.yellow(&run3).await;
+
+    let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+    let follower2_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+    let follower3_id = run3["requests"][0]["id"].as_str().unwrap().to_owned();
+    let run1_id: artifactize_core::types::RunId = run1["id"].as_str().unwrap().parse().unwrap();
+    let run2_id: artifactize_core::types::RunId = run2["id"].as_str().unwrap().parse().unwrap();
+    let run3_id: artifactize_core::types::RunId = run3["id"].as_str().unwrap().parse().unwrap();
+    let old_exec = store::read_request(&fixture.state, &owner_id)
+        .await
+        .unwrap()
+        .request
+        .execution_id
+        .clone()
+        .unwrap();
+
+    // Inject the pre-fix inconsistent state: owner in ERROR("database is locked") while its
+    // execution stays WAITING_HUMAN with DEFERRED followers joined to it.
+    make_inconsistent_error_owner(
+        &fixture.state,
+        &owner_id,
+        "Error(\"database is locked\")",
+        false,
+    );
+    assert_eq!(execution_status(&fixture.state, &old_exec), "WAITING_HUMAN");
+
+    // Next verify repairs the inconsistent state and shares a live Human execution with no error.
+    let run4 = fixture.cli_verify();
+    fixture.yellow(&run4).await;
+    let run4_id: artifactize_core::types::RunId = run4["id"].as_str().unwrap().parse().unwrap();
+    let follower4_id = run4["requests"][0]["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        execution_status(&fixture.state, &old_exec),
+        "ERROR",
+        "the failed owner's execution is closed"
+    );
+    let req2 = store::read_request(&fixture.state, &follower2_id)
+        .await
+        .unwrap();
+    let req3 = store::read_request(&fixture.state, &follower3_id)
+        .await
+        .unwrap();
+    let req4 = store::read_request(&fixture.state, &follower4_id)
+        .await
+        .unwrap();
+    for view in [&req2, &req3, &req4] {
+        assert!(view.request.status().is_human_wait(), "{:?}", view.request);
+        assert!(view.request.error().is_none(), "{:?}", view.request);
+        assert_ne!(
+            view.request.execution_id.as_ref(),
+            Some(&old_exec),
+            "no request stays joined to the closed execution"
+        );
+    }
+    assert_eq!(req2.request.execution_id, req3.request.execution_id);
+    assert_eq!(req3.request.execution_id, req4.request.execution_id);
+    let live_exec = req4.execution.as_ref().expect("live execution");
+    assert_eq!(
+        live_exec.status(),
+        artifactize_core::types::ExecutionStatus::WaitingHuman
+    );
+    assert_ne!(live_exec.provenance.request_id.as_str(), owner_id);
+
+    // Review shows one review for the reuse key with Run 2, Run 3 and Run 4 waiting on it.
+    let query = artifactize_core::review::search::DEFAULT.parse().unwrap();
+    let reviewer: artifactize_core::types::ReviewerId = "alice".parse().unwrap();
+    let found = artifactize_core::review::search::search(&fixture.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert_eq!(found.requests.len(), 1);
+    let (listed_view, listed_entry) = &found.requests[0];
+    assert!(listed_view.request.error().is_none());
+    assert!(listed_entry.waiting_runs.contains(&run2_id));
+    assert!(listed_entry.waiting_runs.contains(&run3_id));
+    assert!(listed_entry.waiting_runs.contains(&run4_id));
+    assert!(!listed_entry.waiting_runs.contains(&run1_id));
+
+    let opened = artifactize_core::review::read(&fixture.state, &listed_view.request.id)
+        .await
+        .unwrap();
+    assert!(opened.owner.request.error().is_none());
+    assert!(opened.waiting_runs.contains(&run2_id));
+    assert!(opened.waiting_runs.contains(&run3_id));
+    assert!(opened.waiting_runs.contains(&run4_id));
+
+    // Submitting once settles all three waiting Runs.
+    human::claim_request(&fixture.state, &listed_view.request.id, &reviewer)
+        .await
+        .unwrap();
+    human::submit_and_publish(
+        &fixture.state,
+        &listed_view.request.id,
+        &reviewer,
+        &green(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    for id in [&follower2_id, &follower3_id, &follower4_id] {
+        assert_eq!(outcome(&fixture.state, id).await.0, "GREEN");
+    }
+    assert!(listed(&fixture.state).await.is_empty());
+}
+
+#[tokio::test]
+async fn review_search_repairs_existing_inconsistent_error_owner_before_next_verify() {
+    let fixture = Fixture::new(true);
+    fixture.no_idle_grace();
+    let run1 = fixture.cli_verify();
+    let run2 = fixture.cli_verify();
+    fixture.yellow(&run1).await;
+    fixture.yellow(&run2).await;
+
+    let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+    let follower_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+    let run2_id: artifactize_core::types::RunId = run2["id"].as_str().unwrap().parse().unwrap();
+    let old_exec = store::read_request(&fixture.state, &owner_id)
+        .await
+        .unwrap()
+        .request
+        .execution_id
+        .clone()
+        .unwrap();
+    make_inconsistent_error_owner(
+        &fixture.state,
+        &owner_id,
+        "Error(\"database is locked\")",
+        false,
+    );
+
+    let query = artifactize_core::review::search::DEFAULT.parse().unwrap();
+    let reviewer: artifactize_core::types::ReviewerId = "alice".parse().unwrap();
+    let found = artifactize_core::review::search::search(&fixture.state, &query, &reviewer, 0)
+        .await
+        .unwrap();
+    assert_eq!(found.requests.len(), 1);
+    assert_eq!(found.requests[0].0.request.id.as_str(), follower_id);
+    assert!(found.requests[0].0.request.error().is_none());
+    assert_eq!(found.requests[0].1.waiting_runs, vec![run2_id]);
+    assert_eq!(execution_status(&fixture.state, &old_exec), "ERROR");
+
+    human::claim_request(&fixture.state, &rid(&follower_id), &reviewer)
+        .await
+        .unwrap();
+    human::submit_and_publish(
+        &fixture.state,
+        &rid(&follower_id),
+        &reviewer,
+        &green(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&fixture.state, &follower_id).await.0, "GREEN");
+}
+
+#[tokio::test]
+async fn no_request_stays_deferred_to_settled_owner_green_red_error_or_missing_definition() {
+    // 1. Owner ERROR with zero followers -> next verify starts a fresh review with no error.
+    {
+        let fixture = Fixture::new(true);
+        fixture.no_idle_grace();
+        let run1 = fixture.cli_verify();
+        fixture.yellow(&run1).await;
+        let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+        let old_exec = store::read_request(&fixture.state, &owner_id)
+            .await
+            .unwrap()
+            .request
+            .execution_id
+            .clone()
+            .unwrap();
+        make_inconsistent_error_owner(&fixture.state, &owner_id, "store failure", false);
+
+        let run2 = fixture.cli_verify();
+        fixture.yellow(&run2).await;
+        let fresh_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+        let fresh = store::read_request(&fixture.state, &fresh_id)
+            .await
+            .unwrap();
+        assert_eq!(execution_status(&fixture.state, &old_exec), "ERROR");
+        assert!(fresh.request.status().is_human_wait());
+        assert!(fresh.request.error().is_none());
+        assert_ne!(fresh.request.execution_id.as_ref(), Some(&old_exec));
+    }
+
+    // 2. Owner ERROR with missing humanDefinition and a DEFERRED follower -> next verify
+    //    detaches the unrecoverable follower and starts a fresh waiting review.
+    {
+        let fixture = Fixture::new(true);
+        fixture.no_idle_grace();
+        let run1 = fixture.cli_verify();
+        let run2 = fixture.cli_verify();
+        fixture.yellow(&run1).await;
+        fixture.yellow(&run2).await;
+        let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+        let follower_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+        let old_exec = store::read_request(&fixture.state, &owner_id)
+            .await
+            .unwrap()
+            .request
+            .execution_id
+            .clone()
+            .unwrap();
+        make_inconsistent_error_owner(&fixture.state, &owner_id, "missing def", true);
+
+        let run3 = fixture.cli_verify();
+        fixture.yellow(&run3).await;
+        let fresh_id = run3["requests"][0]["id"].as_str().unwrap().to_owned();
+        let detached = store::read_request(&fixture.state, &follower_id)
+            .await
+            .unwrap();
+        let fresh = store::read_request(&fixture.state, &fresh_id)
+            .await
+            .unwrap();
+        assert_eq!(execution_status(&fixture.state, &old_exec), "ERROR");
+        assert!(
+            !detached.request.status().is_human_wait(),
+            "follower must not stay DEFERRED to a settled execution: {:?}",
+            detached.request
+        );
+        assert!(detached.request.execution_id.is_none());
+        assert!(fresh.request.status().is_human_wait());
+        assert!(fresh.request.error().is_none());
+        assert_ne!(fresh.request.execution_id.as_ref(), Some(&old_exec));
+    }
+
+    // 3. Owner already GREEN or RED while execution stayed WAITING_HUMAN + DEFERRED follower ->
+    //    next verify repairs the execution, settles the follower, and reuses the verdict.
+    for (verdict, issues) in [
+        ("GREEN", json!([])),
+        ("RED", json!([{"reason": "Needs revision"}])),
+    ] {
+        let fixture = Fixture::new(true);
+        fixture.no_idle_grace();
+        let run1 = fixture.cli_verify();
+        let run2 = fixture.cli_verify();
+        fixture.yellow(&run1).await;
+        fixture.yellow(&run2).await;
+        let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+        let follower_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+        let exec_id = store::read_request(&fixture.state, &owner_id)
+            .await
+            .unwrap()
+            .request
+            .execution_id
+            .clone()
+            .unwrap();
+        let db = rusqlite::Connection::open(fixture.state.join(store::DATABASE)).unwrap();
+        let raw: String = db
+            .query_row("SELECT data FROM requests WHERE id=?", [&owner_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut data: Value = serde_json::from_str(&raw).unwrap();
+        data["status"] = json!(verdict);
+        data["result"] = json!({"kind": "human", "verdict": verdict, "issues": issues});
+        data["completedAt"] = json!("2026-12-05T10:00:00Z");
+        force_request_status(&fixture.state, &owner_id, verdict, &data);
+
+        let run3 = fixture.cli_verify();
+        let run3_id: artifactize_core::types::RunId = run3["id"].as_str().unwrap().parse().unwrap();
+        let settled3 = owned_run::terminal(&fixture.state, &run3_id).await;
+        assert_eq!(settled3.requests[0].status().as_str(), verdict);
+        assert_eq!(execution_status(&fixture.state, &exec_id), verdict);
+        assert_eq!(outcome(&fixture.state, &follower_id).await.0, verdict);
+        assert!(listed(&fixture.state).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn direct_read_and_claim_on_unrepaired_follower_repairs_on_demand() {
+    let fixture = Fixture::new(true);
+    fixture.no_idle_grace();
+    let run1 = fixture.cli_verify();
+    let run2 = fixture.cli_verify();
+    fixture.yellow(&run1).await;
+    fixture.yellow(&run2).await;
+
+    let owner_id = run1["requests"][0]["id"].as_str().unwrap().to_owned();
+    let follower_id = run2["requests"][0]["id"].as_str().unwrap().to_owned();
+    let old_exec = store::read_request(&fixture.state, &owner_id)
+        .await
+        .unwrap()
+        .request
+        .execution_id
+        .clone()
+        .unwrap();
+    make_inconsistent_error_owner(
+        &fixture.state,
+        &owner_id,
+        "Error(\"database is locked\")",
+        false,
+    );
+
+    // Open the follower directly via review::read without calling review::search or verify first.
+    let opened = artifactize_core::review::read(&fixture.state, &rid(&follower_id))
+        .await
+        .unwrap();
+    assert_eq!(opened.owner.request.id.as_str(), follower_id);
+    assert!(opened.owner.request.human_definition.is_some());
+    assert_eq!(execution_status(&fixture.state, &old_exec), "ERROR");
+
+    // Also verify direct claim_request on a freshly injected unrepaired follower repairs on demand.
+    let fixture2 = Fixture::new(true);
+    fixture2.no_idle_grace();
+    let r1 = fixture2.cli_verify();
+    let r2 = fixture2.cli_verify();
+    fixture2.yellow(&r1).await;
+    fixture2.yellow(&r2).await;
+    let o1 = r1["requests"][0]["id"].as_str().unwrap().to_owned();
+    let f2 = r2["requests"][0]["id"].as_str().unwrap().to_owned();
+    make_inconsistent_error_owner(&fixture2.state, &o1, "Error(\"database is locked\")", false);
+
+    let reviewer: artifactize_core::types::ReviewerId = "alice".parse().unwrap();
+    let claim = human::claim_request(&fixture2.state, &rid(&f2), &reviewer)
+        .await
+        .unwrap();
+    assert_eq!(claim.request_id.as_str(), f2);
+    human::submit_and_publish(
+        &fixture2.state,
+        &rid(&f2),
+        &reviewer,
+        &green(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&fixture2.state, &f2).await.0, "GREEN");
+}
